@@ -262,8 +262,9 @@ and rollback gates; legacy backfill is not a blocker for cold creation.
 - [ ] Agree non-overlapping Gateway and subscribed-controller credential
   interfaces with the existing fleet campaign owners (#6383); independent image
   preparation consumes only the existing standalone host contract.
-- [ ] Package the standalone indexer for an independently configured Linux
-  container, preserving one local corpus/task writer and ordinary native use.
+- [x] Package the standalone indexer for an independently configured Linux
+  container, preserving one local corpus/task writer and ordinary native use
+  (#6433). Fleet credential/engine artifact closure remains separate.
 - [ ] Consume source/account-scoped, refreshable credentials requested through
   the Gateway from an authorized subscribed controller; keep ingestion
   credentials separate from query-caller authentication.
@@ -272,8 +273,8 @@ and rollback gates; legacy backfill is not a blocker for cold creation.
   failures without falling back to a different trust domain.
 - [ ] Supply the portable discover/install/activate/status/rollback contract for
   an external released-`main` reconciler; keep its deployment platform downstream.
-- [ ] Supply a generic image definition for the requested container deployment;
-  keep model/cache/data and controller ownership explicit.
+- [x] Supply a generic image definition for the requested container deployment;
+  keep model/cache/data and controller ownership explicit (#6433).
 - [ ] Integrate standalone-service versioning and release validation without
   declaring a second Copilot plugin.
 - [ ] Prove native-host and optional-container parity before any downstream
@@ -298,10 +299,12 @@ and rollback gates; legacy backfill is not a blocker for cold creation.
 
 - [x] Review the [authorized-store migration](authorized-store-migration.md)
   contract (#6605).
-- [ ] Create source-aware fresh state, maintain new ingestion/deletion, and
+- [x] Create source-aware fresh state, maintain new ingestion/deletion, and
   provide native scoped retrieval under #6383. Bounded legacy ID
   partitions are not eligible for full-corpus Gateway serving within its
-  existing transport deadline. _(agent-recommended measured blocker closure)_
+  existing transport deadline. Implementation merged in #6650; inference-fixture
+  measurements do not close the real-model/live serving gate.
+  _(agent-recommended measured blocker closure)_
 - [ ] Later: implement existing-store projection/backfill with verified legacy
   writer exclusion and #6240/#6030 lifecycle coordination. Do not mutate an
   incumbent store or treat this later capability as a cold-creation prerequisite.
@@ -934,6 +937,36 @@ complete current readback and separate source judgments remain outstanding.
   unestablished and remains separate from document review. No owner contact,
   declaration change, test, service operation, rollout or source disposition
   occurs here. Actual reviewed delivery/readback remains outstanding.
+
+### 2026-10-14 - Container packaging merged; managed serving remains open
+
+- #6433 merged as `094f274783dbd0884bb207f1044862ce842d0514` after exact-head
+  Copilot approval, all review threads resolved and required CI passing.
+- The relocated service's contained artifact/image portfolio passed 457 tests
+  with four explicit skips, preserving existing process deadlines. Short
+  contained fixture roots fixed Windows build-path exhaustion without relaxing
+  metadata or provenance assertions.
+- Earlier real Linux first-touch ingestion, restart and graceful-stop evidence
+  remains the two-chunk inference-fixture proof, not the operator's corpus.
+  No incumbent database was copied or deployment cutover performed.
+- This closes packaging and generic image-definition items only. Normal release
+  promotion, fleet/engine artifact closure, renewed source credentials, real
+  model ingestion and actual managed Gateway serving remain open. The next
+  stretch wires explicit worker-local credential refresh and dedicated remote
+  source materialization before live deployment and parity measurement.
+
+### 2026-10-14 - Cold indexing implementation merged, rollout still open
+- #6650 squash-merged into `dev` at `2026-10-14T20:35:15Z`, commit
+  `e7b1cfb82a191c4f4f34aff9c71b203a52643364`. Current-head owner-authored
+  Comment had zero open findings and all check contexts were complete without
+  failure. The parent #6383 remains open.
+- Re-read Phase 3a/Validation Plan and advanced the clean source worktree onto
+  current `dev`, retaining the reviewed tip in a backup. The initial generic
+  sync aborted conflicts replaying already-squashed commits; explicit
+  pull-forward dropped only the fully merged history, not new local work.
+- Release promotion, image packaging, real model/credentials, authenticated
+  Gateway transport, Komodo deployment and source/chunk parity remain open.
+  No incumbent data migration or live activation follows from the source merge.
 
 ### 2026-10-13 - Fresh autonomous store implementation prepared
 - Implemented explicit `source-aware-v1` cold initialization, canonical
