@@ -102,6 +102,8 @@ context redacted; no private transcript is published or linked:
 
 ### Phase 1 - Review the source and authority contract
 - [x] Obtain operator review, then satisfy the normal plan PR review/merge gate (#7217).
+- [x] Land the bounded existing-location discovery and invalid-input slice (#7222);
+  the broader source/client contract and state-root composition remain below.
 - [ ] Confirm supported topology fields, conventional locations, package discovery,
   source-machine key-path references, provider selection and explicit override
   priority against the peer-owned configuration contract before coding. Reuse
@@ -240,6 +242,23 @@ execution structure for the requested outcome, not authorization to implement.
   state-root composition, Bridge cold-start discovery and rollout gates remain
   open. No schema, provider inventory or configuration authority is introduced
   by this slice.
+
+### 2026-10-18 - Conventional source slice merged
+
+- PR #7222 passed current-head Copilot approval and CI, merged to `dev` as
+  `25be52989`, and the worktree was reconciled through `pr-complete`.
+- The slice recognizes existing conventional topology locations, keeps discovery
+  inside the calling Git repository, isolates and bounds Git lookup, and rejects
+  invalid selected sources before actuation. Native CLI regressions cover
+  non-file inputs, conventional fallback/no-op behavior and malformed aliases;
+  legacy tolerant YAML construction behavior is preserved.
+- The final focused source/refresh suite passed 81 cases. The complete agent-ssh
+  suite passed before the final focused review corrections, and the final
+  current-head CI was green before merge. No native deployment or campaign-wide
+  fresh-install/source-to-profile acceptance is inferred from these results.
+- Direct-profile mapping, maintenance integration, state-root composition and
+  Bridge cold-start discovery remain open. This is merged source, not proof of
+  release or rollout.
 
 ### 2026-10-21 - Proposed exact-session snapshot slice
 
