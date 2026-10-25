@@ -4,8 +4,8 @@ Mirrors ``self_update_tasks.py`` structurally (same Windows Scheduled Task /
 Linux systemd --user timer lifecycle: query / register / enable / unregister
 / reconcile / status), but targets a different action entirely: instead of
 ``agent-machines self-update run --tier <t>``, the scheduled task invokes
-``worktree-manager update`` -- the fleet-wide plugin install/update
-orchestrator. Kept as an
+``agent-machines fleet-update run --tier sweep``. That wrapper rechecks
+ownership and negotiates the installed Manager before invoking its updater. Kept as an
 independent module rather than folding into ``self_update_tasks.py`` so a
 change to one subsystem's scheduling can never regress the other's
 already-deployed, live mechanism.
@@ -31,6 +31,7 @@ from .scheduler_retirement import (
 from .windows_scheduler_query import windows_scheduler_observation_script
 from .windows_scheduler_registration import windows_registration_script
 from .fleet_update_state import TIER_SPECS as TIER_SPECS, tier_status
+from .legacy_fleet_definitions import FLEET_DESCRIPTION
 from .linux_scheduler_preflight import read_linux_scheduler_presence
 from .scheduler_retirement import (
     CommandOutcome, RetirementBusy, SchedulerRunner, TaskConfigWriter, require_registration_policy,
@@ -121,18 +122,13 @@ def runtime_root(home: Path | None = None) -> Path:
 
 
 def task_binstub_path(home: Path | None = None) -> str:
-    """The ``worktree-manager`` binstub the scheduled task invokes.
-
-    Deliberately a different binstub from ``self_update_tasks``'s own
-    ``agent-machines.cmd``/``agent-machines`` -- the fleet-update tier's job
-    is to run the Worktree Manager's own updater, not agent-machines itself.
-    """
+    """Stable AM wrapper; each firing rechecks consent and Manager capability."""
     if sys.platform == "win32":
         raw_home = home if home is not None else Path.home()
         base = PureWindowsPath(str(raw_home))
     else:
         base = home if home is not None else Path.home()
-    command = "worktree-manager.cmd" if sys.platform == "win32" else "worktree-manager"
+    command = "agent-machines.cmd" if sys.platform == "win32" else "agent-machines"
     return str(base / ".local" / "bin" / command)
 
 
@@ -142,15 +138,12 @@ def _task_command_parts(tier: str, *, home: Path | None = None) -> list[str]:
     # project-scoped tier; today's single "sweep" tier runs a global update.
     if tier not in TIER_SPECS:
         raise ValueError(f"unknown fleet-update tier: {tier}")
-    return [task_binstub_path(home), "update", "--auto"]
+    return [task_binstub_path(home), "fleet-update", "run", "--tier", tier]
 
 
 def task_description(tier: str) -> str:
     if tier == "sweep":
-        return (
-            "agent-machines unattended fleet-update sweep "
-            "(daily worktree-manager update)"
-        )
+        return FLEET_DESCRIPTION
     raise ValueError(f"unknown fleet-update tier: {tier}")
 
 
@@ -176,7 +169,7 @@ def _normalize_windows_text(value: str | None) -> str:
 
 def _task_argument_key(argument: str) -> str:
     value = argument.strip('"')
-    if value.startswith("--") or value.casefold() == "update":
+    if value.startswith("--") or value.casefold() in {"update", "fleet-update", "run", "sweep"}:
         return value
     return _normalize_windows_text(value)
 

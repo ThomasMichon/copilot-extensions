@@ -17,12 +17,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence, TextIO, cast, overload
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, TextIO, cast, overload
 
 from single_instance_lease.operation import OperationLock, OperationLockedError
 from . import _invocation, authority, boot, foundation_state
 from ._self_wait import refuse_self_wait as _refuse_self_wait
 from ._directory import create_queue_directory
+from ._sqlite import database_uri
 from .pending_updates import capture_home as _capture_home, supersede_waiting as _supersede_waiting
 from ._explicit import run_explicit as run_explicit
 
@@ -314,7 +315,7 @@ def _assert_database_identity(path: Path, expected: os.stat_result) -> None:
 @contextmanager
 def _database(
     root: Path, *, create: bool = False, writable: bool = False,
-    expected_identity: os.stat_result | None = None,
+    expected_identity: os.stat_result | None = None, allow_pristine: bool = False,
 ) -> Iterator[sqlite3.Connection]:
     db = None
     try:
@@ -325,8 +326,8 @@ def _database(
             raise StateError("queue must be a plain local database")
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)
-        mode = "rwc" if create else ("rw" if writable else "ro")
-        db = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=30)
+        mode: Literal["ro", "rw", "rwc"] = "rwc" if create else ("rw" if writable else "ro")
+        db = sqlite3.connect(database_uri(path, mode=mode), uri=True, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA busy_timeout=30000")
         if writable:
@@ -354,7 +355,16 @@ def _database(
             _validate_db(db)
             db.commit()
         else:
-            _validate_db(db)
+            if allow_pristine:
+                # Observe first-writer initialization in one read-only snapshot.
+                db.execute("BEGIN")
+            pristine = (
+                allow_pristine
+                and db.execute("PRAGMA user_version").fetchone()[0] == 0
+                and not db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            )
+            if not pristine:
+                _validate_db(db)
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)
         yield db

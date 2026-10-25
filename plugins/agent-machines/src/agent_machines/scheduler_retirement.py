@@ -923,3 +923,29 @@ Unregister-ScheduledTask `
   -ErrorAction Stop | Out-Null
 """.strip()
     )
+
+
+def require_linux_retirement(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    *,
+    runner: Callable[..., Any],
+    home: Path | None,
+    machine: str | None = None,
+) -> None:
+    from .linux_scheduler_preflight import read_linux_scheduler_presence
+
+    _require_idle_tier_lock(kind, tier, home)
+    observed = read_linux_scheduler_presence(kind, tier, home=home)
+    if observed.loaded:
+        raise RetirementRefused(
+            "loaded unit definition is not proved; preserve the registration",
+        )
+    _inspect_linux_definition_proof(
+        kind, tasks, tier, observed.files, directory=observed.directory,
+        home=home, machine=machine,
+    )
+    observed.verify_files()
+    _require_idle_tier_lock(kind, tier, home)
+

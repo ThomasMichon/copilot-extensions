@@ -14,6 +14,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, NoReturn
 
 import pytest
@@ -35,16 +36,28 @@ from agent_machines.resources import ResourceContext, Runner, apply_resources, r
 from agent_machines.scheduler_retirement import SchedulerRunner
 
 from ._helpers import base_package, write_package
+from ._manager_compatibility_helpers import unit_guarded_manager_update
+from ._scheduler_safety_helpers import fixture_unit_properties
 
 UTC = timezone.utc
 
 
 @pytest.fixture(autouse=True)
-def _default_legacy_unit_directory(monkeypatch: pytest.MonkeyPatch) -> None:
+def _real_transaction_lock_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    from zdd import cutover_lock
+
+    monkeypatch.setattr(cutover_lock, "sys", SimpleNamespace(platform=sys.platform))
+    monkeypatch.setattr(fleet_update, "run_compatible_manager_update", unit_guarded_manager_update)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
-def _pkg(tmp_path: Path, name: str, resources: list[dict[str, Any]], *, authority: int | None=None) -> RequirementPackage:
+def _pkg(
+    tmp_path: Path,
+    name: str,
+    resources: list[dict[str, Any]],
+    *,
+    authority: int | None = None,
+) -> RequirementPackage:
     data = base_package(
         name=name,
         schema_version=4,
@@ -58,7 +71,7 @@ def _pkg(tmp_path: Path, name: str, resources: list[dict[str, Any]], *, authorit
     return load_package(path, source_repo=name.split("/")[0])
 
 
-def _ctx(tmp_path: Path, runner: Runner, plat: str='windows') -> ResourceContext:
+def _ctx(tmp_path: Path, runner: Runner, plat: str="windows") -> ResourceContext:
     return ResourceContext(
         home=tmp_path, repo_paths={"acme": tmp_path}, platform=plat, runner=runner
     )
@@ -128,7 +141,9 @@ def test_manifest_accepts_fleet_update_resource_and_rejects_bad_tier(tmp_path: P
         )
 
 
-def test_fleet_update_resource_selects_highest_authority_and_equal_highest_conflicts(tmp_path: Path) -> None:
+def test_fleet_update_resource_selects_highest_authority_and_equal_highest_conflicts(
+    tmp_path: Path,
+) -> None:
     disabled = _pkg(
         tmp_path,
         "acme/disabled",
@@ -203,7 +218,9 @@ def test_run_tier_invokes_worktree_manager_update_and_records_success(tmp_path: 
     result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=tmp_path)
     assert result.ok is True
     assert result.status == "ok"
-    assert calls == [["worktree-manager", "update", "--auto"]]
+    assert calls == [[
+        "worktree-manager", "update", "--auto", "--automatic-trigger", "legacy-agent-machines",
+    ]]
     assert result.success_at is not None
     status = fleet_update_state.tier_status(tmp_path, "sweep")
     assert status.last_success == result.success_at
@@ -226,17 +243,21 @@ def test_run_tier_reports_error_when_worktree_manager_update_fails(tmp_path: Pat
     (3, "engine configuration is unavailable", "error"),
     (1, "automatic-update KillSwitch active; nothing ran", "error"),
 ])
-def test_held_fleet_update_preserves_no_work_without_recording_success(tmp_path: Path, returncode: int, detail: str, expected: str) -> None:
+def test_held_fleet_update_preserves_no_work_without_recording_success(
+    tmp_path: Path, returncode: int, detail: str, expected: str,
+) -> None:
     previous = "2026-09-14T09:05:00+00:00"
     fleet_update_state.write_status(tmp_path, "sweep", success=previous)
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], timeout: float=3600) -> fleet_update.CommandResult:
         calls.append(argv)
         return fleet_update.CommandResult(argv, returncode, "", detail)
 
     result = fleet_update.run_tier("sweep", opted_in=True, runner=runner, home=tmp_path)
-    assert calls == [["worktree-manager", "update", "--auto"]]
+    assert calls == [[
+        "worktree-manager", "update", "--auto", "--automatic-trigger", "legacy-agent-machines",
+    ]]
     assert result.status == result.steps[0].status == expected
     assert result.ok is (expected == "noop")
     assert detail in result.detail
@@ -246,7 +267,9 @@ def test_held_fleet_update_preserves_no_work_without_recording_success(tmp_path:
     assert status.last_success == previous
 
 
-def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Mirrors self_update.run_tier's own safety-net test: an unexpected
     exception from the runner must come back as a normal error `RunResult`
     (lock released, `last_attempt` recorded) instead of propagating past
@@ -293,8 +316,8 @@ def test_default_command_runner_tree_kills_job_on_timeout(monkeypatch: pytest.Mo
         killed = False
 
         def communicate(self, timeout: float | None=None) -> tuple[str, str]:
+            assert timeout is not None
             if not closed["job"]:
-                assert timeout is not None
                 raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
             return "partial", ""
 
@@ -323,8 +346,8 @@ def test_default_command_runner_falls_back_to_kill_without_job(monkeypatch: pyte
         killed = False
 
         def communicate(self, timeout: float | None=None) -> tuple[str, str]:
+            assert timeout is not None
             if not self.killed:
-                assert timeout is not None
                 raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
             return "", ""
 
@@ -344,7 +367,9 @@ def test_default_command_runner_falls_back_to_kill_without_job(monkeypatch: pyte
     assert result.returncode == fleet_update.TIMEOUT_RETURNCODE
 
 
-def test_default_command_runner_preserves_partial_output_when_drain_also_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_command_runner_preserves_partial_output_when_drain_also_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     closed = {"job": False}
 
     class _FakeJob:
@@ -355,10 +380,9 @@ def test_default_command_runner_preserves_partial_output_when_drain_also_times_o
         returncode = None
 
         def communicate(self, timeout: float | None=None) -> tuple[str, str]:
-            if not closed["job"]:
-                assert timeout is not None
-                raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
             assert timeout is not None
+            if not closed["job"]:
+                raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
             raise subprocess.TimeoutExpired(
                 cmd="slow", timeout=timeout, output="collected-stdout", stderr="collected-stderr"
             )
@@ -520,21 +544,22 @@ def test_register_scheduled_task_daily_has_no_repetition_parameters() -> None:
 
 
 @pytest.mark.parametrize("platform", ["win32", "linux"])
-def test_task_action_arguments_uses_worktree_manager_binstub(
-    monkeypatch: pytest.MonkeyPatch, platform: str,
-) -> None:
+def test_task_action_arguments_uses_guarded_agent_machines_binstub(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
     monkeypatch.setattr(sys, "platform", platform)
     home = Path(r"C:\Users\operator" if platform == "win32" else "/home/operator")
     args = fleet_update_tasks.task_action_arguments("sweep", home=home)
     if platform == "win32":
         assert args.startswith("--headless cmd.exe /c ")
-        assert r"C:\Users\operator\.local\bin\worktree-manager.cmd" in args
+        assert r"C:\Users\operator\.local\bin\agent-machines.cmd" in args
     else:
         assert args.startswith("--headless ")
-        assert fleet_update_tasks._linux_exec_start("sweep", home=home).endswith(" update --auto")
-    assert args.endswith(" update --auto")
+        assert fleet_update_tasks._linux_exec_start("sweep", home=home).endswith(
+            " fleet-update run --tier sweep"
+        )
+    assert args.endswith(" fleet-update run --tier sweep")
     assert "self-update" not in args
-    assert "agent-machines" not in args
+    assert "worktree-manager.cmd" not in args
+    assert "--automatic-trigger" not in args
 
 
 @pytest.mark.parametrize("home", [r"C:\Users\operator", r"C:\Users\operator name"])
@@ -543,26 +568,26 @@ def test_task_definition_matches_its_own_generated_arguments(monkeypatch: pytest
     home = Path(home)
     snapshot = _task_snapshot("sweep", present=True, home=home)
     assert fleet_update_tasks.task_definition_matches(snapshot, "sweep", home=home)
-    assert snapshot.arguments is not None
     from dataclasses import replace
 
-    for marker in (
-        "", " --automatic", " --auto-suffix", ' "--auto suffix"', " --auto --auto", " --AUTO",
-    ):
-        invalid = replace(snapshot, arguments=snapshot.arguments.replace(" --auto", marker))
+    assert snapshot.arguments is not None
+    for marker in ("", " --tier other", " --tier sweep --tier sweep", " --TIER sweep"):
+        invalid = replace(snapshot, arguments=snapshot.arguments.replace(" --tier sweep", marker))
         assert not fleet_update_tasks.task_definition_matches(invalid, "sweep", home=home)
-    for old, new in ((" update", " UPDATE"), ("--headless", "--HEADLESS")):
+    for old, new in ((" fleet-update", " FLEET-UPDATE"), ("--headless", "--HEADLESS")):
         invalid = replace(snapshot, arguments=snapshot.arguments.replace(old, new))
         assert not fleet_update_tasks.task_definition_matches(invalid, "sweep", home=home)
-    quoted = replace(snapshot, arguments=snapshot.arguments.replace(" --auto", ' "--auto"'))
-    assert fleet_update_tasks.task_definition_matches(quoted, "sweep", home=home)
+    quoted = replace(snapshot, arguments=snapshot.arguments.replace(" --tier", ' "--tier"'))
+    assert not fleet_update_tasks.task_definition_matches(quoted, "sweep", home=home)
     path_case = replace(snapshot, arguments=snapshot.arguments.replace(
-        "worktree-manager.cmd", "WORKTREE-MANAGER.CMD",
+        "agent-machines.cmd", "AGENT-MACHINES.CMD",
     ))
     assert fleet_update_tasks.task_definition_matches(path_case, "sweep", home=home)
 
 
-def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -655,7 +680,9 @@ def test_cli_fleet_update_run_emits_json(monkeypatch: pytest.MonkeyPatch, capsys
     assert payload["status"] == "noop"
 
 
-def test_cli_fleet_update_install_skips_non_opted_in_tier_without_registration(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_fleet_update_install_skips_non_opted_in_tier_without_registration(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(
         cli_fleet_update,
         "_resolve_machine_identity",
@@ -748,7 +775,8 @@ def test_render_linux_service_unit_includes_workdir(tmp_path: Path) -> None:
     unit = fleet_update_tasks.render_linux_service_unit("sweep", home=tmp_path)
     assert "Type=oneshot" in unit
     assert str(tmp_path / ".agent-machines") in unit
-    assert "worktree-manager" in unit
+    assert "agent-machines" in unit
+    assert "fleet-update run --tier sweep" in unit
 
 
 def test_render_linux_service_unit_sets_path_environment_for_local_bin(tmp_path: Path) -> None:
@@ -776,13 +804,13 @@ def test_linux_systemd_user_available_false_without_binary() -> None:
     assert (
         fleet_update_tasks.linux_systemd_user_available(
             resolve_binary=lambda _b: None,
-            runner=lambda *a, **k: _fake_command_result([], 0),
+            runner=lambda *a, **k: pytest.fail("missing systemctl must not reach runner"),
         )
         is False
     )
 
 
-def _fake_command_result(argv: list[str], returncode: int, stdout: str='') -> fleet_update.CommandResult:
+def _fake_command_result(argv: list[str], returncode: int, stdout: str="") -> fleet_update.CommandResult:
     return fleet_update.CommandResult(argv, returncode, stdout, "")
 
 
@@ -794,7 +822,18 @@ def test_query_systemd_timer_matches_after_register(
     buses = private_scheduler_manager(tmp_path, "fleet")
 
     def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        if "show" in argv:
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], fleet_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        if "is-system-running" in argv:
+            return _fake_command_result(argv, 0, "running\n")
+        if "is-enabled" in argv:
+            return _fake_command_result(argv, 0, "enabled\n")
+        if "is-active" in argv:
+            return _fake_command_result(argv, 0, "active\n")
+        return _fake_command_result(argv, 0)
 
     fleet_update_tasks.register_systemd_timer(
         "sweep", runner=runner, resolve_binary=lambda name: f"/usr/bin/{name}", home=tmp_path
@@ -821,10 +860,16 @@ def test_unregister_systemd_timer_removes_units_and_disables(
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setattr(sys, "platform", "linux")
     buses = private_scheduler_manager(tmp_path, "fleet")
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        calls.append(argv)
+        if argv[2] == "show":
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], fleet_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        return _fake_command_result(argv, 0)
 
     fleet_update_tasks.register_systemd_timer(
         "sweep", runner=runner, resolve_binary=lambda name: f"/usr/bin/{name}", home=tmp_path
@@ -846,7 +891,18 @@ def test_reconcile_scheduled_task_registers_on_linux_when_systemd_available(
     private_scheduler_manager(tmp_path, "fleet")
 
     def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        if "show" in argv:
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], fleet_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        if "is-system-running" in argv:
+            return _fake_command_result(argv, 0, "running\n")
+        if "is-enabled" in argv:
+            return _fake_command_result(argv, 0, "enabled\n")
+        if "is-active" in argv:
+            return _fake_command_result(argv, 0, "active\n")
+        return _fake_command_result(argv, 0)
 
     result = fleet_update.reconcile_scheduled_task(
         "sweep",

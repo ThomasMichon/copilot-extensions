@@ -29,6 +29,7 @@ from agent_machines.resources import resolve_resources
 from agent_machines.scheduler_retirement import SchedulerRunner
 
 from ._helpers import base_package, write_package
+from ._scheduler_safety_helpers import fixture_unit_properties
 
 UTC = timezone.utc
 
@@ -38,7 +39,13 @@ def _default_legacy_unit_directory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
-def _pkg(tmp_path: Path, name: str, resources: list[dict[str, Any]], *, authority: int | None=None) -> RequirementPackage:
+def _pkg(
+    tmp_path: Path,
+    name: str,
+    resources: list[dict[str, Any]],
+    *,
+    authority: int | None = None,
+) -> RequirementPackage:
     data = base_package(
         name=name,
         schema_version=4,
@@ -114,7 +121,9 @@ def test_manifest_accepts_self_update_resource_and_rejects_bad_tier(tmp_path: Pa
         )
 
 
-def test_self_update_resource_selects_highest_authority_and_equal_highest_conflicts(tmp_path: Path) -> None:
+def test_self_update_resource_selects_highest_authority_and_equal_highest_conflicts(
+    tmp_path: Path,
+) -> None:
     disabled = _pkg(
         tmp_path,
         "acme/disabled",
@@ -313,6 +322,12 @@ def test_watchdog_starts_launcher_when_missing(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_default_launcher_starter_does_not_pass_creationflags_to_conhost(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Regression: CREATE_NO_WINDOW applied to conhost.exe --headless itself
+    # (rather than to the ordinary child it hosts) breaks its own console
+    # allocation -- conhost then exits immediately without ever starting the
+    # pwsh launcher, so the watchdog silently times out forever. conhost's
+    # own `--headless` flag already keeps a window from appearing, so no
+    # extra Popen creationflags belong on this specific spawn.
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_dtssh, "shutil_which", lambda _name: r"C:\pwsh\pwsh.exe")
     monkeypatch.setattr(Path, "is_file", lambda self: True)
@@ -353,7 +368,7 @@ def test_refresh_dtssh_mesh_skips_when_no_machines_yaml(monkeypatch: pytest.Monk
         payload = json.dumps(
             {"ok": True, "machines_yaml": None, "detail": "no machines.yaml found", "aliases": []}
         )
-        return self_update_types.CommandResult(list(argv), 0, payload, "")
+        return self_update.CommandResult(list(argv), 0, payload, "")
 
     step = self_update_dtssh.refresh_dtssh_mesh(runner=runner)
     assert step.status == "skipped"
@@ -375,7 +390,7 @@ def test_refresh_dtssh_mesh_ok_when_mesh_reachable(monkeypatch: pytest.MonkeyPat
                 ],
             }
         )
-        return self_update_types.CommandResult(list(argv), 0, payload, "")
+        return self_update.CommandResult(list(argv), 0, payload, "")
 
     step = self_update_dtssh.refresh_dtssh_mesh(runner=runner)
     assert step.status == "ok"
@@ -397,7 +412,7 @@ def test_refresh_dtssh_mesh_error_when_alias_unreachable(monkeypatch: pytest.Mon
                 ],
             }
         )
-        return self_update_types.CommandResult(list(argv), 1, payload, "")
+        return self_update.CommandResult(list(argv), 1, payload, "")
 
     step = self_update_dtssh.refresh_dtssh_mesh(runner=runner)
     assert step.status == "error"
@@ -420,14 +435,14 @@ def test_refresh_dtssh_mesh_uses_same_cell_agent_ssh_prefix(monkeypatch: pytest.
         "agent-machines", Path(own["pluginRoot"]),
         str(Path(own["pluginRoot"]) / "install.json"), "agent-ssh",
     )
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         calls.append(list(argv))
         payload = json.dumps(
             {"ok": True, "machines_yaml": None, "detail": "no mesh", "aliases": []}
         )
-        return self_update_types.CommandResult(list(argv), 0, payload, "")
+        return self_update.CommandResult(list(argv), 0, payload, "")
 
     step = self_update_dtssh.refresh_dtssh_mesh(runner=runner)
     assert step.status == "skipped"
@@ -512,12 +527,12 @@ def test_ensure_dtssh_host_healthy_ok_when_already_healthy(monkeypatch: pytest.M
         port=2222,
     )
     monkeypatch.setattr(self_update_dtssh, "load_dtssh_config", lambda local_app_data=None: config)
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         calls.append(list(argv))
         payload = json.dumps({"ok": True, "healthy": True, "would_change": False})
-        return self_update_types.CommandResult(list(argv), 0, payload, "")
+        return self_update.CommandResult(list(argv), 0, payload, "")
 
     step = self_update_dtssh.ensure_dtssh_host_healthy(runner=runner)
     assert step.status == "ok"
@@ -540,7 +555,7 @@ def test_ensure_dtssh_host_healthy_reports_error_without_apply_when_blocked(monk
         port=2222,
     )
     monkeypatch.setattr(self_update_dtssh, "load_dtssh_config", lambda local_app_data=None: config)
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         calls.append(list(argv))
@@ -553,7 +568,7 @@ def test_ensure_dtssh_host_healthy_reports_error_without_apply_when_blocked(monk
                 "error": "cannot inspect Dev Tunnel login",
             }
         )
-        return self_update_types.CommandResult(list(argv), 1, payload, "")
+        return self_update.CommandResult(list(argv), 1, payload, "")
 
     step = self_update_dtssh.ensure_dtssh_host_healthy(runner=runner)
     assert step.status == "error"
@@ -572,7 +587,7 @@ def test_ensure_dtssh_host_healthy_applies_when_unhealthy_and_repairs(monkeypatc
         port=2222,
     )
     monkeypatch.setattr(self_update_dtssh, "load_dtssh_config", lambda local_app_data=None: config)
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         calls.append(list(argv))
@@ -586,7 +601,7 @@ def test_ensure_dtssh_host_healthy_applies_when_unhealthy_and_repairs(monkeypatc
                     "stdout": "dtssh: dtssh 0.2.2\nsshd serving: 127.0.0.1:2222 (SSH banner OK)\n",
                 }
             )
-            return self_update_types.CommandResult(list(argv), 0, payload, "")
+            return self_update.CommandResult(list(argv), 0, payload, "")
         payload = json.dumps(
             {
                 "ok": True,
@@ -595,7 +610,7 @@ def test_ensure_dtssh_host_healthy_applies_when_unhealthy_and_repairs(monkeypatc
                 "stdout": "WARNING: sshd NOT serving on :2222 -- no SSH banner\n",
             }
         )
-        return self_update_types.CommandResult(list(argv), 0, payload, "")
+        return self_update.CommandResult(list(argv), 0, payload, "")
 
     step = self_update_dtssh.ensure_dtssh_host_healthy(runner=runner)
     assert step.status == "changed"
@@ -626,16 +641,18 @@ def test_ensure_dtssh_host_healthy_apply_still_unhealthy_is_error(monkeypatch: p
                     "error": "dtssh host remains unhealthy after installation",
                 }
             )
-            return self_update_types.CommandResult(list(argv), 1, payload, "")
+            return self_update.CommandResult(list(argv), 1, payload, "")
         payload = json.dumps({"ok": True, "healthy": False, "would_change": True})
-        return self_update_types.CommandResult(list(argv), 0, payload, "")
+        return self_update.CommandResult(list(argv), 0, payload, "")
 
     step = self_update_dtssh.ensure_dtssh_host_healthy(runner=runner)
     assert step.status == "error"
     assert "remains unhealthy" in step.detail
 
 
-def test_ensure_dtssh_host_healthy_verification_required_is_changed_not_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_ensure_dtssh_host_healthy_verification_required_is_changed_not_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(shutil, "which", lambda _name: "agent-ssh")
     config = self_update_dtssh.DtsshConfig(
         config_path=tmp_path / "config.json",
@@ -657,9 +674,9 @@ def test_ensure_dtssh_host_healthy_verification_required_is_changed_not_error(mo
                     "verification_required": True,
                 }
             )
-            return self_update_types.CommandResult(list(argv), 0, payload, "")
+            return self_update.CommandResult(list(argv), 0, payload, "")
         payload = json.dumps({"ok": True, "healthy": False, "would_change": True})
-        return self_update_types.CommandResult(list(argv), 0, payload, "")
+        return self_update.CommandResult(list(argv), 0, payload, "")
 
     step = self_update_dtssh.ensure_dtssh_host_healthy(runner=runner)
     assert step.status == "changed"
@@ -668,7 +685,9 @@ def test_ensure_dtssh_host_healthy_verification_required_is_changed_not_error(mo
 
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize("mesh_status", ["ok", "error"])
-def test_watchdog_skips_windows_host_checks_but_retains_mesh_on_non_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, mesh_status: str) -> None:
+def test_watchdog_skips_windows_host_checks_but_retains_mesh_on_non_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str, mesh_status: str
+) -> None:
     monkeypatch.setattr(self_update, "sys", SimpleNamespace(platform=platform))
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
 
@@ -676,7 +695,7 @@ def test_watchdog_skips_windows_host_checks_but_retains_mesh_on_non_windows(monk
         pytest.fail("non-Windows watchdog entered a Windows-only host check")
 
     monkeypatch.setattr(self_update_dtssh, "load_dtssh_config", windows_only)
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], **_kwargs: Any) -> self_update_types.CommandResult:
         calls.append(list(argv))
@@ -684,7 +703,7 @@ def test_watchdog_skips_windows_host_checks_but_retains_mesh_on_non_windows(monk
             "machines_yaml": "machines.yaml",
             "detail": "mesh reachable" if mesh_status == "ok" else "unreachable: host-b",
         })
-        return self_update_types.CommandResult(
+        return self_update.CommandResult(
             list(argv), 0 if mesh_status == "ok" else 1, payload, ""
         )
 
@@ -808,7 +827,9 @@ def test_run_tier_watchdog_appends_host_health_step_before_mesh_refresh(monkeypa
     ]
 
 
-def test_run_tier_watchdog_fails_when_host_health_errors_and_skips_mesh_refresh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_run_tier_watchdog_fails_when_host_health_errors_and_skips_mesh_refresh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -870,7 +891,7 @@ def test_run_tier_watchdog_appends_mesh_refresh_step(monkeypatch: pytest.MonkeyP
         lambda _config, process_lister=None: True,
     )
 
-    calls: list[bool] = []
+    calls = []
 
     def mesh_refresher() -> self_update_types.StepResult:
         calls.append(True)
@@ -925,7 +946,9 @@ def test_run_tier_watchdog_fails_when_mesh_refresh_errors(monkeypatch: pytest.Mo
     assert result.steps[-1].status == "error"
 
 
-def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Safety net: every *anticipated* failure path already returns its own
     error `RunResult`. This covers everything else -- a bug in a step, an
     unexpected `OSError`, ... -- which previously propagated straight out of
@@ -972,9 +995,9 @@ def test_fast_forward_repo_skips_dirty_and_diverged(tmp_path: Path) -> None:
 
     def dirty_runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         if argv[:3] == ["git", "rev-parse", "--is-bare-repository"]:
-            return self_update_types.CommandResult(list(argv), 0, "false\n", "")
+            return self_update.CommandResult(list(argv), 0, "false\n", "")
         if argv[:2] == ["git", "status"]:
-            return self_update_types.CommandResult(list(argv), 0, " M tracked.txt\n", "")
+            return self_update.CommandResult(list(argv), 0, " M tracked.txt\n", "")
         raise AssertionError(argv)
 
     dirty = self_update.fast_forward_repo(repo, runner=dirty_runner)
@@ -983,13 +1006,13 @@ def test_fast_forward_repo_skips_dirty_and_diverged(tmp_path: Path) -> None:
 
     def diverged_runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         mapping = {
-            ("git", "rev-parse", "--is-bare-repository"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--is-bare-repository"): self_update.CommandResult(
                 list(argv), 0, "false\n", ""
             ),
-            ("git", "status"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "rev-parse"): self_update_types.CommandResult(list(argv), 0, "origin/main\n", ""),
-            ("git", "fetch"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "rev-list"): self_update_types.CommandResult(list(argv), 0, "1\t2\n", ""),
+            ("git", "status"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-parse"): self_update.CommandResult(list(argv), 0, "origin/main\n", ""),
+            ("git", "fetch"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-list"): self_update.CommandResult(list(argv), 0, "1\t2\n", ""),
         }
         for prefix, result in mapping.items():
             if tuple(argv[: len(prefix)]) == prefix:
@@ -1012,26 +1035,26 @@ def test_fast_forward_repo_bare_anchor_fast_forwards_branch_ref(tmp_path: Path) 
     def bare_runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         calls.append(list(argv))
         mapping = {
-            ("git", "rev-parse", "--is-bare-repository"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--is-bare-repository"): self_update.CommandResult(
                 list(argv), 0, "true\n", ""
             ),
-            ("git", "symbolic-ref"): self_update_types.CommandResult(list(argv), 0, "main\n", ""),
+            ("git", "symbolic-ref"): self_update.CommandResult(list(argv), 0, "main\n", ""),
             ("git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"): (
-                self_update_types.CommandResult(list(argv), 0, "origin/main\n", "")
+                self_update.CommandResult(list(argv), 0, "origin/main\n", "")
             ),
-            ("git", "rev-parse", "--verify", "HEAD"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--verify", "HEAD"): self_update.CommandResult(
                 list(argv), 0, "aaaa000\n", ""
             ),
-            ("git", "fetch"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update_types.CommandResult(
+            ("git", "fetch"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update.CommandResult(
                 list(argv), 0, "bbbb111\n", ""
             ),
-            ("git", "rev-list"): self_update_types.CommandResult(list(argv), 0, "0\t1\n", ""),
-            ("git", "merge-base", "--is-ancestor"): self_update_types.CommandResult(
+            ("git", "rev-list"): self_update.CommandResult(list(argv), 0, "0\t1\n", ""),
+            ("git", "merge-base", "--is-ancestor"): self_update.CommandResult(
                 list(argv), 0, "", ""
             ),
-            ("git", "update-ref", "-d"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "update-ref"): self_update_types.CommandResult(list(argv), 0, "", ""),
+            ("git", "update-ref", "-d"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "update-ref"): self_update.CommandResult(list(argv), 0, "", ""),
         }
         for prefix, result in mapping.items():
             if tuple(argv[: len(prefix)]) == prefix:
@@ -1056,10 +1079,10 @@ def test_fast_forward_repo_bare_anchor_skips_detached_head(tmp_path: Path) -> No
 
     def bare_runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         mapping = {
-            ("git", "rev-parse", "--is-bare-repository"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--is-bare-repository"): self_update.CommandResult(
                 list(argv), 0, "true\n", ""
             ),
-            ("git", "symbolic-ref"): self_update_types.CommandResult(
+            ("git", "symbolic-ref"): self_update.CommandResult(
                 list(argv), 128, "", "not a symbolic ref"
             ),
         }
@@ -1079,28 +1102,28 @@ def test_fast_forward_repo_bare_anchor_reports_error_when_ref_lock_fails(tmp_pat
 
     def bare_runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         mapping = {
-            ("git", "rev-parse", "--is-bare-repository"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--is-bare-repository"): self_update.CommandResult(
                 list(argv), 0, "true\n", ""
             ),
-            ("git", "symbolic-ref"): self_update_types.CommandResult(list(argv), 0, "main\n", ""),
+            ("git", "symbolic-ref"): self_update.CommandResult(list(argv), 0, "main\n", ""),
             ("git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"): (
-                self_update_types.CommandResult(list(argv), 0, "origin/main\n", "")
+                self_update.CommandResult(list(argv), 0, "origin/main\n", "")
             ),
-            ("git", "rev-parse", "--verify", "HEAD"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--verify", "HEAD"): self_update.CommandResult(
                 list(argv), 0, "aaaa000\n", ""
             ),
-            ("git", "fetch"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update_types.CommandResult(
+            ("git", "fetch"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update.CommandResult(
                 list(argv), 0, "bbbb111\n", ""
             ),
-            ("git", "rev-list"): self_update_types.CommandResult(list(argv), 0, "0\t1\n", ""),
-            ("git", "merge-base", "--is-ancestor"): self_update_types.CommandResult(
+            ("git", "rev-list"): self_update.CommandResult(list(argv), 0, "0\t1\n", ""),
+            ("git", "merge-base", "--is-ancestor"): self_update.CommandResult(
                 list(argv), 0, "", ""
             ),
-            ("git", "update-ref", "-d"): self_update_types.CommandResult(list(argv), 0, "", ""),
+            ("git", "update-ref", "-d"): self_update.CommandResult(list(argv), 0, "", ""),
             # Something else locked/moved the ref concurrently: the
             # compare-and-swap write itself fails.
-            ("git", "update-ref"): self_update_types.CommandResult(
+            ("git", "update-ref"): self_update.CommandResult(
                 list(argv), 128, "", "fatal: cannot lock ref: is at cccc222 but expected aaaa000"
             ),
         }
@@ -1120,27 +1143,27 @@ def test_fast_forward_repo_bare_anchor_skips_when_upstream_diverges_during_updat
 
     def bare_runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         mapping = {
-            ("git", "rev-parse", "--is-bare-repository"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--is-bare-repository"): self_update.CommandResult(
                 list(argv), 0, "true\n", ""
             ),
-            ("git", "symbolic-ref"): self_update_types.CommandResult(list(argv), 0, "main\n", ""),
+            ("git", "symbolic-ref"): self_update.CommandResult(list(argv), 0, "main\n", ""),
             ("git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"): (
-                self_update_types.CommandResult(list(argv), 0, "origin/main\n", "")
+                self_update.CommandResult(list(argv), 0, "origin/main\n", "")
             ),
-            ("git", "rev-parse", "--verify", "HEAD"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--verify", "HEAD"): self_update.CommandResult(
                 list(argv), 0, "aaaa000\n", ""
             ),
-            ("git", "fetch"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update_types.CommandResult(
+            ("git", "fetch"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update.CommandResult(
                 list(argv), 0, "cccc222\n", ""
             ),
-            ("git", "rev-list"): self_update_types.CommandResult(list(argv), 0, "0\t1\n", ""),
+            ("git", "rev-list"): self_update.CommandResult(list(argv), 0, "0\t1\n", ""),
             # A hostile/mirror fetch refspec somehow still produced a
             # divergent scratch ref: the local ancestry re-check catches it.
-            ("git", "merge-base", "--is-ancestor"): self_update_types.CommandResult(
+            ("git", "merge-base", "--is-ancestor"): self_update.CommandResult(
                 list(argv), 1, "", ""
             ),
-            ("git", "update-ref", "-d"): self_update_types.CommandResult(list(argv), 0, "", ""),
+            ("git", "update-ref", "-d"): self_update.CommandResult(list(argv), 0, "", ""),
         }
         for prefix, result in mapping.items():
             if tuple(argv[: len(prefix)]) == prefix:
@@ -1160,22 +1183,22 @@ def test_fast_forward_repo_bare_anchor_already_up_to_date(tmp_path: Path) -> Non
     def bare_runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         calls.append(list(argv))
         mapping = {
-            ("git", "rev-parse", "--is-bare-repository"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--is-bare-repository"): self_update.CommandResult(
                 list(argv), 0, "true\n", ""
             ),
-            ("git", "symbolic-ref"): self_update_types.CommandResult(list(argv), 0, "main\n", ""),
+            ("git", "symbolic-ref"): self_update.CommandResult(list(argv), 0, "main\n", ""),
             ("git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"): (
-                self_update_types.CommandResult(list(argv), 0, "origin/main\n", "")
+                self_update.CommandResult(list(argv), 0, "origin/main\n", "")
             ),
-            ("git", "rev-parse", "--verify", "HEAD"): self_update_types.CommandResult(
+            ("git", "rev-parse", "--verify", "HEAD"): self_update.CommandResult(
                 list(argv), 0, "aaaa000\n", ""
             ),
-            ("git", "fetch"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update_types.CommandResult(
+            ("git", "fetch"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-parse", "--verify", SCRATCH_REF): self_update.CommandResult(
                 list(argv), 0, "aaaa000\n", ""
             ),
-            ("git", "rev-list"): self_update_types.CommandResult(list(argv), 0, "0\t0\n", ""),
-            ("git", "update-ref", "-d"): self_update_types.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-list"): self_update.CommandResult(list(argv), 0, "0\t0\n", ""),
+            ("git", "update-ref", "-d"): self_update.CommandResult(list(argv), 0, "", ""),
         }
         for prefix, result in mapping.items():
             if tuple(argv[: len(prefix)]) == prefix:
@@ -1208,15 +1231,17 @@ def test_live_session_deferral_reason_reports_busy_worktree() -> None:
     (3, "engine configuration is unavailable", "error"),
     (1, "automatic-update KillSwitch active; nothing ran", "error"),
 ])
-def test_held_self_update_skips_restore_without_recording_success(tmp_path: Path, returncode: int, detail: str, expected: str) -> None:
+def test_held_self_update_skips_restore_without_recording_success(
+    tmp_path: Path, returncode: int, detail: str, expected: str,
+) -> None:
     previous = "2026-09-14T09:05:00+00:00"
     self_update_state.write_status(tmp_path, "sweep", success=previous)
-    calls: list[list[str]] = []
+    calls = []
 
     def runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         calls.append(argv)
         assert argv[:3] == ["agent-worktrees", "-p", "copilot-extensions"]
-        return self_update_types.CommandResult(argv, returncode, "", detail)
+        return self_update.CommandResult(argv, returncode, "", detail)
 
     result = self_update.run_tier(
         "sweep", opted_in=True, discovered_repos=[], runner=runner, home=tmp_path,
@@ -1234,9 +1259,9 @@ def test_held_self_update_skips_restore_without_recording_success(tmp_path: Path
     assert not any(step.name == "restore" for step in result.steps)
 
 
-def test_sweep_continues_despite_unrelated_live_session_and_uses_repo_update_and_binstub_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
+def test_sweep_continues_despite_unrelated_live_session_and_uses_repo_update_and_binstub_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     repo = SimpleNamespace(path=tmp_path / "repo")
@@ -1245,14 +1270,14 @@ def test_sweep_continues_despite_unrelated_live_session_and_uses_repo_update_and
     def runner(argv: list[str], *, cwd: Path | None=None, timeout: float=0) -> self_update_types.CommandResult:
         if argv[:2] == ["git", "status"]:
             if cwd == repo.path:
-                return self_update_types.CommandResult(list(argv), 0, " M tracked.txt\n", "")
-            return self_update_types.CommandResult(list(argv), 0, "", "")
+                return self_update.CommandResult(list(argv), 0, " M tracked.txt\n", "")
+            return self_update.CommandResult(list(argv), 0, "", "")
         mapping = {
-            ("git", "rev-parse"): self_update_types.CommandResult(list(argv), 0, "origin/main\n", ""),
-            ("git", "fetch"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("git", "rev-list"): self_update_types.CommandResult(list(argv), 0, "0\t0\n", ""),
-            ("agent-worktrees", "-p"): self_update_types.CommandResult(list(argv), 0, "", ""),
-            ("agent-machines", "restore"): self_update_types.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-parse"): self_update.CommandResult(list(argv), 0, "origin/main\n", ""),
+            ("git", "fetch"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("git", "rev-list"): self_update.CommandResult(list(argv), 0, "0\t0\n", ""),
+            ("agent-worktrees", "-p"): self_update.CommandResult(list(argv), 0, "", ""),
+            ("agent-machines", "restore"): self_update.CommandResult(list(argv), 0, "", ""),
         }
         for prefix, result in mapping.items():
             if tuple(argv[: len(prefix)]) == prefix:
@@ -1274,7 +1299,7 @@ def test_sweep_continues_despite_unrelated_live_session_and_uses_repo_update_and
         ],
         home=tmp_path,
     )
-    assert result.status == "ok"
+    assert result.status == "ok", result.detail
     assert result.steps[0].name == "git-pull"
     assert result.steps[0].status == "skipped"
     assert "dirty" in result.steps[0].detail
@@ -1288,7 +1313,8 @@ def test_sweep_continues_despite_unrelated_live_session_and_uses_repo_update_and
         "--no-manager",
     ]
     restore_step = next(step for step in result.steps if step.name == "restore")
-    assert (restore_step.command or [""])[0] == "agent-machines"
+    assert restore_step.command is not None
+    assert restore_step.command[0] == "agent-machines"
     assert "--maintenance-safe" in (restore_step.command or [])
 
 
@@ -1364,7 +1390,7 @@ def test_reconcile_task_registers_new_opt_in(monkeypatch: pytest.MonkeyPatch, tm
 
     def register(tier: str, *, machine: str | None=None, runner: SchedulerRunner | None=None, resolve_binary: Callable[[str], str | None] | None=None, home: Path | None=None) -> self_update_types.CommandResult:
         state["present"] = True
-        return self_update_types.CommandResult(["pwsh"], 0, "", "")
+        return self_update.CommandResult(["pwsh"], 0, "", "")
 
     monkeypatch.setattr(self_update_tasks, "query_scheduled_task", query)
     monkeypatch.setattr(self_update_tasks, "register_scheduled_task", register)
@@ -1460,7 +1486,9 @@ def test_task_definition_matches_its_own_generated_arguments(monkeypatch: pytest
     )
 
 
-def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -1473,7 +1501,7 @@ def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(m
     monkeypatch.setattr(
         self_update_tasks,
         "register_scheduled_task",
-        lambda tier, **kwargs: self_update_types.CommandResult(["pwsh"], 1, "", "Access is denied."),
+        lambda tier, **kwargs: self_update.CommandResult(["pwsh"], 1, "", "Access is denied."),
     )
     result = self_update.reconcile_scheduled_task("watchdog", desired_present=True, home=tmp_path)
     assert result.status == "deferred"
@@ -1584,8 +1612,8 @@ def test_default_command_runner_tree_kills_job_on_timeout(monkeypatch: pytest.Mo
         killed = False
 
         def communicate(self, timeout: float | None=None) -> tuple[str, str]:
+            assert timeout is not None
             if not closed["job"]:
-                assert timeout is not None
                 raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
             return "partial", ""
 
@@ -1618,8 +1646,8 @@ def test_default_command_runner_falls_back_to_kill_without_job(monkeypatch: pyte
         killed = False
 
         def communicate(self, timeout: float | None=None) -> tuple[str, str]:
+            assert timeout is not None
             if not self.killed:
-                assert timeout is not None
                 raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
             return "", ""
 
@@ -1639,7 +1667,9 @@ def test_default_command_runner_falls_back_to_kill_without_job(monkeypatch: pyte
     assert result.returncode == self_update_types.TIMEOUT_RETURNCODE
 
 
-def test_default_command_runner_preserves_partial_output_when_drain_also_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_command_runner_preserves_partial_output_when_drain_also_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A surviving descendant can keep holding the pipes open even after the
     tree-kill (or plain `kill()`) above, so the bounded second `communicate()`
     can itself raise `TimeoutExpired` -- this is the one case that actually
@@ -1656,13 +1686,12 @@ def test_default_command_runner_preserves_partial_output_when_drain_also_times_o
         returncode = None
 
         def communicate(self, timeout: float | None=None) -> tuple[str, str]:
+            assert timeout is not None
             if not closed["job"]:
-                assert timeout is not None
                 raise subprocess.TimeoutExpired(cmd="slow", timeout=timeout)
             # The bounded drain call itself times out too (a grandchild still
             # holds the pipe), but TimeoutExpired carries whatever the OS
             # already delivered before it fired.
-            assert timeout is not None
             raise subprocess.TimeoutExpired(
                 cmd="slow", timeout=timeout, output="collected-stdout", stderr="collected-stderr"
             )
@@ -1747,8 +1776,8 @@ def test_cli_self_update_status_emits_json(monkeypatch: pytest.MonkeyPatch, caps
 # closes that gap.
 
 
-def _fake_command_result(argv: list[str], returncode: int=0, stdout: str='', stderr: str='') -> self_update_types.CommandResult:
-    return self_update_types.CommandResult(list(argv), returncode, stdout, stderr)
+def _fake_command_result(argv: list[str], returncode: int=0, stdout: str="", stderr: str="") -> self_update_types.CommandResult:
+    return self_update.CommandResult(list(argv), returncode, stdout, stderr)
 
 
 def test_render_linux_timer_unit_hourly_vs_daily() -> None:
@@ -1767,6 +1796,17 @@ def test_render_linux_timer_unit_hourly_vs_daily() -> None:
 
 
 def test_render_linux_service_unit_includes_machine_and_workdir(tmp_path: Path) -> None:
+    # `task_binstub_path()` (which this renderer calls) intentionally keys
+    # its `.cmd`-suffix/Windows-path-style behavior off `sys.platform`, not
+    # an explicit rendering target -- it's shared with the real Windows
+    # Scheduled Task path, which needs exactly that host-reflecting
+    # behavior. On a native Windows test run this produces a real,
+    # Windows-flavored path, which this Linux-unit-text assertion was never
+    # written to expect (it assumes a POSIX host, matching how this whole
+    # systemd family is gated by `linux_systemd_user_available()` and thus
+    # only ever meaningfully exercised on Linux/WSL in practice). Skip on
+    # native Windows rather than asserting a POSIX-only rendering contract
+    # the host cannot satisfy.
     if sys.platform == "win32":
         pytest.skip("Linux systemd unit rendering assumes a POSIX host")
     unit = self_update_tasks.render_linux_service_unit(
@@ -1900,7 +1940,16 @@ def test_query_systemd_timer_matches_after_register(
     buses = private_scheduler_manager(tmp_path, "self", "watchdog")
 
     def runner(argv: list[str], **kwargs: Any) -> self_update_types.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        if "show" in argv:
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], self_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        if "is-enabled" in argv:
+            return _fake_command_result(argv, 0, "enabled\n")
+        if "is-active" in argv:
+            return _fake_command_result(argv, 0, "active\n")
+        return _fake_command_result(argv, 0)
 
     registered = self_update_tasks.register_systemd_timer(
         "watchdog",
@@ -1934,7 +1983,16 @@ def test_query_systemd_timer_not_matching_when_unit_content_drifted(
 ) -> None:
     private_scheduler_manager(tmp_path, "self")
     def runner(argv: list[str], **kwargs: Any) -> self_update_types.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        if "show" in argv:
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], self_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        if "is-enabled" in argv:
+            return _fake_command_result(argv, 0, "enabled\n")
+        if "is-active" in argv:
+            return _fake_command_result(argv, 0, "active\n")
+        return _fake_command_result(argv, 0)
 
     self_update_tasks.register_systemd_timer(
         "sweep",
@@ -1965,7 +2023,13 @@ def test_unregister_systemd_timer_removes_units_and_disables(
     calls: list[list[str]] = []
 
     def runner(argv: list[str], **kwargs: Any) -> self_update_types.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        calls.append(list(argv))
+        if argv[2] == "show":
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], self_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        return _fake_command_result(argv, 0)
 
     self_update_tasks.register_systemd_timer(
         "watchdog", runner=runner, resolve_binary=lambda name: f"/usr/bin/{name}", home=tmp_path
@@ -1993,7 +2057,16 @@ def test_reconcile_scheduled_task_registers_on_linux_when_systemd_available(
     )
 
     def runner(argv: list[str], **kwargs: Any) -> self_update_types.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        if "show" in argv:
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], self_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        if "is-enabled" in argv:
+            return _fake_command_result(argv, 0, "enabled\n")
+        if "is-active" in argv:
+            return _fake_command_result(argv, 0, "active\n")
+        return _fake_command_result(argv, 0)
 
     result = self_update.reconcile_scheduled_task(
         "sweep", desired_present=True, runner=runner, home=tmp_path
@@ -2035,7 +2108,18 @@ def test_scheduled_task_status_reports_linux_timer(
     buses = private_scheduler_manager(tmp_path, "self", "watchdog")
 
     def runner(argv: list[str], **kwargs: Any) -> self_update_types.CommandResult:
-        raise AssertionError("Linux scheduler must use the private account bus")
+        if "show" in argv:
+            return _fake_command_result(
+                argv, 0,
+                fixture_unit_properties(argv[3], self_update_tasks._linux_unit_dir(tmp_path)),
+            )
+        if "is-system-running" in argv:
+            return _fake_command_result(argv, 0, "running\n")
+        if "is-enabled" in argv:
+            return _fake_command_result(argv, 0, "enabled\n")
+        if "is-active" in argv:
+            return _fake_command_result(argv, 0, "active\n")
+        return _fake_command_result(argv, 0)
 
     self_update_tasks.register_systemd_timer(
         "watchdog", runner=runner, resolve_binary=lambda name: f"/usr/bin/{name}", home=tmp_path

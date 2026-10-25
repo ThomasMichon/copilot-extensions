@@ -93,6 +93,17 @@ actual original admission CLI and its caller-watch helper, then verifies the
 one-time prepared-view upgrade. It remains under the same item/child bounds;
 missing native prerequisites are failures in the selected hosted lane.
 
+The selected-owner post-tool routing controls hold only the copied sender's
+elapsed clock at zero, isolating real entry/owner/IPC assertions from optional
+budget-exhaustion drops. Both real shells, sockets, bounded waits and all receiver
+and invalidation assertions remain selected. Phase diagnostics use that controlled
+clock; they are not production latency evidence. The separate uninstrumented
+cold-process controls retain the actual production clock, 100 ms shared budget
+and mandatory notification assertions, without warmup or replay.
+The controlled-clock sender cases charge allocation, async connection setup,
+stream acquisition and async write setup to that same budget before either
+wait; exhaustion never starts an additional wait or retries a notification.
+
 The `plugin-activation` target runs the shared activation transaction suite.
 Its `tests/test_preservation_processes.py` packet interrupts real transaction
 holders before/after witness publication and during restoration. Worktrees'
