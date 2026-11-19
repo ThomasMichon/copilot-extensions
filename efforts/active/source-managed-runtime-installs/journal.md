@@ -96,6 +96,8 @@ Staging the same source revisions with the configured package source succeeded;
 the exercised console scripts came from those separate non-editable installs.
 No offline installation, live service validation or rollout is claimed.
 
+- [2026-11-19 - Dispatch native provenance and cold-execution gates](<journal/2026/11.19 dispatch-native-provenance-and-cold-gates.md>)
+
 ## 2026-11-13 - Original application integration merged
 
 [Source and bounded native evidence](<journal/2026/11.13 canonical-application-integration.md>)
