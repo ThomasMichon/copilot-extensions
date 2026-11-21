@@ -24,6 +24,7 @@
         "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_imports.py",
         "tools/test_typecheck_programs.py",
         "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",
@@ -679,7 +680,8 @@
         "plugins/agent-worktrees"
       ],
       "exclude": [
-        "plugins/agent-worktrees/scripts/_runtime_admission"
+        "plugins/agent-worktrees/scripts/_runtime_admission",
+        "plugins/agent-worktrees/scripts/installer_engine.py"
       ],
       "level": "pending",
       "import_roots": [
@@ -941,6 +943,7 @@
         "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_imports.py",
         "tools/test_typecheck_programs.py",
         "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",

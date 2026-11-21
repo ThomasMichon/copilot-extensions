@@ -532,6 +532,7 @@ def _consumer_closure(shell: str, operations: list[tuple[Path, tuple[str, ...]]]
 
 
 def _run(payload: Path, command: list[str], *, timeout: float = 45) -> str:
+    result: subprocess.CompletedProcess[str]
     if os.name == "nt":
         result = subprocess.run(  # noqa: S603 - finite, validated native argument vector
             command, capture_output=True, text=True, timeout=timeout, check=False,
@@ -771,7 +772,7 @@ def inspect_processes(payload: Path, root: Path, shell: str, profile: Profile, *
         raise UninstallRefused("Runtime removal requires native Windows, Linux /proc or Darwin process inspection")
     if not any(row["pid"] == os.getpid() for row in rows):
         raise UninstallRefused("Process inventory did not include its inspector")
-    return rows
+    return cast(list[dict[str, Any]], rows)
 
 
 def refuse_consumers(payload: Path, plugin: str, root: Path, shell: str, profile: Profile, *,
