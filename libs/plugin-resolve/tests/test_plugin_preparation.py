@@ -14,6 +14,7 @@ from typing import Any, BinaryIO, cast
 
 import pytest
 
+from plugin_resolve.plugin_auth import plugin_management_environment
 from plugin_resolve.preparation import prepare
 from plugin_resolve.reflection import build_plan
 from plugin_resolve.registration import _installation_home, atomic_json, register_prepared
@@ -1370,11 +1371,9 @@ def _recorded_native_calls(path: Path) -> list[dict[str, Any]]:
 def test_one_preparation_shares_one_native_cache_per_marketplace_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
     target = tmp_path / "target"
     init_checkout(target)
-    log = tmp_path / "native-calls.jsonl"
-    monkeypatch.setenv("VENUE_CALL_LOG", str(log))
-    command = (sys.executable, str(Path(__file__).parent / "fixtures" / "venue_installer.py"))
     origin = {"source": {"source": "github", "repo": "example/catalog"}}
     request = {"repo": str(target), "plugins": [
         {"source": f"{name}@synthetic", "enable": True, "marketplace": origin}
@@ -1385,11 +1384,381 @@ def test_one_preparation_shares_one_native_cache_per_marketplace_origin(
     calls = _recorded_native_calls(log)
     assert [call["argv"][:3] for call in calls] == [["plugin", "install", "a@synthetic"],
                                                     ["plugin", "install", "b@synthetic"]]
+    # The second plugin reuses the first one's warm clone; equal cache paths alone prove nothing.
+    assert [call["full_clone"] for call in calls] == [True, False]
     caches = {call["cache"] for call in calls}
     assert len(caches) == 1
     cache = Path(caches.pop())
-    assert not cache.is_relative_to(target)
+    # The shared cache lives in the repository's Git directory, never the working tree.
+    assert (target / ".git").resolve() in cache.resolve().parents
+    assert cache.is_dir()
+
+
+def _native_cache_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[tuple[str, ...], Path]:
+    """Wrap the synthetic installer: record whether each call starts from a cold cache
+    (a full clone) and make the fake clone carry the Git identity a real clone has."""
+    fixture = Path(__file__).parent / "fixtures" / "venue_installer.py"
+    wrapper = tmp_path / "counting_installer.py"
+    wrapper.write_text(
+        "import json, os, runpy, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"FIXTURE = {str(fixture)!r}\n"
+        "cache = Path(os.environ['COPILOT_CACHE_HOME'])\n"
+        "clone = cache / 'marketplaces' / 'opaque-clone'\n"
+        "record = {'argv': sys.argv[1:], 'cache': str(cache), 'full_clone': not clone.exists()}\n"
+        "with Path(os.environ['VENUE_CLONE_LOG']).open('a', encoding='utf-8') as stream:\n"
+        "    stream.write(json.dumps(record) + '\\n')\n"
+        "if os.environ.get('VENUE_BLOCK') and os.environ['VENUE_BLOCK'] in ' '.join(sys.argv[1:]):\n"
+        "    Path(os.environ['VENUE_BLOCKED_FLAG']).write_text('blocked')\n"
+        "    for _ in range(600):\n"
+        "        if Path(os.environ['VENUE_RELEASE_FLAG']).exists():\n"
+        "            break\n"
+        "        time.sleep(0.1)\n"
+        "    else:\n"
+        "        raise SystemExit('VENUE_RELEASE_FLAG was never set')\n"
+        "code = 0\n"
+        "try:\n"
+        "    sys.argv[0] = FIXTURE\n"
+        "    runpy.run_path(FIXTURE, run_name='__main__')\n"
+        "except SystemExit as stop:\n"
+        "    code = stop.code or 0\n"
+        "if not code and clone.is_dir():\n"
+        "    def git(*arguments):\n"
+        "        return subprocess.run(\n"
+        "            ['git', '-C', str(clone), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',\n"
+        "             '-c', 'commit.gpgsign=false', *arguments],\n"
+        "            check=True, capture_output=True, text=True).stdout.strip()\n"
+        "    revision = os.environ['VENUE_REMOTE_REVISION']\n"
+        "    if record['full_clone']:\n"
+        "        subprocess.run(['git', 'init', '--quiet', str(clone)], check=True)\n"
+        "        settings = json.loads((Path(os.environ['COPILOT_HOME']) / 'settings.json').read_text())\n"
+        "        origin = next(iter(settings['extraKnownMarketplaces'].values()))['source']\n"
+        "        git('remote', 'add', 'origin', origin.get('url') or 'https://github.com/' + origin['repo'] + '.git')\n"
+        "        git('commit', '--allow-empty', '--quiet', '-m', revision)\n"
+        "    elif sys.argv[1:3] == ['plugin', 'marketplace'] and git('log', '-1', '--format=%s') != revision:\n"
+        "        git('commit', '--allow-empty', '--quiet', '-m', revision)\n"
+        "raise SystemExit(code)\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "native-clones.jsonl"
+    monkeypatch.setenv("VENUE_CLONE_LOG", str(log))
+    monkeypatch.setenv("VENUE_REMOTE_REVISION", "rev-1")
+    return (sys.executable, str(wrapper)), log
+
+
+def _worktrees(first: Path, *others: Path) -> None:
+    """One repository with several linked worktrees: they share one Git common directory."""
+    init_checkout(first)
+
+    def git(*arguments: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(first), *arguments], check=True, timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+    git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "--allow-empty", "--quiet", "-m", "init")
+    for other in others:
+        git("worktree", "add", "--quiet", "--detach", str(other))
+
+
+def test_second_independent_preparation_reuses_the_native_cache_without_a_full_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second = tmp_path / "first", tmp_path / "second"
+    _worktrees(first, second)
+    one = prepare(_remote_request(first), copilot_command=command)
+    two = prepare(_remote_request(second), copilot_command=command)
+    calls = _recorded_native_calls(log)
+    assert [call["argv"][:3] for call in calls] == [
+        ["plugin", "install", "remote@synthetic"],
+        ["plugin", "marketplace", "update"], ["plugin", "install", "remote@synthetic"],
+    ]
+    assert [call["full_clone"] for call in calls] == [True, False, False]
+    assert len({call["cache"] for call in calls}) == 1
+    assert (first / ".git").resolve() in Path(calls[0]["cache"]).resolve().parents
+    assert one["remote@synthetic"] != two["remote@synthetic"]
+
+
+def test_changed_revision_refreshes_the_native_cache_instead_of_recloning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second = tmp_path / "first", tmp_path / "second"
+    _worktrees(first, second)
+    prepare(_remote_request(first), copilot_command=command)
+    monkeypatch.setenv("VENUE_REMOTE_REVISION", "rev-2")
+    prepare(_remote_request(second), copilot_command=command)
+    calls = _recorded_native_calls(log)
+    clone = Path(calls[0]["cache"]) / "marketplaces" / "opaque-clone"
+    subject = subprocess.run(
+        ["git", "-C", str(clone), "log", "-1", "--format=%s"], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert subject == "rev-2"
+    assert [call["full_clone"] for call in calls] == [True, False, False]
+
+
+@pytest.mark.parametrize("damage", ["head", "origin", "marker"])
+def test_unusable_native_cache_is_discarded_with_an_explicit_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, damage: str,
+) -> None:
+    import logging
+
+    from plugin_resolve.preparation import _NATIVE_CACHE_MARKER
+
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second, third = tmp_path / "first", tmp_path / "second", tmp_path / "third"
+    _worktrees(first, second, third)
+    prepare(_remote_request(first), copilot_command=command)
+    cache = Path(_recorded_native_calls(log)[0]["cache"])
+    git = cache / "marketplaces" / "opaque-clone" / ".git"
+    if damage == "head":
+        # A HEAD naming a commit this clone does not have (dangling), not just any text.
+        (git / "HEAD").write_text("0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+    elif damage == "origin":
+        (git / "config").write_text(
+            '[remote "origin"]\n\turl = https://github.com/other/catalog.git\n', encoding="utf-8",
+        )
+    else:
+        (cache.parent / _NATIVE_CACHE_MARKER).unlink()
+    caplog.set_level(logging.WARNING, logger="plugin-resolve")
+    context: dict[str, Any] = {}
+    assert "remote@synthetic" in prepare(
+        _remote_request(second), copilot_command=command, prepared_context=context,
+    )
+    assert [item["status"] for item in context["native_cache"]] == ["native-cache-discarded"]
+    assert "native-cache-discarded" in caplog.text
+    calls = _recorded_native_calls(log)[1:]
+    assert [(call["argv"][:2], call["full_clone"]) for call in calls] == [(["plugin", "install"], True)]
+    caplog.clear()
+    context = {}
+    assert "remote@synthetic" in prepare(
+        _remote_request(third), copilot_command=command, prepared_context=context,
+    )
+    assert [item["status"] for item in context["native_cache"]] == ["native-cache-reused"]
+    assert "native-cache" not in caplog.text
+    assert [call["full_clone"] for call in _recorded_native_calls(log)[2:]] == [False, False]
+
+
+def test_native_cache_failures_stay_observable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from plugin_resolve.preparation import _NATIVE_CACHE_MARKER
+
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second, third, fourth = (tmp_path / name for name in ("first", "second", "third", "fourth"))
+    _worktrees(first, second, third, fourth)
+    monkeypatch.setenv("VENUE_FAIL_INSTALL", "1")
+    with pytest.raises(RuntimeError, match="Required plugin installation failed"):
+        prepare(_remote_request(first), copilot_command=command)
+    cache = Path(_recorded_native_calls(log)[0]["cache"])
+    assert not cache.exists(), "an incomplete clone must not persist for later preparations"
+    monkeypatch.delenv("VENUE_FAIL_INSTALL")
+    prepare(_remote_request(second), copilot_command=command)
+    assert [call["full_clone"] for call in _recorded_native_calls(log)] == [True, True]
+    monkeypatch.setenv("VENUE_FAIL_REFRESH", "1")
+    with pytest.raises(RuntimeError, match="Required marketplace refresh failed"):
+        prepare(_remote_request(third), copilot_command=command)
+    # A failed refresh never falls back to stale content and does not leave a cache that
+    # every later preparation would reuse; the error still propagated above.
     assert not cache.exists()
+    assert not (cache.parent / _NATIVE_CACHE_MARKER).exists()
+    monkeypatch.delenv("VENUE_FAIL_REFRESH")
+    prepare(_remote_request(fourth), copilot_command=command)
+    assert _recorded_native_calls(log)[-1]["full_clone"] is True
+
+
+def test_new_plugin_of_a_reused_marketplace_refreshes_before_its_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first = tmp_path / "first"
+    _worktrees(first)
+    origin = {"source": {"source": "github", "repo": "example/catalog"}}
+
+    def request(*names: str) -> dict[str, Any]:
+        return {"repo": str(first), "plugins": [
+            {"source": f"{name}@synthetic", "enable": True, "marketplace": origin} for name in names
+        ]}
+
+    prepare(request("a"), copilot_command=command)
+    _expect_installer_settings(monkeypatch, first)
+    # "a" is receipt-reusable and runs no native command; "b" is new and must not install
+    # from a stale cache.
+    prepare(request("a", "b"), copilot_command=command)
+    calls = _recorded_native_calls(log)[1:]
+    assert [call["argv"][:3] for call in calls] == [
+        ["plugin", "marketplace", "update"], ["plugin", "install", "b@synthetic"],
+    ]
+    assert [call["full_clone"] for call in calls] == [False, False]
+
+
+def test_cache_lock_is_held_per_marketplace_not_for_the_whole_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second = tmp_path / "first", tmp_path / "second"
+    _worktrees(first, second)
+    blocked, release = tmp_path / "blocked.flag", tmp_path / "release.flag"
+    monkeypatch.setenv("VENUE_BLOCK", "@beta")
+    monkeypatch.setenv("VENUE_BLOCKED_FLAG", str(blocked))
+    monkeypatch.setenv("VENUE_RELEASE_FLAG", str(release))
+
+    def request(target: Path, *plugins: tuple[str, str]) -> dict[str, Any]:
+        return {"repo": str(target), "plugins": [{
+            "source": f"{name}@{market}", "enable": True,
+            "marketplace": {"source": {"source": "github", "repo": f"example/{market}"}},
+        } for market, name in plugins]}
+
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            prepare(request(first, ("alpha", "a"), ("beta", "b")), copilot_command=command)
+        except BaseException as error:  # reported by the main thread below
+            outcome["error"] = error
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 120
+        while not blocked.exists():
+            assert worker.is_alive() and time.monotonic() < deadline, outcome
+            time.sleep(0.1)
+        # Preparation 1 is inside marketplace "beta"; "alpha" is complete and unlocked.
+        prepare(request(second, ("alpha", "a")), copilot_command=command)
+    finally:
+        release.write_text("go", encoding="utf-8")
+        worker.join(120)
+    assert not worker.is_alive(), "preparation 1 never finished"
+    assert "error" not in outcome, outcome.get("error")
+    calls = _recorded_native_calls(log)
+    assert [call["argv"][:3] for call in calls] == [
+        ["plugin", "install", "a@alpha"], ["plugin", "install", "b@beta"],
+        ["plugin", "marketplace", "update"], ["plugin", "install", "a@alpha"],
+    ]
+    assert [call["full_clone"] for call in calls] == [True, True, False, False]
+
+
+def test_marker_write_failure_degrades_the_cache_but_keeps_the_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import plugin_resolve.preparation as preparation
+
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second = tmp_path / "first", tmp_path / "second"
+    _worktrees(first, second)
+    real = atomic_json
+
+    def flaky(path: Path, value: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path).name == preparation._NATIVE_CACHE_MARKER:
+            raise OSError("synthetic marker failure")
+        return real(path, value, *args, **kwargs)
+
+    monkeypatch.setattr(preparation, "atomic_json", flaky)
+    context: dict[str, Any] = {}
+    assert "remote@synthetic" in prepare(
+        _remote_request(first), copilot_command=command, prepared_context=context,
+    )
+    assert [item["status"] for item in context["native_cache"]] == ["native-cache-unverified"]
+    cache = Path(_recorded_native_calls(log)[0]["cache"])
+    assert not (cache.parent / preparation._NATIVE_CACHE_MARKER).exists()
+    monkeypatch.setattr(preparation, "atomic_json", real)
+    context = {}
+    prepare(_remote_request(second), copilot_command=command, prepared_context=context)
+    # The unverified cache is never trusted: it is discarded and cloned afresh.
+    assert [item["status"] for item in context["native_cache"]] == ["native-cache-discarded"]
+    assert [call["full_clone"] for call in _recorded_native_calls(log)] == [True, True]
+
+
+def test_unusable_cache_location_falls_back_to_a_temporary_cache_with_an_explicit_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first = tmp_path / "first"
+    _worktrees(first)
+    (first / ".git" / "copilot-venue-native-cache").write_text("not a directory", encoding="utf-8")
+    context: dict[str, Any] = {}
+    assert "remote@synthetic" in prepare(
+        _remote_request(first), copilot_command=command, prepared_context=context,
+    )
+    assert [item["status"] for item in context["native_cache"]] == ["native-cache-unavailable"]
+    cache = Path(_recorded_native_calls(log)[0]["cache"])
+    assert (first / ".git").resolve() not in cache.resolve().parents
+
+
+def test_credential_failure_never_touches_the_warm_shared_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import plugin_resolve.preparation as preparation
+
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second, third = tmp_path / "first", tmp_path / "second", tmp_path / "third"
+    _worktrees(first, second, third)
+    prepare(_remote_request(first), copilot_command=command)
+    cache = Path(_recorded_native_calls(log)[0]["cache"])
+    real = plugin_management_environment
+
+    def refused(*_: Any) -> Any:
+        raise RuntimeError("synthetic credential failure")
+
+    monkeypatch.setattr(preparation, "plugin_management_environment", refused)
+    with pytest.raises(RuntimeError, match="synthetic credential failure"):
+        prepare(_remote_request(second), copilot_command=command)
+    assert len(_recorded_native_calls(log)) == 1, "no native command may start"
+    assert (cache / "marketplaces" / "opaque-clone").is_dir()
+    monkeypatch.setattr(preparation, "plugin_management_environment", real)
+    prepare(_remote_request(third), copilot_command=command)
+    assert [call["full_clone"] for call in _recorded_native_calls(log)[1:]] == [False, False]
+
+
+@pytest.mark.parametrize("pin", [{"ref": "release"}, {"sha": "0123456789abcdef0123456789abcdef01234567"}])
+def test_pinned_marketplace_origins_keep_a_private_per_preparation_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: dict[str, str],
+) -> None:
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first = tmp_path / "first"
+    _worktrees(first)
+    origin = {"source": {"source": "github", "repo": "example/catalog", **pin}}
+    request = {"repo": str(first), "plugins": [
+        {"source": f"{name}@synthetic", "enable": True, "marketplace": origin} for name in ("a", "b")
+    ]}
+    context: dict[str, Any] = {}
+    prepare(request, copilot_command=command, prepared_context=context)
+    calls = _recorded_native_calls(log)
+    assert [call["full_clone"] for call in calls] == [True, False]
+    cache = Path(calls[0]["cache"])
+    assert not cache.exists(), "a pinned origin's cache is deleted with its preparation"
+    assert (first / ".git").resolve() not in cache.resolve().parents
+    assert "native_cache" not in context
+    assert not (first / ".git" / "copilot-venue-native-cache").exists()
+
+
+def test_ambiguous_shared_cache_is_invalidated_for_later_preparations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    command, log = _native_cache_installer(tmp_path, monkeypatch)
+    first, second, third = tmp_path / "first", tmp_path / "second", tmp_path / "third"
+    _worktrees(first, second, third)
+    prepare(_remote_request(first), copilot_command=command)
+    cache = Path(_recorded_native_calls(log)[0]["cache"])
+    clone = cache / "marketplaces" / "opaque-clone"
+    # A marked cache that also holds an older clone of the same origin (both valid, both
+    # carrying the selected plugin) passes identity validation but is ambiguous.
+    shutil.copytree(clone, clone.parent / "older-clone")
+    with pytest.raises(ValueError, match="missing or ambiguous"):
+        prepare(_remote_request(second), copilot_command=command)
+    assert not cache.exists(), "the ambiguous shared cache must not be left to later preparations"
+    prepare(_remote_request(third), copilot_command=command)
+    assert [(call["argv"][:2], call["full_clone"]) for call in _recorded_native_calls(log)[1:]] == [
+        (["plugin", "marketplace"], False), (["plugin", "install"], False), (["plugin", "install"], True),
+    ]
 
 
 def _legacy_native_cache(home: Path) -> None:
