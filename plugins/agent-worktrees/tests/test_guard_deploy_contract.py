@@ -55,18 +55,28 @@ def test_py_hooks_are_nonempty_and_exist() -> None:
         assert (_SCRIPTS / g).is_file(), f"hooks.json wires {g} but scripts/{g} is missing"
 
 
-def test_python_hook_runners_recover_from_invalid_windows_cwd() -> None:
+@pytest.mark.parametrize("event", _PY_HOOK_EVENTS)
+def test_native_tool_hook_runners_recover_from_invalid_windows_cwd(event: str) -> None:
     data = json.loads(_HOOKS.read_text("utf-8"))
-    for event in _PY_HOOK_EVENTS:
-        hooks = data["hooks"][event]
-        assert len(hooks) == 1
-        command = hooks[0]["powershell"]
-        if event == "preToolUse":
-            assert "pre-tool-hook.ps1" in command
-            command += (_SCRIPTS / "pre-tool-hook.ps1").read_text("utf-8")
-        assert "Set-Location -LiteralPath $env:USERPROFILE" in command
-        assert "[IO.Path]::GetPathRoot(" in command
-        assert "[IO.Directory]::SetCurrentDirectory((Get-Location).Path)" in command
+    hooks = data["hooks"][event]
+    assert len(hooks) == 1
+    command = hooks[0]["powershell"]
+    if event == "preToolUse":
+        assert "pre-tool-hook.ps1" in command
+        command = (_SCRIPTS / "pre-tool-hook.ps1").read_text("utf-8")
+    command = " ".join(command.split())
+    path_api = "$ExecutionContext.SessionState.Path"
+    current = f"{path_api}.CurrentLocation.Path"
+    assert "Set-Location" not in command and "Get-Location" not in command
+    assert "[IO.Directory]::Exists($env:USERPROFILE)" in command
+    for path in ("$env:USERPROFILE", "$root"):
+        assert re.search(
+            rf"{re.escape(path_api)}\.SetLocation\(\s*"
+            rf"\[System\.Management\.Automation\.WildcardPattern\]::Escape\({re.escape(path)}\)\)",
+            command,
+        )
+    assert f"$root = [IO.Path]::GetPathRoot({current})" in command
+    assert f"[IO.Directory]::SetCurrentDirectory({current})" in command
 
 
 def test_all_installers_deploy_every_py_hook() -> None:
