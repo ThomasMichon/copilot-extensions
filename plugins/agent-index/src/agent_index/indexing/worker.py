@@ -229,6 +229,10 @@ def run_worker(
         if task.change_hints is not None:
             kwargs["change_hints"] = task.change_hints
         with source_writer(config.data_dir, wait=True, cancel_check=cb.check_cancelled):
+            if indexer is None:
+                from agent_index.sources.providers import discover_and_register_providers
+
+                discover_and_register_providers()
             result = run_reindex(**kwargs)
         if isinstance(result, dict):
             store.set_result_stats(task_id, result)

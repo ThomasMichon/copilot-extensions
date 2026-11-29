@@ -1,0 +1,9 @@
+{
+  "comment": "Discover external source providers in admitted default indexing workers without changing custom or point execution.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}
