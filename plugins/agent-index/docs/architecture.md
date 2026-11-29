@@ -432,7 +432,10 @@ nor additional metadata probes; direct non-negotiated calls retain the legacy
 baseline. Old callers can ignore the additive echo and metadata; new callers
 handle supported rollback without guessing new syntax. Optional
 [external hint consumption](external-provider-hints.md) negotiates its own
-flat/page capabilities on this same boundary. These providers must retain the baseline
+flat/page capabilities on this same boundary. Optional
+[external work observations](external-provider-work.md) retain separate
+diagnostic availability and never change acquisition admission.
+These providers must retain the baseline
 through the consumer-upgrade and provider-rollback window; retirement requires
 a separate contract revision.
 
@@ -1462,7 +1465,9 @@ It must return a complete validated `SourceDelta` and preserve `last_commit`
 exactly, including `None`: targeted events do not prove coverage of intervening
 poll changes. An unchanged or changed polling cursor is not inferred from event
 IDs. Existing unadvertised workers still park hinted tasks after rollback.
-External CLI providers do not yet support hinted acquisition.
+External CLI providers can opt into the separately negotiated
+[flat/hinted-page contract](external-provider-hints.md); missing support still
+refuses required hint intent rather than downgrading it.
 
 For bounded in-process work, a connector can instead expose
 `discover_hints_page(hints, last_commit, cursor, *, cancel_check=None)`.
