@@ -2,7 +2,7 @@
 
 Parent: [Incremental Indexing Delta Pipeline](README.md#plan).
 Claim: [#15037](https://github.com/ThomasMichon/copilot-extensions/issues/15037).
-Status: proposed; implementation follows review.
+Status: reviewed proposal; implementation and qualification remain open.
 
 ## Purpose and ownership
 
@@ -140,7 +140,7 @@ authoritative; no deployment or retirement prerequisite is added to them.
 
 ## Plan and acceptance
 
-- [ ] Review the strict form, positive-selection rule and selected-runtime
+- [x] Review the strict form, positive-selection rule and selected-runtime
       contract before implementation.
 - [ ] Implement core/worker enforcement and conditional host composition;
       preserve old source declarations, identities and ordinary dispatch.

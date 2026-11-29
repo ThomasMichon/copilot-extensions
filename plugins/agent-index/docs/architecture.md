@@ -89,6 +89,11 @@ An unavailable non-built-in source retains the ordinary source/task failure
 status and cannot authorize deletion. Legacy source names do not express an
 external-only selection or override the existing collision winner.
 
+[Explicit provider source selection](external-provider-selection.md) requires
+a manifest-backed factory before stores or connector construction, including
+hinted acquisition. Its actual-callable support is separate from standalone
+host admission; legacy source forms and hashes retain their meaning.
+
 The shared engine exposes additive, round-local
 [work counts](work-counts.md) for measured acquisition, chunk/checkpoint,
 embedding, primary row-upsert and maintenance work. Unmeasured provider work

@@ -273,6 +273,9 @@ def run_worker(
         return 1
 
 
+setattr(run_worker, "external_provider_source_versions", (1,))
+
+
 def _run_point_executor(
     task: TaskRecord, store: TaskStore, config: IndexConfig,
     executor: Callable[[TaskRecord], object],

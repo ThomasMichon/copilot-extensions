@@ -36,11 +36,14 @@ import numpy as np
 from agent_index.__main__ import main
 from agent_index.indexing import embedding_runtime
 from agent_index.indexing import worker
+from agent_index.indexing import engine
 from agent_index.indexing.embedding_runtime import EmbeddingRuntime
+from agent_index.indexing.provider_sources import require_execution
 from agent_index.sources import registered_source_prefixes
 
 assert "fixture" not in registered_source_prefixes()
 assert hashlib.sha256(Path(worker.__file__).read_bytes()).hexdigest() == sys.argv[2]
+require_execution(engine.run_reindex, worker.run_worker)
 
 def refuse_network(*args, **kwargs):
     raise AssertionError("real network is forbidden in the worker fixture")
@@ -67,8 +70,11 @@ raise SystemExit(main(["index-worker", "--task", sys.argv[1]]))
 """
 
 
-def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Receiver, TaskStore]:
-    inline = {"corpus": {"sources": [{"name": SOURCE, "type": "fixture"}]}}
+def _fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_type: str = "fixture",
+    *, source: str = SOURCE,
+) -> tuple[Receiver, TaskStore]:
+    inline = {"corpus": {"sources": [{"name": source, "type": source_type}]}}
     for key, value in {
         "AGENT_INDEX_HOME": str(tmp_path / "home"),
         "AGENT_INDEX_DATA_DIR": str(tmp_path / "data"),
@@ -87,7 +93,7 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Receiver,
     receiver = Receiver(tmp_path, new=False)
     receiver.config["snapshot_entries"] = [
         {
-            "source": SOURCE,
+            "source": source,
             "path": "provided.py",
             "content": CONTENT,
             "language": "python",
@@ -108,8 +114,10 @@ def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Receiver,
     return receiver, TaskStore(tmp_path / "data" / "tasks.db")
 
 
-def _run(store: TaskStore, tmp_path: Path) -> tuple[subprocess.CompletedProcess[str], str]:
-    task = store.enqueue(source=SOURCE)
+def _run(
+    store: TaskStore, tmp_path: Path, *, source: str = SOURCE,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    task = store.enqueue(source=source)
     claimed = store.dequeue_next()
     assert claimed is not None and claimed.id == task.id
     result = subprocess.run(
@@ -131,11 +139,13 @@ def _run(store: TaskStore, tmp_path: Path) -> tuple[subprocess.CompletedProcess[
     return result, task.id
 
 
+@pytest.mark.parametrize("source_type", ["fixture", "provider"])
 def test_fresh_cli_default_worker_discovers_provider_and_reuses_unchanged_content(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    source_type: str,
 ) -> None:
-    receiver, tasks = _fixture(tmp_path, monkeypatch)
+    receiver, tasks = _fixture(tmp_path, monkeypatch, source_type)
     (tmp_path / "providers.d" / "collision.json").write_text(
         json.dumps(
             {
@@ -175,12 +185,14 @@ def test_fresh_cli_default_worker_discovers_provider_and_reuses_unchanged_conten
 
 
 @pytest.mark.parametrize("manifest", ["missing", "invalid"])
+@pytest.mark.parametrize("source_type", ["fixture", "provider"])
 def test_unavailable_external_manifest_is_not_empty_success(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     manifest: str,
+    source_type: str,
 ) -> None:
-    receiver, tasks = _fixture(tmp_path, monkeypatch)
+    receiver, tasks = _fixture(tmp_path, monkeypatch, source_type)
     seeded, task_id = _run(tasks, tmp_path)
     assert seeded.returncode == 0, seeded.stderr
     seeded_task = tasks.get_task(task_id)
@@ -197,12 +209,121 @@ def test_unavailable_external_manifest_is_not_empty_success(
         encoding="utf-8",
     )
     result, task_id = _run(tasks, tmp_path)
-    assert result.returncode == 0, result.stderr
     task = tasks.get_task(task_id)
-    assert task is not None and task.status == TaskStatus.PARTIAL
-    assert task.result_stats is not None
-    assert task.result_stats["sources_failed"][0]["source"] == SOURCE
-    assert "Unknown source" in task.result_stats["sources_failed"][0]["error"]
+    assert task is not None
+    if source_type == "provider":
+        assert result.returncode == 1, result.stderr
+        assert task.status == TaskStatus.FAILED
+        assert task.error is not None and "External provider required" in task.error
+    else:
+        assert result.returncode == 0, result.stderr
+        assert task.status == TaskStatus.PARTIAL
+        assert task.result_stats is not None
+        assert task.result_stats["sources_failed"][0]["source"] == SOURCE
+        assert "Unknown source" in task.result_stats["sources_failed"][0]["error"]
     assert len(receiver.calls()) == calls
     assert '"embedded":' not in result.stdout
     assert (store.projection_snapshot(), config.state_file.read_bytes()) == before
+
+
+def test_selected_collision_refuses_before_builtin_or_store_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = "git:external-only"
+    receiver, tasks = _fixture(tmp_path, monkeypatch, "provider", source=source)
+    (tmp_path / "providers.d" / "fixture.json").write_text(
+        json.dumps({
+            "source_name": "git", "command": [sys.executable, str(receiver.script)],
+        }),
+        encoding="utf-8",
+    )
+    config = IndexConfig()
+    assert not config.lance_dir.exists() and not config.state_file.exists()
+    result, task_id = _run(tasks, tmp_path, source=source)
+    assert result.returncode == 1, result.stderr
+    task = tasks.get_task(task_id)
+    assert task is not None and task.status == TaskStatus.FAILED
+    assert task.error is not None and "External provider required" in task.error
+    assert "prefix-collision" in result.stderr
+    assert receiver.calls() == []
+    assert '"embedded":' not in result.stdout
+    assert not config.lance_dir.exists() and not config.state_file.exists()
+
+
+def test_typed_hint_selection_requires_the_same_manifest_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_provider_hints import claim, hint_receiver
+
+    from agent_index import sources
+    from agent_index.indexing.engine import SourceSpec, _connector_kwargs
+    from agent_index.indexing.hinted_crawl import prepare_hint_connector
+    from agent_index.sources.base import SourceConnector
+    from agent_index.sources.providers import discover_and_register_providers
+
+    receiver = hint_receiver(tmp_path)
+    receiver.save()
+    directory = tmp_path / "providers.d"
+    directory.mkdir()
+    (directory / "forge.json").write_text(
+        json.dumps({
+            "source_name": "forge", "command": [sys.executable, str(receiver.script)],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sources, "_CONNECTORS", dict(sources._CONNECTORS))
+    discover_and_register_providers(directory)
+    configured = [SourceSpec(name="forge", type="provider")]
+    selected = prepare_hint_connector("forge", False, claim(), configured, _connector_kwargs)
+    assert selected.source_name == claim().canonical_family
+    calls = receiver.calls()
+    assert calls == [["content-current-commit", "--source", "forge"]]
+
+    def refuse_builtin(**_kwargs: object) -> SourceConnector:
+        pytest.fail("hint selection constructed a non-provider connector")
+
+    monkeypatch.setitem(sources._CONNECTORS, "forge", refuse_builtin)
+    with pytest.raises(ValueError, match="External provider required"):
+        prepare_hint_connector("forge", False, claim(), configured, _connector_kwargs)
+    assert receiver.calls() == calls
+
+
+def test_project_provider_does_not_inherit_checkout_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index import config as runtime
+    from agent_index.indexing.engine import SourceSpec, configured_source_specs, source_scope_hash
+
+    receiver, tasks = _fixture(tmp_path, monkeypatch, "provider")
+    project = tmp_path / "project"
+    declaration = project / ".agent-index" / "config.yaml"
+    declaration.parent.mkdir(parents=True)
+    declaration.write_text(
+        json.dumps({"corpus": {"sources": [
+            {"name": SOURCE, "type": "provider"}, {"name": "git:local", "type": "git"},
+        ]}}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("AGENT_INDEX_SOURCE_MODE")
+    monkeypatch.delenv("AGENT_INDEX_CONFIG_DATA_B64")
+    monkeypatch.setenv("AGENT_INDEX_REPO", str(project))
+    monkeypatch.setenv("AGENT_INDEX_EFFECTIVE_CONFIG", str(declaration))
+    monkeypatch.setenv("AGENT_INDEX_CONFIG", str(tmp_path / "absent-machine.yaml"))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "worktrees"))
+    contributed = runtime.read_corpus_sources()
+    assert contributed[0]["_repo_path"] == str(project)
+    projected = {spec.name: spec for spec in configured_source_specs()}
+    assert projected[SOURCE].repo_path is None
+    assert source_scope_hash(projected["git:local"]) == source_scope_hash(
+        SourceSpec(name="git:local", type="git", repo_path=str(project)),
+    )
+
+    result, task_id = _run(tasks, tmp_path)
+    assert result.returncode == 0, result.stderr
+    task = tasks.get_task(task_id)
+    assert task is not None and task.status == TaskStatus.COMPLETE
+    config = IndexConfig()
+    document = initialize_source_store(config).get_document(SOURCE, "provided.py")
+    assert document is not None and document.content == CONTENT.rstrip()
+    assert IndexState.load(config.state_file).sources[SOURCE].last_commit == "metadata-tip"
+    assert receiver.calls()
