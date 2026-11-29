@@ -496,3 +496,41 @@ def test_close_during_identity_probe_reaps_the_registered_child(
         release.set()
     assert authority.wait_for_fetch(10.0)
     assert authority._child is None and authority.current() is None
+
+
+def test_close_during_timeout_cleanup_waits_for_it_without_resignaling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import control_authority
+
+    real_settle = control_authority._settle_tree
+    settling = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def gated_settle(child: subprocess.Popen[str], token: str | None, grace: float) -> None:
+        calls.append(threading.current_thread().name)
+        settling.set()
+        release.wait(30)  # timeout cleanup still in progress (e.g. a slow probe)
+        real_settle(child, token, grace)
+
+    monkeypatch.setattr(control_authority, "FETCH_TIMEOUT", 0.3)
+    monkeypatch.setattr(control_authority, "_settle_tree", gated_settle)
+    authority = ControlAuthority(command=_SLOW_COMMAND)
+    assert authority.current() is None
+    child = _wait_for_child(authority)
+    assert settling.wait(10)  # the fetch thread claimed cleanup on timeout
+    closer = threading.Thread(target=authority.close, kwargs={"timeout": 0.5})
+    try:
+        closer.start()
+        closer.join(1.0)
+        assert closer.is_alive()  # close() waits for the owner's cleanup
+        assert child.poll() is None and authority._child is child
+    finally:
+        release.set()
+    started = time.monotonic()
+    closer.join(20)
+    assert not closer.is_alive() and time.monotonic() - started < 10.0
+    assert child.poll() is not None  # reaped before close() returned
+    assert calls == ["control-authority-fetch"]  # signaled once, by its owner
+    assert authority._child is None and authority.wait_for_fetch(5.0)

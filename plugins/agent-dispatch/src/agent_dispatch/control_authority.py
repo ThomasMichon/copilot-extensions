@@ -24,6 +24,9 @@ DEFAULT_INITIAL_BACKOFF = 5.0
 DEFAULT_MAX_BACKOFF = 60.0
 
 DEFAULT_CLOSE_TIMEOUT = 2.0
+#: Extra time close() waits for cleanup another path owns: its identity
+#: re-check (a ``ps`` probe can take seconds) plus terminate/kill escalation.
+SETTLE_WAIT_MARGIN = 15.0
 FETCH_TIMEOUT = 30.0
 MAX_FETCH_OUTPUT = 64 * 1024
 
@@ -69,6 +72,8 @@ class ControlAuthority:
         self._child_lock = threading.Lock()
         self._child: subprocess.Popen[str] | None = None
         self._child_token: str | None = None
+        self._owner: str | None = None
+        self._settled: threading.Event | None = None
         self._closed = False
 
     @classmethod
@@ -160,23 +165,28 @@ class ControlAuthority:
     def close(self, timeout: float = DEFAULT_CLOSE_TIMEOUT) -> None:
         """Stop fetching and settle an in-flight fetch (application shutdown).
 
-        No new fetch starts afterwards. The owned fetch child, if still
-        running, is terminated (then killed) and reaped, and the fetch thread
-        is joined within a short bound, so a shutdown or cutover never leaves
-        a credential command running unowned. A cached value stays readable.
+        No new fetch starts afterwards. A running fetch child is terminated
+        (then killed) with its whole process tree and reaped before this
+        returns -- by this call, or, when the fetch thread already owns its
+        timeout cleanup, by waiting (bounded) for that cleanup to finish -- so
+        a shutdown or cutover never leaves a credential command running
+        unowned. A cached value stays readable.
         """
         if self._command is None:
             return
         with self._child_lock:
             self._closed = True
-            # Take custody so the fetch thread never settles this child again.
-            child, token = self._child, self._child_token
-            self._child, self._child_token = None, None
-        if child is not None:
-            # A child still in its identity probe has no token yet, but it is
-            # our registered, never-waited Popen: its PID (and process group)
-            # cannot have been reused, so unfenced termination is safe.
-            _settle_tree(child, token, timeout)
+            child, token, settled = self._child, self._child_token, self._settled
+            claimed = child is not None and self._owner is None
+            if claimed:
+                self._owner = "close"
+        if child is not None and settled is not None:
+            if claimed:
+                self._settle_owned(child, token, timeout)
+            else:
+                # Another path already owns this child's cleanup; never signal
+                # it twice, but do not return before that cleanup finishes.
+                settled.wait(timeout + SETTLE_WAIT_MARGIN)
         self.wait_for_fetch(timeout)
 
     def _owned_fetch(self, command: str) -> tuple[str | None, str | None]:
@@ -187,6 +197,11 @@ class ControlAuthority:
         threads, so neither a hung command nor a descendant that inherited its
         stdout can hold this fetch past :data:`FETCH_TIMEOUT`: on timeout or
         :meth:`close` the whole tree is settled, never just the wrapper.
+
+        Custody: the child is registered from spawn until it is reaped and its
+        tree settled. Exactly one path -- this thread or :meth:`close`, first
+        to claim -- signals it; the registration (and ``settled``) is released
+        only after that cleanup completes.
         """
         import shlex
 
@@ -212,35 +227,61 @@ class ControlAuthority:
             except (OSError, subprocess.SubprocessError) as exc:
                 return None, f"could not run ({type(exc).__name__})"
             self._child, self._child_token = child, None
-        token = _birth_token(child)
+            self._owner, self._settled = None, threading.Event()
+        completed = False
         try:
+            token = _birth_token(child)
             if not self._attach_token(child, token):
                 return None, "closed"
             captured = _read_bounded(child, FETCH_TIMEOUT, MAX_FETCH_OUTPUT)
-            if not isinstance(captured, tuple):
-                if self._release_child(child):
-                    _settle_tree(child, token, DEFAULT_CLOSE_TIMEOUT)
-                return None, "timed out" if captured is None else "produced too much output"
-            return token_from_output(child.returncode, captured[0])
+            if isinstance(captured, tuple):
+                completed = True  # exited, reaped, and its pipes reached EOF
+                return token_from_output(child.returncode, captured[0])
+            return None, "timed out" if captured is None else "produced too much output"
         finally:
-            self._release_child(child)
+            # Unless close() already claimed it: a completed child is released;
+            # on timeout, overflow or any error its whole tree (including a
+            # descendant still holding its pipes) is settled before release.
+            if self._claim(child):
+                if completed:
+                    self._release(child)
+                else:
+                    self._settle_owned(child, self._child_token, DEFAULT_CLOSE_TIMEOUT)
 
-    def _release_child(self, child: subprocess.Popen[str]) -> bool:
-        """Drop ``child`` from custody; ``False`` when close() already took it."""
+    def _claim(self, child: subprocess.Popen[str]) -> bool:
+        """Take cleanup ownership of ``child``; ``False`` if another path has it."""
         with self._child_lock:
-            if self._child is not child:
+            if self._child is not child or self._owner is not None:
                 return False
-            self._child, self._child_token = None, None
+            self._owner = "fetch"
             return True
 
-    def _attach_token(self, child: subprocess.Popen[str], token: str | None) -> bool:
-        """Record ``child``'s identity; ``False`` once :meth:`close` took custody.
+    def _settle_owned(
+        self, child: subprocess.Popen[str], token: str | None, grace: float,
+    ) -> None:
+        """Settle a claimed child's tree, then release its registration."""
+        try:
+            # ``token`` fences signals against PID reuse. A child claimed during
+            # its identity probe has none yet, but is our own never-waited Popen,
+            # so its PID/PGID cannot have been reused.
+            _settle_tree(child, token, grace)
+        finally:
+            self._release(child)
 
-        close() already settled the child in that case, so this thread must not
-        signal it again (its PID may be reaped and reused by then).
-        """
+    def _release(self, child: subprocess.Popen[str]) -> None:
         with self._child_lock:
             if self._child is not child:
+                return
+            settled = self._settled
+            self._child, self._child_token = None, None
+            self._owner, self._settled = None, None
+        if settled is not None:
+            settled.set()
+
+    def _attach_token(self, child: subprocess.Popen[str], token: str | None) -> bool:
+        """Record ``child``'s identity; ``False`` once :meth:`close` claimed it."""
+        with self._child_lock:
+            if self._child is not child or self._owner is not None:
                 return False
             self._child_token = token
             return True
