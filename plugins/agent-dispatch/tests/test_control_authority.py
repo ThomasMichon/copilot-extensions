@@ -434,3 +434,35 @@ def test_fetch_timeout_settles_a_pipe_inheriting_descendant(
     assert authority.peek() is None and authority._failing
     assert _wait_for(lambda: _pid_gone(grandchild), timeout=5.0)
     assert authority._child is None
+
+
+def test_cleanup_never_signals_a_process_that_reused_the_fetch_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import companion
+
+    authority = ControlAuthority(command=_SLOW_COMMAND)
+    assert authority.current() is None
+    child = _wait_for_child(authority)
+    birth = authority._child_token
+    assert birth is not None and birth == companion.process_start_token(child.pid)
+    signals: list[tuple[Any, ...]] = []
+
+    def record(*args: Any, **kwargs: Any) -> None:
+        signals.append(args)
+
+    # The original child is "gone" and its PID now belongs to a replacement
+    # with a different start identity: cleanup must not signal it.
+    with monkeypatch.context() as patched:
+        patched.setattr(companion, "process_start_token", lambda pid: f"replacement-{birth}")
+        patched.setattr("agent_dispatch.procutil.os.killpg", record, raising=False)
+        patched.setattr("agent_dispatch.procutil.os.kill", record)
+        patched.setattr("agent_dispatch.procutil.subprocess.run", record)
+        patched.setattr(child, "terminate", lambda: record("terminate"))
+        patched.setattr(child, "kill", lambda: record("kill"))
+        authority.close(timeout=0.2)
+    assert signals == []
+    assert child.poll() is None  # the "replacement" was left alone
+    child.kill()
+    child.wait(5)
+    assert authority.wait_for_fetch(10.0)

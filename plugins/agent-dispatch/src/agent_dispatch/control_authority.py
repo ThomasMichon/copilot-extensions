@@ -68,6 +68,7 @@ class ControlAuthority:
         self._fetcher: threading.Thread | None = None
         self._child_lock = threading.Lock()
         self._child: subprocess.Popen[str] | None = None
+        self._child_token: str | None = None
         self._closed = False
 
     @classmethod
@@ -168,9 +169,9 @@ class ControlAuthority:
             return
         with self._child_lock:
             self._closed = True
-            child = self._child
+            child, token = self._child, self._child_token
         if child is not None:
-            _settle_tree(child, timeout)
+            _settle_tree(child, token, timeout)
         self.wait_for_fetch(timeout)
 
     def _owned_fetch(self, command: str) -> tuple[str | None, str | None]:
@@ -200,26 +201,27 @@ class ControlAuthority:
             )
         except (OSError, subprocess.SubprocessError) as exc:
             return None, f"could not run ({type(exc).__name__})"
+        token = _birth_token(child)
         try:
-            if not self._adopt_child(child):
+            if not self._adopt_child(child, token):
                 return None, "closed"
             captured = _read_bounded(child, FETCH_TIMEOUT, MAX_FETCH_OUTPUT)
             if not isinstance(captured, tuple):
-                _settle_tree(child, DEFAULT_CLOSE_TIMEOUT)
+                _settle_tree(child, token, DEFAULT_CLOSE_TIMEOUT)
                 return None, "timed out" if captured is None else "produced too much output"
             return token_from_output(child.returncode, captured[0])
         finally:
             with self._child_lock:
                 if self._child is child:
-                    self._child = None
+                    self._child, self._child_token = None, None
 
-    def _adopt_child(self, child: subprocess.Popen[str]) -> bool:
+    def _adopt_child(self, child: subprocess.Popen[str], token: str | None) -> bool:
         with self._child_lock:
             closed = self._closed
             if not closed:
-                self._child = child
+                self._child, self._child_token = child, token
         if closed:
-            _settle_tree(child, DEFAULT_CLOSE_TIMEOUT)
+            _settle_tree(child, token, DEFAULT_CLOSE_TIMEOUT)
         return not closed
 
     def _resolve_locked(self) -> str | None:
@@ -265,11 +267,27 @@ class ControlAuthority:
         return value
 
 
-def _settle_tree(child: subprocess.Popen[str], grace: float) -> None:
-    """Terminate (then kill) the fetch child and every descendant, and reap it."""
+def _birth_token(child: subprocess.Popen[str]) -> str | None:
+    """The child's start identity, captured right after spawn (best effort)."""
+    from .companion import process_start_token
+
+    try:
+        return process_start_token(child.pid)
+    except Exception:
+        # An indeterminate probe must never strand the just-spawned child
+        # without an owner; cleanup then proceeds unfenced (procutil's rule).
+        return None
+
+
+def _settle_tree(child: subprocess.Popen[str], token: str | None, grace: float) -> None:
+    """Terminate (then kill) the fetch child and every descendant, and reap it.
+
+    ``token`` fences every signal against a reused PID: a different current
+    start identity means the original child is gone and nothing is signaled.
+    """
     from .procutil import terminate_process_tree
 
-    terminate_process_tree(child, grace=grace)
+    terminate_process_tree(child, grace=grace, expected_start_token=token)
 
 
 UNCONFIGURED = ControlAuthority()
