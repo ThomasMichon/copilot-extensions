@@ -24,15 +24,6 @@ def load_module(name: str, path: Path) -> ModuleType:
 
 
 def fixture(tmp_path: Path, ownership: str) -> tuple[Path, dict[str, bytes], dict[str, str]]:
-    previous = sys.path[:]
-    try:
-        prepared = runpy.run_path(str(
-            Path(__file__).resolve().parents[1]
-            / "plugins/agent-machines/tests/managed_command_fixture.py"
-        ))
-        uv, _, store = prepared["prepared_python_inputs"]("cpython@3.11.18")
-    finally:
-        sys.path[:] = previous
     home = tmp_path / "home"
     root = home / "scoped-runtime"
     root.mkdir(parents=True)
@@ -87,8 +78,6 @@ def fixture(tmp_path: Path, ownership: str) -> tuple[Path, dict[str, bytes], dic
     env = {
         **os.environ, "HOME": str(home), "USERPROFILE": str(home),
         "COPILOT_EXTENSIONS_TEST_CONTAINED": "1",
-        "PATH": str(Path(uv).parent) + os.pathsep + os.environ.get("PATH", ""),
-        "UV_PYTHON_INSTALL_DIR": str(store), "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never",
     }
     for name in (
         "COPILOT_PLUGIN_ROOT", "COPILOT_EXTENSIONS_CONTEXT",
@@ -97,6 +86,24 @@ def fixture(tmp_path: Path, ownership: str) -> tuple[Path, dict[str, bytes], dic
     ):
         env.pop(name, None)
     return root, durable, env
+
+
+def native_fixture(tmp_path: Path, ownership: str) -> tuple[Path, dict[str, bytes], dict[str, str]]:
+    previous = sys.path[:]
+    try:
+        prepared = runpy.run_path(str(
+            Path(__file__).resolve().parents[1]
+            / "plugins/agent-machines/tests/managed_command_fixture.py"
+        ))
+        uv, _, store = prepared["prepared_python_inputs"]("cpython@3.11.18")
+    finally:
+        sys.path[:] = previous
+    root, durable, environment = fixture(tmp_path, ownership)
+    environment.update(
+        PATH=str(Path(uv).parent) + os.pathsep + os.environ.get("PATH", ""),
+        UV_PYTHON_INSTALL_DIR=str(store), UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+    )
+    return root, durable, environment
 
 
 def assert_state(
