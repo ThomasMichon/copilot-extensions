@@ -1,0 +1,177 @@
+# Vault Cache Observation
+
+## Goal
+
+> Implement native Vault observation-only inspection and deliver it end to end
+
+- **Slug:** `vault-cache-observation`
+- **Repo:** copilot-extensions
+- **Branch(es):** Independent proposal and implementation PRs against `dev`
+- **Created:** 2026-11-28
+- **Status:** Draft
+- **Vision:** [Vault](../../../visions/vault/README.md), especially
+  discovery without ceremonies, honest readiness and secret-free presentation
+- **Umbrella issue:** [#14983](https://github.com/ThomasMichon/copilot-extensions/issues/14983)
+
+## Guiding Intent
+
+Inspection must establish what the selected receiver can actually observe
+without changing the protected state being inspected. A credential-free
+verification response does not imply observation-only behavior.
+
+Keep observation separate from explicit maintenance, credential acquisition and
+installation management. Reuse Vault's existing service, context selection,
+transport and protection owners rather than adding a second protected-store
+reader, a provider fallback or another daemon.
+
+## Participants
+
+| Participant | Role in this effort | Reached via |
+|-------------|---------------------|-------------|
+| `jointed-conduit` | Proposal, native implementation, tests, review and release qualification | Issue #14983 and its linked PRs |
+
+## Coordination
+
+- **Topology:** A reviewed proposal followed by bounded implementation PRs.
+- **Host (owns PRs):** `jointed-conduit`.
+- **Delegates:** None assigned.
+- **Handoff:** Preserve the issue, remaining Plan/Validation Plan items and
+  concrete source/release/qualification state with any accepted successor.
+- Preserve #12900's existing selected-policy, warming and consumer work.
+  Existing Vault lifecycle, protection, recovery and installer owners retain
+  their responsibilities; this effort does not replace them.
+
+## Context
+
+The selected-service `cache-status` client currently delegates to verification.
+`cache_maintenance.handle` calls `ServiceCacheStore.record`, whose legacy-rotation
+handling can discard records, advance revocation fences and rewrite protected
+storage. The shared store guard can also create coordination artifacts.
+
+Ordinary service pings process password lifetime before returning status. That
+can clear retained authentication state even without a credential read.
+The existing health-only ping supplies a narrower discovery seam; the new
+operation must also avoid ordinary dispatch's lifetime and provider processing.
+
+The [service-contract evolution pattern](../../../docs/patterns/service-contract-evolution.md)
+requires support discovery from the actual running peer, not package-version
+equality. The [architecture principles](../../../docs/patterns/README.md)
+favor one existing owner, a proportionate boundary and portable behavior.
+This closes existing Vault vision intent; no vision amendment is proposed.
+
+## Request
+
+The assigned source-capability request is:
+
+> Implement native Vault observation-only inspection and deliver it end to end
+
+The source delivery includes focused tests, normal review/CI, authentic release
+verification and permitted native qualification. A reviewed plan does not
+authorize production credential access, unlock, migration, deletion, service
+replacement or an adopter's deployment. Those effects retain their owners and
+applicable authorization.
+
+## Plan
+
+### Phase 1 - Reviewed contract
+
+- [x] Claim the generic source stretch in #14983 and reconcile adjacent work.
+- [ ] Merge this proposal before implementing the capability.
+- [ ] Finalize a small, versioned receiver-owned observation contract and its
+  compatibility/refusal behavior through the existing Vault boundary.
+
+### Phase 2 - Native provider and client
+
+- [ ] Implement a supported service observation operation and explicit CLI
+  surface, separate from verification and population.
+- [ ] Advertise support through the existing health-only discovery response;
+  bind the request and response to the selected context and running receiver.
+  Neither discovery nor dispatch may trigger password expiry processing,
+  warming, provider acquisition, a ceremony or service activation.
+- [ ] Observe a coherent selection using existing protection and coordination
+  owners without creating missing locks or protected state. Report busy,
+  missing, invalid, unreadable and changed-selection states truthfully.
+- [ ] Return sufficient non-secret qualification metadata for the selected
+  compartment/recovery state, primary/key protection and envelope, applicable
+  replica, legacy rotation, relevant revocation fences and record validity.
+  Distinguish an unavailable predicate from a negative result; retain partial
+  results without calling an incomplete observation successful qualification.
+- [ ] Preserve ordinary reads, explicit maintenance, expiry, rotation,
+  revocation and anti-resurrection behavior. Do not repair state, rewrap keys,
+  compact epochs or publish a replica while observing.
+- [ ] Reject unsupported receivers explicitly without invoking old status or
+  verification, using caller-owned protected storage, changing providers or
+  replaying an uncertain request.
+
+### Phase 3 - Qualification and delivery
+
+- [ ] Add the focused validation below, update authoritative Vault
+  documentation and include the plugin changefile.
+- [ ] Pass the repository's applicable lint, typing, unit, install/contract and
+  documentation checks under its contained runners.
+- [ ] Drive implementation review and required CI through merge, then verify
+  the authentic promoted release separately from the contribution merge.
+- [ ] Qualify the released native receiving boundary in an explicitly owned,
+  isolated fixture with synthetic credentials and protected artifacts.
+  Record unsupported platforms or receiving states rather than infer parity.
+- [ ] Reconcile the complete Plan/Validation Plan and issue. Adopter rollout
+  and actual consumer acceptance remain distinct from source/release evidence;
+  no production acceptance is claimed by this effort's fixture.
+
+## Validation Plan
+
+- [ ] The actual CLI/parser, selected transport and service dispatch exercise
+  the observation boundary; tests do not mock past the potentially mutating
+  store or lifetime-processing path.
+- [ ] Existing native and portable protection fixtures cover current and
+  legacy records/key envelopes, selected recovery compartments, replica
+  agreement/failure, rotation journals, relevant revocation fences near
+  compaction and blocked service bindings.
+- [ ] Missing files or locks, corrupt/unreadable state, unsupported protection,
+  ownership mismatch, contention, selection changes and partial observations
+  are explicit outcomes. No missing artifact is created as a diagnostic aid.
+- [ ] Before/after assertions cover protected cache/key bytes, epoch metadata,
+  replicas, recovery markers and directory membership. Observation does not
+  populate, refresh, discard, rotate, rewrap, compact, repair or unlock.
+- [ ] Secret values, key material, decrypted payloads, private paths and
+  unrelated credential inventory never appear in replies, errors or logs.
+  Provider calls and authentication-state expiry are forbidden controls.
+- [ ] New/new peers use the advertised contract; new clients with older,
+  malformed or rolled-back receivers refuse before the observation request.
+  Existing clients retain their prior operations against the expanded provider.
+- [ ] Existing credential reads and explicit maintenance still enforce
+  freshness, invalidation and anti-resurrection. Observation cannot make a
+  revoked value usable or roll back revocation history.
+- [ ] Keep required CI actor-free and change-scoped. Real transport, process and
+  native-protection assertions stay in focused, contained integration/native
+  lanes; do not add an exhaustive matrix to required PR CI.
+- [ ] The promoted release contains the implementation and its declared
+  contract; the isolated native receiving fixture proves the actual executing
+  generation, unchanged protection and secret-free results.
+
+## Proposal
+
+Add a distinct observation contract, provisionally
+`agent-vault.cache-observation` version 1, and an explicit inspection command.
+Keep existing maintenance semantics unchanged. Extend the existing health-only
+advertisement rather than introducing a prerequisite handshake or inferring
+support from the latest installed payload.
+
+Expand the provider first and enable the client only after that selected
+receiver advertises compatible support. No old operation is retired in this
+slice. A provider rollback or missing capability produces an explicit
+unsupported result, never a mutating compatibility fallback.
+
+Ordinary request accounting and acquisition/release of already-existing locks
+must be documented separately from protected artifacts. Observation is a
+point-in-time snapshot, not approval for later maintenance: effect owners still
+recheck their own preconditions at the effect boundary.
+
+## Journal
+
+### 2026-11-28 - Proposal
+
+- Claimed #14983 after checking existing cache issues and active Vault work.
+- Reconciled the current verification/store path and ordinary dispatch against
+  the Vault vision and version-skew-safe service-contract pattern.
+- Proposal only: no runtime implementation, release or production operation.
