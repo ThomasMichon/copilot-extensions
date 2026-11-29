@@ -121,7 +121,7 @@ def submit_native_bound_prompt(
                 or exc.status == 409 and (busy or code in {
                     "native_invocation_conflict", "expected_native_mismatch",
                     "native_session_stopped", "native_send_settled",
-                })
+                } or isinstance(code, str) and code.startswith("exact_stop_requires_resume:"))
             )
             if attempted and not proven_refusal:
                 raise unknown() from exc
