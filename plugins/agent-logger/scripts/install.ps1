@@ -232,10 +232,6 @@ if ($Action -in @('install', 'update', 'stamp', 'provision')) {
     }
 }
 
-if (-not $BootstrapPython -and $Action -in @('install', 'update', 'provision')) {
-    Initialize-LoggerBootstrap -Operation Prepare
-}
-
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
 # pyproject.toml) to build the venv, so while it runs -- especially if it wedges
@@ -476,6 +472,10 @@ if ($env:COPILOT_PLUGIN_INSTALL_SMOKE) {
     exit 0
 }
 # === end install-contract:v4 smoke seam ===
+
+if (-not $BootstrapPython -and $Action -in @('install', 'update', 'provision')) {
+    Initialize-LoggerBootstrap -Operation Prepare
+}
 
 # Serialize the complete mutating installer. The session-start reconciler and
 # agent-worktrees universal reconciler may discover the same version drift at

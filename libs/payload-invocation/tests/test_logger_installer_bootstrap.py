@@ -30,17 +30,17 @@ pytestmark = [
 @pytest.mark.parametrize(
     "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
              "cold-uv", "cold-source-install", "source-install", "source-stamp",
-             "plain-stamp", "status"),
+             "plain-stamp", "smoke", "status"),
 )
 def test_logger_installer_seed(
     seed: Seed, shell: str, materialized: bool, mode: str,
     record_property: Callable[[str, object], None],
 ) -> None:
-    if mode in ("missing-uv", "cold-uv", "cold-source-install", "plain-stamp", "status"):
+    if mode in ("missing-uv", "cold-uv", "cold-source-install", "plain-stamp", "smoke", "status"):
         hidden = seed.uv.with_name("unavailable-" + seed.uv.name)
         seed.uv.rename(hidden)
         seed.env["SEED_TEST_UV"] = str(hidden)
-    if os.name == "nt" and mode in ("cold-source-install", "plain-stamp"):
+    if os.name == "nt" and mode in ("cold-source-install", "plain-stamp", "smoke"):
         # The independent governance SDK has its own existing setup binding.
         seed.env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(seed.python)
     if mode == "missing-request":
@@ -82,7 +82,7 @@ def test_logger_installer_seed(
         "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
     )
     source_mode = mode.removeprefix("cold-")
-    if source_mode.startswith("source-") or mode in ("plain-stamp", "status"):
+    if source_mode.startswith("source-") or mode in ("plain-stamp", "smoke", "status"):
         (seed.scripts / "versioned_runtime_source.py").write_text(
             "import json,os,sys\nfrom pathlib import Path\n"
             "Path(os.environ['SEED_SOURCE_PROOF']).write_text(json.dumps({"
@@ -97,10 +97,12 @@ def test_logger_installer_seed(
             "'python':sys.executable,'arguments':sys.argv[1:]}),encoding='utf-8')\n",
             encoding="utf-8",
         )
-        if mode != "plain-stamp":
+        if mode not in ("plain-stamp", "smoke"):
             seed.env["COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN"] = "fixture"
-        if mode not in ("cold-source-install", "plain-stamp"):
+        if mode not in ("cold-source-install", "plain-stamp", "smoke"):
             seed.env["COPILOT_EXTENSIONS_COMMAND_LIFECYCLE"] = "1"
+        if mode == "smoke":
+            seed.env.update(COPILOT_PLUGIN_INSTALL_SMOKE="1", COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP="0")
         entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
         text = entry.read_text()
         marker = (
@@ -126,7 +128,10 @@ def test_logger_installer_seed(
                 assert text.count(marker) == 1
                 text = text.replace(marker, marker + "\n    exit 0")
         entry.write_text(text, encoding="utf-8")
-        action = "stamp" if mode == "plain-stamp" else source_mode.removeprefix("source-")
+        action = (
+            "stamp" if mode == "plain-stamp" else
+            "install" if mode == "smoke" else source_mode.removeprefix("source-")
+        )
         command = (
             [support._host(shell), str(entry), action, "--install-dir", str(seed.root)]
             if shell == "bash" else
@@ -166,6 +171,10 @@ def test_logger_installer_seed(
     after = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
     if mode == "plain-stamp":
         assert after.pop(str(seed.root / ".install.lock")) == b""
+    elif mode == "smoke":
+        observed_smoke = json.loads(after.pop(str(seed.root / "smoke.json")))
+        assert Path(observed_smoke["ran_from"]) == seed.scripts
+        assert observed_smoke["grandchild_pid"] == 0
     assert after == before
     if mode in ("Prepare", "Inspect", "cold-uv"):
         observed = json.loads(result.stdout)
@@ -189,7 +198,7 @@ def test_logger_installer_seed(
     assert not any(" pip " in call or " run " in call for call in calls)
     if mode not in ("Prepare", "cold-uv", "cold-source-install", "source-install"):
         assert not any("python install" in call for call in calls)
-    if mode in ("status", "plain-stamp"):
+    if mode in ("status", "plain-stamp", "smoke"):
         assert not calls
     elif success:
         assert any(

@@ -160,10 +160,6 @@ case "$ACTION" in
         ;;
 esac
 
-case "$ACTION" in
-    install|update|provision) _initialize_logger_bootstrap Prepare || exit $? ;;
-esac
-
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
 # pyproject.toml) to build the venv, so while it runs -- especially if it wedges
@@ -335,6 +331,10 @@ if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]]; then
     exit 0
 fi
 # === end install-contract:v4 smoke seam ===
+
+case "$ACTION" in
+    install|update|provision) _initialize_logger_bootstrap Prepare || exit $? ;;
+esac
 
 # #935: bound uv's per-request network wait so a hung index/download degrades to
 # "failed + retryable" rather than wedging the install; the self-stage watchdog

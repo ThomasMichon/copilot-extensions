@@ -227,8 +227,9 @@ interactive `Set-Location` and relative install roots. Bash retains the exact
 selected Python and Bash executables as absolute paths before leaving the launch
 directory; a relative `PATH` entry cannot silently select another interpreter.
 
-After publication admission, explicit `install`, `update` and `provision` prepare
-the exact managed installer Python through the shared UV bootstrap provider.
+After publication admission and payload self-staging, explicit `install`,
+`update` and `provision` prepare the exact managed installer Python through the
+shared UV bootstrap provider.
 Missing UV uses Astral's user-local prerequisite setup; no Python fallback or
 Manager installation is required. Source identity, manifest and construction
 supervision reuse that selection, independently of the application interpreter.
