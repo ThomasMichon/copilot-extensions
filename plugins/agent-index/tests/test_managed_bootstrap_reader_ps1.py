@@ -299,7 +299,13 @@ foreach ($cycle in 1..2) {{
         [f"Source-qualified payload is missing a required vendored dependency: {library_name}"] * 2
         if scenario == "source-qualified" else []
     ), details
-    assert details["selected"] == [str(expected) if expected else None] * 2, details
+    if expected is None:
+        assert details["selected"] == [None, None], details
+    else:
+        assert len(details["selected"]) == 2 and all(
+            isinstance(value, str) and Path(value).samefile(expected)
+            for value in details["selected"]
+        ), details
     probed = scenario in {"registry-path", "registry-srcroot", "registry-home", "registry-missing", "invalid-registry"}
     assert details["probes"] == ([{
         "python": str(prepared_helper[1]), "flags": ["-I", "-S", "-B", "-X", "utf8"],
