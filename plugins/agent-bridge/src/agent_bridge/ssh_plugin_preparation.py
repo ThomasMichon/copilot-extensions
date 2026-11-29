@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from plugin_resolve import execution
 from plugin_resolve.preparation import _GIT_SELECTORS
@@ -13,9 +14,15 @@ from plugin_resolve.reflection import build_prepare_python, parse_prepared, pars
 
 from .venue_plugins import venue_plugin_plan
 
+if TYPE_CHECKING:
+    from ssh_manager import ConnectionManager
+
+    from .spawn_target import SpawnTarget
+
 
 def _python_command(shell: str | None) -> str:
-    if (shell or "bash").lower() not in {"pwsh", "powershell", "cmd"}:
+    shell_name = (shell or "bash").lower()
+    if shell_name not in {"pwsh", "powershell", "cmd"}:
         return "python3 -I -S -X utf8 -u -"
     script = r"""
 $ErrorActionPreference = 'Stop'
@@ -59,17 +66,22 @@ try {
 }
 """
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    executable = "pwsh" if shell.lower() == "pwsh" else "powershell"
+    executable = "pwsh" if shell_name == "pwsh" else "powershell"
     return f"{executable} -NoProfile -WindowStyle Hidden -EncodedCommand {encoded}"
 
 
-async def _run_python(manager, target, program: str, *, timeout: float = 540) -> str:
+async def _run_python(
+    manager: ConnectionManager, target: SpawnTarget, program: str, *, timeout: float = 540,
+) -> str:
     from plugin_resolve import receiver as ssh_plugin_receiver
 
+    host = target.host
+    if host is None:
+        raise ValueError("SSH plugin preparation requires the target SSH host")
     supervisor = Path(ssh_plugin_receiver.__file__).read_text(encoding="utf-8")
     encoded = base64.b64encode(program.encode("utf-8")).decode("ascii")
     execution = asyncio.create_task(manager.exec_command(
-        target.host, _python_command(target.ssh_shell), input_bytes=(
+        host, _python_command(target.ssh_shell), input_bytes=(
             "import sys\n"
             "if sys.version_info < (3,10):\n"
             "    raise RuntimeError('SSH plugin preparation requires Python 3.10 or newer')\n"
@@ -105,7 +117,9 @@ def _environment_program(environment: dict[str, str]) -> str:
     return f"import os,json,base64\nos.environ.update(json.loads(base64.b64decode({encoded!r})))\n"
 
 
-async def prepare_ssh_plugins(target, manager, *, environment: dict[str, str]) -> list[str] | None:
+async def prepare_ssh_plugins(
+    target: SpawnTarget, manager: ConnectionManager, *, environment: dict[str, str],
+) -> list[str] | None:
     """Prepare the allocated receiver checkout without changing the SSH owner."""
     if not isinstance(target.cwd, str) or not target.cwd.strip():
         raise ValueError("SSH plugin preparation requires the allocated execution checkout")
@@ -163,7 +177,14 @@ async def prepare_ssh_plugins(target, manager, *, environment: dict[str, str]) -
     repository_root = proof.get("repository_root")
     if not isinstance(repository_root, str) or not repository_root.strip():
         raise ValueError("SSH plugin preparation returned no verified repository root")
-    plan = await venue_plugin_plan({"repo": target.project}, caller=target)
+    # Same mode as prepare_local_plugins: the receiver checkout and the user home whose
+    # installed plugins the receiver may reference are on one machine, so an already
+    # installed identical plugin is reused instead of re-installed per worktree. Absent or
+    # mismatched inventory still falls back to the receiver's install path.
+    plan = {
+        **await venue_plugin_plan({"repo": target.project}, caller=target),
+        "local_mode": "reference",
+    }
     output = await _run_python(
         manager, target,
         prefix + build_prepare_python(plan, target.cwd, include_prepared_context=True),
