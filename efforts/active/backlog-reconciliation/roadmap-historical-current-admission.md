@@ -272,7 +272,11 @@ stale-owner recovery, fresh producer generation and separate owner receipt/
 Manager confirmation. They are not current implementation/home proof or
 additional members of the 75 earlier bindings. Complete unchanged #6507/
 #6620 judgments are reused without another source trace; #6600's independent
-provenance gap and #11123's actual quarantine remain. The serial audit and
+provenance gap was retained at that observation, and #11123's actual quarantine
+remains. The later [source-admission reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
+qualifies the five actual repository-automation report sources prospectively
+under the current report class before complete #6600 reading. Its linked
+source/copy and resource holds are not released. The serial audit and
 292-identity partition are unchanged.
 
 ## Continuing exit

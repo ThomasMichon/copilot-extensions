@@ -253,7 +253,12 @@ separate; #7937's settled administrative transfer is not replayed.
 These are two selected current issue studies, not new whole-home comparisons
 or additions to the 131-row membership or 75 earlier bindings. #6507/#6620
 reuse unchanged complete judgments instead of repeating source/native work;
-#6600 remains metadata-only under its independent source-author condition.
+#6600 was metadata-only under its independent source-author condition at that
+observation. The later [source-admission reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
+separately verifies all five actual automation-report producers under the
+current report class before complete original/discussion reading.
+It preserves that refusal's history and every actual linked-source/copy and
+resource boundary; unchanged complete correspondence is reused, not repeated.
 
 ## Owner and publication receipts
 
