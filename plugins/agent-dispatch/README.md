@@ -1232,7 +1232,8 @@ environment, mirroring `AGENT_DISPATCH_SHARED_TOKEN_COMMAND`'s pattern for the
 ordinary shared bearer. The coordinator never fetches the control token at
 startup: a configured command only marks control authority as *configured*
 (enabling pool publication, periodic relevance and the advertised
-capabilities), and the secret is resolved on first use. A successful fetch is
+capabilities), and the secret is resolved on first use by a single
+background fetch -- no request ever waits on it. A successful fetch is
 cached; a failed fetch is never cached and is retried after a bounded backoff
 (5s doubling to 60s), so a vault that is briefly unavailable when the service
 starts never crashes or degrades it -- control-authorized requests return a

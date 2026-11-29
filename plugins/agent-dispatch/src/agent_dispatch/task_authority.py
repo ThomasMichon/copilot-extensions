@@ -157,7 +157,7 @@ def mint_task_token(
     # never wait on a credential fetch: only an already-resolved value is used
     # (a background fetch is kicked off if due) and otherwise the start
     # succeeds without a token -- the worker can request a task grant later.
-    control = as_control_authority(control_token).current_nowait()
+    control = as_control_authority(control_token).current()
     if control is None:
         return None
     epoch = fencing_guard.current_epoch() if fencing_guard is not None else 0

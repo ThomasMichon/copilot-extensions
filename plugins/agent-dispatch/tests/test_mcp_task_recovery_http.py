@@ -225,9 +225,15 @@ def test_http_recovery_reports_temporary_control_outage_as_retryable(
     assert outage["reason"] == "control_authority_temporarily_unavailable"
     assert outage["retryable"] is True
     assert calls == []
+    assert authority.wait_for_fetch(5.0)
 
     fetched[0] = "control"
     now[0] += 60
+    # The fetch runs in the background: this call is still a retryable
+    # outage, never a synchronous wait on the credential store.
+    pending = recover_tool(ctx, "task-a", "detach_agent", **FIELDS)["error"]
+    assert pending["retryable"] is True
+    assert authority.wait_for_fetch(5.0)
     result = recover_tool(ctx, "task-a", "detach_agent", **FIELDS)
     assert "error" not in result
     assert calls == [("recover", "task-a", {"operation": "detach_agent", **FIELDS})]

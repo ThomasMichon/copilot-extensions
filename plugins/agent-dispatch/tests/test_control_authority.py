@@ -57,29 +57,37 @@ def test_configured_never_fetches_and_unconfigured_is_inert() -> None:
     assert "direct" not in repr(as_control_authority("direct"))
 
 
+def _settled(authority: ControlAuthority) -> str | None:
+    """Trigger a due background fetch, wait for it, then read the cache."""
+    first = authority.current()
+    assert authority.wait_for_fetch(5.0)
+    return first if first is not None else authority.peek()
+
+
 def test_failure_is_not_cached_backoff_doubles_and_recovery_caches(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = Clock()
     fetch = FakeFetch()
     authority = _authority(fetch, clock)
-    assert authority.current() is None
+    assert _settled(authority) is None
     assert fetch.calls == 1
     clock.now += 4.9
-    assert authority.current() is None  # inside the 5s backoff: no fetch
+    assert _settled(authority) is None  # inside the 5s backoff: no fetch
     assert fetch.calls == 1
     clock.now += 0.2
-    assert authority.current() is None
+    assert _settled(authority) is None
     assert fetch.calls == 2
     clock.now += 9.9
-    assert authority.current() is None  # backoff doubled to 10s
+    assert _settled(authority) is None  # backoff doubled to 10s
     assert fetch.calls == 2
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
     assert len(warnings) == 1 and "exited 1" in warnings[0].getMessage()
 
     fetch.value = "secret-control"
     clock.now += 0.2
-    assert authority.current() == "secret-control"
+    assert authority.current() is None  # the fetch never runs on the caller
+    assert authority.wait_for_fetch(5.0)
     assert fetch.calls == 3
     assert authority.current() == "secret-control"
     assert fetch.calls == 3  # success is cached
@@ -94,10 +102,10 @@ def test_backoff_is_bounded() -> None:
     )
     for _ in range(4):
         clock.now += 100
-        authority.current()
+        _settled(authority)
     calls = fetch.calls
     clock.now += 12.1
-    authority.current()
+    _settled(authority)
     assert fetch.calls == calls + 1
 
 
@@ -110,12 +118,9 @@ def _wait_for(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
     return predicate()
 
 
-def test_concurrent_callers_never_wait_on_an_in_flight_fetch() -> None:
+def test_no_caller_ever_waits_on_a_fetch_and_fetch_is_single_flight() -> None:
     fetch = FakeFetch("control", delay=1.0)
     authority = _authority(fetch)
-    first = threading.Thread(target=authority.current)
-    first.start()
-    assert _wait_for(lambda: fetch.calls == 1)
     results: list[str | None] = []
     elapsed: list[float] = []
 
@@ -124,43 +129,34 @@ def test_concurrent_callers_never_wait_on_an_in_flight_fetch() -> None:
         results.append(authority.current())
         elapsed.append(time.monotonic() - started)
 
-    others = [threading.Thread(target=call) for _ in range(8)]
-    for thread in others:
+    callers = [threading.Thread(target=call) for _ in range(8)]
+    for thread in callers:
         thread.start()
-    for thread in others:
+    for thread in callers:
         thread.join()
-    # Callers arriving mid-fetch are told "unavailable" at once, not queued.
+    # Every caller -- including the one that triggered the fetch -- is told
+    # "unavailable" at once; the fetch runs once, on a daemon thread.
     assert results == [None] * 8
     assert max(elapsed) < 0.5
-    first.join()
+    fetcher = authority._fetcher
+    assert fetcher is not None and fetcher.daemon
+    assert authority.wait_for_fetch(5.0)
     assert fetch.calls == 1
     assert authority.current() == "control"
     assert fetch.calls == 1
 
 
-def test_current_nowait_never_fetches_on_the_calling_thread() -> None:
-    fetch = FakeFetch("control", delay=0.5)
-    authority = _authority(fetch)
-    started = time.monotonic()
-    assert authority.current_nowait() is None
-    assert authority.current_nowait() is None
-    assert time.monotonic() - started < 0.25
-    assert _wait_for(lambda: authority.peek() == "control")
-    assert fetch.calls == 1
-    assert authority.current_nowait() == "control"
-
-
-def test_current_nowait_respects_backoff() -> None:
+def test_current_respects_backoff_without_starting_a_fetch() -> None:
     clock = Clock()
     fetch = FakeFetch()
     authority = _authority(fetch, clock)
+    assert _settled(authority) is None
     assert authority.current() is None
-    assert authority.current_nowait() is None
-    time.sleep(0.05)
+    assert authority.wait_for_fetch(5.0)
     assert fetch.calls == 1
     fetch.value = "control"
     clock.now += 5
-    assert authority.current_nowait() is None
+    assert authority.current() is None
     assert _wait_for(lambda: authority.peek() == "control")
 
 
@@ -168,7 +164,8 @@ def test_resolved_value_equal_to_data_token_is_rejected() -> None:
     fetch = FakeFetch("data")
     authority = _authority(fetch)
     authority.reject_value("data")
-    assert authority.current() is None
+    assert _settled(authority) is None
+    assert fetch.calls == 1
 
 
 def test_run_token_command_detailed_reports_reason_without_output(
@@ -214,13 +211,13 @@ def pool_app(tmp_path: Path) -> Any:
         cohort_sources=sources, wake_is_active=lambda: True,
         pool_publication_enabled=True, sweep_interval=1, enable_mcp=False,
     )
-    return app, fetch, clock
+    return app, fetch, clock, authority
 
 
 def test_pool_publication_starts_while_vault_is_unavailable_then_recovers(
     pool_app: Any,
 ) -> None:
-    app, fetch, clock = pool_app
+    app, fetch, clock, authority = pool_app
     with TestClient(app) as api:
         assert api.get("/health", headers={"Authorization": "Bearer data"}).status_code == 200
         assert fetch.calls == 0  # startup never fetches
@@ -230,9 +227,15 @@ def test_pool_publication_starts_while_vault_is_unavailable_then_recovers(
         unavailable = api.get("/pool-catalog", headers={"Authorization": "Bearer control"})
         assert unavailable.status_code == 503
         assert "temporarily unavailable" in unavailable.text
+        assert authority.wait_for_fetch(5.0)
+        assert fetch.calls == 1
 
         fetch.value = "control"
         clock.now += 60
+        assert api.get(
+            "/pool-catalog", headers={"Authorization": "Bearer control"},
+        ).status_code == 503  # kicks off the background fetch
+        assert authority.wait_for_fetch(5.0)
         recovered = api.get("/pool-catalog", headers={"Authorization": "Bearer control"})
         assert recovered.status_code == 200, recovered.text
         wrong = api.get("/pool-catalog", headers={"Authorization": "Bearer nope"})
@@ -244,9 +247,9 @@ def test_control_route_reports_retryable_unavailability_without_data_token(
 ) -> None:
     fetch = FakeFetch()
     clock = Clock()
+    authority = _authority(fetch, clock)
     app = create_app(
-        TaskQueue(str(tmp_path / "q.db")), control_token=_authority(fetch, clock),
-        enable_mcp=False,
+        TaskQueue(str(tmp_path / "q.db")), control_token=authority, enable_mcp=False,
     )
     with TestClient(app) as api:
         response = api.get("/pool-catalog", headers={"Authorization": "Bearer control"})
@@ -254,8 +257,13 @@ def test_control_route_reports_retryable_unavailability_without_data_token(
         detail = response.json()["detail"]
         assert detail["reason"] == "control_authority_temporarily_unavailable"
         assert detail["retryable"] is True
+        assert authority.wait_for_fetch(5.0)
         fetch.value = "control"
         clock.now += 60
+        assert api.get(
+            "/pool-catalog", headers={"Authorization": "Bearer control"},
+        ).status_code == 503
+        assert authority.wait_for_fetch(5.0)
         response = api.get("/pool-catalog", headers={"Authorization": "Bearer control"})
         assert response.status_code == 200, response.text
 
@@ -291,4 +299,26 @@ def test_start_does_not_wait_for_a_slow_control_fetch(tmp_path: Path) -> None:
         assert "task_token" not in started.json()
         assert started.json()["status"] == "started"
         assert _wait_for(lambda: authority.peek() == "control")
+        assert fetch.calls == 1
+
+
+def test_slow_fetch_never_holds_a_control_request(tmp_path: Path) -> None:
+    fetch = FakeFetch("control", delay=2.0)
+    authority = _authority(fetch)
+    queue = TaskQueue(str(tmp_path / "q.db"))
+    app = create_app(queue, token="data", control_token=authority, enable_mcp=False)
+    control = {"Authorization": "Bearer control"}
+    with TestClient(app) as api:
+        for path in ("/pool-catalog", "/tasks"):
+            started_at = time.monotonic()
+            response = api.get(path, headers=control)
+            # Answered as retryable 503 well inside DispatchClient's 10s
+            # budget instead of waiting out the 2s fetch.
+            assert time.monotonic() - started_at < 1.0
+            assert response.status_code == 503, response.text
+            assert "temporarily unavailable" in response.text
+        assert fetch.calls == 1  # single-flight across both requests
+        assert _wait_for(lambda: authority.peek() == "control")
+        assert api.get("/pool-catalog", headers=control).status_code == 200
+        assert api.get("/tasks", headers=control).status_code == 200
         assert fetch.calls == 1

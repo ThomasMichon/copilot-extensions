@@ -172,6 +172,8 @@ def test_build_app_default_cfg_resolves_control_token_via_command(
     server_mod.build_app()
     authority = seen["control_token"]
     assert authority.configured and authority.peek() is None
+    assert authority.current() is None  # never fetches on the caller
+    assert authority.wait_for_fetch(10.0)
     assert authority.current() == "fetched-ctl"
 
 

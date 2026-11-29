@@ -36,9 +36,10 @@ class ControlAuthority:
 
     A successful fetch is cached; a failure never is. After a failure the
     command is not re-run until a bounded, doubling backoff elapses. Fetches
-    are single-flight and never queue callers: a caller arriving while a fetch
-    is in flight is told "unavailable" immediately instead of occupying a
-    worker thread for the fetch's duration.
+    never run on the caller's thread: they are single-flight daemon background
+    fetches, and every caller without a cached value is told "unavailable"
+    immediately, so no request ever waits on (or outlives its client's
+    timeout because of) a credential fetch.
     Token material is never logged or included in ``repr``.
     """
 
@@ -65,6 +66,7 @@ class ControlAuthority:
         self._backoff = 0.0
         self._retry_at: float | None = None
         self._failing = False
+        self._fetcher: threading.Thread | None = None
 
     @classmethod
     def from_env(
@@ -107,27 +109,13 @@ class ControlAuthority:
         return value
 
     def current(self) -> str | None:
-        """Resolve on demand: the cached value, a fresh fetch, or ``None``.
+        """The cached value; never fetches on the calling thread.
 
-        Returns ``None`` without waiting when another caller's fetch is in
-        flight or the post-failure backoff has not elapsed.
-        """
-        cached = self.peek()
-        if cached is not None or self._command is None:
-            return cached
-        if not self._lock.acquire(blocking=False):
-            return None
-        try:
-            return self._resolve_locked()
-        finally:
-            self._lock.release()
-
-    def current_nowait(self) -> str | None:
-        """The cached value, never fetching on the calling thread.
-
-        When nothing is cached and an attempt is due, a single background
-        fetch is started so a later call can succeed; this call still returns
-        ``None``. For optional uses that must not delay a response.
+        Safe on any request-serving path. When nothing is cached and an
+        attempt is due (no fetch in flight, backoff elapsed), a single daemon
+        background fetch is started so a later call can succeed; this call
+        still returns ``None`` immediately, which callers surface as a
+        retryable "temporarily unavailable".
         """
         cached = self.peek()
         if cached is not None or self._command is None:
@@ -144,13 +132,27 @@ class ControlAuthority:
                 self._lock.release()
 
         try:
-            threading.Thread(
+            thread = threading.Thread(
                 target=_run, name="control-authority-fetch", daemon=True,
-            ).start()
+            )
+            self._fetcher = thread
+            thread.start()
         except BaseException:
             self._lock.release()
             raise
         return None
+
+    def wait_for_fetch(self, timeout: float | None = None) -> bool:
+        """Wait for an in-flight background fetch (tests and diagnostics only).
+
+        Never call from a request-serving path. ``True`` when no fetch is
+        still running afterwards.
+        """
+        thread = self._fetcher
+        if thread is not None:
+            thread.join(timeout)
+            return not thread.is_alive()
+        return True
 
     def _resolve_locked(self) -> str | None:
         command = self._command

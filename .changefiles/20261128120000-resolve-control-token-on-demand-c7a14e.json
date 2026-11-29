@@ -1,5 +1,5 @@
 {
-  "comment": "Resolve the coordinator control token on demand instead of at startup: a briefly unavailable vault no longer crashes pool-publication startup or disables periodic relevance; control requests return a retryable 503 until the fetch succeeds, then recover without a restart.",
+  "comment": "Resolve the coordinator control token on demand instead of at startup: a briefly unavailable vault no longer crashes pool-publication startup or disables periodic relevance; control requests return a retryable 503 (never waiting on the fetch, which runs in the background) until it succeeds, then recover without a restart.",
   "changes": [
     {
       "plugin": "agent-dispatch",
