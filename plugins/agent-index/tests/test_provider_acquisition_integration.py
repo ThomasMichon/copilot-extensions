@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from agent_index.index_config import IndexConfig, ModelProfile
+from agent_index.indexing.change_hints import ChangeHints
 from agent_index.indexing.engine import _index_source
 from agent_index.indexing.path_index import PathIndex
 from agent_index.indexing.state import IndexState
@@ -55,12 +56,15 @@ class Client:
         return np.array([[len(text), 1] for text in texts], dtype=np.float32)
 
 _index_source(
-    "alias", config=config, state=IndexState.load(config.state_file),
+    sys.argv[3] if len(sys.argv) > 3 else "alias",
+    config=config, state=IndexState.load(config.state_file),
     path_index=PathIndex(root / "paths.db"), multi_store=store,
     multi_clients={name: Client(name) for name in profiles}, full=False,
     connector=CliSourceConnector("forge", ProviderManifest(
         source_name="forge", command=(sys.executable, str(root / "provider.py")),
     )),
+    change_hints=ChangeHints.from_json((root / "claim.json").read_text())
+    if len(sys.argv) > 4 else None,
 )
 """
 

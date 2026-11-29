@@ -72,6 +72,11 @@ units. Continuations pass the original ``--last-commit`` and opaque ``--cursor``
 The existing pending-crawl journal pins the target and persists each complete
 unit before requesting the next; see :mod:`agent_index.sources.provider_acquisition`.
 
+Optional ``source_delta.change_hints_versions`` and
+``hint_acquisition_page_versions`` select typed v1 hints on the same changed
+verb, with bounded UTF-8 stdin. Complete claim and scope echoes preserve the
+original polling checkpoint; see :mod:`agent_index.sources.provider_hints`.
+
 A response's own ``"source"`` field(s) (in ``entries`` or ``content-list-
 paths``' keys) are **verified against the requested ``--source``** -- an
 entry must claim exactly that source or a strict descendant of it
@@ -120,6 +125,7 @@ from agent_index.sources.provider_delta import (
 )
 
 if TYPE_CHECKING:
+    from agent_index.indexing.hinted_crawl import HintDiscovery, HintPageDiscovery
     from agent_index.indexing.paged_crawl import DiscoverPage
     from agent_index.indexing.snapshot_crawl import DiscoverSnapshotPage
 
@@ -402,6 +408,7 @@ class CliSourceConnector:
 
     def _run(
         self, verb: str, *args: str, cancel_check: Callable[[], None] | None = None,
+        input_text: str | None = None,
     ) -> Any:
         if cancel_check is not None:
             cancel_check()
@@ -415,6 +422,7 @@ class CliSourceConnector:
                 errors="replace",
                 timeout=_verb_timeout(),
                 check=False,
+                **({"input": input_text} if input_text is not None else {}),
                 **no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -552,6 +560,28 @@ class CliSourceConnector:
         )
         self._validate_acquisition_scope(data)
         return self._entries(data, "content-discover-changed")
+
+    @property
+    def hint_scope(self) -> tuple[str, str] | None:
+        self._negotiate()
+        if self._declaration is not None and self._declaration.change_hints_available:
+            return self._declaration.family, self._declaration.account
+        return None
+
+    @property
+    def discover_hints(self) -> HintDiscovery | None:
+        from agent_index.sources.provider_hints import ProviderHints
+
+        return ProviderHints(self).discover if self.hint_scope is not None else None
+
+    @property
+    def discover_hints_page(self) -> HintPageDiscovery | None:
+        from agent_index.sources.provider_hints import ProviderHints
+
+        self._negotiate()
+        if self._declaration is not None and self._declaration.hint_acquisition_page_available:
+            return ProviderHints(self).discover_page
+        return None
 
     @property
     def discover_delta_page(self) -> DiscoverPage | None:

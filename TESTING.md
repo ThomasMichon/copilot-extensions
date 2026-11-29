@@ -9067,6 +9067,16 @@ evidence separate.
 
 ## Unit-only promotion packet
 
+The four actor-free external-provider hint controls in
+`tools/promotion_unit_tests/test_external_provider_hints.py` cover executing
+capability declarations, strict bounded UTF-8 stdin, complete semantic claim
+echoes, unchanged polling bases and distinct flat/page forms. Actual process
+parsers, mixed-version rollback and fresh native-engine restart stay in the
+opt-in `agent-index` files `tests/test_provider_hints.py` and
+`tests/test_provider_hints_integration.py`; see the
+[provider contract](plugins/agent-index/docs/external-provider-hints.md).
+This adds no process matrix to required CI or live-provider qualification.
+
 The point-domain receipt units use in-memory receipt bytes to check exact
 scope/protocol selection, malformed and duplicate binding refusal, unchanged
 protocol-1 metadata, save-time downgrade refusal, late marking and nested/lazy default-reader

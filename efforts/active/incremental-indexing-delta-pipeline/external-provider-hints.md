@@ -3,8 +3,10 @@
 Parent: [Incremental Indexing Delta Pipeline](README.md#plan).
 Claim: [#14961](https://github.com/ThomasMichon/copilot-extensions/issues/14961).
 
-**Agent-recommended proposal, not implemented or activated.**
-Review this boundary before runtime changes or caller migration.
+**Reviewed agent-recommended contract; the shared bridge is implemented in
+source.** The [runtime contract](../../../plugins/agent-index/docs/external-provider-hints.md)
+owns realized behavior. Release, provider/caller migration and activation
+retain their separate gates.
 
 ## Existing owners and the concrete gap
 
@@ -165,22 +167,22 @@ reader, component and service custodians retain their scopes.
 
 ## Validation and realization
 
-- [ ] Review declaration, stdin/response shape and byte ceiling before code.
-- [ ] Add small actor-free declaration/codec/response cases to required CI:
+- [x] Review declaration, stdin/response shape and byte ceiling before code.
+- [x] Add small actor-free declaration/codec/response cases to required CI:
       malformed/future-only support, exact source/account/claim, unchanged
       cursor and both advertised result forms. No new exhaustive process matrix.
-- [ ] In the bounded opt-in process lane, run actual current/prior CLI parsers:
+- [x] In the bounded opt-in process lane, run actual current/prior CLI parsers:
       new/new, old caller/new provider, new caller/old provider and rollback.
       Assert exact argv plus stdin, strict unknown-flag rejection, bounded UTF-8
       input, leading-hyphen tokens and truthful refusal without ordinary retry.
-- [ ] Through the existing engine/collector/journal, interrupt and reopen a
+- [x] Through the existing engine/collector/journal, interrupt and reopen a
       hinted acquisition, preserve the original claim against trailing arrivals,
       resume acknowledged units, reject changed scope/base/claim/capability and
       prove no premature indexing or polling-checkpoint advance.
-- [ ] Cover flat-only support versus caller-required pages, incompatible pending
+- [x] Cover flat-only support versus caller-required pages, incompatible pending
       state and v2 refusal without downgrade. Preserve current ordinary/full
       provider tests and old callable behavior.
-- [ ] Keep source, native qualification, release and provider/caller adoption
+- [x] Keep source, native qualification, release and provider/caller adoption
       distinct. Update the actual provider architecture/consumer docs only
       when implementation lands; plan review is not running support.
 

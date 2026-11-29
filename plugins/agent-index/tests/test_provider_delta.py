@@ -51,11 +51,25 @@ if config.get("snapshot_cli"):
     parser.add_argument("--snapshot")
 if config.get("acquisition_cli"):
     parser.add_argument("--acquisition-page-version", type=int, choices=[1])
+if config.get("hint_cli"):
+    parser.add_argument("--change-hints-version", type=int, choices=[1])
 if config.get("snapshot_cli") or config.get("acquisition_cli"):
     parser.add_argument("--cursor")
 args = parser.parse_args()
 declaration = config["metadata"].get("source_delta")
 canonical = declaration.get("family", args.source) if isinstance(declaration, dict) else args.source
+claim = None
+if getattr(args, "change_hints_version", None) is not None:
+    from agent_index.sources.provider_delta import parse_declaration
+    from agent_index.sources.provider_hints import read_hint_request
+    try:
+        claim = read_hint_request(
+            sys.stdin.buffer, args.source, parse_declaration(config["metadata"], args.source),
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    with (root / "hint-requests.jsonl").open("a") as stream:
+        stream.write(claim.to_json() + "\\n")
 with (root / "calls.jsonl").open("a") as stream:
     stream.write(json.dumps(sys.argv[1:]) + "\\n")
 if args.verb == "content-current-commit":
@@ -98,6 +112,11 @@ if args.verb != "content-current-commit" and isinstance(response, dict) and conf
         response = {**response, "source_delta": config.get(
             "delta_scope" if delta else "snapshot_scope", declaration,
         )}
+if claim is not None:
+    response = {
+        **response, "change_hints_version": 1,
+        "change_hints": config.get("hint_echo", claim.to_dict()),
+    }
 print(json.dumps(response))
 '''
 

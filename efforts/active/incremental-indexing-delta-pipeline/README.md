@@ -240,12 +240,14 @@ After the reviewed proposal, the operator admitted execution:
   corpus-wide listing. The bounded opt-in GitHub hinted-item slice
   [#14679](https://github.com/ThomasMichon/copilot-extensions/issues/14679)
   uses the existing page journal; larger discussions and full repair stay open.
-- [ ] Realize the reviewed
+- [x] Realize the reviewed
   [external provider change-hints proposal](external-provider-hints.md)
   under [#14961](https://github.com/ThomasMichon/copilot-extensions/issues/14961):
   negotiate exact v1 intent and optional hinted pages without changing
   ordinary providers, polling cursors or existing journal ownership.
-  This proposal is not implemented or permission to migrate a live source.
+  The [source contract](../../../plugins/agent-index/docs/external-provider-hints.md)
+  documents the bounded bridge and its independent release/adoption gates;
+  no live source migrates from this source change.
 - [ ] Move authoritative full enumeration into separately budgeted, resumable
   reconciliation slices. A missing checkpoint or expired cursor requests
   visible repair; it must not disguise an unlimited rebuild as a tiny update.
@@ -371,6 +373,24 @@ source-owner coordination rather than one large rewrite.
 
 ## Journal
 
+### 2026-11-28 - Implemented external provider hint bridge
+
+The shared connector now negotiates exact v1 hint intent and independently
+hinted acquisition pages. It sends the complete existing typed claim on
+bounded UTF-8 stdin and checks the executing scope, semantic echo and unchanged
+polling base before returning entries. Ordinary source/recovery identities,
+the four baseline verbs and the existing journal remain unchanged.
+
+Four small declaration/codec/response controls are enrolled in required units.
+The opt-in strict-parser and native-engine controls cover flat/page selection,
+old/new compatibility, rollback without ordinary retry, caller-required pages
+and interrupted hinted acquisition across fresh processes. A retained unit
+is not reacquired; partial acquisition does not embed, mutate the projection
+or advance the polling checkpoint. Native Windows and live-provider
+qualification are not claimed. Source delivery closes only this bounded
+Plan item; scale, authoritative full repair, separate consumer acceptance
+and all existing correctness/service owners remain open.
+
 ### 2026-11-28 - Proposed external provider change-hints bridge
 
 Issue #14961 claims the bounded [wire proposal](external-provider-hints.md).
@@ -382,6 +402,15 @@ platform-limited argv payloads. Runtime implementation follows review.
 Point v2, polling-refresh transport, cross-process HTTP accounting and live
 provider migration remain separate; existing correctness/service owners and
 the rest of this Plan/Validation Plan retain their gates.
+
+PR #14963 merged as `3547ec19eda1f490394c023a104899e0126f5aa9` after
+current-head Copilot approval with no active or inline findings and successful
+required checks. The managed Maintainer path waived only the separately
+authorized additional CODEOWNER vote. All three authored documents match the
+merge, and guarded source synchronization retained its recovery ref.
+The nine remaining Plan/Validation items stay open. Implementation of the
+reviewed hint bridge begins without claiming provider migration or runtime
+support from the proposal merge.
 
 ### 2026-11-25 - Compatibility and retained-regression acceptance
 
