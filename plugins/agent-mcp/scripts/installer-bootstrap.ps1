@@ -104,7 +104,8 @@ function Copy-McpBootstrapSupport {
     $support = Get-McpInstallerSupport
     foreach ($name in @(
         'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
-        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe',
+        'installer_pip_index.py'
     )) {
         $source = Join-Path $PSScriptRoot $name
         if (-not [IO.File]::Exists($source)) {

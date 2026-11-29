@@ -22,4 +22,19 @@ cases and three retained application-venv controls per Windows host.
 
 These are source/fixture controls, not installed-host qualification. Missing
 local interpreters or platform support are reported as skipped, never passed.
-Application construction/feed and removal policy remain separate.
+
+`tests/test_mcp_installer_construction.py` in `payload-invocation` runs the
+standalone installer's actual construction section against prepared managed
+Python, poisoned ambient selectors and raw/materialized layouts. It covers
+construction, unavailable preparation and completed-slot reuse; Windows also
+verifies that UV discovery preserves the already-admitted driver's Python
+without another helper lookup. A portable PowerShell control checks environment
+restoration after successful and failing construction.
+
+`tests/test_logger_installer_feed.py -k agent-mcp` reuses the shared offline feed
+matrix against MCP's real dependency section and canonical reader. It checks
+caller-relative configuration, site prefixes, UV working directories, explicit
+feed precedence, safe invalid-config refusal, missing support and reuse.
+Native jobs require all applicable construction/feed controls and reports without
+skips, separately from the retained helper, snapshot and command gates.
+Legacy removal policy remains a separate slice.
