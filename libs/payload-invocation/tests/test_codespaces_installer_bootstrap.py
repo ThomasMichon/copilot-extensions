@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib.util
 import json
 import os
@@ -101,27 +101,34 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
         "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
     )
     pull_requests = seed.scripts.parent.name == "agent-pull-requests"
-    stem = "pull_requests" if pull_requests else "codespaces"
-    title = "PullRequests" if pull_requests else "Codespaces"
-    target = "versioned_runtime_source.py" if pull_requests else "versioned_runtime.py"
+    ssh = seed.scripts.parent.name == "agent-ssh"
+    source_identity = pull_requests or ssh
+    stem = "pull_requests" if pull_requests else "ssh" if ssh else "codespaces"
+    title = "PullRequests" if pull_requests else "Ssh" if ssh else "Codespaces"
+    target = "versioned_runtime_source.py" if source_identity else "versioned_runtime.py"
     (seed.scripts / target).write_text(probe, encoding="utf-8")
     installer = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
     expression = (
-        r"^_source_runtime_identity\(\) \{.*?^\}" if pull_requests and shell == "bash" else
-        r"^function Get-SourceRuntimeIdentity \{.*?^\}" if pull_requests else
+        r"^_source_runtime_identity\(\) \{.*?^\}" if source_identity and shell == "bash" else
+        r"^function Get-SourceRuntimeIdentity \{.*?^\}" if source_identity else
         r"^_run_versioned_runtime\(\) \{.*?^\}" if shell == "bash" else
         r"^function Invoke-VersionedRuntime \{.*?^\}"
     )
     helper = re.search(expression, installer.read_text(), re.M | re.S)
     assert helper is not None
+    source_python = ""
+    if ssh and shell == "bash":
+        selector = re.search(r"^_source_python\(\) \{.*?^\}", installer.read_text(), re.M | re.S)
+        assert selector is not None
+        source_python = selector.group()
     if shell == "bash":
         code = (
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
             f"SCRIPT_DIR={_quote(seed.scripts, shell)}\n"
             f"PLUGIN_DIR={_quote(seed.scripts.parent, shell)}\nPACKAGE_VERSION=1.0.0\n"
-            f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
+            f"{support._bootstrap(seed.scripts.parent, shell)}\n{source_python}\n{helper.group()}\n"
             f"_initialize_{stem}_bootstrap {operation} || exit $?\n"
-            + ("_source_runtime_identity\n" if pull_requests else "_run_versioned_runtime --fixture\n")
+            + ("_source_runtime_identity\n" if source_identity else "_run_versioned_runtime --fixture\n")
         )
         command = [support._host(shell), "--noprofile", "--norc", "-c", code]
     else:
@@ -129,11 +136,11 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
             "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
             f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
-            f"$WheelProfile=''\n$script:{title}InstallerSelection=$null\n"
+            f"$WheelProfile=''\n$Action='install'\n$script:{title}InstallerSelection=$null\n"
             f"$PluginDir={_quote(seed.scripts.parent, shell)}\n$PackageVersion='1.0.0'\n"
             f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
             f"Initialize-{title}Bootstrap -Operation {operation}\n"
-            + ("Get-SourceRuntimeIdentity\n" if pull_requests else
+            + ("Get-SourceRuntimeIdentity\n" if source_identity else
                "$result=Invoke-VersionedRuntime -Arguments @('--fixture')\n"
                "$result.Output\nexit $result.ExitCode\n")
         )
@@ -148,7 +155,7 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
 
 @pytest.mark.parametrize("shell", support.HOSTS)
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
-@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests"), indirect=True)
+@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests", "agent-ssh"), indirect=True)
 @pytest.mark.parametrize(
     "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
              "cold-uv", "source-install", "source-stamp", "status"),
@@ -193,12 +200,14 @@ def test_codespaces_installer_seed(
     samples = []
     for _ in range(2 if mode in ("Prepare", "Inspect") else 1):
         started = time.monotonic()
-        if mode in ("source-install", "source-stamp", "status"):
+        if mode in ("source-install", "source-stamp", "source-status", "status"):
             proof = seed.root.parent / "source-proof.json"
             seed.env["SEED_SOURCE_PROOF"] = str(proof)
             (seed.scripts / "versioned_runtime_source.py").write_text(
                 "import json,os,sys\nfrom pathlib import Path\n"
-                "Path(os.environ['SEED_SOURCE_PROOF']).write_text(json.dumps({"
+                "target=Path(os.environ['SEED_SOURCE_PROOF'])\n"
+                "calls=json.loads(target.read_text())['calls'] if target.exists() else 0\n"
+                "target.write_text(json.dumps({'calls':calls+1,"
                 "'python':sys.executable,'isolated':sys.flags.isolated,"
                 "'bytecode':sys.dont_write_bytecode}),encoding='utf-8')\n"
                 "print(json.dumps({'runtime_version':'1.0.0'}))\n", encoding="utf-8",
@@ -211,6 +220,10 @@ def test_codespaces_installer_seed(
             entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
             text = entry.read_text()
             marker = (
+                "_initialize_source_runtime || exit 1\n"
+                if shell == "bash" and seed.scripts.parent.name == "agent-ssh" else
+                "Initialize-SourceRuntime\n"
+                if shell != "bash" and seed.scripts.parent.name == "agent-ssh" else
                 "    _initialize_source_runtime || exit 1\n"
                 if shell == "bash" and seed.scripts.parent.name == "agent-pull-requests" else
                 "if ($Action -in @('install', 'update', 'stamp', 'provision')) { Initialize-SourceRuntime }\n"
@@ -224,6 +237,11 @@ def test_codespaces_installer_seed(
                 if shell != "bash" and seed.scripts.parent.name == "agent-pull-requests" else
                 marker + "        exit 0\n"
             )
+            if seed.scripts.parent.name == "agent-ssh":
+                replacement = marker + (
+                    "_assert_source_runtime_identity || exit 1\n" * 2 + "exit 0\n"
+                    if shell == "bash" else "Assert-SourceRuntimeIdentity\n" * 2 + "exit 0\n"
+                )
             entry.write_text(text.replace(marker, replacement), encoding="utf-8")
             command = (
                 [support._host(shell), str(entry), action, "--install-dir", str(seed.root)]
@@ -241,8 +259,12 @@ def test_codespaces_installer_seed(
         samples.append(time.monotonic() - started)
         success = mode not in ("missing-uv", "missing-request", "unprepared", "status")
         if mode == "status":
-            expected = "agent-pull-requests status" if seed.scripts.parent.name == "agent-pull-requests" else "Agent Codespaces Status"
-            assert expected in result.stdout, result.stdout + result.stderr
+            if seed.scripts.parent.name == "agent-ssh":
+                # SSH retains source-receipt validation on status, but never acquires.
+                assert result.returncode != 0, result.stdout + result.stderr
+            else:
+                expected = "agent-pull-requests status" if seed.scripts.parent.name == "agent-pull-requests" else "Agent Codespaces Status"
+                assert expected in result.stdout, result.stdout + result.stderr
         else:
             assert (result.returncode == 0) == success, result.stdout + result.stderr
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
@@ -256,6 +278,8 @@ def test_codespaces_installer_seed(
             observed = json.loads(proof.read_text())
             assert Path(observed["python"]).resolve() == seed.python
             assert observed["isolated"] == 1 and observed["bytecode"]
+            if seed.scripts.parent.name == "agent-ssh":
+                assert observed["calls"] == 3
         elif mode == "status":
             assert not proof.exists()
         if not success or mode == "status":
@@ -266,16 +290,114 @@ def test_codespaces_installer_seed(
         assert not any("python install" in call for call in calls)
     if mode == "status":
         assert not calls
-    elif mode in ("Prepare", "Inspect", "cold-uv", "source-install", "source-stamp"):
+    elif mode in ("Prepare", "Inspect", "cold-uv", "source-install", "source-stamp", "source-status"):
         assert any(
             "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
             in call for call in calls
         )
+    if seed.scripts.parent.name == "agent-ssh" and mode.startswith("source-"):
+        assert sum("python find" in call for call in calls) == 1, calls
     record_property("codespaces_installer_seed", json.dumps({
         "plugin": seed.scripts.parent.name,
         "shell": shell, "materialized": materialized, "mode": mode,
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": samples,
+    }, sort_keys=True))
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-ssh",), indirect=True)
+def test_ssh_source_status_reuses_bootstrap(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    test_codespaces_installer_seed(seed, shell, materialized, "source-status", record_property)
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-ssh",), indirect=True)
+def test_ssh_stamp_retains_bootstrap_after_checkout_removal(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    source = seed.scripts.parents[2]
+    capture = source / "libs/agent-procutil/src/agent_procutil"
+    capture.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "libs/agent-procutil/src/agent_procutil/native_owned.sh", capture)
+    for name in (
+        "agent-procutil", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
+        "fleet-contracts", "machine-transport", "plugin-resolve", "update-driver",
+        "single-instance-lease",
+    ):
+        library = source / "libs" / name
+        library.mkdir(parents=True, exist_ok=True)
+        (library / "pyproject.toml").write_text(
+            f'[project]\nname="{name}"\nversion="1.0.0"\n', encoding="utf-8",
+        )
+    # Keep real stamp copying, materializers and publication; isolate binstub enrollment.
+    suffix = "sh" if shell == "bash" else "ps1"
+    entry = seed.scripts / ("install." + suffix)
+    text = entry.read_text()
+    pattern = r"^_deploy_binstub\(\) \{.*?^\}" if shell == "bash" else r"^function Write-Binstubs \{.*?^\}"
+    text, count = re.subn(
+        pattern, "_deploy_binstub() { :; }" if shell == "bash" else "function Write-Binstubs {}",
+        text, flags=re.M | re.S,
+    )
+    assert count == 1
+    entry.write_text(text, encoding="utf-8")
+    if os.name != "nt":
+        move = shutil.which("mv")
+        assert move
+        (seed.tools / "mv").symlink_to(move)
+
+    def run_entry(path: Path, action: str) -> subprocess.CompletedProcess[str]:
+        command = (
+            [support._host(shell), str(path), action, "--install-dir", str(seed.root)]
+            if shell == "bash" else
+            [support._host(shell), "-NoProfile", "-File", str(path),
+             "-Action", action, "-InstallDir", str(seed.root)]
+        )
+        return subprocess.run(
+            command, capture_output=True, text=True, env=seed.env,
+            cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+        )
+
+    before = {p.relative_to(seed.root): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    started = time.monotonic()
+    result = run_entry(entry, "stamp")
+    assert result.returncode == 0, result.stdout + result.stderr
+    snapshot = Path((seed.root / "payload-dir").read_text().strip())
+    assert snapshot.parent == seed.root / "snapshots"
+    for name in (
+        "bootstrap-uv.sh", "bootstrap-uv.ps1", "installer-instance-python-version.txt",
+        "native_owned.sh", "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+    ):
+        assert (snapshot / "scripts" / name).is_file(), name
+    assert all((seed.root / name).read_bytes() == value for name, value in before.items())
+    source.rename(source.with_name("unavailable-source"))
+    published = replace(seed, scripts=snapshot / "scripts", support=snapshot / "scripts")
+    entry = published.scripts / ("install." + suffix)
+    text = entry.read_text()
+    marker = "_initialize_source_runtime || exit 1\n" if shell == "bash" else "Initialize-SourceRuntime\n"
+    assert text.count(marker) == 1
+    probe = "import json,sys; print(json.dumps(sys.executable))"
+    stop = (
+        f'"$SSH_BOOTSTRAP_PYTHON" -I -B -c {_quote(probe, shell)}\nexit $?\n'
+        if shell == "bash" else
+        f"& $script:SshInstallerSelection.Python -I -B -c {_quote(probe, shell)}\nexit $LASTEXITCODE\n"
+    )
+    entry.write_text(text.replace(marker, marker + stop), encoding="utf-8")
+    result = run_entry(entry, "provision")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert Path(json.loads(result.stdout)).resolve() == seed.python
+    assert all((seed.root / name).read_bytes() == value for name, value in before.items())
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    record_property("codespaces_installer_seed", json.dumps({
+        "plugin": "agent-ssh", "shell": shell, "materialized": materialized, "mode": "snapshot",
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "samples_seconds": [time.monotonic() - started],
     }, sort_keys=True))
 
 

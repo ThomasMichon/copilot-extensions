@@ -636,26 +636,13 @@ function Remove-ConsoleTrampolines {
 # anything else (a git checkout) => local.
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
-    <# A python to run the stdlib-only versioned_runtime.py helper (#935).
-       Prefers the freshly-built slot venv python ($VenvDir, present at
-       mark-complete before the link is swapped), then the active link's
-       python, then a real base python via the `py` launcher -- avoiding the
-       Windows Store 'python' alias stub. Returns $null if none. #>
     if ($WheelProfile) { return $WheelPython }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        # Windows venv layout first; `bin/python` is the POSIX layout pwsh sees off Windows.
-        if ($d) { foreach ($rel in 'Scripts\python.exe', 'bin/python') { $p = Join-Path $d $rel; if (Test-Path $p) { return $p } } }
+    if ($Action -eq 'uninstall') {
+        . (Join-Path $PSScriptRoot 'uninstall-runtime.ps1')
+        return Get-UninstallPython
     }
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $launcher = (Get-Command py -ErrorAction Stop).Source
-        $exe = (Invoke-Hidden -FilePath $launcher -ArgList @('-3', '-c', 'import sys; print(sys.executable)')).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    return $null
+    if (-not $script:SshInstallerSelection) { Initialize-SshBootstrap -Operation Inspect }
+    return $script:SshInstallerSelection.Python
 }
 
 function Get-PayloadHash {
@@ -898,6 +885,26 @@ function Materialize-SnapshotInstallerEngine {
         $source = Resolve-SnapshotInstallerEngineSource -Ext $ext
         $destination = Join-Path $scriptsDir $name
         if ([System.IO.Path]::GetFullPath($source) -ne [System.IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $support = Get-SshInstallerSupport
+    foreach ($name in @(
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $PSScriptRoot $name
+        if (-not [IO.File]::Exists($source)) {
+            $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
+                Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+            } else { Join-Path $support $name }
+        }
+        if (-not [IO.File]::Exists($source) -and $name -like 'bootstrap-capture.*') {
+            $source = Join-Path $PSScriptRoot "_bootstrap_python/$name"
+        }
+        if (-not [IO.File]::Exists($source)) { throw "Snapshot installer support is unavailable: $name" }
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
@@ -1212,6 +1219,16 @@ function Set-SshRuntimeVersion([string]$Version) {
 
 $PackageVersion = $SrcVersion
 $NativeWheelSelection = $null
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:SshInstallerSelection = $null
+if (-not $WheelProfile -and -not $DryRun -and $Action -in @('install', 'update', 'provision')) {
+    Initialize-SshBootstrap -Operation Prepare
+} elseif (-not $WheelProfile -and $Action -in @('stamp', 'status') -and (
+    (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+    (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+)) {
+    Initialize-SshBootstrap -Operation Inspect
+}
 Initialize-SourceRuntime
 if ($WheelProfile) {
     $NativeWheelSelection = Get-NativeWheelSelection -Python $WheelPython `

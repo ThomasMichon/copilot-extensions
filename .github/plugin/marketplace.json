@@ -38,7 +38,7 @@
     {
       "name": "agent-codespaces",
       "description": "GitHub Codespaces lifecycle management, SSH transport, credential relay, and agent-bridge provider integration",
-      "version": "0.5.434-dev1",
+      "version": "0.5.435-dev1",
       "source": "plugins/agent-codespaces"
     },
     {
@@ -56,7 +56,7 @@
     {
       "name": "agent-ssh",
       "description": "SSH connectivity layer for the agent fabric: emit and verify machine-name SSH profiles from a normalized registry, and define the public transport-provider contract for pluggable direct or tunnel transports.",
-      "version": "0.1.410-dev1",
+      "version": "0.1.411-dev1",
       "source": "plugins/agent-ssh"
     },
     {
