@@ -341,7 +341,7 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   #4222/#4220/#8733/#5302 owners and separate source, consumer, native, release
   and serving evidence.
 
-- [ ] Contribute [strict standalone provider-source admission](standalone-provider-sources.md)
+- [x] Contribute [strict standalone provider-source admission](standalone-provider-sources.md)
   under #15037, preserving #5768's service ownership; review the explicit
   source form and selected-runtime contract before implementation.
 
@@ -371,7 +371,7 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   distinguishes source retention, required actor-free cases and native execution.
 - [ ] Require separate consumer evidence: shared-engine calls, exact vendored
   provenance, stable retrieval results and measured stage counts on real deltas.
-- [ ] Qualify the [standalone provider-source matrix](standalone-provider-sources.md#validation-matrix):
+- [x] Qualify the [standalone provider-source matrix](standalone-provider-sources.md#validation-matrix):
   strict parsing, positive external selection, actual selected-core/worker
   support and pre-effect refusal across upgrade/rollback; native composition
   stays separate from small required pure controls.
@@ -385,6 +385,13 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-11-29 - Absent vector deletion qualification
+
+[Focused correction and qualification](journal/2026/11.29%20absent-vector-deletions.md)
+records #15065's unrelated-model physical writes, the two shared deletion paths
+and native version/projection controls. Consumer-scale and whole-matrix gates
+remain separate.
 
 - [2026-11-28/29 external provider boundaries](journal/2026/11.28%20external-provider-boundaries.md):
   reviewed hint bridge, optional work observations, fresh-worker bootstrap and
