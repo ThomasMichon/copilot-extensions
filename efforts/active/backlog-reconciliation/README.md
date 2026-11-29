@@ -522,6 +522,13 @@ the non-public approval conversation.
 
 ## Plan
 
+The [exact release readback and reused keeper coverage](journal/2026/11.29-release-readback-and-reused-keepers.md)
+establishes #7352's present source-bound release/tag existence, but not artifact
+publication or a durable repair. Six unchanged whole keeper studies are reused
+with their specific acceptance gaps. Seven research pairs change; all seven
+issues, the parent gates and source/resource boundaries remain OPEN.
+No tracker effect, final verification unit, new census or native execution follows.
+
 The [remaining cutover diagnostics and owned acceptance](journal/2026/11.28-remaining-cutover-diagnostics-and-owned-acceptance.md)
 comparison credits #14974's lazy control-authority repair without completing
 #14962's successor diagnostics and persistent-cutover-failure requirements.

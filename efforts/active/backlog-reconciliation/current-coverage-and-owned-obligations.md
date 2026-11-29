@@ -7,6 +7,21 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [exact release readback and reused keeper coverage](journal/2026/11.29-release-readback-and-reused-keepers.md)
+establishes #7352's present release/tag existence for its exact reported source.
+The published prerelease has zero assets; neither existence nor a later source
+merge establishes successful publication or a case-specific durable repair.
+Six complete unchanged #8632/#8634/#8660/#8985/#9092/#9317 studies are reused
+with their actual retained producer, candidate-binding, copy/consumer and
+provider-state gaps. No new source or generated-copy body is read.
+
+Only these seven outcome/gap pairs change. At the retained 571-identity
+observation the classifications are 290 pending, 224 current-retained,
+35 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. All seven issues remain OPEN. No new census, closure,
+final verification unit, product/native execution or resource transfer occurs;
+all historical columns, other nodes and source/copy/ownership limits remain.
+
 The [remaining cutover diagnostics and owned acceptance](journal/2026/11.28-remaining-cutover-diagnostics-and-owned-acceptance.md)
 comparison distinguishes #14974's delivered lazy control-authority source from
 #14962's remaining successor-exit diagnostics and persistent cutover-failure

@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Exact release/tag existence without publication fulfillment; six unchanged keeper studies reused](journal/2026/11.29-release-readback-and-reused-keepers.md)
+
 - [2026-11-27 - One audited materializer completion, distinct JSON failure retained and 570 whole open](journal/2026/11.27-materializer-and-json-freeze.md)
 
 - [2026-11-27 - Two audited earlier verifier report retirements, unchanged human keeper and 571 whole open](journal/2026/11.27-earlier-verifier-inputs.md)
