@@ -1,0 +1,9 @@
+{
+  "comment": "Use the prepared uv-managed installer Python for state-preserving legacy removal",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

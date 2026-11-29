@@ -1978,6 +1978,8 @@ function Invoke-Stamp {
 
 function Get-FiniteUninstallPython {
     param([Parameter(Mandatory)][string]$InstallRoot)
+    Initialize-LoggerBootstrap -Operation Inspect -TimeoutMilliseconds 30000
+    $candidate = $script:LoggerInstallerSelection.Python
     $probe = @'
 import sys
 assert sys.version_info >= (3, 10)
@@ -1993,33 +1995,12 @@ for value in paths:
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 print(Path(sys.executable).resolve(strict=True))
 '@
-    $candidates = @()
-    foreach ($name in @('python3', 'python')) {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | ForEach-Object { $_.Source })
-    }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                foreach ($match in [regex]::Matches("$listed", '(?m)([A-Za-z]:[\\/].*python(?:[0-9.]*)?\.exe)"?\s*$')) {
-                    $candidates += $match.Groups[1].Value
-                }
-            }
-        } catch { }
-    }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        try {
-            $nativeError = ''
-            $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
-                '-I', '-B', '-c', $probe, $InstallRoot, $candidate
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
-                return $selected.Trim()
-            }
-        } catch { }
+    $nativeError = ''
+    $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
+        '-I', '-B', '-c', $probe, $InstallRoot, $candidate
+    ) -ErrorOutput ([ref]$nativeError)
+    if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
+        return $selected.Trim()
     }
     return $null
 }
