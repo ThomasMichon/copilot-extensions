@@ -430,8 +430,9 @@ It is checked before entries or paths are returned, protecting snapshot-derived
 tombstones as well as explicit deltas. These calls introduce neither new flags
 nor additional metadata probes; direct non-negotiated calls retain the legacy
 baseline. Old callers can ignore the additive echo and metadata; new callers
-handle supported rollback without guessing new syntax. Provider
-hint consumption remains unadvertised. These providers must retain the baseline
+handle supported rollback without guessing new syntax. Optional
+[external hint consumption](external-provider-hints.md) negotiates its own
+flat/page capabilities on this same boundary. These providers must retain the baseline
 through the consumer-upgrade and provider-rollback window; retirement requires
 a separate contract revision.
 

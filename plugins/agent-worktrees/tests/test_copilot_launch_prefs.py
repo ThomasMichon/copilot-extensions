@@ -4,33 +4,36 @@ context-tier preference into explicit CLI flags at launch time."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
+
+import pytest
 
 from agent_worktrees import copilot_launch_prefs as prefs
 
 
-def _write_settings(tmp_path, monkeypatch, data: dict) -> None:
+def _write_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: dict[str, object]) -> None:
     home = tmp_path / "home"
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text(json.dumps(data), encoding="utf-8")
-    monkeypatch.setattr(prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
 
 
-def test_no_settings_file_yields_no_flags(tmp_path, monkeypatch):
+def test_no_settings_file_yields_no_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
-    monkeypatch.setattr(prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert prefs.resolve_launch_pref_flags([]) == []
 
 
-def test_malformed_settings_file_yields_no_flags(tmp_path, monkeypatch):
+def test_malformed_settings_file_yields_no_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text("not json", encoding="utf-8")
-    monkeypatch.setattr(prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert prefs.resolve_launch_pref_flags([]) == []
 
 
-def test_line_comments_in_settings_file_are_tolerated(tmp_path, monkeypatch):
+def test_line_comments_in_settings_file_are_tolerated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Copilot CLI's own settings.json may be JSON-with-comments; a plain
     # json.loads would reject the whole file and silently drop every
     # preference, so this must not regress.
@@ -44,14 +47,14 @@ def test_line_comments_in_settings_file_are_tolerated(tmp_path, monkeypatch):
         '}\n',
         encoding="utf-8",
     )
-    monkeypatch.setattr(prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert prefs.resolve_launch_pref_flags([]) == [
         "--model", "claude-sonnet-5",
         "--reasoning-effort", "medium",
     ]
 
 
-def test_double_slash_inside_a_string_value_is_preserved(tmp_path, monkeypatch):
+def test_double_slash_inside_a_string_value_is_preserved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # _strip_line_comments must not treat "//" inside a quoted string as a
     # comment marker -- e.g. a URL-shaped value.
     home = tmp_path / "home"
@@ -59,13 +62,13 @@ def test_double_slash_inside_a_string_value_is_preserved(tmp_path, monkeypatch):
     (home / ".copilot" / "settings.json").write_text(
         '{"model": "https://example.test//model"}', encoding="utf-8"
     )
-    monkeypatch.setattr(prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert prefs.resolve_launch_pref_flags([]) == [
         "--model", "https://example.test//model",
     ]
 
 
-def test_full_preference_translates_to_cli_flags(tmp_path, monkeypatch):
+def test_full_preference_translates_to_cli_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(
         tmp_path,
         monkeypatch,
@@ -78,12 +81,12 @@ def test_full_preference_translates_to_cli_flags(tmp_path, monkeypatch):
     ]
 
 
-def test_partial_preference_only_emits_known_keys(tmp_path, monkeypatch):
+def test_partial_preference_only_emits_known_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(tmp_path, monkeypatch, {"model": "gpt-5.4"})
     assert prefs.resolve_launch_pref_flags([]) == ["--model", "gpt-5.4"]
 
 
-def test_non_string_or_empty_values_are_skipped(tmp_path, monkeypatch):
+def test_non_string_or_empty_values_are_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(
         tmp_path,
         monkeypatch,
@@ -92,27 +95,27 @@ def test_non_string_or_empty_values_are_skipped(tmp_path, monkeypatch):
     assert prefs.resolve_launch_pref_flags([]) == []
 
 
-def test_whitespace_only_value_is_skipped(tmp_path, monkeypatch):
+def test_whitespace_only_value_is_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(tmp_path, monkeypatch, {"model": "   "})
     assert prefs.resolve_launch_pref_flags([]) == []
 
 
-def test_padded_value_is_trimmed_before_emission(tmp_path, monkeypatch):
+def test_padded_value_is_trimmed_before_emission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(tmp_path, monkeypatch, {"model": " claude-sonnet-5 "})
     assert prefs.resolve_launch_pref_flags([]) == ["--model", "claude-sonnet-5"]
 
 
-def test_caller_supplied_bare_flag_is_never_duplicated(tmp_path, monkeypatch):
+def test_caller_supplied_bare_flag_is_never_duplicated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(tmp_path, monkeypatch, {"model": "claude-sonnet-5"})
     assert prefs.resolve_launch_pref_flags(["--model", "gpt-5.4"]) == []
 
 
-def test_caller_supplied_equals_flag_is_never_duplicated(tmp_path, monkeypatch):
+def test_caller_supplied_equals_flag_is_never_duplicated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(tmp_path, monkeypatch, {"model": "claude-sonnet-5"})
     assert prefs.resolve_launch_pref_flags(["--model=gpt-5.4"]) == []
 
 
-def test_only_overridden_keys_are_skipped_others_still_injected(tmp_path, monkeypatch):
+def test_only_overridden_keys_are_skipped_others_still_injected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(
         tmp_path,
         monkeypatch,
@@ -121,3 +124,14 @@ def test_only_overridden_keys_are_skipped_others_still_injected(tmp_path, monkey
     assert prefs.resolve_launch_pref_flags(["--model", "gpt-5.4"]) == [
         "--reasoning-effort", "medium",
     ]
+
+
+def test_resume_leaves_model_and_effort_to_the_conversation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags([], resuming=True) == ["--context", "long_context"]
+    assert prefs.resolve_launch_pref_flags(
+        ["--model=fusion", "--auto-tier=intelligence", "--context=default"], resuming=True,
+    ) == []

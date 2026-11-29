@@ -537,6 +537,49 @@ def test_launch_never_overrides_explicit_model_flag(
     assert cmd[cmd.index("--model") + 1] == "gpt-5.4"
 
 
+@pytest.mark.parametrize("arguments,resume_session", [
+    ([], "retained"),
+    (["--resume=retained"], None),
+    (["--resume", "retained"], None),
+    (["-r", "retained"], None),
+    (["--continue"], None),
+])
+@pytest.mark.parametrize("recovery", [False, True])
+def test_resume_does_not_inject_ambient_model_or_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str], resume_session: str | None, recovery: bool,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+    }), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    args = _args(arguments)
+    args.recovery = recovery
+    cmd = m._build_launch_cmd(_config(), args, "/w/wt", resume_session=resume_session)
+    native = json.loads(cmd[cmd.index("-NativeArgumentsJson") + 1])["args"] \
+        if "-NativeArgumentsJson" in cmd else cmd
+    assert "--model" not in native and "--reasoning-effort" not in native
+    assert native[-2:] == ["--context", "long_context"]
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--prompt", "--resume=literal"], ["--", "--resume=literal"],
+])
+def test_resume_shaped_data_does_not_suppress_new_session_preferences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str],
+) -> None:
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(
+        json.dumps({"model": "gpt-6.1-sol", "effortLevel": "medium"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    cmd = m._build_launch_cmd(_config(), _args(arguments), "/w/wt")
+    assert "--model" in cmd and "--reasoning-effort" in cmd
+
+
 def test_launch_never_overrides_flag_embedded_in_configured_template(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1869,6 +1912,72 @@ def test_pinned_resume_directory_survives_normalized_powershell_launch(
         "--resume=synthetic-anchor-origin", "--interactive", seed, *arguments[boundary:],
     ]
     assert Path(cwd_marker.read_text(encoding="utf-8").strip()) == selected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native PowerShell launch consumer")
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("override", [
+    [],
+    ["--model=fusion", "--auto-tier=intelligence"],
+    ["--model=claude-sonnet-5", "--reasoning-effort=high"],
+])
+def test_resume_preferences_reach_the_native_consumer_without_ambient_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: bool, override: list[str],
+) -> None:
+    from agent_procutil import no_window_kwargs
+    from agent_worktrees import installer
+    from agent_worktrees.embody_resume import with_resume
+
+    shell = shutil.which("pwsh")
+    if not shell:
+        pytest.skip("pwsh is unavailable")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    _stage_launch_command(scripts)
+    (scripts / "default-setup.ps1").write_bytes(
+        (Path(_SCRIPTS_DIR) / "default-setup.ps1").read_bytes(),
+    )
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+    }), encoding="utf-8")
+    consumer = tmp_path / "consumer.ps1"
+    consumer.write_text(
+        "ConvertTo-Json -Compress -InputObject @{argv=@($args); cwd=$PWD.Path}\n"
+        "$global:LASTEXITCODE = 0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(installer, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    config = dataclasses.replace(_config(), platform="windows")
+    config.repos["ext"] = cfg.RepoConfig(
+        anchor=str(tmp_path), worktree_root=str(tmp_path),
+        copilot_path={"windows": str(consumer)},
+    )
+    args = _args(override)
+    args.recovery = recovery
+    command = with_resume(m._build_launch_cmd(
+        config, args, str(tmp_path), resume_session="retained-conversation",
+    ), "retained-conversation")
+    command[0] = shell
+    env = {
+        **os.environ, "HOME": str(home), "USERPROFILE": str(home),
+        "PATH": str(tmp_path),
+        "AGENT_WORKTREES_MACHINE_SETTINGS_RECONCILED": "1",
+    }
+    env.pop("AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT", None)
+    completed = subprocess.run(
+        command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
+        **no_window_kwargs(),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    received = json.loads(completed.stdout.splitlines()[-1])
+    assert received["argv"] == [
+        "-C", str(tmp_path), *override, "--allow-all", "--experimental",
+        "--context", "long_context", "--resume=retained-conversation",
+    ]
+    assert Path(received["cwd"]) == tmp_path
 
 
 def _stage_launch_command(tmp_path: Path) -> Path:
