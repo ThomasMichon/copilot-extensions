@@ -2017,10 +2017,10 @@ def test_cmd_serve_reroots_cwd_to_runtime_dir(monkeypatch, tmp_path):
 
 @_needs_printf
 def test_cmd_serve_resolves_control_token_via_command(monkeypatch, tmp_path):
-    """The coordinator's actual serve path must receive a command-fetched
-    control token, not just the client-side ``client_control_token()``
-    helper -- ``_cmd_serve`` constructs ``Config`` directly rather than
-    calling it."""
+    """The coordinator's actual serve path must receive an on-demand
+    control authority backed by the token command, not just the client-side
+    ``client_control_token()`` helper -- ``_cmd_serve`` constructs ``Config``
+    directly rather than calling it. Startup must not fetch the token."""
     import argparse
 
     from agent_dispatch import __main__, runtime_version, server
@@ -2040,7 +2040,11 @@ def test_cmd_serve_resolves_control_token_via_command(monkeypatch, tmp_path):
     )
 
     assert __main__._cmd_serve(args) == 0
-    assert seen["cfg"].control_token == "fetched-ctl"
+    authority = seen["cfg"].control_token
+    assert authority.configured and authority.peek() is None
+    assert authority.current() is None  # never fetches on the caller
+    assert authority.wait_for_fetch(10.0)
+    assert authority.current() == "fetched-ctl"
 
 
 def test_cmd_serve_runtime_dir_resolution_failure_is_nonfatal(
