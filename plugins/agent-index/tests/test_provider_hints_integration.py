@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -17,13 +18,14 @@ from agent_index.indexing.path_index import PathIndex
 from agent_index.indexing.pending_crawl import PendingCrawls
 from agent_index.indexing.state import IndexState
 from agent_index.store.source_layout import LAYOUT, initialize_source_store
+from agent_index.store.multi_model_store import MultiModelStore
 
 pytestmark = [pytest.mark.portfolio_tier("T3"), pytest.mark.effect("filesystem")]
 
 
 def test_external_hints_resume_native_engine_without_reacquiring_acknowledged_unit(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT)
     receiver = hint_receiver(tmp_path, base="base")
     receiver.config["metadata"]["source_delta"]["change_hints_versions"] = []
@@ -38,7 +40,7 @@ def test_external_hints_resume_native_engine_without_reacquiring_acknowledged_un
     config.ensure_dirs()
     (tmp_path / "claim.json").write_text(claim().to_json(), encoding="utf-8")
 
-    def run(*, hinted=False):
+    def run(*, hinted: bool = False) -> subprocess.CompletedProcess[str]:
         receiver.save()
         return subprocess.run(
             [sys.executable, "-c", DRIVER, str(tmp_path), "1", "forge",
@@ -46,7 +48,7 @@ def test_external_hints_resume_native_engine_without_reacquiring_acknowledged_un
             capture_output=True, text=True, timeout=30, **no_window_kwargs(),
         )
 
-    def open_store():
+    def open_store() -> MultiModelStore:
         store = initialize_source_store(config)
         store.register_model(profile)
         return store
@@ -72,8 +74,10 @@ def test_external_hints_resume_native_engine_without_reacquiring_acknowledged_un
     store = open_store()
     assert store.get_document(FAMILY, "keep.md") is not None
     assert store.get_document(FAMILY, "gone.md") is None
-    assert store.get_document(FAMILY, "new.md").content == ENTRY["content"]
-    assert store.get_document(FAMILY, "second.md").content == ENTRY["content"]
+    new = store.get_document(FAMILY, "new.md")
+    second = store.get_document(FAMILY, "second.md")
+    assert new is not None and new.content == ENTRY["content"]
+    assert second is not None and second.content == ENTRY["content"]
     assert IndexState.load(config.state_file).sources["forge"].last_commit == "base"
     assert PendingCrawls(PathIndex(tmp_path / "paths.db")).sources() == []
     requests = [json.loads(line) for line in (tmp_path / "hint-requests.jsonl").read_text().splitlines()]

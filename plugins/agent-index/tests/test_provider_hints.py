@@ -6,6 +6,8 @@ import io
 import json
 import subprocess
 from dataclasses import replace
+from pathlib import Path
+from typing import cast
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -13,16 +15,19 @@ from test_provider_delta import DELTA, ENTRY, FAMILY, Receiver
 
 from agent_index.indexing.change_hints import ChangeHints, MetadataRevision, RefRange
 from agent_index.indexing.crawl import collect_source_changes
-from agent_index.indexing.hinted_crawl import require_hint_connector
+from agent_index.indexing.hinted_crawl import HintDiscovery, HintPageDiscovery, require_hint_connector
+from agent_index.indexing.manifest import CrawlManifest
 from agent_index.indexing.path_index import PathIndex
 from agent_index.indexing.pending_crawl import PendingCrawls, recovery_scope
 from agent_index.indexing.state import IndexState, SourceState
-from agent_index.sources.providers import ProviderError
+from agent_index.sources.providers import CliSourceConnector, ProviderError
 
 pytestmark = [pytest.mark.portfolio_tier("T3"), pytest.mark.effect("filesystem")]
 
 
-def hint_receiver(tmp_path, *, paged=True, base="--base"):
+def hint_receiver(
+    tmp_path: Path, *, paged: bool = True, base: str | None = "--base",
+) -> Receiver:
     receiver = Receiver(tmp_path)
     receiver.config.update(hint_cli=True, acquisition_cli=paged)
     receiver.config["metadata"]["source_delta"].update(
@@ -40,7 +45,7 @@ def hint_receiver(tmp_path, *, paged=True, base="--base"):
     return receiver
 
 
-def claim():
+def claim() -> ChangeHints:
     return ChangeHints(
         source="forge", canonical_family=FAMILY, account_id="principal-a",
         item_ids=("42", "7"), ref_ranges=(RefRange("base", "tip"),),
@@ -50,14 +55,18 @@ def claim():
 
 @pytest.mark.parametrize("base", [None, "", "--base"])
 @pytest.mark.parametrize("paged", [False, True])
-def test_actual_cli_negotiates_exact_stdin_and_preserves_poll_base(tmp_path, base, paged):
+def test_actual_cli_negotiates_exact_stdin_and_preserves_poll_base(
+    tmp_path: Path, base: str | None, paged: bool,
+) -> None:
     receiver = hint_receiver(tmp_path, paged=paged, base=base)
     connector = receiver.connector()
     identity = connector.recovery_identity
     discover = require_hint_connector(connector, claim())
     assert connector.discover_delta_page is None
-    result = discover(claim(), base, "-next") if paged else discover(claim(), base)
-    assert (result.delta if paged else result).commit == base
+    if paged:
+        assert cast(HintPageDiscovery, discover)(claim(), base, "-next").delta.commit == base
+    else:
+        assert cast(HintDiscovery, discover)(claim(), base).commit == base
     assert json.loads((tmp_path / "hint-requests.jsonl").read_text()) == claim().to_dict()
     assert receiver.calls() == [
         ["content-current-commit", "--source", "forge"],
@@ -76,7 +85,7 @@ def test_actual_cli_negotiates_exact_stdin_and_preserves_poll_base(tmp_path, bas
     assert baseline.discover_hints is None and baseline.discover_hints_page is None
 
 
-def test_old_callers_and_rolled_back_receivers_do_not_invent_hint_support(tmp_path):
+def test_old_callers_and_rolled_back_receivers_do_not_invent_hint_support(tmp_path: Path) -> None:
     receiver = hint_receiver(tmp_path)
     receiver.save()
     for verb in ("content-discover", "content-discover-changed", "content-list-paths"):
@@ -85,7 +94,7 @@ def test_old_callers_and_rolled_back_receivers_do_not_invent_hint_support(tmp_pa
         "content-discover-changed", "--source", "forge", "--change-hints-versoin", "1",
     ).returncode == 2
     connector = receiver.connector()
-    discover = require_hint_connector(connector, claim())
+    discover = cast(HintPageDiscovery, require_hint_connector(connector, claim()))
     receiver.config["hint_cli"] = False
     receiver.save()
     calls = len(receiver.calls())
@@ -99,10 +108,11 @@ def test_old_callers_and_rolled_back_receivers_do_not_invent_hint_support(tmp_pa
     assert rolled_back.discover_changed("base")
 
 
-def test_oversized_or_mismatched_claim_refuses_before_acquisition(tmp_path):
+def test_oversized_or_mismatched_claim_refuses_before_acquisition(tmp_path: Path) -> None:
     receiver = hint_receiver(tmp_path, paged=False)
     connector = receiver.connector()
     discover = connector.discover_hints
+    assert discover is not None
     for hints in (
         replace(claim(), source="alias"), replace(claim(), account_id="other"),
         replace(claim(), canonical_family=FAMILY + ":other"),
@@ -113,7 +123,7 @@ def test_oversized_or_mismatched_claim_refuses_before_acquisition(tmp_path):
     assert receiver.calls() == [["content-current-commit", "--source", "forge"]]
 
 
-def test_required_pages_do_not_fall_back_to_advertised_flat_hints(tmp_path):
+def test_required_pages_do_not_fall_back_to_advertised_flat_hints(tmp_path: Path) -> None:
     receiver = hint_receiver(tmp_path, paged=False)
     paths = PathIndex(tmp_path / "paths.db")
     with pytest.raises(ValueError, match="page"):
@@ -126,12 +136,13 @@ def test_required_pages_do_not_fall_back_to_advertised_flat_hints(tmp_path):
     assert PendingCrawls(paths).sources() == []
 
 
-def test_actual_receiver_bounds_utf8_stdin_before_backend_acquisition(tmp_path):
+def test_actual_receiver_bounds_utf8_stdin_before_backend_acquisition(tmp_path: Path) -> None:
     from agent_index.sources.provider_hints import MAX_HINT_BYTES, read_hint_request
 
     receiver = hint_receiver(tmp_path, paged=False, base=None)
     connector = receiver.connector()
     connector.current_commit()
+    assert connector._declaration is not None
     encoded = claim().to_json().encode()
     exact = encoded + b" " * (MAX_HINT_BYTES - len(encoded))
     assert read_hint_request(io.BytesIO(exact), "forge", connector._declaration) == claim()
@@ -145,7 +156,9 @@ def test_actual_receiver_bounds_utf8_stdin_before_backend_acquisition(tmp_path):
     assert len((tmp_path / "hint-requests.jsonl").read_text().splitlines()) == 1
 
 
-def test_retained_hinted_pages_reopen_original_claim_without_poll_or_index_mutation(tmp_path):
+def test_retained_hinted_pages_reopen_original_claim_without_poll_or_index_mutation(
+    tmp_path: Path,
+) -> None:
     receiver = hint_receiver(tmp_path)
     receiver.config["fail_acquisition"] = True
     paths = PathIndex(tmp_path / "paths.db")
@@ -156,7 +169,7 @@ def test_retained_hinted_pages_reopen_original_claim_without_poll_or_index_mutat
     state.sources["forge"].acquisition_scope = scope
     state.stored_families["forge"] = FAMILY
 
-    def collect(selected, hints=claim()):
+    def collect(selected: CliSourceConnector, hints: ChangeHints = claim()) -> CrawlManifest:
         return collect_source_changes(
             "forge", state=state, path_index=paths, full=False,
             source_aware=True, connector=selected, change_hints=hints,
@@ -165,6 +178,7 @@ def test_retained_hinted_pages_reopen_original_claim_without_poll_or_index_mutat
     with pytest.raises(ProviderError, match="temporarily unavailable"):
         collect(connector)
     pending = PendingCrawls(paths).read_payload("forge", scope)
+    assert pending is not None
     assert json.loads(pending)["cursor"] == "-next"
     assert json.loads(pending)["base_commit"] == "--base"
     assert paths.count() == 1
@@ -191,7 +205,9 @@ def test_retained_hinted_pages_reopen_original_claim_without_poll_or_index_mutat
 
 
 @pytest.mark.parametrize("drift", ["account", "base", "claim", "capability", "partial"])
-def test_changed_resume_contract_keeps_retained_unit_and_committed_state(tmp_path, drift):
+def test_changed_resume_contract_keeps_retained_unit_and_committed_state(
+    tmp_path: Path, drift: str,
+) -> None:
     receiver = hint_receiver(tmp_path)
     receiver.config["fail_acquisition"] = True
     paths = PathIndex(tmp_path / "paths.db")
@@ -202,7 +218,7 @@ def test_changed_resume_contract_keeps_retained_unit_and_committed_state(tmp_pat
     state.sources["forge"].acquisition_scope = scope
     state.stored_families["forge"] = FAMILY
 
-    def collect(selected):
+    def collect(selected: CliSourceConnector) -> CrawlManifest:
         return collect_source_changes(
             "forge", state=state, path_index=paths, full=False,
             source_aware=True, connector=selected, change_hints=claim(),
@@ -227,3 +243,26 @@ def test_changed_resume_contract_keeps_retained_unit_and_committed_state(tmp_pat
     assert PendingCrawls(paths).read_payload("forge", scope) == pending
     assert paths.count() == 1
     assert state.sources["forge"].last_commit == "--base"
+
+
+@pytest.mark.parametrize("cursor", ["next", "", False, 1])
+def test_flat_continuation_refuses_before_claim_or_index_mutation(
+    tmp_path: Path, cursor: object,
+) -> None:
+    receiver = hint_receiver(tmp_path, paged=False, base="base")
+    receiver.config["delta"].update(acquisition_page_version=1, cursor=cursor)
+    paths = PathIndex(tmp_path / "paths.db")
+    paths.mark_indexed(FAMILY, "keep.md", chunk_count=1)
+    state = IndexState(sources={"forge": SourceState(last_commit="base")})
+    connector = receiver.connector()
+    state.sources["forge"].acquisition_scope = recovery_scope("forge", connector)
+    state.stored_families["forge"] = FAMILY
+    with pytest.raises(ProviderError, match="continuation cursor"):
+        collect_source_changes(
+            "forge", state=state, path_index=paths, full=False,
+            source_aware=True, connector=connector, change_hints=claim(),
+        )
+    assert paths.count() == 1
+    assert state.sources["forge"].last_commit == "base"
+    assert PendingCrawls(paths).sources() == []
+    assert len(receiver.calls()) == 2

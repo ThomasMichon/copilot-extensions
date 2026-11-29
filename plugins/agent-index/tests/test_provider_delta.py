@@ -6,11 +6,13 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from agent_procutil import no_window_kwargs
 
 from agent_index.sources.providers import CliSourceConnector, ProviderError, ProviderManifest
+from agent_index.sources.base import FileEntry
 
 FAMILY = "forge:repo"
 DECLARATION = {
@@ -126,7 +128,7 @@ class Receiver:
         self.root = root
         self.script = root / "provider.py"
         self.script.write_text(PROVIDER, encoding="utf-8")
-        self.config: dict = {
+        self.config: dict[str, Any] = {
             "new": new,
             "metadata": {"commit": "metadata-tip", **(
                 {"source_delta": dict(DECLARATION)} if new else {}
@@ -156,7 +158,9 @@ class Receiver:
         )
 
 
-def test_new_caller_legacy_receiver_reconciles_without_new_flags(tmp_path, caplog):
+def test_new_caller_legacy_receiver_reconciles_without_new_flags(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     receiver = Receiver(tmp_path, new=False)
     connector = receiver.connector()
     assert connector.source_name == "forge"
@@ -177,7 +181,7 @@ def test_new_caller_legacy_receiver_reconciles_without_new_flags(tmp_path, caplo
     assert "reconcil" in caplog.text.lower()
 
 
-def test_old_caller_new_receiver_retains_four_verb_baseline(tmp_path):
+def test_old_caller_new_receiver_retains_four_verb_baseline(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     result = receiver.invoke("content-current-commit", "--source", "forge")
     assert result.returncode == 0
@@ -194,7 +198,7 @@ def test_old_caller_new_receiver_retains_four_verb_baseline(tmp_path):
 
 
 @pytest.mark.parametrize("first", ["source_name", "recovery_identity", "delta_available", "cursor"])
-def test_metadata_is_one_snapshot_and_canonical_family_is_stable(tmp_path, first):
+def test_metadata_is_one_snapshot_and_canonical_family_is_stable(tmp_path: Path, first: str) -> None:
     receiver = Receiver(tmp_path)
     connector = receiver.connector()
     if first == "cursor":
@@ -219,7 +223,7 @@ def test_metadata_is_one_snapshot_and_canonical_family_is_stable(tmp_path, first
     ]
 
 
-def test_delta_without_base_and_full_reconciliation_remain_separate(tmp_path):
+def test_delta_without_base_and_full_reconciliation_remain_separate(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     connector = receiver.connector()
     assert connector.discover_delta(None).complete is True
@@ -234,7 +238,9 @@ def test_delta_without_base_and_full_reconciliation_remain_separate(tmp_path):
 
 @pytest.mark.parametrize("mode", ["v1", "legacy", "future"])
 @pytest.mark.parametrize("full", [True, False])
-def test_collection_and_journal_preserve_canonical_family(tmp_path, mode, full):
+def test_collection_and_journal_preserve_canonical_family(
+    tmp_path: Path, mode: str, full: bool,
+) -> None:
     from agent_index.indexing.crawl import collect_source_changes
     from agent_index.indexing.path_index import PathIndex
     from agent_index.indexing.pending_crawl import PendingCrawls, recovery_scope
@@ -287,7 +293,9 @@ def test_collection_and_journal_preserve_canonical_family(tmp_path, mode, full):
 
 
 @pytest.mark.parametrize("field", ["account", "target"])
-def test_full_crawl_retargeting_cannot_accept_tombstones_or_journal(tmp_path, field, monkeypatch):
+def test_full_crawl_retargeting_cannot_accept_tombstones_or_journal(
+    tmp_path: Path, field: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_index.indexing.crawl import collect_source_changes
     from agent_index.indexing.path_index import PathIndex
     from agent_index.indexing.pending_crawl import PendingCrawls, recovery_scope
@@ -306,7 +314,7 @@ def test_full_crawl_retargeting_cannot_accept_tombstones_or_journal(tmp_path, fi
     parsed = []
     original_parser = connector._entries
 
-    def record_entries(data, verb):
+    def record_entries(data: Any, verb: str) -> list[FileEntry]:
         parsed.append(data)
         return original_parser(data, verb)
 
@@ -327,7 +335,7 @@ def test_full_crawl_retargeting_cannot_accept_tombstones_or_journal(tmp_path, fi
     ]
 
 
-def _snapshot_operation(connector, operation):
+def _snapshot_operation(connector: CliSourceConnector, operation: str) -> Any:
     method = getattr(connector, operation)
     return method("base") if operation == "discover_changed" else method()
 
@@ -338,11 +346,14 @@ def _snapshot_operation(connector, operation):
     {"family": "forge:repo:other"}, {"account": "principal-b"},
     {"target": "https://other.example.invalid/api"},
 ])
-def test_negotiated_snapshot_operations_require_matching_echo(tmp_path, operation, echo):
+def test_negotiated_snapshot_operations_require_matching_echo(
+    tmp_path: Path, operation: str, echo: str | dict[str, Any],
+) -> None:
     receiver = Receiver(tmp_path)
     if echo == "missing":
         receiver.config["echo_snapshot_scope"] = False
     else:
+        assert isinstance(echo, dict)
         receiver.config["snapshot_scope"] = {**DECLARATION, **echo}
     connector = receiver.connector()
     assert connector.delta_available
@@ -354,7 +365,9 @@ def test_negotiated_snapshot_operations_require_matching_echo(tmp_path, operatio
 
 
 @pytest.mark.parametrize("operation", ["discover", "discover_changed", "list_paths"])
-def test_matching_negotiated_snapshot_echo_preserves_old_syntax(tmp_path, operation):
+def test_matching_negotiated_snapshot_echo_preserves_old_syntax(
+    tmp_path: Path, operation: str,
+) -> None:
     receiver = Receiver(tmp_path)
     connector = receiver.connector()
     assert connector.source_name == FAMILY
@@ -369,7 +382,9 @@ def test_matching_negotiated_snapshot_echo_preserves_old_syntax(tmp_path, operat
 
 @pytest.mark.parametrize("operation", ["discover", "discover_changed", "list_paths"])
 @pytest.mark.parametrize("new", [True, False])
-def test_unnegotiated_snapshot_calls_do_not_probe_or_require_echo(tmp_path, operation, new):
+def test_unnegotiated_snapshot_calls_do_not_probe_or_require_echo(
+    tmp_path: Path, operation: str, new: bool,
+) -> None:
     receiver = Receiver(tmp_path, new=new)
     receiver.config["echo_snapshot_scope"] = False
     connector = receiver.connector()
@@ -380,7 +395,9 @@ def test_unnegotiated_snapshot_calls_do_not_probe_or_require_echo(tmp_path, oper
 
 
 @pytest.mark.parametrize("field", ["account", "target"])
-def test_runtime_retarget_after_negotiation_is_refused_before_return(tmp_path, field, monkeypatch):
+def test_runtime_retarget_after_negotiation_is_refused_before_return(
+    tmp_path: Path, field: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     receiver = Receiver(tmp_path)
     connector = receiver.connector()
     assert connector.current_commit() == "metadata-tip"
@@ -390,7 +407,7 @@ def test_runtime_retarget_after_negotiation_is_refused_before_return(tmp_path, f
     parsed = []
     original_parser = connector._entries
 
-    def record_entries(data, verb):
+    def record_entries(data: Any, verb: str) -> list[FileEntry]:
         parsed.append(data)
         return original_parser(data, verb)
 
@@ -412,7 +429,9 @@ def test_runtime_retarget_after_negotiation_is_refused_before_return(tmp_path, f
     ("family", "forge:repo:other"), ("family", "forge:other"),
     ("account", "principal-b"), ("target", "https://other.example.invalid/api"),
 ])
-def test_delta_scope_echo_must_match_negotiated_contract_and_scope(tmp_path, field, value):
+def test_delta_scope_echo_must_match_negotiated_contract_and_scope(
+    tmp_path: Path, field: str, value: object,
+) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["delta_scope"] = {**DECLARATION, field: value}
     with pytest.raises(ProviderError):
@@ -422,7 +441,7 @@ def test_delta_scope_echo_must_match_negotiated_contract_and_scope(tmp_path, fie
 
 
 @pytest.mark.parametrize("field", ["contract", "versions", "family", "account", "target"])
-def test_delta_scope_echo_requires_complete_declaration(tmp_path, field):
+def test_delta_scope_echo_requires_complete_declaration(tmp_path: Path, field: str) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["delta_scope"] = {key: value for key, value in DECLARATION.items() if key != field}
     with pytest.raises(ProviderError):
@@ -431,7 +450,7 @@ def test_delta_scope_echo_requires_complete_declaration(tmp_path, field):
 
 
 @pytest.mark.parametrize("value", [None, [], "scope"])
-def test_delta_scope_echo_requires_object(tmp_path, value):
+def test_delta_scope_echo_requires_object(tmp_path: Path, value: object) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["delta_scope"] = value
     with pytest.raises(ProviderError):
@@ -439,7 +458,7 @@ def test_delta_scope_echo_requires_object(tmp_path, value):
     assert len(receiver.calls()) == 2
 
 
-def test_delta_response_without_scope_echo_never_retries_legacy(tmp_path):
+def test_delta_response_without_scope_echo_never_retries_legacy(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["echo_scope"] = False
     with pytest.raises(ProviderError, match="source_delta"):
@@ -448,7 +467,7 @@ def test_delta_response_without_scope_echo_never_retries_legacy(tmp_path):
     assert "--delta-version" in receiver.calls()[-1]
 
 
-def test_matching_scope_echo_can_narrow_support_to_negotiated_v1(tmp_path):
+def test_matching_scope_echo_can_narrow_support_to_negotiated_v1(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["metadata"]["source_delta"]["versions"] = [2, 1]
     receiver.config["delta_scope"] = {**DECLARATION, "versions": [1]}
@@ -456,7 +475,9 @@ def test_matching_scope_echo_can_narrow_support_to_negotiated_v1(tmp_path):
     assert len(receiver.calls()) == 2
 
 
-def test_unknown_valid_versions_select_visible_legacy_reconciliation(tmp_path, caplog):
+def test_unknown_valid_versions_select_visible_legacy_reconciliation(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["metadata"]["source_delta"]["versions"] = [2]
     connector = receiver.connector()
@@ -468,7 +489,7 @@ def test_unknown_valid_versions_select_visible_legacy_reconciliation(tmp_path, c
     assert all("--delta-version" not in args for args in receiver.calls())
 
 
-def test_supported_version_is_selected_from_explicit_set(tmp_path):
+def test_supported_version_is_selected_from_explicit_set(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["metadata"]["source_delta"]["versions"] = [2, 1]
     connector = receiver.connector()
@@ -484,7 +505,9 @@ def test_supported_version_is_selected_from_explicit_set(tmp_path):
     ("target", "https://user:pass@example.invalid/api"),
     ("target", "https://example.invalid/api?token=opaque"),
 ])
-def test_invalid_declaration_refuses_before_acquisition(tmp_path, field, value):
+def test_invalid_declaration_refuses_before_acquisition(
+    tmp_path: Path, field: str, value: object,
+) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["metadata"]["source_delta"][field] = value
     connector = receiver.connector()
@@ -494,14 +517,14 @@ def test_invalid_declaration_refuses_before_acquisition(tmp_path, field, value):
 
 
 @pytest.mark.parametrize("field", ["contract", "versions", "family", "account", "target"])
-def test_declaration_fields_cannot_be_implicitly_defaulted(tmp_path, field):
+def test_declaration_fields_cannot_be_implicitly_defaulted(tmp_path: Path, field: str) -> None:
     receiver = Receiver(tmp_path)
     del receiver.config["metadata"]["source_delta"][field]
     with pytest.raises(ProviderError, match="source_delta"):
         receiver.connector().current_commit()
 
 
-def test_family_cannot_expand_invoked_subtree(tmp_path):
+def test_family_cannot_expand_invoked_subtree(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["metadata"]["source_delta"]["family"] = "forge"
     with pytest.raises(ProviderError, match="source_delta"):
@@ -509,7 +532,7 @@ def test_family_cannot_expand_invoked_subtree(tmp_path):
 
 
 @pytest.mark.parametrize("field", ["target", "account", "family"])
-def test_retargeting_changes_recovery_scope_for_same_command(tmp_path, field):
+def test_retargeting_changes_recovery_scope_for_same_command(tmp_path: Path, field: str) -> None:
     from agent_index.indexing.manifest import CrawlManifest
     from agent_index.indexing.path_index import PathIndex
     from agent_index.indexing.pending_crawl import PendingCrawls, recovery_scope
@@ -532,7 +555,7 @@ def test_retargeting_changes_recovery_scope_for_same_command(tmp_path, field):
     assert journal.load("alias", scope) is not None
 
 
-def test_command_and_requested_subtree_are_in_recovery_scope(tmp_path):
+def test_command_and_requested_subtree_are_in_recovery_scope(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     first = receiver.connector()
     manifest = ProviderManifest("forge", (sys.executable, "-u", str(receiver.script)))
@@ -540,7 +563,7 @@ def test_command_and_requested_subtree_are_in_recovery_scope(tmp_path):
     assert first.recovery_identity != receiver.connector(FAMILY).recovery_identity
 
 
-def test_provider_rollback_does_not_reuse_cached_capability_across_connectors(tmp_path):
+def test_provider_rollback_does_not_reuse_cached_capability_across_connectors(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     prior = receiver.connector().recovery_identity
     receiver.config["new"] = False
@@ -553,7 +576,7 @@ def test_provider_rollback_does_not_reuse_cached_capability_across_connectors(tm
 
 
 @pytest.mark.parametrize("field", ["version", "upserts", "deletions", "commit", "complete"])
-def test_delta_requires_all_fields(tmp_path, field):
+def test_delta_requires_all_fields(tmp_path: Path, field: str) -> None:
     receiver = Receiver(tmp_path)
     del receiver.config["delta"][field]
     with pytest.raises(ProviderError):
@@ -578,7 +601,9 @@ def test_delta_requires_all_fields(tmp_path, field):
     ("deletions", ["gone.md"]),
     ("deletions", [{"source": FAMILY, "path": "gone.md"}] * 2),
 ])
-def test_invalid_delta_refuses_without_legacy_retry(tmp_path, field, value):
+def test_invalid_delta_refuses_without_legacy_retry(
+    tmp_path: Path, field: str, value: object,
+) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["delta"][field] = value
     with pytest.raises(ProviderError):
@@ -588,7 +613,7 @@ def test_invalid_delta_refuses_without_legacy_retry(tmp_path, field, value):
 
 
 @pytest.mark.parametrize("failure", ["fail_delta", "truncate_delta"])
-def test_process_failure_never_replays_legacy_discovery(tmp_path, failure):
+def test_process_failure_never_replays_legacy_discovery(tmp_path: Path, failure: str) -> None:
     receiver = Receiver(tmp_path)
     receiver.config[failure] = True
     with pytest.raises(ProviderError, match="exited 7|malformed JSON"):
@@ -596,18 +621,19 @@ def test_process_failure_never_replays_legacy_discovery(tmp_path, failure):
     assert len(receiver.calls()) == 2
 
 
-def test_empty_complete_delta_does_not_infer_tombstones_from_metadata(tmp_path):
+def test_empty_complete_delta_does_not_infer_tombstones_from_metadata(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["delta"] = {
         "version": 1, "upserts": [], "deletions": [], "commit": None, "complete": True,
     }
     delta = receiver.connector().discover_delta(None)
-    assert delta.deletions == delta.upserts == []
+    assert delta.deletions == []
+    assert delta.upserts == []
     assert delta.commit is None
     assert len(receiver.calls()) == 2
 
 
-def test_declared_subtree_upserts_and_tombstones_are_valid(tmp_path):
+def test_declared_subtree_upserts_and_tombstones_are_valid(tmp_path: Path) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["metadata"]["extra"] = {"future": True}
     receiver.config["delta"]["upserts"] = [{**ENTRY, "source": FAMILY + ":issues"}]
@@ -617,7 +643,7 @@ def test_declared_subtree_upserts_and_tombstones_are_valid(tmp_path):
 
 
 @pytest.mark.parametrize("value", [None, [], "v1"])
-def test_nonobject_optional_declaration_is_invalid(tmp_path, value):
+def test_nonobject_optional_declaration_is_invalid(tmp_path: Path, value: object) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["metadata"]["source_delta"] = value
     with pytest.raises(ProviderError, match="source_delta"):
@@ -625,7 +651,7 @@ def test_nonobject_optional_declaration_is_invalid(tmp_path, value):
 
 
 @pytest.mark.parametrize("value", [None, [], {"entries": []}])
-def test_non_delta_responses_are_not_treated_as_empty(tmp_path, value):
+def test_non_delta_responses_are_not_treated_as_empty(tmp_path: Path, value: object) -> None:
     receiver = Receiver(tmp_path)
     receiver.config["delta"] = value
     with pytest.raises(ProviderError, match="requires"):
@@ -634,7 +660,7 @@ def test_non_delta_responses_are_not_treated_as_empty(tmp_path, value):
 
 
 @pytest.mark.parametrize("phase", ["before", "metadata", "acquisition"])
-def test_cancellation_checked_around_each_process(tmp_path, phase):
+def test_cancellation_checked_around_each_process(tmp_path: Path, phase: str) -> None:
     receiver = Receiver(tmp_path)
     connector = receiver.connector()
 
@@ -649,7 +675,7 @@ def test_cancellation_checked_around_each_process(tmp_path, phase):
 
 
 @pytest.mark.parametrize("operation", ["discover", "discover_changed", "list_paths"])
-def test_legacy_cancellation_after_process(tmp_path, operation):
+def test_legacy_cancellation_after_process(tmp_path: Path, operation: str) -> None:
     receiver = Receiver(tmp_path, new=False)
     connector = receiver.connector()
 

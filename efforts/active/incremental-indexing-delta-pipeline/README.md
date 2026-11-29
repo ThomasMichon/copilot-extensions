@@ -373,6 +373,24 @@ source-owner coordination rather than one large rewrite.
 
 ## Journal
 
+### 2026-11-28 - External hint review and required-check correction
+
+Review of #14968 found that a flat hinted response could discard an
+acquisition continuation. The bridge now refuses every non-null flat cursor
+before entry parsing. Actor-free controls and four actual-collector cases
+cover refusal without accepting a claim, changing indexed paths or advancing
+the polling checkpoint.
+
+The required whole-file strict ratchet exposed untyped touched fixtures and
+the optional subprocess-input mapping. Their explicit types now pass all nine
+selected files for both modeled platforms. The final hint-process file passes
+20 cases; 136 unchanged baseline/native cases passed in the preceding packet,
+and the four actor-free controls pass separately. These are not native Windows
+or live-provider qualification. The test-guide addition was removed because
+the existing file is one byte below its size cap; detailed qualification stays
+in the provider-owned contract. Required hosted CI and a new passing review
+remain delivery gates.
+
 ### 2026-11-28 - Implemented external provider hint bridge
 
 The shared connector now negotiates exact v1 hint intent and independently

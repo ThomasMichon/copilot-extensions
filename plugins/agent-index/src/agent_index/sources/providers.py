@@ -413,6 +413,7 @@ class CliSourceConnector:
         if cancel_check is not None:
             cancel_check()
         cmd = [*self._manifest.command, verb, *args]
+        input_kwargs: dict[str, Any] = {"input": input_text} if input_text is not None else {}
         try:
             result = subprocess.run(  # noqa: S603 -- provider path is operator-configured
                 cmd,
@@ -422,7 +423,7 @@ class CliSourceConnector:
                 errors="replace",
                 timeout=_verb_timeout(),
                 check=False,
-                **({"input": input_text} if input_text is not None else {}),
+                **input_kwargs,
                 **no_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:

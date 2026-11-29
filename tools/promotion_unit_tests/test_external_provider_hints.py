@@ -8,6 +8,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, NoReturn
 
 import pytest
 
@@ -15,7 +16,7 @@ SOURCE = Path(__file__).resolve().parents[2] / "plugins/agent-index/src/agent_in
 
 
 @pytest.fixture
-def api(monkeypatch):
+def api(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     for suffix in ("", ".sources", ".indexing"):
         package = ModuleType("agent_index" + suffix)
         package.__path__ = []
@@ -49,10 +50,11 @@ def api(monkeypatch):
     )
 
 
-def test_hint_capabilities_are_distinct_optional_and_strict(api):
+def test_hint_capabilities_are_distinct_optional_and_strict(api: SimpleNamespace) -> None:
     parse = api.provider_delta.parse_declaration
     for field in ("change_hints_versions", "hint_acquisition_page_versions"):
-        for bad in (None, True, "1", [True], [0], [1, 1], [{}]):
+        invalid: tuple[object, ...] = (None, True, "1", [True], [0], [1, 1], [{}])
+        for bad in invalid:
             with pytest.raises(ValueError, match=field):
                 parse({"source_delta": {**api.raw, field: bad}}, "forge")
     for changes, flat, pages in (
@@ -67,7 +69,9 @@ def test_hint_capabilities_are_distinct_optional_and_strict(api):
         assert not declaration.acquisition_page_available
 
 
-def test_bounded_utf8_stdin_preserves_complete_claim_and_checks_actual_scope(api):
+def test_bounded_utf8_stdin_preserves_complete_claim_and_checks_actual_scope(
+    api: SimpleNamespace,
+) -> None:
     codec = api.provider_hints
     encoded = codec.encode_hint_request(api.claim, "forge", api.declaration).encode()
     exact = encoded + b" " * (codec.MAX_HINT_BYTES - len(encoded))
@@ -94,7 +98,7 @@ def test_bounded_utf8_stdin_preserves_complete_claim_and_checks_actual_scope(api
         )
 
 
-def response(api, base=None):
+def response(api: SimpleNamespace, base: str | None = None) -> dict[str, Any]:
     return {
         "version": 1, "commit": base, "upserts": [], "deletions": [], "complete": True,
         "source_delta": api.raw, "change_hints_version": 1,
@@ -102,7 +106,9 @@ def response(api, base=None):
     }
 
 
-def test_flat_and_page_responses_preserve_null_or_empty_base_without_ordinary_pages(api):
+def test_flat_and_page_responses_preserve_null_or_empty_base_without_ordinary_pages(
+    api: SimpleNamespace,
+) -> None:
     for base in (None, "", "--base"):
         for paged in (False, True):
             result = api.provider_hints.parse_hint_response(
@@ -114,10 +120,17 @@ def test_flat_and_page_responses_preserve_null_or_empty_base_without_ordinary_pa
     assert api.provider_hints.parse_hint_response(
         data, api.declaration, lambda *_: [], api.claim, None, paged=False,
     ).complete
+    for cursor in ("next", "", False, 1):
+        with pytest.raises(ValueError, match="continuation cursor"):
+            api.provider_hints.parse_hint_response(
+                {**response(api), "cursor": cursor}, api.declaration,
+                lambda *_: pytest.fail("flat continuation reached entry parser"),
+                api.claim, None, paged=False,
+            )
 
 
-def test_drifted_claim_scope_base_or_capability_refuses_before_entries(api):
-    mutations = [
+def test_drifted_claim_scope_base_or_capability_refuses_before_entries(api: SimpleNamespace) -> None:
+    mutations: list[dict[str, Any]] = [
         {"commit": ""}, {"change_hints_version": True}, {"change_hints_version": 2},
         {"change_hints": {**api.claim.to_dict(), "event_ids": []}},
         {"change_hints": {**api.claim.to_dict(), "ref_ranges": []}},
@@ -130,7 +143,7 @@ def test_drifted_claim_scope_base_or_capability_refuses_before_entries(api):
         {"source_delta": {**api.raw, "hint_acquisition_page_versions": []}},
     ]
 
-    def entries(*_):
+    def entries(*_: object) -> NoReturn:
         pytest.fail("unvalidated response reached entries")
 
     for mutation in mutations:

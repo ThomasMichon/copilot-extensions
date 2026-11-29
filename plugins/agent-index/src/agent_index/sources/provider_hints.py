@@ -76,6 +76,8 @@ def parse_hint_response(
         raise ValueError("Hint response must preserve the original polling checkpoint")
     if paged:
         return parse_acquisition_unit(data, declaration, parse_entries)
+    if data.get("cursor") is not None:
+        raise ValueError("Flat hinted delta cannot contain an acquisition continuation cursor")
     return parse_delta(data, declaration, parse_entries)
 
 

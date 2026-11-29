@@ -59,6 +59,8 @@ The delta `commit` must equal the original polling base, including `null`
 versus `""`; metadata commits never replace it. Flat completion covers the
 entire named hint claim, not a polling interval or full corpus. Explicit
 tombstones remain delta evidence; hints and absence are not delete authority.
+A flat reply must omit `cursor` or set it to `null`; any other value refuses
+before entry parsing, even if the reply also declares an acquisition page.
 
 Hinted pages additionally require `acquisition_page_version: 1`, explicit
 `cursor`, and positive hinted-page support in the echo. Shared unit validation
