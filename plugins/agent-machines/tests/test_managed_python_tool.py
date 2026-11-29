@@ -20,7 +20,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import agent_procutil
 import pytest
@@ -155,6 +155,12 @@ class Rig:
         self.admit: Callable[[str], bool] = lambda python: Path(python).is_file()
         self.tools = {"uv": "uv", "pwsh": "pwsh", "powershell": "powershell"}
         monkeypatch.setattr(T, "shutil", SimpleNamespace(which=self.tools.get, rmtree=shutil.rmtree))
+        monkeypatch.setattr(T, "_on_path", self.tools.get)
+        #: the engine's exact managed patch for an X.Y request (default: the request itself)
+        self.exact: Callable[[str], str | None] = lambda request: request
+        self.prepared: list[str] = []
+        monkeypatch.setattr(T, "_exact_patch", lambda spec, uv, request: self.exact(request))
+        monkeypatch.setattr(T, "_prepare_python", lambda uv, request: self.prepared.append(request))
         monkeypatch.setattr(T, "_find_managed", lambda uv, request: self.found)
         monkeypatch.setattr(T, "_managed_dir", lambda uv: self.managed)
         monkeypatch.setattr(T, "_resolve_runtime_python", self._resolve)
@@ -215,16 +221,24 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
 HOST_PYTHON = str(Path(getattr(sys, "_base_executable", "") or sys.executable).resolve())
 #: Selection settings a caller's shell may carry; the shim must not let them reach the lookup.
 HOSTILE_SELECTION = {"UV_PYTHON": sys.executable, "UV_NO_MANAGED_PYTHON": "1", "VIRTUAL_ENV": sys.prefix}
+#: The module's PATH-only resolver (the Rig replaces ``T._on_path`` with its own table).
+ON_PATH = T._on_path
 
 
 _FAKE_UV = '''\
 import os, sys
-LOG, NAMES, FOUND, CODE, ADMIT = {log!r}, {names!r}, {found!r}, {code!r}, {admit!r}
+LOG, NAMES, FOUND, CODE, ADMIT, MANAGED = {log!r}, {names!r}, {found!r}, {code!r}, {admit!r}, {managed!r}
 args = sys.argv[1:]
 lookup = "--system" in args  # the launchers' helper lookup; the launcher's admission has no --system
+managed_dir = args[:2] == ["python", "dir"]
 with open(LOG, "a", encoding="utf-8") as log:
-    log.write(("ARGS " if lookup else "ADMIT ") + " ".join(args) + "\\n")
+    log.write(("DIR " if managed_dir else "ARGS " if lookup else "ADMIT ") + " ".join(args) + "\\n")
     log.writelines(f"LEAK {{name}}\\n" for name in NAMES if name in os.environ)
+if managed_dir:
+    if MANAGED is None:
+        sys.exit(2)
+    print(MANAGED)
+    sys.exit(0)
 if lookup:
     if FOUND is None:
         sys.exit(2)
@@ -239,15 +253,16 @@ print(args[-1])
 
 def _fake_uv_on_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, found: str | None = HOST_PYTHON, code: int = 0,
-    admit: bool = True,
+    admit: bool = True, managed: str | None = str(Path(HOST_PYTHON).parent),
 ) -> Path:
     """Put a ``uv`` first on PATH whose ``python find --system`` answers ``found`` (nothing: exit 2).
 
     ``found`` is printed even when ``code`` is not 0, as a failing uv may still write to stdout.
-    Any other ``python find`` (the launcher's admission of the slot's own interpreter) echoes the
+    ``python dir`` answers ``managed`` (the managed-Python directory; nothing: exit 2). Any other
+    ``python find`` (the launcher's admission of the slot's own interpreter) echoes the
     interpreter it was asked about, or exits 2 when ``admit`` is false. It logs every argv
-    (``ARGS`` for the lookup, ``ADMIT`` for admission) and any selection variable that reached it,
-    so a test can show what was asked without depending on which Pythons uv manages here.
+    (``ARGS`` for the lookup, ``DIR`` and ``ADMIT`` for admission) and any selection variable that
+    reached it, so a test can show what was asked without depending on which Pythons uv manages here.
     """
     where = tmp_path / "fake-uv"
     where.mkdir(exist_ok=True)
@@ -255,7 +270,8 @@ def _fake_uv_on_path(
     names = sorted(HOSTILE_SELECTION | {"PYTHONHOME": "", "PYTHONPATH": ""})
     script = where / "fake_uv.py"
     script.write_text(
-        _FAKE_UV.format(log=str(log), names=names, found=found, code=code, admit=admit), encoding="utf-8",
+        _FAKE_UV.format(log=str(log), names=names, found=found, code=code, admit=admit, managed=managed),
+        encoding="utf-8",
     )
     if WIN:  # -I: a caller's PYTHONHOME/PYTHONPATH must not break the fake itself
         wrapper = f'@"{HOST_PYTHON}" -I "{script}" %*\r\n@exit /b %ERRORLEVEL%\r\n'
@@ -284,6 +300,8 @@ def _assert_prepared_only_lookup(log: Path, request: str) -> None:
     for line in lines:  # the launcher admits the slot with the shared resolver's own flags
         if line.startswith("ADMIT"):
             assert line.startswith("ADMIT python find --no-project --managed-python --no-python-downloads "), line
+        if line.startswith("DIR"):  # and its base against uv's managed directory
+            assert line == "DIR python dir", line
 
 
 # --------------------------------------------------------------------------- #
@@ -1055,7 +1073,9 @@ def _assert_managed_venv(argv: list[str], request: str) -> None:
         assert argv[1] == "venv" and argv[3:] == ["--managed-python", "--python", request], argv
         return
     script = argv[-1]
-    assert Path(argv[0]).name in {"pwsh", "powershell"} and argv[1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
+    assert Path(argv[0]).name in {"pwsh", "powershell"}
+    assert argv[1:-1] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
+    assert "$ErrorActionPreference = 'Continue'" in script and "exit 1" in script
     assert f". '{SCRIPTS / T.ENGINE_SCRIPT}'".lower() in script.lower(), script
     assert "New-SignedVenv " in script and "-RequireSignedBase $true" in script and "-AllowExisting $false" in script
     assert "-UvCommand 'uv'" in script and "-WithoutPip" in script
@@ -1163,7 +1183,15 @@ def test_a_launch_whose_slot_lost_its_managed_base_fails_with_an_action(
 
 
 def _launch(rig: Rig, version: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    """Run the stdlib launcher as a shim would, under an interpreter that is not agent-machines' own."""
+    """Run the stdlib launcher as a shim would, under an interpreter that is not agent-machines' own.
+
+    Without ``env`` it is handed the uv a shim would resolve from PATH; with one, exactly ``env``.
+    """
+    if env is None:
+        env = dict(os.environ)
+        uv = ON_PATH("uv")
+        if uv:
+            env[T.TOOL_UV_ENV] = uv
     return subprocess.run(
         [HOST_PYTHON, "-I", "-B", str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), version,
          "demo-a", *args],
@@ -1289,7 +1317,8 @@ def test_the_shim_accepts_a_lookup_only_on_success_with_exactly_one_path(
 ENV_PROBE = """
 import json, os
 print(json.dumps({k: os.environ.get(k) for k in ("PYTHONHOME", "PYTHONPATH", "UV_PYTHON", "VIRTUAL_ENV",
-                                                  "UV_NO_MANAGED_PYTHON", "AM_UNRELATED")}))
+                                                  "UV_NO_MANAGED_PYTHON", "AGENT_MACHINES_TOOL_UV",
+                                                  "AM_UNRELATED")}))
 """
 
 
@@ -1332,6 +1361,233 @@ def test_uv_queries_need_success_and_exactly_one_line_under_the_scrubbed_offline
     for env in seen:
         assert not set(HOSTILE_SELECTION) & {key.upper() for key in env}
         assert env["UV_OFFLINE"] == "1" and env["UV_NO_CONFIG"] == "1" and env["AM_UNRELATED"] == "kept"
+
+
+# --- one ownership predicate, one uv and one managed selection for reconcile and launch ------ #
+def test_the_launcher_refuses_a_slot_uv_finds_by_path_but_that_is_not_under_its_managed_directory(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert rig.reconcile().action == "install"
+    marker = rig.tmp / "ran"
+    elsewhere = rig.tmp / "other-managed"
+    elsewhere.mkdir()
+    # uv echoes any absolute interpreter it is asked about (path identity), but the slot's base is not
+    # under the directory uv manages: the launcher applies reconcile's ownership check and refuses it.
+    lookup = _fake_uv_on_path(rig.tmp, monkeypatch, admit=True, managed=str(elsewhere))
+    done = _launch(rig, "0.1.0", str(marker))
+    assert done.returncode == T.EXIT_BROKEN_SLOT, (done.stdout, done.stderr)
+    assert "does not rest on a prepared uv-managed Python" in done.stderr and "agent-machines restore" in done.stderr
+    assert [line for line in _lookups(lookup) if line.startswith("DIR")]
+    assert not [line for line in _lookups(lookup) if line.startswith("ADMIT")]  # refused before the echo
+    rig.managed = elsewhere  # reconcile, asked the same question, repairs what the launch refused
+    rig.uv.install_effect = lambda python: setattr(rig, "managed", Path(HOST_PYTHON).parent)
+    assert rig.reconcile().action == "repair"
+
+
+def _system_python() -> str | None:
+    """An interpreter uv finds that is *not* uv-managed, or None."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in {*HOSTILE_SELECTION, "UV_PYTHON_PREFERENCE"}}
+    found = subprocess.run(
+        [cast(str, UV), "python", "find", "--no-project", "--system", "--no-managed-python",
+         "--no-python-downloads"],
+        capture_output=True, text=True, timeout=60, env=env,
+    )
+    lines = found.stdout.split()
+    return lines[0] if found.returncode == 0 and len(lines) == 1 else None
+
+
+def _overlay(src: Path, dst: Path) -> None:
+    """Copy the tree ``src`` over ``dst``, replacing files and symlinks it already has."""
+    for path in sorted(src.rglob("*")):
+        target = dst / path.relative_to(src)
+        if path.is_dir() and not path.is_symlink():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        if target.is_symlink() or target.exists():
+            target.unlink()
+        if path.is_symlink():
+            target.symlink_to(os.readlink(path))
+        else:
+            shutil.copy2(path, target)
+
+
+@pytest.mark.timeout(120)
+@pytest.mark.skipif(UV is None, reason="uv is not installed")
+def test_a_real_uv_launcher_refuses_a_slot_built_on_a_system_python(rig: Rig, tmp_path: Path) -> None:
+    system = _system_python()
+    if system is None:
+        pytest.skip("uv finds no system (non-managed) Python here")
+    assert rig.reconcile().action == "install"
+    venv = tmp_path / "system-venv"
+    subprocess.run([system, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True, timeout=90)
+    slot = rig.root / "versions" / "0.1.0"
+    _overlay(venv, slot)  # the slot is now a working venv on the system interpreter
+    python, entry = T._slot_python(slot), T._slot_entry(slot, "demo-a")
+    entry.unlink()
+    if WIN:
+        shutil.copy2(python, entry)  # a launch that admitted the slot would run the probe below
+    else:
+        entry.symlink_to(python.name)
+    marker = tmp_path / "ran"
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"open({str(marker)!r}, 'w').close()\n")
+    env = {**os.environ, T.TOOL_UV_ENV: cast(str, ON_PATH("uv"))}
+    done = _launch(rig, "0.1.0", str(probe), env=env)
+    assert done.returncode == T.EXIT_BROKEN_SLOT, (done.stdout, done.stderr)
+    assert "does not rest on a prepared uv-managed Python" in done.stderr and not marker.exists()
+
+
+def test_uv_is_resolved_from_absolute_path_entries_only_never_the_working_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "uv.cmd" if WIN else "uv"
+    decoy, real = tmp_path / "decoy", tmp_path / "real"
+    for where in (decoy, real):
+        where.mkdir()
+        (where / name).write_text("@exit /b 0\r\n" if WIN else "#!/bin/sh\nexit 0\n")
+        (where / name).chmod(0o755)
+    rest = _path_without_uv()  # before the chdir: shutil.which itself searches the working directory
+    monkeypatch.chdir(decoy)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "decoy", rest]))  # only relative entries reach it
+    assert ON_PATH("uv") is None
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(real), rest]))
+    found = ON_PATH("uv")
+    assert found is not None and os.path.normcase(found) == os.path.normcase(str(real / name))
+
+
+@pytest.mark.skipif(not WIN, reason="cmd searches the working directory; sh does not")
+def test_a_decoy_uv_in_the_working_directory_is_used_by_neither_the_shim_nor_the_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    assert rig.reconcile().action == "install"
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    lookup = _fake_uv_on_path(tmp_path, monkeypatch)
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    used = tmp_path / "decoy-used"
+    for name in ("uv.cmd", "uv.bat", "uv.exe"):  # whatever PATHEXT order would pick from the CWD
+        (decoy / name).write_text(f'@echo used> "{used}"\r\n@echo {HOST_PYTHON}\r\n')
+    done = subprocess.run([str(rig.shim()), str(probe)], capture_output=True, text=True, timeout=60, cwd=decoy)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert not used.exists()
+    lines = _lookups(lookup)  # the one PATH uv answered the lookup and the launcher's admission
+    assert [line for line in lines if line.startswith("ARGS")] and [line for line in lines if line.startswith("ADMIT")]
+
+
+def test_the_launcher_admits_only_with_the_absolute_uv_its_shim_handed_over(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    env = {key: value for key, value in os.environ.items() if key != T.TOOL_UV_ENV}
+    for handed in (None, "uv", str(rig.tmp / "missing-uv")):
+        if handed is not None:
+            env[T.TOOL_UV_ENV] = handed
+        done = _launch(rig, "0.1.0", env=env)
+        assert done.returncode == T.EXIT_NO_UV, (handed, done.stderr)
+        assert "did not hand over" in done.stderr and "agent-machines restore" in done.stderr
+
+
+# The engine runs a real PowerShell venv build, beyond the default item deadline.
+@pytest.mark.timeout(240)
+@pytest.mark.skipif(not WIN or UV is None, reason="Windows PowerShell 5.1 and uv are needed")
+def test_the_engine_builds_under_windows_powershell_and_a_restricted_policy_with_one_exact_patch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = ON_PATH("powershell")
+    managed = _managed_python_dir()
+    if host is None or managed is None:
+        pytest.skip("Windows PowerShell or a prepared uv-managed Python is not available")
+    # The isolated test state moves uv's default directory; keep the one this interpreter came from.
+    monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(managed))
+    request = "{}.{}".format(*sys.version_info[:2])
+    uv = cast(str, ON_PATH("uv"))
+    spec = T.ToolSpec(name="demo-tool", source=tmp_path, entry_points=("demo-a",), root=tmp_path / "root",
+                      bin_dir=tmp_path / "bin", python=request, scripts=SCRIPTS)
+    exact = T._selection(spec, uv, request, prepare=False)  # the engine's own patch resolution
+    assert re.fullmatch(re.escape(request) + r"\.\d+", exact), exact
+    restricted = {**T._child_env(), "PSExecutionPolicyPreference": "Restricted"}
+    slot = tmp_path / "slot"
+    argv = [host, *T._venv_argv(spec, uv, slot, exact)[1:]]  # Windows PowerShell 5.1, not pwsh
+    control = [arg for arg in argv if arg not in {"-ExecutionPolicy", "Bypass"}]
+    refused = subprocess.run(control, capture_output=True, text=True, timeout=120, env=restricted)
+    assert refused.returncode != 0 and not slot.exists()  # the policy is in force for a plain start
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=180, env=restricted)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    home = T._slot_home(slot)
+    assert home is not None and Path(home).resolve().is_relative_to(managed.resolve())
+    # The same exact selection is what the launchers find and what slot admission accepts.
+    found = T._find_managed(uv, exact)
+    assert found is not None and T._canonical(found.parent) == T._canonical(home)
+    assert T._slot_admitted(slot, uv)
+
+
+def test_on_windows_an_x_y_request_is_pinned_to_the_engines_exact_patch_and_prepared_once(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(T, "_windows", lambda: True)
+    spec = T.ToolSpec(name="demo-tool", source=rig.src, entry_points=ENTRIES, root=rig.root,
+                      bin_dir=rig.bin, python="3.11")
+    answers = iter([None, "3.11.18"])
+    rig.exact = lambda request: next(answers)
+    assert T._selection(spec, "uv", "cpython@3.11", prepare=True) == "3.11.18"
+    assert rig.prepared == ["3.11"]  # prepared in the installer bootstrap's form, then resolved again
+    rig.exact = lambda request: None
+    assert T._selection(spec, "uv", "3.11", prepare=False) == "3.11"  # a dry run prepares nothing
+    with pytest.raises(T.ToolError, match="uv python install 3.11"):
+        T._selection(spec, "uv", "3.11", prepare=True)
+    assert T._selection(spec, "uv", ">=3.9", prepare=True) == ">=3.9"  # not an X.Y request
+    monkeypatch.setattr(T, "_windows", lambda: False)
+    rig.exact = lambda request: "3.11.18"
+    assert T._selection(spec, "uv", "3.11", prepare=True) == "3.11"  # elsewhere, the request itself
+
+
+@pytest.mark.skipif(not WIN, reason="RedirectionGuard and the X.Y junction are Windows-only")
+def test_build_slot_admission_and_launchers_all_use_the_one_exact_patch(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig.overrides["python"] = "3.11"  # the X.Y request RedirectionGuard refuses (os error 448)
+    rig.exact = lambda request: "3.11.18" if rig.prepared else None  # nothing prepared until restore
+    asked: list[str] = []
+    monkeypatch.setattr(T, "_find_managed", lambda uv, request: asked.append(request) or rig.found)
+    assert rig.reconcile().action == "install"
+    assert rig.prepared == ["3.11"]
+    argv = {step: args for step, _cwd, args in rig.uv.invocations}
+    build = argv["build"]
+    assert build[build.index("--python") + 1] == "3.11.18", build
+    _assert_managed_venv(argv["venv"], "3.11.18")
+    assert set(asked) == {"3.11.18"}  # the admission's lookup
+    for entry in ENTRIES:
+        text = rig.shim(entry).read_text(encoding="utf-8")
+        assert '"3.11.18"' in text and '"3.11"' not in text  # and the launchers' own lookup
+    assert rig.reconcile().action == "none"
+
+
+def test_a_slot_missing_one_declared_entry_point_is_rebuilt_not_selected(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    T._slot_entry(rig.root / "versions" / "0.1.0", "demo-b").unlink()  # the launcher would refuse demo-b
+    out = rig.reconcile()
+    assert out.action == "repair", out.detail
+    assert (rig.current() or "").startswith("0.1.0+repair.")
+    assert rig.reconcile().action == "none"
+
+
+def test_a_uv_query_that_times_out_is_blocked_and_changes_nothing(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert rig.reconcile().action == "install"
+    before = (rig.current(), rig.slots(), {e: rig.shim(e).read_bytes() for e in ENTRIES})
+
+    def stuck(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired("uv", 10)
+
+    monkeypatch.setattr(T, "_resolve_runtime_python", stuck)  # the shared resolver's own uv query
+    for dry_run in (True, False):
+        out = rig.reconcile(dry_run=dry_run)
+        assert out.action == "blocked" and "nothing was changed" in out.detail, out.detail
+    assert (rig.current(), rig.slots(), {e: rig.shim(e).read_bytes() for e in ENTRIES}) == before
+    monkeypatch.setattr(T, "run_caller_owned", stuck)  # and this module's own queries
+    with pytest.raises(T.Blocked, match="did not answer"):
+        T._uv_query("uv", ["python", "dir"])
 
 
 # --- unsupported input is an explicit error, never an exception ------------------------------- #

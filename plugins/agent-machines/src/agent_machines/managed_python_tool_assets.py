@@ -17,25 +17,29 @@ tool's own request (prepared-only: no download, no fallback) and never under
 the generation it is about to pin, so a generation removed after the shim read
 the selector cannot stop it from re-resolving the current one.
 
-Admission is the shared prepared-only resolver's check
-(agent_procutil.managed_python.resolve_runtime_python): uv, offline, without
-config, downloads or the interpreter-selection variables, must find exactly the
-slot's own interpreter as a managed one. The tool then runs with those same
-selection variables removed and every other variable kept.
+Admission is the same predicate reconcile applies before it selects a slot:
+the slot's base (pyvenv.cfg ``home``) lies under uv's managed-Python directory
+(``uv python dir``), and the shared prepared-only resolver's check
+(agent_procutil.managed_python.resolve_runtime_python) -- uv, offline, without
+config, downloads or the interpreter-selection variables, finds exactly the
+slot's own interpreter as a managed one. uv echoing an absolute path proves
+only the path, so the ownership check is what refuses a slot on a system
+Python. Both ask the one uv the shim resolved from PATH (``__TOOL_UV_ENV__``,
+removed before the tool starts). The tool then runs with those same selection
+variables removed and every other variable kept.
 """
 import importlib.util
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 #: The shared resolver's interpreter-selection variables (agent_procutil.managed_python).
 SELECTION_ENV = frozenset(__SELECTION_ENV__)
+TOOL_UV_ENV = "__TOOL_UV_ENV__"
 FIND = ["python", "find", "--no-project", "--managed-python", "--no-python-downloads"]
 EXIT_BROKEN_SLOT = 78
 EXIT_NO_UV = 127
-NO_CWD = "NoDefaultCurrentDirectoryInExePath"
 
 
 def _base_home(slot):
@@ -55,31 +59,40 @@ def _scrubbed():
     return {key: value for key, value in os.environ.items() if key.upper() not in SELECTION_ENV}
 
 
-def _which_uv():
-    """uv from PATH only, as the shim resolves it (never one in the working directory)."""
-    saved = os.environ.get(NO_CWD)
-    os.environ[NO_CWD] = "1"
-    try:
-        return shutil.which("uv")
-    finally:
-        if saved is None:
-            os.environ.pop(NO_CWD, None)
-        else:
-            os.environ[NO_CWD] = saved
-
-
-def _admitted(python, uv):
-    """The shared resolver's acceptance: uv exits 0 and echoes exactly this interpreter."""
+def _uv(uv, *args):
+    """uv's single output line, as the shared resolver runs it, or None on any failure."""
     env = _scrubbed()
     env.update({"UV_NO_CONFIG": "1", "UV_OFFLINE": "1"})
     try:
         result = subprocess.run(
-            [uv, *FIND, str(python)], env=env, stdin=subprocess.DEVNULL,
+            [uv, *args], env=env, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=10.0,
         )
     except (OSError, subprocess.SubprocessError):
+        return None
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or len(lines) != 1:
+        return None
+    return lines[0].strip()
+
+
+def _canonical(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _admitted(python, home, uv):
+    """Reconcile's slot admission: a base under uv's managed directory, and exactly this
+    interpreter found as a prepared managed one."""
+    managed = _uv(uv, "python", "dir")
+    if not managed or not os.path.isabs(managed):
         return False
-    return result.returncode == 0 and result.stdout.rstrip("\\r\\n") == str(python)
+    base, root = _canonical(home), _canonical(managed)
+    try:
+        if os.path.commonpath([base, root]) != root:
+            return False
+    except ValueError:  # another drive
+        return False
+    return _uv(uv, *FIND, str(python)) == str(python)
 
 
 def _broken(entry, version, why):
@@ -93,6 +106,7 @@ def _broken(entry, version, why):
 
 def main() -> int:
     root, version, entry, *args = sys.argv[1:]
+    uv = os.environ.pop(TOOL_UV_ENV, None)  # never handed on to the tool
     helper = Path(__file__).resolve().parent / "versioned_runtime.py"
     spec = importlib.util.spec_from_file_location("versioned_runtime", helper)
     runtime = importlib.util.module_from_spec(spec)
@@ -128,16 +142,19 @@ def main() -> int:
             return _broken(entry, version, f"its uv-managed Python {home or '(unrecorded)'} is missing")
         if not python.is_file() or not exe.is_file():
             return _broken(entry, version, f"{python if not python.is_file() else exe} is missing")
-        uv = _which_uv()
+        uv = uv if uv and os.path.isabs(uv) and os.path.isfile(uv) else None
         if not uv:
             print(
-                f"agent-machines: {entry} needs uv on PATH to admit its prepared environment, and uv "
-                "was not found. Install uv or add it to PATH, then run agent-machines restore.",
+                f"agent-machines: {entry} needs uv on PATH to admit its prepared environment, and its "
+                "launcher did not hand over one. Install uv or add it to PATH, then run agent-machines restore.",
                 file=sys.stderr,
             )
             return EXIT_NO_UV
-        if not _admitted(python, uv):
-            return _broken(entry, version, f"{python} is not admitted as a prepared uv-managed Python")
+        if not _admitted(python, home, uv):
+            return _broken(
+                entry, version,
+                f"{python} does not rest on a prepared uv-managed Python ({home})",
+            )
         return subprocess.call([str(exe), *args], env=_scrubbed())
     finally:
         lease.__exit__(None, None, None)
