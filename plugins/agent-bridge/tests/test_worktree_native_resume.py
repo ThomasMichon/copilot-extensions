@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import base64
+import asyncio
+import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,7 +14,8 @@ from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import HTTPException
+import httpx
+from fastapi import FastAPI, HTTPException
 
 from agent_bridge import worktree_native_resume as native_resume
 from agent_bridge.client import BridgeClient, BridgeClientError
@@ -28,6 +31,10 @@ from agent_bridge.session_manager import Session
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 from agent_bridge.transport import _build_remote_cmd
+from test_cold_recovery_drain import (
+    RecoveryFixture,
+    interrupted_successor as interrupted_successor,
+)
 
 pytestmark = pytest.mark.contract("agent_bridge.worktree_native_resume")
 
@@ -577,6 +584,375 @@ async def test_real_manager_loads_imported_native_instead_of_creating(
     assert seen[0].explicit_cwd is True
     assert load.call_args.args[0].target.native_resume_id is None
     boundary.manager.start_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("scenario", [
+    "current", "unsupported", "confirmation", "head-retry", "head-retry-identity", "head-retry-cold",
+])
+async def test_public_workspace_resume_admits_reopened_exact_stop(
+    boundary: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, exact: bool, scenario: str,
+) -> None:
+    from agent_bridge import worktree_exact_resume
+
+    unsupported = scenario == "unsupported"
+    confirming = scenario == "confirmation"
+    retrying = scenario.startswith("head-retry")
+    refused_retry = scenario in {"head-retry-identity", "head-retry-cold"}
+    original = boundary.manager.import_native_session(
+        SpawnTarget(
+            type="local", project="example-project", cwd=boundary.entry.path,
+            worktree_id="wt-example", explicit_cwd=True,
+        ),
+        "native-original", agent_name="example",
+    )
+    monkeypatch.setattr("agent_bridge.managed_stop_state.WRITE_VERSION", 1)
+    token = boundary.db.request_cold_recovery_stop(original.session_id, exact_stop=True)
+    if unsupported:
+        token = token.replace("managed-exact-stop:1:", "managed-exact-stop:2:")
+        boundary.db.execute_write(
+            "UPDATE sessions SET cold_recovery_stop_token=? WHERE id=?", (token, original.session_id),
+        )
+    queued = boundary.db.enqueue_prompt(original.session_id, "retained original", time.time())
+    boundary.db.flush()
+    monkeypatch.setattr("agent_bridge.managed_stop_state.WRITE_VERSION", 0)
+    reopened = Database(boundary.db.db_path)
+    try:
+        manager = SessionManager(reopened)
+        session = _session(manager, original.session_id)
+        client = SimpleNamespace(pid=None, is_running=True, acp_session_id="native-original")
+        load = AsyncMock(return_value=(client, "native-original"))
+        create = AsyncMock(side_effect=AssertionError("resume created another conversation"))
+        monkeypatch.setattr(manager, "_try_reattach_live_host", AsyncMock(return_value=False))
+        monkeypatch.setattr(manager, "_refresh_provider_target", AsyncMock())
+        monkeypatch.setattr(manager, "_resume_via_new_remote_host", load)
+        monkeypatch.setattr(manager, "start_session", create)
+        if retrying:
+            original_owner = wt._run_for_agent
+
+            async def fail_final_head(
+                owner: Any, config: Any, resolver: Any, args: list[str],
+            ) -> str | None:
+                if args[0] == "head-session" and load.await_count:
+                    if not boundary.state.get("head_failed"):
+                        boundary.state["head_failed"] = True
+                        return None
+                    boundary.state["retry_heads"] = boundary.state.get("retry_heads", 0) + 1
+                    if scenario == "head-retry-identity" and boundary.state["retry_heads"] == 2:
+                        client.acp_session_id = "replacement-native"
+                result = await original_owner(owner, config, resolver, args)
+                assert isinstance(result, str)
+                return result
+
+            monkeypatch.setattr(wt, "_run_for_agent", fail_final_head)
+            monkeypatch.setattr(wt, "_resolve_already_live", AsyncMock(return_value=True))
+        if confirming:
+            from zdd import diagnostics
+            from agent_bridge import cold_outages
+
+            manager._generation_id = "recovery-example"
+
+            async def submit_reconnect(
+                session_id: str, prompt: str, *, no_resume: bool, delivery_id: str,
+            ) -> int:
+                assert session_id == session.session_id and no_resume
+                assert prompt == cold_outages.RECONNECT_PROMPT
+                reopened.create_turn(session_id, 0, prompt, time.time(), delivery_id=delivery_id)
+                session.turn_count = 1
+                session.status = SessionStatus.RUNNING
+                reopened.update_session_status(session_id, "running", time.time())
+                return 0
+
+            async def admitted_native(
+                owner: SessionManager, session_id: str, permission_callback: Any = None, **kwargs: Any,
+            ) -> Session:
+                assert session_id == session.session_id
+                session.client = cast(Any, client)
+                session.status = SessionStatus.IDLE
+                owner._set_background_recovery_enabled(session, True)
+                reopened.execute_write(
+                    "INSERT INTO cold_outages "
+                    "(outage_id,session_id,native_session_id,target_json,previous_status,"
+                    "owner_generation,execution_json,interrupted_turns_json,state,created_at,"
+                    "recovery_generation,recovery_pid,recovery_start_time,recovery_phase) "
+                    "VALUES (?,?,?,?,'idle','previous-example','{}','[]','interrupted',"
+                    "?,?,?,?,'registered')",
+                    (
+                        "outage-original", session_id, "native-original", session.target.to_json(),
+                        time.time(), owner._generation_id, os.getpid(),
+                        diagnostics.process_start_time(os.getpid()),
+                    ),
+                )
+                row = cold_outages.latest(reopened, session_id)
+                assert row is not None
+                async with session._lifecycle_lock:
+                    with cold_outages.operation(owner, session_id):
+                        await cold_outages.reconnect(owner, session, row)
+                boundary.state["cold_submitted"] = True
+                return session
+
+            original_owner = wt._run_for_agent
+
+            async def confirm_during_head(
+                owner: Any, config: Any, resolver: Any, args: list[str],
+            ) -> str:
+                if (
+                    args[0] == "head-session" and boundary.state.get("cold_submitted")
+                    and not boundary.state.get("cold_confirmed")
+                ):
+                    async def provider_response() -> None:
+                        cold_outages.provider_result(manager, session, 0, {"stop_reason": "end_turn"})
+
+                    await asyncio.create_task(provider_response())
+                    boundary.state["cold_confirmed"] = True
+                    confirmed = cold_outages.latest(reopened, session.session_id)
+                    assert confirmed is not None and confirmed["state"] == "reconnected"
+                    assert not session.background_recovery_enabled
+                    row = reopened.get_session(session.session_id)
+                    assert row is not None and row["cold_recovery_stop_token"] == token
+                    assert not row["background_recovery_enabled"]
+                result = await original_owner(owner, config, resolver, args)
+                assert isinstance(result, str)
+                return result
+
+            monkeypatch.setattr(manager, "_submit_prompt_locked", submit_reconnect)
+            monkeypatch.setattr(
+                manager, "_resume_session_admitted",
+                cold_outages.admitted_recovery(admitted_native).__get__(manager),
+            )
+            monkeypatch.setattr(wt, "_run_for_agent", confirm_during_head)
+        app = FastAPI()
+        app.state.db = reopened
+        app.state.session_manager = manager
+        app.state.resolver = boundary.request.app.state.resolver
+        app.include_router(native_resume.router)
+        app.include_router(worktree_exact_resume.router)
+        path = "/api/v1/worktrees/wt-example/resume/acp" + ("/exact" if exact else "")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+        ) as api:
+            response = await api.post(
+                path, json={"native_session_id": "native-original"} if exact else None,
+            )
+            if retrying:
+                assert response.status_code == 503, response.text
+                pending = reopened.get_session(original.session_id)
+                assert pending is not None and pending["cold_recovery_stop_token"] == token
+                assert not pending["background_recovery_enabled"] and not session.background_recovery_enabled
+                assert session.client is cast(Any, client) and session.status == SessionStatus.IDLE
+                assert reopened.execute_read("SELECT * FROM acquisition_launch_gates")
+                if scenario == "head-retry-cold":
+                    reopened.execute_write(
+                        "INSERT INTO cold_outages "
+                        "(outage_id,session_id,native_session_id,target_json,previous_status,"
+                        "owner_generation,execution_json,interrupted_turns_json,state,created_at) "
+                        "VALUES (?,?,?,?,'idle','previous-example','{}','[]','reconnect_unknown',?)",
+                        (
+                            "outage-original", session.session_id, "native-original",
+                            session.target.to_json(), time.time(),
+                        ),
+                    )
+                response = await api.post(
+                    path, json={"native_session_id": "native-original"} if exact else None,
+                )
+        row = reopened.get_session(original.session_id)
+        assert row is not None
+        if refused_retry:
+            assert response.status_code == 409, response.text
+            assert row["cold_recovery_stop_token"] == token
+            assert not session.background_recovery_enabled and not row["background_recovery_enabled"]
+            assert session.client is cast(Any, client)
+            assert reopened.execute_read("SELECT * FROM acquisition_launch_gates")
+            load.assert_awaited_once()
+        elif unsupported:
+            assert response.status_code == 409
+            assert "native_stop_stored_contract_unsupported" in response.text
+            assert row["cold_recovery_stop_token"] == token
+            assert not session.background_recovery_enabled and not row["background_recovery_enabled"]
+            load.assert_not_awaited()
+        else:
+            assert response.status_code == 200, response.text
+            value = response.json()
+            assert value["session_id"] == original.session_id
+            assert value["acp_session_id"] == value["durable_session_id"] == "native-original"
+            assert value["mode"] == "acp" and value["worktree_id"] == "wt-example"
+            assert row["cold_recovery_stop_token"] is None
+            assert session.background_recovery_enabled and row["background_recovery_enabled"]
+            if confirming:
+                assert boundary.state["cold_confirmed"]
+                confirmed = cold_outages.latest(reopened, session.session_id)
+                assert confirmed is not None and confirmed["state"] == "reconnected"
+                load.assert_not_awaited()
+            else:
+                load.assert_awaited_once()
+                assert load.call_args.kwargs["load_existing"] is True
+                assert load.call_args.args[0].target.native_resume_id is None
+        assert reopened.list_pending_prompts(original.session_id)[0]["id"] == queued
+        assert session.turn_count == int(confirming) and session._prompt_task is None
+        if not refused_retry:
+            assert not reopened.execute_read("SELECT * FROM acquisition_launch_gates")
+        create.assert_not_awaited()
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_managed_resume_retry_restores_policy_after_late_cold_confirmation(
+    interrupted_successor: RecoveryFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import cold_outages
+    from test_cold_drain import messages
+
+    manager, session_id, transcript = interrupted_successor
+    session = _session(manager, session_id)
+    monkeypatch.setattr("agent_bridge.managed_stop_state.WRITE_VERSION", 1)
+    token = manager.db.request_cold_recovery_stop(session_id, exact_stop=True)
+    monkeypatch.setattr("agent_bridge.managed_stop_state.WRITE_VERSION", 0)
+    session.background_recovery_enabled = False
+    queued = manager.db.enqueue_prompt(session_id, "retained original", time.time())
+    release = asyncio.Event()
+    run_prompt = manager._run_prompt
+
+    async def delayed_response(*args: Any, **kwargs: Any) -> None:
+        await release.wait()
+        await run_prompt(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_run_prompt", delayed_response)
+    try:
+        with pytest.raises(HTTPException) as refused:
+            with cold_outages.recovery_admission(manager, session_id):
+                await manager.resume_session(session_id, drain=False)
+                raise HTTPException(503, detail="final owner-head lookup unconfirmed")
+        assert refused.value.status_code == 503
+        assert session.client is not None
+        client = session.client
+        pending = session._prompt_task
+        assert pending is not None
+        row = manager.db.get_session(session_id)
+        assert row is not None and row["cold_recovery_stop_token"] == token
+        assert not row["background_recovery_enabled"] and not session.background_recovery_enabled
+        release.set()
+        await asyncio.wait_for(pending, timeout=10)
+        outage = cold_outages.latest(manager.db, session_id)
+        assert outage is not None and outage["state"] == "reconnected"
+        row = manager.db.get_session(session_id)
+        assert row is not None and row["cold_recovery_stop_token"] == token
+        assert not row["background_recovery_enabled"] and not session.background_recovery_enabled
+        before = messages(transcript)
+        attach = AsyncMock(side_effect=AssertionError("confirmed retry attached another native client"))
+        monkeypatch.setattr(manager, "_connect_via_session_host", attach)
+        resumed = await manager.resume_session(session_id, drain=False)
+        assert resumed is session and session.client is client
+        row = manager.db.get_session(session_id)
+        assert row is not None and row["cold_recovery_stop_token"] is None
+        assert row["background_recovery_enabled"] and session.background_recovery_enabled
+        assert manager.db.list_pending_prompts(session_id)[0]["id"] == queued
+        assert messages(transcript) == before
+        attach.assert_not_awaited()
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmation", ["during-submit", "saved-turn"])
+async def test_live_resume_captures_fast_cold_confirmation(
+    interrupted_successor: RecoveryFixture, monkeypatch: pytest.MonkeyPatch, confirmation: str,
+) -> None:
+    from agent_bridge import cold_outages
+    from test_cold_drain import messages
+
+    manager, session_id, transcript = interrupted_successor
+    session = _session(manager, session_id)
+    monkeypatch.setattr("agent_bridge.managed_stop_state.WRITE_VERSION", 1)
+    token = manager.db.request_cold_recovery_stop(session_id, exact_stop=True)
+    monkeypatch.setattr("agent_bridge.managed_stop_state.WRITE_VERSION", 0)
+    session.background_recovery_enabled = False
+    submitted = manager._submit_prompt_locked
+    provider_result = cold_outages.provider_result
+    confirmed, release, entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    retry: asyncio.Task[Session] | None = None
+
+    def observe_response(
+        owner: SessionManager, current: Session, turn: int, result: dict[str, Any] | None,
+    ) -> None:
+        provider_result(owner, current, turn, result)
+        if result is not None and result.get("stop_reason"):
+            confirmed.set()
+
+    monkeypatch.setattr(cold_outages, "provider_result", observe_response)
+    try:
+        if confirmation == "during-submit":
+            reconnect = cold_outages.reconnect
+            refused_reconnect = AsyncMock(side_effect=RuntimeError("fixture refused before admission"))
+            monkeypatch.setattr(cold_outages, "reconnect", refused_reconnect)
+            with pytest.raises(RuntimeError, match="fixture refused before admission"):
+                await manager.resume_session(session_id, drain=False)
+            monkeypatch.setattr(cold_outages, "reconnect", reconnect)
+
+            async def fast_response(*args: Any, **kwargs: Any) -> int:
+                turn = await submitted(*args, **kwargs)
+                await asyncio.wait_for(confirmed.wait(), timeout=10)
+                return turn
+
+            monkeypatch.setattr(manager, "_submit_prompt_locked", fast_response)
+        else:
+            run_prompt = manager._run_prompt
+
+            async def delayed_response(*args: Any, **kwargs: Any) -> None:
+                await release.wait()
+                await run_prompt(*args, **kwargs)
+
+            monkeypatch.setattr(manager, "_run_prompt", delayed_response)
+            with pytest.raises(HTTPException):
+                with cold_outages.recovery_admission(manager, session_id):
+                    await manager.resume_session(session_id, drain=False)
+                    raise HTTPException(503, detail="final owner-head lookup unconfirmed")
+            reconnect = cold_outages.reconnect
+
+            async def entered_reconnect(
+                owner: SessionManager, current: Session, row: dict[str, Any],
+            ) -> None:
+                entered.set()
+                await reconnect(owner, current, row)
+
+            monkeypatch.setattr(cold_outages, "reconnect", entered_reconnect)
+        client = session.client
+        assert client is not None
+        stopped = manager.db.get_session(session_id)
+        assert stopped is not None and stopped["cold_recovery_stop_token"] == token
+        assert not stopped["background_recovery_enabled"] and not session.background_recovery_enabled
+        before_boots = len([item for item in messages(transcript) if "boot" in item])
+        attach = AsyncMock(side_effect=AssertionError("live retry attached another native client"))
+        monkeypatch.setattr(manager, "_connect_via_session_host", attach)
+        if confirmation == "saved-turn":
+            async def resume_again() -> Session:
+                return cast(Session, await manager.resume_session(session_id, drain=False))
+
+            async with session._turn_start_lock:
+                retry = asyncio.create_task(resume_again())
+                await asyncio.wait_for(entered.wait(), timeout=10)
+                release.set()
+                await asyncio.wait_for(confirmed.wait(), timeout=10)
+            resumed = await retry
+        else:
+            resumed = await manager.resume_session(session_id, drain=False)
+        pending = session._prompt_task
+        if pending is not None:
+            await asyncio.wait_for(pending, timeout=10)
+        assert resumed is session and session.client is client
+        row = manager.db.get_session(session_id)
+        assert row is not None and row["cold_recovery_stop_token"] is None
+        assert row["background_recovery_enabled"] and session.background_recovery_enabled
+        outage = cold_outages.latest(manager.db, session_id)
+        assert outage is not None and outage["state"] == "reconnected"
+        assert len([item for item in messages(transcript) if item.get("method") == "session/prompt"]) == 1
+        assert len([item for item in messages(transcript) if "boot" in item]) == before_boots
+        attach.assert_not_awaited()
+    finally:
+        release.set()
+        if retry is not None:
+            await asyncio.gather(retry, return_exceptions=True)
 
 
 @pytest.mark.asyncio
