@@ -386,6 +386,8 @@ _normalize_install_root() {
 }
 _uninstall_external_python() {
     local root="${1:?runtime root required}" candidate selected probe
+    _initialize_logger_bootstrap Inspect 30 || return 1
+    candidate="$LOGGER_BOOTSTRAP_PYTHON"
     probe='import sys
 from pathlib import Path
 assert sys.version_info >= (3, 10)
@@ -399,18 +401,10 @@ for value in paths:
     for actual in (path, path.resolve(strict=True)):
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 sys.stdout.write(str(Path(sys.executable).resolve(strict=True)))'
-    while IFS= read -r candidate; do
-        case "$candidate" in "$root"/*|*WindowsApps*) continue ;; esac
-        case "${OSTYPE:-}" in
-            msys*|cygwin*) [[ "$candidate" == *.exe || ! -f "$candidate.exe" ]] || candidate="$candidate.exe" ;;
-        esac
-        selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || continue
-        [[ -n "$selected" && -x "$selected" ]] || continue
-        printf '%s' "$selected"
-        return 0
-    done < <(type -aP python3 python 2>/dev/null)
-    printf '%s\n' 'Uninstall requires an existing external Python outside runtime and prefix closure' >&2
-    return 1
+    case "$candidate" in "$root"/*|*WindowsApps*) return 1 ;; esac
+    selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || return 1
+    [[ -n "$selected" && -x "$selected" ]] || return 1
+    printf '%s' "$selected"
 }
 INSTALL_DIR="$(_normalize_install_root "$INSTALL_DIR")"
 if [[ "$ACTION" == uninstall ]]; then

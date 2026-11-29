@@ -16,7 +16,13 @@ from typing import Any, cast
 
 import pytest
 
-from logger_uninstall_test_support import DERIVED, assert_state as _assert_state, fixture as _fixture, load_module
+from logger_uninstall_test_support import (
+    DERIVED,
+    assert_state as _assert_state,
+    fixture as _fixture,
+    load_module,
+    native_fixture as _native_fixture,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 INSTALLERS = REPO / "plugins" / "agent-logger" / "scripts"
@@ -33,7 +39,7 @@ def test_native_logger_uninstall_removes_runtime_but_retains_state(
     executable = shutil.which(host) if os.name == "nt" else None
     if executable is None:
         pytest.skip(f"native Windows {host} unavailable")
-    root, durable, env = _fixture(tmp_path, ownership)
+    root, durable, env = _native_fixture(tmp_path, ownership)
     runner = tmp_path / "uninstall.ps1"
     runner.write_text(
         "param($Installer, $Root, [switch]$Preview)\n"
@@ -78,7 +84,7 @@ def test_posix_logger_uninstall_removes_runtime_but_retains_state(tmp_path: Path
     bash = shutil.which("bash") if os.name != "nt" else None
     if bash is None:
         pytest.skip("native POSIX Bash required")
-    root, durable, env = _fixture(tmp_path, ownership)
+    root, durable, env = _native_fixture(tmp_path, ownership)
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
     systemctl = fakebin / "systemctl"
@@ -116,7 +122,7 @@ def test_native_logger_refuses_running_task_before_deletion(tmp_path: Path, host
     executable = shutil.which(host) if os.name == "nt" else None
     if executable is None:
         pytest.skip("native Windows shell required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     runner = tmp_path / "running-task.ps1"
     marker = tmp_path / "task-disabled"
     env["LOGGER_TEST_DISABLED"] = str(marker)
@@ -146,7 +152,7 @@ def test_posix_logger_refuses_running_service_before_deletion(tmp_path: Path) ->
     bash = shutil.which("bash") if os.name != "nt" else None
     if bash is None:
         pytest.skip("native POSIX Bash required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     suffix = hashlib.sha256(str(root).encode()).hexdigest()[:12]
     unit_dir = root.parent / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True)
@@ -182,7 +188,7 @@ def test_logger_refuses_live_runtime_before_deletion(tmp_path: Path, host: str) 
     executable = shutil.which(host)
     if executable is None:
         pytest.skip("native shell unavailable")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     slot = root / "versions" / "1.0.0"
     venv.EnvBuilder(with_pip=False).create(slot)
     python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -227,7 +233,7 @@ def test_logger_stamp_retry_survives_partial_snapshot_removal(tmp_path: Path, ho
     executable = shutil.which(host)
     if executable is None:
         pytest.skip("native shell unavailable")
-    root, durable, env = _fixture(tmp_path, "stamped")
+    root, durable, env = _native_fixture(tmp_path, "stamped")
     kwargs: dict[str, Any] = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
     prepared = subprocess.run(
         [sys.executable, "-I", "-B", str(INSTALLERS / "uninstall_guard.py"),
@@ -378,7 +384,7 @@ def test_logger_preserves_busy_generation_custody(tmp_path: Path, host: str, cus
     executable = shutil.which(host)
     if executable is None:
         pytest.skip("native shell unavailable")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     helper = load_module("logger_custody_test", INSTALLERS / "uninstall_guard.py")
     leases = helper._load("_logger_test_leases", "versioned_runtime_leases.py")
     if custody == "snapshot":
@@ -446,7 +452,7 @@ def test_logger_allows_preserved_in_root_staging_helpers(tmp_path: Path) -> None
 def test_posix_logger_refuses_path_launched_ambiguous_runtime(tmp_path: Path) -> None:
     if os.name == "nt" or not sys.platform.startswith("linux"):
         pytest.skip("native Linux PATH/symlink process attribution")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     slot = root / "versions" / "1.0.0"
     venv.EnvBuilder(with_pip=False, symlinks=True).create(slot)
     site = next((slot / "lib").glob("python*/site-packages"))
@@ -553,7 +559,7 @@ def test_native_logger_relative_root_uses_provider_not_process_cwd(tmp_path: Pat
     executable = shutil.which(host) if os.name == "nt" else None
     if executable is None:
         pytest.skip("native Windows shell required")
-    root, durable, env = _fixture(tmp_path / "wanted", "owned")
+    root, durable, env = _native_fixture(tmp_path / "wanted", "owned")
     other, other_durable, _ = _fixture(tmp_path / "other", "owned")
     runner = tmp_path / "relative-root.ps1"
     runner.write_text(
@@ -580,7 +586,7 @@ def test_posix_logger_relative_root_survives_marketplace_self_staging(tmp_path: 
     bash = shutil.which("bash") if os.name != "nt" else None
     if bash is None:
         pytest.skip("native POSIX Bash required")
-    root, durable, env = _fixture(tmp_path / "wanted", "owned")
+    root, durable, env = _native_fixture(tmp_path / "wanted", "owned")
     other, other_durable, _ = _fixture(tmp_path / "other", "owned")
     env["HOME"] = env["USERPROFILE"] = str(other.parent)
     fixture = load_module(
@@ -608,7 +614,7 @@ def test_posix_logger_default_root_alias_uses_default_units_and_commands(
     bash = shutil.which("bash") if os.name != "nt" else None
     if bash is None:
         pytest.skip("native POSIX Bash required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     default = root.parent / ".agent-logger"
     root.rename(default)
     root = default
@@ -699,7 +705,7 @@ def test_native_logger_refuses_external_python_module_consumer(tmp_path: Path, h
     executable = shutil.which(host) if os.name == "nt" else None
     if executable is None:
         pytest.skip("native Windows shell required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     modules = root / "versions" / "1.0.0" / "modules"
     modules.mkdir(parents=True)
     ready = tmp_path / "consumer-ready"
@@ -777,7 +783,7 @@ def test_posix_logger_custom_alias_normalizes_and_retires_legacy_units(
     bash = shutil.which("bash") if os.name != "nt" else None
     if bash is None:
         pytest.skip("native POSIX Bash required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     requested = str(root) + alias
     canonical_suffix = hashlib.sha256(str(root).lower().encode()).hexdigest()[:12]
     legacy_suffix = hashlib.sha256(requested.lower().encode()).hexdigest()[:12]
@@ -840,7 +846,7 @@ def test_posix_logger_custom_alias_normalizes_and_retires_legacy_units(
 def test_posix_logger_refuses_external_python_running_rooted_script(tmp_path: Path) -> None:
     if os.name == "nt" or not sys.platform.startswith("linux"):
         pytest.skip("native Linux process inspection")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     script = root / "versions" / "1.0.0" / "sync-consumer.py"
     script.parent.mkdir()
     script.write_text("print('ready', flush=True)\ninput()\n")
@@ -875,7 +881,7 @@ def test_posix_logger_disables_loaded_timer_without_unit_files(tmp_path: Path, p
     bash = shutil.which("bash") if os.name != "nt" else None
     if bash is None:
         pytest.skip("native POSIX Bash required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     suffix = hashlib.sha256(str(root).lower().encode()).hexdigest()[:12]
     name = f"agent-logger-sync-{suffix}.timer"
     disabled = tmp_path / "timer-disabled"
@@ -916,7 +922,7 @@ def test_native_logger_default_root_alias_uses_default_task_and_commands(
     executable = shutil.which(host) if os.name == "nt" else None
     if executable is None:
         pytest.skip("native Windows shell required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     default = root.parent / ".agent-logger"
     root.rename(default)
     root = default
@@ -991,7 +997,7 @@ def test_native_logger_removes_case_aliased_runtime_entries_before_ownership(
     executable = shutil.which(host) if os.name == "nt" else None
     if executable is None:
         pytest.skip("native Windows shell required")
-    root, durable, env = _fixture(tmp_path, "owned")
+    root, durable, env = _native_fixture(tmp_path, "owned")
     for name in DERIVED:
         path = root / name
         temporary = root / "case-stage"
