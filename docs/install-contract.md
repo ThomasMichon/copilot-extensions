@@ -3418,12 +3418,14 @@ fallback. Missing eligible tooling gives an actionable explicit result, not a
 partial removal. The [setup plan](../efforts/active/source-managed-runtime-installs/managed-python.md#validation-and-completion)
 keeps actual no-Python-PATH uninstall/dry-run and retained-root qualification open.
 
-**Current legacy removal adoption:** CodeSpaces, SSH and Pull Requests select only an already available
-interpreter whose executable, prefix, base prefix and base interpreter remain
-outside the removable root. Admission-only and dry-run paths use that same
-non-provisioning selector; absence refuses without invoking `uv` or downloading
-Python. This existing PATH/launcher-only selector is not an exception to the
-managed-Python removal target. Construction's bootstrap resolver retains its separate behavior.
+**Current legacy removal adoption:** CodeSpaces, SSH and Pull Requests select
+their exact already-prepared UV-managed installer interpreter through bounded
+native capture. Executable, prefix, base prefix and base interpreter remain
+outside the removable root. Admission-only and supported dry-run paths use that
+same non-provisioning selector; missing UV, preparation or provider support
+refuses without downloads or ambient Python/launcher fallback. Raw checkout and
+materialized payloads use their existing installer-engine support bindings.
+Construction's bootstrap resolver retains its separate behavior.
 Other finite native adapters use the same executable/prefix/base closure
 checks and enumerate all available PATH candidates. An activated removable
 venv, broken first executable or physical alias cannot hide a later eligible

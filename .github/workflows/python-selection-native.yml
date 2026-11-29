@@ -61,6 +61,10 @@ on:
       - libs/payload-invocation/tests/test_containers_ready_source.py
       - libs/payload-invocation/tests/test_ssh_ready_source.py
       - libs/payload-invocation/tests/test_ssh_metadata_source.py
+      - libs/payload-invocation/tests/test_ssh_prepared_uninstall_source.py
+      - plugins/agent-ssh/scripts/uninstall-runtime.sh
+      - plugins/agent-ssh/scripts/uninstall-runtime.ps1
+      - plugins/agent-ssh/tests/test_prepared_uninstall.py
       - plugins/agent-ssh/scripts/bootstrap-check.sh
       - plugins/agent-ssh/tests/test_bootstrap_native_metadata.py
       - plugins/agent-ssh/tests/test_bootstrap_driver.py
@@ -2011,6 +2015,44 @@ jobs:
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify raw SSH prepared removal and preview
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }} and never_uses_ambient_python and raw"
+          --junit-dir qualification-evidence/ssh-uninstall/raw
+      - name: Qualify materialized SSH prepared removal and preview
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }} and never_uses_ambient_python and materialized"
+          --junit-dir qualification-evidence/ssh-uninstall/materialized
+      - name: Qualify retained SSH executable and prefix exclusion
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }} and agent-ssh"
+          --junit-dir qualification-evidence/ssh-uninstall/prefix
+      - name: Require every SSH removal control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-uninstall').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==30 and len({c.attrib['name'] for c in cases})==30;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='ssh_prepared_uninstall'];
+          assert len(reports)==22 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {(r['materialized'],r['mode']) for r in reports}==
+          {(m,s) for m in (False,True) for s in ('remove','remove-versioned','preview',
+          'missing-uv','missing-python','missing-provider','internal-bootstrap','foreign',
+          'transport','reconnect','static-ssh')};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 for r in reports);
+          print(json.dumps({'ssh_prepared_uninstall':reports},sort_keys=True))"
       - name: Qualify native SSH drift metadata and retained Linux handoff
         if: runner.os != 'Windows'
         shell: bash
