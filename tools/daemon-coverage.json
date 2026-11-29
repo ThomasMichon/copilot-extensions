@@ -453,6 +453,7 @@
       "k:rescue_protocol.py::_docker_bytes::Popen": 1,
       "k:rescue_protocol.py::_stream_member::Popen": 1,
       "d:companion_capture.py::_run_captured::Popen": 1,
+      "d:control_authority.py::ControlAuthority._owned_fetch::Popen": 1,
       "d:procutil.py::run_background_capture::Popen": 1,
       "d:procutil.py::run_ssh_command::Popen": 1,
       "d:ssh_tunnel.py::_open_forward_once::Popen": 1,
