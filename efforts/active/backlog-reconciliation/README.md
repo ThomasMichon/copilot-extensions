@@ -522,15 +522,30 @@ the non-public approval conversation.
 
 ## Plan
 
-The [transport, custody and staging comparison](journal/2026/11.28-transport-custody-and-staging.md)
+The [canonical and consumer acceptance comparison](journal/2026/11.28-canonical-and-consumer-acceptance.md)
+reads five whole current originals and all twenty-one discussions. It restores
+the already-recorded prospective #4477 admission correction, credits completed
+source increments and the released documentation participant, and retains
+the distinct deployment, accounting, transport, materials and presentation
+outcomes OPEN. Five outcome/gap pairs change; the pending pointer advances
+to #4876 with its original creation time and unresolved source qualification.
+No tracker mutation, completion unit, census or operational action is proposed.
+
+The preceding [transport, custody and staging comparison](journal/2026/11.28-transport-custody-and-staging.md)
 reads eight whole current originals and all forty-one discussions.
 Completed Sync-progress, ownership-observation, cancellation-closeout,
 static-SSH and Darwin-source increments receive their bounded credit.
 Complete transport, history, relay, recovery, resource, process and staging
 acceptance remains independently OPEN. Eight outcome/gap pairs change; the
-structured pending pointer advances to #4477 with its original creation time,
-without admitting its text or clearing its case-specific source gap.
+structured pending pointer advanced to #4477 with its original creation time,
+without then admitting its text or clearing its case-specific source gap.
 No tracker mutation, completion unit, census or operational action is proposed.
+
+The four-file comparison merged in #14959 after genuine current-head
+Copilot approval and actual required CI. Independent provider/source checks
+preserve every authored blob, all eight requests, the then-unread source frontier,
+both unread-origin reports and #7556 OPEN. Current Goal, all sixteen primary
+clauses and the existing agenda parent remain active without a census.
 
 The [umbrella-contract and finite-credit comparison](journal/2026/11.27-umbrella-contracts-and-finite-credits.md)
 reads seven complete current originals and all sixty-five discussions.
