@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import socket
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -101,6 +102,49 @@ FORWARD_PENDING = "pending"
 FORWARD_STALE = "stale"
 
 
+#: Upper bound on a ``/health`` response body read through a forward.
+FORWARD_PROBE_MAX_BYTES = 64 * 1024
+
+
+def _http_get_within(
+    host: str, port: int, path: str, deadline: float, max_bytes: int
+) -> tuple[int, bytes]:
+    """One HTTP/1.0 GET whose connect, headers and body all finish by ``deadline``.
+
+    Per-operation socket timeouts alone would let a peer that trickles bytes
+    keep the request alive indefinitely, so every wait is clamped to the time
+    left and the response is capped at ``max_bytes``.
+    """
+    import time
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("deadline exceeded")
+        return left
+
+    with socket.create_connection((host, port), timeout=remaining()) as sock:
+        sock.settimeout(remaining())
+        sock.sendall(
+            f"GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\n"
+            "Connection: close\r\n\r\n".encode("ascii")
+        )
+        buf = bytearray()
+        while True:
+            sock.settimeout(remaining())
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > max_bytes:
+                raise ValueError("response too large")
+    head, sep, body = bytes(buf).partition(b"\r\n\r\n")
+    match = re.match(rb"HTTP/\d(?:\.\d)? (\d{3})", head)
+    if not sep or match is None:
+        raise ValueError("malformed HTTP response")
+    return int(match.group(1)), body
+
+
 def probe_forwarded_route(
     active: dict[str, Any] | None,
     *,
@@ -111,25 +155,22 @@ def probe_forwarded_route(
     Otherwise a short reason. A bare TCP accept is not enough: a tunnel
     endpoint can accept while nothing answers behind it, and an unrelated
     service or an unready (passive) bridge must not count as the host bridge.
+    ``timeout`` bounds the whole exchange, not each socket operation.
     """
-    import http.client
     import json
+    import time
 
     try:
         port = int((active or {})["port"])
     except (KeyError, TypeError, ValueError):
         return "forward has no usable port"
     host = _client_host((active or {}).get("bind"))
-    conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        conn.request("GET", "/health")
-        resp = conn.getresponse()
-        status = resp.status
-        raw = resp.read()
-    except (OSError, http.client.HTTPException) as exc:
+        status, raw = _http_get_within(
+            host, port, "/health", time.monotonic() + timeout, FORWARD_PROBE_MAX_BYTES
+        )
+    except (OSError, ValueError) as exc:
         return f"{host}:{port} did not answer /health ({type(exc).__name__})"
-    finally:
-        conn.close()
     if status != 200:
         return f"{host}:{port} answered /health with HTTP {status}"
     try:
@@ -194,12 +235,15 @@ def set_aside_stale_forward(
     expected_active: dict[str, Any],
     *,
     lock_timeout: float = 5.0,
+    grace: float = FORWARD_STALE_GRACE_S,
+    now: Callable[[], float] | None = None,
 ) -> bool:
     """Move a stale forward's ``active.json`` aside so a local daemon can publish.
 
     Runs under zdd's routing lock and only when ``active`` still equals the
-    record the caller assessed (a relaunched venue may have just rewritten
-    it). The forward is never demoted to ``previous``: it has no daemon
+    record the caller assessed and the table is still older than ``grace``
+    (a relaunched venue may have just rewritten it, possibly with identical
+    contents, so the freshness check is repeated under the lock). The forward is never demoted to ``previous``: it has no daemon
     identity, so predecessor retirement must not treat it as a local daemon.
     The whole table, including legacy ``{"port": N}`` rows that native
     validation rejects, is preserved beside it with ``STALE_FORWARD_SUFFIX``.
@@ -214,6 +258,8 @@ def set_aside_stale_forward(
         with routing.routing_lock(config_dir, deadline=time.monotonic() + lock_timeout):
             table = routing.read_table(config_dir, strict=True)
             if not isinstance(table, dict) or table.get("active") != expected_active:
+                return False
+            if (now or time.time)() - path.stat().st_mtime < grace:
                 return False
             os.replace(path, path.with_name(path.name + STALE_FORWARD_SUFFIX))
     except (OSError, ValueError):

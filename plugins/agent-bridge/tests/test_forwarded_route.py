@@ -502,13 +502,25 @@ def test_direct_start_exits_non_zero_while_a_fresh_forward_is_not_answering(
 def test_set_aside_only_moves_the_forward_it_assessed(tmp_path: Path) -> None:
     from agent_bridge.routing_state import set_aside_stale_forward
 
-    (tmp_path / "active.json").write_text(json.dumps({"active": FORWARD}), encoding="utf-8")
+    path = tmp_path / "active.json"
+    path.write_text(json.dumps({"active": FORWARD}), encoding="utf-8")
+    old = path.stat().st_mtime - 3600
+    os.utime(path, (old, old))
     assert not set_aside_stale_forward(tmp_path, {**FORWARD, "port": 1})  # rewritten since
     assert (tmp_path / "active.json").exists()
     assert set_aside_stale_forward(tmp_path, FORWARD)
     assert not (tmp_path / "active.json").exists()
     assert (tmp_path / "active.json.stale-forward").exists()
     assert not set_aside_stale_forward(tmp_path, FORWARD)  # nothing left to move
+
+
+def test_set_aside_keeps_a_forward_renewed_with_identical_contents(tmp_path: Path) -> None:
+    """A launcher republishing the same row after assessment must not be reclaimed."""
+    from agent_bridge.routing_state import set_aside_stale_forward
+
+    (tmp_path / "active.json").write_text(json.dumps({"active": FORWARD}), encoding="utf-8")
+    assert not set_aside_stale_forward(tmp_path, FORWARD)
+    assert (tmp_path / "active.json").exists()
 
 
 def test_route_publication_always_refuses_a_forward(tmp_path: Path) -> None:
@@ -577,6 +589,44 @@ def test_forward_probe_requires_a_ready_agent_bridge_health_answer(
     finally:
         close()
     assert (reason is None) is healthy, reason
+
+
+def test_forward_probe_deadline_bounds_a_trickling_response() -> None:
+    """Bytes arriving just inside each socket timeout must not extend the probe."""
+    import socket
+    import threading
+    import time
+
+    from agent_bridge.routing_state import probe_forwarded_route
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port: int = server.getsockname()[1]
+    stop = threading.Event()
+
+    def trickle() -> None:
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\n")
+            while not stop.wait(0.1):
+                try:
+                    conn.sendall(b"X")
+                except OSError:
+                    return
+
+    thread = threading.Thread(target=trickle, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    try:
+        reason = probe_forwarded_route({"bind": "127.0.0.1", "port": port}, timeout=0.5)
+    finally:
+        stop.set()
+        thread.join(5)
+        server.close()
+    assert reason is not None
+    assert time.monotonic() - started < 3.0
 
 
 _INSTALL_SH = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
