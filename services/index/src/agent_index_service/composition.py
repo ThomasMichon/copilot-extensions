@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 PROVIDER_SOURCE_CONTRACT = "external-provider-source-v1"
 _runtime_lookup_cleanup: OwnedCleanupError | None = None
-_runtime_admission_lock = threading.Lock()
+_runtime_admission_lock = threading.RLock()
 
 
 class NativeRuntimeUnavailable(RuntimeError):
@@ -77,23 +77,24 @@ def _worker_python(python: str) -> str:
 
 @contextmanager
 def core_environment(config: HostConfig) -> Iterator[None]:
-    selected = config.core_environment()
-    owned = {
-        key: value for key, value in os.environ.items()
-        if key.startswith("AGENT_INDEX_") or key == "COPILOT_EXTENSIONS_CONTEXT"
-    }
-    # Isolate from ambient plugin/cell/engine selections; children inherit this
-    # explicit snapshot, including legacy core workers and zdd successors.
-    for key in owned:
-        del os.environ[key]
-    os.environ.update(selected)
-    try:
-        yield
-    finally:
-        for key in list(os.environ):
-            if key.startswith("AGENT_INDEX_") or key == "COPILOT_EXTENSIONS_CONTEXT":
+    with _runtime_admission():
+        selected = config.core_environment()
+        owned = {
+            key: value for key, value in os.environ.items()
+            if key.startswith("AGENT_INDEX_") or key == "COPILOT_EXTENSIONS_CONTEXT"
+        }
+        # Isolate from ambient plugin/cell/engine selections; children inherit
+        # this snapshot, including legacy core workers and zdd successors.
+        try:
+            for key in owned:
                 del os.environ[key]
-        os.environ.update(owned)
+            os.environ.update(selected)
+            yield
+        finally:
+            for key in list(os.environ):
+                if key.startswith("AGENT_INDEX_") or key == "COPILOT_EXTENSIONS_CONTEXT":
+                    del os.environ[key]
+            os.environ.update(owned)
 
 
 def _require_provider_support() -> None:
@@ -116,6 +117,11 @@ def _require_provider_support() -> None:
 
 
 def load_core(*, native: bool = False, provider_sources: bool = False) -> ModuleType:
+    with _runtime_admission():
+        return _load_core(native=native, provider_sources=provider_sources)
+
+
+def _load_core(*, native: bool, provider_sources: bool) -> ModuleType:
     if native:
         _settle_runtime_lookup()
     try:
@@ -144,7 +150,12 @@ def load_core(*, native: bool = False, provider_sources: bool = False) -> Module
 
 def require_installed_core(*, provider_sources: bool = False) -> None:
     """Core deploy/worker children use -I, not a checkout's PYTHONPATH."""
-    _settle_runtime_lookup()
+    with _runtime_admission():
+        _require_installed_core(provider_sources=provider_sources)
+
+
+def _require_installed_core(*, provider_sources: bool) -> None:
+    _settle_runtime_lookup_locked()
     import json
     import subprocess
     from pathlib import Path

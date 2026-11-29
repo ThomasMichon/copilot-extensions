@@ -108,13 +108,22 @@ def test_provider_name_cannot_select_all_tasks(api: SimpleNamespace) -> None:
 
 def test_busy_admission_cannot_settle_or_replace_its_owner(
     api: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     attempts: list[float] = []
     pending = SimpleNamespace(
         retry_cleanup=lambda *, deadline: attempts.append(deadline),
     )
     api.composition._runtime_lookup_cleanup = pending
-    with api.composition._runtime_admission():
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            api.composition,
+            "_runtime_admission_lock",
+            SimpleNamespace(
+                acquire=lambda **kw: False,
+                release=lambda: pytest.fail("unowned admission released"),
+            ),
+        )
         with pytest.raises(
             api.composition.NativeRuntimeUnavailable, match="already in progress"
         ):

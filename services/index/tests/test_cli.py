@@ -304,6 +304,81 @@ def test_provider_compatibility_tracks_actual_callables_and_rollback(
     assert composition.load_core() is core
 
 
+@pytest.mark.parametrize("verb", ["serve", "start", "deploy"])
+@pytest.mark.parametrize("pause", ["probe", "lifecycle"])
+def test_distinct_embedded_configs_cannot_overlap_environment_or_lifecycle(
+    config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    verb: str, pause: str,
+) -> None:
+    import os
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+
+    import agent_index
+    from agent_procutil import daemon_instances
+
+    config_data["sources"] = [{"name": "example:documents", "type": "provider"}]
+    first = tmp_path / "first.yaml"
+    first.write_text(json.dumps(config_data), encoding="utf-8")
+    other_data = dict(config_data, home=str(tmp_path / "other-home"))
+    other = tmp_path / "other.yaml"
+    other.write_text(json.dumps(other_data), encoding="utf-8")
+    monkeypatch.setenv("AGENT_INDEX_HOME", "ambient-home")
+    monkeypatch.setenv("AGENT_INDEX_EXTRA", "ambient-extra")
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "ambient-cell")
+    before = dict(os.environ)
+    entered = threading.Event()
+    release = threading.Event()
+    observed: list[dict[str, str]] = []
+    probes: list[str] = []
+    lifecycle: list[str] = []
+
+    def boundary(phase: str) -> None:
+        assert os.environ["AGENT_INDEX_HOME"] == config_data["home"]
+        if pause == phase:
+            observed.append(dict(os.environ))
+            entered.set()
+            assert release.wait(5), "fixture admission was not released"
+
+    def probe(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        probes.append(os.environ["AGENT_INDEX_HOME"])
+        boundary("probe")
+        return SimpleNamespace(returncode=0, stdout=json.dumps([
+            agent_index.__file__, "AGENT_INDEX_SOURCE_MODE", composition.PROVIDER_SOURCE_CONTRACT,
+        ]))
+
+    def execute(*args: Any, **kwargs: Any) -> None:
+        lifecycle.append(os.environ["AGENT_INDEX_HOME"])
+        boundary("lifecycle")
+        raise ValueError("fixture lifecycle refusal")
+
+    @contextmanager
+    def admitted(*args: Any, **kwargs: Any) -> Iterator[None]:
+        assert dict(os.environ) == before
+        yield
+
+    monkeypatch.setattr(composition, "_worker_python", lambda python: python)
+    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr(composition, "load_core", lambda **kw: SimpleNamespace(
+        serve=execute, cmd_deploy=execute,
+    ))
+    monkeypatch.setattr(daemon_instances, "admit_daemon_instance", admitted)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(main, [verb, "--config", str(first)])
+        try:
+            assert entered.wait(5), "fixture boundary did not start"
+            assert main([verb, "--config", str(other)]) == 2
+            assert dict(os.environ) == observed[0]
+            assert not Path(other_data["home"]).exists()
+        finally:
+            release.set()
+        assert future.result(timeout=5) == 2
+    assert probes == lifecycle == [config_data["home"]]
+    assert dict(os.environ) == before
+
+
 @pytest.mark.parametrize("missing_name", ["fastapi", "lancedb"])
 def test_missing_native_is_error(config_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], missing_name: str) -> None:
     real_import = importlib.import_module
