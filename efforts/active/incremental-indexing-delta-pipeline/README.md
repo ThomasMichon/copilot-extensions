@@ -248,6 +248,11 @@ After the reviewed proposal, the operator admitted execution:
   The [source contract](../../../plugins/agent-index/docs/external-provider-hints.md)
   documents the bounded bridge and its independent release/adoption gates;
   no live source migrates from this source change.
+- [ ] Review and qualify the additive
+  [external-provider work-observation proposal](external-provider-work-observations.md)
+  under [#14979](https://github.com/ThomasMichon/copilot-extensions/issues/14979).
+  Preserve invocation-local counters and unavailable-versus-zero semantics
+  without changing acquisition admission or creating another telemetry owner.
 - [ ] Move authoritative full enumeration into separately budgeted, resumable
   reconciliation slices. A missing checkpoint or expired cursor requests
   visible repair; it must not disguise an unlimited rebuild as a tiny update.
@@ -372,6 +377,14 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-11-28 - Proposed external work observations
+
+Issue #14979 claims the remaining process-boundary measurement gap recorded
+by the work-count contract. The proposal keeps optional child observations
+separate from in-process totals and acquisition correctness, with actual
+runtime scope, bounded payloads and truthful unavailable outcomes.
+Implementation follows review; no provider, caller or service is migrated.
 
 ### 2026-11-28 - External hint review and required-check correction
 
