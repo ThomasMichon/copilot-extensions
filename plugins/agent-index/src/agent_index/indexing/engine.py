@@ -31,6 +31,7 @@ from agent_index.store.source_layout import selected_layout
 from agent_index.indexing.work_counts import current_counts, measure_reindex
 from agent_index.indexing.source_ownership import own_reindex
 from agent_index.indexing.prepared_application import publish_prepared_manifest as _publish_prepared_manifest
+from agent_index.indexing import provider_sources
 
 # UTF-8 stdio so human-facing status glyphs render safely (Rule B, #769).
 _utf8_sys = __import__("sys")
@@ -226,10 +227,9 @@ def _resolve_gh_token(account: str) -> str | None:
 
 
 def _connector_kwargs(spec: SourceSpec) -> dict[str, object]:
-    """Per-source connector kwargs. Raises on an *explicitly-targeted* source that
-    can't be resolved so the run loop records it as failed (never a silent no-op;
-    #1350). The bare default ``git`` source (no repo/repo_path) resolves to no
-    kwargs, letting ``GitRepoConnector`` fall back to its cwd/env default."""
+    """Resolve explicit source requirements before credentials or construction."""
+    if spec.type == "provider":
+        return provider_sources.connector_kwargs(spec)
     if spec.auth_gateway is not None or spec.auth_relay is not None:
         from agent_index.sources.credentials import gateway_connector_kwargs
 
@@ -353,6 +353,7 @@ def run_reindex(
         configured if source is None else
         [_resolve_explicit_source_spec(source, {spec.name: spec for spec in configured})]
     )
+    provider_sources.require_provider_sources(sources_to_index)
     hinted_connector = None
     if change_hints is not None:
         from agent_index.indexing.hinted_crawl import prepare_hint_connector
@@ -605,6 +606,7 @@ def run_reindex(
 
 setattr(run_reindex, "change_hints_versions", (1,))
 setattr(run_reindex, "paged_acquisition_versions", (1,))
+setattr(run_reindex, "external_provider_source_versions", (1,))
 
 
 def _refresh_clusters(

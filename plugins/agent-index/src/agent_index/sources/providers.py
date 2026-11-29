@@ -767,6 +767,7 @@ def discover_and_register_providers(
     providers.
     """
     from agent_index.sources import register_connector, registered_source_prefixes
+    from agent_index.sources.provider_factory import ExternalProviderFactory
 
     report = scan_provider_registry(directory)
     findings = list(report.findings)
@@ -800,10 +801,7 @@ def discover_and_register_providers(
                 )
             )
             continue
-        register_connector(
-            name,
-            lambda *, source, _manifest=manifest, **_kwargs: CliSourceConnector(source, _manifest),
-        )
+        register_connector(name, ExternalProviderFactory(manifest))
         claimed.add(name)
         registered[name] = manifest
     for finding in findings:
