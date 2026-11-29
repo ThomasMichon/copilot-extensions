@@ -12,10 +12,25 @@ matches #6708/#6709's complete shared three-failure context to the fixture-only
 #6726 repair, not only their differing title tests. The exact current terminal,
 owning-project fallback and ambient-preference assertions remain, with the
 registration-specific resolver bound to their synthetic project configuration.
-Only those two retained-prior rows become separate candidates. At the retained
-573-identity observation there are 29 retained-prior rows and two candidates;
-every other current outcome count is unchanged. No final metadata unit,
-tracker effect, new census, test execution or native result is claimed.
+Separate passing final metadata units, disclosed acknowledgments and independent
+provider/whole-preservation audits verify both reports CLOSED / COMPLETED.
+Each original/title, report label and assignment is unchanged; neither report
+had prior discussion, and each now has its exact sole acknowledgment.
+
+Two equal complete six-page identity observations, with equal creator/creation
+fields and complete fifteen-member rosters at
+**2026-11-28 22:40:55 America/Los_Angeles**, measure **571 whole OPEN:
+270 original-cohort and 301 inflow**. This includes all excluded creators
+and automation records: 481 roster-member, 85 automation-candidate and five
+outside-or-unknown creators. The only departures from the previous 573 set
+are #6708/#6709; there are no arrivals or unrelated departures.
+
+The actual current intersection is 299 pending, 221 current-retained,
+29 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. No candidate remains from this fixture slice.
+Only those two outcome/gap pairs change; all other rows, historical values
+and source/resource limits remain. Global census/roster reads do not renew
+either report's spent final unit; no product test or native result is claimed.
 
 The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
 reuses #6636's complete qualified original and source study. A matching
