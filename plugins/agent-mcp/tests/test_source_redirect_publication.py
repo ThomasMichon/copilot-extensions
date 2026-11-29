@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -44,7 +45,7 @@ def _stamp_attempt(
     tmp_path: Path, payload: Path, plugin: str, language: str, *,
     locked: bool = False, succeeds: bool = False,
 ) -> str:
-    script = native._setup(tmp_path, payload, plugin, language)
+    script = cast(str, native._setup(tmp_path, payload, plugin, language))
     if language == "sh":
         return script + """
 _initialize_source_runtime
@@ -108,7 +109,7 @@ def _instrument_runtime_cli(payload: Path, injection: str) -> str:
         native.VERSION, identity["source_commit"], identity["assembly_hash"],
     )
     receipt.write_text(json.dumps(identity), encoding="utf-8")
-    return identity["runtime_version"]
+    return cast(str, identity["runtime_version"])
 
 
 def _fail_marker_replace(payload: Path, marker: str) -> None:
@@ -202,8 +203,13 @@ def test_legacy_stamp_does_not_acquire_bootstrap_python(
 ) -> None:
     payload, _ = native._payload(tmp_path, plugin, source=False)
     engine = native.ROOT / "libs" / "installer-engine" / "installer-engine.ps1"
+    bootstrap = (
+        f". {native._quote(native.ROOT / 'plugins/agent-mcp/scripts/installer-bootstrap.ps1', 'ps1')}\n"
+        if plugin == "agent-mcp" else ""
+    )
     script = native._setup(tmp_path, payload, plugin, "ps1") + f"""
 . {native._quote(engine, 'ps1')}
+{bootstrap}
 $ServiceName = 'fixture'
 $LocalBin = Join-Path $InstallDir 'bin'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -295,7 +301,7 @@ def test_machines_fast_source_waits_for_full_stamp_and_keeps_snapshot(
         (root / marker).write_text("previous", encoding="utf-8")
 
     def q(value: Path | str) -> str:
-        return native._quote(value, "ps1")
+        return cast(str, native._quote(value, "ps1"))
 
     setup = f"""
 Set-StrictMode -Version 2.0
@@ -364,7 +370,7 @@ try {{ Invoke-StampBinstubOnly }} catch {{
             [host, "-NoProfile", "-File", str(script)],
             cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8",
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
         )
 
     def wait_for(path: Path, process: subprocess.Popen[str]) -> None:

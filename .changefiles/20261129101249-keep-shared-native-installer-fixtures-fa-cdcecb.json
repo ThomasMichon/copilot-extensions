@@ -1,0 +1,9 @@
+{
+  "comment": "Keep shared native installer fixtures faithful to standalone MCP materialization.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}
