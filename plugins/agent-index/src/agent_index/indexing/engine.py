@@ -35,8 +35,10 @@ from agent_index.indexing import provider_sources
 
 # UTF-8 stdio so human-facing status glyphs render safely (Rule B, #769).
 _utf8_sys = __import__("sys")
-_utf8_sys.stdout.reconfigure(encoding="utf-8")
-_utf8_sys.stderr.reconfigure(encoding="utf-8")
+if callable(getattr(_utf8_sys.stdout, "reconfigure", None)):
+    _utf8_sys.stdout.reconfigure(encoding="utf-8")
+if callable(getattr(_utf8_sys.stderr, "reconfigure", None)):
+    _utf8_sys.stderr.reconfigure(encoding="utf-8")
 
 if TYPE_CHECKING:
     from collections.abc import Callable

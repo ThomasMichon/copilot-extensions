@@ -531,6 +531,8 @@ worker path with a real manifest/provider and temporary stores. Its isolated
 runtime copies with withheld or future declarations refuse before state
 creation, then accept the restored contract without package-version equality.
 These fixtures qualify source composition, not an installed operator service.
+Fresh-runtime controls also cover provider preflight with stdout, stderr or both
+redirected to caller-owned `StringIO` streams, without replacing those streams.
 
 The wheel carries the unchanged canonical stdlib versioned-runtime primitive as
 a build-generated package resource. A source build requires the full released

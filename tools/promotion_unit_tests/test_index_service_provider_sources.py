@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -133,6 +134,82 @@ def test_busy_admission_cannot_settle_or_replace_its_owner(
     api.composition._settle_runtime_lookup()
     assert len(attempts) == 1
     assert api.composition._runtime_lookup_cleanup is None
+
+
+@pytest.mark.parametrize("redirected", ["stdout", "stderr", "both", "neither"])
+def test_fresh_engine_import_preserves_caller_stdio(
+    api: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    redirected: str,
+) -> None:
+    events: list[tuple[str, str]] = []
+
+    def stdout_encoding(*, encoding: str) -> None:
+        events.append(("stdout", encoding))
+
+    def stderr_encoding(*, encoding: str) -> None:
+        events.append(("stderr", encoding))
+
+    for name in (
+        "agent_procutil",
+        "agent_index",
+        "agent_index.indexing",
+        "agent_index.store",
+    ):
+        package = ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    for name, attributes in (
+        ("agent_procutil.owned_process", {"OwnedCleanupError": _CleanupPending}),
+        ("agent_index.store.source_layout", {"selected_layout": lambda *_a: None}),
+        (
+            "agent_index.indexing.work_counts",
+            {
+                "current_counts": lambda: None,
+                "measure_reindex": lambda fn: fn,
+            },
+        ),
+        ("agent_index.indexing.source_ownership", {"own_reindex": lambda fn: fn}),
+        (
+            "agent_index.indexing.prepared_application",
+            {
+                "publish_prepared_manifest": lambda *_a, **_kw: None,
+            },
+        ),
+    ):
+        dependency = ModuleType(name)
+        for key, value in attributes.items():
+            setattr(dependency, key, value)
+        monkeypatch.setitem(sys.modules, name, dependency)
+    monkeypatch.setitem(
+        sys.modules, "agent_index.indexing.provider_sources", api.contract
+    )
+    setattr(sys.modules["agent_index.indexing"], "provider_sources", api.contract)
+    out = (
+        io.StringIO()
+        if redirected in {"stdout", "both"}
+        else SimpleNamespace(reconfigure=stdout_encoding)
+    )
+    err = (
+        io.StringIO()
+        if redirected in {"stderr", "both"}
+        else SimpleNamespace(reconfigure=stderr_encoding)
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", out)
+        patch.setattr(sys, "stderr", err)
+        _load(
+            monkeypatch,
+            "agent_index.indexing.engine",
+            ROOT / "plugins/agent-index/src/agent_index/indexing/engine.py",
+        )
+        assert sys.stdout is out and sys.stderr is err
+    expected = []
+    if redirected not in {"stdout", "both"}:
+        expected.append(("stdout", "utf-8"))
+    if redirected not in {"stderr", "both"}:
+        expected.append(("stderr", "utf-8"))
+    assert events == expected
 
 
 @pytest.mark.parametrize(

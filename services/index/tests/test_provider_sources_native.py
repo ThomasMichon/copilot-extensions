@@ -59,6 +59,51 @@ def _selected_runtime(root: Path) -> tuple[Path, Path]:
     return python, packages / "agent_index"
 
 
+@pytest.mark.parametrize("redirected", ["stdout", "stderr", "both"])
+def test_fresh_provider_runtime_preserves_redirected_caller_streams(
+    config_data: dict[str, Any],
+    config_file: Path,
+    tmp_path: Path,
+    redirected: str,
+) -> None:
+    config_data["sources"] = [{"name": "fixture:documents", "type": "provider"}]
+    config_file.write_text(yaml.safe_dump(config_data), encoding="utf-8")
+    python, _core = _selected_runtime(tmp_path / "runtime")
+    driver = """
+import io,sys
+from contextlib import ExitStack,redirect_stdout,redirect_stderr
+from pathlib import Path
+from agent_index_service.config import load_config
+from agent_index_service.composition import core_environment,require_installed_core
+assert "agent_index.indexing.engine" not in sys.modules
+before=(sys.stdout,sys.stderr)
+out,err=io.StringIO(),io.StringIO()
+with ExitStack() as stack:
+    if sys.argv[2] in ("stdout","both"):
+        stack.enter_context(redirect_stdout(out))
+    if sys.argv[2] in ("stderr","both"):
+        stack.enter_context(redirect_stderr(err))
+    selected=(sys.stdout,sys.stderr)
+    with core_environment(load_config(Path(sys.argv[1]))):
+        require_installed_core(provider_sources=True)
+    assert sys.stdout is selected[0] and sys.stderr is selected[1]
+assert sys.stdout is before[0] and sys.stderr is before[1]
+assert not out.closed and not err.closed
+print("redirected-provider-runtime-compatible")
+"""
+    result = subprocess.run(
+        [str(python), "-I", "-B", "-c", driver, str(config_file), redirected],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "redirected-provider-runtime-compatible"
+    assert not Path(config_data["home"]).exists()
+
+
 @pytest.mark.parametrize("unsupported", ["missing-contract", "missing-worker", "future-contract"])
 def test_selected_runtime_refuses_prior_or_invalid_support_before_effects(
     config_data: dict[str, Any],
