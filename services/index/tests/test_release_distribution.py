@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,11 @@ from pathlib import Path
 
 import pytest
 from agent_procutil import no_window_kwargs
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from agent_index_service.release import ReleaseError, build_descriptor, verify_descriptor
 
@@ -34,16 +40,25 @@ def test_real_wheels_verify_and_reject_frozen_pre_seam_core(distribution_root: P
         build.mkdir()
         for filename in ("pyproject.toml", "README.md"):
             shutil.copy2(source / filename, build / filename)
+        with (source / "pyproject.toml").open("rb") as stream:
+            project_metadata = tomllib.load(stream)
+        data_files = project_metadata.get("tool", {}).get("setuptools", {}).get("data-files", {})
+        for patterns in data_files.values():
+            for pattern in patterns:
+                resources = list(source.glob(pattern))
+                assert resources, pattern
+                for resource in resources:
+                    assert resource.is_file() and resource.resolve().is_relative_to(source.resolve())
+                    target = build / resource.relative_to(source)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(resource, target)
         if source.name == "index":
             for filename in ("setup.py", "_build_runtime_resource.py", "MANIFEST.in"):
                 shutil.copy2(source / filename, build / filename)
             primitive = distribution_root / "libs" / "versioned-runtime" / "versioned_runtime.py"
             primitive.parent.mkdir(parents=True)
-            shutil.copy2(repo / "libs" / "versioned-runtime" / "versioned_runtime.py", primitive)
-            for name in (
-                "versioned_runtime_leases.py", "versioned_runtime_construction.py",
-                "versioned_runtime_source.py", "versioned_runtime_publication.py",
-            ):
+            canonical = repo / "libs/versioned-runtime"
+            for name in runpy.run_path(str(canonical / "standalone_build.py"))["RUNTIME_RESOURCES"]:
                 shutil.copy2(repo / "libs/versioned-runtime" / name, primitive.with_name(name))
             shutil.copy2(
                 repo / "libs" / "versioned-runtime" / "standalone_build.py",
