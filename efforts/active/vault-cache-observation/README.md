@@ -8,7 +8,7 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** Independent proposal and implementation PRs against `dev`
 - **Created:** 2026-11-28
-- **Status:** Active
+- **Status:** Done; source/release and isolated Windows qualification complete
 - **Vision:** [Vault](../../../visions/vault/README.md), especially
   discovery without ceremonies, honest readiness and secret-free presentation
 - **Umbrella issue:** [#14983](https://github.com/ThomasMichon/copilot-extensions/issues/14983)
@@ -107,14 +107,14 @@ applicable authorization.
 
 - [x] Add the focused validation below, update authoritative Vault
   documentation and include the plugin changefile.
-- [ ] Pass the repository's applicable lint, typing, unit, install/contract and
+- [x] Pass the repository's applicable lint, typing, unit, install/contract and
   documentation checks under its contained runners.
-- [ ] Drive implementation review and required CI through merge, then verify
+- [x] Drive implementation review and required CI through merge, then verify
   the authentic promoted release separately from the contribution merge.
-- [ ] Qualify the released native receiving boundary in an explicitly owned,
+- [x] Qualify the released native receiving boundary in an explicitly owned,
   isolated fixture with synthetic credentials and protected artifacts.
   Record unsupported platforms or receiving states rather than infer parity.
-- [ ] Reconcile the complete Plan/Validation Plan and issue. Adopter rollout
+- [x] Reconcile the complete Plan/Validation Plan and issue. Adopter rollout
   and actual consumer acceptance remain distinct from source/release evidence;
   no production acceptance is claimed by this effort's fixture.
 
@@ -123,11 +123,11 @@ applicable authorization.
 - [x] The actual CLI/parser, selected transport and service dispatch exercise
   the observation boundary; tests do not mock past the potentially mutating
   store or lifetime-processing path.
-- [ ] Existing native and portable protection fixtures cover current and
+- [x] Existing native and portable protection fixtures cover current and
   legacy records/key envelopes, selected recovery compartments, replica
   agreement/failure, rotation journals, relevant revocation fences near
   compaction and blocked service bindings.
-- [ ] Missing files or locks, corrupt/unreadable state, unsupported protection,
+- [x] Missing files or locks, corrupt/unreadable state, unsupported protection,
   ownership mismatch, contention, selection changes and partial observations
   are explicit outcomes. No missing artifact is created as a diagnostic aid.
 - [x] Before/after assertions cover protected cache/key bytes, epoch metadata,
@@ -145,7 +145,7 @@ applicable authorization.
 - [x] Keep required CI actor-free and change-scoped. Real transport, process and
   native-protection assertions stay in focused, contained integration/native
   lanes; do not add an exhaustive matrix to required PR CI.
-- [ ] The promoted release contains the implementation and its declared
+- [x] The promoted release contains the implementation and its declared
   contract; the isolated native receiving fixture proves the actual executing
   generation, unchanged protection and secret-free results.
 
@@ -223,3 +223,46 @@ recheck their own preconditions at the effect boundary.
   the narrowed export-consumer cohort refused its POSIX destination before
   reaching the modeled writer. The exact Linux CI packet remains required;
   neither its inventory nor its checks are weakened for the local limitation.
+
+### 2026-11-29 - Reviewed implementation merged
+
+- Implementation #15002 merged as
+  `57e41c1ae61bf25f128b628b4bdea1791433f0f0`, following current-head Copilot
+  approval and successful required CI. The Linux unit/coverage packet, strict
+  typing, source guards, install contract and documentation checks passed.
+- Manifest-only conflict reconciliation retained every upstream node and the
+  three observation controls without changing the approved runtime, tests,
+  documentation or five-minute packet budget.
+- The source reconciled past the verified squash merge through its guarded
+  completion owner, retaining a recovery reference. The effort remains active:
+  authentic promotion and the released native receiving fixture are next.
+  No production rollout or consumer acceptance is inferred from this merge.
+
+### 2026-11-29 - Released native qualification
+
+- The implementation is available on `main` at
+  `6ece44d3a5bb35ac928f64675586467553888e33`, with `agent-vault`
+  `0.1.388-dev1`. Successful contents reads verified that all nineteen shipped
+  implementation, documentation and test artifacts match the reviewed bytes.
+  The release policy intentionally excludes contributor efforts and consumes
+  pending changefiles; neither is an executing artifact.
+- Acquired the pinned release and executed its three observation test modules
+  against isolated synthetic state on native Windows. All 46 tests passed
+  without skips under the bounded supervisor, which verified process cleanup.
+  Module-origin checks confirmed that the service and observation implementation
+  executed from that release, not an installed runtime or contribution checkout.
+- The packet exercises real CLI/TCP dispatch and receiver compatibility,
+  native DPAPI primary and machine-copy decoding, selected recovery, bare and
+  protected key envelopes, near-compaction revocations, partial observations,
+  protected-byte preservation and secret-free results. A test-only environment
+  reported one unknown asynchronous-fixture configuration option; the packet
+  does not depend on that plugin and had no collection or execution failure.
+- The full plugin runner's dependency preparation failed before collection.
+  The successful narrower packet used separately seasoned test-only
+  dependencies and the released source/library paths, without changing the
+  runner, installer or installed Vault. Required implementation CI remains
+  separately green; no required check was replaced or weakened.
+- Source/release qualification resolves #14983. Native Linux/macOS protection
+  and installed production receivers were not qualified by this Windows packet.
+  Adopter rollout and actual consumer acceptance remain with their existing
+  owners, outside this source effort's completion claim.
