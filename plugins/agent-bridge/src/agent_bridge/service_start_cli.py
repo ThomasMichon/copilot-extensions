@@ -227,6 +227,8 @@ def _run_start(
     if idle is not None:
         cfg.idle_shutdown_seconds = idle
 
+    stale_forward: dict[str, Any] | None = None
+    reason = ""
     if passive:
         cfg.enable_credential_relay = False
     elif core._active_endpoint_is_forward():
@@ -246,7 +248,7 @@ def _run_start(
             print(message)
             logging.getLogger("agent-bridge").info(message)
             return
-        if state == FORWARD_PENDING:
+        if state == FORWARD_PENDING or forward is None:
             message = (
                 "[agent-bridge] WAIT: active.json names a forwarded host bridge "
                 f"that is not answering yet ({reason}); exiting non-zero so the "
@@ -255,7 +257,36 @@ def _run_start(
             print(message, file=sys.stderr)
             logging.getLogger("agent-bridge").warning(message)
             sys.exit(1)
-        if forward is None or not set_aside_stale_forward(core._INSTALL_DIR, forward):
+        stale_forward = forward
+
+    singleton = SingleInstance(config_dir(), port=cfg.port)
+    try:
+        singleton.acquire()
+    except AlreadyRunningError as exc:
+        holder = f" (pid {exc.holder_pid})" if exc.holder_pid else ""
+        if stale_forward is not None:
+            # The stale forward stays in place: removing it here would leave
+            # the running daemon's (possibly dynamic) port unpublished while
+            # this start reported success.
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not live, but another daemon is already running{holder}; "
+                "not reclaiming the route, exiting non-zero so the supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
+        print(
+            f"[agent-bridge] Another daemon is already running{holder} for "
+            f"{config_dir()} port {cfg.port} -- not starting a duplicate.",
+            file=sys.stderr,
+        )
+        logging.getLogger("agent-bridge").info("Singleton guard: %s -- exiting", exc)
+        return
+
+    if stale_forward is not None:
+        if not set_aside_stale_forward(core._INSTALL_DIR, stale_forward):
+            singleton.release()
             message = (
                 "[agent-bridge] WAIT: the stale forwarded route in active.json "
                 "changed while being reclaimed; exiting non-zero so the "
@@ -271,19 +302,6 @@ def _run_start(
         )
         print(message, file=sys.stderr)
         logging.getLogger("agent-bridge").warning(message)
-
-    singleton = SingleInstance(config_dir(), port=cfg.port)
-    try:
-        singleton.acquire()
-    except AlreadyRunningError as exc:
-        holder = f" (pid {exc.holder_pid})" if exc.holder_pid else ""
-        print(
-            f"[agent-bridge] Another daemon is already running{holder} for "
-            f"{config_dir()} port {cfg.port} -- not starting a duplicate.",
-            file=sys.stderr,
-        )
-        logging.getLogger("agent-bridge").info("Singleton guard: %s -- exiting", exc)
-        return
 
     app = create_app(config=cfg, token=token)
     if runtime_origins is not None:

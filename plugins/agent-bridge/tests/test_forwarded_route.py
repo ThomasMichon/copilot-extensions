@@ -420,8 +420,9 @@ def _direct_start(
     forward_answers: bool,
     age_s: float,
     active: dict[str, Any] = FORWARD,
+    daemon_running: bool = False,
 ) -> None:
-    """Run ``_cmd_start`` over a forward record; stop at the local singleton."""
+    """Run ``_cmd_start`` over a forward record; stop at local app creation."""
     _route(tmp_path, monkeypatch, active)
     old = (tmp_path / "active.json").stat().st_mtime - age_s
     os.utime(tmp_path / "active.json", (old, old))
@@ -429,6 +430,7 @@ def _direct_start(
     import time as _time
 
     from agent_bridge import config as bridge_config
+    from agent_bridge import app as bridge_app
     from agent_bridge import routing_state, service_start_cli, singleton
     from agent_bridge import winjob
 
@@ -455,9 +457,17 @@ def _direct_start(
             pass
 
         def acquire(self) -> None:
-            raise _ReachedLocalStart
+            if daemon_running:
+                raise singleton.AlreadyRunningError(tmp_path / "agent-bridge.lock", None)
+
+        def release(self) -> None:
+            pass
+
+    def _reached(*_a: object, **_k: object) -> NoReturn:
+        raise _ReachedLocalStart
 
     monkeypatch.setattr(singleton, "SingleInstance", _Singleton)
+    monkeypatch.setattr(bridge_app, "create_app", _reached)
     args: Any = SimpleNamespace(port=None, bind=None, idle_shutdown=None, passive=False)
     service_start_cli._cmd_start(args)
 
@@ -497,6 +507,20 @@ def test_direct_start_exits_non_zero_while_a_fresh_forward_is_not_answering(
     assert info.value.code == 1
     assert "WAIT" in capsys.readouterr().err
     assert (tmp_path / "active.json").exists()
+
+
+def test_direct_start_keeps_a_stale_forward_when_a_daemon_already_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Never unpublish the route and report success while another daemon holds the slot."""
+    with pytest.raises(SystemExit) as info:
+        _direct_start(
+            tmp_path, monkeypatch, forward_answers=False, age_s=3600, daemon_running=True,
+        )
+    assert info.value.code == 1
+    assert "already running" in capsys.readouterr().err
+    assert (tmp_path / "active.json").exists()
+    assert not (tmp_path / "active.json.stale-forward").exists()
 
 
 def test_set_aside_only_moves_the_forward_it_assessed(tmp_path: Path) -> None:
