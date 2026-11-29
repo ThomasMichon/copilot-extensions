@@ -317,8 +317,8 @@ forward's `/health` under a short deadline first. A ready bridge skips the
 local start (exit 0). An unanswered forward written within the grace window
 exits 1 so `Restart=on-failure` retries. An older unanswered forward is moved
 to `active.json.stale-forward` only after this process owns the daemon
-singleton, and the local daemon then starts; if another daemon already holds
-the singleton the row is kept and the start exits 1. A daemon self-retires in
+singleton, and the local daemon then starts; if another daemon holds this or
+any other port's daemon lease, the row is kept and the start exits 1. A daemon self-retires in
 favor of a forward only when that forward answers `/health`.
 
 An installer `update` reusing the selected completed slot separately checks the

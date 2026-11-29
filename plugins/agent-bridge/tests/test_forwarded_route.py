@@ -523,6 +523,25 @@ def test_direct_start_keeps_a_stale_forward_when_a_daemon_already_runs(
     assert not (tmp_path / "active.json.stale-forward").exists()
 
 
+def test_direct_start_keeps_a_stale_forward_while_another_port_holds_a_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The port-scoped singleton must not let a dynamic start bypass an explicit-port incumbent."""
+    from single_instance_lease import SingleInstance
+
+    incumbent = SingleInstance(tmp_path, service="agent-bridge", port=39001)
+    incumbent.acquire()
+    try:
+        with pytest.raises(SystemExit) as info:
+            _direct_start(tmp_path, monkeypatch, forward_answers=False, age_s=3600)
+    finally:
+        incumbent.release()
+    assert info.value.code == 1
+    assert "agent-bridge.39001.lock" in capsys.readouterr().err
+    assert (tmp_path / "active.json").exists()
+    assert not (tmp_path / "active.json.stale-forward").exists()
+
+
 def test_set_aside_only_moves_the_forward_it_assessed(tmp_path: Path) -> None:
     from agent_bridge.routing_state import set_aside_stale_forward
 

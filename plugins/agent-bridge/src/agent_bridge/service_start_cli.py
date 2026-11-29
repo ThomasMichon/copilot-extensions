@@ -108,6 +108,34 @@ def _bind_listen_socket(host: str, port: int) -> socket.socket:
     return sock
 
 
+def _held_daemon_lease(lock_dir: Any, *, own_lock_name: str) -> str | None:
+    """Name another daemon lease in *lock_dir* that a live process holds.
+
+    The singleton is port-scoped, so owning this start's lease does not rule
+    out an incumbent on a different (explicit) port. Each existing lease file
+    is probed with a non-blocking acquire that is released immediately.
+    """
+    from pathlib import Path
+
+    from single_instance_lease import AlreadyRunningError, SingleInstance
+
+    root = Path(lock_dir)
+    candidates = [root / "agent-bridge.lock", *sorted(root.glob("agent-bridge.*.lock"))]
+    for path in candidates:
+        if path.name == own_lock_name or not path.is_file():
+            continue
+        probe = SingleInstance(root, service="agent-bridge", lock_name=path.name)
+        try:
+            found = path.stat()
+            probe.acquire(expected_file_identity=(found.st_dev, found.st_ino))
+        except AlreadyRunningError:
+            return path.name
+        except OSError:
+            continue
+        probe.release()
+    return None
+
+
 def _cmd_source_start(_args: argparse.Namespace) -> None:
     from .source_start import start_installed_slot
 
@@ -285,6 +313,19 @@ def _run_start(
         return
 
     if stale_forward is not None:
+        incumbent = _held_daemon_lease(
+            config_dir(), own_lock_name=f"agent-bridge.{cfg.port}.lock",
+        )
+        if incumbent is not None:
+            singleton.release()
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not live, but another daemon holds {incumbent}; not "
+                "reclaiming the route, exiting non-zero so the supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
         if not set_aside_stale_forward(core._INSTALL_DIR, stale_forward):
             singleton.release()
             message = (
