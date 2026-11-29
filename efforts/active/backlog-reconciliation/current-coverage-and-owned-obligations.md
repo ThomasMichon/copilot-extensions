@@ -7,6 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [policy-compatible coverage and retained-consumer comparison](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
+separates #6409's delivered source consolidation from later unit-only policy
+and remaining coverage/budget evidence. A conditional title-only clarification
+preserves its whole original, sole explanation and owner conditions.
+The actual #6542 description retains #6471's independent native/adopter gate;
+complete unchanged #6443/#6464 studies and whole current #6470 retain their
+distinct keeper, real-consumer and supplier/execution obligations.
+All five remain OPEN; no tracker effect or new census occurs.
+At retained 570 identities there are 280 pending, 231 current-retained,
+36 retained-prior, eleven retained-new, six spent-open, five excluded and one
+coordination record. Only five outcome/gap pairs change; historical fields,
+other nodes and every actual source/copy/resource restriction remain.
+
 The [native-readiness and whole-program comparison](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
 qualifies #15003's actual controlled report origin and complete original:
 its evidence upload succeeded, but installed Manager exercise failed and
