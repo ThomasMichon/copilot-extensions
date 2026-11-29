@@ -174,18 +174,7 @@ def _split_mapping(text: str) -> tuple[str, str]:
             if depth < 0:
                 raise ConfigError("unbalanced flow mapping")
         elif character == ":" and depth == 0:
-            key_text = text[:index].strip()
-            if not key_text:
-                raise ConfigError("unsupported mapping key")
-            if key_text.startswith(("'", '"')):
-                key = _parse_scalar(key_text)
-            else:
-                if key_text.startswith(("&", "*", "!")) or any(char in key_text for char in "[]{}"):
-                    raise ConfigError("unsupported mapping key")
-                # Names such as nan, inf and true must not undergo value coercion.
-                key = key_text
-            if not isinstance(key, str) or not key:
-                raise ConfigError("unsupported mapping key")
+            key = cast(str, _yaml_tokenizer().mapping_key(text[:index], _parse_scalar, ConfigError))
             return key, text[index + 1 :].strip()
     raise ConfigError("expected a mapping entry")
 
