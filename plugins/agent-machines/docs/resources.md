@@ -407,10 +407,23 @@ family, and children run through `installer_engine_process.run_owned`.
   `--managed-python --python <request>`, and the build children run with the
   interpreter-selection variables (`UV_PYTHON`, `UV_NO_MANAGED_PYTHON`,
   `VIRTUAL_ENV`, ...) removed, so a shell or the agent-machines runtime cannot
-  steer them to a system interpreter. This is the same boundary as the
+  steer them to a system interpreter. On Windows the environment is built by the
+  installer engine's `New-SignedVenv` (a signed uv-managed base when one is
+  prepared, else its resilient `uv venv --managed-python` with the exact-patch
+  retry when RedirectionGuard refuses the request); elsewhere by
+  `uv venv --managed-python --python <request>`. This is the same boundary as the
   [project-owned managed Python](../../../docs/install-contract.md#project-owned-managed-python)
-  contract: install prepares, a launch only finds. A generation whose recorded
-  base interpreter is gone is rebuilt (`<version>+repair.<id>`), never reused.
+  contract: install prepares, a launch only finds.
+- **Slot admission.** A generation is reused only while its base interpreter
+  (`pyvenv.cfg` `home`) lies under uv's managed-Python directory and the shared
+  prepared-only resolver (`agent_procutil.managed_python.resolve_runtime_python`)
+  admits its interpreter; a candidate that fails this check after construction
+  is discarded, never selected. The construction protocol is part of each
+  generation's identity, so a generation built before managed-only construction
+  (which could rest on a system Python) never matches: it keeps serving the
+  launchers until the switch, and restore rebuilds it as `<version>+repair.<id>`
+  under a new construction lease. A generation whose base is gone or not
+  admitted is rebuilt the same way.
 - **Running tools keep their slot.** A launcher resolves the selected generation
   once per start and holds a shared lease on it while the tool runs, so a switch
   never changes a running process and a new start uses the new generation. No
@@ -418,10 +431,20 @@ family, and children run through `installer_engine_process.run_owned`.
   managed Python matching the request (`uv python find --system --no-project
   --managed-python --no-python-downloads --offline --no-config`, with the selection
   variables cleared for that lookup only) and runs the stdlib launcher under it
-  (`-I -B`). Both shim forms (`.cmd` and POSIX `sh`) do this. A launch never
-  downloads or substitutes an interpreter: if none is prepared, or the generation's
-  base interpreter is missing, the shim or launcher exits 69 with a message to run
-  `agent-machines restore`, before anything of the tool starts. A generation removed
+  (`-I -B`). Both shim forms (`.cmd` and POSIX `sh`) do this, and accept the
+  lookup only when `uv` exits 0 and prints exactly one existing absolute file path;
+  `uv` is taken from `PATH` only, never the working directory. This helper lookup
+  is separate from admitting the generation: after pinning it, the launcher checks
+  that the generation's base still exists and asks the shared resolver's form of
+  the same lookup to admit the generation's own interpreter. A launch never
+  downloads or substitutes an interpreter, and each failure has its own exit and
+  action, all before anything of the tool starts: `uv` not on `PATH` exits 127
+  (install uv or add it to `PATH`); no prepared managed Python for the request
+  exits 69 and a broken or unadmitted generation exits 78 (both: run
+  `agent-machines restore`, which prepares or rebuilds exactly that); no active
+  version exits 70. The tool's own process gets the same environment with the
+  interpreter-selection variables (`PYTHONHOME`, `PYTHONPATH`, `UV_PYTHON`, ...)
+  removed and every other variable kept. A generation removed
   after the shim read `current-version` cannot take the launcher's interpreter away;
   if it was removed before the lease could be taken, the launcher resolves
   `current-version` again and pins that. This happens before any part of the tool

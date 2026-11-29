@@ -1,5 +1,6 @@
 """Text the ``versioned-python-tool`` manager writes or runs: the generated launcher and the
-verification program. Constants only, kept apart so ``managed_python_tool`` stays small.
+verification program. Constants only, kept apart so ``managed_python_tool`` stays small (the
+launcher is a template: ``__SELECTION_ENV__`` becomes the shared selection variables).
 """
 
 from __future__ import annotations
@@ -10,17 +11,31 @@ LAUNCHER_PY = '''\
 Usage: launcher.py <root> <version> <entry> [args...]
 
 The shim resolved <version> once; this process pins that generation with a
-shared retention lease for as long as the tool runs, then runs its entry point.
-It runs under the uv-managed interpreter the shim found for the tool's own
-request (prepared-only: no download, no fallback) and never under the
-generation it is about to pin, so a generation removed after the shim read the
-selector cannot stop it from re-resolving the current one.
+shared retention lease for as long as the tool runs, admits it, then runs its
+entry point. It runs under the uv-managed interpreter the shim found for the
+tool's own request (prepared-only: no download, no fallback) and never under
+the generation it is about to pin, so a generation removed after the shim read
+the selector cannot stop it from re-resolving the current one.
+
+Admission is the shared prepared-only resolver's check
+(agent_procutil.managed_python.resolve_runtime_python): uv, offline, without
+config, downloads or the interpreter-selection variables, must find exactly the
+slot's own interpreter as a managed one. The tool then runs with those same
+selection variables removed and every other variable kept.
 """
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+#: The shared resolver's interpreter-selection variables (agent_procutil.managed_python).
+SELECTION_ENV = frozenset(__SELECTION_ENV__)
+FIND = ["python", "find", "--no-project", "--managed-python", "--no-python-downloads"]
+EXIT_BROKEN_SLOT = 78
+EXIT_NO_UV = 127
+NO_CWD = "NoDefaultCurrentDirectoryInExePath"
 
 
 def _base_home(slot):
@@ -34,6 +49,46 @@ def _base_home(slot):
         if separator and key.strip().lower() == "home" and value.strip():
             return Path(value.strip())
     return None
+
+
+def _scrubbed():
+    return {key: value for key, value in os.environ.items() if key.upper() not in SELECTION_ENV}
+
+
+def _which_uv():
+    """uv from PATH only, as the shim resolves it (never one in the working directory)."""
+    saved = os.environ.get(NO_CWD)
+    os.environ[NO_CWD] = "1"
+    try:
+        return shutil.which("uv")
+    finally:
+        if saved is None:
+            os.environ.pop(NO_CWD, None)
+        else:
+            os.environ[NO_CWD] = saved
+
+
+def _admitted(python, uv):
+    """The shared resolver's acceptance: uv exits 0 and echoes exactly this interpreter."""
+    env = _scrubbed()
+    env.update({"UV_NO_CONFIG": "1", "UV_OFFLINE": "1"})
+    try:
+        result = subprocess.run(
+            [uv, *FIND, str(python)], env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.rstrip("\\r\\n") == str(python)
+
+
+def _broken(entry, version, why):
+    print(
+        f"agent-machines: the prepared environment of {entry} ({version}) is broken ({why}); "
+        "a launch never downloads or substitutes Python. Run agent-machines restore to rebuild it.",
+        file=sys.stderr,
+    )
+    return EXIT_BROKEN_SLOT
 
 
 def main() -> int:
@@ -64,18 +119,26 @@ def main() -> int:
             print(f"agent-machines: cannot pin {version} of {entry}: {exc}", file=sys.stderr)
             return 75
     try:
+        windows = os.name == "nt"
+        scripts = slot / ("Scripts" if windows else "bin")
+        python = scripts / ("python.exe" if windows else "python")
+        exe = scripts / (entry + (".exe" if windows else ""))
         home = _base_home(slot)
-        if home is not None and not home.is_dir():
+        if home is None or not home.is_dir():
+            return _broken(entry, version, f"its uv-managed Python {home or '(unrecorded)'} is missing")
+        if not python.is_file() or not exe.is_file():
+            return _broken(entry, version, f"{python if not python.is_file() else exe} is missing")
+        uv = _which_uv()
+        if not uv:
             print(
-                f"agent-machines: the prepared environment of {entry} ({version}) is missing its "
-                f"uv-managed Python {home}; a launch never downloads or substitutes Python. "
-                "Run agent-machines restore to rebuild it.",
+                f"agent-machines: {entry} needs uv on PATH to admit its prepared environment, and uv "
+                "was not found. Install uv or add it to PATH, then run agent-machines restore.",
                 file=sys.stderr,
             )
-            return 69
-        windows = os.name == "nt"
-        exe = slot / ("Scripts" if windows else "bin") / (entry + (".exe" if windows else ""))
-        return subprocess.call([str(exe), *args])
+            return EXIT_NO_UV
+        if not _admitted(python, uv):
+            return _broken(entry, version, f"{python} is not admitted as a prepared uv-managed Python")
+        return subprocess.call([str(exe), *args], env=_scrubbed())
     finally:
         lease.__exit__(None, None, None)
 
