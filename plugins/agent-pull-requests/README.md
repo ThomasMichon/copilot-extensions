@@ -52,8 +52,13 @@ driver entry. The source helper does not borrow an application slot, ambient
 Python or the Windows launcher. Source-qualified `stamp` requires those
 prerequisites already prepared; `status` and `uninstall` do not acquire them.
 Closed-wheel inputs keep their explicitly admitted Python/UV binding.
-This helper preparation does not change application construction, removal
-policy or installation-cell admission.
+Legacy removal also requires that exact managed helper already prepared.
+Both native adapters inspect it without acquiring prerequisites or searching
+ambient Python or launcher registrations, and refuse a selected executable,
+prefix, base prefix or base executable within the removal root. Missing
+preparation leaves runtime and durable state intact. This selection change
+does not alter application construction, state-removal policy or
+installation-cell admission.
 
 The Windows legacy `install`, `update`, and `provision` actions enter the finite
 native installation driver before staging, then adopt the finite launch broker
