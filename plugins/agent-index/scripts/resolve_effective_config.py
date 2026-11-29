@@ -174,16 +174,11 @@ def _split_mapping(text: str) -> tuple[str, str]:
             if depth < 0:
                 raise ConfigError("unbalanced flow mapping")
         elif character == ":" and depth == 0:
-            key = text[:index].strip()
-            if key.startswith(("'", '"')):
-                key = _parse_scalar(key)
-                if not isinstance(key, str) or not key:
-                    raise ConfigError("unsupported mapping key")
-            elif (
-                not key
-                or not (key[0].isalpha() or key[0] in "_.")
-                or not all(char.isalnum() or char in "_-." for char in key)
-            ):
+            key_text = text[:index].strip()
+            if not key_text:
+                raise ConfigError("unsupported mapping key")
+            key = _parse_scalar(key_text)
+            if not isinstance(key, str) or not key:
                 raise ConfigError("unsupported mapping key")
             return key, text[index + 1 :].strip()
     raise ConfigError("expected a mapping entry")

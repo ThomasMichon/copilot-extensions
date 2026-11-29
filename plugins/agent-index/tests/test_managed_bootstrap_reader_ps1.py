@@ -205,6 +205,7 @@ def test_vendored_registry_uses_prepared_stdlib_reader(
     registry = Path(env["USERPROFILE"]) / ".git-repos"
     repositories = (
         "repos:\n  other.repo: {}\n  .hidden: {}\n"
+        "  owner/repo: {}\n  2026-notes: {}\n  other repo: {}\n"
         "  'owner''s repo': {}\n  \"other: repo\": {}\n  \"copilot-extensions\":\n"
     )
     if scenario == "registry-srcroot":

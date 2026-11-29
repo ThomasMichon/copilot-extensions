@@ -1,4 +1,4 @@
-"""Export original Index bootstrap controls without installing its application."""
+"""Export original Index bootstrap/YAML controls without installing its application."""
 from __future__ import annotations
 
 import importlib.util
@@ -37,10 +37,6 @@ _yaml_spec = importlib.util.spec_from_file_location(
 assert _yaml_spec and _yaml_spec.loader
 _yaml_module = importlib.util.module_from_spec(_yaml_spec)
 _yaml_spec.loader.exec_module(_yaml_module)
-_yaml_original = cast(Any, _yaml_module)
-test_fallback_preserves_legacy_registry_string_keys = (
-    _yaml_original.test_fallback_preserves_legacy_registry_string_keys
-)
-test_fallback_rejects_duplicate_keys_after_quote_decoding = (
-    _yaml_original.test_fallback_rejects_duplicate_keys_after_quote_decoding
-)
+for _name in dir(_yaml_module):
+    if _name.startswith("test_"):
+        globals()[_name] = getattr(_yaml_module, _name)
