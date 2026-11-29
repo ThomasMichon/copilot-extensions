@@ -20,6 +20,7 @@ on:
       - libs/installer-engine/bootstrap-uv.ps1
       - libs/installer-engine/bootstrap_uv_capture.py
       - libs/installer-engine/bootstrap-uv.sh
+      - libs/installer-engine/installer-instance-python-version.txt
       - libs/installer-engine/installer_dependency_arguments.py
       - libs/installer-engine/installer_dependency_config.py
       - libs/installer-engine/installer_dependency_policy.py
@@ -33,6 +34,7 @@ on:
       - libs/payload-invocation/templates/powershell-shim.tmpl
       - libs/payload-invocation/tests/test_uv_runtime_launch.py
       - libs/payload-invocation/tests/test_mcp_ready_source.py
+      - libs/payload-invocation/tests/test_mcp_installer_bootstrap.py
       - libs/payload-invocation/tests/test_vault_ready_source.py
       - libs/payload-invocation/tests/test_bridge_ready_source.py
       - libs/payload-invocation/tests/test_codespaces_ready_source.py
@@ -190,6 +192,13 @@ on:
       - libs/payload-invocation/tests/test_containers_uninstall_metadata_source.py
       - plugins/agent-mcp/scripts/runtime-gate.sh
       - plugins/agent-mcp/scripts/runtime-gate.ps1
+      - plugins/agent-mcp/scripts/init.sh
+      - plugins/agent-mcp/scripts/init.ps1
+      - plugins/agent-mcp/scripts/installer-bootstrap.sh
+      - plugins/agent-mcp/scripts/installer-bootstrap.ps1
+      - plugins/agent-mcp/scripts/source-runtime.sh
+      - plugins/agent-mcp/scripts/source-runtime.ps1
+      - plugins/agent-mcp/tests/test_installer_python_selection.py
       - plugins/agent-mcp/tests/test_managed_command_gate.py
       - plugins/agent-mcp/tests/test_payload_invocation.py
       - tools/installer_engine_ref.py

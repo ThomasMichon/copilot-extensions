@@ -92,6 +92,9 @@ their installer does not depend on the original checkout. Application venv
 construction, its signed-base preference and legacy removal retain their
 separate existing policies.
 
+The [installer-helper qualification controls](tests/README.md) cover these
+boundaries without installing or removing production runtimes.
+
 The Windows `init.ps1` installer declares its requested UTF-8 human-output
 boundary for the updater's existing timed adapter. Construction-shell and GC
 count diagnostics pass through the existing dual-stream native helper without
