@@ -128,6 +128,47 @@ def test_live_registration_joins_its_workspace_instead_of_duplicating_it() -> No
     assert set(row["sources"]) == {"worktrees", "extension"}
 
 
+def test_native_owner_head_joins_a_registration_without_reconstructing_its_machine() -> None:
+    from agent_bridge.bridge_inventory import select_bridge
+
+    item = workspace(live=None)
+    item["worktree"]["last_session_id"] = "native-a"
+    item["worktree"]["session_bound_live"] = True
+    item["worktree"]["session_lock_live"] = True
+    item["observation"] = {"freshness": "stale", "completeness": "incomplete"}
+    native = registration(item)
+    for key in ("machine", "worktree_id", "repo"):
+        native["registration"].pop(key)
+    original = deepcopy(native)
+    report = project_bridges([item, native], sources(), project="demo")
+    (row,) = report["bridges"]
+    assert row["session_id"] == row["registered_session_id"] == "native-a"
+    assert row["worktree_id"] == "workspace-a"
+    assert row["machine"] == "host-a"
+    assert row["hosting"] == "cli"
+    assert row["live"] is True
+    for selector in ("workspace-a", "native-a"):
+        assert select_bridge(report, selector)["bridge"] == row
+    retained = project_bridges([item], sources(), project="demo")["bridges"][0]
+    assert retained["live"] is None
+    assert retained["control"] == "unavailable"
+    assert native == original
+
+
+@pytest.mark.parametrize("conflict", ["machine", "cwd", "session_id"])
+def test_native_owner_head_does_not_override_conflicting_scope_or_identity(conflict: str) -> None:
+    item = workspace(live=None)
+    item["worktree"]["last_session_id"] = "native-a"
+    native = registration(item)
+    for key in ("machine", "worktree_id", "repo"):
+        native["registration"].pop(key)
+    native["registration"][conflict] = "different"
+    rows = project_bridges([item, native], sources(), project="demo")["bridges"]
+    assert len(rows) == 1
+    assert rows[0]["registered_session_id"] is None
+    assert rows[0]["control"] == "unavailable"
+
+
 @pytest.mark.parametrize("different_owner", [False, True])
 def test_workspace_project_is_not_replaced_by_a_member_repository_name(
     different_owner: bool,
