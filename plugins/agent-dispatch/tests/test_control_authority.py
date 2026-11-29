@@ -466,3 +466,33 @@ def test_cleanup_never_signals_a_process_that_reused_the_fetch_pid(
     child.kill()
     child.wait(5)
     assert authority.wait_for_fetch(10.0)
+
+
+def test_close_during_identity_probe_reaps_the_registered_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import companion
+
+    probing = threading.Event()
+    release = threading.Event()
+
+    def slow_probe(pid: int) -> str | None:
+        probing.set()
+        release.wait(30)  # a slow macOS ``ps`` probe
+        return "late-identity"
+
+    monkeypatch.setattr(companion, "process_start_token", slow_probe)
+    authority = ControlAuthority(command=_SLOW_COMMAND)
+    try:
+        assert authority.current() is None
+        assert probing.wait(10)
+        child = authority._child  # registered before the probe finished
+        assert child is not None and authority._child_token is None
+        started = time.monotonic()
+        authority.close(timeout=0.5)
+        assert time.monotonic() - started < 5.0
+        assert child.poll() is not None  # terminated and reaped, not stranded
+    finally:
+        release.set()
+    assert authority.wait_for_fetch(10.0)
+    assert authority._child is None and authority.current() is None

@@ -169,8 +169,13 @@ class ControlAuthority:
             return
         with self._child_lock:
             self._closed = True
+            # Take custody so the fetch thread never settles this child again.
             child, token = self._child, self._child_token
+            self._child, self._child_token = None, None
         if child is not None:
+            # A child still in its identity probe has no token yet, but it is
+            # our registered, never-waited Popen: its PID (and process group)
+            # cannot have been reused, so unfenced termination is safe.
             _settle_tree(child, token, timeout)
         self.wait_for_fetch(timeout)
 
@@ -194,35 +199,51 @@ class ControlAuthority:
             return None, "unparseable command"
         if not argv:
             return None, "empty command"
-        try:
-            child = subprocess.Popen(  # noqa: S603 -- fixed argv (shlex.split), no shell
-                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, **_process_tree_kwargs(),
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return None, f"could not run ({type(exc).__name__})"
+        # Spawn and register under the lock close() takes, so no spawned child
+        # is ever invisible to shutdown -- not even during its identity probe.
+        with self._child_lock:
+            if self._closed:
+                return None, "closed"
+            try:
+                child = subprocess.Popen(  # noqa: S603 -- fixed argv (shlex.split), no shell
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, **_process_tree_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return None, f"could not run ({type(exc).__name__})"
+            self._child, self._child_token = child, None
         token = _birth_token(child)
         try:
-            if not self._adopt_child(child, token):
+            if not self._attach_token(child, token):
                 return None, "closed"
             captured = _read_bounded(child, FETCH_TIMEOUT, MAX_FETCH_OUTPUT)
             if not isinstance(captured, tuple):
-                _settle_tree(child, token, DEFAULT_CLOSE_TIMEOUT)
+                if self._release_child(child):
+                    _settle_tree(child, token, DEFAULT_CLOSE_TIMEOUT)
                 return None, "timed out" if captured is None else "produced too much output"
             return token_from_output(child.returncode, captured[0])
         finally:
-            with self._child_lock:
-                if self._child is child:
-                    self._child, self._child_token = None, None
+            self._release_child(child)
 
-    def _adopt_child(self, child: subprocess.Popen[str], token: str | None) -> bool:
+    def _release_child(self, child: subprocess.Popen[str]) -> bool:
+        """Drop ``child`` from custody; ``False`` when close() already took it."""
         with self._child_lock:
-            closed = self._closed
-            if not closed:
-                self._child, self._child_token = child, token
-        if closed:
-            _settle_tree(child, token, DEFAULT_CLOSE_TIMEOUT)
-        return not closed
+            if self._child is not child:
+                return False
+            self._child, self._child_token = None, None
+            return True
+
+    def _attach_token(self, child: subprocess.Popen[str], token: str | None) -> bool:
+        """Record ``child``'s identity; ``False`` once :meth:`close` took custody.
+
+        close() already settled the child in that case, so this thread must not
+        signal it again (its PID may be reaped and reused by then).
+        """
+        with self._child_lock:
+            if self._child is not child:
+                return False
+            self._child_token = token
+            return True
 
     def _resolve_locked(self) -> str | None:
         command = self._command
