@@ -194,7 +194,9 @@ def send_command(
         selected = dict(raw)
         # Host-owned selection must not receive database paths from the guest.
         if not (discovered is not None and discovered.source == "windows"):
-            if context.kpdb is not None or raw.get("action") != "cache-maintenance":
+            if context.kpdb is not None or raw.get("action") not in {
+                "cache-maintenance", "cache-observation",
+            }:
                 selected.setdefault("kpdb", context.kpdb)
             selected.setdefault("group", context.group)
             selected.setdefault("vault", context.vault_name)
