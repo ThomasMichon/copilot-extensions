@@ -90,9 +90,10 @@ def test_posix_cleanup_requires_attached_construction_and_bootstraps_with_uv() -
     assert '_runtime_construction_begin "$py" "$vr" "$INSTALL_DIR" "$SRC_VERSION"' in clean
     assert 'py="$(_bootstrap_python)"' in clean
     assert '"$(_payload_hash)"' in clean
-    assert "command -v uv" in runner
-    assert "uv run --no-project --python 3.11" in runner
-    assert runner.index("_bootstrap_python") < runner.index("command -v uv")
+    assert "_initialize_codespaces_bootstrap Inspect" in bootstrap
+    assert '"$py" -I -B "$SCRIPT_DIR/versioned_runtime.py" "$@"' in runner
+    assert "uv run" not in runner
+    assert "command -v" not in bootstrap
     assert "$VENV_PYTHON" not in bootstrap
 
 
@@ -103,6 +104,8 @@ def test_posix_cleanup_requires_attached_construction_and_bootstraps_with_uv() -
 def test_posix_binstub_rejects_incomplete_marker_slot_without_running_it(
     tmp_path: Path,
 ) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
     home = tmp_path / "home"
     binstub = _write_posix_binstub(tmp_path, home)
     slot = home / ".agent-codespaces" / "versions" / "1.0.0"
@@ -119,7 +122,7 @@ def test_posix_binstub_rejects_incomplete_marker_slot_without_running_it(
     env = _isolated_binstub_env(home)
 
     result = subprocess.run(
-        [shutil.which("bash"), str(binstub), "version"],
+        [bash, str(binstub), "version"],
         env=env,
         text=True,
         capture_output=True,
@@ -136,6 +139,8 @@ def test_posix_binstub_rejects_incomplete_marker_slot_without_running_it(
     reason="a native POSIX bash is unavailable",
 )
 def test_posix_binstub_tier3_prefers_dev10_over_dev9(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
     home = tmp_path / "home"
     binstub = _write_posix_binstub(tmp_path, home)
     for version in ("0.4.0-dev9", "0.4.0-dev10"):
@@ -156,7 +161,7 @@ def test_posix_binstub_tier3_prefers_dev10_over_dev9(tmp_path: Path) -> None:
     env = _isolated_binstub_env(home)
 
     result = subprocess.run(
-        [shutil.which("bash"), str(binstub), "version"],
+        [bash, str(binstub), "version"],
         env=env,
         text=True,
         capture_output=True,
@@ -180,7 +185,7 @@ def test_posix_binstub_tier3_prefers_dev10_over_dev9(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     result = subprocess.run(
-        [shutil.which("bash"), str(binstub), "version"],
+        [bash, str(binstub), "version"],
         env=env,
         text=True,
         capture_output=True,
@@ -222,9 +227,9 @@ def test_installers_copy_canonical_workspace_dependencies() -> None:
         assert f"agent-{lib}" in install_sh
         assert f"Join-Path $PluginDir 'libs\\{lib}'" in install_ps1
         assert f"'agent-{lib}' = ${ps_var}" in install_ps1
-    assert 'install_args+=(--reinstall-package "$package")' in install_sh
+    assert 'install_args+=(--reinstall-package "${packages[$i]}" "${sources[$i]}")' in install_sh
     assert "--editable" not in install_sh
-    assert 'invoke_uv_pip_install_resilient "$UV_CMD" "${install_args[@]}"' in install_sh
-    assert "$installArguments += @('--reinstall-package', $name)" in install_ps1
+    assert 'invoke_uv_pip_install_resilient "$UV_CMD" "${install_args[@]}" --quiet' in install_sh
+    assert "$installArguments += @('--reinstall-package', $entry.Key, $entry.Value)" in install_ps1
     assert "-Editable" not in install_ps1
     assert "Invoke-UvPipInstallResilient -UvCommand $UvCommand" in install_ps1

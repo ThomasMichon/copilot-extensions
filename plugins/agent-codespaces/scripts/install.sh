@@ -385,29 +385,15 @@ _bootstrap_python() {
         _uninstall_python
         return
     fi
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Only returns a PATH interpreter or
-    # a completed active runtime; an incomplete target slot is never trusted to
-    # inspect or delete itself. Prints nothing + returns 1 if none found (#935).
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    if [[ -f "$LINK_DIR/.install-complete.json" && -x "$LINK_DIR/bin/python" ]]; then
-        echo "$LINK_DIR/bin/python"
-        return 0
-    fi
-    return 1
+    [[ -n "${CODESPACES_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_codespaces_bootstrap Inspect || return
+    printf '%s\n' "$CODESPACES_BOOTSTRAP_PYTHON"
 }
 
 _run_versioned_runtime() {
     local py
     if py="$(_bootstrap_python)" && [[ -n "$py" ]]; then
-        "$py" "$SCRIPT_DIR/versioned_runtime.py" "$@"
-        return
-    fi
-    if command -v uv >/dev/null 2>&1; then
-        uv run --no-project --python 3.11 "$SCRIPT_DIR/versioned_runtime.py" "$@"
+        "$py" -I -B "$SCRIPT_DIR/versioned_runtime.py" "$@"
         return
     fi
     return 127
@@ -1282,6 +1268,22 @@ do_provision() {
 source "$SCRIPT_DIR/source-runtime.sh"
 PACKAGE_VERSION="$SRC_VERSION"
 SOURCE_RUNTIME_IDENTITY=""
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+CODESPACES_BOOTSTRAP_PYTHON=""
+CODESPACES_UV=""
+case "$ACTION" in
+    install|update|provision|dev) _initialize_codespaces_bootstrap Prepare || exit $? ;;
+    stamp)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_codespaces_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
+if [[ -n "$CODESPACES_BOOTSTRAP_PYTHON" ]]; then
+    UV_CMD="$CODESPACES_UV"
+    export COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON="$CODESPACES_BOOTSTRAP_PYTHON"
+fi
 if [[ "$ACTION" == uninstall ]]; then
     source "$SCRIPT_DIR/uninstall-runtime.sh"
     uninstall_state_preserving_runtime 1 validate || exit 1
