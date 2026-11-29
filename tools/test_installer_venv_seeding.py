@@ -72,7 +72,8 @@ def test_uv_owned_callers_select_unseeded_shared_construction(plugin: str) -> No
         text = text.split("function New-SignedVenv {", 1)[1].split("\n}", 1)[0]
         assert "-WithoutPip" in text
     else:
-        calls = [line for line in text.splitlines() if "(New-SignedVenv " in line]
+        logical_lines = text.replace("`\r\n", " ").replace("`\n", " ").splitlines()
+        calls = [line for line in logical_lines if "(New-SignedVenv " in line]
         assert calls and all("-WithoutPip" in line for line in calls)
 
 

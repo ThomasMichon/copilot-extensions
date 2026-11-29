@@ -615,87 +615,58 @@ function Write-Fail    { param([string]$m) Write-Host "  [FAIL] $m" -ForegroundC
 
 . (Join-Path $PSScriptRoot 'installer-engine.ps1')
 
-function Test-UvConfiguredIndex {
-    $configPaths = if ($env:UV_CONFIG_FILE) {
-        @($env:UV_CONFIG_FILE)
-    } else {
-        $paths = @()
-        $roaming = [Environment]::GetFolderPath('ApplicationData')
-        if ($roaming) {
-            $paths += Join-Path $roaming 'uv\uv.toml'
-        }
-        if ($env:PROGRAMDATA) {
-            $paths += Join-Path $env:PROGRAMDATA 'uv\uv.toml'
-        }
-        $paths
-    }
-    foreach ($configPath in $configPaths) {
-        if (-not $configPath -or -not (Test-Path -LiteralPath $configPath)) { continue }
-        $inIndex = $false
-        foreach ($line in Get-Content -LiteralPath $configPath) {
-            $value = ($line -replace '\s+#.*$', '').Trim()
-            if ($value -match '^index-url\s*=') { return $true }
-            if ($value -match '^\[\[index\]\]$') {
-                $inIndex = $true
-                continue
-            }
-            if ($value -match '^\[') { $inIndex = $false }
-            if ($inIndex -and $value -match '^default\s*=\s*true$') {
-                return $true
-            }
-        }
-    }
-    return $false
-}
-
 function Ensure-UvIndex {
-    if ($env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL -or (Test-UvConfiguredIndex)) { return }
-    $idx = ''
-    # pip writes routine "no such key" notices to stderr when unconfigured; under
-    # $ErrorActionPreference='Stop' that becomes a terminating error even with a
-    # 2>$null redirect, so relax it for the duration of these probes.
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        if (Get-Command pip -CommandType Application -ErrorAction SilentlyContinue) {
-            $out = & pip config get global.index-url 2>$null
-            if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-        }
-        if (-not $idx) {
-            if (Get-Command py -CommandType Application -ErrorAction SilentlyContinue) {
-                $out = & py -3 -m pip config get global.index-url 2>$null
-                if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-            } elseif (Get-Command python -CommandType Application -ErrorAction SilentlyContinue) {
-                $out = & python -m pip config get global.index-url 2>$null
-                if ($LASTEXITCODE -eq 0) { $idx = ($out | Out-String).Trim() }
-            }
-        }
-    } finally {
-        $ErrorActionPreference = $prevEAP
+    param([Parameter(Mandatory)][string]$UvCommand)
+    if ($env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL) { return }
+    $helper = Join-Path (Get-LoggerInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
     }
-    if (-not $idx) {
-        $configPaths = @($env:PIP_CONFIG_FILE)
-        $roaming = [Environment]::GetFolderPath('ApplicationData')
-        if ($roaming) {
-            $configPaths += Join-Path $roaming 'pip\pip.ini'
-        }
-        if ($env:PROGRAMDATA) {
-            $configPaths += Join-Path $env:PROGRAMDATA 'pip\pip.ini'
-        }
-        foreach ($configPath in $configPaths) {
-            if (-not $configPath -or -not (Test-Path -LiteralPath $configPath)) { continue }
-            $match = Select-String -LiteralPath $configPath `
-                -Pattern '^\s*index-url\s*=\s*(\S+)\s*$' |
-                Select-Object -First 1
-            if ($match) {
-                $idx = $match.Matches[0].Groups[1].Value
-                break
-            }
-        }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'The index reader requires prepared uv-managed bootstrap Python' }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
     }
+    $readerArguments = @('-I', '-B', '-X', 'utf8', $helper, '--uv', $UvCommand, '--json')
+    if ($sitePrefix) { $readerArguments += @('--site-prefix', $sitePrefix) }
+    $result = Invoke-NativeCapture { & $python @readerArguments }
+    if ($result.ExitCode -ne 0) { throw "Package index configuration reader failed: $($result.Output)" }
+    $idx = if ($result.Output) { $result.Output | ConvertFrom-Json } else { '' }
     if ($idx) {
         $env:UV_DEFAULT_INDEX = $idx
         Write-Changed 'uv index derived from pip config (governed-feed bridge)'
+    }
+}
+
+function New-LoggerApplicationVenv {
+    $support = Get-LoggerInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
     }
 }
 
@@ -1071,6 +1042,8 @@ function Materialize-SnapshotInstallerEngine {
     }
     $engineDirectory = Split-Path -Parent (Resolve-SnapshotInstallerEngineSource -Ext sh)
     foreach ($name in @(
+        'installer_pip_index.py', 'installer_dependency_policy.py', 'installer_dependency_config.py',
+        'installer_dependency_arguments.py', 'installer_retained_content.py',
         'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
         'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
     )) {
@@ -1512,13 +1485,11 @@ function Install-Package {
     if (-not (Test-Path $LocalBin))   { New-Item -ItemType Directory -Path $LocalBin -Force | Out-Null }
 
     # Prerequisite: uv (venv + package management per the install contract).
-    if (-not $WheelProfile) { Ensure-UvIndex }
     $uvPath = if ($WheelProfile) { $WheelUv } else { Ensure-Uv -InstallRoot $InstallDir }
     if (-not $uvPath) {
         Write-Fail 'uv is required but could not be resolved or acquired'
         exit 1
     }
-
     [void](Invoke-VersionedSlotClean)
     if ($script:RuntimeConstructionReuse) {
         $selected = Join-Path $InstallDir 'current-version'
@@ -1541,9 +1512,11 @@ function Install-Package {
         return
     }
 
+    if (-not $WheelProfile) { Ensure-UvIndex -UvCommand $uvPath }
+
     # SAC-safe venv: prefer a signed base Python via --copies; rebuild unsigned.
     Invoke-VersionedSlotClean
-    if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
+    if (-not (New-LoggerApplicationVenv)) {
         Write-Fail "Failed to create venv at $VenvDir"
         exit 1
     }

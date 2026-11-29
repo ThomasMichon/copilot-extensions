@@ -95,6 +95,7 @@ NATIVE_SUPPORT_FILES = {
     "plugins/agent-logger": (
         "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
         "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "installer_pip_index.py",
     ),
     "plugins/agent-codespaces": (
         "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
