@@ -96,7 +96,7 @@ def _native(item: dict[str, Any]) -> str | None:
         row.get(
             "session_id" if item.get("kind") == "live" else "acp_session_id",
         )
-    )
+    ) or (_text(row.get("last_session_id")) if item.get("kind") == "worktree" else None)
 
 
 def _scope_conflicts(first: dict[str, Any], second: dict[str, Any]) -> bool:
