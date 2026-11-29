@@ -6,11 +6,13 @@ import asyncio
 import copy
 import io
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from typing import Any, NoReturn
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent_bridge.events import EventLog
+from agent_bridge.db import Database
+from agent_bridge.events import EventLog, SseEvent
 from agent_bridge.live_representation import LiveEventStore
 from agent_bridge.routes.session_observations import observations
 from agent_bridge.session_observation_cli import ObservationStream
@@ -29,12 +31,13 @@ from agent_bridge.session_observation_contract import (
     validate_frame,
 )
 from agent_bridge.session_observations import admit, frame
+from agent_bridge.session_manager import SessionManager
 
 
 def request(
-    *, history=False, after=None, before=None, limit=64, project="demo", follow=False,
-    current=False, statistics=False,
-):
+    *, history: bool=False, after: str | None=None, before: str | None=None, limit: int=64, project: str | None="demo", follow: bool=False,
+    current: bool=False, statistics: bool=False,
+) -> ReadRequest:
     return ReadRequest(
         Selection("session-1", project, "worktree-1", None),
         history,
@@ -46,7 +49,7 @@ def request(
     )
 
 
-def local_waiters(source):
+def local_waiters(source: SimpleNamespace) -> Any:
     from test_acp_current_requests import client
 
     owner = client()
@@ -58,7 +61,9 @@ def local_waiters(source):
 
 
 @pytest.fixture
-def source(tmp_db, session_manager):
+def source(
+    tmp_db: Database, session_manager: SessionManager, monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
     tmp_db.create_session("session-1", "fixture", None, "/fixture", "local", "idle", 1.0)
     log = EventLog(db=tmp_db, session_id="session-1", worktree_id="worktree-1")
     session = SimpleNamespace(
@@ -67,15 +72,18 @@ def source(tmp_db, session_manager):
             project="demo",
             worktree_id="worktree-1",
             type="local",
+            venue=None,
         ),
         event_log=log,
         acp_session_id="durable-1",
         subscriber_count=0,
         touch=lambda: None,
     )
-    session_manager._sessions["session-1"] = session
+    monkeypatch.setattr(session_manager, "_sessions", {"session-1": session})
     session_manager._generation_id = "fixture-host-generation"
-    session_manager.start_session = AsyncMock(side_effect=AssertionError("must not start"))
+    monkeypatch.setattr(
+        session_manager, "start_session", AsyncMock(side_effect=AssertionError("must not start")),
+    )
     return SimpleNamespace(
         session_manager=session_manager,
         db=tmp_db,
@@ -83,14 +91,14 @@ def source(tmp_db, session_manager):
     )
 
 
-def append(source, count):
-    log = source.session_manager.get_session("session-1").event_log
+def append(source: SimpleNamespace, count: int) -> EventLog:
+    log: EventLog = source.session_manager.get_session("session-1").event_log
     for index in range(count):
         log.append("tool_call_start", {"tool_call_id": f"tool-{index}", "title": "Work"})
     return log
 
 
-def test_statistics_cover_owner_range_not_page_or_repeated_delivery(source):
+def test_statistics_cover_owner_range_not_page_or_repeated_delivery(source: SimpleNamespace) -> None:
     log = append(source, 80)
     selected = request(limit=2, statistics=True, current=True)
     initial = frame(admit(source, selected), selected)
@@ -119,7 +127,7 @@ def test_statistics_cover_owner_range_not_page_or_repeated_delivery(source):
     assert source.db.get_cursor("observer", "session-1") == 0
 
 
-def test_statistics_empty_zero_and_ancillary_failure_keep_source_records(source):
+def test_statistics_empty_zero_and_ancillary_failure_keep_source_records(source: SimpleNamespace) -> None:
     selected = request(statistics=True)
     known = admit(source, selected)
     empty = frame(known, selected)
@@ -140,7 +148,7 @@ def test_statistics_empty_zero_and_ancillary_failure_keep_source_records(source)
     assert unknown["position"] == zero["position"]
 
 
-def test_statistics_atomic_cut_and_captured_gap_do_not_claim_full_history(source, monkeypatch):
+def test_statistics_atomic_cut_and_captured_gap_do_not_claim_full_history(source: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_bridge.events import SseEvent
 
     session = source.session_manager.get_session("session-1")
@@ -153,7 +161,7 @@ def test_statistics_atomic_cut_and_captured_gap_do_not_claim_full_history(source
     log = session.event_log
     snapshot = log.snapshot_observation_with_statistics
 
-    def append_after_cut(**kwargs):
+    def append_after_cut(**kwargs: Any) -> Any:
         result = snapshot(**kwargs)
         log.append("tool_call_start", {"tool_call_id": "after-atomic-cut"})
         return result
@@ -173,7 +181,7 @@ def test_statistics_atomic_cut_and_captured_gap_do_not_claim_full_history(source
     assert later["tool_statistics"]["start_occurrences"] == 2
 
 
-def test_statistics_large_range_uses_only_bounded_event_projection(source, monkeypatch):
+def test_statistics_large_range_uses_only_bounded_event_projection(source: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     import agent_bridge.session_observations as projection
 
     session = source.session_manager.get_session("session-1")
@@ -181,9 +189,9 @@ def test_statistics_large_range_uses_only_bounded_event_projection(source, monke
     for index in range(5000):
         session.event_log.append("tool_call_start", {"tool_call_id": str(index)})
     original = projection.entry
-    seen = []
+    seen: list[int] = []
 
-    def record(event, source):
+    def record(event: SseEvent, source: dict[str, Any]) -> dict[str, Any]:
         seen.append(event.id)
         return original(event, source)
 
@@ -197,7 +205,7 @@ def test_statistics_large_range_uses_only_bounded_event_projection(source, monke
 
 
 @pytest.mark.asyncio
-async def test_statistics_only_qualification_change_pushes_on_existing_follower(source):
+async def test_statistics_only_qualification_change_pushes_on_existing_follower(source: SimpleNamespace) -> None:
     log = append(source, 1)
     selected = request(follow=True, statistics=True)
     reader = observations(_http_request(source), selected)
@@ -219,7 +227,7 @@ async def test_statistics_only_qualification_change_pushes_on_existing_follower(
     "foreign-floor", "foreign-head", "complete", "durable", "basis", "extra",
     "unknown-positive", "unknown-reason", "bool-version", "missing-continuity",
 ])
-def test_statistics_parser_rejects_malformed_or_cross_cut_claims(source, change):
+def test_statistics_parser_rejects_malformed_or_cross_cut_claims(source: SimpleNamespace, change: str) -> None:
     selected = request(statistics=True)
     append(source, 3)
     body = frame(admit(source, selected), selected)
@@ -248,7 +256,7 @@ def test_statistics_parser_rejects_malformed_or_cross_cut_claims(source, change)
             validate_frame(body, selected)
 
 
-def test_contribution_projection_retains_only_bounded_reported_names(source):
+def test_contribution_projection_retains_only_bounded_reported_names(source: SimpleNamespace) -> None:
     log = source.session_manager.get_session("session-1").event_log
     log.append("subagent_started", {
         "agent_id": "helper", "agent_name": "search", "agent_display_name": "Compare options",
@@ -270,7 +278,7 @@ def test_contribution_projection_retains_only_bounded_reported_names(source):
     assert frame(admit(source, selected), selected)["entries"] == result["entries"]
 
 
-def test_snapshot_delta_and_backward_page_do_not_move_delivery_cursor(source):
+def test_snapshot_delta_and_backward_page_do_not_move_delivery_cursor(source: SimpleNamespace) -> None:
     log = append(source, 5)
     selected = request(limit=2)
     first = frame(admit(source, selected), selected)
@@ -294,7 +302,7 @@ def test_snapshot_delta_and_backward_page_do_not_move_delivery_cursor(source):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_history", [False, True])
-async def test_live_waiters_change_without_changing_event_positions(source, with_history):
+async def test_live_waiters_change_without_changing_event_positions(source: SimpleNamespace, with_history: bool) -> None:
     from test_acp_current_requests import ask
 
     owner = local_waiters(source)
@@ -305,7 +313,7 @@ async def test_live_waiters_change_without_changing_event_positions(source, with
     selected = request(follow=True, current=True)
     reader = observations(_http_request(source), selected)
 
-    async def next_body():
+    async def next_body() -> dict[str, Any]:
         return decode((await anext(reader)).split(b"data: ", 1)[1].strip())
 
     first = await next_body()
@@ -330,7 +338,7 @@ async def test_live_waiters_change_without_changing_event_positions(source, with
 
 
 @pytest.mark.asyncio
-async def test_waiter_capture_before_wait_race_does_not_wait_for_backstop(source, monkeypatch):
+async def test_waiter_capture_before_wait_race_does_not_wait_for_backstop(source: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     from test_acp_current_requests import ask
 
     owner = local_waiters(source)
@@ -338,9 +346,9 @@ async def test_waiter_capture_before_wait_race_does_not_wait_for_backstop(source
     reader = observations(_http_request(source), request(follow=True, current=True))
     await anext(reader)
     original = log.wait_for_observation
-    tasks = []
+    tasks: list[asyncio.Task[Any]] = []
 
-    async def race(after, timeout, *, revision):
+    async def race(after: int, timeout: float, *, revision: int) -> None:
         if not tasks:
             tasks.append(await ask(owner))
         await original(after, timeout=timeout, revision=revision)
@@ -355,14 +363,16 @@ async def test_waiter_capture_before_wait_race_does_not_wait_for_backstop(source
 
 
 @pytest.mark.asyncio
-async def test_live_qualification_replacement_terminal_and_reader_cleanup(source):
+async def test_live_qualification_replacement_terminal_and_reader_cleanup(source: SimpleNamespace) -> None:
     owner = local_waiters(source)
     session = source.session_manager.get_session("session-1")
     reader = observations(_http_request(source), request(follow=True, current=True))
 
-    async def next_state():
+    async def next_state() -> dict[str, Any]:
         body = decode((await anext(reader)).split(b"data: ", 1)[1].strip())
-        return body["current_request_state"]
+        current = body["current_request_state"]
+        assert isinstance(current, dict)
+        return current
 
     first = await next_state()
     replacement = local_waiters(source)
@@ -389,7 +399,7 @@ async def test_live_qualification_replacement_terminal_and_reader_cleanup(source
 
 
 @pytest.mark.asyncio
-async def test_replaced_same_log_handle_keeps_exact_subscriber_and_producer_custody(source):
+async def test_replaced_same_log_handle_keeps_exact_subscriber_and_producer_custody(source: SimpleNamespace) -> None:
     owner = local_waiters(source)
     original = source.session_manager.get_session("session-1")
     reader = observations(_http_request(source), request(follow=True, current=True))
@@ -405,7 +415,7 @@ async def test_replaced_same_log_handle_keeps_exact_subscriber_and_producer_cust
 
 
 @pytest.mark.asyncio
-async def test_closing_one_current_follower_preserves_other_follower_push(source):
+async def test_closing_one_current_follower_preserves_other_follower_push(source: SimpleNamespace) -> None:
     from test_acp_current_requests import ask
 
     owner = local_waiters(source)
@@ -433,7 +443,7 @@ async def test_closing_one_current_follower_preserves_other_follower_push(source
 
 
 @pytest.mark.asyncio
-async def test_optional_block_reserves_space_before_event_tail_and_preserves_page_ends(source):
+async def test_optional_block_reserves_space_before_event_tail_and_preserves_page_ends(source: SimpleNamespace) -> None:
     from test_acp_current_requests import ask
 
     owner = local_waiters(source)
@@ -463,7 +473,7 @@ async def test_optional_block_reserves_space_before_event_tail_and_preserves_pag
     ["extra-selector", "bad-id", "duplicate", "overflow", "unknown-positive",
      "bool-version", "bool-revision", "naive-time", "unknown-reason"],
 )
-def test_optional_current_block_rejects_malformed_or_answer_bearing_data(source, change):
+def test_optional_current_block_rejects_malformed_or_answer_bearing_data(source: SimpleNamespace, change: str) -> None:
     from agent_bridge.session_current_requests import validate
 
     local_waiters(source)
@@ -494,7 +504,7 @@ def test_optional_current_block_rejects_malformed_or_answer_bearing_data(source,
 
 
 @pytest.mark.parametrize("change", ["unknown", "alias", "worktree", "project", "head"])
-def test_exact_admission_never_starts_an_actor(source, change):
+def test_exact_admission_never_starts_an_actor(source: SimpleNamespace, change: str) -> None:
     selected = request()
     if change == "unknown":
         selected = ReadRequest(
@@ -522,7 +532,7 @@ def test_exact_admission_never_starts_an_actor(source, change):
     source.session_manager.start_session.assert_not_called()
 
 
-def test_observe_empty_source_then_first_event_does_not_invent_an_incarnation(source):
+def test_observe_empty_source_then_first_event_does_not_invent_an_incarnation(source: SimpleNamespace) -> None:
     known = admit(source, request())
     body = frame(known, request())
     assert body["position"] is None and body["source"]["journal_incarnation"] is None
@@ -531,7 +541,7 @@ def test_observe_empty_source_then_first_event_does_not_invent_an_incarnation(so
     assert frame(known, request())["source"]["journal_incarnation"] == known.log.continuity_id
 
 
-def test_rebuild_invalidates_positions_and_retains_native_source_identity(source):
+def test_rebuild_invalidates_positions_and_retains_native_source_identity(source: SimpleNamespace) -> None:
     log = append(source, 1)
     old = frame(admit(source, request()), request())
     log.rebuild([("turn_complete", {})])
@@ -541,7 +551,7 @@ def test_rebuild_invalidates_positions_and_retains_native_source_identity(source
     assert old["entries"][0]["id"] != fresh["entries"][0]["id"]
 
 
-def test_hosting_replacement_is_not_an_identical_event_log(source):
+def test_hosting_replacement_is_not_an_identical_event_log(source: SimpleNamespace) -> None:
     append(source, 1)
     old = frame(admit(source, request()), request())["position"]
     source.session_manager._generation_id = "replacement-generation"
@@ -549,7 +559,7 @@ def test_hosting_replacement_is_not_an_identical_event_log(source):
         frame(admit(source, request()), request(after=old))
 
 
-def test_reloaded_durable_log_preserves_journal_identity(source):
+def test_reloaded_durable_log_preserves_journal_identity(source: SimpleNamespace) -> None:
     log = append(source, 3)
     source.db.flush()
     original = frame(admit(source, request()), request())
@@ -559,7 +569,7 @@ def test_reloaded_durable_log_preserves_journal_identity(source):
     assert frame(admit(source, request()), request())["entries"] == original["entries"]
 
 
-def test_private_retained_floor_and_hole_are_not_complete_history(source):
+def test_private_retained_floor_and_hole_are_not_complete_history(source: SimpleNamespace) -> None:
     log = append(source, 5)
     with log._lock:
         log._events = log._events[2:]
@@ -575,7 +585,7 @@ def test_private_retained_floor_and_hole_are_not_complete_history(source):
         frame(known, request())
 
 
-def test_foreign_and_boolean_positions_refuse(source):
+def test_foreign_and_boolean_positions_refuse(source: SimpleNamespace) -> None:
     append(source, 1)
     identity = frame(admit(source, request()), request())["source"]
     foreign = {**identity, "session_id": "foreign"}
@@ -585,7 +595,7 @@ def test_foreign_and_boolean_positions_refuse(source):
         read_position(position(identity, True), identity)
 
 
-def test_large_page_is_byte_bounded_and_can_continue_without_skipping(source):
+def test_large_page_is_byte_bounded_and_can_continue_without_skipping(source: SimpleNamespace) -> None:
     log = append(source, 1)
     first = frame(admit(source, request()), request())
     for index in range(90):
@@ -598,7 +608,7 @@ def test_large_page_is_byte_bounded_and_can_continue_without_skipping(source):
             },
         )
     after = first["position"]
-    seen = []
+    seen: list[int] = []
     while True:
         selected = request(after=after)
         body = frame(admit(source, selected), selected)
@@ -610,7 +620,7 @@ def test_large_page_is_byte_bounded_and_can_continue_without_skipping(source):
     assert seen == list(range(2, 92))
 
 
-def test_conflicting_duplicates_are_visible_to_the_owning_reader(source):
+def test_conflicting_duplicates_are_visible_to_the_owning_reader(source: SimpleNamespace) -> None:
     append(source, 1)
     body = frame(admit(source, request()), request())
     mutated = copy.deepcopy(body)
@@ -623,7 +633,7 @@ def test_conflicting_duplicates_are_visible_to_the_owning_reader(source):
         validate_frame(duplicated, request())
 
 
-def test_represented_actual_sdk_compaction_has_target_only_capacity(source):
+def test_represented_actual_sdk_compaction_has_target_only_capacity(source: SimpleNamespace) -> None:
     source.session_manager._sessions.clear()
     source.db.register_live_session(
         "session-1",
@@ -673,7 +683,7 @@ def test_represented_actual_sdk_compaction_has_target_only_capacity(source):
         admit(source, selected)
 
 
-def test_remote_hosted_connection_uses_only_its_existing_local_log(source):
+def test_remote_hosted_connection_uses_only_its_existing_local_log(source: SimpleNamespace) -> None:
     session = source.session_manager.get_session("session-1")
     session.target.type = "remote-acp"
     append(source, 1)
@@ -686,7 +696,7 @@ def test_remote_hosted_connection_uses_only_its_existing_local_log(source):
     session.client.load_session.assert_not_called()
 
 
-def _http_request(source):
+def _http_request(source: SimpleNamespace) -> Any:
     return SimpleNamespace(
         app=SimpleNamespace(state=source),
         is_disconnected=AsyncMock(return_value=False),
@@ -694,7 +704,7 @@ def _http_request(source):
 
 
 @pytest.mark.asyncio
-async def test_follow_cancellation_releases_only_observer_and_idle_watch(source):
+async def test_follow_cancellation_releases_only_observer_and_idle_watch(source: SimpleNamespace) -> None:
     log = append(source, 1)
     session = source.session_manager.get_session("session-1")
     reader = observations(_http_request(source), request(follow=True))
@@ -715,7 +725,7 @@ async def test_follow_cancellation_releases_only_observer_and_idle_watch(source)
 
 
 @pytest.mark.asyncio
-async def test_live_append_and_source_retirement_are_explicit(source):
+async def test_live_append_and_source_retirement_are_explicit(source: SimpleNamespace) -> None:
     log = append(source, 1)
     reader = observations(_http_request(source), request(follow=True))
     await anext(reader)
@@ -731,7 +741,7 @@ async def test_live_append_and_source_retirement_are_explicit(source):
 
 
 @pytest.mark.asyncio
-async def test_replaced_handle_does_not_transfer_an_idle_watch(source):
+async def test_replaced_handle_does_not_transfer_an_idle_watch(source: SimpleNamespace) -> None:
     append(source, 1)
     original = source.session_manager.get_session("session-1")
     reader = observations(_http_request(source), request(follow=True))
@@ -752,12 +762,12 @@ async def test_replaced_handle_does_not_transfer_an_idle_watch(source):
 
 
 @pytest.mark.asyncio
-async def test_database_failure_is_bounded_source_error(source, monkeypatch):
+async def test_database_failure_is_bounded_source_error(source: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     import sqlite3
 
     source.session_manager._sessions.clear()
 
-    def failed(_session_id):
+    def failed(_session_id: str) -> NoReturn:
         raise sqlite3.OperationalError("private source detail must not escape")
 
     monkeypatch.setattr(source.db, "get_live_session", failed)
@@ -769,7 +779,7 @@ async def test_database_failure_is_bounded_source_error(source, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_history_shutdown_never_changes_the_action_contract(source):
+async def test_history_shutdown_never_changes_the_action_contract(source: SimpleNamespace) -> None:
     source.uvicorn_server = SimpleNamespace(should_exit=True)
     reader = observations(_http_request(source), request(history=True))
     result = decode((await anext(reader)).split(b"data: ", 1)[1].strip())
@@ -789,7 +799,7 @@ async def test_history_shutdown_never_changes_the_action_contract(source):
         b"event: snapshot\n",
     ],
 )
-def test_bounded_stream_rejects_malformed_frames_and_closes(raw):
+def test_bounded_stream_rejects_malformed_frames_and_closes(raw: bytes) -> None:
     response = io.BytesIO(raw)
     reader = ObservationStream(response)
     with pytest.raises(ObservationError):
@@ -797,7 +807,7 @@ def test_bounded_stream_rejects_malformed_frames_and_closes(raw):
     assert response.closed
 
 
-def test_valid_bounded_stream_preserves_semantics(source):
+def test_valid_bounded_stream_preserves_semantics(source: SimpleNamespace) -> None:
     append(source, 1)
     body = frame(admit(source, request()), request())
     response = io.BytesIO(sse(body))
@@ -810,7 +820,7 @@ def test_valid_bounded_stream_preserves_semantics(source):
     assert response.closed
 
 
-def test_unknown_native_event_is_not_inferred_from_its_prose(source):
+def test_unknown_native_event_is_not_inferred_from_its_prose(source: SimpleNamespace) -> None:
     log = append(source, 1)
     log.append("unknown.event", {"message": "permission compaction subagent started"})
     body = frame(admit(source, request()), request())
@@ -818,7 +828,7 @@ def test_unknown_native_event_is_not_inferred_from_its_prose(source):
 
 
 @pytest.mark.parametrize("fault", [None, TimeoutError, KeyboardInterrupt])
-def test_observation_http_resource_boundary(monkeypatch, fault):
+def test_observation_http_resource_boundary(monkeypatch: pytest.MonkeyPatch, fault: type[BaseException] | None) -> None:
     """Actual HTTPResponse must not materialize an unbounded unterminated line."""
     from http.client import HTTPResponse
 
@@ -834,10 +844,10 @@ def test_observation_http_resource_boundary(monkeypatch, fault):
         offset = 0
         generated = 0
 
-        def readable(self):
+        def readable(self) -> bool:
             return True
 
-        def readinto(self, buffer):
+        def readinto(self, buffer: Any) -> int:
             assert 0 < len(buffer) <= 1024
             if self.offset < len(self.prefix):
                 part = self.prefix[self.offset:self.offset + len(buffer)]
@@ -855,17 +865,18 @@ def test_observation_http_resource_boundary(monkeypatch, fault):
 
     source = Source()
     buffered = io.BufferedReader(source, buffer_size=1024)
-    socket = SimpleNamespace(makefile=lambda *_args: buffered)
+    socket = MagicMock()
+    socket.makefile.return_value = buffered
 
     class Response(HTTPResponse):
-        def __next__(self):
+        def __next__(self) -> NoReturn:
             raise AssertionError("raw HTTP/SSE iterator used instead of bounded reads")
 
     response = Response(socket)
     response.begin()
-    opened = []
+    opened: list[float] = []
 
-    def open_response(_request, *, timeout):
+    def open_response(_request: Any, *, timeout: float) -> HTTPResponse:
         opened.append(timeout)
         return response
 
@@ -887,7 +898,7 @@ def test_observation_http_resource_boundary(monkeypatch, fault):
 
 
 @pytest.mark.asyncio
-async def test_observation_cancellation_preserves_other_subscription(source):
+async def test_observation_cancellation_preserves_other_subscription(source: SimpleNamespace) -> None:
     """Cancel one captured waiter, retaining the actor and independent observer."""
     log = append(source, 1)
     session = source.session_manager.get_session("session-1")

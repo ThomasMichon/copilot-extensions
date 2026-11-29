@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -40,7 +40,7 @@ def failure(read: ReadRequest, exc: ObservationError) -> dict[str, Any]:
     }
 
 
-async def observations(request: Request, read: ReadRequest) -> AsyncIterator[bytes]:
+async def observations(request: Request, read: ReadRequest) -> AsyncGenerator[bytes, None]:
     """Own only this log waiter and idle-watch registration, not the actor."""
     state = request.app.state
     known = None

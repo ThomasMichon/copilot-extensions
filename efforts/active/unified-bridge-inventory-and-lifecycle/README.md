@@ -301,8 +301,50 @@ or authority for installation, service changes or queue replay.
   fixture preparation measurements. The revised functional source passes both
   native platform jobs. A redundant testing-guide summary exceeded its file cap
   and is removed without changing the qualified runtime, tests or workflow.
-  Fresh review and required source CI remain open after that documentation
-  correction. Continue the root rather than declare the released slice complete.
+  Final head `5e5d591d551b` receives fresh Copilot approval with no open
+  findings, passing required source CI and passing native jobs on both
+  platforms. Source #15031 merges on November 29 at 14:03:52 UTC as
+  `47ed44ab1a01d0e57e15bd3e41e68f71bb09df05`. All ten published blobs and
+  both commit trailers match the merge. The root tracker stays open and the
+  retained source worktree advances cleanly onto that merged Dev commit.
+  Natural Dev CI `46270757452` and normal promotion `46271359535` pass.
+  Main #15039 merges at 14:38:12 UTC as
+  `01d0061c2724f9df5ee4c2f2edaccee22a8590c7`, Bridge `0.9.591-dev2`.
+  All six released content paths match; all 11,287 logical nodes, 577 coverage
+  targets, 1,571 verified Dev bindings and the 300-second unit budget remain
+  admitted. Stored-stop writes remain disabled. This proves source release,
+  not installed adoption. The retained installer then reports successful
+  Bridge-only adoption and preservation checks. Independent native-ID and
+  worktree-handle lookups for both retained CLI conversations pass on actual
+  serving `0.9.591.dev2`, preserving their identities, scope, Mux hosting and
+  registered control. Global coverage remains incomplete and receives no
+  freshness credit. The legacy resolver still returns no identity for the same
+  handle, and scoped observation rejects missing stored scope. Next: align
+  those real consumers and automatic peer return with the canonical owner
+  identity without weakening guards or requiring producer repair.
+  The new shared represented-scope adapter now has contained counterexamples
+  for lookup, scoped observation and automatic return. It reuses the canonical
+  projection without registration writes or refresh. Local qualification passes
+  20 new HTTP and 75 existing observer controls plus 159 actor-free units and
+  whole-file strict checks for Linux and Windows targets. Review, required CI,
+  normal release and retained-owner adoption remain open; see the
+  [consumer correction journal](journal/2026/11.29-passive-scoped-inventory.md#shared-represented-owner-scope-consumer-correction).
+  Continue the root rather than declare the merged slice complete.
+  The represented-scope review correction now retains the selected connected
+  identity component, normalizes local machine case before grouping and removes
+  unrelated per-managed-session database serialization. All 31 HTTP controls,
+  163 actor-free controls and nine complete Python files pass local functional
+  or Linux/Windows strict checks as applicable. The related Dispatch idle
+  verification-lock counterexample is reproduced and corrected; its nine
+  contention/lease controls and 11 selected native telemetry cases pass under
+  unchanged aggregate limits. Fresh source review, CI, release and installed
+  consumer acceptance remain open.
+  Both native platform jobs pass for that revision. The next hosted review
+  identifies a qualified-address fallback around known owner scope. Four HTTP
+  counterexamples fail before correction; all 37 represented-scope controls
+  pass afterward, including registration-only compatibility without a cached
+  owner. Follow-up local review finds no significant issue. Fresh exact-source
+  gates and installed acceptance still apply.
   Preserve the separate registration/Driver owners and continue the remaining
   root plan and owner-coordinated rollout.
 - **Return:** finish the remaining selector, guarded lifecycle, qualification
@@ -644,12 +686,21 @@ Installed fleet adoption is not claimed.
   Source #15016 and normal Main promotion #15022 are verified. All ten released
   content paths and the complete logical admission match Bridge `0.9.590-dev1`;
   installed adoption remains separate.
-- [ ] Qualify and release compatible degraded-identity retention for exposed
+- [x] Qualify and release compatible degraded-identity retention for exposed
   project discovery, not only inventory-only sources; preserve good snapshots,
   explicit current-refresh refusal and independent liveness/control evidence.
+  Source #15031 and normal Main #15039 are verified in Bridge `0.9.591-dev2`;
+  installed consumer validation remains separate.
+- [x] Prove the exposed-source correction through retained-owner adoption and
+  real scoped native-ID/worktree-handle lookups, retaining degraded global
+  coverage and independent liveness/control evidence.
 
 ### Phase 3 - Align selectors and separate potential targets
 
+- [ ] Align legacy live handles, automatic peer return and scoped session
+  observation with the canonical owner identity when registration omits scope;
+  preserve explicit conflicts, native identity and independent liveness, without
+  enrollment or workspace/session lifecycle effects.
 - [x] Qualify the common exact identity selector and read-only `show` consumer
   over the negotiated provider contract before migrating effectful operations.
 - [x] Qualify opt-in exact local read/wait observations over the existing bounded
