@@ -6,10 +6,12 @@ import argparse
 import json
 import re
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 from . import bridge_acquisition_launch, embody_resume, launch_seed_state
 from . import native_restart_check, native_restart_claims, native_restart_receipt, native_source_context
+from . import config as cfg
 from . import output, sessions, tracking
 
 
@@ -54,8 +56,8 @@ def add_arguments(parser: argparse.ArgumentParser, intent: argparse._ActionsCont
 
 def decode_json(raw: str) -> object:
     """Reject ambiguous duplicate fields and excessive nesting."""
-    def unique(pairs):
-        result = {}
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
                 raise ValueError("Repeated restart JSON field")
@@ -68,7 +70,7 @@ def decode_json(raw: str) -> object:
         raise ValueError("Restart JSON nesting exceeds its budget") from exc
 
 
-def validate_request(value: object) -> dict:
+def validate_request(value: object) -> dict[str, Any]:
     """Validate bounded frozen identities; caller input is never launch authority."""
     if not isinstance(value, dict) or set(value) != {
         "request_id", "expected", "source_epoch", "native_incarnation",
@@ -93,7 +95,7 @@ def validate_request(value: object) -> dict:
     return value
 
 
-def _request(args: argparse.Namespace) -> dict:
+def _request(args: argparse.Namespace) -> dict[str, Any]:
     raw = getattr(args, "restart_request", None)
     if raw is None:
         raise ValueError("--restart-receipt requires --restart-request")
@@ -109,7 +111,7 @@ def _request(args: argparse.Namespace) -> dict:
     return request
 
 
-def _refusal(request: dict, path: Path) -> str | None:
+def _refusal(request: dict[str, Any], path: Path) -> str | None:
     record = tracking.load_record(path)
     # Task snapshots are deliberately not generation reservations. Do not use
     # their provisional task_qualified bit to authorize an action-time launch.
@@ -117,13 +119,13 @@ def _refusal(request: dict, path: Path) -> str | None:
         return "action-time-claim-policy-unqualified"
     result = native_restart_check.check(request["expected"], loader=lambda: tracking.load_record(path))
     if result["worktree_qualified"] is not True:
-        return result["reason"]
+        return cast(str, result["reason"])
     if launch_seed_state.peek(path, read_only=True) is not None:
         return "pending-seed"
     return None
 
 
-def _seed(request: dict) -> str:
+def _seed(request: dict[str, Any]) -> str:
     return (
         "Execution-environment restart recovery of this ORIGINAL native conversation. "
         "STATUS FIRST: before continuing work, inspect current worktree/head, objective, "
@@ -141,7 +143,7 @@ def _seed(request: dict) -> str:
     )
 
 
-def _emit(receipt: dict, *, repeated: bool = False) -> int:
+def _emit(receipt: dict[str, Any], *, repeated: bool = False) -> int:
     launched = receipt["state"] in {"mux-created", "seed-acknowledged"}
     output._json_output({
         **receipt, "ok": launched, "repeated": repeated,
@@ -161,7 +163,7 @@ def cmd_embody(args: argparse.Namespace) -> int:
     try:
         request = _request(args)
         expected = request["expected"]
-        path = cli.cfg.tracking_dir() / f"{expected['worktree_id']}.yaml"
+        path = cfg.tracking_dir() / f"{expected['worktree_id']}.yaml"
         # Epoch qualification precedes Linux-only private-state primitives.
         epoch = native_source_context.epoch()
         inspecting = getattr(args, "restart_receipt", False)
@@ -176,7 +178,7 @@ def cmd_embody(args: argparse.Namespace) -> int:
                 "restored": False, "automatic_eligible": False,
             })
             return 0
-        config = cli.cfg.load_config()
+        config = cfg.load_config()
         record = tracking.load_record(path)
         from . import agent_policy
 

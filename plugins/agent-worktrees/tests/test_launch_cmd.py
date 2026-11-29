@@ -554,7 +554,7 @@ def test_resume_does_not_inject_ambient_model_or_effort(
     (home / ".copilot" / "settings.json").write_text(json.dumps({
         "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
     }), encoding="utf-8")
-    monkeypatch.setattr(launch_prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     args = _args(arguments)
     args.recovery = recovery
     cmd = m._build_launch_cmd(_config(), args, "/w/wt", resume_session=resume_session)
@@ -575,7 +575,7 @@ def test_resume_shaped_data_does_not_suppress_new_session_preferences(
     (home / ".copilot" / "settings.json").write_text(
         json.dumps({"model": "gpt-6.1-sol", "effortLevel": "medium"}), encoding="utf-8",
     )
-    monkeypatch.setattr(launch_prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     cmd = m._build_launch_cmd(_config(), _args(arguments), "/w/wt")
     assert "--model" in cmd and "--reasoning-effort" in cmd
 
@@ -1949,7 +1949,7 @@ def test_resume_preferences_reach_the_native_consumer_without_ambient_overrides(
         encoding="utf-8",
     )
     monkeypatch.setattr(installer, "install_dir", lambda: tmp_path)
-    monkeypatch.setattr(launch_prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     config = dataclasses.replace(_config(), platform="windows")
     config.repos["ext"] = cfg.RepoConfig(
         anchor=str(tmp_path), worktree_root=str(tmp_path),

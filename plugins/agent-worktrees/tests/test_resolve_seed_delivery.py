@@ -166,8 +166,6 @@ def test_json_resume_selects_model_policy_before_building_the_native_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str], recovery: bool, no_resume: bool,
 ) -> None:
-    from agent_worktrees import copilot_launch_prefs
-
     directory = cfg.project_dir("demo-repo") / "worktrees"
     monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
     config = _create_config(tmp_path)
@@ -184,7 +182,7 @@ def test_json_resume_selects_model_policy_before_building_the_native_command(
     (home / ".copilot" / "settings.json").write_text(json.dumps({
         "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
     }), encoding="utf-8")
-    monkeypatch.setattr(copilot_launch_prefs.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert resolve_cli.cmd_resolve(_args(
         no_mux=True, recovery=recovery, no_resume=no_resume,
     )) == 0

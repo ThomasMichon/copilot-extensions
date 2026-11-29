@@ -69,7 +69,7 @@ def _strip_line_comments(raw: str) -> str:
     return "\n".join(lines)
 
 
-def _user_copilot_settings() -> dict:
+def _user_copilot_settings() -> dict[str, object]:
     """Best-effort read of ``~/.copilot/settings.json``.
 
     Never raises: a missing, unreadable, or malformed file just means "no
