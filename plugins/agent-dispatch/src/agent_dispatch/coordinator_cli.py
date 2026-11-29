@@ -30,6 +30,7 @@ from . import __version__
 from . import config as _config
 from .client import DispatchClient
 from .config import has_live_local_coordinator
+from .control_authority import ControlAuthority
 from .loop_commands import _resolve_cli_module
 
 
@@ -77,6 +78,11 @@ def _client_token_value() -> str | None:
     ):
         return cast(str | None, provider())
     return _config.client_token()
+
+
+def _control_authority_from_env() -> ControlAuthority:
+    """Configured control authority, resolved on demand (never at startup)."""
+    return ControlAuthority.from_env()
 
 
 def _config_class() -> type[_config.Config]:
@@ -210,7 +216,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         port=args.port or base.port,
         db_path=args.db or base.db_path,
         token=effective_token,
-        control_token=getattr(args, "control_token", None) or _config.resolve_control_token(),
+        control_token=getattr(args, "control_token", None) or _control_authority_from_env(),
         sweep_interval=base.sweep_interval,
         orphan_grace=base.orphan_grace,
         handoff_fallback_enabled=base.handoff_fallback_enabled,

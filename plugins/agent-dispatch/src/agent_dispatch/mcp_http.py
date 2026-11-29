@@ -33,6 +33,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from . import telemetry
+from .control_authority import ControlTokenLike, as_control_authority
 from .events import EventBus
 from .identity import canonicalize_remote
 from .queue import TaskQueue
@@ -104,7 +105,7 @@ def build_coordinator_mcp(
     queue: TaskQueue,
     bus: EventBus,
     *,
-    control_token: str | None = None,
+    control_token: ControlTokenLike = None,
 ) -> Any:
     """Build the MCPServer the coordinator mounts at ``/mcp``.
 
@@ -135,21 +136,28 @@ def build_coordinator_mcp(
         bus.publish({"type": event_type, "producer_fence": detail})
         telemetry.emit_for(bus, telemetry.producer_fence_event(event_type, detail))
 
+    authority = as_control_authority(control_token)
+
     def _control_error(ctx: Context) -> dict[str, object] | None:
-        if control_token is None:
+        control = authority.current() if authority.configured else None
+        if control is None:
             return {
                 "code": "producer_control_unavailable",
                 "operation": "transition",
-                "reason": "control_authority_not_configured",
-                "message": "managed producer transitions require a configured control token",
-                "retryable": False,
+                "reason": (
+                    "control_authority_temporarily_unavailable" if authority.configured
+                    else "control_authority_not_configured"
+                ),
+                "message": (
+                    "control authority temporarily unavailable" if authority.configured
+                    else "managed producer transitions require a configured control token"
+                ),
+                "retryable": authority.configured,
             }
         credential = _bearer_credential(
             _headers_of(ctx).get("authorization", "")
         )
-        if credential is None or not secrets.compare_digest(
-            credential, control_token
-        ):
+        if credential is None or not secrets.compare_digest(credential, control):
             return {
                 "code": "producer_control_forbidden",
                 "operation": "transition",
@@ -878,22 +886,32 @@ def build_coordinator_mcp(
 
 
 def bearer_guard_middleware(
-    token: str | None, control_token: str | None = None
+    token: str | None, control_token: ControlTokenLike = None
 ) -> type[BaseHTTPMiddleware]:
     """A middleware factory that accepts ordinary or control bearer auth."""
+    import asyncio
+
     from starlette.responses import JSONResponse
+
+    authority = as_control_authority(control_token)
 
     class _Guard(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
             credential = _bearer_credential(
                 request.headers.get("authorization", "")
             )
-            accepted = tuple(value for value in (token, control_token) if value)
-            if credential is None or not any(
-                secrets.compare_digest(credential, value) for value in accepted
-            ):
-                return JSONResponse({"detail": "invalid or missing bearer token"}, status_code=401)
-            return await call_next(request)
+            if credential is not None and token and secrets.compare_digest(credential, token):
+                return await call_next(request)
+            if credential is not None and authority.configured:
+                # Resolved on demand off the event loop (a fetch may shell out).
+                control = authority.peek() or await asyncio.to_thread(authority.current)
+                if control is None:
+                    return JSONResponse(
+                        {"detail": "control authority temporarily unavailable"}, status_code=503,
+                    )
+                if secrets.compare_digest(credential, control):
+                    return await call_next(request)
+            return JSONResponse({"detail": "invalid or missing bearer token"}, status_code=401)
 
     return _Guard
 

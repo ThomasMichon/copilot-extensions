@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import os
 import secrets
-from typing import Annotated, Literal
+from collections.abc import Callable
+from typing import Any, Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from . import remote_dispatch
-from .coordinator_auth import _make_control_auth, scoped_control_token
+from .coordinator_auth import (
+    ControlTokenLike, _make_control_auth, current_control_or_503, scoped_control_token,
+)
 from .events import EventBus
-from .queue import RegistrationKind, Task, TaskError, TaskQueue
+from .queue import TaskQueue
+from .queue_common import Task
+from .queue_records import TaskError
+from .registrations import RegistrationKind
 
 PositiveInt = Annotated[int, Field(strict=True, gt=0, lt=2**63)]
 NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -37,10 +43,10 @@ class RunWaiterRegisterBody(BaseModel):
     resume_worktree: NonEmptyText
     command: list[str] = Field(default_factory=list)
     kind: Literal["process", "delegated"] = "process"
-    delegation: dict | None = None
+    delegation: dict[str, Any] | None = None
 
     @model_validator(mode="after")
-    def validate_kind(self):
+    def validate_kind(self) -> RunWaiterRegisterBody:
         from .delegated_waiter_contract import validate_delegation
         if self.kind == "delegated":
             validate_delegation(self.delegation)
@@ -65,10 +71,10 @@ class DelegatedArmBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     generation: PositiveInt
     kind: Literal["delegated"]
-    delegation: dict
+    delegation: dict[str, Any]
 
     @model_validator(mode="after")
-    def validate_identity(self):
+    def validate_identity(self) -> DelegatedArmBody:
         from .delegated_waiter_contract import validate_delegation
         validate_delegation(self.delegation, armed=True)
         return self
@@ -78,11 +84,11 @@ class DelegatedFinishBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     generation: PositiveInt
     kind: Literal["delegated"]
-    delegation: dict
-    event: dict
+    delegation: dict[str, Any]
+    event: dict[str, Any]
 
     @model_validator(mode="after")
-    def validate_identity(self):
+    def validate_identity(self) -> DelegatedFinishBody:
         from .delegated_waiter_contract import validate_delegation, validate_event
         validate_delegation(self.delegation)
         validate_event(self.event, self.delegation)
@@ -101,9 +107,9 @@ def register_verification_routes(
     queue: TaskQueue,
     bus: EventBus,
     *,
-    control_token: str | None,
-    task_dict,
-    event_task_dict,
+    control_token: ControlTokenLike,
+    task_dict: Callable[[Task], dict[str, Any]],
+    event_task_dict: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> None:
     def _emit_producer_event(event_type: str, detail: dict[str, object]) -> None:
         bus.publish({"type": event_type, "producer_fence": detail})
@@ -134,7 +140,7 @@ def register_verification_routes(
             )
 
     @app.post("/tasks/{task_id}/verify-submitted")
-    def verify_submitted(task_id: str, body: VerifySubmittedBody | None = None) -> dict:
+    def verify_submitted(task_id: str, body: VerifySubmittedBody | None = None) -> dict[str, Any]:
         try:
             if body is not None and body.evaluator_ref is not None:
                 _task, request = queue.opt_in_submitted_verification(
@@ -158,9 +164,10 @@ def register_verification_routes(
         body: EventNoteBody,
         _auth: None = Depends(_make_control_auth(control_token, _emit_producer_event)),  # noqa: B008
         sender_proof: str | None = Header(default=None, alias="X-Agent-Dispatch-Sender-Proof"),
-    ) -> dict:
-        assert control_token is not None  # enforced by _make_control_auth
-        expected = scoped_control_token(control_token, f"event-note:{body.sender}")
+    ) -> dict[str, Any]:
+        control = current_control_or_503(control_token)
+        assert control is not None  # enforced by _make_control_auth
+        expected = scoped_control_token(control, f"event-note:{body.sender}")
         if sender_proof is None or not secrets.compare_digest(sender_proof, expected):
             _emit_producer_event(
                 "producer_scope.transition_rejected",
@@ -200,7 +207,7 @@ def register_verification_routes(
         return result
 
     @app.post("/tasks/{task_id}/run-waiter/register")
-    def register_run_waiter(task_id: str, body: RunWaiterRegisterBody) -> dict:
+    def register_run_waiter(task_id: str, body: RunWaiterRegisterBody) -> dict[str, Any]:
         try:
             result = queue.prepare_run_waiter(
                 task_id,
@@ -224,12 +231,12 @@ def register_verification_routes(
         return result
 
     @app.get("/tasks/{task_id}/run-waiter/preparation/{preparation_id}")
-    def delegated_preparation(task_id: str, preparation_id: str) -> dict:
+    def delegated_preparation(task_id: str, preparation_id: str) -> dict[str, Any]:
         return {"waiter": queue.find_delegated_preparation(task_id, preparation_id),
                 "coordinator_id": queue.run_waiter_coordinator_id()}
 
     @app.post("/tasks/{task_id}/run-waiter/arm")
-    def arm_run_waiter(task_id: str, body: RunWaiterArmBody | DelegatedArmBody) -> dict:
+    def arm_run_waiter(task_id: str, body: RunWaiterArmBody | DelegatedArmBody) -> dict[str, Any]:
         try:
             waiter = queue.arm_run_waiter(
                 task_id,
@@ -242,14 +249,14 @@ def register_verification_routes(
         return {"accepted": waiter is not None, "waiter": waiter}
 
     @app.post("/tasks/{task_id}/run-waiter/finish")
-    def finish_run_waiter(task_id: str, body: RunWaiterFinishBody | DelegatedFinishBody) -> dict:
+    def finish_run_waiter(task_id: str, body: RunWaiterFinishBody | DelegatedFinishBody) -> dict[str, Any]:
         if isinstance(body, DelegatedFinishBody):
             message = (
                 "PR watch timed out; re-check the external state before continuing."
                 if body.event["timed_out"] else
                 "PR watch observed: " + ", ".join(body.event["transitions"]) + ". Re-check current PR state."
             )
-            kwargs = {"generation": body.generation, "delegation": body.delegation,
+            kwargs: dict[str, Any] = {"generation": body.generation, "delegation": body.delegation,
                       "event": body.event, "message": message}
         else:
             kwargs = body.model_dump()
@@ -262,7 +269,7 @@ def register_verification_routes(
         return {"accepted": waiter is not None, "waiter": waiter}
 
     @app.post("/tasks/{task_id}/run-waiter/abort")
-    def abort_run_waiter(task_id: str, body: RunWaiterAbortBody) -> dict:
+    def abort_run_waiter(task_id: str, body: RunWaiterAbortBody) -> dict[str, Any]:
         if body.wake:
             waiter = queue.abort_preparing_run_waiter(
                 task_id,

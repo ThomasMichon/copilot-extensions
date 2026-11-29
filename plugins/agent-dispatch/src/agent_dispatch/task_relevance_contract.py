@@ -6,6 +6,8 @@ import hashlib
 import json
 from typing import Any
 
+from .control_authority import ControlTokenLike, as_control_authority
+
 RELEVANCE_PROTOCOL = "task_relevance/v1"
 RELEVANCE_PATH = "/task-relevance"
 RELEVANCE_SCOPE = "local-direct-command-emitter"
@@ -23,13 +25,13 @@ def emitter_spec_revision(spec: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def relevance_contract(control_token: str | None) -> dict[str, Any]:
+def relevance_contract(control_token: ControlTokenLike) -> dict[str, Any]:
     return {
         "protocol": RELEVANCE_PROTOCOL, "supported_versions": [1],
         "registration_scopes": [RELEVANCE_SCOPE, RELEVANCE_EFFECTIVE_SCOPE],
         "bounded_batches": True,
         "periodic_evaluation": True,
-        "control_authority_configured": bool(control_token),
+        "control_authority_configured": as_control_authority(control_token).configured,
         "owner_closeout": {
             "protocol": CLOSEOUT_PROTOCOL, "supported_versions": [1],
             "path": "/tasks/{task_id}/relevance-closeout",
