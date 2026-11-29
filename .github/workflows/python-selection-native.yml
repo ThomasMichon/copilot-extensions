@@ -1635,7 +1635,8 @@ jobs:
           2 if r['shell']=='bash' else 6)
           and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'codespaces_command_admission':reports},sort_keys=True))"
-      - name: Prepare the retained macOS installation-management prerequisite
+      - &installer-management-bash
+        name: Prepare the retained macOS installation-management prerequisite
         if: runner.os == 'macOS'
         run: |
           prefix="$(brew --prefix bash)"
@@ -1649,11 +1650,11 @@ jobs:
               { printf "%s\n" "Native installation management requires Bash 4.4+" >&2; exit 1; }
             printf "Retained management Bash: %s (%s)\n" "$BASH" "$BASH_VERSION"
           '
-      - name: Qualify Codespaces and Pull Requests early managed installer bootstrap
+      - name: Qualify Codespaces early managed installer bootstrap
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
-          -k "${{ env.CODESPACES_QUALIFICATION_SHELL }}"
+          -k "agent-codespaces and ${{ env.CODESPACES_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/codespaces-seed
       - name: Require all early bootstrap and prepared-only controls without skips
         env:
@@ -1662,14 +1663,13 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-seed').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          per_plugin=20 if os.name=='nt' else 18; expected=2*per_plugin;
+          expected=20 if os.name=='nt' else 18;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_installer_seed'];
           assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
-          assert all(sum(r['plugin']==plugin for r in reports)==per_plugin
-          for plugin in ('agent-codespaces','agent-pull-requests'));
+          assert {r['plugin'] for r in reports}=={'agent-codespaces'};
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
           and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
@@ -2110,6 +2110,32 @@ jobs:
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify Pull Requests early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-pull-requests and ${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/pull-requests-seed
+      - name: Require all Pull Requests bootstrap and prepared-only controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/pull-requests-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=20 if os.name=='nt' else 18;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='codespaces_installer_seed'];
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={'agent-pull-requests'};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'pull_requests_installer_seed':reports},sort_keys=True))"
       - name: Qualify prepared Pull Requests commands without provider or host effects
         run: >-
           python tools/run-plugin-tests.py payload-invocation
