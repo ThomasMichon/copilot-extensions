@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import JSONResponse
 
-from .control_token import scoped_control_token  # noqa: F401 -- compatible public export
+from .control_authority import ControlAuthority, as_control_authority
+from .control_authority import ControlTokenLike as ControlTokenLike
+from .control_token import scoped_control_token as scoped_control_token
 from .task_scope import TASK_SCOPE_HEADER, TaskScopeTokenError, verify_task_scope_token
 from .task_closeout_authority import CLOSEOUT_ROUTES
 
@@ -26,9 +29,11 @@ TASK_SCOPE_ROUTES = CLOSEOUT_ROUTES | frozenset({
 })
 
 
-def install_scope_boundary(app, is_active):
+def install_scope_boundary(app: FastAPI, is_active: Any) -> None:
     @app.middleware("http")
-    async def deny_scoped_non_task_surfaces(request: Request, call_next):
+    async def deny_scoped_non_task_surfaces(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
         # Mounted apps and generated documentation bypass APIRoute dependencies.
         path = request.url.path
         if is_active is not None and path not in {"/health", "/drain", "/undrain", "/shutdown"}:
@@ -48,8 +53,27 @@ def install_scope_boundary(app, is_active):
         return await call_next(request)
 
 
-def _make_auth(token: str | None, control_token: str | None):
+CONTROL_TEMPORARILY_UNAVAILABLE = "control authority temporarily unavailable"
+
+
+def current_control_or_503(control_token: str | ControlAuthority | None) -> str | None:
+    """Resolve configured control authority on demand.
+
+    ``None`` when it is not configured at all; 503 (retryable) when it is
+    configured but its secret cannot currently be resolved.
+    """
+    authority = as_control_authority(control_token)
+    if not authority.configured:
+        return None
+    value = authority.current()
+    if value is None:
+        raise HTTPException(status_code=503, detail=CONTROL_TEMPORARILY_UNAVAILABLE)
+    return value
+
+
+def _make_auth(token: str | None, control_token: str | ControlAuthority | None) -> Callable[..., None]:
     bearer = HTTPBearer(auto_error=False)
+    authority = as_control_authority(control_token)
 
     def check(
         request: Request,
@@ -57,10 +81,11 @@ def _make_auth(token: str | None, control_token: str | None):
     ) -> None:
         raw = request.headers.get(TASK_SCOPE_HEADER)
         if raw is not None:
-            if not control_token:
+            control = current_control_or_503(authority)
+            if not control:
                 raise HTTPException(status_code=401, detail="task-scoped authority unavailable")
             try:
-                scope = verify_task_scope_token(control_token, raw)
+                scope = verify_task_scope_token(control, raw)
             except TaskScopeTokenError as exc:
                 raise HTTPException(status_code=401, detail=str(exc)) from exc
             route = request.scope.get("route")
@@ -87,9 +112,10 @@ def _make_auth(token: str | None, control_token: str | None):
         request.state.data_token_match_v1 = data_token_match
         if token is None:
             return
-        if data_token_match or (
-            control_token and creds is not None and secrets.compare_digest(creds.credentials, control_token)
-        ):
+        if data_token_match:
+            return
+        control = current_control_or_503(authority) if creds is not None else None
+        if control and creds is not None and secrets.compare_digest(creds.credentials, control):
             return
         raise HTTPException(status_code=401, detail="invalid or missing bearer token")
 
@@ -97,7 +123,7 @@ def _make_auth(token: str | None, control_token: str | None):
 
 
 def _make_control_auth(
-    control_token: str | None,
+    control_token: str | ControlAuthority | None,
     on_reject: Callable[[str, dict[str, object]], None],
     *,
     operation: str = "transition",
@@ -105,17 +131,23 @@ def _make_control_auth(
     code_prefix: str = "producer_control",
     unavailable_message: str = "managed producer transitions require a configured control token",
     forbidden_message: str = "invalid or missing producer control bearer",
-):
+) -> Callable[..., None]:
     bearer = HTTPBearer(auto_error=False)
+    authority = as_control_authority(control_token)
 
     def check(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:  # noqa: B008
-        if control_token is None:
+        control = authority.current() if authority.configured else None
+        if control is None:
+            configured = authority.configured
             detail = {
                 "code": f"{code_prefix}_unavailable",
                 "operation": operation,
-                "reason": "control_authority_not_configured",
-                "message": unavailable_message,
-                "retryable": False,
+                "reason": (
+                    "control_authority_temporarily_unavailable" if configured
+                    else "control_authority_not_configured"
+                ),
+                "message": CONTROL_TEMPORARILY_UNAVAILABLE if configured else unavailable_message,
+                "retryable": configured,
             }
             on_reject(
                 rejection_event,
@@ -125,9 +157,7 @@ def _make_control_auth(
                 status_code=503,
                 detail=detail,
             )
-        if creds is None or not secrets.compare_digest(
-            creds.credentials, control_token
-        ):
+        if creds is None or not secrets.compare_digest(creds.credentials, control):
             detail = {
                 "code": f"{code_prefix}_forbidden",
                 "operation": operation,

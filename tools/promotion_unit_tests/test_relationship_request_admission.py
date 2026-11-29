@@ -246,9 +246,10 @@ def test_actual_serve_command_preserves_admission_selection(boundary: SimpleName
         "argparse": argparse,
         "__name__": f"{PACKAGE}.coordinator_cli", "__package__": PACKAGE,
         "_config": SimpleNamespace(
-            load_config=lambda: configured, resolve_control_token=lambda: None,
+            load_config=lambda: configured,
         ),
         "_config_class": lambda: SimpleNamespace,
+        "_control_authority_from_env": lambda: None,
         "_resolve_serve_host": lambda *args: "127.0.0.1",
         "_reroot_serve_cwd": lambda: None,
     }

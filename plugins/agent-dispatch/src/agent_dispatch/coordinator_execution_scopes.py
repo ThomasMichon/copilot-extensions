@@ -7,7 +7,7 @@ from dataclasses import asdict
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .events import EventBus
 from .execution_scope_binding import resolve_execution_installation
 from .loop_governance import LoopGovernance
@@ -24,7 +24,7 @@ class ExecutionScopeBody(BaseModel):
 
 
 def register_execution_scope_routes(
-    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: str | None
+    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: ControlTokenLike
 ) -> None:
     governance = LoopGovernance()
 

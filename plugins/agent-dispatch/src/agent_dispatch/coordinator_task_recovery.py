@@ -7,7 +7,8 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from .coordinator_auth import _make_control_auth
+from .control_authority import as_control_authority
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .events import EventBus
 from .queue import TaskQueue
 from .queue_records import TaskError
@@ -41,7 +42,7 @@ class ReconcileWakeBody(BaseModel):
 
 
 def register_task_recovery_routes(
-    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: str | None,
+    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: ControlTokenLike,
 ) -> None:
     control = _make_control_auth(
         control_token, lambda kind, detail: bus.publish({"type": kind, **detail}),
@@ -57,7 +58,7 @@ def register_task_recovery_routes(
             return {
                 **queue.task_diagnostics(task_id),
                 "authority": {
-                    "recovery_control_configured": bool(control_token),
+                    "recovery_control_configured": as_control_authority(control_token).configured,
                     "required": "coordinator control authority",
                 },
             }
