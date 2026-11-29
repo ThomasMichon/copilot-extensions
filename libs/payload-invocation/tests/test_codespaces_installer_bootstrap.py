@@ -88,6 +88,9 @@ def seed(
         AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
         COPILOT_EXT_NO_FLOCK="1", COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
     )
+    if os.name == "nt" and payload.name == "agent-pull-requests":
+        # Governance has its own existing setup binding, before the helper under test.
+        env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(python)
     return Seed(scripts, root, helper_root, tools, tools / uv.name, python, env, log)
 
 
@@ -216,7 +219,12 @@ def test_codespaces_installer_seed(
                 "        Initialize-SourceRuntime\n"
             )
             assert text.count(marker) == 1
-            entry.write_text(text.replace(marker, marker + "        exit 0\n"), encoding="utf-8")
+            replacement = (
+                marker.replace("Initialize-SourceRuntime }", "Initialize-SourceRuntime; exit 0 }")
+                if shell != "bash" and seed.scripts.parent.name == "agent-pull-requests" else
+                marker + "        exit 0\n"
+            )
+            entry.write_text(text.replace(marker, replacement), encoding="utf-8")
             command = (
                 [support._host(shell), str(entry), action, "--install-dir", str(seed.root)]
                 if shell == "bash" else

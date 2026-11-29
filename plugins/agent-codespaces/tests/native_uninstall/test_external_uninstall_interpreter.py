@@ -103,6 +103,7 @@ def _path_bin(directory: Path, candidate: Path | None) -> Path:
             "openssl",
             "od",
             "diff",
+            "dscl",
         ):
             command = shutil.which(name)
             if command:
