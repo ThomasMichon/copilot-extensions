@@ -525,11 +525,12 @@ the non-public approval conversation.
 The [remaining cutover diagnostics and owned acceptance](journal/2026/11.28-remaining-cutover-diagnostics-and-owned-acceptance.md)
 comparison credits #14974's lazy control-authority repair without completing
 #14962's successor diagnostics and persistent-cutover-failure requirements.
-It proposes clarifying that still-open tracker, preserving its original and
-owner discussion. #14983's reviewed proposal is not an implemented observation
-boundary; #6934/#7031 retain their distinct native and future-source acceptance.
+After reviewed #15004, its title and disclosed explanation now name those
+remaining requirements. Independent readback verifies OPEN state and exact
+original/owner-discussion preservation. #14983's proposal is not an implemented
+observation boundary; #6934/#7031 retain their distinct native and future-source acceptance.
 #6712 retains its actual decomposition and copy-correspondence gap.
-No closure, new census, final verification unit or operational action is proposed.
+No closure, new census, final verification unit or operational action occurred.
 
 The [registration-authority fixture correspondence](journal/2026/11.28-registration-authority-fixture-correspondence.md)
 reuses the complete #6708/#6709 studies and matches all three reported failure

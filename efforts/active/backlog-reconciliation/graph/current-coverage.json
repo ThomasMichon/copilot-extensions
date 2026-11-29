@@ -2393,6 +2393,18 @@
     "credential_fetch_retry_is_not_generic_cutover_retry": true,
     "conditional_open_tracker_clarification": 14962,
     "tracker_effect_performed_by_this_proposal": false,
+    "actual_open_tracker_clarification": {
+      "issue": 14962,
+      "reviewed_correspondence": 15004,
+      "provider_state": "OPEN",
+      "title": "agent-dispatch: expose successor exit failures and back off repeated cutover failures",
+      "disclosed_explanation": "https://github.com/ThomasMichon/copilot-extensions/issues/14962#issuecomment-7252490607",
+      "original_and_sole_prior_owner_discussion_preserved_byte_for_byte": true,
+      "labels_and_assignment_preserved": true,
+      "actual_new_explanation_count": 1,
+      "independent_live_preservation_audit": true,
+      "issue_closed_or_completion_unit_spent": false
+    },
     "reviewed_observation_proposal": 14986,
     "observation_implementation_or_native_acceptance_claimed": false,
     "earlier_native_and_plugin_content_studies_reused": true,

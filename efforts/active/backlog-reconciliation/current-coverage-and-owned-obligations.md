@@ -10,9 +10,13 @@ work queue, source-admission exception or closure oracle.
 The [remaining cutover diagnostics and owned acceptance](journal/2026/11.28-remaining-cutover-diagnostics-and-owned-acceptance.md)
 comparison distinguishes #14974's delivered lazy control-authority source from
 #14962's remaining successor-exit diagnostics and persistent cutover-failure
-handling. The proposed tracker clarification keeps the issue OPEN and preserves
-its complete original and sole owner discussion. Credential-fetch backoff is
-not generic cutover-failure backoff; #14975 remains independently owned.
+handling. After reviewed #15004, the title and
+[disclosed explanation](https://github.com/ThomasMichon/copilot-extensions/issues/14962#issuecomment-7252490607)
+name those remaining requirements. Independent live readback verifies the issue
+OPEN with its complete original and sole prior owner discussion unchanged,
+the exact sole new explanation, and unchanged labels/assignment.
+Credential-fetch backoff is not generic cutover-failure backoff;
+#14975 remains independently owned.
 
 The whole #14983 original and reviewed #14986 proposal retain observation-only
 selected-cache inspection before implementation, release and native receiving
