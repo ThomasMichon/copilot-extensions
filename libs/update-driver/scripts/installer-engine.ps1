@@ -531,7 +531,21 @@ function New-SignedVenv {
             $result = Invoke-UvVenvResilient -VenvDir $VenvDir -Arguments $arguments -UvCommand $UvCommand
         }
     }
-    return ($result.ExitCode -eq 0 -and (Test-Path $VenvPython) -and (Test-Path $cfgPath))
+    $created = ($result.ExitCode -eq 0 -and (Test-Path $VenvPython) -and (Test-Path $cfgPath))
+    if (-not $created) {
+        $detail = 'Environment creation did not produce a usable interpreter and pyvenv.cfg.'
+        if (Test-IsUntrustedMountPointRefusal ([string]$result.Output)) {
+            $detail = 'Operating-system policy refused the managed interpreter (os error 448); prepare it from a supported logon context.'
+        } elseif ([string]$result.Output -match '(?i)no (?:managed )?(?:python|interpreter)|not found.*managed|requested Python unavailable') {
+            $detail = "Managed Python $PythonVersion is unavailable; run explicit prerequisite setup."
+        } elseif ([string]$result.Output -match '(?i)download|connect|certificate|network|request failed') {
+            $detail = 'Managed Python acquisition failed; check download connectivity and certificate trust.'
+        } elseif ([string]$result.Output -match '(?i)permission denied|access is denied|os error 5\b') {
+            $detail = 'Operating-system access policy refused environment creation; inspect the managed store and candidate permissions.'
+        }
+        Write-Warn "Managed venv construction failed (exit $($result.ExitCode)): $detail"
+    }
+    return $created
 }
 
 function Test-IsUntrustedMountPointRefusal {

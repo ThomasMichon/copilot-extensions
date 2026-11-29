@@ -71,12 +71,13 @@ PACKAGES = (
     "agent-single-instance-lease",
     "agent-remote-login-shell",
     "agent-update-driver",
+    "agent-process-telemetry",
     "agent-codespaces",
 )
 REAL_ADMISSION_CASES = (
     *((package, "ok") for package in PACKAGES),
     (PACKAGES[0], "sre"),
-    (PACKAGES[-2], "sre"),
+    ("agent-update-driver", "sre"),
     (PACKAGES[0], "fatal"),
     (PACKAGES[-1], "fatal"),
 )
@@ -90,6 +91,7 @@ VARIABLES = (
     "SINGLE_INSTANCE_LEASE_DIR",
     "REMOTE_LOGIN_SHELL_DIR",
     "UPDATE_DRIVER_DIR",
+    "PROCESS_TELEMETRY_DIR",
     "PLUGIN_DIR",
 )
 PS_VARIABLES = (
@@ -102,6 +104,7 @@ PS_VARIABLES = (
     "SingleInstanceLeaseDir",
     "RemoteLoginShellDir",
     "UpdateDriverDir",
+    "ProcessTelemetryDir",
     "PluginDir",
 )
 pytestmark = [pytest.mark.timeout(installer_functional_timeout(60)), pytest.mark.installer_only]
@@ -564,7 +567,7 @@ if (-not (Deploy-Venv)) {{ exit 1 }}
 
 @pytest.mark.parametrize("ext", ["sh", "ps1"])
 @pytest.mark.parametrize("mode", ["sre", "missing-cfg", "corrupt", "fallback", "fatal"])
-def test_codespaces_deploy_venv_uses_shared_retry_and_fallback(tmp_path: Path, ext: str, mode: str) -> None:
+def test_codespaces_deploy_venv_retries_without_unmanaged_fallback(tmp_path: Path, ext: str, mode: str) -> None:
     if ext == "ps1" and PWSH is None:
         pytest.skip("pwsh unavailable")
     if ext == "sh" and os.name == "nt":
@@ -578,6 +581,8 @@ def test_codespaces_deploy_venv_uses_shared_retry_and_fallback(tmp_path: Path, e
     if ext == "sh":
         script = (
             _prelude(ext)
+            + f'. "{PLUGIN / "scripts" / "installer-bootstrap.sh"}"\n'
+            + _function(ext, "_create_application_venv")
             + _function(ext, "_versioned_slot_clean")
             + _function(ext, "deploy_venv")
             + f"""
@@ -606,6 +611,8 @@ _runtime_construction_finish || construction_rc=$?
         python_relative = "Scripts/python.exe" if os.name == "nt" else "bin/python"
         script = (
             _prelude(ext)
+            + f". '{PLUGIN / 'scripts' / 'installer-bootstrap.ps1'}'\n"
+            + _function(ext, "New-CodespacesApplicationVenv")
             + _function(ext, "Test-PythonVenv")
             + _function(ext, "Deploy-Venv")
             + f"""
@@ -623,12 +630,11 @@ if ($ErrorActionPreference -ne 'Stop') {{ throw 'preference leaked' }}
     log = tmp_path / "uv.jsonl"
     assert log.exists(), result.stdout + result.stderr
     calls = [json.loads(line) for line in log.read_text().splitlines()]
-    assert bool(result.returncode) == (mode == "fatal"), result.stdout + result.stderr
-    assert calls[0] == ["venv", str(slot), "--python", "3.11", "--allow-existing"]
-    assert len(calls) == (2 if mode in ("fatal", "fallback") else 3)
-    if mode in ("fallback", "fatal"):
-        assert calls[-1] == ["venv", str(slot), "--allow-existing"]
-    elif ext == "ps1":
+    assert bool(result.returncode) == (mode in ("fatal", "fallback")), result.stdout + result.stderr
+    expected = ["venv", str(slot), "--python", "3.11", "--managed-python", "--allow-existing"]
+    assert all(call == expected for call in calls)
+    assert len(calls) == (1 if mode in ("fatal", "fallback") else 3)
+    if mode not in ("fallback", "fatal") and ext == "ps1":
         assert "retrying" in result.stderr
     if ext == "sh":
         assert not slot.exists()

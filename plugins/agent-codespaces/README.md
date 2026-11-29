@@ -1195,6 +1195,15 @@ any repo, so it is never committed.
 
 ## Development
 
+The focused `libs/payload-invocation/tests/test_codespaces_installer_construction.py`
+packet exercises raw/materialized default and development construction with a
+managed 3.10.20 helper independent of the 3.11.18 application. It retains reuse,
+missing-application refusal, poisoned ambient selectors and caller-environment
+restoration. POSIX feed controls compare discovery and actual installation
+configuration for caller/payload defaults and relative/absolute configuration.
+The existing shell-specific native jobs require applicable cases without skips;
+these isolated fixtures are not full-install or installed-host acceptance.
+
 ```bash
 cd plugins\agent-codespaces
 uv venv .venv
