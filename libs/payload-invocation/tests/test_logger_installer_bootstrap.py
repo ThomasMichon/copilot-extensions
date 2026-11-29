@@ -43,6 +43,15 @@ def test_logger_installer_seed(
     if os.name == "nt" and mode in ("cold-source-install", "plain-stamp", "smoke"):
         # The independent governance SDK has its own existing setup binding.
         seed.env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(seed.python)
+    if shell == "bash" and mode == "plain-stamp":
+        # This version-reader fixture has no contender; locking has its own owner.
+        lock = seed.tools / "flock"
+        lock.unlink(missing_ok=True)
+        lock.write_text(
+            '#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -n ] && [ "$2" = 8 ]\n',
+            encoding="utf-8",
+        )
+        lock.chmod(0o700)
     if mode == "missing-request":
         (seed.support / "installer-instance-python-version.txt").unlink()
     if mode == "unprepared":
