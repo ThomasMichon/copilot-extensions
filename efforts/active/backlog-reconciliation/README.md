@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [controlled report-origin and Resume comparison](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
+qualifies #7378/#7872's actual original reporting steps and creation-only
+bot revision, with all later receiver/discussion edits by current members.
+Whole current receiving retains 66 publisher and forty source-reuse technical
+cases independently OPEN. New #10841 research distinguishes its failed
+four-consumer Resume packet and missing evidence from #10843's narrower
+preparation repair; the actual initiating cause and native qualification remain
+unproved. Three research pairs change, with no tracker effect, final unit,
+new census, product/native operation or source/custody waiver.
+
 The [policy-compatible coverage and retained-consumer comparison](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
 reads three whole current contracts, eight discussions and three qualified
 source descriptions while reusing two unchanged complete studies.
