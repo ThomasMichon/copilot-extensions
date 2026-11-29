@@ -489,6 +489,35 @@ function Get-BootstrapPython {
     return $script:PullRequestsInstallerSelection.Python
 }
 
+function New-PullRequestsApplicationVenv {
+    $support = Get-PullRequestsInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
 function Get-SourceRuntimeIdentity {
     param([string]$Payload = $PluginDir, [string]$ExpectedVersion = '')
     $py = Get-BootstrapPython
@@ -947,7 +976,7 @@ try {
 
     if (-not $slotAlreadyComplete) {
         if ($Force -or -not (Test-Path $VenvPython) -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-            if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
+            if (-not (New-PullRequestsApplicationVenv)) {
                 Write-Fail "Venv creation failed -- $VenvPython not found"
                 exit 1
             }
