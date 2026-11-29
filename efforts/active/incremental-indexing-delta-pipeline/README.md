@@ -378,9 +378,9 @@ source-owner coordination rather than one large rewrite.
 
 ## Journal
 
-- [2026-11-28 external provider boundaries](journal/2026/11.28%20external-provider-boundaries.md):
-  reviewed hint bridge, optional work observations and retained source,
-  consumer and live-adoption gates.
+- [2026-11-28/29 external provider boundaries](journal/2026/11.28%20external-provider-boundaries.md):
+  reviewed hint bridge, optional work observations, fresh-worker bootstrap and
+  retained source, consumer and live-adoption gates.
 
 ### 2026-11-25 - Compatibility and retained-regression acceptance
 
