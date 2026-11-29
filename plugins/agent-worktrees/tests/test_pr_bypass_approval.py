@@ -116,6 +116,21 @@ def test_a_stale_older_approval_does_not_mask_the_bypass_approval() -> None:
     assert plain["occupancy"] == "needs-review"
 
 
+@pytest.mark.parametrize("checks", ["pending", "failure"])
+def test_an_earlier_approval_and_unfinished_ci_never_skip_the_assessment(checks: str) -> None:
+    stale: dict[str, Any] = {"verdict": "APPROVED", "approval_stale": True,
+                             "approval_stale_authorized": False, "eligible": True,
+                             "ready_for_direct_merge": True, "clear_to_merge": True,
+                             "review_assessment_required": False}
+    commented = apply_bypass_approval(_payload(checks, **stale), BYPASS_APPROVAL_LABEL,
+                                      "COMMENTED")["merge"]
+    assert commented["occupancy"] == "needs-review-assessment"
+    assert commented["review_assessment_required"] and not commented["clear_to_merge"]
+    approved = apply_bypass_approval(_payload(checks, **stale), BYPASS_APPROVAL_LABEL,
+                                     "APPROVED")["merge"]
+    assert approved["occupancy"] not in ("needs-merge", "needs-consent")
+
+
 @pytest.mark.parametrize("merge, expected", [
     ({"ready_for_direct_merge": True}, "NEXT -> agent-worktrees pr-merge owner/repo 7 --now"),
     ({"review_assessment_required": True}, "agent-worktrees pr bar owner/repo 7), then "

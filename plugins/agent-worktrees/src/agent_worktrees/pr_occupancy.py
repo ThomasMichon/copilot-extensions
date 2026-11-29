@@ -79,8 +79,13 @@ def occupancy_from_readiness(readiness: dict[str, Any]) -> dict[str, Any]:
         and not readiness.get("approval_stale_authorized")
         and readiness.get("verdict") != "APPROVED"
         # A current-head approval via the verified review bypass supersedes a
-        # stale older approval; the historical flag itself is preserved.
-        and not readiness.get("approved_via_review_bypass")
+        # stale older approval once it names a concrete next step (direct merge
+        # or findings assessment); the historical flag itself is preserved.
+        and not (
+            readiness.get("approved_via_review_bypass")
+            and (readiness.get("ready_for_direct_merge")
+                 or readiness.get("review_assessment_required"))
+        )
     ):
         out["occupancy"] = "needs-review"
         return out

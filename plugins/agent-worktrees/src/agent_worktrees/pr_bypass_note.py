@@ -145,25 +145,21 @@ def apply_bypass_approval(
     merge["approved_via_review_bypass"] = True
     merge["approval_basis"] = approval
     native_ok = merge.get("required_gates_satisfied", True) is not False
-    # Never inherit readiness from the incoming payload: CI must be re-proven here.
-    merge.update(eligible=False, ready_for_direct_merge=False, clear_to_merge=False)
-    if (
+    # Never inherit readiness from the incoming payload: CI must be re-proven here,
+    # and a COMMENTED review needs its findings assessed whatever CI's state.
+    assess = review_state != "APPROVED"
+    merge.update(eligible=False, ready_for_direct_merge=False, clear_to_merge=False,
+                 review_assessment_required=assess)
+    if assess:
+        merge["reason"] = f"{approval}; assess Copilot's commented findings before direct merge"
+    elif (
         payload.get("checks_state") == "success"
         and payload.get("checks_complete") is not False
         and merge.get("mergeable") is True
         and native_ok
     ):
-        if review_state == "APPROVED":
-            merge.update(
-                eligible=True, ready_for_direct_merge=True, clear_to_merge=True,
-                review_assessment_required=False, reason=approval,
-            )
-        else:
-            merge.update(
-                eligible=False, ready_for_direct_merge=False, clear_to_merge=False,
-                review_assessment_required=True,
-                reason=f"{approval}; assess Copilot's commented findings before direct merge",
-            )
+        merge.update(eligible=True, ready_for_direct_merge=True, clear_to_merge=True,
+                     reason=approval)
     from .pr_occupancy import occupancy_from_readiness
 
     payload["merge"] = occupancy_from_readiness(merge)

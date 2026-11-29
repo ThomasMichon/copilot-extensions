@@ -1823,13 +1823,13 @@ def _live_pr_state(
 
         review_state = bypass_review_state(flow, snap, self_merge_note)
         if review_state and not st.conflict and st.verdict != "CHANGES_REQUESTED":
-            live["approved_via_review_bypass"] = True
-            live["approval_basis"] = BYPASS_APPROVAL_LABEL
+            live.update(approved_via_review_bypass=True, approval_basis=BYPASS_APPROVAL_LABEL)
             live["review_assessment_required"] = review_state != "APPROVED"  # COMMENTED: assess
-            if snap.mergeable is True and snap.checks_state == "success" \
+            if live["review_assessment_required"]:
+                live["occupancy"] = "needs-review-assessment"
+            elif snap.mergeable is True and snap.checks_state == "success" \
                     and snap.checks_complete is not False:
-                live["occupancy"] = ("needs-review-assessment"
-                                     if live["review_assessment_required"] else "needs-merge")
+                live["occupancy"] = "needs-merge"
     if snap.observation is not None:
         live["observation"] = snap.observation.to_dict()
     return {"live": live}
