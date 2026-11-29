@@ -242,6 +242,13 @@ async def _resume(
                 and session.client is not None and session.client.is_running
                 and already_live
             ):
+                from .managed_stop_state import prompt_fenced
+
+                if prompt_fenced(manager, session.session_id):
+                    return await _load_acp(
+                        manager, db, store, session, worktree_id, native, delivery, head,
+                        attached=True,
+                    )
                 if expected_native is not None:
                     await head()
                 store.release_workspace_gate(worktree_id, delivery)
@@ -424,25 +431,60 @@ def _claim_gate(
 async def _load_acp(
     manager: Any, db: Any, store: AcquisitionStore, session: Any,
     worktree_id: str, native: str, delivery: str,
-    head: Callable[[], Awaitable[dict[str, Any]]],
+    head: Callable[[], Awaitable[dict[str, Any]]], *, attached: bool = False,
 ) -> SessionInfo:
     from .routes.sessions import _session_info
     from .hosting_policy import require_session_hosting
+    from .cold_outages import recovery_admission
 
-    await require_session_hosting(manager, session, operation="native resume")
-    _claim_gate(db, store, worktree_id, delivery, "acp", session.session_id, native)
-    if not db.reserve_worktree_ownership(worktree_id, session.session_id, now=time.time()):
-        raise _refuse("live_holder", "Could not acquire native workspace ownership")
-    session = await manager.resume_session(
-        session.session_id, drain=False, allow_recreate=False, owner_native_resume=True,
-    )
-    if session.acp_session_id != native or session.status not in {SessionStatus.IDLE, SessionStatus.RUNNING}:
-        raise _refuse("native_identity_changed", "ACP resume did not preserve the exact native head")
-    actual = await head()
-    if actual["head_session"] != native:
-        raise _refuse("head_changed", "Owner no longer asserts the resumed native conversation")
+    with recovery_admission(manager, session.session_id):
+        await require_session_hosting(manager, session, operation="native resume")
+        _claim_gate(db, store, worktree_id, delivery, "acp", session.session_id, native)
+        if not db.reserve_worktree_ownership(worktree_id, session.session_id, now=time.time()):
+            raise _refuse("live_holder", "Could not acquire native workspace ownership")
+        if attached:
+            await _complete_attached_acp(manager, db, session, worktree_id, native, head)
+        else:
+            session = await manager.resume_session(
+                session.session_id, drain=False, allow_recreate=False, owner_native_resume=True,
+            )
+            if session.acp_session_id != native or session.status not in {SessionStatus.IDLE, SessionStatus.RUNNING}:
+                raise _refuse("native_identity_changed", "ACP resume did not preserve the exact native head")
+            actual = await head()
+            if actual["head_session"] != native:
+                raise _refuse("head_changed", "Owner no longer asserts the resumed native conversation")
     store.release_workspace_gate(worktree_id, delivery)
     return _session_info(session, manager)
+
+
+async def _complete_attached_acp(
+    manager: Any, db: Any, session: Any, worktree_id: str, native: str,
+    head: Callable[[], Awaitable[dict[str, Any]]],
+) -> None:
+    from .cold_outages import complete_attached_recovery
+
+    async with session._lifecycle_lock:
+        client = session.client
+        target = session.target.to_json()
+
+        def require_same_attachment() -> None:
+            row = db.get_session(session.session_id)
+            if (
+                manager.get_session(session.session_id) is not session
+                or session.client is not client or client is None or not client.is_running
+                or client.acp_session_id != native or session.acp_session_id != native
+                or session.target.worktree_id != worktree_id or session.target.to_json() != target
+                or session.status not in {SessionStatus.IDLE, SessionStatus.RUNNING}
+                or row is None or row["acp_session_id"] != native or row["target_json"] != target
+            ):
+                raise _refuse("native_identity_changed", "The attached native conversation changed during retry")
+
+        require_same_attachment()
+        actual = await head()
+        require_same_attachment()
+        if actual["head_session"] != native:
+            raise _refuse("head_changed", "Owner no longer asserts the attached native conversation")
+        complete_attached_recovery(manager, session)
 
 
 def _cli_info(
