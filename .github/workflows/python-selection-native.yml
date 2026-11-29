@@ -38,6 +38,7 @@ on:
       - libs/payload-invocation/tests/test_codespaces_ready_source.py
       - libs/payload-invocation/tests/test_codespaces_metadata_source.py
       - libs/payload-invocation/tests/test_codespaces_prepared_uninstall_source.py
+      - libs/payload-invocation/tests/test_pull_requests_prepared_uninstall_source.py
       - libs/payload-invocation/tests/test_codespaces_installer_bootstrap.py
       - libs/payload-invocation/tests/test_codespaces_installer_construction.py
       - plugins/agent-codespaces/scripts/installer-bootstrap.sh
@@ -46,6 +47,9 @@ on:
       - plugins/agent-pull-requests/scripts/installer-bootstrap.ps1
       - plugins/agent-pull-requests/scripts/install.sh
       - plugins/agent-pull-requests/scripts/install.ps1
+      - plugins/agent-pull-requests/scripts/uninstall-runtime.sh
+      - plugins/agent-pull-requests/scripts/uninstall-runtime.ps1
+      - plugins/agent-pull-requests/tests/test_prepared_uninstall.py
       - plugins/agent-codespaces/scripts/uninstall-runtime.sh
       - plugins/agent-codespaces/scripts/uninstall-runtime.ps1
       - plugins/agent-codespaces/tests/native_uninstall/test_external_uninstall_interpreter.py
@@ -2111,6 +2115,30 @@ jobs:
       - *command-native-uv
       - *command-native-interpreters
       - *installer-management-bash
+      - name: Qualify prepared Pull Requests removal and external-prefix refusal
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_pull_requests_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }} and (preserves_state_without or agent-pull-requests)"
+          --junit-dir qualification-evidence/pull-requests-uninstall
+      - name: Require every prepared removal and retained prefix control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/pull-requests-uninstall').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==22 and len({c.attrib['name'] for c in cases})==22;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='pull_requests_prepared_uninstall'];
+          assert len(reports)==14 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert {r['mode'] for r in reports}=={'remove','remove-versioned','missing-uv','missing-python',
+          'missing-provider','internal-bootstrap','foreign'};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 for r in reports);
+          print(json.dumps({'pull_requests_prepared_uninstall':reports},sort_keys=True))"
       - name: Qualify Pull Requests early managed installer bootstrap
         run: >-
           python tools/run-plugin-tests.py payload-invocation
