@@ -35,6 +35,8 @@ on:
       - libs/payload-invocation/tests/test_uv_runtime_launch.py
       - libs/payload-invocation/tests/test_mcp_ready_source.py
       - libs/payload-invocation/tests/test_mcp_installer_bootstrap.py
+      - libs/payload-invocation/tests/test_mcp_installer_construction.py
+      - libs/payload-invocation/tests/test_mcp_installer_feed.py
       - libs/payload-invocation/tests/test_vault_ready_source.py
       - libs/payload-invocation/tests/test_bridge_ready_source.py
       - libs/payload-invocation/tests/test_codespaces_ready_source.py
@@ -196,6 +198,7 @@ on:
       - plugins/agent-mcp/scripts/init.ps1
       - plugins/agent-mcp/scripts/installer-bootstrap.sh
       - plugins/agent-mcp/scripts/installer-bootstrap.ps1
+      - plugins/agent-mcp/scripts/installer_pip_index.py
       - plugins/agent-mcp/scripts/source-runtime.sh
       - plugins/agent-mcp/scripts/source-runtime.ps1
       - plugins/agent-mcp/tests/test_installer_python_selection.py
@@ -1582,6 +1585,48 @@ jobs:
           for c in ET.parse(p).iter('testcase')];
           assert len(cases)==6 and len({c.attrib['name'] for c in cases})==6;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+      - name: Qualify MCP managed application construction and driver UV selection
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_mcp_installer_construction.py --allow-explicit-tiers
+          -k "${{ env.MCP_QUALIFICATION_SHELL }} and not construction_restores_environment"
+          --junit-dir qualification-evidence/mcp-construction/application
+      - name: Qualify MCP constructor environment restoration
+        if: env.MCP_QUALIFICATION_SHELL == 'pwsh'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_mcp_installer_construction.py --allow-explicit-tiers
+          -k construction_restores_environment
+          --junit-dir qualification-evidence/mcp-construction/environment
+      - name: Qualify MCP canonical dependency-feed discovery
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_feed.py --allow-explicit-tiers
+          -k "agent-mcp and ${{ env.MCP_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/mcp-construction/feed
+      - name: Require all MCP construction and feed controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.MCP_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/mcp-construction').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          windows=os.environ['RUNNER_OS']=='Windows'; shell=os.environ['QUALIFIED_SHELL'];
+          expected=36+(2 if windows else 0)+(2 if shell=='pwsh' else 0);
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports={name:[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib.get('name')==name] for name in
+          ('mcp_application_construction','mcp_driver_uv','mcp_feed_discovery')};
+          assert len(reports['mcp_application_construction'])==6 and len(reports['mcp_feed_discovery'])==30;
+          assert len(reports['mcp_driver_uv'])==(2 if windows else 0);
+          assert all(r['network']=='disabled' and r['ambient_calls']==0
+          and all(v>0 for v in r['samples_seconds']) for name in
+          ('mcp_application_construction','mcp_feed_discovery') for r in reports[name]);
+          assert all(r['bootstrap_request']=='cpython@3.11.18' and r['application_request']=='3.11'
+          for r in reports['mcp_application_construction']);
+          assert all(r['managed_python_lookups']==0 for r in reports['mcp_driver_uv']);
+          print(json.dumps(reports,sort_keys=True))"
       - name: Qualify native macOS support admission and owned-group cleanup
         if: runner.os == 'macOS'
         run: >-

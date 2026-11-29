@@ -76,10 +76,6 @@ Pre-attach contention with another selected-generation startup takes the normal
 in-process bridge fallback after rechecking physical selection. It does not
 steal the cutover lease or replay an already-attached session.
 
-Windows setup probes optional Python-launcher versions quietly when choosing a
-signed base interpreter. Unavailable candidates are verbose diagnostics; actual
-venv creation and package-install failures retain their normal error reporting.
-
 Early standalone installer helpers use the declared managed CPython 3.11.18
 through the existing UV bootstrap, independently of the application's Python
 requirement. Explicit install/init/provision prepares missing prerequisites;
@@ -88,9 +84,18 @@ downloads or ambient/application-runtime fallback. Source validation and repeate
 receipt assertions reuse the parent's selection. The admitted Windows native
 driver and explicit closed-wheel interpreter remain independent, preferred
 inputs. Stamp snapshots retain the bootstrap request and capture providers so
-their installer does not depend on the original checkout. Application venv
-construction, its signed-base preference and legacy removal retain their
-separate existing policies.
+their installer does not depend on the original checkout.
+
+Application construction separately requests managed Python 3.11 through the
+shared constructor, preferring signed copies only from that selected managed
+interpreter. It does not probe ambient Python, the Windows launcher or winget,
+and does not fall back to an ambient venv constructor. Construction isolates
+foreign Python/UV selectors and restores the caller's environment afterward.
+Dependency-feed discovery uses the canonical reader in the dependency installer's
+actual working directory, retaining relative configuration and site-prefix
+semantics and explicit UV feed precedence. Completed-slot reuse skips construction
+and feed discovery. Explicit closed-wheel inputs and legacy removal keep their
+separate policies.
 
 The [installer-helper qualification controls](tests/README.md) cover these
 boundaries without installing or removing production runtimes.
