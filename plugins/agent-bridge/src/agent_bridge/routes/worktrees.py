@@ -29,8 +29,9 @@ from ..session_manager import (
 )
 from .worktree_binstub import resolve_local_binstub as _resolve_local_binstub
 from .worktree_entry import WorktreeEntry as _WorktreeEntry
-from .worktree_entry import parse_worktree_list as _parse_worktree_list
-from .worktree_refresh import DiscoveryReadError, ObservedRows, WorktreeRefreshOwner, inventory_window, is_option_unsupported, worktree_sources
+from .worktree_entry import observe_worktree_list as _observe_worktree_list
+from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
+from .worktree_refresh import DiscoveryReadError, WorktreeRefreshOwner, is_option_unsupported, worktree_sources
 from .worktree_refresh import is_classify_unsupported as _is_classify_unsupported
 from .worktree_probe import (
     find_worktree_entry as _find_cached_worktree_entry,  # noqa: F401 -- native resume shares this owner boundary
@@ -387,8 +388,7 @@ class WorktreeDiscoveryCache:
                         self._fresh_unsupported.add(agent_name)
                     raise DiscoveryReadError("source-refresh-unsupported")
                 raise DiscoveryReadError("source-read-failed")
-            observed, valid_until = inventory_window(raw, fresh=fresh, read_started=read_started)
-            return ObservedRows(_parse_worktree_list(raw, agent_name), observed, valid_until)
+            return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=inventory_only)
 
         # worktree-finality-and-obligations (Phase 5): --classify is included
         # so the crawl carries the canonical closure descriptor through to
@@ -434,8 +434,7 @@ class WorktreeDiscoveryCache:
                 raise DiscoveryReadError("source-refresh-unsupported")
             raise DiscoveryReadError("source-read-failed")
 
-        observed, valid_until = inventory_window(raw, fresh=fresh, read_started=read_started)
-        return ObservedRows(_parse_worktree_list(raw, agent_name), observed, valid_until)
+        return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=inventory_only)
 
     async def _loop(self, resolver: AgentResolver) -> None:
         first_pass = True

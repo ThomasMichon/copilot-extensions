@@ -34,6 +34,85 @@ def package(monkeypatch: pytest.MonkeyPatch, name: str) -> ModuleType:
     return module
 
 
+@pytest.mark.parametrize("degraded", ["stale", "unavailable"])
+def test_passive_workspace_identity_is_retained_without_refresh_credit(
+    monkeypatch: pytest.MonkeyPatch, degraded: str,
+) -> None:
+    helper = load(monkeypatch, "_passive_workspace", BRIDGE + "routes/worktree_refresh.py")
+    document: dict[str, Any] = {
+        "contract_version": 1,
+        "projection": {
+            "quality": "current", "observed_at": time.time() - 120,
+            "freshness": {"bound_s": 90, "refreshed_age_s": 120},
+        },
+        "worktrees": [{"id": "workspace", "last_session_id": "native"}],
+    }
+    if degraded == "unavailable":
+        document["availability"] = {"status": "stale", "reason": "cleanup pending"}
+    observed, expiry, diagnostic = helper.passive_inventory_window(json.dumps(document))
+    assert observed is expiry is None
+    assert diagnostic == ("source-stale" if degraded == "stale" else "source-degraded")
+    owner = helper.WorktreeRefreshOwner()
+    owner.bind(("fixture",), ["passive"], available=True)
+    rows = helper.ObservedRows(document["worktrees"], observed, expiry, diagnostic=diagnostic)
+    retained = owner.update_results(owner.epoch, {}, ["passive"], [rows])
+    assert retained["passive"][0]["last_session_id"] == "native"
+    evidence = owner.metadata()["sources"]["passive"]
+    assert evidence["generation"] == 0
+    assert evidence["freshness"] != "fresh" and evidence["completeness"] == "incomplete"
+    later = helper.ObservedRows(
+        [{"id": "later-workspace", "last_session_id": "later-native"}],
+        None, diagnostic=diagnostic,
+    )
+    retained = owner.update_results(owner.epoch, retained, ["passive"], [later])
+    assert retained["passive"][0]["last_session_id"] == "later-native"
+    assert owner.metadata()["sources"]["passive"]["generation"] == 0
+    owner.published(owner.epoch, {"passive": None})
+    current = {"passive": [{"id": "newer-workspace"}]}
+    assert owner.update_results(owner.epoch, current, ["passive"], [rows]) == current
+
+
+@pytest.mark.parametrize("invalid", [
+    {"contract_version": 2, "worktrees": [{"id": "workspace"}]},
+    {"contract_version": 1, "worktrees": [{"path": "no-identity"}]},
+])
+def test_passive_degradation_never_makes_invalid_owner_rows_compatible(
+    monkeypatch: pytest.MonkeyPatch, invalid: dict[str, Any],
+) -> None:
+    helper = load(monkeypatch, "_invalid_passive_workspace", BRIDGE + "routes/worktree_refresh.py")
+    with pytest.raises(ValueError):
+        helper.passive_inventory_window(json.dumps({
+            **invalid, "availability": {"status": "stale", "reason": "cleanup pending"},
+        }))
+
+
+@pytest.mark.parametrize("conflict", ["none", "machine", "cwd", "session_id"])
+def test_native_workspace_assignment_supplies_scope_without_guessing_an_execution_host(
+    monkeypatch: pytest.MonkeyPatch, conflict: str,
+) -> None:
+    helper = load(monkeypatch, "_native_workspace_inventory", BRIDGE + "bridge_inventory.py")
+    workspace = {
+        "kind": "worktree", "handle": "workspace", "project": "example",
+        "worktree": {
+            "id": "workspace", "path": "/work/example", "machine": "fixture",
+            "last_session_id": "native", "session_count": 1,
+        },
+    }
+    registration = {"session_id": "native", "cwd": "/work/example"}
+    if conflict != "none":
+        registration[conflict] = "different"
+    report = helper.project_bridges(
+        [workspace, {"kind": "live", "handle": registration["session_id"], "registration": registration}],
+        {"worktrees": {"completeness": "incomplete", "freshness": "stale"}},
+        project="example",
+    )
+    selected = helper.select_bridge(report, "workspace")
+    assert selected["bridge"]["registered_session_id"] == ("native" if conflict == "none" else None)
+    assert selected["bridge"]["machine"] == "fixture"
+    assert selected["complete"] is False
+    assert "machine" not in registration if conflict != "machine" else registration["machine"] == "different"
+
+
 def exact_resume_client(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, type[Any]]:
     package(monkeypatch, "_exact_resume")
     load(monkeypatch, "_exact_resume.client_read_budget", BRIDGE + "client_read_budget.py")

@@ -29,10 +29,12 @@ class ObservedRows(list[_Row]):
 
     def __init__(
         self, rows: list[_Row], observed: float | None, valid_until: float | None = None,
+        *, diagnostic: str | None = None,
     ) -> None:
         super().__init__(rows)
         self.observed = observed
         self.valid_until = valid_until
+        self.diagnostic = diagnostic
 
 
 class DiscoveryReadError(ValueError):
@@ -134,6 +136,30 @@ def inventory_window(
     ):
         raise DiscoveryReadError("source-malformed")
     return observed, valid_until
+
+
+def passive_inventory_window(
+    raw: str, *, read_started: float | None = None,
+) -> tuple[float | None, float | None, str | None]:
+    """Retain compatible row identities without certifying degraded observations."""
+    document = json.loads(raw)
+    if isinstance(document, dict):
+        if (
+            type(document.get("version", 1)) is not int or document.get("version", 1) != 1
+            or type(document.get("contract_version", 1)) is not int
+            or document.get("contract_version", 1) != 1
+        ):
+            raise DiscoveryReadError("source-incompatible")
+        inventory_window(json.dumps(document.get("worktrees")))
+    else:
+        inventory_window(raw)
+    try:
+        observed, valid_until = inventory_window(raw, read_started=read_started)
+    except DiscoveryReadError as error:
+        if str(error) not in {"source-stale", "source-degraded", "source-incomplete"}:
+            raise
+        return None, None, str(error)
+    return observed, valid_until, None
 
 
 @dataclass
@@ -383,6 +409,12 @@ class WorktreeRefreshOwner:
                 errors[name] = (
                     str(result) if isinstance(result, DiscoveryReadError) else "source-read-failed"
                 )
+                continue
+            diagnostic = getattr(result, "diagnostic", None)
+            if diagnostic is not None:
+                errors[name] = diagnostic
+                if self.sources[name].updated is None and result:
+                    updated[name] = result
                 continue
             updated[name] = result
             errors[name] = None
