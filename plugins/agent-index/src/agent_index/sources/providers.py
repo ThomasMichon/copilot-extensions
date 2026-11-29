@@ -95,7 +95,8 @@ Not yet implemented (tracked as follow-up, not a silent gap): mid-call
 cancellation of a running provider subprocess (``cancel_check``
 is honored before and after a call, not while one is in flight -- a
 runaway provider is still bounded by the per-call timeout), and periodic
-re-scanning on demand (this module's discovery runs once, at server startup).
+re-scanning on demand (discovery runs at server startup and once per admitted
+default indexing worker, not during individual connector operations).
 """
 
 from __future__ import annotations

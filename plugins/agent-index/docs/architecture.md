@@ -79,6 +79,16 @@ escapes requests and shutdown without permitting a replacement lookup or worker.
 
 ## Incremental connector and reuse contracts
 
+External `providers.d` manifests are discovered independently at retrieval-server
+startup and in each admitted default indexing worker, under its existing writer
+boundary before connector resolution. Server registrations are process-local;
+a fresh worker does not inherit them. Discovery remains additive and logs skipped
+or colliding entries without replacing registered factories. Explicit consumer
+indexers, point executors and terminal no-ops do not run this bootstrap.
+An unavailable non-built-in source retains the ordinary source/task failure
+status and cannot authorize deletion. Legacy source names do not express an
+external-only selection or override the existing collision winner.
+
 The shared engine exposes additive, round-local
 [work counts](work-counts.md) for measured acquisition, chunk/checkpoint,
 embedding, primary row-upsert and maintenance work. Unmeasured provider work
