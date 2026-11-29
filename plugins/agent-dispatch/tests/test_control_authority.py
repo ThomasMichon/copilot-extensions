@@ -444,6 +444,8 @@ def test_cleanup_never_signals_a_process_that_reused_the_fetch_pid(
     authority = ControlAuthority(command=_SLOW_COMMAND)
     assert authority.current() is None
     child = _wait_for_child(authority)
+    # The child is registered before its start-identity probe completes.
+    assert _wait_for(lambda: authority._child_token is not None, timeout=10.0)
     birth = authority._child_token
     assert birth is not None and birth == companion.process_start_token(child.pid)
     signals: list[tuple[Any, ...]] = []
