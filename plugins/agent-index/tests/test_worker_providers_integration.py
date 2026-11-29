@@ -286,3 +286,44 @@ def test_typed_hint_selection_requires_the_same_manifest_factory(
     with pytest.raises(ValueError, match="External provider required"):
         prepare_hint_connector("forge", False, claim(), configured, _connector_kwargs)
     assert receiver.calls() == calls
+
+
+def test_project_provider_does_not_inherit_checkout_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index import config as runtime
+    from agent_index.indexing.engine import SourceSpec, configured_source_specs, source_scope_hash
+
+    receiver, tasks = _fixture(tmp_path, monkeypatch, "provider")
+    project = tmp_path / "project"
+    declaration = project / ".agent-index" / "config.yaml"
+    declaration.parent.mkdir(parents=True)
+    declaration.write_text(
+        json.dumps({"corpus": {"sources": [
+            {"name": SOURCE, "type": "provider"}, {"name": "git:local", "type": "git"},
+        ]}}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("AGENT_INDEX_SOURCE_MODE")
+    monkeypatch.delenv("AGENT_INDEX_CONFIG_DATA_B64")
+    monkeypatch.setenv("AGENT_INDEX_REPO", str(project))
+    monkeypatch.setenv("AGENT_INDEX_EFFECTIVE_CONFIG", str(declaration))
+    monkeypatch.setenv("AGENT_INDEX_CONFIG", str(tmp_path / "absent-machine.yaml"))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "worktrees"))
+    contributed = runtime.read_corpus_sources()
+    assert contributed[0]["_repo_path"] == str(project)
+    projected = {spec.name: spec for spec in configured_source_specs()}
+    assert projected[SOURCE].repo_path is None
+    assert source_scope_hash(projected["git:local"]) == source_scope_hash(
+        SourceSpec(name="git:local", type="git", repo_path=str(project)),
+    )
+
+    result, task_id = _run(tasks, tmp_path)
+    assert result.returncode == 0, result.stderr
+    task = tasks.get_task(task_id)
+    assert task is not None and task.status == TaskStatus.COMPLETE
+    config = IndexConfig()
+    document = initialize_source_store(config).get_document(SOURCE, "provided.py")
+    assert document is not None and document.content == CONTENT.rstrip()
+    assert IndexState.load(config.state_file).sources[SOURCE].last_commit == "metadata-tip"
+    assert receiver.calls()

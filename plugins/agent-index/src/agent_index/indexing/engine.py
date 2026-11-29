@@ -170,7 +170,7 @@ def configured_source_specs() -> list[SourceSpec]:
                 repo=entry.get("repo"),
                 auth_account=(auth or {}).get("account") if isinstance(auth, dict) else None,
                 trust_domain=entry.get("trust_domain"),
-                repo_path=entry.get("_repo_path"),
+                repo_path=provider_sources.configured_repo_path(entry),
                 ref=entry.get("ref"),
                 auth_gateway=(auth or {}).get("gateway") if isinstance(auth, dict) else None,
                 remote_url=entry.get("remote"),

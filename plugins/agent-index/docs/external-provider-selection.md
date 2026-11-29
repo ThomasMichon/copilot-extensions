@@ -27,6 +27,10 @@ Provider executable and credential configuration stay in the provider's
 existing manifest/CLI contract. Core source fields such as `repo_path`, `ref`,
 `auth_account`, Gateway/relay selection, `trust_domain` and `remote_url` cannot
 be silently applied or discarded for an external-only source.
+Project grafting's internal `_repo_path` checkout hint is contributor metadata,
+not an explicit provider path requirement; provider projection omits that hint.
+Explicit configured path/auth fields and direct `SourceSpec` requirements
+remain invalid. Git source projection retains its existing checkout identity.
 
 Ordinary source declarations retain exact/longest-prefix dispatch and their
 serialized source/account hashes. Unrelated malformed or colliding manifests

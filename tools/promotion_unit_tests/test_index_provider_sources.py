@@ -149,6 +149,32 @@ def test_provider_scope_cannot_silently_discard_builtin_requirements(
     assert api.events == []
 
 
+def test_project_checkout_hint_is_metadata_not_a_provider_path_requirement(
+    api: SimpleNamespace,
+) -> None:
+    contributed = {
+        "name": "example:documents",
+        "type": "provider",
+        "_repo_path": "contributing-checkout",
+        "_contributed_by": "example-project",
+    }
+    assert api.contract.configured_repo_path(contributed) is None
+    for field in ("repo", "path", "repo_path", "ref", "auth", "trust_domain", "remote"):
+        with pytest.raises(ValueError, match="built-in path/auth"):
+            api.contract.configured_repo_path({**contributed, field: "selected"})
+    assert (
+        api.contract.configured_repo_path(
+            {
+                **contributed,
+                "name": "git:local",
+                "type": "git",
+            }
+        )
+        == "contributing-checkout"
+    )
+    assert api.events == []
+
+
 def test_actual_callable_support_cannot_come_from_another_selection(
     api: SimpleNamespace,
 ) -> None:

@@ -2,13 +2,36 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from agent_index.indexing.engine import SourceSpec
 
 CONTRACT_ID = "external-provider-source-v1"
+
+
+def configured_repo_path(entry: Mapping[str, Any]) -> Any:
+    """Keep contributing-checkout metadata out of explicit provider requirements."""
+    if entry.get("type") == "provider":
+        if any(
+            field in entry
+            for field in (
+                "repo",
+                "path",
+                "repo_path",
+                "ref",
+                "auth",
+                "trust_domain",
+                "remote",
+            )
+        ):
+            raise ValueError(
+                f"External provider source {entry.get('name')!r} cannot select "
+                "built-in path/auth fields"
+            )
+        return None
+    return entry.get("_repo_path")
 
 
 def execution_versions(selected: object) -> list[int]:
