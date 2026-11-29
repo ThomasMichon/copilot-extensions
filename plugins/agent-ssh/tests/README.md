@@ -47,3 +47,25 @@ on Ubuntu and macOS, with 22 retained handoff/routing controls additionally on
 Linux, without skips. Actual driver submission remains Linux/Bash-qualified;
 macOS retains its existing refusal. These are isolated source controls, not
 SSH connectivity, installed rollout or complete hook-latency qualification.
+
+## Prepared-only removal
+
+`tests/test_ssh_prepared_uninstall_source.py` in payload-invocation exposes the
+shared native removal fixture without importing SSH application dependencies.
+Run its raw, materialized and retained-prefix partitions separately:
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers -k "bash and never_uses_ambient_python and raw"
+tools/run-tests payload-invocation --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers -k "bash and never_uses_ambient_python and materialized"
+tools/run-tests payload-invocation --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers -k "bash and agent-ssh"
+```
+
+Use the native Windows host name instead of `bash` on Windows. The existing
+native workflow requires all 30 cases per shell without skips: actual removal
+from both legacy/versioned layouts, preview, missing UV/Python/provider,
+an internal bootstrap, foreign ownership, active keepers, reconnect
+configuration, harmless static SSH configuration and retained executable/
+prefix/base-prefix exclusion. Real offline UV and prepared CPython 3.11.18
+are required; poisoned ambient interpreters must never execute. Only private
+fixture runtimes are removed; durable state and SSH configuration remain
+unchanged. This is not installed-host removal or continuity qualification.

@@ -248,8 +248,7 @@ def _selector_harness(
 ) -> list[str]:
     host = _host(shell)
     scripts = payload / "scripts"
-    if payload.name == "agent-pull-requests":
-        _bind_uninstall_selection(payload, shell, prepared_candidate)
+    _bind_uninstall_selection(payload, shell, prepared_candidate)
 
     def q(value: Path | str) -> str:
         return _quote(value, shell)
@@ -393,8 +392,7 @@ def test_real_native_installer_removes_internal_runtime_using_external_python(
 ) -> None:
     _host(shell)
     payload, root, internal, durable = _case(tmp_path, plugin, layout)
-    if plugin == "agent-pull-requests":
-        _isolate_uninstall_consumers(payload)
+    _isolate_uninstall_consumers(payload)
     paths = [_path_bin(tmp_path / "path", None), Path(str(getattr(sys, "_base_executable"))).parent]
     control = _run(
         _selector_harness(
@@ -462,8 +460,7 @@ def test_real_selector_enforces_executable_and_prefix_closure(
     result = _run(command, root.parent, paths, tmp_path)
     if negative:
         assert result.returncode != 0, result.stdout + result.stderr
-        expected = "prepared uv-managed" if plugin == "agent-pull-requests" else "existing external Python"
-        assert expected in result.stdout + result.stderr
+        assert "prepared uv-managed" in result.stdout + result.stderr
         assert _python(internal).is_file()
     else:
         assert result.returncode == 0, result.stdout + result.stderr
@@ -558,8 +555,7 @@ def test_external_venv_with_internal_base_prefix_is_refused(
         tmp_path,
     )
     assert result.returncode != 0
-    expected = "prepared uv-managed" if plugin == "agent-pull-requests" else "existing external Python"
-    assert expected in result.stdout + result.stderr
+    assert "prepared uv-managed" in result.stdout + result.stderr
     assert copied_base.is_file()
     _retained(root, durable)
 
@@ -599,6 +595,14 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
                 dest_root=payload.parents[1],
             )
             assert changes and not any(line.startswith("SKIP") for line in changes), changes
+        if payload.name == "agent-ssh":
+            invocation_owner = runpy.run_path(str(SOURCE / "tools/materialize_payload_invocation.py"))
+            assert invocation_owner["materialize"](
+                payload, canonical_root=SOURCE,
+                source_consumer=SOURCE / "plugins" / payload.name,
+            )
+            for name in ("bootstrap-capture.ps1", "bootstrap-capture.exe"):
+                assert (payload / "scripts/_bootstrap_python" / name).is_file()
     finally:
         sys.path[:] = previous
     scripts = payload / "scripts"
@@ -681,6 +685,28 @@ def test_codespaces_prepared_uninstall_preserves_state_and_never_uses_ambient_py
     )
 
 
+@pytest.mark.parametrize("shell", HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize(
+    "mode",
+    ("remove", "remove-versioned", "preview", "missing-uv", "missing-python",
+     "missing-provider", "internal-bootstrap", "foreign", "transport", "reconnect",
+     "static-ssh"),
+)
+def test_ssh_prepared_uninstall_preserves_state_and_never_uses_ambient_python(
+    tmp_path: Path,
+    shell: str,
+    materialized: bool,
+    mode: str,
+    prepared_uninstall_python: tuple[Path, Path, Path],
+    record_property: Callable[[str, object], None],
+) -> None:
+    prepared_uninstall_case(
+        tmp_path, shell, materialized, mode, prepared_uninstall_python, record_property,
+        plugin="agent-ssh",
+    )
+
+
 def prepared_uninstall_case(
     tmp_path: Path,
     shell: str,
@@ -707,8 +733,16 @@ def prepared_uninstall_case(
         data["source"]["plugin"] = "foreign-plugin"
         marker.write_text(json.dumps(data), encoding="utf-8")
     elif mode == "transport":
-        (root / "sockets").mkdir()
-        (root / "sockets/reconnect").write_bytes(b"retained transport")
+        transport = root / ("forward-keepers" if plugin == "agent-ssh" else "sockets")
+        transport.mkdir()
+        (transport / "reconnect").write_bytes(b"retained transport")
+    elif mode in ("reconnect", "static-ssh"):
+        ssh = root.parent / ".ssh"
+        ssh.mkdir()
+        (ssh / "config").write_text(
+            "Host fixture\n  ProxyCommand agent-ssh connect fixture\n" if mode == "reconnect"
+            else "Host fixture\n  HostName example.com\n", encoding="utf-8",
+        )
     elif mode == "owner" and shell == "bash":
         unit = root.parent / ".config/systemd/user/agent-codespaces-owner.service"
         unit.parent.mkdir(parents=True)
@@ -782,7 +816,7 @@ def prepared_uninstall_case(
         )
     except subprocess.TimeoutExpired as error:
         pytest.fail(str(error.stderr))
-    success = mode in ("remove", "remove-versioned", "no-flock", "preview")
+    success = mode in ("remove", "remove-versioned", "no-flock", "preview", "static-ssh")
     detail = result.stdout + result.stderr
     assert (result.returncode == 0) == success, detail
     assert not (tmp_path / "ambient-ran").exists(), detail
@@ -796,17 +830,25 @@ def prepared_uninstall_case(
             0 if mode in ("missing-uv", "missing-provider") else 2
         )
         assert len(calls) == expected_calls, calls
-    if mode in ("remove", "remove-versioned", "no-flock"):
+    if mode in ("remove", "remove-versioned", "no-flock", "static-ssh"):
         assert not internal.exists(), detail
     else:
         assert before == {
             str(path.relative_to(root)): None if path.is_dir() else path.read_bytes()
             for path in root.rglob("*")
         }, detail
-    if mode in ("foreign", "transport", "owner"):
-        assert {"foreign": "foreign", "transport": "transport", "owner": "connection owner"}[
-            mode
-        ] in detail.lower(), detail
+    if mode in ("foreign", "transport", "owner", "reconnect"):
+        assert {
+            "foreign": "foreign",
+            "transport": "keeper custody" if plugin == "agent-ssh" else "transport",
+            "owner": "connection owner",
+            "reconnect": "reconnect closure",
+        }[mode] in detail.lower(), detail
+    if mode in ("reconnect", "static-ssh"):
+        assert (root.parent / ".ssh/config").read_text(encoding="utf-8") == (
+            "Host fixture\n  ProxyCommand agent-ssh connect fixture\n" if mode == "reconnect"
+            else "Host fixture\n  HostName example.com\n"
+        )
     _retained(root, durable)
     record_property(plugin.removeprefix("agent-").replace("-", "_") + "_prepared_uninstall", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,

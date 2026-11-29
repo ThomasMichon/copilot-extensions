@@ -53,6 +53,12 @@ only explicitly named runtime code and selectors, retaining configuration,
 authentication, forward keepers, host/workspace settings, warning state, unknown
 entries, transaction locks and `.install-stage` coordination. It requires a
 matching deployment owner and an installer-engine with entry-list removal.
+Removal and preview select the existing exact UV-managed installer interpreter
+through bounded capture, independently of the application runtime. Missing UV,
+prepared Python or bootstrap support refuses without downloading, acquiring
+dependencies or using ambient Python/launcher registrations. Executable,
+prefix, base-prefix and base-executable paths must remain outside the removal
+root, including resolved links.
 Linked roots and configured SSH reconnect closures refuse before removal;
 unowned binstubs remain untouched. The canonical uninstall engine holds runtime, snapshot and
 redirect-publication custody throughout finite native cleanup. Persistent
