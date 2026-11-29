@@ -88,17 +88,6 @@ macOS and Windows within eight-minute job limits. These fixtures isolate
 installation-context decisions and do not qualify installed-host lifetime,
 every MCP child producer or complete command latency.
 
-`libs/payload-invocation/tests/test_mcp_installer_removal.py` exercises MCP's
-actual finite removal caller with prepared UV and CPython 3.11.18 in raw and
-materialized layouts. Fourteen controls per native Windows/Linux shell cover
-repeat removal, durable-state preservation, active-process and foreign-root
-refusal, missing prerequisites and interpreter/prefix closure inside the
-removable root. The fixture scopes the observed process census to its own root
-and inspector; it does not qualify shared-host census completeness. Poisoned
-ambient commands cannot substitute for the helper, and no acquisition is
-permitted. The path-gated Python-selection workflow requires every applicable
-case and timing report without skips; macOS removal remains unsupported.
-
 The macOS MCP job also runs `agent-procutil`'s Darwin caller-owned packet.
 It requires native self-identity/membership admission, bounded execution and
 caller-death descendant retirement without skips. Synthetic controls retain
