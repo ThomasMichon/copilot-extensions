@@ -81,6 +81,14 @@ function Copy-InstallerStageDirectory {
 }
 # === end install-contract:v4 payload-copy ===
 . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:CodespacesInstallerSelection = $null
+if (-not $WheelProfile -and $env:OS -eq 'Windows_NT' -and
+    $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
+    $Action -in @('install', 'update', 'provision')) {
+    Initialize-CodespacesBootstrap -Operation Prepare
+    $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:CodespacesInstallerSelection.Python
+}
 
 if ($env:OS -eq 'Windows_NT' -and
     $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
@@ -95,9 +103,13 @@ if ($env:OS -eq 'Windows_NT' -and
             $driverOptions += $name
         }
     }
+    $driverBootstrapPython = if ($script:CodespacesInstallerSelection) {
+        $script:CodespacesInstallerSelection.Python
+    } else { '' }
     $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
         -Plugin 'agent-codespaces' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv
+        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+        -BootstrapPython $driverBootstrapPython
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
@@ -1911,10 +1923,8 @@ $installTransaction = $null
 try {
     $ScriptDir = $PSScriptRoot
     . (Join-Path $ScriptDir 'source-runtime.ps1')
-    . (Join-Path $ScriptDir 'installer-bootstrap.ps1')
-    $script:CodespacesInstallerSelection = $null
     if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision', 'dev')) {
-        Initialize-CodespacesBootstrap -Operation Prepare
+        if (-not $script:CodespacesInstallerSelection) { Initialize-CodespacesBootstrap -Operation Prepare }
     } elseif ($Action -eq 'stamp' -and (
         (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
         (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')))) {

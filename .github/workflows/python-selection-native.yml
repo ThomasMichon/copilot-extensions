@@ -1657,11 +1657,12 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-seed').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==18 and len({c.attrib['name'] for c in cases})==18;
+          expected=20 if os.name=='nt' else 18;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_installer_seed'];
-          assert len(reports)==18 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
           and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)

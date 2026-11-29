@@ -252,3 +252,59 @@ def test_codespaces_installer_seed(
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": samples,
     }, sort_keys=True))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows installer-driver entry")
+@pytest.mark.parametrize("shell", ("powershell", "pwsh"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+def test_codespaces_native_installer_prepares_before_driver(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    hidden = seed.uv.with_name("unavailable-" + seed.uv.name)
+    seed.uv.rename(hidden)
+    destination = seed.root.parent / "user tools"
+    seed.env.update(UV_INSTALL_DIR=str(destination), SEED_TEST_UV=str(hidden))
+    seed.env.pop("COPILOT_EXTENSIONS_TEST_CONTAINED", None)
+    entry = seed.scripts / "installer-bootstrap.ps1"
+    text = entry.read_text()
+    entry.write_text(text[:text.index("if ($PrepareUv) {")] + (
+        "if ($PrepareUv) {\n"
+        " [void][IO.Directory]::CreateDirectory($env:UV_INSTALL_DIR)\n"
+        " [IO.File]::Copy($env:SEED_TEST_UV,"
+        f" (Join-Path $env:UV_INSTALL_DIR '{seed.uv.name}'))\nexit 0\n}}\n"
+    ), encoding="utf-8")
+    proof = seed.root.parent / "driver-proof.json"
+    seed.env["SEED_DRIVER_PROOF"] = str(proof)
+    (seed.scripts / "installer_driver.py").write_text(
+        "import json,os,sys\nfrom pathlib import Path\n"
+        "Path(os.environ['SEED_DRIVER_PROOF']).write_text(json.dumps({"
+        "'python':sys.executable,'arguments':sys.argv[1:],"
+        "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode,"
+        "'contained':os.environ.get('COPILOT_EXTENSIONS_TEST_CONTAINED')}),encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    before = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    started = time.monotonic()
+    result = subprocess.run(
+        [support._host(shell), "-NoProfile", "-File", str(seed.scripts / "install.ps1"),
+         "-Action", "install", "-InstallDir", str(seed.root)],
+        capture_output=True, text=True, env=seed.env, cwd=seed.root.parent,
+        timeout=40, creationflags=support.FLAGS,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(proof.read_text())
+    assert Path(observed["python"]).resolve() == seed.python
+    assert observed["isolated"] == 1 and observed["bytecode"]
+    assert observed["contained"] is None
+    assert observed["arguments"][-2:] == ["--action", "install"]
+    assert (destination / seed.uv.name).is_file()
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before
+    calls = seed.log.read_text().splitlines()
+    assert any("python find" in call and "--managed-python" in call for call in calls)
+    record_property("codespaces_installer_seed", json.dumps({
+        "shell": shell, "materialized": materialized, "mode": "native-entry",
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
+    }, sort_keys=True))

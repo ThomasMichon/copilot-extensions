@@ -5,7 +5,10 @@ eighteen early-setup controls per native shell across raw and materialized
 layouts. Real prepared UV and CPython 3.11.18 run with poisoned ambient
 interpreters and foreign selection variables. Repeated Prepare/Inspect calls,
 missing UV/request/Python, fixture-owned cold UV acquisition, actual early source
-reads and cold status retain stdin and the prepared-only boundary. Acquisition
+reads and cold status retain stdin and the prepared-only boundary. Both Windows
+hosts additionally require two cold native-driver entry controls, without the
+contained-test admission bypass, proving preparation before driver selection.
+Acquisition
 is inert and network access is disabled. The existing path-gated Linux, macOS
 and both Windows PowerShell jobs require all cases and reports without skips;
 these controls do not install a production runtime or qualify host adoption.
