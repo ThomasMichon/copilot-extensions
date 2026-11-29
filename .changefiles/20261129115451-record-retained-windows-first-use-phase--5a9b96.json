@@ -1,0 +1,9 @@
+{
+  "comment": "Record retained Windows first-use phase timings without changing streaming assertions or deadlines",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
