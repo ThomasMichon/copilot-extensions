@@ -7,20 +7,28 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [two further runtime-copy report proposal](two-further-runtime-copy-reports.md)
-receives complete #8985/#9092 work only conditionally in existing OPEN #5939.
+The [two further runtime-copy report receiving](two-further-runtime-copy-reports.md)
+preserves complete #8985/#9092 work in existing OPEN #5939 after reviewed
+intent, entire actual intake/readback and independent acknowledgment,
+proper-reason, preservation and ordinary lookup audits. The generated report
+tokens are CLOSED / NOT_PLANNED, not technically completed.
 Both independent supplier bindings remain unchecked technical obligations;
 no code identity, propagated split or resource transfer is inferred.
 The [live projection comparison](journal/2026/11.29-further-copy-receiving-and-live-projection.md)
 retains #14424 and #6712: the newer reported copy still exists in observed Main,
 and absence of the old path does not establish complete cohesive extraction.
 
-Only four research outcome/gap pairs change. At the retained 571-identity
-observation the partition is 289 pending, 224 current-retained,
-34 retained-prior, two conditional candidates, ten retained-new, six spent-open,
-five excluded and one coordination record. There is no new census, tracker
-effect, final completion unit, code/copy-access waiver or native operation.
-All first six historical fields, other nodes and source/resource limits remain.
+Two equal complete six-page observations and equal fifteen-member rosters at
+2026-11-29 01:13:27 America/Los_Angeles measure 570 whole OPEN: 270
+original-cohort and 300 inflow. Exactly those two reports depart from the
+retained 571 identities; metadata-only #15003 arrives, with no unrelated
+departure. Its producer/original/discussion qualification remains pending.
+The current partition is 290 pending, 224 current-retained, 34 retained-prior,
+ten retained-new, six spent-open, five excluded and one coordination record.
+Only the three affected existing outcome/gap pairs and new arrival change;
+all historical fields, observations and other nodes remain.
+No technical completion, final source-completion unit, code/copy-access waiver,
+native operation or resource transfer is claimed.
 
 The [exact release readback and reused keeper coverage](journal/2026/11.29-release-readback-and-reused-keepers.md)
 establishes #7352's present release/tag existence for its exact reported source.

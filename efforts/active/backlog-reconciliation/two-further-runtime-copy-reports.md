@@ -3,9 +3,9 @@
 Parent: [Backlog Reconciliation](README.md).
 Existing accepted scope: [generated runtime-copy receiving](generated-runtime-copy-receiving.md).
 
-## Conditional tracking proposal, not implementation completion
+## Reviewed tracking proposal, not implementation completion
 
-Propose direct receiving of #8985 and #9092 in existing OPEN #5939, followed
+The reviewed proposal was direct receiving of #8985 and #9092 in existing OPEN #5939, followed
 only conditionally by administrative `NOT_PLANNED` supersession of the two
 generated report tokens. Both cohesive-split requests remain independently
 unfinished. Neither a source split, identical copy contents, obsolete code,
@@ -122,19 +122,19 @@ Module: plugins/agent-bridge/libs/update-driver/scripts/versioned_runtime.py
 
 ## Ordered tracking and validation gates
 
-- [ ] Land reviewed intent after current-head Copilot feedback and all actual
+- [x] Land reviewed intent after current-head Copilot feedback and all actual
   required checks pass.
-- [ ] Recheck complete source/receiver actors, content revisions, discussions,
+- [x] Recheck complete source/receiver actors, content revisions, discussions,
   labels and custody with the complete collaborator roster. A changed scope,
   actual hold or unknown effect keeps the affected source OPEN.
-- [ ] Append the reviewed block to the complete immediate qualified #5939
+- [x] Append the reviewed block to the complete immediate qualified #5939
   incumbent; independently read back its entire actual body, preserving every
   incumbent byte, one disclosure, first canonical identity and all sixteen
   old/new unchecked implementation clauses.
-- [ ] Verify ordinary OPEN/decomposition-label/Module lookups include #5939
+- [x] Verify ordinary OPEN/decomposition-label/Module lookups include #5939
   for both exact report paths before supersession, without executing the
   watchdog or substituting search visibility for whole semantic readback.
-- [ ] Give each source one prominently disclosed acknowledgment linking its
+- [x] Give each source one prominently disclosed acknowledgment linking its
   exact accepted keeper, then conditionally close it `NOT_PLANNED`, not
   `COMPLETED`. Independently verify the acknowledgment, proper reason,
   unchanged whole original and metadata, and still-OPEN #5939.
@@ -147,3 +147,45 @@ verification unit, copy-body access, source change, product test, native
 experiment, workflow retry, installation, service operation or resource
 transfer is included. All five parent Plan and eleven global Validation
 items remain OPEN.
+
+## Independent actual receiving and report dispositions
+
+After reviewed #15011, complete current metadata for all three issues exactly
+matched the admitted generations; the complete collaborator roster had fifteen
+members. Their entire immediate bodies and empty discussions were verified
+unchanged before the receiver append.
+
+The single additive #5939 write preserved every incumbent byte, its title,
+one disclosure, first canonical `Module:` identity, decomposition label and
+eight unchecked #8596 clauses. An independent provider read delivered its
+entire actual body for semantic review. Both independent copy cases, filing
+metrics and all eight new RC clauses are present and unchecked; supplier
+bindings remain explicit unfinished work. Both ordinary literal-path report
+lookups included #5939 before either report retired.
+
+Each source received one disclosed acknowledgment linking the exact accepted
+section and reviewed intent:
+
+| Report | Independent acknowledgment | Verified provider disposition |
+|---|---|---|
+| #8985 | [accepted whole request](https://github.com/ThomasMichon/copilot-extensions/issues/8985#issuecomment-7253568782) | CLOSED / NOT_PLANNED at 2026-11-29 01:09:44 America/Los_Angeles |
+| #9092 | [accepted whole request](https://github.com/ThomasMichon/copilot-extensions/issues/9092#issuecomment-7253569722) | CLOSED / NOT_PLANNED at 2026-11-29 01:10:28 America/Los_Angeles |
+
+Independent complete acknowledgment audits preceded the two separate closure
+writes. Subsequent provider audits preserve each whole original, title,
+decomposition label, assignment and prior empty discussion, plus its exact new
+acknowledgment. After each closure, the ordinary lookup's actual first result
+was OPEN #5939. Its entire accepted body remained exact and OPEN.
+
+Two equal complete six-page observations and equal fifteen-member rosters at
+2026-11-29 01:13:27 America/Los_Angeles measure **570 whole OPEN: 270
+original-cohort and 300 inflow**. Relative to the retained 571 identities,
+the two retired reports depart and metadata-only #15003 arrives; there are no
+unrelated departures. The count is measured, not a subtraction forecast.
+Its title/body and producer qualification remain unread/unestablished.
+
+This settles report-token supersession, not technical decomposition,
+source/copy identity, propagation, obsolete code, owner/resource transfer or
+campaign completion. All sixteen receiver implementation clauses and all
+parent gates remain OPEN. The final gate above still includes factual
+publication and post-merge parent return.

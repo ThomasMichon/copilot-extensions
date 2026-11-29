@@ -522,12 +522,21 @@ the non-public approval conversation.
 
 ## Plan
 
-The [further runtime-copy receiving proposal](two-further-runtime-copy-reports.md)
-maps both complete #8985/#9092 requests into existing OPEN #5939 with
-unproved supplier bindings retained as explicit technical work, not completion.
+The [further runtime-copy receiving](two-further-runtime-copy-reports.md)
+preserves both complete #8985/#9092 requests in existing OPEN #5939 after
+reviewed #15011, entire actual receiving/readback, disclosed acknowledgments
+and independent proper-reason/preservation audits. Both generated report
+tokens are CLOSED / NOT_PLANNED; their independent technical cases and all
+sixteen old/new acceptance clauses remain OPEN with unproved supplier bindings.
+Actual ordinary literal-path lookups select #5939 after each supersession.
+Two equal complete six-page observations and equal fifteen-member rosters at
+2026-11-29 01:13:27 America/Los_Angeles measure **570 whole OPEN: 270
+original-cohort and 300 inflow**. Those two tokens depart from the retained
+571 identities while metadata-only #15003 arrives; no unrelated departure
+occurs. Its producer/original/discussion qualification remains pending.
 The [live projection comparison](journal/2026/11.29-further-copy-receiving-and-live-projection.md)
-keeps #14424/#6712 OPEN. Four research pairs change; no tracker effect,
-final unit, new census, code/copy-access waiver or operational action follows.
+keeps #14424/#6712 OPEN. No technical completion, final source-completion unit,
+code/copy-access waiver or operational action follows from report supersession.
 
 The [exact release readback and reused keeper coverage](journal/2026/11.29-release-readback-and-reused-keepers.md)
 establishes #7352's present source-bound release/tag existence, but not artifact
