@@ -98,7 +98,10 @@ def test_pull_requests_application_construction(
                 f"$PluginDir={_quote(seed.scripts.parent, shell)}\n"
                 f"$VenvDir={_quote(candidate, shell)}\n$VenvPython={_quote(application, shell)}\n"
                 f"$slotAlreadyComplete=${str(scenario == 'reuse').lower()}\n$Force=$false\n"
-                "function Write-Ok {}\nfunction Remove-ConsoleTrampolines {}\n"
+                "function Write-Ok {}\nfunction Write-Step {}\n"
+                "function Write-Warn { param($Message) [Console]::Error.WriteLine($Message) }\n"
+                "function Write-Fail { param($Message) [Console]::Error.WriteLine($Message) }\n"
+                "function Remove-ConsoleTrampolines {}\n"
                 f"function Invoke-UvPipInstallResilient {{ & $VenvPython -I -B -c {_quote(probe, shell)}; "
                 "[pscustomobject]@{ExitCode=$LASTEXITCODE;Output=''} }\n"
             )
