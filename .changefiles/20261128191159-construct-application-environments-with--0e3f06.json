@@ -1,0 +1,9 @@
+{
+  "comment": "Construct application environments with isolated uv-managed Python and discover configured feeds through the canonical reader.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

@@ -129,6 +129,37 @@ if (-not $accepted) {{ exit 1 }}
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("diagnostic, expected", [
+    ("No managed Python interpreter found", "run explicit prerequisite setup"),
+    ("Download failed from https://example.invalid/private-value", "download connectivity"),
+    ("untrusted mount point (os error 448)", "supported logon context"),
+])
+def test_powershell_constructor_reports_safe_failure_reason_and_exit(
+    tmp_path: Path, host: str, diagnostic: str, expected: str,
+) -> None:
+    engine = _materialized_engine(tmp_path)
+    slot = tmp_path / "candidate"
+    result = _powershell(host, tmp_path, f"""
+. {_quote(engine / 'installer-engine.ps1')}
+function Get-InstallerManagedSignedBasePython {{ return $null }}
+function Resolve-UvManagedPatchVersion {{ return $null }}
+function Invoke-UvVenvResilient {{
+    [pscustomobject]@{{ExitCode=23;Output={_quote(diagnostic)}}}
+}}
+function Write-Warn {{ param($Message) [Console]::Error.WriteLine($Message) }}
+$accepted=New-SignedVenv -VenvDir {_quote(slot)} -VenvPython {_quote(slot / 'python.exe')} `
+    -PythonVersion '3.11' -UvCommand 'fixture'
+if ($accepted) {{ throw 'Failed construction was accepted' }}
+""", os.environ.copy())
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Managed venv construction failed (exit 23)" in result.stderr
+    assert expected in result.stderr
+    assert "private-value" not in result.stdout + result.stderr
+    assert "https://" not in result.stdout + result.stderr
+    assert not slot.exists()
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])
 @pytest.mark.parametrize("selection", ["missing", "unsigned", "signed", "below-minimum"])
 def test_signed_base_selection_only_inspects_the_requested_managed_python(
     tmp_path: Path, host: str, selection: str,
