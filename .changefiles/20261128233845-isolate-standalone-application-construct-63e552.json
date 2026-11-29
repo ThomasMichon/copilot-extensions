@@ -1,0 +1,9 @@
+{
+  "comment": "Isolate standalone application construction from inherited Python and UV project selectors while retaining canonical dependency policy.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
