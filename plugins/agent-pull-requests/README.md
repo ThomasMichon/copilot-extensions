@@ -52,6 +52,11 @@ driver entry. The source helper does not borrow an application slot, ambient
 Python or the Windows launcher. Source-qualified `stamp` requires those
 prerequisites already prepared; `status` and `uninstall` do not acquire them.
 Closed-wheel inputs keep their explicitly admitted Python/UV binding.
+Standalone application construction uses the shared managed-only Python 3.11
+constructor with inherited Python/project selectors and UV configuration
+isolated for that operation. The early helper remains independently versioned.
+The caller environment is restored before dependency installation, whose
+canonical seasoning and caller-relative feed/configuration policy is unchanged.
 Legacy removal also requires that exact managed helper already prepared.
 Both native adapters inspect it without acquiring prerequisites or searching
 ambient Python or launcher registrations, and refuse a selected executable,
