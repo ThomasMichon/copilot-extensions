@@ -1,9 +1,0 @@
-{
-  "comment": "Carry the updated installer support declarations for the Pull Requests managed early-helper adopter.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

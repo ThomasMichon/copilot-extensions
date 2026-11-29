@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve saved conversation model selection on Resume and recovery without injecting ambient model or reasoning defaults.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
