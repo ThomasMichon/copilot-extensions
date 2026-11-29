@@ -62,6 +62,8 @@ if ($WheelProfile -or $WheelDirectory -or $WheelPython -or $WheelUv) {
     $BootstrapPython = $WheelPython
 }
 $NativeWheelSelection = $null
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:LoggerInstallerSelection = $null
 
 
 if ($Action -eq 'uninstall' -and $InstallDir) {
@@ -132,7 +134,8 @@ if ($Action -in @('install', 'update', 'stamp', 'provision')) {
         }
         $publicationCandidates += @{ Path = $BootstrapPython; Prefix = @() }
     } else {
-        $discoveredPython = Resolve-NativeBootstrapPython -MinimumMinor 10
+        $support = Get-LoggerInstallerSupport
+        $discoveredPython = Resolve-NativeBootstrapPython -MinimumMinor 10 -BootstrapDirectory $support
         if ($discoveredPython) {
             $publicationCandidates += @{ Path = $discoveredPython; Prefix = @() }
         }
@@ -227,6 +230,10 @@ if ($Action -in @('install', 'update', 'stamp', 'provision')) {
         }
         $publicationSource = $nativePublicationPayload
     }
+}
+
+if (-not $BootstrapPython -and $Action -in @('install', 'update', 'provision')) {
+    Initialize-LoggerBootstrap -Operation Prepare
 }
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
@@ -916,7 +923,8 @@ function Get-BootstrapPython {
     # interpreter rather than reselecting an unsupported launcher default.
     $admitted = Get-Variable publicationPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($admitted) { return $admitted }
-    return Resolve-NativeBootstrapPython -MinimumMinor 10
+    if (-not $script:LoggerInstallerSelection) { Initialize-LoggerBootstrap -Operation Inspect }
+    return $script:LoggerInstallerSelection.Python
 }
 
 function Get-PayloadHash {

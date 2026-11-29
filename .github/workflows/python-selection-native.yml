@@ -66,6 +66,11 @@ on:
       - plugins/agent-ssh/tests/test_bootstrap_driver.py
       - plugins/agent-ssh/tests/test_bootstrap_check_reconcile_always_on.py
       - libs/payload-invocation/tests/test_logger_ready_source.py
+      - libs/payload-invocation/tests/test_logger_installer_bootstrap.py
+      - plugins/agent-logger/scripts/installer-bootstrap.sh
+      - plugins/agent-logger/scripts/installer-bootstrap.ps1
+      - plugins/agent-logger/scripts/install.sh
+      - plugins/agent-logger/scripts/install.ps1
       - libs/payload-invocation/tests/test_pull_requests_ready_source.py
       - libs/payload-invocation/tests/test_worktrees_ready_source.py
       - plugins/agent-worktrees/scripts/invoke-payload-runtime.sh
@@ -2062,6 +2067,32 @@ jobs:
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify Logger early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_bootstrap.py --allow-explicit-tiers
+          -k "${{ env.LOGGER_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/logger-seed
+      - name: Require all Logger helper and prepared-only controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.LOGGER_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/logger-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==20 and len({c.attrib['name'] for c in cases})==20;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='logger_installer_seed'];
+          assert len(reports)==20 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {(r['materialized'],r['mode']) for r in reports}==
+          {(m,s) for m in (False,True) for s in ('Prepare','Inspect','missing-uv','missing-request',
+          'unprepared','cold-uv','cold-source-install','source-install','source-stamp','status')};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==1
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'logger_installer_seed':reports},sort_keys=True))"
       - name: Qualify six prepared Logger commands without session or sync effects
         run: >-
           python tools/run-plugin-tests.py payload-invocation
