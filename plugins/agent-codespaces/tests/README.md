@@ -1,5 +1,15 @@
 # Codespaces command-admission controls
 
+`libs/payload-invocation/tests/test_codespaces_installer_bootstrap.py` executes
+eighteen early-setup controls per native shell across raw and materialized
+layouts. Real prepared UV and CPython 3.11.18 run with poisoned ambient
+interpreters and foreign selection variables. Repeated Prepare/Inspect calls,
+missing UV/request/Python, fixture-owned cold UV acquisition, actual early source
+reads and cold status retain stdin and the prepared-only boundary. Acquisition
+is inert and network access is disabled. The existing path-gated Linux, macOS
+and both Windows PowerShell jobs require all cases and reports without skips;
+these controls do not install a production runtime or qualify host adoption.
+
 The [suite testing guide](../../../TESTING.md) owns the runner and isolation
 procedure. `test_managed_command_gate.py` runs actual Bash and PowerShell gates
 with prepared UV and independent 3.11.18 helper/3.10.20 application interpreters.

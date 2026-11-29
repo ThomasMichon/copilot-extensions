@@ -1,0 +1,254 @@
+"""Codespaces early setup uses managed Python without ambient interpreter fallback."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+_path = ROOT / "plugins/agent-codespaces/tests/native_uninstall/test_external_uninstall_interpreter.py"
+_spec = importlib.util.spec_from_file_location("_codespaces_seed_support", _path)
+assert _spec is not None and _spec.loader is not None
+support = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = support
+_spec.loader.exec_module(support)
+prepared_uninstall_python = support.prepared_uninstall_python
+pytestmark = [
+    pytest.mark.portfolio_tier("T2"), pytest.mark.effect("process"),
+    pytest.mark.effect("filesystem"),
+]
+
+
+@dataclass
+class Seed:
+    scripts: Path
+    root: Path
+    support: Path
+    tools: Path
+    uv: Path
+    python: Path
+    env: dict[str, str]
+    log: Path
+
+
+def _quote(value: object, shell: str) -> str:
+    text = str(value)
+    return "'" + text.replace("'", "'\\''" if shell == "bash" else "''") + "'"
+
+
+@pytest.fixture
+def seed(
+    tmp_path: Path, materialized: bool, shell: str,
+    prepared_uninstall_python: tuple[Path, Path, Path],
+) -> Seed:
+    support._host(shell)
+    uv, python, store = prepared_uninstall_python
+    payload, root, internal, _ = support._case(
+        tmp_path, "agent-codespaces", ".venv", provisioned=False,
+    )
+    root.chmod(0o700)
+    scripts = payload / "scripts"
+    # Keep the actual raw partial-provider shape and its canonical engine reference.
+    helper_root = support._prepared_payload(payload, materialized, shell)
+    tools = support._path_bin(tmp_path / "private tools", None)
+    shutil.copy2(uv, tools / uv.name)
+    for name in ("sh", "cp"):
+        if os.name != "nt":
+            executable = shutil.which(name)
+            assert executable
+            (tools / name).symlink_to(executable)
+    for name in ("python", "python3", "py"):
+        poison = tools / (name + ".cmd" if os.name == "nt" else name)
+        poison.write_text(
+            '@echo off\n> "%AMBIENT_MARKER%" echo called\nexit /b 91\n' if os.name == "nt" else
+            '#!/bin/sh\nprintf called > "$AMBIENT_MARKER"\nexit 91\n', encoding="utf-8",
+        )
+        poison.chmod(0o700)
+    log = tmp_path / "uv-calls"
+    env = support._environment(root.parent, [tools])
+    for name in ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "XDG_BIN_HOME", "XDG_DATA_HOME"):
+        env.pop(name, None)
+    env.update(
+        UV_PYTHON_INSTALL_DIR=str(store), UV_CACHE_DIR=str(tmp_path / "uv-cache"),
+        UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+        UV_PYTHON="unrelated-python", UV_NO_MANAGED_PYTHON="1",
+        UV_CONFIG_FILE="missing-relative.toml", VIRTUAL_ENV=str(internal),
+        PYTHONHOME="unrelated", PYTHONPATH="unrelated",
+        AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
+        COPILOT_EXT_NO_FLOCK="1", COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
+    )
+    return Seed(scripts, root, helper_root, tools, tools / uv.name, python, env, log)
+
+
+def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[str]:
+    probe = (
+        "import json,sys; print(json.dumps({'python':sys.executable,"
+        "'version':list(sys.version_info[:3]),'stdin':sys.stdin.read(),"
+        "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
+    )
+    (seed.scripts / "versioned_runtime.py").write_text(probe, encoding="utf-8")
+    installer = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
+    expression = (
+        r"^_run_versioned_runtime\(\) \{.*?^\}" if shell == "bash" else
+        r"^function Invoke-VersionedRuntime \{.*?^\}"
+    )
+    helper = re.search(expression, installer.read_text(), re.M | re.S)
+    assert helper is not None
+    if shell == "bash":
+        code = (
+            f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
+            f"SCRIPT_DIR={_quote(seed.scripts, shell)}\n"
+            f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
+            f"_initialize_codespaces_bootstrap {operation} || exit $?\n"
+            "_run_versioned_runtime --fixture\n"
+        )
+        command = [support._host(shell), "--noprofile", "--norc", "-c", code]
+    else:
+        code = (
+            "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
+            f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
+            f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
+            "$WheelProfile=''\n$script:CodespacesInstallerSelection=$null\n"
+            f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
+            f"Initialize-CodespacesBootstrap -Operation {operation}\n"
+            "$result=Invoke-VersionedRuntime -Arguments @('--fixture')\n"
+            "$result.Output\nexit $result.ExitCode\n"
+        )
+        harness = seed.scripts / "seed-probe.ps1"
+        harness.write_text(code, encoding="utf-8")
+        command = [support._host(shell), "-NoProfile", "-File", str(harness)]
+    return subprocess.run(
+        command, input="caller input\n", capture_output=True, text=True,
+        env=seed.env, cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+    )
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize(
+    "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
+             "cold-uv", "source-install", "source-stamp", "status"),
+)
+def test_codespaces_installer_seed(
+    seed: Seed, shell: str, materialized: bool, mode: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    if mode in ("missing-uv", "cold-uv", "status"):
+        hidden = seed.uv.with_name("unavailable-" + seed.uv.name)
+        seed.uv.rename(hidden)
+        seed.env["SEED_TEST_UV"] = str(hidden)
+    if mode == "missing-request":
+        (seed.support / "installer-instance-python-version.txt").unlink()
+    if mode == "unprepared":
+        store = seed.root.parent / "empty-store"
+        store.mkdir()
+        seed.env["UV_PYTHON_INSTALL_DIR"] = str(store)
+    if mode == "cold-uv":
+        destination = seed.root.parent / "user tools"
+        seed.env["UV_INSTALL_DIR"] = str(destination)
+        if shell == "bash":
+            downloader = seed.tools / "curl"
+            downloader.write_text(
+                "#!/bin/sh\ncat <<'INERT_INSTALLER'\n"
+                'mkdir -p "$UV_INSTALL_DIR"\n'
+                'cp "$SEED_TEST_UV" "$UV_INSTALL_DIR/uv"\n'
+                'chmod +x "$UV_INSTALL_DIR/uv"\n'
+                "INERT_INSTALLER\n", encoding="utf-8",
+            )
+            downloader.chmod(0o700)
+        else:
+            entry = seed.scripts / "installer-bootstrap.ps1"
+            text = entry.read_text()
+            entry.write_text(text[:text.index("if ($PrepareUv) {")] + (
+                "if ($PrepareUv) {\n"
+                " [void][IO.Directory]::CreateDirectory($env:UV_INSTALL_DIR)\n"
+                " [IO.File]::Copy($env:SEED_TEST_UV,"
+                f" (Join-Path $env:UV_INSTALL_DIR '{seed.uv.name}'))\nexit 0\n}}\n"
+            ), encoding="utf-8")
+    before = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    samples = []
+    for _ in range(2 if mode in ("Prepare", "Inspect") else 1):
+        started = time.monotonic()
+        if mode in ("source-install", "source-stamp", "status"):
+            proof = seed.root.parent / "source-proof.json"
+            seed.env["SEED_SOURCE_PROOF"] = str(proof)
+            (seed.scripts / "versioned_runtime_source.py").write_text(
+                "import json,os,sys\nfrom pathlib import Path\n"
+                "Path(os.environ['SEED_SOURCE_PROOF']).write_text(json.dumps({"
+                "'python':sys.executable,'isolated':sys.flags.isolated,"
+                "'bytecode':sys.dont_write_bytecode}),encoding='utf-8')\n"
+                "print(json.dumps({'runtime_version':'1.0.0'}))\n", encoding="utf-8",
+            )
+            seed.env.update(
+                COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN="fixture",
+                COPILOT_EXTENSIONS_RUNTIME_SOURCE_TARGET="fixture",
+            )
+            action = mode.removeprefix("source-")
+            entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
+            text = entry.read_text()
+            marker = (
+                "        _initialize_source_runtime || exit 1\n" if shell == "bash" else
+                "        Initialize-SourceRuntime\n"
+            )
+            assert text.count(marker) == 1
+            entry.write_text(text.replace(marker, marker + "        exit 0\n"), encoding="utf-8")
+            command = (
+                [support._host(shell), str(entry), action, "--install-dir", str(seed.root)]
+                if shell == "bash" else
+                [support._host(shell), "-NoProfile", "-File", str(entry),
+                 "-Action", action, "-InstallDir", str(seed.root)]
+            )
+            result = subprocess.run(
+                command, capture_output=True, text=True, env=seed.env,
+                cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+            )
+        else:
+            operation = "Prepare" if mode in ("Prepare", "cold-uv") else "Inspect"
+            result = _run(seed, shell, operation)
+        samples.append(time.monotonic() - started)
+        success = mode not in ("missing-uv", "missing-request", "unprepared", "status")
+        if mode == "status":
+            assert "Agent Codespaces Status" in result.stdout, result.stdout + result.stderr
+        else:
+            assert (result.returncode == 0) == success, result.stdout + result.stderr
+        assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+        if mode in ("Prepare", "Inspect", "cold-uv"):
+            observed = json.loads(result.stdout)
+            assert Path(observed["python"]).resolve() == seed.python
+            assert observed["version"] == [3, 11, 18]
+            assert observed["stdin"] == "caller input\n"
+            assert observed["isolated"] == 1 and observed["bytecode"]
+        elif mode.startswith("source-"):
+            observed = json.loads(proof.read_text())
+            assert Path(observed["python"]).resolve() == seed.python
+            assert observed["isolated"] == 1 and observed["bytecode"]
+        elif mode == "status":
+            assert not proof.exists()
+        if not success or mode == "status":
+            assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before
+    calls = seed.log.read_text().splitlines() if seed.log.exists() else []
+    assert not any(" pip " in call or " run " in call for call in calls)
+    if mode not in ("Prepare", "cold-uv", "source-install"):
+        assert not any("python install" in call for call in calls)
+    if mode == "status":
+        assert not calls
+    elif mode in ("Prepare", "Inspect", "cold-uv", "source-install", "source-stamp"):
+        assert any(
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+            in call for call in calls
+        )
+    record_property("codespaces_installer_seed", json.dumps({
+        "shell": shell, "materialized": materialized, "mode": mode,
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "uv_calls": calls, "samples_seconds": samples,
+    }, sort_keys=True))

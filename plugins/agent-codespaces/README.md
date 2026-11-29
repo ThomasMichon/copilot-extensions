@@ -364,10 +364,16 @@ module execution checks the actual CLI entrypoint and its imports; a successful
 package import alone can accept a partial namespace package. Checkout files,
 `PYTHONPATH`, and user-site packages cannot mask missing runtime files.
 
-On Windows, a host with `uv` but no Python on `PATH` can bootstrap construction:
-the installer first asks `uv` for Python 3.11, then uses its normal managed-Python
-run path if necessary. It requires a successful concrete interpreter result
-before construction; failure does not authorize reuse of an incomplete slot.
+Explicit install, update, provision and dev prepare the canonical exact
+uv-managed installer helper before source identity or transaction fallback
+requires Python. Missing UV uses the native user-local prerequisite setup,
+without requiring Manager or an ambient Python. The shared provider isolates
+foreign Python selectors and returns an existing concrete interpreter under
+bounded native capture. Source-qualified stamp only inspects prepared
+prerequisites; status does not acquire them. Closed-wheel inputs retain their
+admitted Python/UV binding, and uninstall retains its distinct prepared-only
+outside-runtime/prefix selection. Application-environment construction and
+governed-feed discovery retain their existing installation owners.
 
 Normal install, update and first-use provisioning reuse a matching completed
 generation only after that launch check. An occupied but incomplete, malformed,

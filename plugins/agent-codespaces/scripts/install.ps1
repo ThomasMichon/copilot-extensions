@@ -603,37 +603,8 @@ function Remove-ConsoleTrampolines {
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    <# A python to run the stdlib-only versioned_runtime.py helper (#935).
-       Prefers a real base Python via the `py` launcher or PATH -- avoiding the
-       Windows Store alias stub -- before considering a completed active slot.
-       Returns $null if none. #>
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $exe = (Invoke-Hidden -FilePath py -ArgList @('-3', '-c', 'import sys; print(sys.executable)') | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    $uv = Get-Command uv -ErrorAction SilentlyContinue
-    if ($uv) {
-        $previousErrorAction = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $exe = (& $uv.Source python find 3.11 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-                return $exe
-            }
-            $exe = (& $uv.Source run --no-project --python 3.11 python -I -c 'import sys; print(sys.executable)' 2>$null |
-                Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-                return $exe
-            }
-        } finally {
-            $ErrorActionPreference = $previousErrorAction
-        }
-    }
-    return $null
+    if (-not $script:CodespacesInstallerSelection) { Initialize-CodespacesBootstrap -Operation Inspect }
+    return $script:CodespacesInstallerSelection.Python
 }
 
 function Invoke-VersionedRuntime {
@@ -644,16 +615,10 @@ function Invoke-VersionedRuntime {
     $ErrorActionPreference = 'Continue'
     try {
         if ($py) {
-            $output = (& $py $vr @Arguments 2>&1 | Out-String -Width 4096).Trim()
+            $output = (& $py -I -B $vr @Arguments 2>&1 | Out-String -Width 4096).Trim()
             return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
         }
-        $uv = Get-Command uv -ErrorAction SilentlyContinue
-        if ($uv) {
-            $output = (& $uv.Source run --no-project --python 3.11 $vr @Arguments 2>&1 |
-                Out-String -Width 4096).Trim()
-            return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
-        }
-        return [pscustomobject]@{ ExitCode = 127; Output = 'no bootstrap Python or uv is available' }
+        return [pscustomobject]@{ ExitCode = 127; Output = 'prepared managed installer Python is unavailable' }
     } finally {
         $ErrorActionPreference = $previousErrorAction
     }
@@ -1946,6 +1911,19 @@ $installTransaction = $null
 try {
     $ScriptDir = $PSScriptRoot
     . (Join-Path $ScriptDir 'source-runtime.ps1')
+    . (Join-Path $ScriptDir 'installer-bootstrap.ps1')
+    $script:CodespacesInstallerSelection = $null
+    if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision', 'dev')) {
+        Initialize-CodespacesBootstrap -Operation Prepare
+    } elseif ($Action -eq 'stamp' -and (
+        (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+        (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')))) {
+        Initialize-CodespacesBootstrap -Operation Inspect
+    }
+    if ($script:CodespacesInstallerSelection) {
+        $script:UvCommand = $script:CodespacesInstallerSelection.Uv
+        $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:CodespacesInstallerSelection.Python
+    }
     if ($Action -eq 'uninstall') {
         . (Join-Path $ScriptDir 'uninstall-runtime.ps1')
         Invoke-StatePreservingUninstall -AdmissionOnly
