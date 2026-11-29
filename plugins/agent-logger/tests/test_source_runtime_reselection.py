@@ -141,6 +141,9 @@ def _case(tmp_path: Path, plugin: str, *, incomplete_first: bool = False) -> Sim
         REPOSITORY / "libs/agent-procutil/src/agent_procutil/daemon_instance_runtime.pyz",
         payload / "scripts/daemon_instance_runtime.pyz",
     )
+    if plugin == "agent-vault":
+        for name in ("runtime_profile.py", "runtime_source_target.py"):
+            shutil.copyfile(REPOSITORY / "plugins/agent-vault/scripts" / name, payload / "scripts" / name)
     marketplace = tmp_path / ".github" / "plugin" / "marketplace.json"
     marketplace.parent.mkdir(parents=True)
     marketplace.write_text(json.dumps({
@@ -148,7 +151,7 @@ def _case(tmp_path: Path, plugin: str, *, incomplete_first: bool = False) -> Sim
     }), encoding="utf-8")
     package = plugin.replace("-", "_")
     checkout = payload / "src" / package
-    checkout.mkdir(parents=True)
+    checkout.mkdir(parents=True, exist_ok=True)
     wrong_source = tmp_path / "checkout-imported"
     (checkout / "__init__.py").write_text(
         f"from pathlib import Path\nPath({str(wrong_source)!r}).write_text('checkout')\n",
@@ -257,9 +260,10 @@ def _reuse(
             ]
             if state.plugin == "agent-logger" else
             [
-                "Install-Runtime", "Test-RuntimeHealthy", "Test-VenvIsLink", "Write-VaultDeployManifest",
+                "Install-Runtime", "Complete-RuntimeInstallation",
+                "Test-RuntimeHealthy", "Test-VenvIsLink", "Write-VaultDeployManifest",
                 "Write-Binstubs", "Remove-ConsoleTrampolines", "Get-VersionedCurrent",
-                "Invoke-VersionedMarkComplete", "Invoke-VersionedGc", "Test-KeePassXCCli",
+                "Invoke-VersionedMarkComplete", "Test-KeePassXCCli",
                 "Invoke-Stamp",
             ]
         )
@@ -322,6 +326,7 @@ function Copy-Item {{
     Microsoft.PowerShell.Management\\Copy-Item @PSBoundParameters
 }}
 function Invoke-Stop {{ }}
+function Invoke-VersionedGc {{ }}
 function Stop-ScheduledTask {{ }}
 function Get-CopilotPersistentEnvironmentVariable {{ return $LocalBin }}
 function Set-CopilotPersistentEnvironmentVariable {{ throw 'Unexpected host environment mutation' }}
@@ -352,10 +357,10 @@ try {{
             ]
             if state.plugin == "agent-logger" else
             [
-                "_ensure_runtime", "_test_runtime_healthy", "do_install",
+                "_ensure_runtime", "_finalize_runtime", "_test_runtime_healthy", "do_install",
                 "_downgrade_guard", "_installed_version", "_source_version", "_version_lt",
                 "_deploy_binstub", "_write_askpass", "_versioned_current",
-                "_versioned_mark_complete", "_versioned_gc", "_check_keepassxc",
+                "_versioned_mark_complete", "_check_keepassxc",
                 "do_stamp",
             ]
         )
@@ -390,10 +395,11 @@ _bootstrap_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}
 _find_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}
 _ensure_uv_index() {{ :; }}
 ensure_uv() {{ printf '%s\\n' unused-retained-provider; }}
-_create_application_venv() {{
+new_signed_venv() {{
     [[ "$_build_candidate" == 1 ]] || {{ printf '%s\\n' 'A completed slot must not rebuild' >&2; return 71; }}
-    command cp -a "$_candidate_template/." "$VENV/"
+    command cp -a "$_candidate_template/." "$2/"
 }}
+_create_application_venv() {{ new_signed_venv unused-retained-provider "$VENV"; }}
 invoke_uv_pip_install_resilient() {{
     [[ "$_build_candidate" == 1 ]] || {{ printf '%s\\n' 'A completed slot must not install packages' >&2; return 71; }}
 }}
@@ -406,6 +412,7 @@ cp() {{
     command cp "$@"
 }}
 _install_service() {{ :; }}
+_versioned_gc() {{ :; }}
 _git_info() {{ printf '%s\\n' 'fixture fixture false'; }}
 _fail() {{ printf '%s\\n' "$1" >&2; }}
 _warn() {{ :; }}
