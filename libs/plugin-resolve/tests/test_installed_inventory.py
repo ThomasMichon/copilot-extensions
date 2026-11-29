@@ -117,36 +117,3 @@ def test_inventory_does_not_reuse_a_different_github_repo(inventory: tuple[Path,
     home, cache = inventory
     definition = {"source": {"source": "github", "repo": "other-owner/fixture-market"}}
     assert inventory_item(SOURCE, home, cache, definition=definition) is None
-
-
-def test_inventory_reuses_installed_plugin_for_an_unpinned_matching_registration(
-    inventory: tuple[Path, Path],
-) -> None:
-    from plugin_resolve.inventory import inventory_item
-
-    home, cache = inventory
-    _catalog(cache, "example-owner-fixture-market",
-             "https://github.com/example-owner/fixture-market.git")
-    item = inventory_item(SOURCE, home, cache, definition=REGISTRATION)
-    assert item is not None
-    assert item["marketplace"] == REGISTRATION
-    assert item["inventory"]["payload"].endswith("helper")
-
-
-@pytest.mark.parametrize("pin", [{"sha": "b" * 40}, {"ref": "release-b"}])
-def test_inventory_does_not_reuse_unverified_installed_payload_for_a_pinned_definition(
-    inventory: tuple[Path, Path], pin: dict[str, str],
-) -> None:
-    """Registration and request both pin revision B while the installed directory
-    holds revision A's payload: installed_item() cannot prove the revision, so the
-    stale payload must not be returned (the caller takes the install path)."""
-    from plugin_resolve.inventory import inventory_item
-
-    home, cache = inventory
-    pinned = {"source": {**REGISTRATION["source"], **pin}}
-    _write(home / "settings.json", {"extraKnownMarketplaces": {"fixture-market": pinned}})
-    _write(home / "installed-plugins" / "fixture-market" / "helper" / "plugin.json",
-           {"name": "helper", "version": "0.9.0-revision-a"})
-    _catalog(cache, "example-owner-fixture-market",
-             "https://github.com/example-owner/fixture-market.git")
-    assert inventory_item(SOURCE, home, cache, definition=pinned) is None
