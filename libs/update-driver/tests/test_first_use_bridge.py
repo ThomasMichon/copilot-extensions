@@ -182,6 +182,26 @@ def test_bridge_install_action_is_distinct_and_native_support_is_declared(owning
     assert not installation.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the native installer driver runs only on Windows")
+@pytest.mark.parametrize("action", ["provision", "install"])
+def test_bridge_native_installer_borrows_first_use_custody(
+    owning_bridge, owning_codespaces, area, action,
+):
+    # The fixture installer exits 91 unless Bridge holds the live witness and its own
+    # native marker, and unless every other recipe runs without a witness.
+    root = area / "queue"
+    for (payload, installation, project), installer_action in (
+        (owning_bridge, action), (owning_codespaces, "provision"),
+    ):
+        request = provision.enqueue(
+            payload, installation, project, root=root, installer_action=installer_action,
+        )
+        drain(root=root)
+        result = status(request.id, root=root)
+        assert result.state == "completed" and result.exit_code == 7, result.log_path.read_text()
+        assert (installation / "executed").read_text() == installer_action
+
+
 @pytest.mark.parametrize("change", ["substituted", "unavailable"])
 def test_bridge_never_substitutes_accepted_source(owning_bridge, area, change):
     payload, installation, project = owning_bridge

@@ -504,7 +504,11 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
         environment["PATH"] = os.pathsep.join(filter(None, (
             str(Path(sys.executable).parent), environment.get("PATH"),
         )))
-        if os.name == "nt" and admission["plugin"] in {"agent-mcp", "agent-vault"} and installer_action == "provision":
+        # These installers enter the native installer driver; without this live owner
+        # it queues a child request behind this running one and waits on itself.
+        if os.name == "nt" and installer_action in {"provision", "install"} and (
+            admission["plugin"] in {"agent-bridge", "agent-mcp", "agent-vault"}
+        ):
             environment.update(participant_environment())
             environment["COPILOT_EXTENSIONS_NATIVE_INSTALLER"] = admission["plugin"]
         code = _run_installer(
