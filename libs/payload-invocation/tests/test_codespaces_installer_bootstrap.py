@@ -101,27 +101,34 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
         "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
     )
     pull_requests = seed.scripts.parent.name == "agent-pull-requests"
-    stem = "pull_requests" if pull_requests else "codespaces"
-    title = "PullRequests" if pull_requests else "Codespaces"
-    target = "versioned_runtime_source.py" if pull_requests else "versioned_runtime.py"
+    ssh = seed.scripts.parent.name == "agent-ssh"
+    source_identity = pull_requests or ssh
+    stem = "pull_requests" if pull_requests else "ssh" if ssh else "codespaces"
+    title = "PullRequests" if pull_requests else "Ssh" if ssh else "Codespaces"
+    target = "versioned_runtime_source.py" if source_identity else "versioned_runtime.py"
     (seed.scripts / target).write_text(probe, encoding="utf-8")
     installer = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
     expression = (
-        r"^_source_runtime_identity\(\) \{.*?^\}" if pull_requests and shell == "bash" else
-        r"^function Get-SourceRuntimeIdentity \{.*?^\}" if pull_requests else
+        r"^_source_runtime_identity\(\) \{.*?^\}" if source_identity and shell == "bash" else
+        r"^function Get-SourceRuntimeIdentity \{.*?^\}" if source_identity else
         r"^_run_versioned_runtime\(\) \{.*?^\}" if shell == "bash" else
         r"^function Invoke-VersionedRuntime \{.*?^\}"
     )
     helper = re.search(expression, installer.read_text(), re.M | re.S)
     assert helper is not None
+    source_python = ""
+    if ssh and shell == "bash":
+        selector = re.search(r"^_source_python\(\) \{.*?^\}", installer.read_text(), re.M | re.S)
+        assert selector is not None
+        source_python = selector.group()
     if shell == "bash":
         code = (
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
             f"SCRIPT_DIR={_quote(seed.scripts, shell)}\n"
             f"PLUGIN_DIR={_quote(seed.scripts.parent, shell)}\nPACKAGE_VERSION=1.0.0\n"
-            f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
+            f"{support._bootstrap(seed.scripts.parent, shell)}\n{source_python}\n{helper.group()}\n"
             f"_initialize_{stem}_bootstrap {operation} || exit $?\n"
-            + ("_source_runtime_identity\n" if pull_requests else "_run_versioned_runtime --fixture\n")
+            + ("_source_runtime_identity\n" if source_identity else "_run_versioned_runtime --fixture\n")
         )
         command = [support._host(shell), "--noprofile", "--norc", "-c", code]
     else:
@@ -129,11 +136,11 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
             "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
             f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
-            f"$WheelProfile=''\n$script:{title}InstallerSelection=$null\n"
+            f"$WheelProfile=''\n$Action='install'\n$script:{title}InstallerSelection=$null\n"
             f"$PluginDir={_quote(seed.scripts.parent, shell)}\n$PackageVersion='1.0.0'\n"
             f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
             f"Initialize-{title}Bootstrap -Operation {operation}\n"
-            + ("Get-SourceRuntimeIdentity\n" if pull_requests else
+            + ("Get-SourceRuntimeIdentity\n" if source_identity else
                "$result=Invoke-VersionedRuntime -Arguments @('--fixture')\n"
                "$result.Output\nexit $result.ExitCode\n")
         )
@@ -148,7 +155,7 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
 
 @pytest.mark.parametrize("shell", support.HOSTS)
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
-@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests"), indirect=True)
+@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests", "agent-ssh"), indirect=True)
 @pytest.mark.parametrize(
     "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
              "cold-uv", "source-install", "source-stamp", "status"),
@@ -211,6 +218,10 @@ def test_codespaces_installer_seed(
             entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
             text = entry.read_text()
             marker = (
+                "_initialize_source_runtime || exit 1\n"
+                if shell == "bash" and seed.scripts.parent.name == "agent-ssh" else
+                "Initialize-SourceRuntime\n"
+                if shell != "bash" and seed.scripts.parent.name == "agent-ssh" else
                 "    _initialize_source_runtime || exit 1\n"
                 if shell == "bash" and seed.scripts.parent.name == "agent-pull-requests" else
                 "if ($Action -in @('install', 'update', 'stamp', 'provision')) { Initialize-SourceRuntime }\n"
@@ -241,8 +252,12 @@ def test_codespaces_installer_seed(
         samples.append(time.monotonic() - started)
         success = mode not in ("missing-uv", "missing-request", "unprepared", "status")
         if mode == "status":
-            expected = "agent-pull-requests status" if seed.scripts.parent.name == "agent-pull-requests" else "Agent Codespaces Status"
-            assert expected in result.stdout, result.stdout + result.stderr
+            if seed.scripts.parent.name == "agent-ssh":
+                # SSH retains source-receipt validation on status, but never acquires.
+                assert result.returncode != 0, result.stdout + result.stderr
+            else:
+                expected = "agent-pull-requests status" if seed.scripts.parent.name == "agent-pull-requests" else "Agent Codespaces Status"
+                assert expected in result.stdout, result.stdout + result.stderr
         else:
             assert (result.returncode == 0) == success, result.stdout + result.stderr
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()

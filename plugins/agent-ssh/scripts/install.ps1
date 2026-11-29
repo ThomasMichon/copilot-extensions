@@ -636,26 +636,13 @@ function Remove-ConsoleTrampolines {
 # anything else (a git checkout) => local.
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
-    <# A python to run the stdlib-only versioned_runtime.py helper (#935).
-       Prefers the freshly-built slot venv python ($VenvDir, present at
-       mark-complete before the link is swapped), then the active link's
-       python, then a real base python via the `py` launcher -- avoiding the
-       Windows Store 'python' alias stub. Returns $null if none. #>
     if ($WheelProfile) { return $WheelPython }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        # Windows venv layout first; `bin/python` is the POSIX layout pwsh sees off Windows.
-        if ($d) { foreach ($rel in 'Scripts\python.exe', 'bin/python') { $p = Join-Path $d $rel; if (Test-Path $p) { return $p } } }
+    if ($Action -eq 'uninstall') {
+        . (Join-Path $PSScriptRoot 'uninstall-runtime.ps1')
+        return Get-UninstallPython
     }
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $launcher = (Get-Command py -ErrorAction Stop).Source
-        $exe = (Invoke-Hidden -FilePath $launcher -ArgList @('-3', '-c', 'import sys; print(sys.executable)')).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    return $null
+    if (-not $script:SshInstallerSelection) { Initialize-SshBootstrap -Operation Inspect }
+    return $script:SshInstallerSelection.Python
 }
 
 function Get-PayloadHash {
@@ -1212,6 +1199,11 @@ function Set-SshRuntimeVersion([string]$Version) {
 
 $PackageVersion = $SrcVersion
 $NativeWheelSelection = $null
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:SshInstallerSelection = $null
+if (-not $WheelProfile -and -not $DryRun -and $Action -in @('install', 'update', 'provision')) {
+    Initialize-SshBootstrap -Operation Prepare
+}
 Initialize-SourceRuntime
 if ($WheelProfile) {
     $NativeWheelSelection = Get-NativeWheelSelection -Python $WheelPython `

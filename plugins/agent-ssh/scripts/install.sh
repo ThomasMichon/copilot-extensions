@@ -435,16 +435,14 @@ _versioned_activate() {
 # === end install-contract:v3 versioned-venv ===
 
 _bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    if [[ "${ACTION:-}" == uninstall ]]; then
+        . "$SCRIPT_DIR/uninstall-runtime.sh"
+        _uninstall_python
+        return
+    fi
+    [[ -n "${SSH_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_ssh_bootstrap Inspect || return
+    printf '%s\n' "$SSH_BOOTSTRAP_PYTHON"
 }
 
 _payload_hash() {
@@ -516,16 +514,7 @@ _versioned_mark_complete() {
 }
 
 _source_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 &&
-                "$candidate" -I -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1; then
-            command -v "$candidate"
-            return 0
-        fi
-    done
-    _fail 'Source runtime selection requires a bootstrap Python interpreter'
-    return 1
+    _bootstrap_python
 }
 
 _source_runtime_identity() {
@@ -993,6 +982,10 @@ _enter_install_lock() {
 # === end install-transaction lock ===
 
 PACKAGE_VERSION="$SRC_VERSION"
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+case "$ACTION:${DRY_RUN:-0}" in
+    install:0|update:0|provision:0) _initialize_ssh_bootstrap Prepare || exit $? ;;
+esac
 _initialize_source_runtime || exit 1
 if [[ "$ACTION" == uninstall ]]; then
     source "$SCRIPT_DIR/uninstall-runtime.sh"
