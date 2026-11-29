@@ -1,0 +1,9 @@
+{
+  "comment": "Expand stored managed-stop readers before enabling identity-pinned stop writes",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
