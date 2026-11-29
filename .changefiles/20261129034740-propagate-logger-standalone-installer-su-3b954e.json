@@ -1,0 +1,9 @@
+{
+  "comment": "Propagate Logger standalone installer support metadata",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
