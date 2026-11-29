@@ -1,0 +1,9 @@
+{
+  "comment": "Retain shared native removal controls with prepared SSH interpreter selection.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}
