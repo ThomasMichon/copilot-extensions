@@ -7,6 +7,16 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [registration-authority fixture correspondence](journal/2026/11.28-registration-authority-fixture-correspondence.md)
+matches #6708/#6709's complete shared three-failure context to the fixture-only
+#6726 repair, not only their differing title tests. The exact current terminal,
+owning-project fallback and ambient-preference assertions remain, with the
+registration-specific resolver bound to their synthetic project configuration.
+Only those two retained-prior rows become separate candidates. At the retained
+573-identity observation there are 29 retained-prior rows and two candidates;
+every other current outcome count is unchanged. No final metadata unit,
+tracker effect, new census, test execution or native result is claimed.
+
 The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
 reuses #6636's complete qualified original and source study. A matching
 successful hosted build closes its previously unverified witness gap:
@@ -29,7 +39,7 @@ credit. Its title/body and discussion remain unread.
 
 The actual current intersection is 299 pending, 221 current-retained,
 31 retained-prior, ten retained-new, six spent-open, five excluded and one
-coordination record. No candidate remains. Only #6636/#14979's outcome/gap
+coordination record. No candidate remains from that unsigned-build slice. Only #6636/#14979's outcome/gap
 pairs change; all other rows, historical values and source/resource limits
 remain. Global census/roster reads do not renew #6636's spent final unit.
 
