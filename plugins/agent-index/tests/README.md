@@ -13,6 +13,8 @@ The vendored-library registry controls use the real prepared helper without
 site packages. They cover explicit checkout paths, `srcroot`, home expansion,
 Unicode/spaces/apostrophes, missing libraries, malformed registry input and
 missing preparation, including unrelated dotted and quoted repository keys.
+Plain names such as `nan`, `inf`, `true` and `null` remain strings rather
+than undergoing value coercion; decoded duplicate keys still refuse.
 Vendored and checkout precedence, source-qualified
 missing-dependency refusal and optional common-checkout fallback remain intact.
 Registry and caller environment are preserved; the fixtures acquire no

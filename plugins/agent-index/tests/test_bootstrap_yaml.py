@@ -118,6 +118,12 @@ def test_fallback_preserves_whitespace_content_and_folded_boundaries(body: str, 
     ("owner/repo", "owner/repo"),
     ("2026-notes", "2026-notes"),
     ("other repo", "other repo"),
+    ("nan", "nan"),
+    ("NaN", "NaN"),
+    ("inf", "inf"),
+    ("Infinity", "Infinity"),
+    ("true", "true"),
+    ("null", "null"),
     ("'quoted.repo'", "quoted.repo"),
     ('"quoted: repo"', "quoted: repo"),
     ("'owner''s repo'", "owner's repo"),
@@ -131,11 +137,20 @@ def test_fallback_preserves_legacy_registry_string_keys(
 
 
 @pytest.mark.parametrize("flow", [False, True])
-def test_fallback_rejects_duplicate_keys_after_quote_decoding(flow: bool) -> None:
+@pytest.mark.parametrize("name", ["other.repo", "nan", "null"])
+def test_fallback_rejects_duplicate_keys_after_quote_decoding(flow: bool, name: str) -> None:
     module = _module()
     body = (
-        'repos: {other.repo: {}, "other.repo": {}}\n'
-        if flow else 'repos:\n  other.repo: {}\n  "other.repo": {}\n'
+        f'repos: {{{name}: {{}}, "{name}": {{}}}}\n'
+        if flow else f'repos:\n  {name}: {{}}\n  "{name}": {{}}\n'
     )
-    with pytest.raises(module.ConfigError, match="duplicate key: other.repo"):
+    with pytest.raises(module.ConfigError, match="duplicate key: " + name):
         module._parse_simple_yaml(body)
+
+
+@pytest.mark.parametrize("key", ["&repo", "*repo", "!repo", "[repo]", "{repo: empty}"])
+def test_fallback_requires_quotes_for_non_scalar_key_syntax(key: str) -> None:
+    module = _module()
+    with pytest.raises(module.ConfigError):
+        module._parse_simple_yaml(f"repos:\n  {key}: {{}}\n")
+    assert module._parse_simple_yaml(f'repos:\n  "{key}": {{}}\n') == {"repos": {key: {}}}

@@ -206,6 +206,7 @@ def test_vendored_registry_uses_prepared_stdlib_reader(
     repositories = (
         "repos:\n  other.repo: {}\n  .hidden: {}\n"
         "  owner/repo: {}\n  2026-notes: {}\n  other repo: {}\n"
+        "  nan: {}\n  NaN: {}\n  inf: {}\n  Infinity: {}\n  true: {}\n  null: {}\n"
         "  'owner''s repo': {}\n  \"other: repo\": {}\n  \"copilot-extensions\":\n"
     )
     if scenario == "registry-srcroot":
