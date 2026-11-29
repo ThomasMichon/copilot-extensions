@@ -6,7 +6,7 @@ import argparse
 import shlex
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import config as cfg, output, pr_ops, tracking, worktree_identity
 from . import context_cli, pr_config
@@ -15,7 +15,12 @@ if TYPE_CHECKING:
     from .pr_selected_publication import Publication
 
 
-def add_parsers(sub) -> None:
+def _err_exit(msg: str) -> int:
+    output.err(msg)
+    return 1
+
+
+def add_parsers(sub: Any) -> None:
     p = sub.add_parser("set-pr", help="Record PR metadata (URL/number/state) on a worktree")
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument("--url", default=None, help="PR URL")
@@ -202,7 +207,7 @@ def cmd_set_pr(args: argparse.Namespace) -> int:
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id, project=config.repo_name)
 
     result = pr_ops.set_pr(
@@ -276,7 +281,7 @@ def cmd_pr_abandon(args: argparse.Namespace) -> int:
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     result = pr_ops.abandon_pr(
@@ -320,7 +325,7 @@ def cmd_pr_ready(args: argparse.Namespace) -> int:
         ctx = output.stdout_to_stderr()
         ctx.__enter__()
     else:
-        ctx = None  # type: ignore[assignment]
+        ctx = None
 
     try:
         try:
@@ -396,7 +401,7 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     repo_cfg = config.default_repo
@@ -582,7 +587,7 @@ def cmd_pr_nudge(args: argparse.Namespace) -> int:
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     result = pr_nudge_ops.pr_nudge(worktree_id, config=config)
@@ -615,7 +620,7 @@ def cmd_pr_complete(args: argparse.Namespace) -> int:
     if any(getattr(args, name, None) is not None for name in ("repo", "expected_branch", "expected_head")):
         from . import pr_source_complete
 
-        return pr_source_complete.emit(args, pr_source_complete.complete(args))
+        return int(pr_source_complete.emit(args, pr_source_complete.complete(args)))  # type: ignore[no-untyped-call]
     use_json = getattr(args, "json", False)
     try:
         config = cfg.load_config(Path(args.config) if args.config else None)
@@ -626,7 +631,7 @@ def cmd_pr_complete(args: argparse.Namespace) -> int:
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     result = pr_complete.complete_worktree(
@@ -661,7 +666,7 @@ def cmd_pr_diff(args: argparse.Namespace) -> int:
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     result = pr_reviewer_ops.pr_diff(worktree_id, config=config)
@@ -698,7 +703,7 @@ def cmd_pr_comment(args: argparse.Namespace, *, publication: Publication | None 
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     result = pr_reviewer_ops.pr_comment(worktree_id, args.body, config=config)
@@ -732,7 +737,7 @@ def cmd_pr_review(args: argparse.Namespace, *, publication: Publication | None =
     worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
     if not worktree_id:
         msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
-        return output._json_error(msg) if use_json else (output.err(msg) or 1)
+        return output._json_error(msg) if use_json else _err_exit(msg)
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     result = pr_reviewer_ops.pr_review(

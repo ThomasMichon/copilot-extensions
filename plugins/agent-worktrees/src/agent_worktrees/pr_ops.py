@@ -1106,9 +1106,9 @@ def _ensure_pr_claim(
         for c in record.resources
     )
     try:
-        tracking.add_resource_claim(  # type: ignore[attr-defined]
+        tracking.add_resource_claim(
             record,
-            tracking.ResourceClaim(  # type: ignore[attr-defined]
+            tracking.ResourceClaim(
                 kind="pr", ref=ref, created_at=tracking._now_iso(),
                 state=obligations.ACTIVE,
                 note=f"PR #{pr.number}" + (f" ({pr.repo})" if pr.repo else ""),
@@ -1142,7 +1142,7 @@ def _release_pr_claim(record: tracking.WorktreeRecord | None, pr: PRRecord | Non
     match = next((c for c in record.resources if c.kind == "pr" and c.ref == ref), None)
     if match is None or not match.is_live:
         return None
-    settled = tracking.settle_resource_claim(record, ref, obligations.RELEASED, save=False)  # type: ignore[attr-defined]
+    settled = tracking.settle_resource_claim(record, ref, obligations.RELEASED, save=False)
     return ref if settled is not None else None
 
 

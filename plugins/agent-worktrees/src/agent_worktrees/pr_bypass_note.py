@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 def self_merge_bypass_note(
-    flow, provider, repo: str, number: int | None, *,
+    flow: Any, provider: Any, repo: str, number: int | None, *,
     api_base: str = "", token: str | None = None,
     expected_head_sha: str = "", hold_labels: tuple[str, ...] = (),
     wip_title_prefixes: tuple[str, ...] = (),
@@ -58,7 +60,7 @@ def _review_login(review: object) -> str:
     return str(getattr(review, "user", "") or getattr(review, "reviewer", "") or "")
 
 
-def bypass_review_approval(flow, snap, bypass_note: str | None) -> str | None:
+def bypass_review_approval(flow: Any, snap: Any, bypass_note: str | None) -> str | None:
     """Return :data:`BYPASS_APPROVAL_LABEL` when a self-merge PR is approved.
 
     ``bypass_note`` must come from :func:`self_merge_bypass_note` for the same
@@ -113,7 +115,7 @@ def bypass_review_approval(flow, snap, bypass_note: str | None) -> str | None:
     return BYPASS_APPROVAL_LABEL
 
 
-def apply_bypass_approval(payload: dict, approval: str | None) -> dict:
+def apply_bypass_approval(payload: dict[str, Any], approval: str | None) -> dict[str, Any]:
     """Mark a pr-watch payload's ``merge`` block approved via review bypass.
 
     Ready for a direct merge only when nothing else blocks: no conflict, hold,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from typing import Any
 
 from . import output
 
@@ -31,7 +32,7 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _target(operands: list[str], config) -> tuple[str, int, str]:
+def _target(operands: list[str], config: Any) -> tuple[str, int, str]:
     """``(repo slug, number, error)`` for the operands."""
     from . import tracking, worktree_identity
     from . import config as cfg
@@ -58,7 +59,7 @@ def _target(operands: list[str], config) -> tuple[str, int, str]:
     return active.repo or record.repo or "", int(active.number), ""
 
 
-def read_target(operands: list[str], config_path: str | None, verb: str) -> tuple[int, dict]:
+def read_target(operands: list[str], config_path: str | None, verb: str) -> tuple[int, dict[str, Any]]:
     """Resolve the PR the operands name and read it once through its repo's own
     ``PRProvider`` (``get_bar_snapshot``): ``(0, context)``, or ``(exit code, {})``
     after reporting why. Shared by ``pr bar`` and ``pr rounds``."""
@@ -76,7 +77,7 @@ def read_target(operands: list[str], config_path: str | None, verb: str) -> tupl
         output.err(error or f"'{slug}' isn't an owner/name repo slug.")
         return 2, {}
     resolution = pr_config.resolve_repo_config_for_slug(config, slug)
-    if not resolution.resolved:
+    if not resolution.resolved or resolution.repo_config is None:
         output.err(f"pr {verb}: {slug!r} isn't a registered repo this machine can resolve a PR "
                    "binding for; register it (agent-worktrees repos add) so its own provider, "
                    "host and token are used. Refusing to use another repo's binding.")
