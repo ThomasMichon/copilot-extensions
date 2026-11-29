@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [native-readiness and whole-program comparison](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
+qualifies new report #15003 without confusing successful artifact retention
+with its failed installed-Manager readiness step and skipped semantics/binding.
+Thirteen later #4876 refinements and three whole #6234/#6274/#6394 contracts
+retain their distinct program, operational and actual-owner decision gaps.
+The #6394 unsupported-retirement correction remains in force; planned receiving
+or another contributor's claim is not the retained BT4 owner's decision.
+Five research pairs change, with all five issues OPEN and no tracker effect,
+final completion unit, fresh census, native operation or source/custody waiver.
+
 The [further runtime-copy receiving](two-further-runtime-copy-reports.md)
 preserves both complete #8985/#9092 requests in existing OPEN #5939 after
 reviewed #15011, entire actual receiving/readback, disclosed acknowledgments

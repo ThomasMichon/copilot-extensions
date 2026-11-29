@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - New native-readiness failure and four whole retained program/phase contracts](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
+
 - [2026-11-29 - Whole runtime-copy receiving; two audited NOT_PLANNED report supersessions and a complete 570-open observation](journal/2026/11.29-further-copy-receiving-and-live-projection.md#actual-whole-receiving-and-separately-audited-supersession)
 
 - [2026-11-29 - Two conditional runtime-copy report receivings and a live instruction-projection keeper](journal/2026/11.29-further-copy-receiving-and-live-projection.md)
