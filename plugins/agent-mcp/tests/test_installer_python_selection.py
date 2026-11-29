@@ -79,22 +79,26 @@ function Get-Command {{
 
 
 @pytest.mark.parametrize("host", HOSTS)
-@pytest.mark.parametrize("uv", ["available", "fails", "missing"])
-def test_venv_fallback_retains_selected_python(tmp_path: Path, host: str, uv: str) -> None:
+@pytest.mark.parametrize("scenario", ["created", "failed", "existing"])
+def test_application_construction_retains_managed_owner(
+    tmp_path: Path, host: str, scenario: str,
+) -> None:
     start = SOURCE.index("# -- 2. Create venv")
     start = SOURCE.index("if ($Force -or -not (Test-Path $VenvPython)) {", start)
     end = SOURCE.index("# -- 3. Install the package", start)
-    selected = tmp_path / "supported" / "python.exe"
     venv = tmp_path / "candidate"
     venv_python = venv / "Scripts" / "python.exe"
+    if scenario == "existing":
+        venv_python.parent.mkdir(parents=True)
+        venv_python.write_text("")
     script = f"""
 $env:OS='Windows_NT'
-$pythonCmd={_ps(selected)}
 $VenvDir={_ps(venv)}
 $VenvPython={_ps(venv_python)}
 $Force=$false
 $script:RuntimeConstructionReuse=$false
-$calls=New-Object 'System.Collections.Generic.List[object]'
+$calls=New-Object 'System.Collections.Generic.List[string]'
+$failure=$null
 function Invoke-VersionedSlotClean {{}}
 function Write-Step {{}}
 function Write-Ok {{}}
@@ -102,24 +106,27 @@ function Write-Skip {{}}
 function Write-Fail {{ param($Message); throw $Message }}
 function Get-Command {{
     param($Name, $ErrorAction)
-    if ($Name -eq 'uv' -and {_ps(uv)} -ne 'missing') {{ return 'uv' }}
+    throw 'Ambient command discovery was attempted'
 }}
 function Invoke-Hidden {{
     param($FilePath, $ArgList)
-    $calls.Add(@{{file=$FilePath;args=@($ArgList)}})
-    $global:LASTEXITCODE=0
-    if ($FilePath -eq 'uv' -and {_ps(uv)} -eq 'fails') {{ $global:LASTEXITCODE=1; return }}
+    throw 'Constructor bypassed the managed owner'
+}}
+function New-McpApplicationVenv {{
+    $calls.Add('managed-owner')
+    if ({_ps(scenario)} -eq 'failed') {{ return $false }}
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $VenvPython))
     [IO.File]::WriteAllText($VenvPython, '')
+    return $true
 }}
+try {{
 {SOURCE[start:end]}
-ConvertTo-Json -InputObject @($calls.ToArray()) -Depth 4 -Compress
+}} catch {{ $failure=$_.Exception.Message }}
+@{{calls=@($calls.ToArray());failure=$failure;exists=(Test-Path $VenvPython)}} |
+    ConvertTo-Json -Depth 4 -Compress
 """
-    calls = _run(host, script, tmp_path)
-    assert isinstance(calls, list)
-    if uv != "missing":
-        arguments = calls[0]["args"]
-        assert arguments[arguments.index("--python") + 1] == str(selected)
-    if uv != "available":
-        assert calls[-1]["file"] == str(selected)
-        assert calls[-1]["args"] == ["-m", "venv", str(venv)]
+    details = _run(host, script, tmp_path)
+    assert isinstance(details, dict)
+    assert details["calls"] == ([] if scenario == "existing" else ["managed-owner"])
+    assert details["exists"] == (scenario != "failed")
+    assert bool(details["failure"]) == (scenario == "failed")

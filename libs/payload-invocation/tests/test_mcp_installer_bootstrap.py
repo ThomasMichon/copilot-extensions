@@ -21,7 +21,7 @@ seed = shared.seed
 def _function(seed: shared.Seed, name: str, shell: str, *, source: bool = False) -> str:
     suffix = "sh" if shell == "bash" else "ps1"
     entry = seed.scripts / (("source-runtime." if source else "init.") + suffix)
-    pattern = rf"^{name}\(\) \{{.*?^\}}" if shell == "bash" else rf"^function {name} \{{.*?^\}}"
+    pattern = rf"^{name}\(\) [{{(].*?^[}})]" if shell == "bash" else rf"^function {name} \{{.*?^\}}"
     match = re.search(pattern, entry.read_text(), re.M | re.S)
     assert match is not None
     return match.group()
@@ -214,6 +214,9 @@ def test_mcp_stamp_retains_bootstrap_after_checkout_removal(
     for name in (
         "bootstrap-uv.sh", "bootstrap-uv.ps1", "installer-instance-python-version.txt",
         "native_owned.sh", "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "installer-engine.sh", "installer-engine.ps1", "installer_pip_index.py",
+        "installer_dependency_policy.py", "installer_dependency_config.py",
+        "installer_dependency_arguments.py", "installer_retained_content.py",
     ):
         assert (snapshot / "scripts" / name).is_file(), name
     source = seed.scripts.parents[2]
@@ -224,6 +227,13 @@ def test_mcp_stamp_retains_bootstrap_after_checkout_removal(
     assert text.count(marker) == 1
     probe = "import json,sys; print(json.dumps(sys.executable))"
     text = text.replace(marker, marker + (
+        "function Write-Step {}\n"
+        "foreach ($name in @('UV_CONFIG_FILE','UV_INDEX_URL','UV_DEFAULT_INDEX','UV_INDEX')) {\n"
+        " Remove-Item -LiteralPath \"Env:\\$name\" -ErrorAction SilentlyContinue\n"
+        "}\n$env:UV_NO_CONFIG='1'\n"
+        "$env:PIP_INDEX_URL='https://snapshot.example.invalid/simple'\n"
+        "Ensure-UvIndex -UvCommand (Get-McpApplicationUv)\n"
+        "if ($env:UV_DEFAULT_INDEX -cne $env:PIP_INDEX_URL) { throw 'Snapshot reader closure failed' }\n"
         f"& (Get-BootstrapPython -ExternalOnly) -I -B -c {quote(probe, shell)}\n"
         "exit $LASTEXITCODE\n"
     ))

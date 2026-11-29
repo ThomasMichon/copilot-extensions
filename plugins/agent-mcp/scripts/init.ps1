@@ -386,6 +386,7 @@ function Write-Ok      { param([string]$Msg) Write-Host "  [OK]   $Msg" -Foregro
 function Write-Skip    { param([string]$Msg) Write-Host "  [SKIP] $Msg" -ForegroundColor Cyan }
 function Write-Fail    { param([string]$Msg) Write-Host "  [FAIL] $Msg" -ForegroundColor Red }
 function Write-Step    { param([string]$Msg) Write-Host "  ...    $Msg" -ForegroundColor DarkGray }
+function Write-Warn    { param([string]$Msg) [Console]::Error.WriteLine($Msg) }
 
 # -- Paths --------------------------------------------------------------
 
@@ -482,6 +483,85 @@ function Get-BootstrapPython {
     if ($preferred) { return $preferred }
     if (-not $script:McpInstallerSelection) { Initialize-McpBootstrap -Operation Inspect }
     return $script:McpInstallerSelection.Python
+}
+
+function Get-McpApplicationUv {
+    if ($WheelProfile) { return $WheelUv }
+    if ($script:McpInstallerSelection) { return $script:McpInstallerSelection.Uv }
+    $support = Get-McpInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $capture = {
+        param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+        $diagnostic = ''
+        $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+            -InputText '' -ErrorOutput ([ref]$diagnostic) -TimeoutMilliseconds 30000
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic }
+    }
+    $uv = Find-McpInstallerUv -InvokeCaptured $capture
+    if (-not $uv) { throw 'Prepared installer UV is unavailable' }
+    return $uv
+}
+
+function Ensure-UvIndex {
+    param([Parameter(Mandatory)][string]$UvCommand)
+    if ($env:UV_INDEX_URL -or $env:UV_DEFAULT_INDEX) { return }
+    $helper = Join-Path (Get-McpInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
+    }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
+    }
+    $arguments = @('-I', '-B', '-X', 'utf8', $helper, '--uv', $UvCommand, '--json')
+    if ($sitePrefix) { $arguments += @('--site-prefix', $sitePrefix) }
+    $diagnostic = ''
+    $output = Invoke-Hidden -FilePath (Get-BootstrapPython) -ArgList $arguments `
+        -InputText '' -ErrorOutput ([ref]$diagnostic)
+    if ($LASTEXITCODE -ne 0) { throw "Package index configuration reader failed: $diagnostic" }
+    $index = if ($output) { $output | ConvertFrom-Json } else { '' }
+    if ($index) {
+        $env:UV_DEFAULT_INDEX = $index
+        Write-Step 'uv index derived from pip config (governed-feed bridge)'
+    }
+}
+
+function New-McpApplicationVenv {
+    $support = Get-McpInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
+function Install-McpPackage {
+    param([string[]]$Arguments)
+    Invoke-Hidden -FilePath $VenvPython -ArgList (
+        @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', $uvPath, '--', '--python', $VenvPython) + $Arguments
+    ) | Out-Null
 }
 
 function Get-PayloadHash {
@@ -911,29 +991,8 @@ if (-not (Test-Path $PkgSrcDir)) {
     throw "Package source not found at $PkgSrcDir"
 }
 
-$hasWinget = $null -ne (Get-Command winget -ErrorAction SilentlyContinue)
-
-$pythonCmd = Get-BootstrapPython -ExternalOnly
-if (-not $pythonCmd) {
-    Write-Fail 'MCP setup requires an existing Python 3.11+ bootstrap interpreter'
-    Write-Host '  Install Python from https://python.org or via winget:' -ForegroundColor DarkGray
-    Write-Host '    winget install Python.Python.3.13' -ForegroundColor DarkGray
-    throw 'MCP setup requires an existing Python 3.11+ bootstrap interpreter'
-}
-Write-Ok "Python: $pythonCmd"
-
-# Check for uv -- install via winget if missing
-if (-not $WheelProfile -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    if ($hasWinget) {
-        Write-Step 'uv not found -- installing via winget...'
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        & winget install --id astral-sh.uv --accept-source-agreements --accept-package-agreements 2>&1 | Out-Null
-        $ErrorActionPreference = $prevEAP
-        $env:PATH = (Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'Machine') + ';' + (Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'User')
-        if (Get-Command uv -ErrorAction SilentlyContinue) { Write-Ok 'uv installed' }
-    }
-}
+$uvPath = Get-McpApplicationUv
+. (Join-Path (Get-McpInstallerSupport) 'installer-engine.ps1')
 
 # -- 1. Create directories ---------------------------------------------
 
@@ -948,46 +1007,10 @@ Write-Ok "Directories: $InstallDir"
 
 [void](Invoke-VersionedSlotClean)
 if (-not $script:RuntimeConstructionReuse) {
+Ensure-UvIndex -UvCommand $uvPath
 if ($Force -or -not (Test-Path $VenvPython)) {
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    # Prefer a SAC-trusted signed base Python via `--copies` so the venv
-    # python.exe is signed (Smart App Control blocks the unsigned uv-managed
-    # python); then uv; then plain python -m venv.
-    $signedBase = $null
-    if ($env:OS -eq 'Windows_NT' -and (Get-Command py -ErrorAction SilentlyContinue)) {
-        foreach ($v in '3.13', '3.12', '3.11') {
-            $probeError = ''
-            $cand = (Invoke-Hidden -FilePath py -ArgList @("-$v", '-c', 'import sys;print(sys.executable)') -ErrorOutput ([ref]$probeError) | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path $cand)) {
-                try { if ((Get-AuthenticodeSignature $cand).Status -eq 'Valid') { $signedBase = $cand; break } } catch {}
-            } elseif ($probeError) {
-                Write-Verbose $probeError
-            }
-        }
-    }
-    if ($signedBase -and (Test-Path $VenvPython)) {
-        try { if ((Get-AuthenticodeSignature $VenvPython).Status -ne 'Valid') { Remove-Item -Recurse -Force $VenvDir -ErrorAction Stop } } catch {}
-    }
-    if ($signedBase -and -not (Test-Path $VenvPython)) {
-        Invoke-Hidden -FilePath $signedBase -ArgList @('-m', 'venv', '--copies', $VenvDir) | Out-Null
-    }
-    if (-not (Test-Path $VenvPython)) {
-        if (Get-Command uv -ErrorAction SilentlyContinue) {
-            Write-Step 'Creating venv via uv...'
-            Invoke-VersionedSlotClean
-            Invoke-Hidden -FilePath uv -ArgList @('venv', $VenvDir, '--python', $pythonCmd, '--allow-existing') | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                Write-Step 'uv venv failed -- falling back to python -m venv'
-                Invoke-Hidden -FilePath $pythonCmd -ArgList @('-m', 'venv', $VenvDir) | Out-Null
-            }
-        } else {
-            Write-Step 'Creating venv via python -m venv...'
-            Invoke-Hidden -FilePath $pythonCmd -ArgList @('-m', 'venv', $VenvDir) | Out-Null
-        }
-    }
-    $ErrorActionPreference = $prevEAP
-    if (-not (Test-Path $VenvPython)) {
+    Write-Step 'Creating application venv via managed uv...'
+    if (-not (New-McpApplicationVenv) -or -not (Test-Path $VenvPython)) {
         Write-Fail "Venv creation failed -- $VenvPython not found"
         throw "Venv creation failed -- $VenvPython not found"
     }
@@ -1004,13 +1027,7 @@ $ErrorActionPreference = 'Continue'
 # Pre-strip any locked console-script trampoline so uv can overwrite it (os err 5).
 Remove-ConsoleTrampolines -VenvDir $VenvDir
 
-# -- 2b. Preinstall workspace path deps (non-uv fallback) --------------
-# `agent-credential-relay`/`agent-procutil`/`agent-single-instance-lease`
-# are `uv`-editable canonical references (vendor-pointer-generalization
-# effort, Phase 1: no local copy in a dev checkout at all); `agent-zdd` is
-# a real local copy. These and the execution driver are workspace path deps, so
-# when `uv` is unavailable the fallback below (bare `python -m pip
-# install`) cannot resolve any of them without this explicit preinstall.
+# -- 2b. Preinstall workspace path deps -------------------------------
 foreach ($lib in @(
     @{ Dir = 'credential-relay'; Pkg = 'agent-credential-relay' },
     @{ Dir = 'agent-procutil'; Pkg = 'agent-procutil' },
@@ -1023,11 +1040,7 @@ foreach ($lib in @(
         $libDir = Join-Path $PluginDir "..\..\libs\$($lib.Dir)"
     }
     if (Test-Path (Join-Path $libDir 'pyproject.toml')) {
-        if (Get-Command uv -ErrorAction SilentlyContinue) {
-            Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, '--reinstall-package', $lib.Pkg, $libDir, '--quiet') | Out-Null
-        } else {
-            Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, '--quiet', $libDir) | Out-Null
-        }
+        Install-McpPackage -Arguments @('--reinstall-package', $lib.Pkg, $libDir, '--quiet')
         if ($LASTEXITCODE -ne 0) {
             Write-Fail "$($lib.Dir) library install failed"
             throw "$($lib.Dir) library install failed (exit $LASTEXITCODE)"
@@ -1035,11 +1048,7 @@ foreach ($lib in @(
     }
 }
 
-if (Get-Command uv -ErrorAction SilentlyContinue) {
-    Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, $PluginDir, '--quiet') | Out-Null
-} else {
-    Invoke-Hidden -FilePath $VenvPython -ArgList @('-I', (Join-Path $PSScriptRoot 'installer_dependency_policy.py'), '--uv', 'uv', '--', '--python', $VenvPython, '--quiet', $PluginDir) | Out-Null
-}
+Install-McpPackage -Arguments @($PluginDir, '--quiet')
 $pkgResult = $LASTEXITCODE
 $ErrorActionPreference = $prevEAP
 if ($pkgResult -ne 0) {

@@ -315,44 +315,41 @@ VENV_PYTHON="$VENV_DIR/bin/python"
 LINK_DIR="$VENV_DIR"
 
 # --- self-provisioning (runtime-self-provisioning pattern) -------------------
-# Vendor a standalone uv when absent (pristine box has neither uv nor pip/venv).
-_ensure_uv() {
-    command -v uv >/dev/null 2>&1 && return 0
-    local tooldir="$INSTALL_DIR/tool"
-    if [[ -x "$tooldir/uv" ]]; then export PATH="$tooldir:$PATH"; return 0; fi
-    _step "uv not found -- vendoring a standalone uv into $tooldir"
-    mkdir -p "$tooldir"
-    local url="https://astral.sh/uv/install.sh" script="$tooldir/uv-install.sh" got=""
-    if command -v curl >/dev/null 2>&1; then curl -LsSf "$url" -o "$script" 2>/dev/null && got=1; fi
-    if [[ -z "$got" ]] && command -v wget >/dev/null 2>&1; then wget -qO "$script" "$url" 2>/dev/null && got=1; fi
-    if [[ -z "$got" ]] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$url" "$script" <<'PY' 2>/dev/null && got=1
-import sys, urllib.request
-urllib.request.urlretrieve(sys.argv[1], sys.argv[2])
-PY
-    fi
-    if [[ -n "$got" && -s "$script" ]]; then
-        env UV_INSTALL_DIR="$tooldir" UV_UNMANAGED_INSTALL="$tooldir" INSTALLER_NO_MODIFY_PATH=1 sh "$script" >/dev/null 2>&1 || true
-    fi
-    [[ -x "$tooldir/bin/uv" && ! -x "$tooldir/uv" ]] && ln -sf "$tooldir/bin/uv" "$tooldir/uv" 2>/dev/null || true
-    if [[ -x "$tooldir/uv" ]]; then export PATH="$tooldir:$PATH"; _ok "Vendored uv into $tooldir"; return 0; fi
-    return 1
-}
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_mcp_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    py="$(_bootstrap_python)" || return
+    idx="$("$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
+}
+
+_create_application_venv() (
+    local support
+    support="$(_mcp_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.11
+    ' mcp-application-construction "$support" "$UV_CMD" "$VENV_DIR"
+)
+
+_install_mcp_package() {
+    "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv "$UV_CMD" -- "$@"
 }
 # Deploy the self-provisioning binstub (install-on-first-use). Fast path execs the
 # venv's `python -m agent_mcp`; otherwise it provisions on first use -- announcing
@@ -802,30 +799,8 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-# Find a Python interpreter
-PYTHON_CMD="$WHEEL_PYTHON"
-if [[ -z "$PYTHON_CMD" ]]; then
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1; then
-            if "$candidate" --version 2>&1 | grep -qi python; then
-                PYTHON_CMD="$candidate"
-                break
-            fi
-        fi
-    done
-fi
-if [[ -z "$PYTHON_CMD" ]]; then
-    _fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-fi
-_ok "Python: $PYTHON_CMD"
-
-HAVE_UV=1
-if [[ -z "$WHEEL_PROFILE" ]]; then
-    _ensure_uv_index
-    HAVE_UV=0
-    if _ensure_uv; then HAVE_UV=1; fi
-fi
+UV_CMD="${WHEEL_UV:-${MCP_INSTALLER_UV:-}}"
+[[ -n "$UV_CMD" ]] || { _fail 'Prepared installer UV is unavailable'; exit 1; }
 
 # -- 1. Directories ----------------------------------------------------
 mkdir -p "$INSTALL_DIR" "$LOCAL_BIN"
@@ -834,30 +809,10 @@ _ok "Directories: $INSTALL_DIR"
 # -- 2. Venv -----------------------------------------------------------
 _versioned_slot_clean || exit 1
 if [[ "$_RUNTIME_CONSTRUCTION_REUSE" != 1 ]]; then
+_ensure_uv_index || exit 1
 if [[ "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" ]]; then
-    # The bootstrap interpreter may be older than the package floor; the
-    # runtime uses it only when it satisfies 3.11, otherwise uv supplies 3.11.
-    RUNTIME_PYTHON_CMD=""
-    if "$PYTHON_CMD" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1; then
-        RUNTIME_PYTHON_CMD="$PYTHON_CMD"
-    fi
-    if [[ "$HAVE_UV" -eq 1 ]]; then
-        _step 'Creating venv via uv...'
-        _versioned_slot_clean
-        uv venv "$VENV_DIR" --python "${RUNTIME_PYTHON_CMD:-3.11}" --allow-existing >/dev/null 2>&1 || {
-            if [[ -n "$RUNTIME_PYTHON_CMD" ]]; then
-                _step 'uv venv failed -- falling back to python -m venv'
-                "$RUNTIME_PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1
-            else
-                _fail "uv venv failed and $PYTHON_CMD is older than Python 3.11"
-            fi
-        }
-    elif [[ -n "$RUNTIME_PYTHON_CMD" ]]; then
-        _step 'Creating venv via python -m venv...'
-        "$RUNTIME_PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1
-    else
-        _fail "Python 3.11+ is required for the runtime; $PYTHON_CMD is older and uv is unavailable"
-    fi
+    _step 'Creating application venv via managed uv...'
+    _create_application_venv || exit 1
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1
@@ -867,15 +822,8 @@ else
     _skip 'Venv already exists'
 fi
 
-# -- 2b. Preinstall workspace path deps (non-uv fallback) --------------
+# -- 2b. Preinstall workspace path deps -------------------------------
 _assert_source_runtime || exit 1
-# `agent-credential-relay`/`agent-procutil`/`agent-single-instance-lease`
-# are `uv`-editable canonical references (vendor-pointer-generalization
-# effort, Phase 1: no local copy in a dev checkout at all); `agent-zdd` is
-# a real local copy. All 4 are `[tool.uv.sources]` workspace path deps, so
-# when `uv` is unavailable the fallback below (bare `python -m pip
-# install`) cannot resolve any of them without this explicit preinstall --
-# it does NOT honor `[tool.uv.sources]` at all.
 for _lib_entry in \
     'credential-relay:agent-credential-relay' \
     'agent-procutil:agent-procutil' \
@@ -889,12 +837,8 @@ for _lib_entry in \
         _lib_path="$(cd "$PLUGIN_DIR/../.." && pwd)/libs/$_lib_dir_name"
     fi
     if [[ -f "$_lib_path/pyproject.toml" ]]; then
-        if [[ "$HAVE_UV" -eq 1 ]]; then
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --reinstall-package "$_lib_pkg_name" \
-                "$_lib_path" --quiet || _lib_install_rc=$?
-        else
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$_lib_path" || _lib_install_rc=$?
-        fi
+        _install_mcp_package --python "$VENV_PYTHON" --reinstall-package "$_lib_pkg_name" \
+            "$_lib_path" --quiet || _lib_install_rc=$?
         if [[ "${_lib_install_rc:-0}" -ne 0 ]]; then
             _fail "$_lib_dir_name library install failed"
             exit 1
@@ -904,16 +848,9 @@ for _lib_entry in \
 done
 
 # -- 3. Install the package into the venv ------------------------------
-if [[ "$HAVE_UV" -eq 1 ]]; then
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet 2>/dev/null; then
-        _fail 'Failed to install agent-mcp package into venv'
-        exit 1
-    fi
-else
-    if ! "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" --quiet "$PLUGIN_DIR" 2>/dev/null; then
-        _fail 'Failed to install agent-mcp package into venv'
-        exit 1
-    fi
+if ! _install_mcp_package --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet 2>/dev/null; then
+    _fail 'Failed to install agent-mcp package into venv'
+    exit 1
 fi
 _ok 'Package installed: agent-mcp'
 
