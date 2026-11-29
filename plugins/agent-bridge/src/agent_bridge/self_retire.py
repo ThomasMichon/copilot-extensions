@@ -38,6 +38,7 @@ def is_superseded(
     *,
     read_table=routing.read_table,
     is_listening=_is_listening,
+    forward_is_live=None,
 ) -> bool:
     """Has a live, strictly-newer daemon generation superseded us?
 
@@ -48,7 +49,7 @@ def is_superseded(
     caller (the daemon's guarded loop treats a raised check as "stay alive").
     """
     table = read_table(config_dir)
-    if _replaced_by_forward(table, is_listening):
+    if _replaced_by_forward(table, is_listening, forward_is_live):
         return True
     return _lib_is_superseded(
         table, my_pid, my_generation, is_listening=is_listening
@@ -74,16 +75,26 @@ def is_replaced_by_forward(
     *,
     read_table=routing.read_table,
     is_listening=_is_listening,
+    forward_is_live=None,
 ) -> bool:
     """Has a live explicit forwarded host bridge replaced this daemon's route?"""
-    return _replaced_by_forward(read_table(config_dir), is_listening)
+    return _replaced_by_forward(read_table(config_dir), is_listening, forward_is_live)
 
 
-def _replaced_by_forward(table, is_listening) -> bool:
+def _forward_answers_health(active: dict) -> bool:
+    from .routing_state import probe_forwarded_route
+
+    return probe_forwarded_route(active) is None
+
+
+def _replaced_by_forward(table, is_listening, forward_is_live=None) -> bool:
     """A venue launcher re-pointed the route at the host bridge's live forward.
 
     Only an explicit ``"forwarded": true`` entry with no ``pid`` counts (no
-    daemon publishes one), and only while the forward accepts connections.
+    daemon publishes one), and only while the forward accepts connections and
+    a bridge answers ``/health`` through it. A tunnel listener alone is not
+    enough: retiring to a forward whose far end is gone strands the machine
+    with no bridge at all.
     """
     active = table.get("active") if isinstance(table, dict) else None
     if not isinstance(active, dict) or active.get("forwarded") is not True:
@@ -95,7 +106,9 @@ def _replaced_by_forward(table, is_listening) -> bool:
     except (TypeError, ValueError):
         return False
     bind = active.get("bind") or "127.0.0.1"
-    return port > 0 and isinstance(bind, str) and bool(is_listening(bind, port))
+    if port <= 0 or not isinstance(bind, str) or not is_listening(bind, port):
+        return False
+    return bool((forward_is_live or _forward_answers_health)(active))
 
 
 _DEFAULT_SELF_RETIRE_STATUS = {

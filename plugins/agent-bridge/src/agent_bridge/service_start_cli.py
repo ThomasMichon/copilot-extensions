@@ -230,14 +230,34 @@ def _run_start(
     if passive:
         cfg.enable_credential_relay = False
     elif core._active_endpoint_is_forward():
+        from .routing_state import FORWARD_LIVE, FORWARD_PENDING, assess_forwarded_route
+
+        state, reason = assess_forwarded_route(core._INSTALL_DIR)
+        if state == FORWARD_LIVE:
+            message = (
+                "[agent-bridge] SKIP: this machine reaches a host bridge through "
+                "a forward (active.json); not publishing or starting a local daemon "
+                "over it."
+            )
+            print(message)
+            logging.getLogger("agent-bridge").info(message)
+            return
+        if state == FORWARD_PENDING:
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not answering yet ({reason}); exiting non-zero so the "
+                "supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
         message = (
-            "[agent-bridge] SKIP: this machine reaches a host bridge through "
-            "a forward (active.json); not publishing or starting a local daemon "
-            "over it."
+            "[agent-bridge] RECLAIM: active.json names a forwarded host bridge "
+            f"that is not live ({reason}); starting a local daemon and keeping "
+            "the forward as the previous route."
         )
-        print(message)
-        logging.getLogger("agent-bridge").info(message)
-        return
+        print(message, file=sys.stderr)
+        logging.getLogger("agent-bridge").warning(message)
 
     singleton = SingleInstance(config_dir(), port=cfg.port)
     try:

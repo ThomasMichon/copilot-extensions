@@ -118,16 +118,28 @@ def test_the_retry_waits_back_off():
     )
 
 
-def _superseded(active, *, listening=True, my_pid=350677):
+def _superseded(active, *, listening=True, healthy=True, my_pid=350677):
     return is_superseded(
         "/unused", my_pid=my_pid, my_generation=1,
         read_table=lambda _d: {"active": active},
         is_listening=lambda _h, _p: listening,
+        forward_is_live=lambda _a: healthy,
     )
 
 
 def test_a_daemon_whose_route_a_live_forward_replaced_retires():
     assert _superseded(FORWARD)
+
+
+def test_a_daemon_never_retires_to_a_forward_that_does_not_answer_health():
+    """A tunnel listener whose far end is gone must not take the route."""
+    assert not _superseded(FORWARD, healthy=False)
+    from agent_bridge.self_retire import is_replaced_by_forward
+
+    assert not is_replaced_by_forward(
+        "/unused", read_table=lambda _d: {"active": FORWARD},
+        is_listening=lambda _h, _p: True, forward_is_live=lambda _a: False,
+    )
 
 
 def test_a_daemon_stays_when_the_forward_is_not_explicit_live_or_pid_free():
@@ -380,11 +392,20 @@ def test_deploy_rechecks_forward_inside_cutover(tmp_path, monkeypatch, capsys):
     assert "no local daemon to deploy" in out
 
 
-def test_direct_start_skips_instead_of_publishing_over_a_forward(tmp_path, monkeypatch, capsys):
+class _ReachedLocalStart(Exception):
+    pass
+
+
+def _direct_start(tmp_path, monkeypatch, *, forward_answers, age_s):
+    """Run ``_cmd_start`` over a forward record; stop at the local singleton."""
     _route(tmp_path, monkeypatch, FORWARD)
+    old = (tmp_path / "active.json").stat().st_mtime - age_s
+    os.utime(tmp_path / "active.json", (old, old))
+
+    import time as _time
 
     from agent_bridge import config as bridge_config
-    from agent_bridge import service_start_cli
+    from agent_bridge import routing_state, service_start_cli, singleton
     from agent_bridge import winjob
 
     cfg = SimpleNamespace(
@@ -393,21 +414,108 @@ def test_direct_start_skips_instead_of_publishing_over_a_forward(tmp_path, monke
         enable_credential_relay=True,
         idle_shutdown_seconds=0,
     )
+    monkeypatch.setattr(_time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(
+        routing_state, "probe_forwarded_route",
+        lambda _active, **_k: None if forward_answers else "did not answer /health",
+    )
     monkeypatch.setattr(bridge_config, "config_dir", lambda: tmp_path)
     monkeypatch.setattr(bridge_config, "load_config", lambda: cfg)
     monkeypatch.setattr(bridge_config, "migrate_config", lambda loaded: loaded)
     monkeypatch.setattr(bridge_config, "write_default_config", lambda _cfg: None)
     monkeypatch.setattr(bridge_config, "load_or_create_auth_token", lambda: "tok")
     monkeypatch.setattr(winjob, "setup_kill_on_close_job", lambda: None)
-    monkeypatch.setattr(
-        service_start_cli,
-        "_bind_listen_socket",
-        lambda *_a, **_k: pytest.fail("must not bind a local daemon socket"),
-    )
 
+    class _Singleton:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def acquire(self):
+            raise _ReachedLocalStart
+
+    monkeypatch.setattr(singleton, "SingleInstance", _Singleton)
     args = SimpleNamespace(port=None, bind=None, idle_shutdown=None, passive=False)
     service_start_cli._cmd_start(args)
+
+
+def test_direct_start_skips_instead_of_publishing_over_a_live_forward(
+    tmp_path, monkeypatch, capsys,
+):
+    _direct_start(tmp_path, monkeypatch, forward_answers=True, age_s=3600)
     assert "not publishing or starting a local daemon" in capsys.readouterr().out
+
+
+def test_direct_start_reclaims_a_stale_forward_instead_of_skipping_forever(
+    tmp_path, monkeypatch, capsys,
+):
+    """A dead forward record must not make every supervised start a clean no-op."""
+    with pytest.raises(_ReachedLocalStart):
+        _direct_start(tmp_path, monkeypatch, forward_answers=False, age_s=3600)
+    captured = capsys.readouterr()
+    assert "RECLAIM" in captured.err
+    assert "SKIP" not in captured.out
+
+
+def test_direct_start_exits_non_zero_while_a_fresh_forward_is_not_answering(
+    tmp_path, monkeypatch, capsys,
+):
+    """A just-written forward may still be coming up: let the supervisor retry."""
+    with pytest.raises(SystemExit) as info:
+        _direct_start(tmp_path, monkeypatch, forward_answers=False, age_s=0)
+    assert info.value.code == 1
+    assert "WAIT" in capsys.readouterr().err
+
+
+def test_route_publication_demotes_a_stale_forward_and_refuses_a_live_one(
+    tmp_path, monkeypatch,
+):
+    from agent_bridge import routing_state
+    from zdd import routing
+
+    (tmp_path / "active.json").write_text(json.dumps({"active": FORWARD}), encoding="utf-8")
+    old = (tmp_path / "active.json").stat().st_mtime - 3600
+    os.utime(tmp_path / "active.json", (old, old))
+    monkeypatch.setattr(routing_state, "probe_forwarded_route", lambda _a, **_k: None)
+    with pytest.raises(routing_state.ForwardedRouteRefused):
+        routing_state.publish_daemon_route_unless_forwarded(
+            tmp_path, bind="127.0.0.1", port=39881, pid=os.getpid(), version="0.4.4",
+        )
+    assert routing.read_table(tmp_path)["active"] == FORWARD
+
+    monkeypatch.setattr(
+        routing_state, "probe_forwarded_route", lambda _a, **_k: "did not answer /health",
+    )
+    routing_state.publish_daemon_route_unless_forwarded(
+        tmp_path, bind="127.0.0.1", port=39881, pid=os.getpid(), version="0.4.4",
+    )
+    table = routing.read_table(tmp_path)
+    assert table["active"]["port"] == 39881
+    assert table["previous"]["port"] == FORWARD["port"]
+
+
+def test_forward_probe_requires_a_health_answer_not_just_a_listener():
+    import socket
+    import threading
+
+    from agent_bridge.routing_state import probe_forwarded_route
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def accept_and_close():
+        conn, _ = server.accept()
+        conn.close()
+
+    thread = threading.Thread(target=accept_and_close, daemon=True)
+    thread.start()
+    try:
+        reason = probe_forwarded_route({"bind": "127.0.0.1", "port": port}, timeout=2.0)
+    finally:
+        thread.join(5)
+        server.close()
+    assert reason is not None and "/health" in reason
 
 
 _INSTALL_SH = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
