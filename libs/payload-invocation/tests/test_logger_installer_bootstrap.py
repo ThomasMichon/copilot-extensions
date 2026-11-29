@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -13,6 +16,7 @@ from test_codespaces_installer_bootstrap import (
     Seed, _quote, prepared_uninstall_python as prepared_uninstall_python,
     seed as seed, support,
 )
+from test_codespaces_installer_construction import _function, _run
 
 pytestmark = [
     pytest.mark.portfolio_tier("T2"), pytest.mark.effect("process"),
@@ -25,16 +29,20 @@ pytestmark = [
 @pytest.mark.parametrize("seed", ("agent-logger",), indirect=True)
 @pytest.mark.parametrize(
     "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
-             "cold-uv", "cold-source-install", "source-install", "source-stamp", "status"),
+             "cold-uv", "cold-source-install", "source-install", "source-stamp",
+             "plain-stamp", "status"),
 )
 def test_logger_installer_seed(
     seed: Seed, shell: str, materialized: bool, mode: str,
     record_property: Callable[[str, object], None],
 ) -> None:
-    if mode in ("missing-uv", "cold-uv", "cold-source-install", "status"):
+    if mode in ("missing-uv", "cold-uv", "cold-source-install", "plain-stamp", "status"):
         hidden = seed.uv.with_name("unavailable-" + seed.uv.name)
         seed.uv.rename(hidden)
         seed.env["SEED_TEST_UV"] = str(hidden)
+    if os.name == "nt" and mode in ("cold-source-install", "plain-stamp"):
+        # The independent governance SDK has its own existing setup binding.
+        seed.env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(seed.python)
     if mode == "missing-request":
         (seed.support / "installer-instance-python-version.txt").unlink()
     if mode == "unprepared":
@@ -74,7 +82,7 @@ def test_logger_installer_seed(
         "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
     )
     source_mode = mode.removeprefix("cold-")
-    if source_mode.startswith("source-") or mode == "status":
+    if source_mode.startswith("source-") or mode in ("plain-stamp", "status"):
         (seed.scripts / "versioned_runtime_source.py").write_text(
             "import json,os,sys\nfrom pathlib import Path\n"
             "Path(os.environ['SEED_SOURCE_PROOF']).write_text(json.dumps({"
@@ -89,10 +97,9 @@ def test_logger_installer_seed(
             "'python':sys.executable,'arguments':sys.argv[1:]}),encoding='utf-8')\n",
             encoding="utf-8",
         )
-        seed.env.update(
-            COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN="fixture",
-        )
-        if mode != "cold-source-install":
+        if mode != "plain-stamp":
+            seed.env["COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN"] = "fixture"
+        if mode not in ("cold-source-install", "plain-stamp"):
             seed.env["COPILOT_EXTENSIONS_COMMAND_LIFECYCLE"] = "1"
         entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
         text = entry.read_text()
@@ -102,14 +109,24 @@ def test_logger_installer_seed(
             "    if ($Action -in @('install', 'update', 'provision', 'stamp')) { Initialize-SourceRuntime }"
         )
         assert text.count(marker) == 1
-        text = text.replace(marker, marker.replace(" ;;", "; exit 0 ;;") if shell == "bash" else
-                            marker.replace("Initialize-SourceRuntime }", "Initialize-SourceRuntime; exit 0 }"))
+        if source_mode.startswith("source-"):
+            text = text.replace(marker, marker.replace(" ;;", "; exit 0 ;;") if shell == "bash" else
+                                marker.replace("Initialize-SourceRuntime }", "Initialize-SourceRuntime; exit 0 }"))
         if mode == "status":
             marker = "# === install-contract:v4 self-stage -- keep byte-identical across plugins ==="
             assert text.count(marker) == 1
             text = text[:text.index(marker)] + "exit 0\n"
+        elif mode == "plain-stamp":
+            if shell == "bash":
+                marker = "# Mirror pip's configured index"
+                assert text.count(marker) == 1
+                text = text[:text.index(marker)] + "exit 0\n"
+            else:
+                marker = "    if ($Action -ne 'status') { Enter-LoggerInstallLock }"
+                assert text.count(marker) == 1
+                text = text.replace(marker, marker + "\n    exit 0")
         entry.write_text(text, encoding="utf-8")
-        action = source_mode.removeprefix("source-")
+        action = "stamp" if mode == "plain-stamp" else source_mode.removeprefix("source-")
         command = (
             [support._host(shell), str(entry), action, "--install-dir", str(seed.root)]
             if shell == "bash" else
@@ -146,7 +163,10 @@ def test_logger_installer_seed(
     success = mode not in ("missing-uv", "missing-request", "unprepared")
     assert (result.returncode == 0) == success, result.stdout + result.stderr
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
-    assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before
+    after = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    if mode == "plain-stamp":
+        assert after.pop(str(seed.root / ".install.lock")) == b""
+    assert after == before
     if mode in ("Prepare", "Inspect", "cold-uv"):
         observed = json.loads(result.stdout)
         assert Path(observed["python"]).resolve() == seed.python
@@ -169,7 +189,7 @@ def test_logger_installer_seed(
     assert not any(" pip " in call or " run " in call for call in calls)
     if mode not in ("Prepare", "cold-uv", "cold-source-install", "source-install"):
         assert not any("python install" in call for call in calls)
-    if mode == "status":
+    if mode in ("status", "plain-stamp"):
         assert not calls
     elif success:
         assert any(
@@ -178,6 +198,99 @@ def test_logger_installer_seed(
         )
     record_property("logger_installer_seed", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
+    }, sort_keys=True))
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-logger",), indirect=True)
+def test_logger_published_snapshot_keeps_bootstrap_support(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    before = {p.relative_to(seed.root): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    if shell == "bash":
+        move = shutil.which("mv")
+        assert move
+        (seed.tools / "mv").symlink_to(move)
+        names = (
+            "publish_payload_snapshot", "_materialize_snapshot_libs",
+            "_materialize_snapshot_engine", "_resolve_snapshot_engine_source",
+            "_rewrite_snapshot_engine_ref",
+        )
+        program = (
+            "set -euo pipefail\n"
+            f"SCRIPT_DIR={_quote(seed.scripts, shell)}\nPLUGIN_DIR=\"$SCRIPT_DIR/..\"\n"
+            f"INSTALL_DIR={_quote(seed.root, shell)}\nSRC_VERSION=fixture-snapshot\n"
+            "SOURCE_RUNTIME_IDENTITY=''\n"
+            "_assert_source_runtime() { :; }\n_publish_snapshot_source() { test -d \"$1\"; }\n"
+            "ok() { :; }\n_fail() { printf '%s\\n' \"$1\" >&2; }\n"
+            + "\n".join(_function(seed, shell, name) for name in names)
+            + "\npublish_payload_snapshot\n"
+        )
+    else:
+        names = (
+            "Copy-InstallerStageDirectory", "Publish-PayloadSnapshot",
+            "Materialize-SnapshotLibs", "Materialize-SnapshotInstallerEngine",
+            "Resolve-SnapshotInstallerEngineSource",
+        )
+        program = (
+            "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
+            f"$ScriptDir={_quote(seed.scripts, shell)}\n$PluginDir=Split-Path -Parent $ScriptDir\n"
+            f"$InstallDir={_quote(seed.root, shell)}\n$SrcVersion='fixture-snapshot'\n"
+            "$script:SourceRuntimeIdentity=$null\n"
+            "function Assert-SourceRuntime {}\nfunction Write-Ok {}\n"
+            "function Publish-SnapshotSource { param($SnapshotDir) if (-not (Test-Path $SnapshotDir)) { throw 'missing' } }\n"
+            + "\n".join(_function(seed, shell, name) for name in names)
+            + "\nPublish-PayloadSnapshot | Out-Null\n"
+        )
+    started = time.monotonic()
+    result = _run(seed, shell, program)
+    assert result.returncode == 0, result.stdout + result.stderr
+    snapshot = Path((seed.root / "payload-dir").read_text().rstrip("\r\n"))
+    assert snapshot == seed.root / "snapshots/fixture-snapshot"
+    assert (seed.root / "stamped-version").read_text().strip() == "fixture-snapshot"
+    assert all((seed.root / name).read_bytes() == value for name, value in before.items())
+    source = seed.scripts.parents[2]
+    source.rename(source.with_name("unavailable-source"))
+    published = replace(seed, scripts=snapshot / "scripts", support=snapshot / "scripts")
+    provider = published.scripts / ("bootstrap-uv.sh" if shell == "bash" else "bootstrap-uv.ps1")
+    text = provider.read_text()
+    if "CODESPACES_UNINSTALL_UV_LOG" not in text:
+        invocation = '    exec "$@"\n' if shell == "bash" else "    $result = & $InvokeCaptured @options\n"
+        observation = (
+            '    printf "%s\\n" "$*" >> "$CODESPACES_UNINSTALL_UV_LOG"\n' if shell == "bash" else
+            '    [IO.File]::AppendAllText($env:CODESPACES_UNINSTALL_UV_LOG, ($Arguments -join " ") + "`n")\n'
+        )
+        assert text.count(invocation) == 1
+        provider.write_text(text.replace(invocation, observation + invocation), encoding="utf-8")
+    if shell == "bash":
+        program = (
+            "set -euo pipefail\n"
+            f". {_quote(published.scripts / 'installer-bootstrap.sh', shell)}\n"
+            f"{support._bootstrap(snapshot, shell)}\n_initialize_logger_bootstrap Inspect\n"
+            '"$(_bootstrap_python)" -I -B -c \'import json,sys; print(json.dumps(sys.executable))\'\n'
+        )
+    else:
+        program = (
+            "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
+            f". {_quote(published.scripts / 'versioned_runtime_native.ps1', shell)}\n"
+            f". {_quote(published.scripts / 'installer-bootstrap.ps1', shell)}\n"
+            "$WheelProfile=''\n$script:LoggerInstallerSelection=$null\n"
+            f"{support._bootstrap(snapshot, shell)}\nInitialize-LoggerBootstrap -Operation Inspect\n"
+            "& (Get-BootstrapPython) -I -B -c 'import json,sys; print(json.dumps(sys.executable))'\n"
+            "exit $LASTEXITCODE\n"
+        )
+    result = _run(published, shell, program)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert Path(json.loads(result.stdout)).resolve() == seed.python
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    calls = seed.log.read_text().splitlines()
+    assert not any("python install" in call or " pip " in call or " run " in call for call in calls)
+    record_property("logger_installer_seed", json.dumps({
+        "shell": shell, "materialized": materialized, "mode": "snapshot",
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
     }, sort_keys=True))

@@ -236,6 +236,10 @@ supervision reuse that selection, independently of the application interpreter.
 `status` and removal do not acquire them. Raw source resolves the canonical
 repository bootstrap support; materialized payloads use their own declared
 copies. Existing native captures retain their finite selection/setup deadlines.
+Package-only snapshots materialize the bootstrap provider, exact request and
+native capture closure before rewriting their installer includes, so they do
+not borrow support from the original checkout. Plain legacy stamping retains
+its Python-free manifest/version comparison when no helper is prepared.
 Application construction, feed discovery, scheduled sync and removal retain
 their separate contracts.
 

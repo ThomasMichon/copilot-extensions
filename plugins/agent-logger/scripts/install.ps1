@@ -1069,6 +1069,23 @@ function Materialize-SnapshotInstallerEngine {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
+    $engineDirectory = Split-Path -Parent (Resolve-SnapshotInstallerEngineSource -Ext sh)
+    foreach ($name in @(
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $PSScriptRoot $name
+        if (-not [IO.File]::Exists($source)) {
+            $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
+                Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+            } else { Join-Path $engineDirectory $name }
+        }
+        if (-not [IO.File]::Exists($source)) { throw "Snapshot installer support is unavailable: $name" }
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
     $installSh = Join-Path $scriptsDir 'install.sh'
     if (Test-Path $installSh) {
         $shText = [System.IO.File]::ReadAllText($installSh)

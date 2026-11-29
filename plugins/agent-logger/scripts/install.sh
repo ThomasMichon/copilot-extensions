@@ -723,7 +723,7 @@ if [[ "$ACTION" != "status" ]]; then
             __current="$(tr -d '[:space:]' < "$INSTALL_DIR/current-version")"
         fi
         __deployed=""
-        __lock_py="$(_bootstrap_python)" || exit 1
+        __lock_py="${LOGGER_BOOTSTRAP_PYTHON:-}"
         if [[ -n "$__lock_py" && -f "$INSTALL_DIR/deploy-manifest.json" ]]; then
             __deployed="$("$__lock_py" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source",{}).get("version",""))' "$INSTALL_DIR/deploy-manifest.json" 2>/dev/null || true)"
         elif [[ -f "$INSTALL_DIR/deploy-manifest.json" ]]; then
@@ -991,7 +991,7 @@ _rewrite_snapshot_engine_ref() {
 _materialize_snapshot_engine() {
     local snapshot_dir="$1"
     local scripts_dir="$snapshot_dir/scripts"
-    local sh_src ps1_src sh_dest ps1_dest
+    local sh_src ps1_src sh_dest ps1_dest name source destination
     mkdir -p "$scripts_dir" || {
         _fail "Snapshot scripts directory cannot be prepared: $scripts_dir"; return 1;
     }
@@ -1009,6 +1009,26 @@ _materialize_snapshot_engine() {
             _fail "Snapshot installer engine copy failed: $ps1_src"; return 1;
         }
     fi
+    for name in bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+        native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
+        source="$SCRIPT_DIR/$name"
+        if [[ ! -f "$source" ]]; then
+            case "$name" in
+                native_owned.sh|native_capture.sh)
+                    source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                *) source="$(dirname -- "$sh_src")/$name" ;;
+            esac
+        fi
+        [[ -f "$source" ]] || {
+            _fail "Snapshot installer support is unavailable: $name"; return 1;
+        }
+        destination="$scripts_dir/$name"
+        if [[ "$source" != "$destination" ]]; then
+            cp -f "$source" "$destination" || {
+                _fail "Snapshot installer support copy failed: $name"; return 1;
+            }
+        fi
+    done
     _rewrite_snapshot_engine_ref \
         "$scripts_dir/install.sh" \
         '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"' \
