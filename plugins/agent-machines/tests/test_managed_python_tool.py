@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -398,7 +399,7 @@ def test_run_child_settles_or_leaves_unconfirmed_as_the_owned_runner_reports(
     owned = SimpleNamespace(run_owned=run_owned, ChildTimeoutExpired=ChildTimeoutExpired,
                             ChildLaunchError=ChildLaunchError)
     monkeypatch.undo()  # use the real _run_child, not the fake
-    monkeypatch.setattr(T, "_owned_module", lambda: owned)
+    monkeypatch.setattr(T, "_owned_module", lambda *scripts: owned)
     runtime = T._load_runtime()
     custody = T.Custody(runtime, rig.root, "0.1.0", 7)
     result = T._run_child(["uv", "x"], cwd=rig.tmp, timeout=5.0, custody=custody)
@@ -861,22 +862,47 @@ def test_a_failed_switch_undoes_the_launchers_the_run_created(
     assert rig.current() == first and not rig.shim("demo-b").exists()
 
 
-def test_a_launcher_whose_resolved_generation_vanished_repins_to_the_current_one(
+def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_stable_interpreter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    for version in ("0.1.0", "0.2.0", "0.3.0"):
+        rig.set_version(version)
+        assert rig.reconcile().action in {"install", "update"}
+    assert "0.1.0" not in rig.slots()  # collected: neither current nor the rollback generation
+    base = (rig.root / "launcher" / "base-python").read_text().strip()
+    assert Path(base).is_file() and not Path(base).resolve().is_relative_to(rig.root.resolve())
+    done = subprocess.run(  # what a shim that read "0.1.0" before the collection would run
+        [base, str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), "0.1.0",
+         "demo-a", str(probe)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stderr  # re-resolved before anything of the tool started
+    assert Path(done.stdout.strip()).name == "0.3.0"
+
+
+@pytest.mark.skipif(not WIN, reason="removes the interpreter a POSIX entry symlinks to")
+def test_the_shim_does_not_need_the_selected_generations_own_interpreter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Rig(tmp_path, monkeypatch, real_venv=True)
     probe = tmp_path / "probe.py"
     probe.write_text(PROBE)
     assert rig.reconcile().action == "install"
-    slot = rig.root / "versions" / "0.1.0"
-    python = slot / ("Scripts" if WIN else "bin") / ("python.exe" if WIN else "python")
-    done = subprocess.run(  # the shim resolved "9.9.9", which a switch and its cleanup have since removed
-        [str(python), str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), "9.9.9",
-         "demo-a", str(probe)],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert done.returncode == 0, done.stderr
+    (rig.root / "versions" / "0.1.0" / "Scripts" / "python.exe").unlink()  # the slot's python is gone
+    done = subprocess.run([str(rig.shim()), str(probe)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr  # the stable interpreter still started the launcher
     assert Path(done.stdout.strip()).name == "0.1.0"
+
+
+def test_the_shim_reads_the_recorded_interpreter_before_the_generations_own(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    assert (rig.root / "launcher" / "base-python").is_file()
+    text = rig.shim().read_text(encoding="utf-8")
+    assert text.index("base-python") < text.index("launcher.py")
+    assert text.index("base-python") < text.rindex("python" + (".exe" if WIN else ""))
 
 
 # --- unsupported input is an explicit error, never an exception ------------------------------- #
@@ -956,6 +982,147 @@ def test_an_unconfirmed_stop_keeps_the_stage_while_its_lease_is_held_and_reclaim
     rig.set_version("0.3.0")
     rig.reconcile()
     assert not stage.exists()  # reclaimed once its owner was gone
+
+
+# --- round 2: the PATH binstub, retention ownership, the built copy, the exclusive-create fallback --- #
+STUB_MAIN = (
+    "import json, os, pathlib\n"
+    "import agent_machines.managed_python_tool as T\n"
+    "try:\n"
+    "    scripts = str(T._scripts_dir(pathlib.Path.home()))\n"
+    "except T.ToolError as exc:\n"
+    "    scripts = 'ERROR: ' + str(exc)\n"
+    "print(json.dumps({'env': os.environ.get('AGENT_MACHINES_PAYLOAD_ROOT'), 'scripts': scripts}))\n"
+)
+
+
+def _run_generated_binstub(tmp_path: Path, home: Path, site: Path, binstub: Path) -> dict[str, Any]:
+    stub = tmp_path / "stub" / "agent_machines"
+    stub.mkdir(parents=True, exist_ok=True)
+    # The runtime runs `python -m agent_machines`: the stub supplies __main__, the installed copy the rest.
+    (stub / "__init__.py").write_text(
+        "import os\n__path__.append(os.environ['REAL_PACKAGE'])\n", encoding="utf-8")
+    (stub / "__main__.py").write_text(STUB_MAIN, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != T.PAYLOAD_ROOT_ENV}
+    env.update(USERPROFILE=str(home), HOME=str(home), PYTHONPATH=str(stub.parent),
+               REAL_PACKAGE=str(site / "agent_machines"))
+    done = subprocess.run([str(binstub)], env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    result: dict[str, Any] = json.loads(done.stdout.strip().splitlines()[-1])
+    return result
+
+
+@pytest.mark.skipif(not WIN, reason="runs the generated Windows .cmd binstub")
+def test_the_generated_binstub_runs_the_runtime_without_the_payload_variable_and_helpers_resolve(
+    tmp_path: Path,
+) -> None:
+    init = (Path(T.__file__).resolve().parents[2] / "scripts" / "init.ps1").read_text(encoding="utf-8")
+    found = re.search(r"\$cmdContent = @'\r?\n(.*?)\r?\n'@", init, re.S)
+    assert found, "the installer no longer embeds the .cmd binstub in this form"
+    home = tmp_path / "home"
+    runtime_root = home / ".agent-machines"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(runtime_root / "versions" / "1.0.0")],
+                   check=True, capture_output=True)
+    (runtime_root / "current-version").write_text("1.0.0\n")
+    site, payload = _installed_layout(tmp_path)
+    (runtime_root / "payload-dir").write_text(str(payload) + "\n")  # what the installer records
+    binstub = home / ".local" / "bin" / "agent-machines.cmd"
+    binstub.parent.mkdir(parents=True)
+    binstub.write_bytes(found.group(1).replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8"))
+    result = _run_generated_binstub(tmp_path, home, site, binstub)
+    assert result["env"] is None  # the binstub does not pass the payload...
+    assert Path(result["scripts"]) == payload / "scripts"  # ...so it is resolved from the install record
+    (runtime_root / "payload-dir").unlink()
+    lost = _run_generated_binstub(tmp_path, home, site, binstub)
+    assert lost["scripts"].startswith("ERROR:") and T.PAYLOAD_ROOT_ENV in lost["scripts"]
+
+
+def test_the_payload_variable_wins_over_the_install_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _site, payload = _installed_layout(tmp_path)
+    other = tmp_path / "other"
+    shutil.copytree(payload, other)
+    home = tmp_path / "home"
+    (home / ".agent-machines").mkdir(parents=True)
+    (home / ".agent-machines" / "payload-dir").write_text(str(other), encoding="utf-8")
+    monkeypatch.setenv(T.PAYLOAD_ROOT_ENV, str(payload))
+    assert T._scripts_dir(home) == payload / "scripts"
+    monkeypatch.delenv(T.PAYLOAD_ROOT_ENV)
+    assert T._scripts_dir(home) == other / "scripts"
+
+
+def test_staging_is_kept_while_only_the_guardians_retention_lease_is_held(rig: Rig) -> None:
+    _installed_then_bumped(rig)
+    rig.uv.fail["pip"] = RuntimeError("stop API failed")
+    assert rig.reconcile().action == "error"
+    stage = rig.root.resolve() / "staging" / "0.2.0"
+    assert (stage / "src").is_dir() and (stage / "wheel").is_dir()
+    rig.uv.fail.clear()
+    # The parent's construction lease is released; the installer guardian still holds retention.
+    with rig.runtime._kernel_lease(rig.root, "0.2.0", kind="retention", shared=True, timeout=5):
+        assert rig.reconcile().action == "update"
+        assert (stage / "src").is_dir() and (stage / "wheel").is_dir()  # never deleted under a writer
+    rig.set_version("0.3.0")
+    rig.reconcile()
+    assert not stage.exists()  # reclaimed once nothing owns it
+
+
+def test_the_staged_copy_fingerprints_like_the_source(rig: Rig) -> None:
+    spec = T._spec({k: v for k, v in rig.declaration.items() if k != "type"}, rig.tmp)
+    staged = T._stage_source(spec, rig.tmp / "stage")
+    assert T._fingerprint(rig.runtime, staged) == T._fingerprint(rig.runtime, rig.src)
+
+
+@pytest.mark.parametrize("edit", ["demo_tool.py", "pyproject.toml"])
+def test_a_source_that_changes_before_the_build_is_not_published(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, edit: str,
+) -> None:
+    real = T._stage_source
+
+    def changed_after_the_fingerprint(spec: T.ToolSpec, stage: Path) -> Path:
+        source = real(spec, stage)  # the project was edited after it was fingerprinted
+        target = source / edit
+        target.write_text(target.read_text(encoding="utf-8").replace("0.1.0", "0.1.1"), encoding="utf-8")
+        if edit == "demo_tool.py":
+            target.write_text("x = 'edited'\n", encoding="utf-8")
+        return source
+
+    monkeypatch.setattr(T, "_stage_source", changed_after_the_fingerprint)
+    out = rig.reconcile()
+    assert out.action == "error" and "changed while this reconcile was running" in out.detail
+    assert rig.uv.calls == [] and rig.current() is None and rig.slots() == []  # nothing built, nothing published
+    assert not any((rig.root / "staging").iterdir())
+
+
+def test_a_failed_exclusive_create_fallback_leaves_no_partial_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(T, "_windows", lambda: False)
+
+    def no_hard_links(src: str, dst: str) -> None:
+        raise OSError(1, "this filesystem has no hard links")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    real_fsync, calls = os.fsync, {"n": 0}
+
+    def fsync(fd: int) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:  # the fallback's own write, after the temp file was synced
+            raise OSError(5, "disk error")
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    target = tmp_path / "bin" / "demo-a"
+    with pytest.raises(OSError, match="disk error"):
+        T._create_exclusive(target, b"launcher", executable=True)
+    assert not target.exists()  # no partial launcher at the final path
+    assert list(target.parent.iterdir()) == []  # and no temp file
+    T._create_exclusive(target, b"launcher")  # a later attempt works
+    assert target.read_bytes() == b"launcher"
+    with pytest.raises(FileExistsError):  # and an existing file is never replaced
+        T._create_exclusive(target, b"other")
+    assert target.read_bytes() == b"launcher"
 
 
 # --------------------------------------------------------------------------- #

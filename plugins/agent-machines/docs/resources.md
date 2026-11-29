@@ -375,7 +375,9 @@ family, and children run through `installer_engine_process.run_owned`.
 - **Build, verify, then switch.** The source is copied into `staging/<generation>/`
   inside the root and built into a wheel there (the project is never written to),
   installed into a new private generation, and its version and every declared entry
-  point are verified. Only then is the generation marked complete. All launchers
+  point are verified. The staged copy is re-fingerprinted and its `[project]`
+  name and version re-read first: if the project changed after it was fingerprinted
+  nothing is built or published (the run reports an error; rerun it). Only then is the generation marked complete. All launchers
   are published **before** `current-version` is switched atomically; if a launcher
   cannot be published or the switch fails, the previous selection stays and the
   launchers this run created or replaced are put back. A failed build, install or
@@ -392,16 +394,21 @@ family, and children run through `installer_engine_process.run_owned`.
   before any change; it never aborts the rest of the run.
 - **Unconfirmed stops.** If a child's process tree cannot be confirmed stopped (a
   timeout whose teardown failed, or a stop-API error) nothing is switched and the
-  candidate and its stage are kept untouched: its construction lease stays held by
-  the installer guardian while the process runs, cleanup skips them, and the next
-  run retries in a new generation. A later run reclaims the stage once that lease is
-  free. A process still running from the candidate after install also blocks
+  candidate and its stage are kept untouched: its construction lease (and, on
+  Windows, the guardian's retention lease) stays held while the process runs, cleanup
+  skips them, and the next run retries in a new generation. A later run reclaims the
+  stage once none of the construction, retention and publication leases is held, the
+  same test slot cleanup applies. A process still running from the candidate after install also blocks
   publication.
 - **Running tools keep their slot.** A launcher resolves the selected generation
   once per start and holds a shared lease on it while the tool runs, so a switch
-  never changes a running process and a new start uses the new generation. If the
-  resolved generation was removed before the lease could be taken, the launcher
-  resolves `current-version` again and pins that.
+  never changes a running process and a new start uses the new generation. The
+  shim starts the launcher under a stable interpreter recorded beside it
+  (`launcher/base-python`, the generation's own python only as a fallback), so a
+  generation removed after the shim read `current-version` cannot take its own
+  interpreter away; if it was removed before the lease could be taken, the
+  launcher resolves `current-version` again and pins that. This happens before any
+  part of the tool has started, so a tool is never run twice.
 - **Cleanup.** After a switch, idle generations are removed, except the current
   one, the generation just replaced (kept for rollback) and any generation with
   a live lease or process. A kept generation is reclaimed by a later update once
@@ -419,11 +426,13 @@ family, and children run through `installer_engine_process.run_owned`.
   `--dry-run` reads state without taking a lease and writes nothing.
 
 Constraints: the manager needs `uv` on `PATH` and the plugin payload's `scripts/`
-helpers. It finds them through `AGENT_MACHINES_PAYLOAD_ROOT` (which the
-`agent-machines` launcher exports for the payload it runs from), and only without
-it falls back to the `scripts/` directory beside the package's own source tree
-(a checkout or an editable install). The installed package lives in a separate
-runtime environment, so it is never assumed to sit next to the payload.
+helpers. It finds them through `AGENT_MACHINES_PAYLOAD_ROOT` (which the plugin's own
+launchers export for the payload they run from), else through the install record
+the PATH binstub itself uses to find its payload (`~/.agent-machines/payload-dir`,
+because that binstub runs the runtime without the variable), and only then falls
+back to the `scripts/` directory beside the package's own source tree (a checkout
+or an editable install). The installed package lives in a separate runtime
+environment, so it is never assumed to sit next to the payload.
 
 #### Minimum plus known-bad exclusions
 
