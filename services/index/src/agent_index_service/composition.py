@@ -11,6 +11,8 @@ from types import ModuleType
 
 from .config import HostConfig
 
+PROVIDER_SOURCE_CONTRACT = "external-provider-source-v1"
+
 
 class NativeRuntimeUnavailable(RuntimeError):
     """The optional hosted runtime or required core contract is unavailable."""
@@ -37,7 +39,26 @@ def core_environment(config: HostConfig) -> Iterator[None]:
         os.environ.update(owned)
 
 
-def load_core(*, native: bool = False) -> ModuleType:
+def _require_provider_support() -> None:
+    try:
+        contract = importlib.import_module("agent_index.indexing.provider_sources")
+        require = getattr(contract, "require_execution", None)
+        if (
+            getattr(contract, "CONTRACT_ID", None) != PROVIDER_SOURCE_CONTRACT
+            or not callable(require)
+        ):
+            raise RuntimeError("invalid provider-source contract declaration")
+        engine = importlib.import_module("agent_index.indexing.engine")
+        worker = importlib.import_module("agent_index.indexing.worker")
+        require(getattr(engine, "run_reindex", None), getattr(worker, "run_worker", None))
+    except (ImportError, RuntimeError) as exc:
+        raise NativeRuntimeUnavailable(
+            f"selected core/default worker cannot satisfy {PROVIDER_SOURCE_CONTRACT}: {exc}; "
+            "provision a compatible installed library before using provider sources"
+        ) from exc
+
+
+def load_core(*, native: bool = False, provider_sources: bool = False) -> ModuleType:
     try:
         config = importlib.import_module("agent_index.config")
         if getattr(config, "SOURCE_MODE_ENV", None) != "AGENT_INDEX_SOURCE_MODE":
@@ -45,6 +66,8 @@ def load_core(*, native: bool = False) -> ModuleType:
                 "agent-index core lacks the explicit-source compatibility seam; "
                 "provision a compatible library before serving or deploying"
             )
+        if provider_sources:
+            _require_provider_support()
         if native:
             for name in (
                 "fastapi", "uvicorn", "pydantic", "numpy", "pyarrow", "lancedb",
@@ -60,7 +83,7 @@ def load_core(*, native: bool = False) -> ModuleType:
         ) from exc
 
 
-def require_installed_core() -> None:
+def require_installed_core(*, provider_sources: bool = False) -> None:
     """Core deploy/worker children use -I, not a checkout's PYTHONPATH."""
     import json
     import subprocess
@@ -69,11 +92,29 @@ def require_installed_core() -> None:
     import agent_index
     from agent_procutil import no_window_kwargs
 
+    python = sys.executable
+    source = (
+        "import json,agent_index\n"
+        "from agent_index.config import SOURCE_MODE_ENV\n"
+        "identity=[agent_index.__file__, SOURCE_MODE_ENV]\n"
+    )
+    if provider_sources:
+        load_core(provider_sources=True)
+        from agent_procutil.managed_python import resolve_runtime_python
+
+        python = resolve_runtime_python(python, uv=os.environ.get("AGENT_INDEX_UV"))
+        source += (
+            "from agent_index.indexing import engine,worker\n"
+            "from agent_index.indexing.provider_sources import CONTRACT_ID,require_execution\n"
+            f"if CONTRACT_ID != {PROVIDER_SOURCE_CONTRACT!r}:\n"
+            "    raise RuntimeError('unsupported provider-source contract')\n"
+            "require_execution(engine.run_reindex,worker.run_worker)\n"
+            "identity.append(CONTRACT_ID)\n"
+        )
+    source += "print(json.dumps(identity))\n"
     try:
         probe = subprocess.run(
-            [sys.executable, "-I", "-c",
-             "import json,agent_index; from agent_index.config import SOURCE_MODE_ENV; "
-             "print(json.dumps([agent_index.__file__, SOURCE_MODE_ENV]))"],
+            [python, "-I", "-c", source],
             capture_output=True, text=True, timeout=15, check=False, **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
@@ -83,12 +124,16 @@ def require_installed_core() -> None:
     except ValueError:
         identity = None
     if (
-        not isinstance(identity, list) or len(identity) != 2
+        not isinstance(identity, list) or len(identity) != (3 if provider_sources else 2)
         or not isinstance(identity[0], str)
+        or not isinstance(agent_index.__file__, str)
         or identity[1] != "AGENT_INDEX_SOURCE_MODE"
         or Path(identity[0]).resolve() != Path(agent_index.__file__).resolve()
+        or (provider_sources and identity[2] != PROVIDER_SOURCE_CONTRACT)
     ):
+        contract = f" with {PROVIDER_SOURCE_CONTRACT}" if provider_sources else ""
         raise NativeRuntimeUnavailable(
-            "deploy needs this compatible agent-index library installed in this interpreter; "
-            "PYTHONPATH-only or mismatched core imports cannot start isolated zdd successors"
+            f"execution needs this compatible agent-index library{contract} installed in "
+            "the selected worker interpreter; PYTHONPATH-only, mismatched or unsupported "
+            "core imports cannot start isolated workers or zdd successors"
         )

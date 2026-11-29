@@ -58,6 +58,95 @@ def test_config_does_not_load_core(config_file: Path, monkeypatch: pytest.Monkey
     assert json.loads(capsys.readouterr().out)["valid"] is True
 
 
+def test_provider_config_reports_syntax_without_loading_a_runtime(
+    config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_data["sources"] = [{"name": "example:documents", "type": "provider"}]
+    config_file = tmp_path / "provider.yaml"
+    config_file.write_text(json.dumps(config_data), encoding="utf-8")
+    monkeypatch.setattr(composition, "load_core", lambda **kw: pytest.fail("core imported"))
+    monkeypatch.setattr(
+        composition, "require_installed_core", lambda **kw: pytest.fail("runtime probed"),
+    )
+    assert main(["config", "--config", str(config_file)]) == 0
+    assert json.loads(capsys.readouterr().out)["sources"] == ["example:documents"]
+
+
+@pytest.mark.parametrize("verb", ["serve", "start", "deploy"])
+def test_unsupported_provider_runtime_refuses_before_owned_effects(
+    config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], verb: str,
+) -> None:
+    from agent_procutil import daemon_instances
+
+    config_data["sources"] = [{"name": "example:documents", "type": "provider"}]
+    config_data["store"] = {"layout": "source-aware-v1"}
+    config_file = tmp_path / "provider.yaml"
+    config_file.write_text(json.dumps(config_data), encoding="utf-8")
+    probes: list[bool] = []
+
+    def unsupported(*, provider_sources: bool = False) -> None:
+        probes.append(provider_sources)
+        raise composition.NativeRuntimeUnavailable("external-provider-source-v1 unavailable")
+
+    monkeypatch.setattr(composition, "require_installed_core", unsupported)
+    monkeypatch.setattr(composition, "load_core", lambda **kw: pytest.fail("native core loaded"))
+    monkeypatch.setattr(
+        daemon_instances, "admit_daemon_instance",
+        lambda *args, **kw: pytest.fail("instance admitted before compatibility"),
+    )
+    assert main([verb, "--config", str(config_file)]) == 2
+    assert probes == [True]
+    assert not Path(config_data["home"]).exists()
+    assert "external-provider-source-v1" in capsys.readouterr().err
+
+
+def test_provider_compatibility_tracks_actual_callables_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index.indexing import provider_sources as contract
+
+    def indexer() -> None:
+        pytest.fail("compatibility executed the indexer")
+
+    def worker() -> None:
+        pytest.fail("compatibility executed the worker")
+
+    setattr(indexer, "external_provider_source_versions", (1,))
+    setattr(worker, "external_provider_source_versions", (1,))
+    core = ModuleType("fixture_core")
+    modules: dict[str, Any] = {
+        "agent_index.config": SimpleNamespace(SOURCE_MODE_ENV="AGENT_INDEX_SOURCE_MODE"),
+        "agent_index.indexing.provider_sources": contract,
+        "agent_index.indexing.engine": SimpleNamespace(run_reindex=indexer),
+        "agent_index.indexing.worker": SimpleNamespace(run_worker=worker),
+        "agent_index.__main__": core,
+    }
+
+    def selected(name: str) -> Any:
+        assert name in modules, f"unnecessary native dependency import: {name}"
+        return modules[name]
+
+    monkeypatch.setattr(composition, "importlib", SimpleNamespace(import_module=selected))
+    assert composition.load_core(provider_sources=True) is core
+    setattr(worker, "external_provider_source_versions", ())
+    with pytest.raises(composition.NativeRuntimeUnavailable, match="external-provider-source-v1"):
+        composition.load_core(native=True, provider_sources=True)
+    assert composition.load_core() is core
+    modules.pop("agent_index.indexing.provider_sources")
+
+    def older(name: str) -> Any:
+        if name == "agent_index.indexing.provider_sources":
+            raise ModuleNotFoundError("older core has no provider contract", name=name)
+        return selected(name)
+
+    monkeypatch.setattr(composition, "importlib", SimpleNamespace(import_module=older))
+    with pytest.raises(composition.NativeRuntimeUnavailable, match="external-provider-source-v1"):
+        composition.load_core(native=True, provider_sources=True)
+    assert composition.load_core() is core
+
+
 @pytest.mark.parametrize("missing_name", ["fastapi", "lancedb"])
 def test_missing_native_is_error(config_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], missing_name: str) -> None:
     real_import = importlib.import_module

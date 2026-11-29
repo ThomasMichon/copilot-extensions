@@ -2,7 +2,8 @@
 
 Parent: [Incremental Indexing Delta Pipeline](README.md#plan).
 Claim: [#15037](https://github.com/ThomasMichon/copilot-extensions/issues/15037).
-Status: reviewed proposal; implementation and qualification remain open.
+Status: implemented and locally qualified; source review, publication and
+receiving evidence remain distinct gates.
 
 ## Purpose and ownership
 
@@ -142,9 +143,9 @@ authoritative; no deployment or retirement prerequisite is added to them.
 
 - [x] Review the strict form, positive-selection rule and selected-runtime
       contract before implementation.
-- [ ] Implement core/worker enforcement and conditional host composition;
+- [x] Implement core/worker enforcement and conditional host composition;
       preserve old source declarations, identities and ordinary dispatch.
-- [ ] Add focused pure controls to required CI for the changed contracts.
+- [x] Add focused pure controls to required CI for the changed contracts.
 - [ ] Qualify the actual host-config-to-default-worker fixture separately in the
       existing bounded native lane; record source, release and receiving proof
       distinctly without claiming a production migration.

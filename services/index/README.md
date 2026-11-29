@@ -2,7 +2,7 @@
 
 ## Static type checking
 
-The complete standalone source and fixture project (27 physical Python files)
+The complete standalone source and fixture project (28 physical Python files)
 is admitted to strict MyPy for the declared Python 3.10 target on both Linux
 and Windows:
 
@@ -352,6 +352,41 @@ not ambient `AGENT_INDEX_*` values. Treat the home/provider directory as
 operator-owned, trusted state. Credentials remain external; account selection
 uses the existing source connector behavior, not bundled secrets.
 
+### Explicit external-provider sources
+
+An external-only source uses exactly two fields:
+
+```yaml
+sources:
+  - name: example:documents
+    type: provider
+```
+
+`type: provider` is mandatory; the name is the existing complete source identity,
+not a new namespace. `path`, `ref`, `auth`, `trust_domain`, `remote` and unknown
+fields are rejected. The operator owns the manifest and executable under
+`<home>/providers.d`; this form does not install a provider or introduce another
+credential route. The core's
+[positive provider-selection contract](../../plugins/agent-index/docs/external-provider-selection.md)
+prevents missing or colliding manifests from falling back to a built-in source.
+Unrelated malformed manifests retain their warning/skip behavior.
+
+Before `serve`, `start` or `deploy` can admit an instance, initialize a store,
+bind a listener or start workers, the host requires
+`external-provider-source-v1` on the actual loaded indexing/default-worker
+callables and the isolated core selected for worker execution. The existing
+bounded installed-core probe uses the same prepared-only UV interpreter
+admission as the worker owner and retains import-identity checks. It does not
+execute a provider or provision a runtime. Missing, invalid or rolled-back
+support refuses with the named contract gap; there is no equivalent legacy
+fallback or full-history retry.
+
+Git/GitHub forms, defaults and source/account identities retain their existing
+baseline without requiring this optional capability. `config` still reports
+syntax validity only: it imports no core, scans no manifests and proves neither
+runtime compatibility nor provider availability. Lifecycle ownership, deployment,
+credentials and existing-data migration remain separate responsibilities.
+
 ### Renewable Gateway ingestion credentials
 
 Install the selected `[fleet]` extra and set a source's
@@ -479,6 +514,11 @@ explicitly despite its frozen `dev` version; real wheel bundles must satisfy
 the released dependency floor.
 Smoke preparation installs only the base core and test extra; native storage
 and hosting extras are reserved for full/manual/promotion execution.
+The native provider fixture covers the actual host-config/isolated-core/default
+worker path with a real manifest/provider and temporary stores. Its isolated
+runtime copies with withheld or future declarations refuse before state
+creation, then accept the restored contract without package-version equality.
+These fixtures qualify source composition, not an installed operator service.
 
 The wheel carries the unchanged canonical stdlib versioned-runtime primitive as
 a build-generated package resource. A source build requires the full released

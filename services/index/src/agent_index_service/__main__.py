@@ -80,15 +80,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _serve(config: HostConfig, *, passive: bool = False) -> int:
+    from .composition import core_environment, load_core, require_installed_core
+
+    if config.requires_provider_sources:
+        with core_environment(config):
+            require_installed_core(provider_sources=True)
+
     from agent_procutil.daemon_instances import admit_daemon_instance
 
     with admit_daemon_instance(
         "agent-index", source=__file__, purpose="production",
     ):
-        from .composition import core_environment, load_core
-
         with core_environment(config):
-            core = load_core(native=True)
+            core = load_core(native=True, provider_sources=config.requires_provider_sources)
             from agent_index.config import Config
             if config.store_layout is not None:
                 from agent_index.index_config import IndexConfig
@@ -169,9 +173,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"serve", "start"}:
             return _serve(config, passive=args.passive)
         with core_environment(config):
-            core = load_core(native=args.command in {"serve", "start", "deploy"})
+            provider_sources = args.command == "deploy" and config.requires_provider_sources
+            if provider_sources:
+                require_installed_core(provider_sources=True)
+            core = load_core(
+                native=args.command == "deploy", provider_sources=provider_sources,
+            )
             if args.command == "deploy":
-                require_installed_core()
+                if not provider_sources:
+                    require_installed_core()
                 config.home.mkdir(parents=True, exist_ok=True)
                 return cast(Callable[[argparse.Namespace], int], core.cmd_deploy)(args)
             payload = core._status_payload()
