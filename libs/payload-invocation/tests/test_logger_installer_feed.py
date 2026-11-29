@@ -25,6 +25,7 @@ SCENARIOS = (
     "relative-config", "absolute-config", "explicit-uv", "invalid-config",
     "relative-uv-config", "absolute-uv-config",
     "relative-uv-working-dir", "absolute-uv-working-dir", "missing-support",
+    "reuse-invalid-config",
 )
 
 
@@ -36,6 +37,7 @@ def test_logger_feed_discovery(
     seed: Seed, shell: str, materialized: bool, scenario: str,
     record_property: Callable[[str, object], None],
 ) -> None:
+    reuse = scenario == "reuse-invalid-config"
     caller = seed.root.parent / "caller"
     caller.mkdir()
     for name in tuple(seed.env):
@@ -94,7 +96,9 @@ def test_logger_feed_discovery(
         expected = "https://explicit.example.invalid/simple"
         selected_host = "explicit.example.invalid"
         explicit.write_text(
-            "[global]\nindex-url=" + expected + "\n" if scenario != "invalid-config" else
+            "[global]\nindex-url=" + expected + "\n" if scenario not in (
+                "invalid-config", "reuse-invalid-config",
+            ) else
             "[global\nindex-url=https://private.example.invalid/secret-value\n",
         )
         (seed.scripts.parent / "pip.conf").write_text(
@@ -122,7 +126,11 @@ def test_logger_feed_discovery(
         (seed.support / "installer_pip_index.py").unlink(missing_ok=True)
     proof = seed.root.parent / "install-settings.txt"
     cwd_proof = seed.root.parent / "install-cwd.txt"
-    seed.env.update(FEED_INSTALL_PROOF=str(proof), FEED_INSTALL_CWD=str(cwd_proof))
+    reuse_proof = seed.root.parent / "reactivated.txt"
+    seed.env.update(
+        FEED_INSTALL_PROOF=str(proof), FEED_INSTALL_CWD=str(cwd_proof),
+        FEED_REUSE_PROOF=str(reuse_proof),
+    )
     if shell == "bash":
         construction = _function(seed, shell, "install_package").split("  # Local first-party")[0] + "}\n"
         program = (
@@ -133,9 +141,11 @@ def test_logger_feed_discovery(
             f"UV_CMD={_quote(seed.uv, shell)}\n"
             f"INSTALL_DIR={_quote(seed.root, shell)}\nLOCAL_BIN=\"$INSTALL_DIR/tools\"\n"
             f"VENV={_quote(seed.root / 'candidate', shell)}\nPUBLISH_GLOBAL_BINSTUBS=0\n"
-            "_RUNTIME_CONSTRUCTION_REUSE=0\n"
+            f"_RUNTIME_CONSTRUCTION_REUSE={int(reuse)}\n"
             "_fail() { printf '%s\\n' \"$1\" >&2; }\nchg() { :; }\n"
             "_assert_source_runtime() { :; }\n_versioned_slot_clean() { :; }\n"
+            '_versioned_activate() { printf reactivated >"$FEED_REUSE_PROOF"; }\n'
+            "publish_payload_snapshot() { :; }\n"
             "_create_application_venv() { :; }\n"
             f"ensure_uv() {{ printf '%s\\n' {_quote(seed.uv, shell)}; }}\n"
             + _function(seed, shell, "_bootstrap_python") + "\n"
@@ -161,9 +171,14 @@ def test_logger_feed_discovery(
             f"$PluginDir={_quote(seed.scripts.parent, shell)}\n"
             f"$VenvDir={_quote(seed.root / 'candidate', shell)}\n"
             "$VenvPython=$script:LoggerInstallerSelection.Python\n"
-            "$WheelProfile=''\n$script:RuntimeConstructionReuse=$false\n"
+            f"$WheelProfile=''\n$script:RuntimeConstructionReuse=${str(reuse).lower()}\n"
             f"function Ensure-Uv {{ {_quote(seed.uv, shell)} }}\n"
             "function Assert-SourceRuntime {}\nfunction Invoke-VersionedSlotClean {}\n"
+            "function Invoke-VersionedActivate {\n"
+            " [IO.File]::WriteAllText($env:FEED_REUSE_PROOF,'reactivated'); $true\n"
+            "}\n"
+            "function Publish-PayloadSnapshot {}\nfunction Write-SyncTaskLauncher {}\n"
+            "function Write-LoggerDeployManifest {}\n"
             "function New-LoggerApplicationVenv { $true }\n"
             "function Remove-ConsoleTrampolines {}\nfunction Remove-LoggerTrampolines {}\n"
             "function Write-Changed {}\nfunction Write-Fail { param($Message) throw $Message }\n"
@@ -183,7 +198,12 @@ def test_logger_feed_discovery(
     started = time.monotonic()
     result = _run(seed, shell, program, cwd=caller)
     elapsed = time.monotonic() - started
-    if scenario in ("invalid-config", "missing-support"):
+    if reuse:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert reuse_proof.read_text() == "reactivated"
+        assert not proof.exists() and not cwd_proof.exists()
+        assert not (seed.root / "candidate").exists()
+    elif scenario in ("invalid-config", "missing-support"):
         assert result.returncode != 0, result.stdout + result.stderr
         diagnostic = (
             "Cannot read package index configuration." if scenario == "invalid-config" else

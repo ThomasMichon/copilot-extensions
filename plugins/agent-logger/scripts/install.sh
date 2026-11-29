@@ -1336,8 +1336,6 @@ install_package() {
     printf 'ERROR: uv is required but could not be resolved or acquired\n' >&2
     exit 1
   fi
-  _ensure_uv_index || return 1
-
     _versioned_slot_clean || return 1
     if [[ "$_RUNTIME_CONSTRUCTION_REUSE" == 1 ]]; then
         if [[ ! -f "$INSTALL_DIR/current-version" || "$(cat "$INSTALL_DIR/current-version")" != "$SRC_VERSION" ]]; then
@@ -1354,6 +1352,8 @@ install_package() {
         fi
         return 0
     fi
+
+  _ensure_uv_index || return 1
 
   if [[ ! -x "${VENV}/bin/python" || ! -f "${VENV}/pyvenv.cfg" ]]; then
     _versioned_slot_clean || return 1

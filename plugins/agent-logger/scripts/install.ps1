@@ -1490,8 +1490,6 @@ function Install-Package {
         Write-Fail 'uv is required but could not be resolved or acquired'
         exit 1
     }
-    if (-not $WheelProfile) { Ensure-UvIndex -UvCommand $uvPath }
-
     [void](Invoke-VersionedSlotClean)
     if ($script:RuntimeConstructionReuse) {
         $selected = Join-Path $InstallDir 'current-version'
@@ -1513,6 +1511,8 @@ function Install-Package {
         Write-LoggerDeployManifest
         return
     }
+
+    if (-not $WheelProfile) { Ensure-UvIndex -UvCommand $uvPath }
 
     # SAC-safe venv: prefer a signed base Python via --copies; rebuild unsigned.
     Invoke-VersionedSlotClean

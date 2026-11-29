@@ -249,6 +249,8 @@ remain intact. Signed-base selection and completed-slot reuse are unchanged.
 Feed discovery uses prepared installer Python and the canonical index reader,
 not ambient pip/Python or a second configuration parser. Explicit UV choices,
 caller-relative configuration and site prefixes retain canonical precedence.
+Completed-slot reuse does not read dependency-feed configuration; malformed
+configuration still refuses fresh dependency installation.
 Snapshots include that reader's policy closure. Scheduled sync and removal
 retain their separate contracts.
 
