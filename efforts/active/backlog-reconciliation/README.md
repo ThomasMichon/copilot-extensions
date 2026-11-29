@@ -522,6 +522,13 @@ the non-public approval conversation.
 
 ## Plan
 
+The [further runtime-copy receiving proposal](two-further-runtime-copy-reports.md)
+maps both complete #8985/#9092 requests into existing OPEN #5939 with
+unproved supplier bindings retained as explicit technical work, not completion.
+The [live projection comparison](journal/2026/11.29-further-copy-receiving-and-live-projection.md)
+keeps #14424/#6712 OPEN. Four research pairs change; no tracker effect,
+final unit, new census, code/copy-access waiver or operational action follows.
+
 The [exact release readback and reused keeper coverage](journal/2026/11.29-release-readback-and-reused-keepers.md)
 establishes #7352's present source-bound release/tag existence, but not artifact
 publication or a durable repair. Six unchanged whole keeper studies are reused
