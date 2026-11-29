@@ -85,6 +85,7 @@ def _path_bin(directory: Path, candidate: Path | None) -> Path:
             "chmod",
             "readlink",
             "link",
+            "ln",
             "mktemp",
             "sleep",
             "flock",
@@ -482,10 +483,13 @@ def test_external_venv_with_internal_base_prefix_is_refused(
     tmp_path: Path,
     plugin: str,
     shell: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     _host(shell)
     payload, root, internal, durable = _case(tmp_path, plugin, ".venv")
     base = Path(str(getattr(sys, "_base_executable")))
+    if sys.platform == "darwin":
+        _, base, _ = request.getfixturevalue("prepared_uninstall_python")
     internal_base = root / "base"
     internal_base.mkdir()
     copied_base = internal_base / base.name
@@ -502,10 +506,22 @@ def test_external_venv_with_internal_base_prefix_is_refused(
 
         version = f"python{sys.version_info.major}.{sys.version_info.minor}"
         (internal_base / "lib").mkdir()
-        _link(internal_base / "lib" / version, Path(sysconfig.get_path("stdlib")))
+        stdlib = (
+            base.parent.parent / "lib" / version
+            if sys.platform == "darwin" else Path(sysconfig.get_path("stdlib"))
+        )
+        _link(internal_base / "lib" / version, stdlib)
         copied_base.chmod(0o755)
     external = tmp_path / "external-venv"
-    venv.EnvBuilder(with_pip=False, symlinks=False).create(external)
+    if sys.platform == "darwin":
+        created = subprocess.run(
+            [str(base), "-I", "-B", "-m", "venv", "--copies", "--without-pip", str(external)],
+            env=_environment(root.parent, [base.parent]),
+            capture_output=True, text=True, timeout=15, creationflags=FLAGS, check=False,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+    else:
+        venv.EnvBuilder(with_pip=False, symlinks=False).create(external)
     configuration = external / "pyvenv.cfg"
     text = configuration.read_text()
     text = re.sub(r"(?m)^home = .*", f"home = {internal_base.as_posix()}", text)
@@ -724,9 +740,12 @@ def prepared_uninstall_case(
         UV_CONFIG_FILE="missing-relative.toml", VIRTUAL_ENV=str(internal),
         PYTHONHOME="unrelated", PYTHONPATH="unrelated",
         AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
-        COPILOT_EXT_NO_FLOCK="1" if mode == "no-flock" else "0",
+        COPILOT_EXT_NO_FLOCK="1" if mode in ("no-flock", "remove-versioned") else "0",
         COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
     )
+    if os.name == "nt" and plugin == "agent-pull-requests":
+        # Governance precedes removal and retains its independent setup binding.
+        env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(bootstrap)
     command = _install_command(tmp_path, payload, root, shell, dry_run=mode == "preview")
     if mode == "owner" and shell != "bash":
         wrapper = Path(command[-1])
