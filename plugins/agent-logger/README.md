@@ -166,6 +166,13 @@ installer staging area is allowed). Linux checks full current-user command
 lines and refuses ambiguously attributed Logger processes, including PATH
 launches through symlinked virtualenv interpreters; unavailable native process
 inspection refuses removal.
+Removal Python comes from the prepared exact UV-managed installer request,
+never ambient Python, launcher registrations or an application runtime.
+Missing UV, interpreter or bootstrap support refuses without acquisition.
+Its executable and prefix/base-prefix closure must remain outside the removal
+root, including lexical and resolved paths.
+Actual legacy removal currently requires Linux or Windows process inspection;
+macOS preserves state and refuses that unsupported inspection path.
 Uninstall roots cannot contain `..` components. Relative selections are bound
 before installer staging (and against PowerShell's provider location on Windows).
 POSIX removal children use the shared finite-process supervisor so timeout
