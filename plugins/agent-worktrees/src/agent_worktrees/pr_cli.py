@@ -711,24 +711,23 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                         args.token if args.token is not None
                         else providers.account_token_for_slug(args.repo, prcfg)
                     )
+                    gate: dict[str, Any] = dict(
+                        api_base=args.host or prcfg.api_base or "", token=watch_token,
+                        hold_labels=tuple(getattr(prcfg, "hold_labels", ()) or ()),
+                        wip_title_prefixes=tuple(
+                            getattr(prcfg, "wip_title_prefixes", ()) or ()),
+                    )
                     bypass_note: Callable[..., str | None] = getattr(pr_ops, "self_merge_bypass_note")
                     self_merge_note = bypass_note(
                         actor_flow.flow, watch_provider, args.repo, args.pr,
-                        api_base=args.host or prcfg.api_base or "",
-                        token=watch_token,
-                        expected_head_sha=result.payload.get("head_sha", ""),
-                        hold_labels=tuple(
-                            getattr(prcfg, "hold_labels", ()) or ()
-                        ),
-                        wip_title_prefixes=tuple(
-                            getattr(prcfg, "wip_title_prefixes", ()) or ()
-                        ),
-                    )
+                        expected_head_sha=result.payload.get("head_sha", ""), **gate)
                 except Exception:
                     self_merge_note = None
                 if self_merge_note:
                     result.payload["self_merge_note"] = self_merge_note
-                    watch_fetch.apply(result.payload, actor_flow.flow, self_merge_note)
+                    watch_fetch.apply(result.payload, actor_flow.flow, self_merge_note,
+                                      lambda head: pr_bypass_note.required_checks_pass(
+                                          watch_provider, args.repo, args.pr, head, **gate))
         if not result.matched:
             # #3486: a timeout still carries the current-state snapshot (verdict
             # / merge state / consent / labels) when a poll succeeded, so a

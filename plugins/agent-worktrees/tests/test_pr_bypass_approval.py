@@ -20,6 +20,7 @@ from agent_worktrees.pr_bypass_note import (
     bypass_ready,
     bypass_review_approval,
     print_bypass_approval,
+    required_checks_pass,
 )
 from agent_worktrees.pr_occupancy import occupancy_from_readiness
 
@@ -89,15 +90,21 @@ def _payload(checks_state: str = "success", **merge: Any) -> dict[str, Any]:
     return {"checks_state": checks_state, "checks_complete": True, "merge": block}
 
 
+def _passed() -> bool:
+    return True
+
+
 def test_copilot_approval_is_ready_to_merge_only_with_green_ci_and_mergeable() -> None:
-    merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
+    merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL, "APPROVED",
+                                  _passed)["merge"]
     assert merge["approved_via_review_bypass"] and merge["ready_for_direct_merge"]
     assert merge["occupancy"] == "needs-merge"
     ready: dict[str, Any] = {"verdict": "APPROVED", "eligible": True,
                              "ready_for_direct_merge": True, "clear_to_merge": True}
     for payload in (_payload("pending"), _payload("failure"), _payload(mergeable=None),
                     _payload("pending", **ready), {**_payload(**ready), "checks_complete": False}):
-        merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
+        merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED",
+                                      _passed)["merge"]
         assert merge["approved_via_review_bypass"] and not merge["ready_for_direct_merge"]
         assert not merge["clear_to_merge"] and merge["occupancy"] != "needs-merge"
 
@@ -112,9 +119,40 @@ def test_a_commented_copilot_review_keeps_the_findings_assessment_gate() -> None
 def test_a_stale_older_approval_does_not_mask_the_bypass_approval() -> None:
     payload = _payload(approval_stale=True, approval_stale_authorized=False)
     plain = occupancy_from_readiness(dict(payload["merge"]))
-    merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
+    merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED", _passed)["merge"]
     assert merge["approval_stale"] and merge["occupancy"] == "needs-merge"
     assert plain["occupancy"] == "needs-review"
+
+
+@pytest.mark.parametrize("probe", [None, lambda: False], ids=["no-probe", "unreported-check"])
+def test_an_unproven_required_check_is_never_ready(probe: Any) -> None:
+    merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL, "APPROVED", probe)["merge"]
+    assert merge["approved_via_review_bypass"] and not merge["ready_for_direct_merge"]
+    assert not merge["clear_to_merge"] and merge["occupancy"] != "needs-merge"
+
+
+class _Probe:
+    def __init__(self, result: Any) -> None:
+        self.result = result
+        self.seen: dict[str, Any] = {}
+
+    def pull_required_checks(self, repo: str, number: int, **gate: Any) -> bool:
+        self.seen = {"repo": repo, "number": number, **gate}
+        if isinstance(self.result, Exception):
+            raise self.result
+        return bool(self.result)
+
+
+def test_required_checks_pass_is_fail_closed() -> None:
+    probe = _Probe(True)
+    assert required_checks_pass(probe, "o/r", 7, HEAD, hold_labels=("hold",))
+    assert probe.seen == {"repo": "o/r", "number": 7, "expected_head_sha": HEAD,
+                          "hold_labels": ("hold",)}
+    assert not required_checks_pass(_Probe(False), "o/r", 7, HEAD)
+    assert not required_checks_pass(_Probe(RuntimeError("gh down")), "o/r", 7, HEAD)
+    assert not required_checks_pass(object(), "o/r", 7, HEAD)
+    assert not required_checks_pass(_Probe(True), "o/r", 7, "")
+    assert not required_checks_pass(_Probe(True), "o/r", None, HEAD)
 
 
 @pytest.mark.parametrize("checks", ["pending", "failure"])
@@ -261,3 +299,34 @@ class _Snap:
 )
 def test_bypass_ready_needs_complete_ci_and_native_gates(snap: Any, ready: bool) -> None:
     assert bypass_ready(snap) is ready
+
+
+class _Host:
+    name = "github"
+
+    def authority_endpoint(self, api_base: str) -> str:
+        return "github.com"
+
+    def _env(self, token: Any, host: str) -> dict[str, str]:
+        return {}
+
+
+@pytest.mark.parametrize("raises, expected", [(False, True), (True, False)])
+def test_the_github_probe_reuses_the_merge_path_verifier(
+        monkeypatch: pytest.MonkeyPatch, raises: bool, expected: bool) -> None:
+    from agent_worktrees.providers import github_review_gate as gate
+    from agent_worktrees.providers.github_required_checks import RequiredChecksError
+
+    def verify(repo: str, number: int, **kwargs: Any) -> str:
+        assert kwargs["expected_head_sha"] == HEAD
+        if raises:
+            raise RequiredChecksError("required check 'ci' never reported")
+        return HEAD
+
+    monkeypatch.setattr(gate, "verified_merge_head", verify)
+    probe = gate.pull_required_checks(_Host(), "o/r", 7, expected_head_sha=HEAD,
+                                      invoke=lambda argv, env: None)
+    assert probe is expected
+    assert required_checks_pass(_Host(), "o/r", 7, HEAD, hold_labels=()) is expected
+    assert not gate.pull_required_checks(_Host(), "o/r", 7, expected_head_sha="",
+                                         invoke=lambda argv, env: None)

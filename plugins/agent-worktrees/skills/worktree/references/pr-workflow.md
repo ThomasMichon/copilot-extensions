@@ -466,9 +466,10 @@ fits the target repo's configured flow — they are not interchangeable:
   required review and Copilot has reviewed the current head, `pr-status`,
   `pr-watch` and the PR bar report `approved_via_review_bypass` with
   `approval_basis`, not `needs-review`. A Copilot `APPROVED` review on a green,
-  mergeable head reads `needs-merge`; a `COMMENTED` review reads
+  mergeable head reads `needs-merge` only after a live check proves every
+  declared required check passed on that head; a `COMMENTED` review reads
   `needs-review-assessment` (assess its findings first); an `APPROVED` review
-  with pending or failing CI reads `needs-ci`. Requested changes, holds, WIP, conflicts, head movement and
+  with pending, failing or unreported required CI reads `needs-ci`. Requested changes, holds, WIP, conflicts, head movement and
   unavailable bypass evidence still withhold the approval.
 - **Human-review repos**: poll for review state and comments (the
   end-to-end loop below); address feedback in the same worktree and

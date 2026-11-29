@@ -131,6 +131,28 @@ def bypass_ready(snap: Any) -> bool:
             and (native is None or native["all_required_satisfied"] is True))
 
 
+def required_checks_pass(provider: Any, repo: str, number: Any, head: str, **gate: Any) -> bool:
+    """Fail-closed live proof that every required check passed on ``head``.
+
+    The aggregate CI state only covers checks that reported; a required check
+    that never reported must still keep a bypass approval out of ``needs-merge``.
+    """
+    probe = getattr(provider, "pull_required_checks", None)
+    if probe is None and getattr(provider, "name", "") == "github":
+        from functools import partial
+
+        from .providers.base import run_cli
+        from .providers.github_review_gate import pull_required_checks
+
+        probe = partial(pull_required_checks, provider, invoke=run_cli)
+    if probe is None or not head or number is None:
+        return False
+    try:
+        return probe(repo, number, expected_head_sha=head, **gate) is True
+    except Exception:
+        return False
+
+
 def bypass_occupancy(assess: bool, ready: bool, current: str) -> str:
     """Next step for a bypass-approved PR; unmet CI never reads as consent or merge."""
     if assess:
@@ -142,11 +164,13 @@ def bypass_occupancy(assess: bool, ready: bool, current: str) -> str:
 
 def apply_bypass_approval(
     payload: dict[str, Any], approval: str | None, review_state: str = "COMMENTED",
+    required_checks: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Mark a pr-watch payload's ``merge`` block approved via review bypass.
 
     Ready for a direct merge only when nothing else blocks: no conflict, hold,
-    WIP or terminal state, mergeability confirmed and observed CI green, and
+    WIP or terminal state, mergeability confirmed, observed CI green and
+    complete, ``required_checks`` live-proves every required check passed, and
     Copilot's on-head review is ``APPROVED``. A ``COMMENTED`` review keeps the
     findings-assessment gate (``needs-review-assessment``). A pending or
     failing build keeps the PR approved but not ready.
@@ -174,6 +198,7 @@ def apply_bypass_approval(
         and payload.get("checks_complete") is True
         and merge.get("mergeable") is True
         and native_ok
+        and required_checks is not None and required_checks()
     ):
         merge.update(eligible=True, ready_for_direct_merge=True, clear_to_merge=True,
                      reason=approval)
@@ -199,12 +224,18 @@ class SnapshotRecorder:
         self.last = self._fetch()
         return self.last
 
-    def apply(self, payload: dict[str, Any], flow: Any, bypass_note: str | None) -> None:
+    def apply(
+        self, payload: dict[str, Any], flow: Any, bypass_note: str | None,
+        required: Callable[[str], bool] | None = None,
+    ) -> None:
         """Apply the bypass approval when the recorded snapshot is the payload's head."""
         final = self.last
         if final is not None and final.head_sha and final.head_sha == payload.get("head_sha"):
             state = bypass_review_state(flow, final, bypass_note)
-            apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL if state else None, state)
+            head = final.head_sha
+            check = (lambda: required(head)) if required is not None else None
+            apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL if state else None, state,
+                                  check)
 
 
 def print_bypass_approval(merge: dict[str, Any], repo: str, pr: Any) -> None:
@@ -230,5 +261,6 @@ __all__ = [
     "bypass_review_state",
     "is_copilot_login",
     "print_bypass_approval",
+    "required_checks_pass",
     "self_merge_bypass_note",
 ]
