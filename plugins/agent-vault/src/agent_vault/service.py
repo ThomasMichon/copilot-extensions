@@ -62,6 +62,7 @@ from .service_runtime import serve as _serve
 from . import cache_maintenance, service_cache, service_copy
 from .service_generation import PROCESS_GENERATION, PROTOCOL, ServiceGeneration as ServiceGeneration
 from .service_handoff import supported_versions
+from .service_health import generation_health
 from .winpipe import pipe_send
 from .winpipe import pipe_absent as pipe_absent
 from .winpipe import start_pipe_server as start_pipe_server
@@ -90,6 +91,7 @@ UNLOCK_REQUIRED_ACTIONS = frozenset({
 _DISPATCH_WITHOUT_CREDENTIAL_LOCK = frozenset({
     "ping", "stop", "handoff-export", "git-credential", "seal", "unseal", "kek-list",
     "set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
+    "cache-observation",
 })
 
 log = logging.getLogger("agent-vault.service")  # marketplace-isolation: allow logger-namespace
@@ -112,6 +114,7 @@ class VaultService:
         self._shutdown = False
         self._runtime_can_work = True
         self._attachment_import_owner = uuid4().hex
+        self._cache_observation_receiver = uuid4().hex
         self._default_kpdb: str | None = None
         self.ttl_override: int | None = None  # 0 = persistent (never expire)
         self._unlock_lock = threading.Lock()  # prevents concurrent GUI prompts
@@ -569,40 +572,9 @@ class VaultService:
         return self._handle_admitted_request(request, peer, transport)
 
     def _generation_health(self) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "pid": os.getpid(),
-            "version": _PROCESS_VERSION,
-            "runtime_generation": PROCESS_GENERATION,
-            "generation_protocol": PROTOCOL,
-            **cache_warm_selection.capabilities(),
-            "accepting_work": self._runtime_can_work,
-            "key_attachment_import_versions": (
-                [1] if callable(getattr(self.cli, "import_attachment_create_only", None)) else []
-            ),
-            "key_attachment_import_owner": self._attachment_import_owner,
-            "key_attachment_export_versions": (
-                [1] if callable(getattr(self.cli, "export_attachment_bounded", None)) else []
-            ),
-            "key_attachment_export_owner": self._attachment_import_owner,
-            "auth_handoff_versions": supported_versions(),
-            "auth_handoff_receiver": (
-                self._generation.handoff_advertisement()
-                if getattr(self, "_generation", None) is not None else None
-            ),
-            "auth_handoff": (
-                self._generation.handoff_result
-                if getattr(self, "_generation", None) is not None else "not-requested"
-            ),
-            "predecessor_retirement": (
-                self._generation.predecessor_retirement
-                if getattr(self, "_generation", None) is not None else "not-requested"
-            ),
-            "writer_predecessor_retirement": (
-                self._generation.writer_predecessor_retirement
-                if getattr(self, "_generation", None) is not None else "not-requested"
-            ),
-        }
+        return generation_health(
+            self, _PROCESS_VERSION, PROCESS_GENERATION, PROTOCOL, supported_versions(),
+        )
 
     def _handle_admitted_request(self, request: dict[str, Any], peer: str = "?",
                                  transport: str = "unknown") -> dict[str, Any]:
@@ -619,6 +591,10 @@ class VaultService:
             return invalid
         if action == "ping" and request.get("health_only") is True:
             return self._generation_health()
+        if action == "cache-observation":
+            from .cache_observation import handle as observe_cache
+
+            return observe_cache(self, request, get_cache)
         if action == "export-key-nonactivating":
             from .attachment_export import handle_request as export_request
 
