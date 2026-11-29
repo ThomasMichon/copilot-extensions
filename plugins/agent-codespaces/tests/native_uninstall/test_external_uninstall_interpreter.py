@@ -392,6 +392,8 @@ def test_real_native_installer_removes_internal_runtime_using_external_python(
 ) -> None:
     _host(shell)
     payload, root, internal, durable = _case(tmp_path, plugin, layout)
+    if plugin == "agent-pull-requests":
+        _isolate_uninstall_consumers(payload)
     paths = [_path_bin(tmp_path / "path", None), Path(str(getattr(sys, "_base_executable"))).parent]
     control = _run(
         _selector_harness(
@@ -602,8 +604,13 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
     text = provider.read_text(encoding="utf-8")
     assert text.count(invocation) == 1
     provider.write_text(text.replace(invocation, observation + invocation), encoding="utf-8")
-    # The fixture module has no host consumers; keep filesystem qualification
-    # independent of unrelated privileged processes in the host's POSIX census.
+    _isolate_uninstall_consumers(payload)
+    return support
+
+
+def _isolate_uninstall_consumers(payload: Path) -> None:
+    """Keep the synthetic module's census separate from shared-host processes."""
+    scripts = payload / "scripts"
     helper = scripts / "installer_engine_uninstall.py"
     text = helper.read_text(encoding="utf-8")
     needle = '    """Observe current-user consumers; observation never grants stop authority."""\n'
@@ -615,7 +622,6 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
     (payload.parents[1] / "libs/installer-engine/installer_engine_uninstall.py").write_text(
         observed, encoding="utf-8",
     )
-    return support
 
 
 def _internal_store(root: Path, bootstrap: Path, store: Path) -> Path:
