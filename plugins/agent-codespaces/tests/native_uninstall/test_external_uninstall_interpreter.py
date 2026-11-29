@@ -595,6 +595,14 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
                 dest_root=payload.parents[1],
             )
             assert changes and not any(line.startswith("SKIP") for line in changes), changes
+        if payload.name == "agent-ssh":
+            invocation_owner = runpy.run_path(str(SOURCE / "tools/materialize_payload_invocation.py"))
+            assert invocation_owner["materialize"](
+                payload, canonical_root=SOURCE,
+                source_consumer=SOURCE / "plugins" / payload.name,
+            )
+            for name in ("bootstrap-capture.ps1", "bootstrap-capture.exe"):
+                assert (payload / "scripts/_bootstrap_python" / name).is_file()
     finally:
         sys.path[:] = previous
     scripts = payload / "scripts"
