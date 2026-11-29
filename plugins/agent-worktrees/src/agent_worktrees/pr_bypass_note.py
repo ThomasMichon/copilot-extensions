@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+from collections.abc import Callable
 from typing import Any
 
 
@@ -149,10 +151,41 @@ def apply_bypass_approval(payload: dict[str, Any], approval: str | None) -> dict
     return payload
 
 
+class SnapshotRecorder:
+    """Wrap a pr-watch ``fetch`` to remember the snapshot the wait ended on."""
+
+    def __init__(self, fetch: Callable[[], Any]) -> None:
+        self._fetch = fetch
+        self.last: Any = None
+
+    def __call__(self) -> Any:
+        self.last = self._fetch()
+        return self.last
+
+    def apply(self, payload: dict[str, Any], flow: Any, bypass_note: str | None) -> None:
+        """Apply the bypass approval when the recorded snapshot is the payload's head."""
+        final = self.last
+        if final is not None and final.head_sha and final.head_sha == payload.get("head_sha"):
+            apply_bypass_approval(payload, bypass_review_approval(flow, final, bypass_note))
+
+
+def print_bypass_approval(merge: dict[str, Any], pr: Any) -> None:
+    """Name the bypass approval basis and, when clear, the direct-merge step."""
+    if not merge.get("approved_via_review_bypass"):
+        return
+    basis = merge.get("approval_basis") or "approved via review bypass"
+    if merge.get("ready_for_direct_merge"):
+        print(f"pr-watch: NEXT -> agent-worktrees pr-merge {pr} --now ({basis})", file=sys.stderr)
+    else:
+        print(f"pr-watch: approval: {basis}", file=sys.stderr)
+
+
 __all__ = [
     "BYPASS_APPROVAL_LABEL",
+    "SnapshotRecorder",
     "apply_bypass_approval",
     "bypass_review_approval",
     "is_copilot_login",
+    "print_bypass_approval",
     "self_merge_bypass_note",
 ]
