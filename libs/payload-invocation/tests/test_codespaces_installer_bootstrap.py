@@ -61,6 +61,9 @@ def seed(
     scripts = payload / "scripts"
     # Keep the actual raw partial-provider shape and its canonical engine reference.
     helper_root = support._prepared_payload(payload, materialized, shell)
+    if payload.name == "agent-mcp" and not materialized:
+        for name in ("bootstrap-uv.sh", "bootstrap-uv.ps1"):
+            (scripts / name).unlink()
     tools = support._path_bin(tmp_path / "private tools", None)
     shutil.copy2(uv, tools / uv.name)
     for name in ("sh", "cp"):

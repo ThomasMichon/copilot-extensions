@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,7 @@ FIRST_USE_CASES = (
 def test_first_use_preserves_installer_output_and_exit_codes(
     tmp_path: Path, host: str, mode: str, attempts: tuple[str, ...],
     prepared_python: tuple[Path, Path, Path], packaged_command: Path,
+    record_property: Callable[[str, object], None],
 ) -> None:
     is_ps5 = Path(host).stem.lower() == "powershell"
     timeout = (45 if len(attempts) == 1 else 60) if is_ps5 else (
@@ -60,7 +62,8 @@ def test_first_use_preserves_installer_output_and_exit_codes(
     budget = (45 if len(attempts) == 1 else 120) if is_ps5 else (
         25 if len(attempts) == 1 else 60
     )
-    deadline = time.monotonic() + budget
+    started = time.monotonic()
+    deadline = started + budget
 
     def remaining() -> float:
         return max(0.0, min(timeout, deadline - time.monotonic()))
@@ -179,25 +182,48 @@ def test_first_use_preserves_installer_output_and_exit_codes(
         "-File", str(launcher), "version", "argument with spaces",
     ]
     actions = ["stamp", "provision"] if mode == "legacy" else ["cell-provision"]
+    setup_elapsed = time.monotonic() - started
 
-    for fail_action in attempts:
+    for attempt_index, fail_action in enumerate(attempts, start=1):
         calls.unlink(missing_ok=True)
         env["FIXTURE_FAIL_ACTION"] = fail_action
         stderr_lines: list[str] = []
+        attempt_started = time.monotonic()
+        timing = {
+            "setup_elapsed": setup_elapsed,
+            "attempt_started_elapsed": attempt_started - started,
+        }
         process, job = spawn_sync_in_kill_on_close_job(
             command, env=env, cwd=tmp_path, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, encoding="cp437",
             require_job=True, allow_breakaway=False, **no_window_kwargs(),
         )
+        timing["spawn_elapsed"] = time.monotonic() - attempt_started
+        timing["wait_budget"] = remaining()
         reader = None
         try:
             def read_progress() -> None:
                 assert process.stderr is not None
+                phase = 0
                 for line in process.stderr:
                     stderr_lines.append(line)
+                    elapsed = time.monotonic() - attempt_started
+                    timing.setdefault("first_output", elapsed)
+                    timing["last_output"] = elapsed
                     if "installer progress awaiting reader" in line:
+                        phase += 1
+                        timing[f"installer_{phase}_progress"] = elapsed
                         Path(env["FIXTURE_PROGRESS_ACK"]).touch()
+                    if line.startswith(("native stderr:", "installer stdout:")):
+                        stream = "stderr" if line.startswith("native stderr:") else "stdout"
+                        timing[f"installer_{phase}_{stream}_complete"] = elapsed
+                    elif line.startswith(("stdout 1 ", "stderr 1 ")):
+                        timing[f"installer_{phase}_{line.split()[0]}_first"] = elapsed
+                    elif line.startswith(("stdout 110 ", "stderr 110 ")):
+                        timing[f"installer_{phase}_{line.split()[0]}_midpoint"] = elapsed
+                    elif line.startswith(("stdout 220 ", "stderr 220 ")):
+                        timing[f"installer_{phase}_{line.split()[0]}_last"] = elapsed
 
             reader = threading.Thread(target=read_progress, daemon=True)
             reader.start()
@@ -208,7 +234,10 @@ def test_first_use_preserves_installer_output_and_exit_codes(
                 raise AssertionError(
                     f"first-use timeout: action={fail_action!r}; calls={observed!r}; "
                     f"ack={Path(env['FIXTURE_PROGRESS_ACK']).exists()}; "
-                    f"lines={len(stderr_lines)}; tail={[line[:160] for line in stderr_lines[-2:]]}"
+                    f"lines={len(stderr_lines)}; "
+                    f"timing={json.dumps(timing.copy(), sort_keys=True)}; "
+                    f"total_elapsed={time.monotonic() - started:.3f}; "
+                    f"tail={[line[:160] for line in stderr_lines[-2:]]}"
                 ) from error
             finally:
                 assert job is not None
@@ -229,6 +258,11 @@ def test_first_use_preserves_installer_output_and_exit_codes(
             for stream in (process.stdout, process.stderr):
                 if stream is not None:
                     stream.close()
+            timing["attempt_elapsed"] = time.monotonic() - attempt_started
+            record_property(
+                f"first_use_attempt_{attempt_index}_timing",
+                json.dumps(timing, sort_keys=True),
+            )
         assert result.returncode == (37 if fail_action else 0), result.stderr
         assert "ProcessStreamReader_CliXmlError" not in result.stderr
         expected = actions[:actions.index(fail_action) + 1] if fail_action else actions
@@ -252,6 +286,7 @@ def test_first_use_preserves_installer_output_and_exit_codes(
 
     if attempts[-1] == "":
         calls.unlink()
+        warm_started = time.monotonic()
         process, job = spawn_sync_in_kill_on_close_job(
             command, env=env, cwd=tmp_path, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="cp437",
@@ -267,6 +302,8 @@ def test_first_use_preserves_installer_output_and_exit_codes(
             for stream in (process.stdout, process.stderr):
                 if stream is not None:
                     stream.close()
+            record_property("warm_elapsed", time.monotonic() - warm_started)
+            record_property("total_elapsed", time.monotonic() - started)
         assert warm.returncode == 0, warm.stderr
         assert json.loads(warm.stdout) == ["version", "argument with spaces"]
         assert not calls.exists()

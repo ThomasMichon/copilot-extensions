@@ -48,10 +48,14 @@ already-known session ID and its stored full worktree ID. ACP aliases, worktree
 suffixes, agent names and latest-session resolution are not accepted.
 
 For owned sessions, the optional project selector must exactly match the stored
-target project, including absence. Represented registrations do not carry a
-qualified project identity: omit `--project`; their source reports `null`.
-This is an explicit weaker binding, not a project inferred from the repository
-name. A missing registration/log is unavailable. Represented history remains
+target project, including absence. A represented source can qualify missing
+project/worktree scope through the existing passive local owner cache when its
+exact native session ID joins one unambiguous owner. Conflicting stored scope,
+paths or native identities refuse; a project is not inferred from a repository
+name or caller assertion. This read does not refresh the cache, repair registration
+or qualify the canonical head. Existing unqualified represented selections retain
+their stored binding, including a `null` project.
+A missing registration/log is unavailable. Represented history remains
 read-only, memory-only and partial; registration expiry/absence does not prove
 session retirement or relationship release.
 

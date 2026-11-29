@@ -12,7 +12,7 @@ import sys
 import time
 import venv
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -34,7 +34,7 @@ def test_packaged_legacy_uninstall_has_no_canonical_checkout_dependency(tmp_path
         shutil.copyfile(SCRIPTS.parent / name, payload / name)
     assert not (tmp_path / "libs" / "installer-engine").exists()
     result = subprocess.run(
-        [shutil.which("bash"), str(payload / "scripts" / "init.sh"),
+        [cast(str, shutil.which("bash")), str(payload / "scripts" / "init.sh"),
          "uninstall", "--install-dir", str(root)],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90,
     )
@@ -311,7 +311,7 @@ def test_install_lock_contention_refuses_without_deletion(tmp_path: Path, shell:
     owner = subprocess.Popen(
         [shell, "-NoProfile", "-NonInteractive", "-Command", script], env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
         assert owner.stdout is not None
@@ -359,7 +359,7 @@ def test_native_removal_with_quiescent_process_inventory(
         if "Get-CimInstance Win32_Process" in command[-1]:
             inspections.append(command)
             return json.dumps([{"pid": os.getpid(), "image": sys.executable, "command": "inspector"}])
-        return real_run(command)
+        return cast(str, real_run(command))
 
     monkeypatch.setattr(helper, "_run", run)
     # The native dispatch tests separately exercise .install.lock admission.
@@ -379,7 +379,7 @@ def test_native_removal_with_quiescent_process_inventory(
         [shell, "-NoProfile", "-NonInteractive", "-File", str(SCRIPTS / "init.ps1"),
          "stamp", "-InstallDir", str(root)],
         env=env, cwd=SCRIPTS.parent, capture_output=True, text=True, timeout=90,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert stamped.returncode == 0, stamped.stdout + stamped.stderr
     assert (root / "payload-dir").is_file()
@@ -423,7 +423,7 @@ def _review_adapter(
         if os.name == "nt" and "Get-CimInstance Win32_Process" in command[-1]:
             assert root.is_relative_to(tmp_path)
             return json.dumps([{"pid": os.getpid(), "image": sys.executable, "command": "inspector"}])
-        return real_run(command)
+        return cast(str, real_run(command))
 
     monkeypatch.setattr(helper, "_run", run)
     return helper, root, durable
@@ -454,7 +454,7 @@ def _review_source_snapshot(helper: Any, root: Path, tmp_path: Path) -> Path:
         root, snapshot, version=identity.runtime_version,
         expected_source_identity=json.dumps(source.manifest_fields(identity), sort_keys=True),
     )
-    return snapshot
+    return cast(Path, snapshot)
 
 
 def test_review_source_snapshot_coordination_survives_removal(
@@ -502,7 +502,7 @@ def test_review_partial_cleanup_retains_owner_and_retries(
     owner = root / "deploy-manifest.json" if ownership == "manifest" else snapshot / "pyproject.toml"
     owner_bytes = owner.read_bytes()
     real_remove = helper._remove
-    fired = []
+    fired: list[Path] = []
 
     def remove(shell: str, directory: Path, names: tuple[str, ...]) -> None:
         hit = (
@@ -561,7 +561,7 @@ def test_round2_posix_rejects_arguments_without_root_mutation(
         for path in root.parent.rglob("*") if path.is_file()
     }
     result = subprocess.run(
-        [shutil.which("bash"), str(SCRIPTS / "init.sh"),
+        [cast(str, shutil.which("bash")), str(SCRIPTS / "init.sh"),
          *(value.format(custom=custom, default=root) for value in arguments)],
         env=env, cwd=SCRIPTS.parent, capture_output=True, text=True, timeout=30,
     )
@@ -582,7 +582,7 @@ def test_round2_posix_known_actions_still_dispatch(tmp_path: Path, action: str) 
         COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP="0",
     )
     result = subprocess.run(
-        [shutil.which("bash"), str(SCRIPTS / "init.sh"), action],
+        [cast(str, shutil.which("bash")), str(SCRIPTS / "init.sh"), action],
         env=env, cwd=SCRIPTS.parent, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -597,7 +597,7 @@ def test_round2_posix_rejects_inherited_uninstall(tmp_path: Path) -> None:
     env["AGENT_MCP_ACTION"] = "uninstall"
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
     result = subprocess.run(
-        [shutil.which("bash"), str(SCRIPTS / "init.sh")],
+        [cast(str, shutil.which("bash")), str(SCRIPTS / "init.sh")],
         env=env, cwd=SCRIPTS.parent, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 2, result.stdout + result.stderr
@@ -609,7 +609,7 @@ def test_round2_posix_trailing_root_uninstall_succeeds(tmp_path: Path) -> None:
         pytest.skip("native POSIX Bash required")
     root, env, durable = _fixture(tmp_path)
     result = subprocess.run(
-        [shutil.which("bash"), str(SCRIPTS / "init.sh"), "uninstall",
+        [cast(str, shutil.which("bash")), str(SCRIPTS / "init.sh"), "uninstall",
          "--install-dir", str(root) + "/"],
         env=env, cwd=SCRIPTS.parent, capture_output=True, text=True, timeout=90,
     )
@@ -661,7 +661,7 @@ def test_round2_windows_launcher_only_bootstrap(tmp_path: Path, review_shell: st
     # Exercise the same resolver with an existing runtime candidate that must
     # never be selected by uninstall, without executing or modifying that runtime.
     text = (SCRIPTS / "init.ps1").read_text(encoding="utf-8")
-    match = re.search(r"(?ms)^function Get-BootstrapPython \{.*?^\}", text)
+    match = re.search(r"(?ms)^function Get-FiniteUninstallPython \{.*?^\}", text)
     assert match is not None
     candidate = root / "versions" / "1.0.0" / "Scripts" / "python.exe"
     candidate.parent.mkdir()
@@ -672,12 +672,12 @@ def test_round2_windows_launcher_only_bootstrap(tmp_path: Path, review_shell: st
         "$ErrorActionPreference='Stop'; "
         f". '{quoted_scripts}\\versioned_runtime_native.ps1'; "
         f"$VenvDir='{quoted_slot}'; $LinkDir=$VenvDir; "
-        + match.group() + "; Get-BootstrapPython -ExternalOnly"
+        + match.group() + f"; Get-FiniteUninstallPython -InstallRoot '{str(root).replace(chr(39), chr(39) * 2)}'"
     )
     resolved = subprocess.run(
         [review_shell, "-NoProfile", "-NonInteractive", "-Command", command],
         env=env, capture_output=True, text=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert resolved.returncode == 0, resolved.stdout + resolved.stderr
     assert Path(resolved.stdout.strip()).is_file()
@@ -831,7 +831,7 @@ def test_final_posix_timeout_settles_descendant_writes(
             def short_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
                 assert kwargs["timeout"] == 60
                 kwargs["timeout"] = 0.2
-                return original_run(command, **kwargs)
+                return cast(subprocess.CompletedProcess[str], original_run(command, **kwargs))
 
             module.run_owned = short_run
         return module
@@ -875,7 +875,7 @@ def test_final_windows_relative_root_uses_provider_location(tmp_path: Path, host
         [executable, "-NoProfile", "-NonInteractive", "-File", str(wrapper),
          str(SCRIPTS / "init.ps1"), str(desired), str(other)],
         env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "already absent" in result.stdout
@@ -897,6 +897,7 @@ def test_bom_manifest_provenance_fallback(
     manifest = root / "deploy-manifest.json"
     manifest.write_text(json.dumps(record), encoding="utf-8-sig")
     spec = importlib.util.spec_from_file_location("mcp_bom_test", SCRIPTS / "uninstall_runtime.py")
+    assert spec is not None and spec.loader is not None
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     binding = helper._load("_mcp_bom_binding", "command_binding.py")

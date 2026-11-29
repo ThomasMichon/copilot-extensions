@@ -597,12 +597,9 @@ _enter_install_lock() {
 
 _bootstrap_python() {
     if [[ -n "${WHEEL_PROFILE:-}" ]]; then printf '%s\n' "$WHEEL_PYTHON"; return 0; fi
-    if [[ "${1:-}" != external && -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1; then command -v "$candidate"; return 0; fi
-    done
-    return 1
+    [[ -n "${MCP_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_mcp_bootstrap Inspect || return
+    printf '%s\n' "$MCP_BOOTSTRAP_PYTHON"
 }
 
 _native_wheel_selection() {
@@ -670,6 +667,18 @@ if [[ "$ACTION" == uninstall ]]; then
         exit 0
     fi
 else
+    . "$SCRIPT_DIR/installer-bootstrap.sh"
+    if [[ -z "${WHEEL_PROFILE:-}" ]]; then
+        case "$ACTION" in
+            install|init|provision) _initialize_mcp_bootstrap Prepare || exit $? ;;
+            stamp)
+                if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+                    -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+                    _initialize_mcp_bootstrap Inspect || exit $?
+                fi
+                ;;
+        esac
+    fi
     _initialize_source_runtime || exit 1
     _initialize_native_wheel_runtime || exit 1
 fi
