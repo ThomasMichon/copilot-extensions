@@ -64,6 +64,7 @@ from __future__ import annotations
 import math
 import os
 import socket
+import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -73,6 +74,8 @@ from typing import TYPE_CHECKING
 from .install_paths import install_dir
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from . import rendezvous
     from .control_authority import ControlAuthority
 
@@ -667,15 +670,20 @@ def run_token_command(command: str) -> str | None:
     return run_token_command_detailed(command)[0]
 
 
-def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
+def run_token_command_detailed(
+    command: str,
+    *,
+    on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
+) -> tuple[str | None, str | None]:
     """Like :func:`run_token_command`, plus a secret-free failure reason.
 
     Returns ``(token, None)`` on success or ``(None, reason)`` where ``reason``
     names only the failure class (exit code, timeout, empty output) -- never
-    the command's output, which may carry token material.
+    the command's output, which may carry token material. ``on_spawn``
+    receives the child process as soon as it starts so an owner can terminate
+    and reap it (e.g. on shutdown) instead of leaving it to this call.
     """
     import shlex
-    import subprocess
 
     try:
         argv = shlex.split(command)
@@ -684,16 +692,31 @@ def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
     if not argv:
         return None, "empty command"
     try:
-        proc = subprocess.run(  # noqa: S603 -- fixed argv (shlex.split), no shell
-            argv, check=False, capture_output=True, text=True, timeout=30
-        )
+        if on_spawn is None:
+            proc = subprocess.run(  # noqa: S603 -- fixed argv (shlex.split), no shell
+                argv, check=False, capture_output=True, text=True, timeout=30
+            )
+            returncode, stdout = proc.returncode, proc.stdout
+        else:
+            child = subprocess.Popen(  # noqa: S603 -- fixed argv (shlex.split), no shell
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            )
+            on_spawn(child)
+            try:
+                stdout, _ = child.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate()
+                raise
+            returncode = child.returncode
     except subprocess.TimeoutExpired:
         return None, "timed out"
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"could not run ({type(exc).__name__})"
-    if proc.returncode != 0:
-        return None, f"exited {proc.returncode}"
-    token = (proc.stdout or "").strip()
+    if returncode != 0:
+        return None, f"exited {returncode}"
+    token = (stdout or "").strip()
     if not token:
         return None, "produced no output"
     return token, None

@@ -811,6 +811,7 @@ def create_app(
                 from .telemetry import close_configured_retained_sink
 
                 close_configured_retained_sink()
+                await asyncio.to_thread(as_control_authority(control_token).close)
                 await relevance_maintenance.close()
                 await waiter_maintenance.close()
                 queue.set_wake_notifier(None)

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, cast
@@ -322,3 +324,47 @@ def test_slow_fetch_never_holds_a_control_request(tmp_path: Path) -> None:
         assert api.get("/pool-catalog", headers=control).status_code == 200
         assert api.get("/tasks", headers=control).status_code == 200
         assert fetch.calls == 1
+
+
+_SLOW_COMMAND = shlex.join([sys.executable, "-c", "import time; time.sleep(60)"])
+
+
+def _wait_for_child(authority: ControlAuthority) -> subprocess.Popen[str]:
+    assert _wait_for(lambda: authority._child is not None, timeout=10.0)
+    child = authority._child
+    assert child is not None and child.poll() is None
+    return child
+
+
+def test_close_reaps_an_in_flight_fetch_and_stops_fetching() -> None:
+    authority = ControlAuthority(command=_SLOW_COMMAND)
+    assert authority.current() is None
+    child = _wait_for_child(authority)
+    started = time.monotonic()
+    authority.close()
+    assert time.monotonic() - started < 5.0
+    assert child.poll() is not None  # terminated and reaped, not abandoned
+    assert authority.wait_for_fetch(0)
+    fetcher = authority._fetcher
+    assert authority.current() is None
+    assert authority._fetcher is fetcher and authority._child is None  # no new fetch
+
+
+def test_app_shutdown_reaps_an_in_flight_fetch(tmp_path: Path) -> None:
+    authority = ControlAuthority(command=_SLOW_COMMAND)
+    app = create_app(
+        TaskQueue(str(tmp_path / "q.db")), control_token=authority, enable_mcp=False,
+    )
+    with TestClient(app) as api:
+        response = api.get("/pool-catalog", headers={"Authorization": "Bearer control"})
+        assert response.status_code == 503
+        child = _wait_for_child(authority)
+    assert child.poll() is not None
+    assert authority.wait_for_fetch(0)
+
+
+def test_owned_fetch_resolves_a_real_command() -> None:
+    command = shlex.join([sys.executable, "-c", "print('owned-token')"])
+    authority = ControlAuthority(command=command)
+    assert _settled(authority) == "owned-token"
+    assert authority._child is None

@@ -14,6 +14,7 @@ from collections.abc import Callable
 import logging
 import os
 import secrets
+import subprocess
 import threading
 import time
 
@@ -22,13 +23,9 @@ log = logging.getLogger(__name__)
 DEFAULT_INITIAL_BACKOFF = 5.0
 DEFAULT_MAX_BACKOFF = 60.0
 
+DEFAULT_CLOSE_TIMEOUT = 2.0
+
 Fetch = Callable[[str], "tuple[str | None, str | None]"]
-
-
-def _default_fetch(command: str) -> tuple[str | None, str | None]:
-    from .config import run_token_command_detailed
-
-    return run_token_command_detailed(command)
 
 
 class ControlAuthority:
@@ -56,7 +53,7 @@ class ControlAuthority:
     ) -> None:
         self._value = value or None
         self._command = None if self._value else (command or None)
-        self._fetch = fetch or _default_fetch
+        self._fetch = fetch or self._owned_fetch
         self._clock = clock
         self._initial_backoff = initial_backoff
         self._max_backoff = max_backoff
@@ -67,6 +64,9 @@ class ControlAuthority:
         self._retry_at: float | None = None
         self._failing = False
         self._fetcher: threading.Thread | None = None
+        self._child_lock = threading.Lock()
+        self._child: subprocess.Popen[str] | None = None
+        self._closed = False
 
     @classmethod
     def from_env(
@@ -118,7 +118,7 @@ class ControlAuthority:
         retryable "temporarily unavailable".
         """
         cached = self.peek()
-        if cached is not None or self._command is None:
+        if cached is not None or self._command is None or self._closed:
             return cached
         if self._retry_at is not None and self._clock() < self._retry_at:
             return None
@@ -154,9 +154,43 @@ class ControlAuthority:
             return not thread.is_alive()
         return True
 
+    def close(self, timeout: float = DEFAULT_CLOSE_TIMEOUT) -> None:
+        """Stop fetching and settle an in-flight fetch (application shutdown).
+
+        No new fetch starts afterwards. The owned fetch child, if still
+        running, is terminated (then killed) and reaped, and the fetch thread
+        is joined within a short bound, so a shutdown or cutover never leaves
+        a credential command running unowned. A cached value stays readable.
+        """
+        if self._command is None:
+            return
+        with self._child_lock:
+            self._closed = True
+            child = self._child
+        if child is not None:
+            _terminate_and_reap(child, timeout)
+        self.wait_for_fetch(timeout)
+
+    def _owned_fetch(self, command: str) -> tuple[str | None, str | None]:
+        from .config import run_token_command_detailed
+
+        try:
+            return run_token_command_detailed(command, on_spawn=self._adopt_child)
+        finally:
+            with self._child_lock:
+                self._child = None
+
+    def _adopt_child(self, child: subprocess.Popen[str]) -> None:
+        with self._child_lock:
+            closed = self._closed
+            if not closed:
+                self._child = child
+        if closed:
+            _terminate_and_reap(child, DEFAULT_CLOSE_TIMEOUT)
+
     def _resolve_locked(self) -> str | None:
         command = self._command
-        if command is None:
+        if command is None or self._closed:
             return self.peek()
         cached = self.peek()
         if cached is not None:
@@ -164,6 +198,8 @@ class ControlAuthority:
         if self._retry_at is not None and self._clock() < self._retry_at:
             return None
         value, reason = self._fetch(command)
+        if self._closed:
+            return None
         if value is not None and self._rejected is not None and secrets.compare_digest(
             value, self._rejected
         ):
@@ -193,6 +229,19 @@ class ControlAuthority:
         self._backoff = 0.0
         self._retry_at = None
         return value
+
+
+def _terminate_and_reap(child: subprocess.Popen[str], timeout: float) -> None:
+    if child.poll() is not None:
+        return
+    try:
+        child.terminate()
+        child.wait(timeout)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+    except OSError:
+        child.poll()
 
 
 UNCONFIGURED = ControlAuthority()
