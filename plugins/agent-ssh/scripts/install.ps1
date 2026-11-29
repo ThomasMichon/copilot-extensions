@@ -472,52 +472,69 @@ function Resolve-MachineTransport { return (Resolve-VendoredLib -LibName 'machin
 function Resolve-PluginResolve { return (Resolve-VendoredLib -LibName 'plugin-resolve') }
 
 function Ensure-UvIndex {
+    param([Parameter(Mandatory)][string]$UvCommand)
     if ($env:UV_INDEX_URL -or $env:UV_DEFAULT_INDEX) { return }
-    $idx = ''
-    foreach ($candidate in @('pip', 'pip3')) {
-        $pipCommand = Get-Command $candidate -ErrorAction SilentlyContinue
-        if (-not $pipCommand) { continue }
-        $result = Invoke-NativeCapture { & $pipCommand.Source config get global.index-url }
-        if ($result.ExitCode -eq 0 -and $result.Output) {
-            $idx = ('' + $result.Output).Trim()
-            if ($idx) { break }
-        }
+    $helper = Join-Path (Get-SshInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
     }
-    if (-not $idx) {
-        foreach ($path in @(
-            [string]$env:PIP_CONFIG_FILE,
-            (Join-Path $env:USERPROFILE '.config\pip\pip.conf'),
-            (Join-Path $env:USERPROFILE '.pip\pip.conf'),
-            'C:\ProgramData\pip\pip.ini'
-        )) {
-            if (-not $path -or -not (Test-Path $path)) { continue }
-            $line = Select-String -Path $path -Pattern '^\s*index-url\s*=' | Select-Object -First 1
-            if ($line) {
-                $idx = ($line.Line -replace '^\s*index-url\s*=\s*', '').Trim()
-                if ($idx) { break }
-            }
-        }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'The index reader requires prepared uv-managed bootstrap Python' }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
     }
+    if ($sitePrefix -and -not [IO.Path]::IsPathRooted($sitePrefix)) {
+        $sitePrefix = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path $sitePrefix))
+    }
+    $readerArguments = @('-I', '-B', '-X', 'utf8', $helper, '--uv', $UvCommand, '--json')
+    if ($sitePrefix) { $readerArguments += @('--site-prefix', $sitePrefix) }
+    $previousDirectory = [IO.Directory]::GetCurrentDirectory()
+    Push-Location -LiteralPath $PluginDir
+    try {
+        [IO.Directory]::SetCurrentDirectory($PluginDir)
+        $result = Invoke-NativeCapture { & $python @readerArguments }
+    } finally {
+        Pop-Location
+        [IO.Directory]::SetCurrentDirectory($previousDirectory)
+    }
+    if ($result.ExitCode -ne 0) { throw "Package index configuration reader failed: $($result.Output)" }
+    $idx = if ($result.Output) { $result.Output | ConvertFrom-Json } else { '' }
     if ($idx) {
         $env:UV_DEFAULT_INDEX = $idx
         Write-Step 'uv index derived from pip config (governed-feed bridge)'
     }
 }
 
-function Resolve-PythonCommand {
-    foreach ($candidate in @('python', 'python3', 'py')) {
-        $found = Get-Command $candidate -ErrorAction SilentlyContinue
-        if ($found) {
-            $prevEAP = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                $testOut = & $found.Source --version 2>&1
-                if ($LASTEXITCODE -eq 0 -and $testOut -match 'Python') { return $found.Source }
-            } catch { }
-            $ErrorActionPreference = $prevEAP
+function New-SshApplicationVenv {
+    $support = Get-SshInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
         }
     }
-    return $null
 }
 
 $PluginDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -890,6 +907,7 @@ function Materialize-SnapshotInstallerEngine {
     }
     $support = Get-SshInstallerSupport
     foreach ($name in @(
+        'installer_pip_index.py', 'installer_dependency_policy.py', 'installer_dependency_config.py',
         'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
         'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
     )) {
@@ -1283,17 +1301,9 @@ if (-not (Test-Path $PkgSrcDir)) {
     exit 1
 }
 
-$pythonCmd = if ($WheelProfile) { $WheelPython } else { Resolve-PythonCommand }
-if (-not $pythonCmd) {
-    Write-Fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-}
-Write-Ok "Python: $pythonCmd"
-
 if ($WheelProfile) {
     $uvPath = (Get-Command $WheelUv -CommandType Application -ErrorAction Stop).Source
 } else {
-    Ensure-UvIndex
     $uvPath = Ensure-Uv -InstallRoot $InstallDir
 }
 
@@ -1317,26 +1327,18 @@ Write-Ok "Session-start hook: $BinHookDir\bootstrap-check.ps1"
 
 [void](Invoke-VersionedSlotClean)
 if (-not $script:RuntimeConstructionReuse) {
+if (-not $WheelProfile) { Ensure-UvIndex -UvCommand $uvPath }
 if ($Force -or -not (Test-Path $VenvPython)) {
     Invoke-VersionedSlotClean
-    if ($uvPath) {
-        if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
-            Write-Step 'uv/signed-Python venv creation failed -- falling back to system python -m venv'
-            $fallback = Invoke-NativeCapture { & $pythonCmd -m venv $VenvDir }
-            if ($fallback.ExitCode -ne 0) {
-                if ($fallback.Output) { Write-Host ($fallback.Output | Out-String) }
-                Write-Fail "Failed to create venv at $VenvDir"
-                exit 1
-            }
-        }
+    $created = if ($WheelProfile) {
+        New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip
     } else {
-        Write-Step 'uv unavailable -- falling back to python -m venv'
-        $signedBase = Get-SignedBasePython
-        if ($signedBase) {
-            & $signedBase -m venv --copies $VenvDir 2>&1 | Out-Null
-        } else {
-            & $pythonCmd -m venv $VenvDir 2>&1 | Out-Null
-        }
+        New-SshApplicationVenv
+    }
+    if (-not $created) {
+        Write-Fail "Failed to create managed venv at $VenvDir"
+        exit 1
     }
     if (-not (Test-Path $VenvPython)) {
         Write-Fail "Venv creation failed -- $VenvPython not found"

@@ -89,3 +89,23 @@ checkout is renamed away, before application construction. Ambient Python/launch
 selectors are hostile, helper arguments/stdin survive and fixture runtime
 contents remain unchanged. Closed-wheel construction, network acquisition,
 production installation and installed-host continuity are not qualified here.
+
+## Application construction and dependency feeds
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_ssh_installer_construction.py --allow-explicit-tiers -k bash
+tools/run-tests payload-invocation --test-file tests/test_logger_installer_feed.py --allow-explicit-tiers -k "agent-ssh and bash"
+```
+
+The shared feed packet includes Logger compatibility controls; select the SSH
+partition separately to retain the runner's storage bound. Raw/materialized
+construction selects prepared application Python 3.11.18 independently of a
+3.10.20 helper, retains caller selectors after construction, refuses missing
+managed preparation and skips reused slots. The feed controls poison ambient
+pip, retain the actual source CWD, and cover explicit UV/pip configuration,
+relative site/config/working-directory inputs, invalid configuration, missing
+reader support and reuse. The native workflow requires all 36 controls per
+addressed shell without skips, plus two PowerShell environment-restoration
+controls on `pwsh`. Local missing interpreters or shell hosts remain unqualified,
+not passing. These offline controls do not perform production installation,
+SSH configuration changes or installed-host continuity qualification.
