@@ -7,6 +7,16 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
+reuses #6636's complete qualified original and source study. A matching
+successful hosted build closes its previously unverified witness gap:
+the immutable workflow uses the exact #6633 helper, the actual composed
+candidate build succeeds and the conditional artifact upload runs successfully.
+Only #6636 becomes a candidate pending normal reviewed intent and its
+previously unused final metadata unit. At the retained 575-identity observation,
+31 rows are retained-prior and one is a candidate; every other current
+outcome count is unchanged. No fresh census or tracker effect is claimed.
+
 The [publisher repair and retained-boundary comparison](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
 now records actual #6632 CLOSED / COMPLETED after reviewed correspondence,
 the separate final metadata unit, one disclosed acknowledgment and independent
@@ -27,7 +37,7 @@ occurred. Both arrivals remain metadata-only with explicit source-qualification
 gaps; neither title nor body was requested. The actual current intersection is
 300 pending, 221 current-retained, 32 retained-prior, ten retained-new, six
 spent-open, five excluded and one coordination record. No candidate remains
-from this slice. Only #6632's existing outcome/gap pair changes and two
+from that publisher slice. Only #6632's existing outcome/gap pair changes and two
 post-snapshot rows are added. Other rows, historical values and restrictions
 remain. Global census/roster reads do not renew #6632's spent final unit.
 

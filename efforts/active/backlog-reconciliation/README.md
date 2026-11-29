@@ -522,6 +522,13 @@ the non-public approval conversation.
 
 ## Plan
 
+The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
+reuses #6636's complete qualified study and verifies the previously missing
+successful hosted build with the exact repaired helper. Only #6636 becomes a
+conditional completion candidate; its final metadata unit remains unspent
+and no tracker effect or fresh census is claimed. Broader publication,
+adoption, conversation and resource owners remain independent.
+
 The [publisher repair and retained boundaries](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
 record verifies #6632 CLOSED / COMPLETED after the reviewed correspondence,
 one final metadata unit, disclosed acknowledgment and independent
