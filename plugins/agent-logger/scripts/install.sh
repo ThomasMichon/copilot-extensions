@@ -21,6 +21,10 @@ LOCAL_BIN="${HOME}/.local/bin"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+LOGGER_BOOTSTRAP_PYTHON=""
+LOGGER_UV=""
+
 if [[ "$ACTION" == uninstall ]]; then
     __uninstall_args=("$@")
     for (( __arg=1; __arg<${#__uninstall_args[@]}; __arg++ )); do
@@ -81,16 +85,9 @@ case "$ACTION" in
             __publication_payload="$COPILOT_PLUGIN_STAGED_FROM"
         fi
         __publication_python=""
-        while IFS= read -r __publication_candidate; do
-            [[ -f "$__publication_candidate" && -x "$__publication_candidate" ]] || continue
-            case "$__publication_candidate" in */Microsoft/WindowsApps/*) continue ;; esac
-            __publication_candidate="$(cd -P -- "$(dirname -- "$__publication_candidate")" &&
-                printf '%s/%s\n' "$PWD" "$(basename -- "$__publication_candidate")")" || exit 1
-            "$__publication_candidate" -I -B -c 'import sys; assert sys.version_info >= (3,10)' \
-                >/dev/null 2>&1 || continue
-            __publication_python="$__publication_candidate"
-            break
-        done < <(type -ap python3 python)
+        if _initialize_logger_bootstrap Inspect; then
+            __publication_python="$LOGGER_BOOTSTRAP_PYTHON"
+        fi
         if [[ -n "$__publication_python" && -z "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
             __publication_binding=(
                 -I -B -X utf8 "$SCRIPT_DIR/command_binding.py"
@@ -335,18 +332,19 @@ if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]]; then
 fi
 # === end install-contract:v4 smoke seam ===
 
+case "$ACTION" in
+    install|update|provision) _initialize_logger_bootstrap Prepare || exit $? ;;
+esac
+
 # #935: bound uv's per-request network wait so a hung index/download degrades to
 # "failed + retryable" rather than wedging the install; the self-stage watchdog
 # is the authoritative TOTAL bound, this just shortens single-request stalls.
 if [[ -z "${UV_HTTP_TIMEOUT:-}" ]]; then export UV_HTTP_TIMEOUT=60; fi
 
 _bootstrap_python() {
-    # Keep construction supervision outside the candidate being built.
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    [[ -n "${LOGGER_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_logger_bootstrap Inspect || return
+    printf '%s\n' "$LOGGER_BOOTSTRAP_PYTHON"
 }
 
 if [[ $# -gt 0 ]]; then
@@ -725,7 +723,7 @@ if [[ "$ACTION" != "status" ]]; then
             __current="$(tr -d '[:space:]' < "$INSTALL_DIR/current-version")"
         fi
         __deployed=""
-        __lock_py="$(command -v python3 || command -v python || true)"
+        __lock_py="${LOGGER_BOOTSTRAP_PYTHON:-}"
         if [[ -n "$__lock_py" && -f "$INSTALL_DIR/deploy-manifest.json" ]]; then
             __deployed="$("$__lock_py" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("source",{}).get("version",""))' "$INSTALL_DIR/deploy-manifest.json" 2>/dev/null || true)"
         elif [[ -f "$INSTALL_DIR/deploy-manifest.json" ]]; then
@@ -993,7 +991,7 @@ _rewrite_snapshot_engine_ref() {
 _materialize_snapshot_engine() {
     local snapshot_dir="$1"
     local scripts_dir="$snapshot_dir/scripts"
-    local sh_src ps1_src sh_dest ps1_dest
+    local sh_src ps1_src sh_dest ps1_dest name source destination
     mkdir -p "$scripts_dir" || {
         _fail "Snapshot scripts directory cannot be prepared: $scripts_dir"; return 1;
     }
@@ -1011,6 +1009,26 @@ _materialize_snapshot_engine() {
             _fail "Snapshot installer engine copy failed: $ps1_src"; return 1;
         }
     fi
+    for name in bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+        native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
+        source="$SCRIPT_DIR/$name"
+        if [[ ! -f "$source" ]]; then
+            case "$name" in
+                native_owned.sh|native_capture.sh)
+                    source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                *) source="$(dirname -- "$sh_src")/$name" ;;
+            esac
+        fi
+        [[ -f "$source" ]] || {
+            _fail "Snapshot installer support is unavailable: $name"; return 1;
+        }
+        destination="$scripts_dir/$name"
+        if [[ "$source" != "$destination" ]]; then
+            cp -f "$source" "$destination" || {
+                _fail "Snapshot installer support copy failed: $name"; return 1;
+            }
+        fi
+    done
     _rewrite_snapshot_engine_ref \
         "$scripts_dir/install.sh" \
         '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"' \

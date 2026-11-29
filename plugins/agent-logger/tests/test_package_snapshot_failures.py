@@ -19,7 +19,7 @@ from .test_source_runtime_install import (
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="native POSIX snapshot contract")
 
 
-def _case(tmp_path, plugin="agent-logger"):
+def _case(tmp_path: Path, plugin: str = "agent-logger") -> SimpleNamespace:
     payload = tmp_path / "publisher" / "plugins" / plugin
     scripts = payload / "scripts"
     scripts.mkdir(parents=True)
@@ -31,6 +31,8 @@ def _case(tmp_path, plugin="agent-logger"):
     for path in (REPOSITORY / "libs" / "installer-engine").iterdir():
         if path.is_file():
             shutil.copy2(path, scripts / path.name)
+    for name in ("native_capture.sh", "native_owned.sh"):
+        shutil.copy2(REPOSITORY / "libs/agent-procutil/src/agent_procutil" / name, scripts / name)
     for name, before, after in (
         ("install.sh", '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"',
          '. "$SCRIPT_DIR/installer-engine.sh"'),
@@ -80,7 +82,9 @@ def _case(tmp_path, plugin="agent-logger"):
     )
 
 
-def _run_conditional(state, failure, caller="snapshot"):
+def _run_conditional(
+    state: SimpleNamespace, failure: str, caller: str = "snapshot",
+) -> subprocess.CompletedProcess[str]:
     functions = ["do_stamp", "_deploy_binstub"] if state.plugin == "agent-vault" else [
         "publish_payload_snapshot", "_materialize_snapshot_libs", "_materialize_snapshot_engine",
         "_resolve_snapshot_engine_source", "_rewrite_snapshot_engine_ref",
@@ -240,7 +244,9 @@ if {operation}; then exit 0; else exit 19; fi
     "scripts-mkdir", "engine-source-missing", "rewrite-prepare", "rewrite-prepare-link",
     "source-provenance",
 ])
-def test_conditional_package_snapshot_failure_preserves_previous_publication(tmp_path, failure):
+def test_conditional_package_snapshot_failure_preserves_previous_publication(
+    tmp_path: Path, failure: str,
+) -> None:
     state = _case(tmp_path)
     before = {
         path.name: (path.stat().st_mtime_ns, path.read_bytes())
@@ -266,7 +272,7 @@ def test_conditional_package_snapshot_failure_preserves_previous_publication(tmp
     assert "OK: snapshot:" not in result.stdout
 
 
-def test_conditional_package_snapshot_success_materializes_before_publication(tmp_path):
+def test_conditional_package_snapshot_success_materializes_before_publication(tmp_path: Path) -> None:
     state = _case(tmp_path)
     result = _run_conditional(state, "none")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -281,7 +287,7 @@ def test_conditional_package_snapshot_success_materializes_before_publication(tm
     assert not (snapshot / "libs" / "config-migrate" / "config-migrate").exists()
 
 
-def test_conditional_vault_stamp_preparation_failure_preserves_previous_pointer(tmp_path):
+def test_conditional_vault_stamp_preparation_failure_preserves_previous_pointer(tmp_path: Path) -> None:
     state = _case(tmp_path, "agent-vault")
     before = {path.name: path.read_bytes() for path in state.root.iterdir() if path.is_file()}
     result = _run_conditional(state, "stamp-mkdir")
@@ -293,7 +299,9 @@ def test_conditional_vault_stamp_preparation_failure_preserves_previous_pointer(
 @pytest.mark.parametrize("caller", ["stamp", "package"])
 @pytest.mark.parametrize("target", ["agent-logger", "session-sync"])
 @pytest.mark.parametrize("fault", ["staging", "write", "chmod", "rename", "directory"])
-def test_logger_conditional_callers_reject_real_custom_writer_failures(tmp_path, caller, target, fault):
+def test_logger_conditional_callers_reject_real_custom_writer_failures(
+    tmp_path: Path, caller: str, target: str, fault: str,
+) -> None:
     state = _case(tmp_path)
     state.local_bin.mkdir()
     destination = state.local_bin / target
@@ -314,7 +322,9 @@ def test_logger_conditional_callers_reject_real_custom_writer_failures(tmp_path,
 
 
 @pytest.mark.parametrize("caller", ["stamp", "package", "primary", "auxiliary"])
-def test_logger_conditional_callers_reject_real_publication_directory_failure(tmp_path, caller):
+def test_logger_conditional_callers_reject_real_publication_directory_failure(
+    tmp_path: Path, caller: str,
+) -> None:
     state = _case(tmp_path)
     state.local_bin.write_text("not a directory", encoding="utf-8")
     result = _run_conditional(state, "directory-preparation", caller)
@@ -323,7 +333,9 @@ def test_logger_conditional_callers_reject_real_publication_directory_failure(tm
     assert "published compatibility binstubs" not in result.stdout
 
 
-def _run_units(tmp_path, action, fault):
+def _run_units(
+    tmp_path: Path, action: str, fault: str,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     root = tmp_path / "runtime"
     root.mkdir()
     blocker = tmp_path / "blocked"
@@ -354,6 +366,7 @@ TRACE={shlex.quote(str(trace))}
 FAULT={shlex.quote(fault)}
 ACTION={shlex.quote(action)}
 SKIP_PACKAGE_INSTALL=1
+_publish_sync_assets() {{ :; }}
 systemctl() {{
     printf '%s\\n' "$*" >> "$TRACE"
     [[ "$FAULT" != reload || "${{2:-}}" != daemon-reload ]]
@@ -383,7 +396,9 @@ run_action() {{
 }}
 if run_action; then exit 0; else exit 19; fi
 """
-    result = subprocess.run([shutil.which("bash"), "-c", script],
+    bash = shutil.which("bash")
+    assert bash
+    result = subprocess.run([bash, "-c", script],
                             capture_output=True, text=True, timeout=10)
     calls = trace.read_text().splitlines() if trace.exists() else []
     if fault.startswith(("directory-", "symlink-")):
@@ -398,7 +413,9 @@ if run_action; then exit 0; else exit 19; fi
     "mkdir", "write-service", "write-timer", "rename-service", "rename-timer",
     "directory-service", "directory-timer", "symlink-service", "symlink-timer",
 ])
-def test_logger_unit_publication_failure_stops_conditional_dispatch_before_systemctl(tmp_path, action, fault):
+def test_logger_unit_publication_failure_stops_conditional_dispatch_before_systemctl(
+    tmp_path: Path, action: str, fault: str,
+) -> None:
     result, calls = _run_units(tmp_path, action, fault)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "FAIL: Logger" in result.stderr
@@ -408,7 +425,9 @@ def test_logger_unit_publication_failure_stops_conditional_dispatch_before_syste
 
 
 @pytest.mark.parametrize("action", ["install", "update"])
-def test_logger_unit_reload_failure_preserves_existing_strict_or_best_effort_policy(tmp_path, action):
+def test_logger_unit_reload_failure_preserves_existing_strict_or_best_effort_policy(
+    tmp_path: Path, action: str,
+) -> None:
     result, calls = _run_units(tmp_path, action, "reload")
     assert "--user daemon-reload" in calls
     if action == "install":
@@ -424,7 +443,9 @@ def test_logger_unit_reload_failure_preserves_existing_strict_or_best_effort_pol
     ("primary", "agent-logger"), ("auxiliary", "ramp-up-session"),
     ("stamp", "ramp-up-session"), ("package", "ramp-up-session"),
 ])
-def test_custom_command_directory_collision_preserves_peers_and_callers_fail(tmp_path, linked, caller, member):
+def test_custom_command_directory_collision_preserves_peers_and_callers_fail(
+    tmp_path: Path, linked: bool, caller: str, member: str,
+) -> None:
     state = _case(tmp_path)
     state.local_bin.mkdir()
     names = ("agent-logger", "session-sync", "collate-session", "read-session-digest",
@@ -458,7 +479,9 @@ def test_custom_command_directory_collision_preserves_peers_and_callers_fail(tmp
     "versioned_runtime_source.py", "versioned_runtime_leases.py", "versioned_runtime_construction.py",
     "versioned_runtime_publication.py",
 ])
-def test_custom_resolver_directory_collision_preflights_all_peers(tmp_path, linked, member):
+def test_custom_resolver_directory_collision_preflights_all_peers(
+    tmp_path: Path, linked: bool, member: str,
+) -> None:
     state = _case(tmp_path)
     target = state.root / "bin"
     target.mkdir()
