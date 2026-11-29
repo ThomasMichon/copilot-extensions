@@ -1,0 +1,9 @@
+{
+  "comment": "Do not create an unpopulated legacy model table while deleting absent chunk IDs.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "dev"
+    }
+  ]
+}
