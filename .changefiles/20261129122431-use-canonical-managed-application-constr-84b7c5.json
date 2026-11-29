@@ -1,0 +1,13 @@
+{
+  "comment": "Use canonical managed application construction and dependency-feed discovery for standalone MCP setup",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
