@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, cast
 
 from agent_procutil.owned_process import OwnedCleanupError
 
+from agent_index.stdio import configure_utf8_stdio
 from agent_index.store.source_layout import selected_layout
 from agent_index.indexing.work_counts import current_counts, measure_reindex
 from agent_index.indexing.source_ownership import own_reindex
@@ -34,11 +35,7 @@ from agent_index.indexing.prepared_application import publish_prepared_manifest 
 from agent_index.indexing import provider_sources
 
 # UTF-8 stdio so human-facing status glyphs render safely (Rule B, #769).
-_utf8_sys = __import__("sys")
-if callable(getattr(_utf8_sys.stdout, "reconfigure", None)):
-    _utf8_sys.stdout.reconfigure(encoding="utf-8")
-if callable(getattr(_utf8_sys.stderr, "reconfigure", None)):
-    _utf8_sys.stderr.reconfigure(encoding="utf-8")
+configure_utf8_stdio()
 
 if TYPE_CHECKING:
     from collections.abc import Callable

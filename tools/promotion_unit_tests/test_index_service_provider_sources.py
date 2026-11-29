@@ -195,6 +195,11 @@ def test_fresh_engine_import_preserves_caller_stdio(
         if redirected in {"stderr", "both"}
         else SimpleNamespace(reconfigure=stderr_encoding)
     )
+    _load(
+        monkeypatch,
+        "agent_index.stdio",
+        ROOT / "plugins/agent-index/src/agent_index/stdio.py",
+    )
     with monkeypatch.context() as patch:
         patch.setattr(sys, "stdout", out)
         patch.setattr(sys, "stderr", err)
