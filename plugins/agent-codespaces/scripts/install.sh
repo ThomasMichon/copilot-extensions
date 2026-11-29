@@ -498,9 +498,17 @@ _assert_uv() {
 # a same-version path dep, leaving the venv stale).
 #
 # Development generations use the same non-editable installation recipe.
-_install_package_into() {
+_install_package_into() (
     local py="$1"
     _assert_source_runtime || return 1
+    [[ "$py" == /* ]] || py="$PWD/$py"
+    if [[ -n "${PIP_CONFIG_FILE:-}" && "$PIP_CONFIG_FILE" != /* ]]; then
+        export PIP_CONFIG_FILE="$PWD/$PIP_CONFIG_FILE"
+    fi
+    if [[ -n "${UV_CONFIG_FILE:-}" && "$UV_CONFIG_FILE" != /* ]]; then
+        export UV_CONFIG_FILE="$PWD/$UV_CONFIG_FILE"
+    fi
+    cd -- "$PLUGIN_DIR" || return
     if [[ ! -f "$SSH_MGR_DIR/pyproject.toml" ]]; then
         _fail "ssh-manager source not found at $SSH_MGR_DIR"
         return 1
@@ -555,7 +563,7 @@ _install_package_into() {
         _fail "agent-codespaces closure install failed: $output"
         return 1
     fi
-}
+)
 
 # Stamp _build_info.py into the INSTALLED site-packages copy (post-install).
 _stamp_build_info() {
@@ -602,6 +610,9 @@ _ensure_uv_index() {
     idx="$(
         if [[ -n "${PIP_CONFIG_FILE:-}" && "$PIP_CONFIG_FILE" != /* ]]; then
             export PIP_CONFIG_FILE="$PWD/$PIP_CONFIG_FILE"
+        fi
+        if [[ -n "${UV_CONFIG_FILE:-}" && "$UV_CONFIG_FILE" != /* ]]; then
+            export UV_CONFIG_FILE="$PWD/$UV_CONFIG_FILE"
         fi
         cd -- "$PLUGIN_DIR" || exit
         "$py" -I -B -X utf8 "$support/installer_pip_index.py" \

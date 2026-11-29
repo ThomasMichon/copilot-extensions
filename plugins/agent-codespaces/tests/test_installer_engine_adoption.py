@@ -71,12 +71,13 @@ PACKAGES = (
     "agent-single-instance-lease",
     "agent-remote-login-shell",
     "agent-update-driver",
+    "agent-process-telemetry",
     "agent-codespaces",
 )
 REAL_ADMISSION_CASES = (
     *((package, "ok") for package in PACKAGES),
     (PACKAGES[0], "sre"),
-    (PACKAGES[-2], "sre"),
+    ("agent-update-driver", "sre"),
     (PACKAGES[0], "fatal"),
     (PACKAGES[-1], "fatal"),
 )
@@ -90,6 +91,7 @@ VARIABLES = (
     "SINGLE_INSTANCE_LEASE_DIR",
     "REMOTE_LOGIN_SHELL_DIR",
     "UPDATE_DRIVER_DIR",
+    "PROCESS_TELEMETRY_DIR",
     "PLUGIN_DIR",
 )
 PS_VARIABLES = (
@@ -102,6 +104,7 @@ PS_VARIABLES = (
     "SingleInstanceLeaseDir",
     "RemoteLoginShellDir",
     "UpdateDriverDir",
+    "ProcessTelemetryDir",
     "PluginDir",
 )
 pytestmark = [pytest.mark.timeout(installer_functional_timeout(60)), pytest.mark.installer_only]

@@ -13852,16 +13852,6 @@ key back because another process may have made a legitimate concurrent edit.
 Installer subprocesses launched by a direct pytest invocation receive the same
 prevention through pytest's inherited `PYTEST_CURRENT_TEST` marker.
 
-Codespaces' `test_codespaces_installer_construction.py` packet exercises raw and
-materialized default/development construction with a managed 3.10.20 helper
-independent of the 3.11.18 application. It retains completed-runtime reuse,
-missing-application refusal, poisoned ambient interpreters/selectors and caller
-environment restoration. POSIX feed cases cover caller versus payload UV
-configuration, relative/absolute activated sites and explicit pip files,
-explicit UV precedence and sanitized malformed-file refusal without ambient pip.
-The existing shell-specific native qualification jobs require these controls
-without skips; source fixtures are not full-install or installed-host evidence.
-
 Codespaces PowerShell installer regressions additionally use a fixture-only
 executable search path and explicit batch exit-code forwarding. Temporary
 payloads carry test guards through self-staging and first-use provisioning:

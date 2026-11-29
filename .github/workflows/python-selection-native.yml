@@ -613,7 +613,7 @@ jobs:
           cases=[c for p in Path('qualification-evidence/native-helper-bindings').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           native=[c for c in cases if c.find('skipped') is None];
-          assert len(cases)==40 and len(native)==(24 if os.name=='nt' else 28);
+          assert len(cases)==46 and len(native)==(30 if os.name=='nt' else 31);
           assert all(c.find(t) is None for c in native for t in ('error','failure'))"
       - name: Qualify prepared-only native readers and real managed driver admission
         if: runner.os == 'Linux'
@@ -1682,12 +1682,12 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-construction').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          expected=10 if os.name=='nt' and os.environ['QUALIFIED_SHELL']=='pwsh' else 8 if os.name=='nt' else 24;
+          expected=10 if os.name=='nt' and os.environ['QUALIFIED_SHELL']=='pwsh' else 8 if os.name=='nt' else 28;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name'] in ('codespaces_application_construction','codespaces_feed_discovery')];
-          assert len(reports)==(8 if os.name=='nt' else 24);
+          assert len(reports)==(8 if os.name=='nt' else 28);
           assert {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['ambient_calls']==0

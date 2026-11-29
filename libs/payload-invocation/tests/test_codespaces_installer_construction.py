@@ -180,6 +180,7 @@ def test_codespaces_application_construction(
 @pytest.mark.parametrize("scenario", (
     "caller-default", "payload-default", "relative-site", "absolute-site",
     "relative-config", "absolute-config", "explicit-uv", "invalid-config",
+    "relative-uv-config", "absolute-uv-config",
 ))
 def test_codespaces_feed_discovery(
     seed: Seed, shell: str, materialized: bool, scenario: str,
@@ -199,7 +200,17 @@ def test_codespaces_feed_discovery(
         poison.write_text('#!/bin/sh\nprintf called > "$AMBIENT_MARKER"\nexit 91\n')
         poison.chmod(0o700)
     expected = "https://pip.example.invalid/simple"
-    if scenario.endswith("default"):
+    if scenario.endswith("uv-config"):
+        expected = "__absent__"
+        explicit = caller / "explicit-uv.toml"
+        explicit.write_text(
+            '[[index]]\nname="fixture"\nurl="https://explicit-uv.example.invalid/simple"\ndefault=true\n',
+        )
+        seed.env["UV_CONFIG_FILE"] = (
+            "explicit-uv.toml" if scenario == "relative-uv-config" else str(explicit)
+        )
+        seed.env["PIP_INDEX_URL"] = "https://unintended.example.invalid/simple"
+    elif scenario.endswith("default"):
         seed.env["PIP_INDEX_URL"] = expected
         configured = caller if scenario == "caller-default" else seed.scripts.parent
         (configured / "uv.toml").write_text(
@@ -235,6 +246,15 @@ def test_codespaces_feed_discovery(
         expected = "https://site.example.invalid/simple"
         (prefix / "pip.conf").write_text(f"[global]\nindex-url={expected}\n")
         seed.env["VIRTUAL_ENV"] = "site" if scenario == "relative-site" else str(prefix)
+    install_proof = seed.root.parent / "install-settings.txt"
+    seed.env["FEED_INSTALL_PROOF"] = str(install_proof)
+    libraries = "\n".join(
+        f"{name}={_quote(seed.scripts.parent, shell)}" for name in (
+            "SSH_MGR_DIR", "CRED_RELAY_DIR", "CFG_MIGRATE_DIR", "ZDD_DIR",
+            "VENUE_COPILOT_DIR", "SESSION_LIVENESS_PROBE_DIR", "SINGLE_INSTANCE_LEASE_DIR",
+            "REMOTE_LOGIN_SHELL_DIR", "UPDATE_DRIVER_DIR", "PROCESS_TELEMETRY_DIR",
+        )
+    )
     program = (
         "set -euo pipefail\n"
         f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
@@ -244,7 +264,16 @@ def test_codespaces_feed_discovery(
         "_fail() { printf '%s\\n' \"$1\" >&2; }\n_step() { :; }\n"
         + _function(seed, shell, "_bootstrap_python") + "\n"
         + _function(seed, shell, "_ensure_uv_index")
-        + '\n_ensure_uv_index\nprintf "%s\\n" "${UV_DEFAULT_INDEX-__absent__}"\n'
+        + "\n" + _function(seed, shell, "_install_package_into") + "\n" + libraries + "\n"
+        + "_assert_source_runtime() { :; }\n"
+        # Keep the actual install caller/argv/context, but ask UV only for settings.
+        + "invoke_uv_pip_install_resilient() {\n"
+        ' local uv="$1" argument; shift; local arguments=()\n'
+        ' for argument do [[ "$argument" == --quiet ]] || arguments+=("$argument"); done\n'
+        ' "$uv" --show-settings pip install "${arguments[@]}" >"$FEED_INSTALL_PROOF" 2>&1\n'
+        "}\n_ensure_uv_index\n"
+        '_install_package_into "$CODESPACES_BOOTSTRAP_PYTHON"\n'
+        'printf "%s\\n" "${UV_DEFAULT_INDEX-__absent__}"\n'
     )
     started = time.monotonic()
     result = _run(seed, shell, program, cwd=caller)
@@ -257,6 +286,16 @@ def test_codespaces_feed_discovery(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == expected
+        installation = install_proof.read_text()
+        selected_host = (
+            "explicit-uv.example.invalid" if scenario.endswith("uv-config") else
+            "uv.example.invalid" if scenario == "payload-default" else
+            expected.split("/")[2]
+        )
+        assert selected_host in installation, installation
+        assert "unintended.example.invalid" not in installation
+        if scenario != "caller-default":
+            assert "caller.example.invalid" not in installation
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("codespaces_feed_discovery", json.dumps({
         "shell": shell, "materialized": materialized, "scenario": scenario,
