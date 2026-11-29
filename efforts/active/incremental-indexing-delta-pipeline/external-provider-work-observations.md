@@ -151,10 +151,8 @@ per-event helper process.
 
 The public source and work-count documentation establish the missing boundary;
 no private consumer protocol or source patch is needed to demonstrate it.
-PR #14981 reviewed this proposal and merged as
-`644aaff1c5f0cafd9060a125e6b5ce637fc379f2` after current-head approval and
-successful required CI. Both authored document blobs match the squash merge;
-guarded source reconciliation retained its recovery ref.
+The [provider-boundaries journal](journal/2026/11.28%20external-provider-boundaries.md)
+records proposal delivery and qualification history.
 
 The source realization is documented by the
 [provider-owned contract](../../../plugins/agent-index/docs/external-provider-work.md).
@@ -162,11 +160,9 @@ Five small cases are enrolled without a process matrix; the explicit
 process/native packet covers accepted observations, unavailable failures,
 retry bytes, scope, cancellation and fresh resume. Version-1 fields/purposes
 are frozen independently of additive in-process counter changes.
-Full required CI and a new source review remain delivery gates. A local
-five-case promotion receipt was refused because that release packet requires
-the complete helper qualification; it is not misreported as a partial pass
-or used to weaken the complete required packet. Existing matrix, source-lock,
-checkpoint, reader and missing-vector requirements remain open.
+Full required CI and a passing source review remain delivery gates. Existing
+matrix, source-lock, checkpoint, reader and missing-vector requirements remain
+open.
 
 ## See also
 
