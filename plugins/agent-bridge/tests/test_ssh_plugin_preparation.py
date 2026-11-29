@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio  # type: ignore[import-not-found]  # test-only dependency absent from the checker lock
 from agent_procutil import no_window_flags
+from plugin_resolve import reflection
 
 from agent_bridge import ssh_plugin_preparation, transport
 from agent_bridge.connect import ConnectError, ConnectStage
@@ -199,13 +200,13 @@ async def test_ssh_preparation_requests_reference_mode_and_still_copies_when_not
 ) -> None:
     target, manager, controller, _child, _home = receiver
     plans: list[dict[str, Any]] = []
-    build = ssh_plugin_preparation.build_prepare_python
+    build = reflection.build_prepare_python
 
     def recording(plan: dict[str, Any], repo: str, **kwargs: Any) -> str:
         plans.append(plan)
         return build(plan, repo, **kwargs)
 
-    monkeypatch.setattr(ssh_plugin_preparation, "build_prepare_python", recording)
+    monkeypatch.setattr("agent_bridge.ssh_plugin_preparation.build_prepare_python", recording)
     result = await ssh_plugin_preparation.prepare_ssh_plugins(target, manager, environment=target.env)
     # Reference mode lets the receiver reuse plugins already installed for its user instead of
     # re-installing them per worktree. The fixture home has none, so the existing fallback

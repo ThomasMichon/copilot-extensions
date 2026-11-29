@@ -2461,7 +2461,7 @@ def test_windows_stdio_launch_starts_ps1_directly_like_the_cmd_shim(
 ) -> None:
     monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
     monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
-    monkeypatch.setattr(m.shutil, "which", lambda name: r"C:\tools\pwsh.exe")
+    monkeypatch.setattr(shutil, "which", lambda name: r"C:\tools\pwsh.exe")
     monkeypatch.setenv("PYTHONHOME", r"C:\leaked\python")
     monkeypatch.setenv("KEEP_ME", "1")
     captured: list[list[str]] = []
@@ -2492,7 +2492,7 @@ def test_windows_stdio_launch_falls_back_to_windows_powershell_without_pwsh(
 ) -> None:
     monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
     monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
-    monkeypatch.setattr(m.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     monkeypatch.setenv("SystemRoot", r"C:\Win")
     captured: list[list[str]] = []
     monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured))
@@ -2512,7 +2512,7 @@ def test_windows_stdio_launch_long_argv_bypasses_cmd_exe_limit(
     carry them all with no cmd.exe hop (CreateProcess allows 32767)."""
     monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
     monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
-    monkeypatch.setattr(m.shutil, "which", lambda name: r"C:\tools\pwsh.exe")
+    monkeypatch.setattr(shutil, "which", lambda name: r"C:\tools\pwsh.exe")
     plugin_dirs = [
         f"--plugin-dir=C:\\Users\\someone\\.copilot\\installed-plugins\\market\\plugin-{i:03d}-{'x' * 60}"
         for i in range(118)
