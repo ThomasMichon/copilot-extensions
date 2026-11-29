@@ -62,6 +62,8 @@ if ($WheelProfile -or $WheelDirectory -or $WheelPython -or $WheelUv) {
     $BootstrapPython = $WheelPython
 }
 $NativeWheelSelection = $null
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:LoggerInstallerSelection = $null
 
 
 if ($Action -eq 'uninstall' -and $InstallDir) {
@@ -132,7 +134,8 @@ if ($Action -in @('install', 'update', 'stamp', 'provision')) {
         }
         $publicationCandidates += @{ Path = $BootstrapPython; Prefix = @() }
     } else {
-        $discoveredPython = Resolve-NativeBootstrapPython -MinimumMinor 10
+        $support = Get-LoggerInstallerSupport
+        $discoveredPython = Resolve-NativeBootstrapPython -MinimumMinor 10 -BootstrapDirectory $support
         if ($discoveredPython) {
             $publicationCandidates += @{ Path = $discoveredPython; Prefix = @() }
         }
@@ -469,6 +472,10 @@ if ($env:COPILOT_PLUGIN_INSTALL_SMOKE) {
     exit 0
 }
 # === end install-contract:v4 smoke seam ===
+
+if (-not $BootstrapPython -and $Action -in @('install', 'update', 'provision')) {
+    Initialize-LoggerBootstrap -Operation Prepare
+}
 
 # Serialize the complete mutating installer. The session-start reconciler and
 # agent-worktrees universal reconciler may discover the same version drift at
@@ -916,7 +923,8 @@ function Get-BootstrapPython {
     # interpreter rather than reselecting an unsupported launcher default.
     $admitted = Get-Variable publicationPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($admitted) { return $admitted }
-    return Resolve-NativeBootstrapPython -MinimumMinor 10
+    if (-not $script:LoggerInstallerSelection) { Initialize-LoggerBootstrap -Operation Inspect }
+    return $script:LoggerInstallerSelection.Python
 }
 
 function Get-PayloadHash {
@@ -1058,6 +1066,23 @@ function Materialize-SnapshotInstallerEngine {
         $source = Resolve-SnapshotInstallerEngineSource -Ext $ext
         $destination = Join-Path $scriptsDir $name
         if ([System.IO.Path]::GetFullPath($source) -ne [System.IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $engineDirectory = Split-Path -Parent (Resolve-SnapshotInstallerEngineSource -Ext sh)
+    foreach ($name in @(
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $PSScriptRoot $name
+        if (-not [IO.File]::Exists($source)) {
+            $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
+                Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+            } else { Join-Path $engineDirectory $name }
+        }
+        if (-not [IO.File]::Exists($source)) { throw "Snapshot installer support is unavailable: $name" }
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }

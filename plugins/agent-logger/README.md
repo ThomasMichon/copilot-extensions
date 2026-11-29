@@ -208,7 +208,9 @@ including live management-purpose custody and revalidation by the staged child.
 POSIX legacy deploy-manifest refreshes also use its canonical manifest writer,
 preserving and completing the original source's command reservation and binding.
 PowerShell accepts `-BootstrapPython` to select an existing absolute interpreter.
-Absent Python, the canonical native deployment probe preserves missing-policy
+Otherwise publication inspects the exact prepared uv-managed installer request,
+without consulting ambient Python or launcher registrations. Absent preparation,
+the canonical native deployment probe preserves missing-policy
 and explicit standalone stamping and refuses managed or invalid policy without
 installing an interpreter. Staged probes revalidate the original payload's
 source and the canonical addressed root, including relative and trailing-slash
@@ -224,6 +226,23 @@ PowerShell captures its filesystem provider location before rerooting, including
 interactive `Set-Location` and relative install roots. Bash retains the exact
 selected Python and Bash executables as absolute paths before leaving the launch
 directory; a relative `PATH` entry cannot silently select another interpreter.
+
+After publication admission and payload self-staging, explicit `install`,
+`update` and `provision` prepare the exact managed installer Python through the
+shared UV bootstrap provider.
+Missing UV uses Astral's user-local prerequisite setup; no Python fallback or
+Manager installation is required. Source identity, manifest and construction
+supervision reuse that selection, independently of the application interpreter.
+`stamp` only inspects prepared prerequisites when its source readers need Python;
+`status` and removal do not acquire them. Raw source resolves the canonical
+repository bootstrap support; materialized payloads use their own declared
+copies. Existing native captures retain their finite selection/setup deadlines.
+Package-only snapshots materialize the bootstrap provider, exact request and
+native capture closure before rewriting their installer includes, so they do
+not borrow support from the original checkout. Plain legacy stamping retains
+its Python-free manifest/version comparison when no helper is prepared.
+Application construction, feed discovery, scheduled sync and removal retain
+their separate contracts.
 
 Both native installers accept a canonically prepared `runtime-source.json`
 payload. They pin its full identity before the installation lock and revalidate
