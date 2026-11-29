@@ -69,3 +69,23 @@ prefix/base-prefix exclusion. Real offline UV and prepared CPython 3.11.18
 are required; poisoned ambient interpreters must never execute. Only private
 fixture runtimes are removed; durable state and SSH configuration remain
 unchanged. This is not installed-host removal or continuity qualification.
+
+## Early standalone installer bootstrap
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers -k "agent-ssh and bash and raw"
+tools/run-tests payload-invocation --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers -k "agent-ssh and bash and materialized"
+```
+
+The shared packet and `test_installer_bootstrap.py` exercise the real SSH
+source-identity adapters through offline UV and prepared CPython 3.11.18.
+Each native SSH host requires all twenty-two cases without skips, including
+repeated prepared selection, missing UV/request/Python, inert cold-UV setup,
+actual install/stamp entry before source validation and acquisition-free
+status refusal. Source-qualified stamp/status perform one UV selection across
+initialization and repeated receipt assertions. A real stamp preserves the
+bootstrap support closure and its provision entry executes after the fixture
+checkout is renamed away, before application construction. Ambient Python/launcher commands are poisoned, inherited
+selectors are hostile, helper arguments/stdin survive and fixture runtime
+contents remain unchanged. Closed-wheel construction, network acquisition,
+production installation and installed-host continuity are not qualified here.
