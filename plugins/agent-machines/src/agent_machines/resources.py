@@ -12,7 +12,7 @@ A requirement package declares resources under a top-level ``resources:`` list::
     resources:
       - type: package
         id: marlocarlo.psmux        # identity within (type, manager)
-        manager: winget             # winget | apt | pipx | uv-tool | pip
+        manager: winget             # winget | apt | pipx | uv-tool | pip | versioned-python-tool
         version: "3.3.5"           # exact pin (optional)
         state: present              # present (default) | absent
         pin: true                   # hold at version where the manager supports it
@@ -34,7 +34,8 @@ A requirement package declares resources under a top-level ``resources:`` list::
           url = "https://example.invalid/pypi/simple/"
           default = true
 
-Handled kinds include ``package`` (winget/apt/pipx/uv-tool/pip), ``file``
+Handled kinds include ``package`` (winget/apt/pipx/uv-tool/pip, and the opt-in
+``versioned-python-tool`` for a local Python project, see ``managed_python_tool``), ``file``
 (whole-file or managed-block), ``registry`` (reg.exe), ``feature`` (DISM or
 systemctl), ``power-setting`` (powercfg), ``self-update`` and ``fleet-update``
 (machine-local opt-ins), ``copilot-cli-update``, and ``gh-account`` (read-only
@@ -77,7 +78,7 @@ from typing import Any
 from agent_procutil import no_window_kwargs
 
 from .authority import contributor, effective_authority, sort_decisions
-from . import package_detection, package_source, package_versions
+from . import managed_python_tool, package_detection, package_source, package_versions
 from .registry_values import parse_reg_query as _parse_reg_query, registry_values_equal
 from .resource_file_ownership import (
     conflicting_git_config_files,
@@ -578,10 +579,34 @@ class PackageResourceHandler(ResourceHandler):
         wanted = {name.casefold() for name in names}
         return True, sorted(wanted & running), None
 
+    def _apply_versioned_python_tool(
+        self, d: dict[str, Any], ctx: ResourceContext, dry_run: bool
+    ) -> ResourceResult:
+        """Reconcile an opt-in ``versioned-python-tool`` package (see ``managed_python_tool``)."""
+        outcome = managed_python_tool.reconcile(
+            d, platform=ctx.platform, home=ctx.home, dry_run=dry_run,
+        )
+        if outcome.action == "skip":
+            return ResourceResult(
+                self.TYPE, d["id"], False, dry_run, "skip", skipped_reason=outcome.reason,
+            )
+        if outcome.action == "blocked":
+            return ResourceResult(
+                self.TYPE, d["id"], False, dry_run, "blocked",
+                detail=outcome.detail, blocked_reason=outcome.reason,
+            )
+        if outcome.action == "error":
+            return ResourceResult(self.TYPE, d["id"], True, False, "error", detail=outcome.detail)
+        return ResourceResult(
+            self.TYPE, d["id"], outcome.changed, dry_run, outcome.action, detail=outcome.detail,
+        )
+
     def apply(
         self, resolved: ResolvedResource, ctx: ResourceContext, dry_run: bool
     ) -> ResourceResult:
         d = resolved.desired
+        if d["manager"] == managed_python_tool.MANAGER:
+            return self._apply_versioned_python_tool(d, ctx, dry_run)
         manager, pkg_id = d["manager"], d["id"]
         mgr = MANAGERS.get(manager)
         if mgr is None:

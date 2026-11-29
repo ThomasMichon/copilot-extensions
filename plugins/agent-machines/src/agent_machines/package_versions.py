@@ -113,6 +113,12 @@ def merge(
         ))
     source, source_findings = package_source.merge(members, identity)
     findings.extend(source_findings)
+    options: dict[str, Any] = {}
+    if identity[1] == "versioned-python-tool":  # other managers' merged output is unchanged
+        from . import managed_python_tool
+
+        options, problems = managed_python_tool.merge_options(declarations, str(identity[2]))
+        findings.extend(ResourceFinding("error", "resource-conflict", problem) for problem in problems)
     guard_names = sorted({
         str(name).strip().casefold()
         for declaration in declarations
@@ -132,4 +138,5 @@ def merge(
         "maintenance_safe": any(bool(declaration.get("maintenance_safe")) for declaration in declarations),
         "process_guard": {"names": guard_names} if guard_names else None,
         **({"source": source} if source else {}),
+        **options,
     }, findings, decisions

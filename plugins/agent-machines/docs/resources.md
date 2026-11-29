@@ -261,12 +261,16 @@ Converge a package-manager package. Identity is `(manager, id)`, so the same
 | --- | --- | --- |
 | `type` | yes | `package` |
 | `id` | yes | Manager-native package id (e.g. a winget `--id`). |
-| `manager` | yes | `winget`, `apt`, `pipx`, `uv-tool`, or `pip`. |
+| `manager` | yes | `winget`, `apt`, `pipx`, `uv-tool`, `pip`, or `versioned-python-tool`. |
 | `version` | no | Exact version pin. |
 | `minimum_version` | no | Schema 5 numeric compatibility floor; preserves any acceptable installed version. Cannot share a declaration with `version` or `pin: true`. |
 | `blocked_versions` | no | Schema 5 known-bad numeric release prefixes; requires `minimum_version`. |
 | `state` | no | `present` (default) or `absent`. |
-| `source` | no | `uv-tool`/`pipx` only: install from `{path: <dir>}` or `{git: <url>, ref: <optional ref>}` instead of the index. See [Installing from a source](#installing-from-a-source). |
+| `source` | no | `uv-tool`/`pipx`: install from `{path: <dir>}` or `{git: <url>, ref: <optional ref>}` instead of the index. See [Installing from a source](#installing-from-a-source). `versioned-python-tool` requires `{path: <dir>}` (a local Python project). |
+| `entry_points` | `versioned-python-tool` | Explicit list of console-script names to publish as launchers. |
+| `install_root` | no | `versioned-python-tool`: where slots live (default `~/.agent-machines/tools/<id>`). |
+| `bin_dir` | no | `versioned-python-tool`: the shared launcher directory (default `$UV_TOOL_BIN_DIR`, `$XDG_BIN_HOME`, else `~/.local/bin`). |
+| `python` | no | `versioned-python-tool`: interpreter request passed to `uv venv --python`. |
 | `pin` | no | Hold at `version` where supported. With a schema-5 compatibility declaration, explicit `false` removes a WinGet pin; omission preserves pin metadata. |
 | `process_guard.names` | no | Exact process image names that defer replacement/removal while running. Windows process probing is supported now; an unavailable/unsupported probe defers safely. |
 | `platforms` | no | Restrict to a subset of `windows` / `linux` / `wsl`. |
@@ -282,6 +286,7 @@ Manager support matrix:
 | `pipx` | windows, linux, wsl | no |
 | `uv-tool` | windows, linux, wsl | no |
 | `pip` | windows, linux, wsl | no |
+| `versioned-python-tool` | windows, linux, wsl | no (see [Versioned Python tool](#versioned-python-tool)) |
 
 Apply detects current state first. An absent package uses the manager's install
 operation; a present package at the wrong version uses its native update/upgrade
@@ -316,7 +321,8 @@ resources:
 
 A relative `path` (after `~` expansion) is anchored at the directory of the
 requirement-package file that declares it; `git` installs
-`git+<url>[@<ref>]`. Any other manager rejects `source` at validation, as do
+`git+<url>[@<ref>]`. Any other manager rejects `source` at validation (except
+`versioned-python-tool`, which accepts only a local `path`), as do
 values starting with `-` and whitespace or `@` in `git`/`ref`. Packages that
 declare different sources for the same identity are a `resource-conflict`
 error.
@@ -327,6 +333,69 @@ detection and `state: absent` uninstall are unchanged. An installed tool with
 no declared `version` is left as is: declare `version` (or `minimum_version`)
 to force a reinstall from the source when the installed version differs,
 including after moving `ref`.
+
+#### Versioned Python tool
+
+`manager: versioned-python-tool` is an explicit opt-in for a local Python
+project that must be replaced safely while an earlier version may still be
+running (for example a scheduled job on Windows, where `uv tool install --force`
+fails on a running launcher). `uv-tool` behavior is unchanged; a tool installed
+this way is managed by agent-machines and is not listed or upgraded by
+`uv tool list` / `uv tool upgrade`. The first version supports only a local
+project `source: {path: ...}` and explicit `entry_points`; it takes the version
+from the project's static `[project]` metadata (so `version`, `minimum_version`,
+`pin`, `process_guard` and `state: absent` are rejected at validation).
+
+```yaml
+resources:
+  - type: package
+    id: acme-tool
+    manager: versioned-python-tool
+    source: { path: ../../../tools/acme-tool }
+    entry_points: [acme-hub, acme-sync]
+```
+
+The install root holds immutable generations (`versions/<generation>`), a
+plain-text `current-version` selector, and a `launcher/` directory; each entry
+point gets a launcher in the shared `bin_dir`. The runtime helpers are the
+plugin's shipped `versioned_runtime` family, and children run through
+`installer_engine_process.run_owned`.
+
+- **One owner at a time.** A reconcile takes an exclusive kernel lease on the
+  normalized install root and re-checks under it, so a second reconcile waits
+  (and reports `blocked` after the timeout). The lock file is never deleted and
+  the OS releases it when its holder dies; there is no PID or timestamp
+  staleness logic.
+- **Build, verify, then switch.** The source is built into a wheel, installed
+  into a new private generation, and its version and entry points are verified.
+  Only then is the generation marked complete and `current-version` switched
+  atomically. A failed build, install or verification leaves the previous
+  selection untouched and discards the candidate. A source change without a
+  version bump installs a new generation (`<version>+repair.<id>`).
+- **Unconfirmed stops.** If a child's process tree cannot be confirmed stopped (a
+  timeout whose teardown failed, or a stop-API error) nothing is switched and the
+  candidate is kept untouched: its construction lease stays held by the installer
+  guardian while the process runs, cleanup skips it, and the next run retries in
+  a new generation. A process still running from the candidate after install also
+  blocks publication.
+- **Running tools keep their slot.** A launcher resolves the selected generation
+  once per start and holds a shared lease on it while the tool runs, so a switch
+  never changes a running process and a new start uses the new generation.
+- **Cleanup.** After a switch, idle generations are removed, except the current
+  one, the generation just replaced (kept for rollback) and any generation with
+  a live lease or process. A kept generation is reclaimed by a later update once
+  its owner has exited. Cleanup output may include the runtime's own
+  `gc:` notices.
+- **Shared launcher directory.** A launcher is only written when it is absent or
+  already owned (by its first-line marker, id and root). An existing command that
+  is not owned, including a Windows `.exe`/`.bat`/`.com` that `PATHEXT` would run
+  first (for example from an earlier `uv tool install`), is never overwritten:
+  the resource reports `blocked` until it is removed.
+- **No-op and dry-run.** A current install takes no lock and writes nothing.
+  `--dry-run` reads state without taking a lease and writes nothing.
+
+Constraints: the manager needs `uv` on `PATH`, and the plugin's `scripts/`
+helpers beside the installed package (the layout the marketplace installs).
 
 #### Minimum plus known-bad exclusions
 

@@ -1,0 +1,9 @@
+{
+  "comment": "Add an opt-in versioned-python-tool package manager that installs a local Python project into immutable generations under a kernel lease, switches only after a verified build, and cleans up idle generations without disturbing running processes.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

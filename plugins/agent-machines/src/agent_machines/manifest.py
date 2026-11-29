@@ -29,7 +29,7 @@ from typing import Any
 import yaml
 
 from .authority import AUTHORITY_MAX, AUTHORITY_MIN
-from . import package_source, package_versions
+from . import managed_python_tool, package_source, package_versions
 
 #: Current requirement-package schema version. Bumped only by a deliberate,
 #: fixture-guarded migration (see docs/patterns/config-schema-migration.md).
@@ -455,6 +455,8 @@ def load_package(
         try:
             package_versions.validate(res, schema)
             package_source.validate(res)
+            if rtype == "package" and res.get("manager") == managed_python_tool.MANAGER:
+                managed_python_tool.validate(res)
         except ValueError as exc:
             raise ManifestError(f"{path}: {exc}") from exc
         if rtype == "git-config":
