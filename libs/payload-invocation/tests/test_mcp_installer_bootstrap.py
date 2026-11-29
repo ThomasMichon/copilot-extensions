@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -173,7 +174,12 @@ def test_mcp_installer_seed(
     }, sort_keys=True))
 
 
-@pytest.mark.parametrize("shell", ("powershell", "pwsh"))
+@pytest.mark.parametrize("shell", (
+    pytest.param("powershell", marks=pytest.mark.skipif(
+        os.name != "nt", reason="Windows PowerShell is Windows-only",
+    )),
+    "pwsh",
+))
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
 @pytest.mark.parametrize("seed", ("agent-mcp",), indirect=True)
 def test_mcp_stamp_retains_bootstrap_after_checkout_removal(
