@@ -13,6 +13,7 @@ import pytest
 
 from agent_worktrees import pr_bar
 from agent_worktrees import pr_contract as pc
+from agent_worktrees import pr_state_cli
 from agent_worktrees.pr_bypass_note import (
     BYPASS_APPROVAL_LABEL,
     apply_bypass_approval,
@@ -91,9 +92,13 @@ def test_copilot_approval_is_ready_to_merge_only_with_green_ci_and_mergeable() -
     merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
     assert merge["approved_via_review_bypass"] and merge["ready_for_direct_merge"]
     assert merge["occupancy"] == "needs-merge"
-    for payload in (_payload("pending"), _payload("failure"), _payload(mergeable=None)):
+    ready: dict[str, Any] = {"verdict": "APPROVED", "eligible": True,
+                             "ready_for_direct_merge": True, "clear_to_merge": True}
+    for payload in (_payload("pending"), _payload("failure"), _payload(mergeable=None),
+                    _payload("pending", **ready), {**_payload(**ready), "checks_complete": False}):
         merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
         assert merge["approved_via_review_bypass"] and not merge["ready_for_direct_merge"]
+        assert not merge["clear_to_merge"] and merge["occupancy"] != "needs-merge"
 
 
 def test_a_commented_copilot_review_keeps_the_findings_assessment_gate() -> None:
@@ -183,3 +188,13 @@ def test_the_bar_bypass_never_overrides_a_hold_or_change_request() -> None:
     assert _merge_policy(_bar_snap(labels=["do-not-merge"])).status == "failed"
     asks = _bar_snap(review={"state": "CHANGES_REQUESTED"})
     assert _merge_policy(asks).status == "failed"
+
+
+@pytest.mark.parametrize("assess, expected", [
+    (True, pc.PR_STATE_COMMENTED), (False, pc.PR_STATE_APPROVED),
+])
+def test_pr_status_keeps_the_feedback_first_reminder_until_assessed(
+        assess: bool, expected: str) -> None:
+    live = {"verdict": "COMMENTED", "approved_via_review_bypass": True,
+            "review_assessment_required": assess}
+    assert pr_state_cli._reminder_state({"has_pr": True}, live) == expected

@@ -378,6 +378,34 @@ def cmd_pr_ready(args: argparse.Namespace) -> int:
             ctx.__exit__(None, None, None)
 
 
+def _reminder_state(result: dict[str, Any], live: dict[str, Any]) -> str:
+    """The pr-status reminder state for a live PR block."""
+    from . import pr_contract as pc
+
+    verdict = str(live.get("verdict") or "").upper()
+    if result.get("state") == "merged" or live.get("merge_state") == "merged":
+        state = pc.PR_STATE_MERGED
+    elif live.get("conflict"):
+        state = pc.PR_STATE_CONFLICT
+    elif verdict == "APPROVED":
+        state = pc.PR_STATE_APPROVED
+    elif verdict in ("CHANGES_REQUESTED", "CHANGE_REQUESTED", "REQUEST_CHANGES"):
+        state = pc.PR_STATE_CHANGES_REQUESTED
+    elif live.get("approved_via_review_bypass"):
+        # Self-merge: verified Maintainer bypass of the unmet required review
+        # plus the configured Copilot review on the head (pr_bypass_note). A
+        # COMMENTED review keeps the feedback-first reminder until assessed.
+        state = (pc.PR_STATE_COMMENTED if live.get("review_assessment_required")
+                 else pc.PR_STATE_APPROVED)
+    elif verdict in ("COMMENT", "COMMENTED"):
+        state = pc.PR_STATE_COMMENTED
+    elif result.get("has_pr"):
+        state = pc.PR_STATE_AWAITING_REVIEW
+    else:
+        state = ""
+    return state
+
+
 def cmd_pr_status(args: argparse.Namespace) -> int:
     use_json = getattr(args, "json", False)
     if getattr(args, "repo", None) or getattr(args, "pr", None) is not None:
@@ -444,29 +472,10 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
         "applicable_verbs": list(flow.applicable_verbs),
         "summary": flow.summary,
     }
-    from . import pr_contract as pc
 
     live_block = result.get("live")
     live = live_block if isinstance(live_block, dict) else {}
-    verdict = str(live.get("verdict") or "").upper()
-    if result.get("state") == "merged" or live.get("merge_state") == "merged":
-        state = pc.PR_STATE_MERGED
-    elif live.get("conflict"):
-        state = pc.PR_STATE_CONFLICT
-    elif verdict == "APPROVED":
-        state = pc.PR_STATE_APPROVED
-    elif verdict in ("CHANGES_REQUESTED", "CHANGE_REQUESTED", "REQUEST_CHANGES"):
-        state = pc.PR_STATE_CHANGES_REQUESTED
-    elif live.get("approved_via_review_bypass"):
-        # Self-merge: verified Maintainer bypass of the unmet required review
-        # plus the configured Copilot review on the head (pr_bypass_note).
-        state = pc.PR_STATE_APPROVED
-    elif verdict in ("COMMENT", "COMMENTED"):
-        state = pc.PR_STATE_COMMENTED
-    elif result.get("has_pr"):
-        state = pc.PR_STATE_AWAITING_REVIEW
-    else:
-        state = ""
+    state = _reminder_state(result, live)
     reminder = context_cli._pr_reminder_for(
         config,
         "pr-status",

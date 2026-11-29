@@ -145,6 +145,8 @@ def apply_bypass_approval(
     merge["approved_via_review_bypass"] = True
     merge["approval_basis"] = approval
     native_ok = merge.get("required_gates_satisfied", True) is not False
+    # Never inherit readiness from the incoming payload: CI must be re-proven here.
+    merge.update(eligible=False, ready_for_direct_merge=False, clear_to_merge=False)
     if (
         payload.get("checks_state") == "success"
         and payload.get("checks_complete") is not False
