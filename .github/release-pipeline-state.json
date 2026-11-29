@@ -8,14 +8,14 @@
         ".github/workflows/copilot-code-review.yml": "e4e9b375d839f3b791c128739f59da3c9d6051a4",
         ".github/workflows/validate-and-promote.yml": "397113c4cf5c5a8846970d67c6207c112c7bc0ee"
       },
-      "main_head": "d2040f8cfee801f9e061eac463a120676a49d77f",
+      "main_head": "0cdbfece37eee38e2e80842c0c6af46024cf4ffb",
       "manifest_blob": "afab28d33694384f5167b7d268e0586be2b691c5"
     },
-    "dev_head": "7b19c7aa37d402f89c432a02904e73e9c6b27f26",
-    "main_before": "d2040f8cfee801f9e061eac463a120676a49d77f",
-    "promoted_at": "2026-11-29T07:34:56Z",
-    "release_id": "7b19c7aa37d402f89c432a02904e73e9c6b27f26",
-    "tag": "promote-dev-7b19c7aa37d402f89c432a02904e73e9c6b27f26"
+    "dev_head": "52c5ec45085d6052741701f9baae532c4917407e",
+    "main_before": "0cdbfece37eee38e2e80842c0c6af46024cf4ffb",
+    "promoted_at": "2026-11-29T08:03:51Z",
+    "release_id": "52c5ec45085d6052741701f9baae532c4917407e",
+    "tag": "promote-dev-52c5ec45085d6052741701f9baae532c4917407e"
   },
   "last_rollback": null,
   "pause_reason": null,
