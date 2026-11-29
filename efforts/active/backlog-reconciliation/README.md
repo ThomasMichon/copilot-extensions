@@ -522,6 +522,17 @@ the non-public approval conversation.
 
 ## Plan
 
+The [policy-compatible coverage and retained-consumer comparison](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
+reads three whole current contracts, eight discussions and three qualified
+source descriptions while reusing two unchanged complete studies.
+#6414's source credit and #7269's later unit-only policy support a conditional
+title-only clarification of OPEN #6409, not restoration of the retired PR
+integration graph or completion of remaining coverage/budget acceptance.
+#6542's actual description independently retains #6471's native/adopter gate;
+#6443/#6464/#6470 retain their keeper, consumer and custody conditions.
+Five research pairs change; no tracker effect, final unit, new census,
+product/native operation or source/custody waiver occurs in the proposal.
+
 The [native-readiness and whole-program comparison](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
 qualifies new report #15003 without confusing successful artifact retention
 with its failed installed-Manager readiness step and skipped semantics/binding.
