@@ -12,10 +12,26 @@ reuses #6636's complete qualified original and source study. A matching
 successful hosted build closes its previously unverified witness gap:
 the immutable workflow uses the exact #6633 helper, the actual composed
 candidate build succeeds and the conditional artifact upload runs successfully.
-Only #6636 becomes a candidate pending normal reviewed intent and its
-previously unused final metadata unit. At the retained 575-identity observation,
-31 rows are retained-prior and one is a candidate; every other current
-outcome count is unchanged. No fresh census or tracker effect is claimed.
+The separate passing final metadata unit, disclosed acknowledgment and
+independent provider/whole-preservation audit now verify #6636
+CLOSED / COMPLETED. Its original/title, report label and assignment are
+unchanged; no earlier discussion is lost.
+
+Two equal complete six-page identity observations, with equal creator/creation
+fields and complete fifteen-member rosters at
+**2026-11-28 22:13:21 America/Los_Angeles**, measure **573 whole OPEN:
+272 original-cohort and 301 inflow**. This includes all excluded creators
+and automation records: 481 roster-member, 87 automation-candidate and five
+outside-or-unknown creators. There are no arrivals from the prior 575 set.
+#6636 is this campaign's completed disposition; #14979 is an unrelated
+provider-confirmed CLOSED / COMPLETED departure with no campaign completion
+credit. Its title/body and discussion remain unread.
+
+The actual current intersection is 299 pending, 221 current-retained,
+31 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. No candidate remains. Only #6636/#14979's outcome/gap
+pairs change; all other rows, historical values and source/resource limits
+remain. Global census/roster reads do not renew #6636's spent final unit.
 
 The [publisher repair and retained-boundary comparison](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
 now records actual #6632 CLOSED / COMPLETED after reviewed correspondence,

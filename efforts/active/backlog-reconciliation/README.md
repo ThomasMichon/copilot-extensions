@@ -524,9 +524,11 @@ the non-public approval conversation.
 
 The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
 reuses #6636's complete qualified study and verifies the previously missing
-successful hosted build with the exact repaired helper. Only #6636 becomes a
-conditional completion candidate; its final metadata unit remains unspent
-and no tracker effect or fresh census is claimed. Broader publication,
+successful hosted build with the exact repaired helper. #6636 is now
+CLOSED / COMPLETED after reviewed intent, its separate passing final metadata
+unit, one disclosed acknowledgment and an independent preservation audit.
+The complete 573-open observation distinguishes this closure from #14979's
+unrelated departure; its title/body remain unread. Broader publication,
 adoption, conversation and resource owners remain independent.
 
 The [publisher repair and retained boundaries](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
