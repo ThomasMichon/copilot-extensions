@@ -219,7 +219,7 @@ def test_vendored_registry_uses_prepared_stdlib_reader(
         content = repositories + "    path: " + json.dumps(path) + "\n"
     if scenario == "invalid-registry":
         content = "repos: [invalid\n"
-    registry.write_text(content, encoding="utf-8")
+    registry.write_text(content, encoding="utf-8-sig")
     fallback = Path(env["USERPROFILE"]) / "src/copilot-extensions/libs" / library_name
     if scenario in {"invalid-registry", "unprepared", "missing-uv", "missing-provider", "missing-request"}:
         fallback.mkdir(parents=True)
@@ -317,7 +317,7 @@ foreach ($cycle in 1..2) {{
         "--version",
         "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
     ] * 2 if selects else []), details
-    assert registry.read_text(encoding="utf-8") == content
+    assert registry.read_bytes() == content.encode("utf-8-sig")
     assert not list((tmp_path / "unprepared-python").iterdir())
     assert not (tmp_path / "runtime").exists()
     if scenario == "registry-path":

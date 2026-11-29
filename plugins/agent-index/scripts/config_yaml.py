@@ -28,7 +28,7 @@ def tokenize(
     text: str, strip_comment: Callable[[str], str], error_type: type[ValueError],
 ) -> list[tuple[int, str]]:
     tokens: list[tuple[int, str]] = []
-    lines = text.splitlines()
+    lines = text.removeprefix("\ufeff").splitlines()
     line_index = 0
     while line_index < len(lines):
         raw = lines[line_index]

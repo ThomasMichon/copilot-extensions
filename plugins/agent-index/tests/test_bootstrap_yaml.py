@@ -154,3 +154,16 @@ def test_fallback_requires_quotes_for_non_scalar_key_syntax(key: str) -> None:
     with pytest.raises(module.ConfigError):
         module._parse_simple_yaml(f"repos:\n  {key}: {{}}\n")
     assert module._parse_simple_yaml(f'repos:\n  "{key}": {{}}\n') == {"repos": {key: {}}}
+
+
+@pytest.mark.parametrize("header", ["", "# legacy registry\n"])
+def test_fallback_accepts_document_leading_bom(header: str) -> None:
+    assert _module()._parse_simple_yaml(
+        "\ufeff" + header + "repos:\n  copilot-extensions: {}\n",
+    ) == {"repos": {"copilot-extensions": {}}}
+
+
+def test_fallback_preserves_bom_inside_a_quoted_key() -> None:
+    assert _module()._parse_simple_yaml('repos:\n  "\ufeffname": {}\n') == {
+        "repos": {"\ufeffname": {}},
+    }

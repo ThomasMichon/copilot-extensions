@@ -15,6 +15,8 @@ Unicode/spaces/apostrophes, missing libraries, malformed registry input and
 missing preparation, including unrelated dotted and quoted repository keys.
 Plain names such as `nan`, `inf`, `true` and `null` remain strings rather
 than undergoing value coercion; decoded duplicate keys still refuse.
+The native fixtures retain UTF-8-BOM registry bytes; a document-leading BOM
+is ignored without stripping a literal BOM from a quoted key.
 Vendored and checkout precedence, source-qualified
 missing-dependency refusal and optional common-checkout fallback remain intact.
 Registry and caller environment are preserved; the fixtures acquire no
