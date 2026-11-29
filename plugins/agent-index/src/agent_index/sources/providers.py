@@ -412,6 +412,17 @@ class CliSourceConnector:
     ) -> Any:
         if cancel_check is not None:
             cancel_check()
+        from agent_index.sources.provider_measurement import observe_provider_call
+
+        with observe_provider_call(self._source, verb, self._declaration) as received:
+            data = self._invoke(verb, *args, cancel_check=cancel_check, input_text=input_text)
+            received(data)
+            return data
+
+    def _invoke(
+        self, verb: str, *args: str, cancel_check: Callable[[], None] | None = None,
+        input_text: str | None = None,
+    ) -> Any:
         cmd = [*self._manifest.command, verb, *args]
         input_kwargs: dict[str, Any] = {"input": input_text} if input_text is not None else {}
         try:
@@ -548,7 +559,9 @@ class CliSourceConnector:
         try:
             return parse_snapshot(data, declaration, self._entries)
         except ValueError as exc:
-            raise ProviderError(f"content-domain provider returned invalid snapshot: {exc}") from exc
+            raise ProviderError(
+                f"content-domain provider returned invalid snapshot: {exc}",
+            ) from exc
 
     def discover_changed(
         self,
@@ -601,7 +614,9 @@ class CliSourceConnector:
 
         declaration = self._declaration
         if declaration is None or not declaration.acquisition_page_available:
-            raise ProviderError("acquisition-page v1 not negotiated; use ordinary delta acquisition")
+            raise ProviderError(
+                "acquisition-page v1 not negotiated; use ordinary delta acquisition",
+            )
         AcquisitionPage(SourceDelta(commit=last_commit), cursor).validate(declaration.family)
         validate_cli_tokens(last_commit, cursor)
         args = (
@@ -615,7 +630,9 @@ class CliSourceConnector:
         try:
             return parse_acquisition_page(data, declaration, self._entries)
         except ValueError as exc:
-            raise ProviderError(f"content-domain provider returned invalid acquisition page: {exc}") from exc
+            raise ProviderError(
+                f"content-domain provider returned invalid acquisition page: {exc}",
+            ) from exc
 
     def _validate_acquisition_scope(self, data: object) -> None:
         declaration = self._declaration
@@ -624,7 +641,9 @@ class CliSourceConnector:
         try:
             validate_scope_echo(data, declaration)
         except ValueError as exc:
-            raise ProviderError(f"content-domain provider invalid acquisition scope: {exc}") from exc
+            raise ProviderError(
+                f"content-domain provider invalid acquisition scope: {exc}",
+            ) from exc
 
     def discover_delta(
         self,
@@ -718,8 +737,8 @@ class CliSourceConnector:
         self._negotiated = True
 
 
-setattr(CliSourceConnector._discover_snapshot_page, "snapshot_page_versions", (1,))
-setattr(CliSourceConnector._discover_delta_page, "acquisition_page_versions", (1,))
+setattr(CliSourceConnector._discover_snapshot_page, "snapshot_page_versions", (1,))  # noqa: B010 -- typed callable metadata
+setattr(CliSourceConnector._discover_delta_page, "acquisition_page_versions", (1,))  # noqa: B010 -- typed callable metadata
 
 
 def _prefixes_overlap(a: str, b: str) -> bool:
