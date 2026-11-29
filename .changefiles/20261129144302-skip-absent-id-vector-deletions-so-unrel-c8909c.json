@@ -1,0 +1,9 @@
+{
+  "comment": "Skip absent-ID vector deletions so unrelated model projections remain unchanged.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}

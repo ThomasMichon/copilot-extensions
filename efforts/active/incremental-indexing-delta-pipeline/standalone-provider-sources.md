@@ -2,8 +2,8 @@
 
 Parent: [Incremental Indexing Delta Pipeline](README.md#plan).
 Claim: [#15037](https://github.com/ThomasMichon/copilot-extensions/issues/15037).
-Status: implemented and locally qualified; source review, publication and
-receiving evidence remain distinct gates.
+Status: reviewed source, normal publication and separate consumer qualification
+are recorded; production migration remains outside this bounded slice.
 
 ## Purpose and ownership
 
@@ -21,7 +21,7 @@ Gateway, credentials, provider packaging, model/query policy, data migration,
 activation and operational rollback remain with their existing owners.
 It neither waits for nor claims completion of all #5768 work.
 
-## Current gap
+## Initial gap
 
 `services/index` strictly accepts Git and GitHub sources. The core already
 accepts explicitly configured source types and resolves connector factories
@@ -146,7 +146,7 @@ authoritative; no deployment or retirement prerequisite is added to them.
 - [x] Implement core/worker enforcement and conditional host composition;
       preserve old source declarations, identities and ordinary dispatch.
 - [x] Add focused pure controls to required CI for the changed contracts.
-- [ ] Qualify the actual host-config-to-default-worker fixture separately in the
+- [x] Qualify the actual host-config-to-default-worker fixture separately in the
       existing bounded native lane; record source, release and receiving proof
       distinctly without claiming a production migration.
 
@@ -170,6 +170,27 @@ remains explicitly opt-in, with finite process-tree containment and cleanup
 evidence. Bound the isolated receiving fixture to 180 seconds, 3 GiB and one
 CPU; do not expand it or substitute live credentials, providers, models or
 services.
+
+## Source, publication and receiving evidence
+
+The conditional host implementation landed in
+[#15047](https://github.com/ThomasMichon/copilot-extensions/pull/15047).
+Normal publication made the compatible core `0.10.456-dev1` and standalone
+`0.1.11-dev1` available together at Main
+`80fb13a918dabcfcb6ec7d156e3402d9ef421e3a`.
+The [source qualification journal](journal/2026/11.28%20external-provider-boundaries.md)
+retains the independent pure, mixed-version and native-process controls.
+
+A separate consumer qualified the exact published core in generated-vendor and
+installed-library modes, then built the standalone package's complete sdist
+through its normal release hooks. Its actual installed `HostConfig` and isolated
+selected-core probe reached another fresh default worker, real manifest/provider,
+native content/vector rows and a committed checkpoint with inference alone
+substituted. The consumer's reviewed source adoption is complete; no operator
+service installation or activation is inferred.
+
+This closes #15037's source-contract matrix, not #5768, the larger incremental
+pipeline or provider packaging, credentials, query/model policy and migration.
 
 ## See also
 
