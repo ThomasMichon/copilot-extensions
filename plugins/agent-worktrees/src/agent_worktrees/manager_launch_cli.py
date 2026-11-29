@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import signal
 import subprocess as subprocess
 import sys
@@ -121,6 +122,14 @@ def _worktree_manager_path() -> str | None:
         "_select_control_plane_provider_manifest", _select_control_plane_provider_manifest
     )()
     return manifest.command[0] if manifest is not None else None
+
+
+def _windows_powershell_host() -> str:
+    """PowerShell host the launch-session.cmd shim picks: pwsh on PATH, else Windows PowerShell."""
+    return shutil.which("pwsh") or os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+    )
 
 
 def _launch_probe_env() -> dict[str, str]:
@@ -538,21 +547,35 @@ def cmd_launch(argv: list[str]) -> int:
             launch_script = launch_bin / "launch-session.sh"
 
         if plat == "windows":
-            # Two launch shapes on Windows (copilot-extensions #102 -- launcher
+            # Launch shapes on Windows (copilot-extensions #102 -- launcher
             # depth):
-            #   * ACP / --stdio: keep the cmd.exe -> .cmd shim. The .cmd forwards
-            #     stdin verbatim, which a stdio MCP server requires
-            #     (docs/patterns/cross-platform-parity.md); dropping it risks
-            #     corrupting the JSON-RPC channel.
+            #   * ACP / --stdio: start `launch-session.ps1` directly with the same
+            #     host and flags the .cmd uses (pwsh, else Windows PowerShell;
+            #     -NoProfile -NoLogo -ExecutionPolicy Bypass -File) and the same
+            #     PYTHONHOME clearing. The .cmd only forwarded `%*` to that command;
+            #     it never touched stdin, and Popen inherits the same std handles,
+            #     so the JSON-RPC channel is unchanged. Going through cmd.exe
+            #     capped argv at its 8191-char command-line limit ("The command line
+            #     is too long." with ~118 --plugin-dir args); CreateProcess allows
+            #     32767.
             #   * Interactive: hand off straight to `pwsh -File launch-session.ps1`,
             #     dropping the cmd.exe shim entirely -- one fewer resident process
             #     per worktree session. The .cmd's only extra job (native recovery
             #     when the venv is broken) is unreachable here anyway: reaching
             #     cmd_launch means Python already ran, so the venv is healthy.
+            #   * No sibling .ps1 deployed: fall back to the cmd.exe -> .cmd shim.
             is_stdio = "--stdio" in passthrough or "--acp" in passthrough
             ps1 = launch_script.with_name("launch-session.ps1")
-            if is_stdio or not ps1.exists():
+            launch_env: dict[str, str] | None = None
+            if not ps1.exists():
                 argv = ["cmd.exe", "/c", str(launch_script), *launcher_args]
+            elif is_stdio:
+                argv = [
+                    _windows_powershell_host(),
+                    "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1), *launcher_args,
+                ]
+                launch_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONHOME"}
             else:
                 argv = ["pwsh.exe", "-NoProfile", "-NoLogo", "-File", str(ps1), *launcher_args]
             # Popen + wait (never os.exec on Windows, which has no true exec and
@@ -560,7 +583,7 @@ def cmd_launch(argv: list[str]) -> int:
             # KeyboardInterrupt (Ctrl+C) so the child (launch-session.ps1) can finish
             # its try/finally handoff check + post-exit finalization instead of being
             # killed mid-cleanup.
-            proc = subprocess.Popen(argv)
+            proc = subprocess.Popen(argv, env=launch_env)
             _watchdog.cancel()  # resolution is done -- the wait below is expected
             try:
                 rc = proc.wait()
