@@ -7,6 +7,35 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [source-admission and residual-tracker reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
+qualifies #6600's five repository-automation source origins under the current
+report class, preserves its earlier refusal, and reuses the complete
+#6600/#6617 correspondence rather than repeating implementation studies.
+Both remain OPEN. Four new whole originals and their complete owner
+discussions preserve distinct outcomes. #14943's verified title clarification follows
+its owner's retained fixture scope; its original and both earlier comments
+are unchanged. No issue is closed by this campaign.
+
+The owner's later qualified outcome and actual merge metadata establish
+#14961's external CLOSED / COMPLETED state after its bounded source delivery.
+Its broader release/adoption and parent owners remain; this is not campaign
+closure credit. A complete six-page observation at
+**2026-11-28 19:39:16 America/Los_Angeles** measures **574 whole OPEN:
+274 original-cohort and 300 inflow**. The earlier paired 574-identity
+observation is preserved separately: #14961 has since departed and
+metadata-only #14975 has arrived. Equal counts are not equal identity sets.
+Relative to the preceding complete 570-identity observation, the actual
+current arrivals are #14943/#14962/#14970/#14975, with no departure from
+that older set.
+
+Current coverage is 300 pending, 220 current-retained, 33 retained-prior,
+nine retained-new, six spent-open, five excluded and one coordination record.
+The new external-closed classification records provider state without
+claiming this campaign's final verification. #14975's title/body and current
+source qualification remain unread/unresolved. Historical counts below
+retain their own observation times. Other nodes, historical values and
+source/resource boundaries remain.
+
 The [materializer and JSON-freeze comparison](journal/2026/11.27-materializer-and-json-freeze.md)
 adds two whole current reports and both discussions. Exact original/follow-up
 source and normal promoted composition correspondence support only a conditional

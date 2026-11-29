@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [source-admission and residual-tracker reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
+reuses the complete #6600/#6617 correspondence after current qualification,
+preserves distinct arrival outcomes, and narrows #14943's title to its
+owner-retained fixture work without changing its original or closing it.
+#14961 is externally CLOSED after its owner's bounded source delivery;
+release/adoption and parent ownership remain separate. The latest complete
+observation measures 574 whole OPEN, including metadata-only #14975,
+all excluded creators and inflow. Actual source/copy and resource holds
+remain; the pending source-qualification frontier is still #4876.
+
 The [identity, supervision and finite-consumer comparison](journal/2026/11.28-identity-supervision-and-finite-consumers.md)
 reads six whole current originals and all forty-three discussions, plus five
 separately qualified terminal-owner comments. It credits the enrolled-profile,
