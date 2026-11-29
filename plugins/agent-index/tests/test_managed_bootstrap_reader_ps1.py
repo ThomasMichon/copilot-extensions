@@ -197,7 +197,7 @@ def test_vendored_registry_uses_prepared_stdlib_reader(
     env = reader_environment(tmp_path, prepared_helper, scenario)
     library_name = "fixture'lib"
     home = Path(env["USERPROFILE" if os.name == "nt" else "HOME"])
-    checkout = home / "registry source \u03bb's" / "copilot-extensions"
+    checkout = home / "registry source Ren\u00e9 \u03bb \U0001f680's" / "copilot-extensions"
     library = checkout / "libs" / library_name
     library.mkdir(parents=True)
     if scenario != "registry-missing":
@@ -219,6 +219,7 @@ def test_vendored_registry_uses_prepared_stdlib_reader(
         content = repositories + "    path: " + json.dumps(path) + "\n"
     if scenario == "invalid-registry":
         content = "repos: [invalid\n"
+    content = content.replace(r"\u00e9", r"\xE9").replace(r"\ud83d\ude80", r"\U0001F680")
     registry_bytes = (content.replace("\n", "\r\n") if layout == "packaged" else content).encode("utf-8-sig")
     registry.write_bytes(registry_bytes)
     fallback = Path(env["USERPROFILE"]) / "src/copilot-extensions/libs" / library_name

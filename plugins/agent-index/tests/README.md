@@ -17,6 +17,8 @@ Plain names such as `nan`, `inf`, `true` and `null` remain strings rather
 than undergoing value coercion; decoded duplicate keys still refuse.
 The native fixtures retain UTF-8-BOM registry bytes; a document-leading BOM
 is ignored without stripping a literal BOM from a quoted key.
+Quoted registry paths retain YAML hexadecimal and eight-digit Unicode escapes
+without PyYAML; invalid escapes refuse rather than selecting a different path.
 Raw and materialized fixtures write explicit LF and CRLF bytes respectively,
 so host text-writer translation cannot invalidate the preservation assertion.
 Vendored and checkout precedence, source-qualified

@@ -187,7 +187,7 @@ def _parse_scalar(text: str) -> Any:
             raise ConfigError("unterminated quoted scalar")
         if text[0] == '"':
             try:
-                return json.loads(text)
+                return _yaml_tokenizer().double_quoted(text)
             except ValueError as exc:
                 raise ConfigError("invalid quoted scalar") from exc
         return text[1:-1].replace("''", "'")

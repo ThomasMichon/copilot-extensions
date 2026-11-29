@@ -167,3 +167,20 @@ def test_fallback_preserves_bom_inside_a_quoted_key() -> None:
     assert _module()._parse_simple_yaml('repos:\n  "\ufeffname": {}\n') == {
         "repos": {"\ufeffname": {}},
     }
+
+
+@pytest.mark.parametrize(("encoded", "expected"), [
+    (r"C:/Users/Ren\xE9/\u03bb/\U0001F680", "C:/Users/Ren\u00e9/\u03bb/\U0001f680"),
+    (r"\0\a\b\t\n\v\f\r\e\ \N\_\L\P", "\0\a\b\t\n\v\f\r\x1b \x85\xa0\u2028\u2029"),
+    (r'quote\" slash\/ backslash\\xE9', 'quote" slash/ backslash\\xE9'),
+])
+def test_fallback_decodes_yaml_quoted_keys_and_values(encoded: str, expected: str) -> None:
+    quoted = '"' + encoded + '"'
+    assert _module()._parse_simple_yaml(quoted + ": " + quoted + "\n") == {expected: expected}
+
+
+@pytest.mark.parametrize("encoded", [r"\xE", r"\xGG", r"\U00110000", r"\U0001F68", r"\q"])
+def test_fallback_rejects_invalid_yaml_quoted_escapes(encoded: str) -> None:
+    module = _module()
+    with pytest.raises(module.ConfigError, match="invalid quoted scalar"):
+        module._parse_simple_yaml('path: "' + encoded + '"\n')

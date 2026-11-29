@@ -4,6 +4,25 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 import re
+from typing import cast
+
+
+def double_quoted(text: str) -> str:
+    escapes = {
+        "0": "\0", "a": "\a", "v": "\v", "e": "\x1b", " ": " ",
+        "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        token = match[1]
+        if token in escapes:
+            return json.dumps(escapes[token])[1:-1]
+        if token.startswith(("x", "U")) and len(token) in {3, 9}:
+            return json.dumps(chr(int(token[1:], 16)))[1:-1]
+        return match[0]
+
+    normalized = re.sub(r"\\(x[0-9a-fA-F]{2}|U[0-9a-fA-F]{8}|.)", replace, text)
+    return cast(str, json.loads(normalized))
 
 
 def mapping_key(
