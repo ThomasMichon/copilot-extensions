@@ -272,6 +272,12 @@ def inventory_item(
         "extraKnownMarketplaces", {},
     ).get(marketplace)
     if _same_marketplace_definition(registration, definition):
+        origin = definition.get("source")
+        if isinstance(origin, dict) and ("ref" in origin or "sha" in origin):
+            # installed_item() never checks the payload revision, so a pinned
+            # request cannot be served from the installed directory: take the
+            # install path instead of returning a possibly stale payload.
+            return None
         if not (home / "installed-plugins" / marketplace / name).is_dir():
             return None
         return {**installed_item(source, home, cache), "marketplace": definition}

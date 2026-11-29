@@ -2410,14 +2410,19 @@ def test_supported_setup_surface_rejects_stateless_destination_before_hook(
 
 # ---------------------------------------------------------------------------
 # cmd_launch: Windows launcher-depth handoff (copilot-extensions #102).
-# Interactive launches hand off straight to pwsh (no cmd.exe shim); ACP/--stdio
-# launches keep the cmd.exe -> .cmd shim for verbatim stdin forwarding.
+# Interactive launches hand off straight to pwsh (no cmd.exe shim). ACP/--stdio
+# launches also start launch-session.ps1 directly with the .cmd's own flags, so
+# long --plugin-dir argv is bounded by CreateProcess (32767), not cmd.exe (8191).
 # ---------------------------------------------------------------------------
 
-def _fake_popen(captured: list[list[str]]) -> Callable[..., _WaitableProcess]:
+def _fake_popen(
+    captured: list[list[str]], envs: list[object] | None = None,
+) -> Callable[..., _WaitableProcess]:
     class _P:
         def __init__(self, argv: Sequence[str], *a: object, **k: object) -> None:
             captured.append(list(argv))
+            if envs is not None:
+                envs.append(k.get("env"))
 
         def wait(self, timeout: float | None = None) -> int:
             return 0
@@ -2451,10 +2456,87 @@ def test_windows_interactive_launch_bypasses_cmd_shim(
     assert "cmd.exe" not in argv
 
 
-def test_windows_stdio_launch_keeps_cmd_shim(
+def test_windows_stdio_launch_starts_ps1_directly_like_the_cmd_shim(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(m.shutil, "which", lambda name: r"C:\tools\pwsh.exe")
+    monkeypatch.setenv("PYTHONHOME", r"C:\leaked\python")
+    monkeypatch.setenv("KEEP_ME", "1")
+    captured: list[list[str]] = []
+    envs: list[object] = []
+    monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured, envs))
+
+    with pytest.raises(SystemExit):
+        m.cmd_launch(["--", "--acp", "--stdio"])
+    argv = captured[0]
+    # Same host and flags launch-session.cmd uses, minus the cmd.exe hop.
+    assert argv[:7] == [
+        r"C:\tools\pwsh.exe", "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass",
+        "-File", str(tmp_path / "bin" / "launch-session.ps1"),
+    ]
+    assert "cmd.exe" not in argv
+    assert not any(a.endswith("launch-session.cmd") for a in argv)
+    # The ACP passthrough is preserved verbatim (after any resolved --project).
+    assert argv[-3:] == ["--", "--acp", "--stdio"]
+    # Mirrors the .cmd's `set "PYTHONHOME="` without dropping the rest of the env.
+    env = envs[0]
+    assert isinstance(env, dict)
+    assert "PYTHONHOME" not in env
+    assert env.get("KEEP_ME") == "1"
+
+
+def test_windows_stdio_launch_falls_back_to_windows_powershell_without_pwsh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(m.shutil, "which", lambda name: None)
+    monkeypatch.setenv("SystemRoot", r"C:\Win")
+    captured: list[list[str]] = []
+    monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured))
+
+    with pytest.raises(SystemExit):
+        m.cmd_launch(["--stdio"])
+    assert captured[0][0] == os.path.join(
+        r"C:\Win", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
+
+
+def test_windows_stdio_launch_long_argv_bypasses_cmd_exe_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """~118 --plugin-dir args made the cmd.exe line ~12.6k chars (> the 8191
+    cmd.exe limit: "The command line is too long."). The direct ps1 launch must
+    carry them all with no cmd.exe hop (CreateProcess allows 32767)."""
+    monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(m.shutil, "which", lambda name: r"C:\tools\pwsh.exe")
+    plugin_dirs = [
+        f"--plugin-dir=C:\\Users\\someone\\.copilot\\installed-plugins\\market\\plugin-{i:03d}-{'x' * 60}"
+        for i in range(118)
+    ]
+    captured: list[list[str]] = []
+    monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured))
+
+    with pytest.raises(SystemExit):
+        m.cmd_launch(["--", "--acp", "--stdio", *plugin_dirs])
+    argv = captured[0]
+    assert len(subprocess.list2cmdline(argv)) > 8191  # would have broken cmd.exe /c
+    assert len(subprocess.list2cmdline(argv)) < 32767  # still fits CreateProcess
+    assert argv[0] == r"C:\tools\pwsh.exe"
+    assert "cmd.exe" not in argv
+    assert all(p in argv for p in plugin_dirs)
+
+
+def test_windows_stdio_launch_falls_back_to_cmd_shim_when_ps1_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    bind = tmp_path / "bin"
+    bind.mkdir()
+    (bind / "launch-session.cmd").write_text("@echo off\n")  # no .ps1
+    monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
     captured: list[list[str]] = []
     monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured))
@@ -2464,7 +2546,6 @@ def test_windows_stdio_launch_keeps_cmd_shim(
     argv = captured[0]
     assert argv[0] == "cmd.exe"
     assert any(a.endswith("launch-session.cmd") for a in argv)
-    # The ACP passthrough is preserved verbatim through the shim.
     assert "--stdio" in argv
 
 
