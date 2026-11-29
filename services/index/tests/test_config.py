@@ -115,6 +115,18 @@ def test_provider_type_is_not_inferred_from_its_name(
         parse_config(config_data, tmp_path / "host.yaml")
 
 
+def test_provider_source_cannot_claim_unfiltered_task_sentinel(
+    config_data: dict[str, Any], tmp_path: Path,
+) -> None:
+    config_data["sources"] = [{"name": "all", "type": "provider"}]
+    with pytest.raises(ConfigurationError, match="reserved for unfiltered indexing"):
+        parse_config(config_data, tmp_path / "host.yaml")
+    config_data["sources"] = [{"name": "all:documents", "type": "provider"}]
+    selected = parse_config(config_data, tmp_path / "host.yaml")
+    assert selected.sources == ({"name": "all:documents", "type": "provider"},)
+    assert not selected.home.exists()
+
+
 def test_explicit_installation_identity_is_projected_without_ambient_spoof(config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_INDEX_INSTALLATION_ID", "ambient-spoof")
     unspecified = parse_config(config_data, tmp_path / "host.yaml")

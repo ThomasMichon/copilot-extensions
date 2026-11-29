@@ -363,7 +363,9 @@ sources:
 ```
 
 `type: provider` is mandatory; the name is the existing complete source identity,
-not a new namespace. `path`, `ref`, `auth`, `trust_domain`, `remote` and unknown
+not a new namespace. The exact name `all` is reserved for unfiltered tasks and
+is rejected; names such as `all:documents` remain valid.
+`path`, `ref`, `auth`, `trust_domain`, `remote` and unknown
 fields are rejected. The operator owns the manifest and executable under
 `<home>/providers.d`; this form does not install a provider or introduce another
 credential route. The core's
@@ -380,6 +382,10 @@ admission as the worker owner and retains import-identity checks. It does not
 execute a provider or provision a runtime. Missing, invalid or rolled-back
 support refuses with the named contract gap; there is no equivalent legacy
 fallback or full-history retry.
+Settled lookup timeouts/output-limit failures return the normal pre-effect CLI
+error. Unconfirmed native cleanup retains its exact process/Job owner and retries
+through that owner's bounded cleanup API before any subsequent runtime admission;
+pending cleanup is never converted into a settled refusal or a replacement lookup.
 
 Git/GitHub forms, defaults and source/account identities retain their existing
 baseline without requiring this optional capability. `config` still reports

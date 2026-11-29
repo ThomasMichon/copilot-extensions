@@ -8,14 +8,52 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 from .config import HostConfig
 
+if TYPE_CHECKING:
+    from agent_procutil.owned_process import OwnedCleanupError
+
 PROVIDER_SOURCE_CONTRACT = "external-provider-source-v1"
+_runtime_lookup_cleanup: OwnedCleanupError | None = None
 
 
 class NativeRuntimeUnavailable(RuntimeError):
     """The optional hosted runtime or required core contract is unavailable."""
+
+
+def _settle_runtime_lookup() -> None:
+    global _runtime_lookup_cleanup
+    if _runtime_lookup_cleanup is None:
+        return
+    import time
+
+    pending = _runtime_lookup_cleanup
+    try:
+        pending.retry_cleanup(deadline=time.monotonic() + 5.0)
+    except Exception as exc:
+        raise pending from exc
+    _runtime_lookup_cleanup = None
+
+
+def _worker_python(python: str) -> str:
+    import subprocess
+
+    from agent_procutil.managed_python import resolve_runtime_python
+    from agent_procutil.owned_process import OwnedCleanupError, OutputLimitExceeded
+
+    global _runtime_lookup_cleanup
+    try:
+        return resolve_runtime_python(python, uv=os.environ.get("AGENT_INDEX_UV"))
+    except OwnedCleanupError as exc:
+        _runtime_lookup_cleanup = exc
+        _settle_runtime_lookup()
+        raise NativeRuntimeUnavailable(
+            "worker runtime lookup failed; retained native cleanup completed"
+        ) from exc
+    except (subprocess.TimeoutExpired, OutputLimitExceeded) as exc:
+        raise NativeRuntimeUnavailable(f"worker runtime lookup failed: {exc}") from exc
 
 
 @contextmanager
@@ -59,6 +97,8 @@ def _require_provider_support() -> None:
 
 
 def load_core(*, native: bool = False, provider_sources: bool = False) -> ModuleType:
+    if native:
+        _settle_runtime_lookup()
     try:
         config = importlib.import_module("agent_index.config")
         if getattr(config, "SOURCE_MODE_ENV", None) != "AGENT_INDEX_SOURCE_MODE":
@@ -85,6 +125,7 @@ def load_core(*, native: bool = False, provider_sources: bool = False) -> Module
 
 def require_installed_core(*, provider_sources: bool = False) -> None:
     """Core deploy/worker children use -I, not a checkout's PYTHONPATH."""
+    _settle_runtime_lookup()
     import json
     import subprocess
     from pathlib import Path
@@ -100,9 +141,7 @@ def require_installed_core(*, provider_sources: bool = False) -> None:
     )
     if provider_sources:
         load_core(provider_sources=True)
-        from agent_procutil.managed_python import resolve_runtime_python
-
-        python = resolve_runtime_python(python, uv=os.environ.get("AGENT_INDEX_UV"))
+        python = _worker_python(python)
         source += (
             "from agent_index.indexing import engine,worker\n"
             "from agent_index.indexing.provider_sources import CONTRACT_ID,require_execution\n"

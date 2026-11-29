@@ -114,6 +114,8 @@ def _source(value: Any, index: int) -> dict[str, Any]:
     name = _text(raw.get("name"), f"{label}.name")
     if raw.get("type") == "provider":
         _mapping(raw, label, {"name", "type"})
+        if name == "all":
+            raise ConfigurationError(f"{label}.name: all is reserved for unfiltered indexing")
         return {"name": name, "type": "provider"}
     kind = _text(raw.get("type", name.split(":", 1)[0]), f"{label}.type")
     if kind not in {"git", "github"} or name.split(":", 1)[0] != kind:

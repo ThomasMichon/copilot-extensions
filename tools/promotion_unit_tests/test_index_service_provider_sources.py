@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -14,6 +15,14 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "services/index/src/agent_index_service"
+
+
+class _CleanupPending(subprocess.SubprocessError):
+    pass
+
+
+class _OutputLimit(subprocess.SubprocessError):
+    pass
 
 
 def _load(
@@ -84,6 +93,17 @@ def test_provider_form_and_legacy_source_projection(api: SimpleNamespace) -> Non
         },
     )
     assert not _host(api, {"name": "git:legacy"}).requires_provider_sources
+
+
+def test_provider_name_cannot_select_all_tasks(api: SimpleNamespace) -> None:
+    with pytest.raises(
+        api.config.ConfigurationError, match="reserved for unfiltered indexing"
+    ):
+        api.config._source({"name": "all", "type": "provider"}, 0)
+    assert api.config._source({"name": "all:documents", "type": "provider"}, 0) == {
+        "name": "all:documents",
+        "type": "provider",
+    }
 
 
 @pytest.mark.parametrize(
@@ -186,3 +206,48 @@ def test_unsupported_provider_runtime_refuses_before_owned_effects(
     assert api.cli.main([verb, "--config", "fixture.yaml"]) == 2
     assert probes == [True]
     assert "external-provider-source-v1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("verb", ["serve", "start", "deploy"])
+@pytest.mark.parametrize("failure", ["timeout", "output-limit"])
+def test_settled_lookup_failure_refuses_before_isolated_probe(
+    api: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    verb: str,
+    failure: str,
+) -> None:
+    config = _host(api, {"name": "example:documents", "type": "provider"})
+    monkeypatch.setattr(api.cli, "load_config", lambda _path: config)
+    monkeypatch.setattr(api.composition, "load_core", lambda **kw: None)
+    original = (
+        subprocess.TimeoutExpired("worker-lookup", 10)
+        if failure == "timeout"
+        else _OutputLimit("bounded output exceeded")
+    )
+
+    def failed(*args: Any, **kwargs: Any) -> str:
+        raise original
+
+    package = ModuleType("agent_procutil")
+    package.__path__ = []
+    setattr(package, "no_window_kwargs", lambda: {})
+    managed = ModuleType("agent_procutil.managed_python")
+    setattr(managed, "resolve_runtime_python", failed)
+    owned = ModuleType("agent_procutil.owned_process")
+    setattr(owned, "OwnedCleanupError", _CleanupPending)
+    setattr(owned, "OutputLimitExceeded", _OutputLimit)
+    core = ModuleType("agent_index")
+    core.__file__ = "fixture-core"
+    for module in (package, managed, owned, core):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: pytest.fail("isolated probe started"),
+    )
+    assert api.cli.main([verb, "--config", "fixture.yaml"]) == 2
+    output = capsys.readouterr()
+    assert "worker runtime lookup failed" in output.err
+    assert "Traceback" not in output.err
+    assert not output.out

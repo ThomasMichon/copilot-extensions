@@ -102,6 +102,101 @@ def test_unsupported_provider_runtime_refuses_before_owned_effects(
     assert "external-provider-source-v1" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("verb", ["serve", "start", "deploy"])
+@pytest.mark.parametrize("failure", ["timeout", "output-limit", "cleanup-settled"])
+def test_provider_runtime_lookup_failure_is_a_pre_effect_cli_error(
+    config_data: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], verb: str, failure: str,
+) -> None:
+    from agent_procutil import daemon_instances, managed_python
+    from agent_procutil.owned_process import OwnedCleanupError, OutputLimitExceeded
+
+    config_data["sources"] = [{"name": "example:documents", "type": "provider"}]
+    config_file = tmp_path / "provider.yaml"
+    config_file.write_text(json.dumps(config_data), encoding="utf-8")
+    cleanup: list[float] = []
+    original = {
+        "timeout": subprocess.TimeoutExpired("runtime-lookup", 10),
+        "output-limit": OutputLimitExceeded("stdout", 65536),
+        "cleanup-settled": OwnedCleanupError(None, cleanup_retry=cleanup.append),
+    }[failure]
+
+    def failed(*args: Any, **kwargs: Any) -> str:
+        raise original
+
+    monkeypatch.setattr(managed_python, "resolve_runtime_python", failed)
+    monkeypatch.setattr(composition, "load_core", lambda **kw: None)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("isolated probe started"),
+    )
+    monkeypatch.setattr(
+        daemon_instances, "admit_daemon_instance",
+        lambda *a, **kw: pytest.fail("instance admitted"),
+    )
+    assert main([verb, "--config", str(config_file)]) == 2
+    output = capsys.readouterr()
+    assert "worker runtime lookup failed" in output.err
+    assert "Traceback" not in output.err
+    assert not output.out
+    assert len(cleanup) == (1 if failure == "cleanup-settled" else 0)
+    assert composition._runtime_lookup_cleanup is None
+    assert not Path(config_data["home"]).exists()
+
+
+def test_pending_runtime_cleanup_keeps_exact_owner_and_blocks_replacement(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import daemon_instances, managed_python
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    process = SimpleNamespace(pid=12345, returncode=None)
+    job = object()
+    attempts: list[float] = []
+    lookups: list[str] = []
+    settled = False
+
+    def cleanup(deadline: float) -> None:
+        attempts.append(deadline)
+        if not settled:
+            raise OSError("fixture cleanup remains pending")
+
+    original = OwnedCleanupError(process, job, cleanup_retry=cleanup, phase="runtime-lookup")
+
+    def failed(python: str, **kwargs: Any) -> str:
+        lookups.append(python)
+        raise original
+
+    load_core = composition.load_core
+    monkeypatch.setattr(composition, "_runtime_lookup_cleanup", None)
+    monkeypatch.setattr(managed_python, "resolve_runtime_python", failed)
+    monkeypatch.setattr(composition, "load_core", lambda **kw: None)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("isolated probe started"),
+    )
+    monkeypatch.setattr(
+        daemon_instances, "admit_daemon_instance",
+        lambda *a, **kw: pytest.fail("legacy instance admitted while cleanup pending"),
+    )
+    for operation in (
+        lambda: composition.require_installed_core(provider_sources=True),
+        lambda: composition.require_installed_core(provider_sources=True),
+        lambda: load_core(native=True),
+        lambda: main(["serve", "--config", str(config_file)]),
+    ):
+        with pytest.raises(OwnedCleanupError) as caught:
+            operation()
+        assert caught.value is original
+        assert caught.value.process is process and caught.value.job is job
+        assert composition._runtime_lookup_cleanup is original
+    assert len(lookups) == 1
+    assert len(attempts) == 4
+    settled = True
+    composition._settle_runtime_lookup()
+    assert len(attempts) == 5
+    assert len(lookups) == 1
+    assert composition._runtime_lookup_cleanup is None
+
+
 def test_provider_compatibility_tracks_actual_callables_and_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

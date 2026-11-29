@@ -80,8 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _serve(config: HostConfig, *, passive: bool = False) -> int:
-    from .composition import core_environment, load_core, require_installed_core
+    from .composition import (
+        _settle_runtime_lookup, core_environment, load_core, require_installed_core,
+    )
 
+    _settle_runtime_lookup()
     if config.requires_provider_sources:
         with core_environment(config):
             require_installed_core(provider_sources=True)
