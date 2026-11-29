@@ -177,3 +177,57 @@ def test_http_reconciliation_reuses_wake_owner_without_caller_outcomes(
         with pytest.raises(TypeError):
             tools["dispatch_reconcile_wake"](context, "task-a", **fields, **{name: "caller-label"})
     assert len(observed) == 1
+
+
+def test_http_recovery_reports_temporary_control_outage_as_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import mcp_task_recovery_http
+    from agent_dispatch.control_authority import ControlAuthority
+
+    now = [1000.0]
+    fetched: list[str | None] = [None]
+
+    def fetch(command: str) -> tuple[str | None, str | None]:
+        return (fetched[0], None) if fetched[0] else (None, "exited 1")
+
+    authority = ControlAuthority(command="vault get control", fetch=fetch, clock=lambda: now[0])
+    captured: dict[str, Any] = {}
+    real_register = mcp_task_recovery_http.register_task_recovery_tools
+
+    def capture(mcp: Any, queue: Any, bus: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+        real_register(mcp, queue, bus, **kwargs)
+
+    monkeypatch.setattr(mcp_task_recovery_http, "register_task_recovery_tools", capture)
+    build_coordinator_mcp(cast(Any, SimpleNamespace()), EventBus(), control_token=authority)
+
+    calls: list[tuple[Any, ...]] = []
+
+    def recover(task_id: str, **fields: Any) -> dict[str, Any]:
+        calls.append(("recover", task_id, fields))
+        return {"operation": fields["operation"], "replayed": False, "task": {}}
+
+    registry = Registry()
+    real_register(
+        registry,
+        cast(Any, SimpleNamespace(recover_task=recover)),
+        cast(Any, SimpleNamespace(publish=lambda _event: None)),
+        control_error=captured["control_error"],
+        legacy_reset=captured["legacy_reset"],
+    )
+    request = SimpleNamespace(headers={"authorization": "Bearer control"})
+    ctx = SimpleNamespace(request_context=SimpleNamespace(request=request))
+    recover_tool = registry.functions["dispatch_recover_task"]
+
+    outage = recover_tool(ctx, "task-a", "detach_agent", **FIELDS)["error"]
+    assert outage["code"] == "task_recovery_unavailable"
+    assert outage["reason"] == "control_authority_temporarily_unavailable"
+    assert outage["retryable"] is True
+    assert calls == []
+
+    fetched[0] = "control"
+    now[0] += 60
+    result = recover_tool(ctx, "task-a", "detach_agent", **FIELDS)
+    assert "error" not in result
+    assert calls == [("recover", "task-a", {"operation": "detach_agent", **FIELDS})]

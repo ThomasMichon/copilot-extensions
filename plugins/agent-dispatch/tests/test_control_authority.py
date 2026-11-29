@@ -1,7 +1,9 @@
 """On-demand control authority: configured-vs-available, backoff, recovery."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+import subprocess
 import threading
 import time
 from typing import Any, cast
@@ -14,6 +16,7 @@ from agent_dispatch.control_authority import ControlAuthority, as_control_author
 from agent_dispatch.coordinator import create_app
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.registrar_discovery import RegistrarSources
+from tests._helpers import TEST_REPO
 
 
 class FakeFetch:
@@ -98,20 +101,67 @@ def test_backoff_is_bounded() -> None:
     assert fetch.calls == calls + 1
 
 
-def test_concurrent_callers_fetch_once() -> None:
-    fetch = FakeFetch("control", delay=0.2)
+def _wait_for(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_concurrent_callers_never_wait_on_an_in_flight_fetch() -> None:
+    fetch = FakeFetch("control", delay=1.0)
     authority = _authority(fetch)
+    first = threading.Thread(target=authority.current)
+    first.start()
+    assert _wait_for(lambda: fetch.calls == 1)
     results: list[str | None] = []
-    threads = [
-        threading.Thread(target=lambda: results.append(authority.current()))
-        for _ in range(8)
-    ]
-    for thread in threads:
+    elapsed: list[float] = []
+
+    def call() -> None:
+        started = time.monotonic()
+        results.append(authority.current())
+        elapsed.append(time.monotonic() - started)
+
+    others = [threading.Thread(target=call) for _ in range(8)]
+    for thread in others:
         thread.start()
-    for thread in threads:
+    for thread in others:
         thread.join()
-    assert results == ["control"] * 8
+    # Callers arriving mid-fetch are told "unavailable" at once, not queued.
+    assert results == [None] * 8
+    assert max(elapsed) < 0.5
+    first.join()
     assert fetch.calls == 1
+    assert authority.current() == "control"
+    assert fetch.calls == 1
+
+
+def test_current_nowait_never_fetches_on_the_calling_thread() -> None:
+    fetch = FakeFetch("control", delay=0.5)
+    authority = _authority(fetch)
+    started = time.monotonic()
+    assert authority.current_nowait() is None
+    assert authority.current_nowait() is None
+    assert time.monotonic() - started < 0.25
+    assert _wait_for(lambda: authority.peek() == "control")
+    assert fetch.calls == 1
+    assert authority.current_nowait() == "control"
+
+
+def test_current_nowait_respects_backoff() -> None:
+    clock = Clock()
+    fetch = FakeFetch()
+    authority = _authority(fetch, clock)
+    assert authority.current() is None
+    assert authority.current_nowait() is None
+    time.sleep(0.05)
+    assert fetch.calls == 1
+    fetch.value = "control"
+    clock.now += 5
+    assert authority.current_nowait() is None
+    assert _wait_for(lambda: authority.peek() == "control")
 
 
 def test_resolved_value_equal_to_data_token_is_rejected() -> None:
@@ -121,9 +171,33 @@ def test_resolved_value_equal_to_data_token_is_rejected() -> None:
     assert authority.current() is None
 
 
-def test_run_token_command_detailed_reports_reason_without_output() -> None:
-    assert config.run_token_command_detailed("false") == (None, "exited 1")
-    assert config.run_token_command_detailed("echo tok") == ("tok", None)
+def test_run_token_command_detailed_reports_reason_without_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outcomes: list[subprocess.CompletedProcess[str] | BaseException] = [
+        subprocess.CompletedProcess(["vault"], 1, stdout="secret-ish", stderr=""),
+        subprocess.CompletedProcess(["vault"], 0, stdout="tok\n", stderr=""),
+        subprocess.CompletedProcess(["vault"], 0, stdout="  ", stderr=""),
+        subprocess.TimeoutExpired(["vault"], 30),
+        FileNotFoundError("vault"),
+    ]
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv == ["vault", "get", "control"]
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    command = "vault get control"
+    assert config.run_token_command_detailed(command) == (None, "exited 1")
+    assert config.run_token_command_detailed(command) == ("tok", None)
+    assert config.run_token_command_detailed(command) == (None, "produced no output")
+    assert config.run_token_command_detailed(command) == (None, "timed out")
+    assert config.run_token_command_detailed(command) == (
+        None, "could not run (FileNotFoundError)",
+    )
 
 
 @pytest.fixture
@@ -193,3 +267,28 @@ def test_unconfigured_control_authority_keeps_not_configured_semantics(tmp_path:
     assert response.status_code == 503
     assert response.json()["detail"]["reason"] == "control_authority_not_configured"
     assert response.json()["detail"]["retryable"] is False
+
+
+def test_start_does_not_wait_for_a_slow_control_fetch(tmp_path: Path) -> None:
+    fetch = FakeFetch("control", delay=2.0)
+    authority = _authority(fetch)
+    queue = TaskQueue(str(tmp_path / "q.db"))
+    app = create_app(queue, token="data", control_token=authority, enable_mcp=False)
+    headers = {"Authorization": "Bearer data"}
+    with TestClient(app) as api:
+        task_id = cast(Any, queue.create("work", repo=TEST_REPO)).id
+        claimed = api.post("/claim", json={"worker_id": "w1", "repo": TEST_REPO}, headers=headers)
+        assert claimed.status_code == 200, claimed.text
+        started_at = time.monotonic()
+        started = api.post(
+            f"/tasks/{task_id}/start",
+            json={"worker_id": "w1", "owner_session_id": "s1"}, headers=headers,
+        )
+        # Ownership committed and answered well inside the client budget,
+        # tokenless, while the fetch continues in the background.
+        assert started.status_code == 200, started.text
+        assert time.monotonic() - started_at < 1.0
+        assert "task_token" not in started.json()
+        assert started.json()["status"] == "started"
+        assert _wait_for(lambda: authority.peek() == "control")
+        assert fetch.calls == 1

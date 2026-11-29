@@ -35,8 +35,10 @@ class ControlAuthority:
     """A control bearer resolved from a direct value or, lazily, a command.
 
     A successful fetch is cached; a failure never is. After a failure the
-    command is not re-run until a bounded, doubling backoff elapses, and a
-    lock keeps concurrent callers from running it more than once at a time.
+    command is not re-run until a bounded, doubling backoff elapses. Fetches
+    are single-flight and never queue callers: a caller arriving while a fetch
+    is in flight is told "unavailable" immediately instead of occupying a
+    worker thread for the fetch's duration.
     Token material is never logged or included in ``repr``.
     """
 
@@ -105,46 +107,90 @@ class ControlAuthority:
         return value
 
     def current(self) -> str | None:
-        """Resolve on demand: the cached value, a fresh fetch, or ``None``."""
+        """Resolve on demand: the cached value, a fresh fetch, or ``None``.
+
+        Returns ``None`` without waiting when another caller's fetch is in
+        flight or the post-failure backoff has not elapsed.
+        """
         cached = self.peek()
         if cached is not None or self._command is None:
             return cached
-        with self._lock:
-            cached = self.peek()
-            if cached is not None:
-                return cached
-            if self._retry_at is not None and self._clock() < self._retry_at:
-                return None
-            value, reason = self._fetch(self._command)
-            if value is not None and self._rejected is not None and secrets.compare_digest(
-                value, self._rejected
-            ):
-                value, reason = None, "resolved value equals AGENT_DISPATCH_TOKEN"
-                log.error(
-                    "%s resolved to the data bearer token; control authority must "
-                    "differ from AGENT_DISPATCH_TOKEN", self._label,
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            return self._resolve_locked()
+        finally:
+            self._lock.release()
+
+    def current_nowait(self) -> str | None:
+        """The cached value, never fetching on the calling thread.
+
+        When nothing is cached and an attempt is due, a single background
+        fetch is started so a later call can succeed; this call still returns
+        ``None``. For optional uses that must not delay a response.
+        """
+        cached = self.peek()
+        if cached is not None or self._command is None:
+            return cached
+        if self._retry_at is not None and self._clock() < self._retry_at:
+            return None
+        if not self._lock.acquire(blocking=False):
+            return None
+
+        def _run() -> None:
+            try:
+                self._resolve_locked()
+            finally:
+                self._lock.release()
+
+        try:
+            threading.Thread(
+                target=_run, name="control-authority-fetch", daemon=True,
+            ).start()
+        except BaseException:
+            self._lock.release()
+            raise
+        return None
+
+    def _resolve_locked(self) -> str | None:
+        command = self._command
+        if command is None:
+            return self.peek()
+        cached = self.peek()
+        if cached is not None:
+            return cached
+        if self._retry_at is not None and self._clock() < self._retry_at:
+            return None
+        value, reason = self._fetch(command)
+        if value is not None and self._rejected is not None and secrets.compare_digest(
+            value, self._rejected
+        ):
+            value, reason = None, "resolved value equals AGENT_DISPATCH_TOKEN"
+            log.error(
+                "%s resolved to the data bearer token; control authority must "
+                "differ from AGENT_DISPATCH_TOKEN", self._label,
+            )
+        if value is None:
+            self._backoff = (
+                self._initial_backoff if self._backoff <= 0
+                else min(self._backoff * 2, self._max_backoff)
+            )
+            self._retry_at = self._clock() + self._backoff
+            if not self._failing:
+                log.warning(
+                    "control authority temporarily unavailable: %s %s; "
+                    "control-authorized requests return 503 until it resolves "
+                    "(next attempt in %.0fs)", self._label, reason, self._backoff,
                 )
-            if value is None:
-                self._backoff = (
-                    self._initial_backoff if self._backoff <= 0
-                    else min(self._backoff * 2, self._max_backoff)
-                )
-                self._retry_at = self._clock() + self._backoff
-                if not self._failing:
-                    log.warning(
-                        "control authority temporarily unavailable: %s %s; "
-                        "control-authorized requests return 503 until it resolves "
-                        "(next attempt in %.0fs)", self._label, reason, self._backoff,
-                    )
-                self._failing = True
-                return None
-            if self._failing:
-                log.info("control authority recovered: %s resolved", self._label)
-            self._value = value
-            self._failing = False
-            self._backoff = 0.0
-            self._retry_at = None
-            return value
+            self._failing = True
+            return None
+        if self._failing:
+            log.info("control authority recovered: %s resolved", self._label)
+        self._value = value
+        self._failing = False
+        self._backoff = 0.0
+        self._retry_at = None
+        return value
 
 
 UNCONFIGURED = ControlAuthority()

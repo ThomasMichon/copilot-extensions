@@ -153,10 +153,11 @@ def mint_task_token(
     task has no ``owner_session_id`` yet to bind."""
     if owner_session_id is None:
         return None
-    # Resolved on demand; while configured authority is temporarily
-    # unavailable the start succeeds without a token (the worker can request
-    # a task grant later) rather than failing ownership.
-    control = as_control_authority(control_token).current()
+    # Minting is optional and runs after ownership has committed, so it must
+    # never wait on a credential fetch: only an already-resolved value is used
+    # (a background fetch is kicked off if due) and otherwise the start
+    # succeeds without a token -- the worker can request a task grant later.
+    control = as_control_authority(control_token).current_nowait()
     if control is None:
         return None
     epoch = fencing_guard.current_epoch() if fencing_guard is not None else 0
