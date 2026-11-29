@@ -822,25 +822,43 @@ print((left > right) - (left < right) if left is not None and right is not None 
     fi
 fi
 
-# Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked):
-# uv does not read pip.conf, so derive index-url from pip config / the pip.conf
-# files and export it. No-op where pip has no index (e.g. pristine -- the index
-# then arrives via env / the clean-room fixture).
 _ensure_uv_index() {
-    [ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [ -z "$idx" ] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [ -z "$idx" ]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [ -n "$f" ] && [ -f "$f" ] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [ -n "$idx" ] && break
-        done
+    [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
+    local support py idx site_prefix=""
+    support="$(_logger_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
-    if [ -n "$idx" ]; then export UV_DEFAULT_INDEX="$idx"; chg "uv index derived from pip config (governed-feed bridge)"; fi
+    if [[ -n "$site_prefix" && "$site_prefix" != /* ]]; then
+        site_prefix="$PWD/$site_prefix"
+    fi
+    py="$(_bootstrap_python)" || return
+    idx="$("$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null)" || return
+    if [[ -n "$idx" ]]; then
+        export UV_DEFAULT_INDEX="$idx"
+        chg "uv index derived from pip config (governed-feed bridge)"
+    fi
 }
+
+_create_application_venv() (
+    local support
+    support="$(_logger_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.11
+    ' logger-application-construction "$support" "$UV_CMD" "$VENV"
+)
 
 # Deploy the self-provisioning `agent-logger` binstub (install-on-first-use). Fast
 # path execs the venv's `agent-logger` console script; otherwise it provisions on
@@ -1009,7 +1027,9 @@ _materialize_snapshot_engine() {
             _fail "Snapshot installer engine copy failed: $ps1_src"; return 1;
         }
     fi
-    for name in bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+    for name in installer_pip_index.py installer_dependency_policy.py installer_dependency_config.py \
+         installer_dependency_arguments.py installer_retained_content.py \
+         bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
         native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
         source="$SCRIPT_DIR/$name"
         if [[ ! -f "$source" ]]; then
@@ -1311,13 +1331,11 @@ install_package() {
   # Prerequisite: uv (venv + package management per the install contract).
   # Self-acquire uv (vendored if absent) + mirror the governed pip index to uv so
   # a solo/standalone install works on a pristine or governed box.
-  _ensure_uv_index
   UV_CMD="$(ensure_uv "${INSTALL_DIR}" tool 1 || true)"
   if [[ -z "${UV_CMD}" ]]; then
     printf 'ERROR: uv is required but could not be resolved or acquired\n' >&2
     exit 1
   fi
-
     _versioned_slot_clean || return 1
     if [[ "$_RUNTIME_CONSTRUCTION_REUSE" == 1 ]]; then
         if [[ ! -f "$INSTALL_DIR/current-version" || "$(cat "$INSTALL_DIR/current-version")" != "$SRC_VERSION" ]]; then
@@ -1335,9 +1353,11 @@ install_package() {
         return 0
     fi
 
+  _ensure_uv_index || return 1
+
   if [[ ! -x "${VENV}/bin/python" || ! -f "${VENV}/pyvenv.cfg" ]]; then
     _versioned_slot_clean || return 1
-    if ! new_signed_venv "${UV_CMD}" "${VENV}" "3.11"; then
+    if ! _create_application_venv; then
       printf 'ERROR: Failed to create venv at %s\n' "${VENV}" >&2
       exit 1
     fi

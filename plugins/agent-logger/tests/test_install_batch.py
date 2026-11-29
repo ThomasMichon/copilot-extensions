@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -13,6 +14,7 @@ import sys
 import threading
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -44,7 +46,10 @@ def _function(ext: str) -> str:
     return match.group() + "\n"
 
 
-def _harness(tmp_path, ext, payload, python, *, failure="", reuse=False, native=False, index=None):
+def _harness(
+    tmp_path: Path, ext: str, payload: Path, python: Path, *, failure: str = "",
+    reuse: bool = False, native: bool = False, index: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], Path]:
     uv = shutil.which("uv") if native else "fixture-uv"
     if native and not uv:
         pytest.skip("native UV unavailable")
@@ -69,7 +74,7 @@ function Ensure-UvIndex {{}}
 function Ensure-Uv {{ param($InstallRoot) '{uv}' }}
 function Assert-SourceRuntime {{}}
 function Invoke-VersionedSlotClean {{}}
-function New-SignedVenv {{ param($VenvDir,$VenvPython,$PythonVersion,$UvCommand,$RequireSignedBase,$AllowExisting,[switch]$WithoutPip) $true }}
+function New-LoggerApplicationVenv {{ $true }}
 function Remove-ConsoleTrampolines {{ param($VenvDir) }}
 function Remove-LoggerTrampolines {{ param($VenvDir) }}
 function Invoke-VersionedActivate {{ Set-Content '{activated}' yes; $true }}
@@ -110,7 +115,7 @@ _assert_source_runtime() {{ :; }}
 _ensure_uv_index() {{ :; }}
 ensure_uv() {{ echo '{uv}'; }}
 _versioned_slot_clean() {{ :; }}
-new_signed_venv() {{ :; }}
+_create_application_venv() {{ :; }}
 _versioned_activate() {{ echo yes > '{activated}'; }}
 _test_runtime_healthy() {{ echo yes > '{tmp_path / "health-checked"}'; }}
 deploy_runtime_helpers() {{ echo yes > '{tmp_path / "helpers-deployed"}'; }}
@@ -154,7 +159,7 @@ invoke_uv_pip_install_resilient() {{
     return result, calls, activated
 
 
-def _sources(tmp_path, canonical):
+def _sources(tmp_path: Path, canonical: bool) -> tuple[Path, dict[str, Path]]:
     payload = tmp_path / "publisher" / "plugins" / "agent-logger"
     library_root = payload.parents[1] / "libs" if canonical else payload / "libs"
     sources = {package: library_root / directory for directory, package in LIBRARIES.items()}
@@ -196,7 +201,7 @@ def _sources(tmp_path, canonical):
     return payload, sources
 
 
-def _assert_batches(calls, sources):
+def _assert_batches(calls: list[list[str]], sources: dict[str, Path]) -> None:
     assert len(calls) == 2
     assert calls[0][-3:] == ["setuptools>=83.0.0", "pyyaml>=6.0", "--quiet"]
     batch = calls[1]
@@ -213,7 +218,9 @@ def _assert_batches(calls, sources):
 @pytest.mark.parametrize("canonical", [False, True])
 @pytest.mark.parametrize("failure", ["", "bootstrap", "closure", "reuse", "reuse-selected"])
 @pytest.mark.timeout(150)
-def test_logger_two_batches_fail_stop_and_reuse(tmp_path, ext, canonical, failure):
+def test_logger_two_batches_fail_stop_and_reuse(
+    tmp_path: Path, ext: str, canonical: bool, failure: str,
+) -> None:
     payload, sources = _sources(tmp_path, canonical)
     if failure == "reuse-selected":
         selected = tmp_path / "runtime" / "current-version"
@@ -238,7 +245,7 @@ def test_logger_two_batches_fail_stop_and_reuse(tmp_path, ext, canonical, failur
         assert activated.exists() == (not failure)
 
 
-def _wheel(directory, name, version, module):
+def _wheel(directory: Path, name: str, version: str, module: str) -> None:
     normalized = name.replace("-", "_")
     with zipfile.ZipFile(directory / f"{normalized}-{version}-py3-none-any.whl", "w") as wheel:
         prefix = f"{normalized}-{version}.dist-info/"
@@ -249,20 +256,20 @@ def _wheel(directory, name, version, module):
 
 
 @pytest.fixture
-def prerequisite_index(tmp_path):
+def prerequisite_index(tmp_path: Path) -> Iterator[str]:
     directory = tmp_path / "wheelhouse"
     directory.mkdir()
     _wheel(directory, "setuptools", "83.0.0", "setuptools")
     _wheel(directory, "pyyaml", "6.0", "yaml")
 
     class Handler(SimpleHTTPRequestHandler):
-        def __init__(self, *args, **kwargs):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, directory=str(directory), **kwargs)
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             if self.path.startswith("/simple/"):
                 name = self.path.rstrip("/").rsplit("/", 1)[-1]
                 files = [{
@@ -293,7 +300,9 @@ def prerequisite_index(tmp_path):
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("canonical", [False, True])
-def test_logger_native_batch_installs_cold_and_refreshes_warm(tmp_path, canonical, prerequisite_index):
+def test_logger_native_batch_installs_cold_and_refreshes_warm(
+    tmp_path: Path, canonical: bool, prerequisite_index: str,
+) -> None:
     payload, sources = _sources(tmp_path, canonical)
     backend = '''
 import pathlib, tomllib, zipfile
@@ -324,7 +333,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         )
     slot = tmp_path / "venv"
     subprocess.run(
-        [sys._base_executable, "-I", "-m", "venv", "--copies", "--without-pip", str(slot)],
+        [getattr(sys, "_base_executable", sys.executable), "-I", "-m", "venv",
+         "--copies", "--without-pip", str(slot)],
         env=_isolated_install_env(tmp_path / "home"), capture_output=True, check=True,
         timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
