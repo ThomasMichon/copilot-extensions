@@ -281,10 +281,13 @@ class VectorTable:
         if not chunk_ids:
             return
         table = self._get_or_create_table()
+        id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
+        predicate = f"chunk_id IN ({id_list})"
+        if table.count_rows(predicate) == 0:
+            return
         if self._source_domain is not None:
             self._source_domain.effect(f"vector-delete:{self._table_name}")
-        id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
-        table.delete(f"chunk_id IN ({id_list})")
+        table.delete(predicate)
 
     @source_write
     def delete_stale(self, *, before: float) -> int:
