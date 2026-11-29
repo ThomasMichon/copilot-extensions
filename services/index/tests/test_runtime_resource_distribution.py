@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import shutil
 import inspect
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -27,11 +28,8 @@ def _project(tmp_path: Path) -> tuple[Path, Path]:
     )
     primitive = project.parent / "libs" / "versioned-runtime" / "versioned_runtime.py"
     primitive.parent.mkdir(parents=True)
-    shutil.copy2(source.parent.parent / "libs" / "versioned-runtime" / "versioned_runtime.py", primitive)
-    for name in (
-        "versioned_runtime_leases.py", "versioned_runtime_construction.py", "versioned_runtime_source.py",
-        "versioned_runtime_publication.py",
-    ):
+    canonical = source.parent.parent / "libs" / "versioned-runtime"
+    for name in runpy.run_path(str(canonical / "standalone_build.py"))["RUNTIME_RESOURCES"]:
         shutil.copy2(source.parent.parent / "libs/versioned-runtime" / name, primitive.with_name(name))
     shutil.copy2(
         source.parent.parent / "libs" / "versioned-runtime" / "standalone_build.py",
@@ -102,11 +100,9 @@ def test_sdist_to_wheel_preserves_canonical_primitive_outside_repository(distrib
         assert wheel.read(wheel_member) == expected
         record = next(name for name in wheel.namelist() if name.endswith(".dist-info/RECORD"))
         assert wheel_member in wheel.read(record).decode()
-        for name in (
-            "versioned_runtime_leases.py", "versioned_runtime_construction.py",
-            "versioned_runtime_source.py", "versioned_runtime_publication.py",
-        ):
-            wheel_member = f"agent_index_service/{name}"
+        resources = runpy.run_path(str(primitive.with_name("standalone_build.py")))["RUNTIME_RESOURCES"]
+        for name, installed in resources.items():
+            wheel_member = f"agent_index_service/{installed}"
             assert wheel.read(wheel_member) == primitive.with_name(name).read_bytes()
             assert wheel_member in wheel.read(record).decode()
 

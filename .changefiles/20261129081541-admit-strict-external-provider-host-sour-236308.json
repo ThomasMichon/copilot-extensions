@@ -1,0 +1,9 @@
+{
+  "comment": "Admit strict external-provider host sources only after actual loaded and isolated worker contract qualification, preserving legacy forms and pre-effect refusal.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}
