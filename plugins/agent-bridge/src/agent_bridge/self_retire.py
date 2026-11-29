@@ -19,10 +19,15 @@ always reads its own pid as ``active`` and therefore can never self-retire.
 from __future__ import annotations
 
 import os
+from typing import Any, Callable
 
 from single_instance_lease import is_listening as _is_listening
 from single_instance_lease import is_superseded as _lib_is_superseded
 from zdd import routing
+
+_ReadTable = Callable[[Any], "dict[str, Any] | None"]
+_IsListening = Callable[[str, int], bool]
+_ForwardIsLive = Callable[["dict[str, Any]"], bool]
 
 __all__ = [
     "_is_listening", "initial_self_retire_status", "is_replaced_by_forward",
@@ -32,13 +37,13 @@ __all__ = [
 
 
 def is_superseded(
-    config_dir,
+    config_dir: Any,
     my_pid: int,
     my_generation: int,
     *,
-    read_table=routing.read_table,
-    is_listening=_is_listening,
-    forward_is_live=None,
+    read_table: _ReadTable = routing.read_table,
+    is_listening: _IsListening = _is_listening,
+    forward_is_live: _ForwardIsLive | None = None,
 ) -> bool:
     """Has a live, strictly-newer daemon generation superseded us?
 
@@ -51,12 +56,14 @@ def is_superseded(
     table = read_table(config_dir)
     if _replaced_by_forward(table, is_listening, forward_is_live):
         return True
-    return _lib_is_superseded(
+    return bool(_lib_is_superseded(
         table, my_pid, my_generation, is_listening=is_listening
-    )
+    ))
 
 
-def retire_check(config_dir, my_pid: int, my_generation: int, count_active) -> tuple[bool, bool, str]:
+def retire_check(
+    config_dir: Any, my_pid: int, my_generation: int, count_active: Callable[[], int],
+) -> tuple[bool, bool, str]:
     """``(superseded, ready_to_retire, why)`` for one self-retire poll.
 
     A route an explicit live forward replaced retires at once: the daemon's
@@ -71,23 +78,25 @@ def retire_check(config_dir, my_pid: int, my_generation: int, count_active) -> t
 
 
 def is_replaced_by_forward(
-    config_dir,
+    config_dir: Any,
     *,
-    read_table=routing.read_table,
-    is_listening=_is_listening,
-    forward_is_live=None,
+    read_table: _ReadTable = routing.read_table,
+    is_listening: _IsListening = _is_listening,
+    forward_is_live: _ForwardIsLive | None = None,
 ) -> bool:
     """Has a live explicit forwarded host bridge replaced this daemon's route?"""
     return _replaced_by_forward(read_table(config_dir), is_listening, forward_is_live)
 
 
-def _forward_answers_health(active: dict) -> bool:
+def _forward_answers_health(active: dict[str, Any]) -> bool:
     from .routing_state import probe_forwarded_route
 
     return probe_forwarded_route(active) is None
 
 
-def _replaced_by_forward(table, is_listening, forward_is_live=None) -> bool:
+def _replaced_by_forward(
+    table: Any, is_listening: _IsListening, forward_is_live: _ForwardIsLive | None = None,
+) -> bool:
     """A venue launcher re-pointed the route at the host bridge's live forward.
 
     Only an explicit ``"forwarded": true`` entry with no ``pid`` counts (no
@@ -111,7 +120,7 @@ def _replaced_by_forward(table, is_listening, forward_is_live=None) -> bool:
     return bool((forward_is_live or _forward_answers_health)(active))
 
 
-_DEFAULT_SELF_RETIRE_STATUS = {
+_DEFAULT_SELF_RETIRE_STATUS: dict[str, Any] = {
     "enabled": False,
     "armed": False,
     "generation": None,
@@ -120,7 +129,7 @@ _DEFAULT_SELF_RETIRE_STATUS = {
 }
 
 
-def initial_self_retire_status() -> dict:
+def initial_self_retire_status() -> dict[str, Any]:
     """Status for a just-started, not-yet-armed self-retire loop.
 
     Set at loop start (before the arm-wait completes) so ``"enabled"`` is
@@ -133,11 +142,11 @@ def initial_self_retire_status() -> dict:
 
 
 def slot_descriptor(
-    config_dir,
+    config_dir: Any,
     *,
-    read_table=routing.read_table,
-    self_retire_status: dict | None = None,
-) -> dict:
+    read_table: _ReadTable = routing.read_table,
+    self_retire_status: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Render this daemon's own slot-ownership view for ``/health``.
 
     process-slot-ownership Phase 5 (private-downstream-repo): "doctor"/"activity"/cockpit

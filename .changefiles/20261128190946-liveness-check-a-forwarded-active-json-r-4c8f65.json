@@ -1,5 +1,5 @@
 {
-  "comment": "Liveness-check a forwarded active.json route: a dead forward no longer turns every daemon start into a silent exit-0 skip, the publication guard reclaims it, and self-retire requires the forward to answer /health",
+  "comment": "Liveness-check a forwarded active.json route: a dead forward no longer turns every daemon start into a silent exit-0 skip, a stale forward is set aside to active.json.stale-forward before a local daemon reclaims the route, and self-retire requires the forward to answer /health",
   "changes": [
     {
       "plugin": "agent-bridge",

@@ -230,9 +230,13 @@ def _run_start(
     if passive:
         cfg.enable_credential_relay = False
     elif core._active_endpoint_is_forward():
-        from .routing_state import FORWARD_LIVE, FORWARD_PENDING, assess_forwarded_route
+        from .routing_state import (
+            FORWARD_LIVE, FORWARD_PENDING, active_route, assess_forwarded_route,
+            set_aside_stale_forward,
+        )
 
-        state, reason = assess_forwarded_route(core._INSTALL_DIR)
+        forward = active_route(core._INSTALL_DIR)
+        state, reason = assess_forwarded_route(core._INSTALL_DIR, forward)
         if state == FORWARD_LIVE:
             message = (
                 "[agent-bridge] SKIP: this machine reaches a host bridge through "
@@ -251,10 +255,19 @@ def _run_start(
             print(message, file=sys.stderr)
             logging.getLogger("agent-bridge").warning(message)
             sys.exit(1)
+        if forward is None or not set_aside_stale_forward(core._INSTALL_DIR, forward):
+            message = (
+                "[agent-bridge] WAIT: the stale forwarded route in active.json "
+                "changed while being reclaimed; exiting non-zero so the "
+                "supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
         message = (
-            "[agent-bridge] RECLAIM: active.json names a forwarded host bridge "
-            f"that is not live ({reason}); starting a local daemon and keeping "
-            "the forward as the previous route."
+            "[agent-bridge] RECLAIM: active.json named a forwarded host bridge "
+            f"that is not live ({reason}); moved it aside to "
+            "active.json.stale-forward and starting a local daemon."
         )
         print(message, file=sys.stderr)
         logging.getLogger("agent-bridge").warning(message)
