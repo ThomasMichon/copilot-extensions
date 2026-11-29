@@ -8,21 +8,28 @@ being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
 The [publisher repair and retained-boundary comparison](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
-changes #6632 to a conditional completion candidate, not an actual closure.
-Its exact temporary-index repair is present in the trusted source of a
-successful original publisher job; a newer pipeline profile is not substituted
-for that witness. The already-retained #6535 row stays exact. Complete
-#6639 correspondence and #14975's distinct federation request remain open.
-Specific current report-origin qualification does not release linked originals,
-ROOTs, containing copies, raw packets or resource custody.
+now records actual #6632 CLOSED / COMPLETED after reviewed correspondence,
+the separate final metadata unit, one disclosed acknowledgment and independent
+provider/whole-preservation audits. Its original, all four owner discussions,
+report label and assignment are unchanged. #6535/#6639/#14975 and the parent
+remain OPEN; no source, backup, claim or resource is released.
 
-At the **retained 574-identity observation**, the three outcome/gap changes
-yield 298 pending, 221 current-retained, 32 retained-prior, ten retained-new,
-six spent-open, five excluded, one coordination record and one candidate.
-This is neither a fresh census nor closure credit. The separate final
-metadata unit, acknowledgment and provider/whole-preservation audits remain
-before any #6632 disposition. Historical observations below keep their own
-identity sets, classifications and times.
+Two complete six-page observations with equal identity, creator/creation
+fields and complete fifteen-member rosters at
+**2026-11-28 21:13:55 America/Los_Angeles** measure **575 whole OPEN:
+273 original-cohort and 302 inflow**. All excluded creators and automation
+records count. The current creator partition is 482 roster-member,
+88 automation-candidate and five outside-or-unknown records; that is not
+blanket content admission.
+
+Actual #6632 departs while #14979/#14983 arrive. No unrelated departure
+occurred. Both arrivals remain metadata-only with explicit source-qualification
+gaps; neither title nor body was requested. The actual current intersection is
+300 pending, 221 current-retained, 32 retained-prior, ten retained-new, six
+spent-open, five excluded and one coordination record. No candidate remains
+from this slice. Only #6632's existing outcome/gap pair changes and two
+post-snapshot rows are added. Other rows, historical values and restrictions
+remain. Global census/roster reads do not renew #6632's spent final unit.
 
 The [source-admission and residual-tracker reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
 qualifies #6600's five repository-automation source origins under the current
