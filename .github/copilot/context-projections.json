@@ -8,12 +8,12 @@
       "fallback": {
         "destination": ".github/copilot/context-fallbacks/agent-dispatch/blocked-task-fallback.md",
         "renderedBytes": 2743,
-        "renderedSha256": "c6c54748888e2c6374223a48c8e2d4a670027c5466040ca0a86befaccfe33c74"
+        "renderedSha256": "7607a9f39aea16a607bac983b2490d17ae1bc68643fd70b130822e6007cabf30"
       },
       "plugin": "agent-dispatch@copilot-extensions",
-      "pluginVersion": "0.21.85-dev1",
+      "pluginVersion": "0.21.85-dev2",
       "renderedBytes": 1464,
-      "renderedSha256": "4b07031e5078185c354170e308aef62d10d89984f1ea2df1dd7df5af6ce9ab65",
+      "renderedSha256": "ca6a4b13890e7cf76721153e7c2c746cd346044fd5d3da4c2c81f794a001fa9b",
       "sourceId": "blocked-task-fallback",
       "template": "instructions/blocked-task-fallback.instructions.md",
       "templateBytes": 1958,
@@ -27,12 +27,12 @@
       "fallback": {
         "destination": ".github/copilot/context-fallbacks/agent-dispatch/session-guidance.md",
         "renderedBytes": 1013,
-        "renderedSha256": "b6180d48581ecece660de4a870a709b909480eb8901c29aaced2774d526a3ab0"
+        "renderedSha256": "fdd019f0e6e168e85f186c1aad3fee4402edffd627e1eaa1ae9373f7ab636ca5"
       },
       "plugin": "agent-dispatch@copilot-extensions",
-      "pluginVersion": "0.21.85-dev1",
+      "pluginVersion": "0.21.85-dev2",
       "renderedBytes": 1439,
-      "renderedSha256": "56560688444c69a504965223913c7147a82460c2c45c50d745404d2f23b2cb16",
+      "renderedSha256": "1a5d48de3790cbd956c94da3c611dc59475176279611b4799cc801fbb4d9b0b7",
       "sourceId": "session-guidance",
       "template": "instructions/session-guidance.instructions.md",
       "templateBytes": 244,
