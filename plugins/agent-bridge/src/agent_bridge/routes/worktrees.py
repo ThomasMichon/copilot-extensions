@@ -388,7 +388,7 @@ class WorktreeDiscoveryCache:
                         self._fresh_unsupported.add(agent_name)
                     raise DiscoveryReadError("source-refresh-unsupported")
                 raise DiscoveryReadError("source-read-failed")
-            return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=inventory_only)
+            return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=True)
 
         # worktree-finality-and-obligations (Phase 5): --classify is included
         # so the crawl carries the canonical closure descriptor through to
@@ -434,7 +434,7 @@ class WorktreeDiscoveryCache:
                 raise DiscoveryReadError("source-refresh-unsupported")
             raise DiscoveryReadError("source-read-failed")
 
-        return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=inventory_only)
+        return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=True)
 
     async def _loop(self, resolver: AgentResolver) -> None:
         first_pass = True

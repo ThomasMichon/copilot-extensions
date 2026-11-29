@@ -23,8 +23,11 @@ pytestmark = pytest.mark.contract("agent_bridge.target_inventory")
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("degraded", ["stale", "unavailable"])
+@pytest.mark.parametrize("inventory_only", [True, False])
+@pytest.mark.parametrize("classify", [True, False])
 async def test_cold_passive_owner_retains_scoped_native_identity_without_live_hints(
     metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch, degraded: str,
+    inventory_only: bool, classify: bool,
 ) -> None:
     from agent_bridge.agent_registry import AgentConfig
     from agent_bridge.bridge_inventory import select_bridge
@@ -33,9 +36,10 @@ async def test_cold_passive_owner_retains_scoped_native_identity_without_live_hi
     import httpx
 
     bound = metadata_boundary
+    source = {"passive": AgentConfig(name="passive", project="example-project")}
     resolver: Any = SimpleNamespace(
-        agents={},
-        inventory_sources={"passive": AgentConfig(name="passive", project="example-project")},
+        agents={} if inventory_only else source,
+        inventory_sources=source if inventory_only else {},
         _local_machine=SimpleNamespace(key="fixture-machine"),
     )
     cache = worktrees.WorktreeDiscoveryCache()
@@ -46,6 +50,7 @@ async def test_cold_passive_owner_retains_scoped_native_identity_without_live_hi
         **bound.entry.to_dict(), "machine": "fixture-machine",
         "last_session_id": "native-original", "session_count": 1,
         "session_bound_live": True, "session_lock_live": True,
+        "mux_session": True, "mux_clients": 1, "mux_attached": True,
     }
     document: dict[str, Any] = {
         "contract_version": 1,
@@ -61,16 +66,21 @@ async def test_cold_passive_owner_retains_scoped_native_identity_without_live_hi
 
     async def read(project: str, args: list[str], **_kwargs: Any) -> tuple[str, str]:
         reads.append((project, args))
-        assert project == "example-project" and args == ["list", "--json", "--passive"]
+        expected = ["list", "--json", "--passive" if inventory_only else "--mux-details"]
+        if classify and not inventory_only:
+            expected.append("--classify")
+        assert project == "example-project" and args == expected
         return json.dumps(document), ""
 
     monkeypatch.setattr(worktree_inventory, "read", read)
+    monkeypatch.setattr(worktrees, "_run_local_ex", read)
     bound.db.register_live_session(
         "native-original", machine=None, cwd=bound.entry.path, worktree_id=None,
         repo=None, branch=None, pid=None, role=None, now=time.time(),
     )
     try:
-        await cache.crawl(resolver)
+        cache._sync_sources(resolver)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=classify)
         app = FastAPI()
         app.state.session_manager = bound.manager
         app.state.resolver = resolver
@@ -88,7 +98,7 @@ async def test_cold_passive_owner_retains_scoped_native_identity_without_live_hi
             assert selected["bridge"]["worktree_id"] == bound.entry.id
             assert selected["bridge"]["machine"] == "fixture-machine"
             assert selected["bridge"]["route"]["handle"] == "native-original"
-            assert selected["bridge"]["hosting"] == "cli"
+            assert selected["bridge"]["hosting"] == "mux"
             assert selected["complete"] is False
         evidence = report["sources"]["worktrees"]["sources"]["passive"]
         assert evidence["completeness"] == "incomplete"
@@ -98,13 +108,16 @@ async def test_cold_passive_owner_retains_scoped_native_identity_without_live_hi
             **row, "id": "later-workspace", "path": row["path"] + "-later",
             "last_session_id": "later-native",
         }]
-        await cache.crawl(resolver)
+        await cache._do_crawl(resolver, epoch=cache._refresh.epoch, classify=classify)
         retained = await worktree_native_resume.list_bridges(
             bound.request, project="example-project",
         )
         later = select_bridge(retained, "later-workspace")["bridge"]
         assert later["session_id"] == "later-native"
         assert later["live"] is None
+        assert later["status"] == "retained"
+        assert later["control"] == "unavailable"
+        assert later["control_reason"] == "liveness_unknown"
         later_evidence = retained["sources"]["worktrees"]["sources"]["passive"]
         assert later_evidence["generation"] == 0
         assert later_evidence["completeness"] == "incomplete"
@@ -116,16 +129,19 @@ async def test_cold_passive_owner_retains_scoped_native_identity_without_live_hi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("inventory_only", [True, False])
 async def test_passive_degraded_rows_do_not_replace_a_good_snapshot_or_complete_a_refresh(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, inventory_only: bool,
 ) -> None:
     from agent_bridge.agent_registry import AgentConfig
     from agent_bridge.routes import worktree_inventory
 
     cache = worktrees.WorktreeDiscoveryCache()
-    resolver: Any = SimpleNamespace(agents={}, inventory_sources={
-        "passive": AgentConfig(name="passive", project="sample"),
-    })
+    sources = {"passive": AgentConfig(name="passive", project="sample")}
+    resolver: Any = SimpleNamespace(
+        agents={} if inventory_only else sources,
+        inventory_sources=sources if inventory_only else {},
+    )
     cache._resolver = resolver
     body: dict[str, Any] = {
         "contract_version": 1,
@@ -137,6 +153,7 @@ async def test_passive_degraded_rows_do_not_replace_a_good_snapshot_or_complete_
         return json.dumps(body), ""
 
     monkeypatch.setattr(worktree_inventory, "read", source)
+    monkeypatch.setattr(worktrees, "_run_local_ex", source)
     try:
         await cache.crawl(resolver)
         before = cache._refresh.metadata()["sources"]["passive"]
