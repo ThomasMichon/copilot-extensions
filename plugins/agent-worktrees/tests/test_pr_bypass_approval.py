@@ -1,0 +1,157 @@
+"""Self-merge PRs reviewed by Copilot read as approved for merge when the acting
+Maintainer can bypass the only unmet required review (CODEOWNER) rule.
+
+The provider-verified bypass evidence comes from ``self_merge_bypass_note``;
+these tests cover the approval label layered on it and every veto it keeps.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from agent_worktrees import pr_bar
+from agent_worktrees import pr_contract as pc
+from agent_worktrees.pr_bypass_note import (
+    BYPASS_APPROVAL_LABEL,
+    apply_bypass_approval,
+    bypass_review_approval,
+)
+
+HEAD = "h" * 40
+OLD = "o" * 40
+NOTE = "bypass verified"
+
+
+def _flow(*, reviewer: str = "copilot", merge_actor: str = "submitter-direct") -> Any:
+    return pc.classify_pr_flow(
+        enabled=True, required=True, provider="github", reviewer=reviewer,
+        merge_actor=merge_actor,
+    )
+
+
+def _review(*, rid: int = 1, state: str = "COMMENTED", commit: str = HEAD,
+            user: str = "copilot-pull-request-reviewer[bot]",
+            at: str = "2026-10-06T10:00:00Z") -> pc.Review:
+    return pc.Review(id=rid, state=state, user=user, submitted_at=at, commit_id=commit)
+
+
+def _snap(*, reviews: tuple[pc.Review, ...] | None = None, **fields: Any) -> pc.PRSnapshot:
+    values: dict[str, Any] = {
+        "pr_state": "open", "head_sha": HEAD, "author": "me", "mergeable": True,
+        "checks_state": "success",
+        "reviews": (_review(),) if reviews is None else reviews,
+    }
+    values.update(fields)
+    return pc.PRSnapshot(**values)
+
+
+def test_copilot_review_on_head_with_a_verified_bypass_is_approved() -> None:
+    assert bypass_review_approval(_flow(), _snap(), NOTE) == BYPASS_APPROVAL_LABEL
+    approved = _snap(reviews=(_review(state="APPROVED"),))
+    assert bypass_review_approval(_flow(), approved, NOTE) == BYPASS_APPROVAL_LABEL
+
+
+_HUMAN_ASKS = _review(rid=2, state="CHANGES_REQUESTED", user="human", at="2026-10-06T09:00:00Z")
+
+
+@pytest.mark.parametrize("flow, snap, note", [
+    (_flow(), _snap(), None),
+    (_flow(merge_actor=""), _snap(), NOTE),
+    (_flow(reviewer="some-human"), _snap(), NOTE),
+    (_flow(), _snap(reviews=(_review(commit=OLD),)), NOTE),
+    (_flow(), _snap(reviews=(_review(state="CHANGES_REQUESTED"),)), NOTE),
+    (_flow(), _snap(reviews=(_review(), _HUMAN_ASKS)), NOTE),
+    (_flow(), _snap(draft=True), NOTE),
+    (_flow(), _snap(mergeable=False), NOTE),
+    (_flow(), _snap(pr_state="closed"), NOTE),
+    (_flow(), _snap(reviews=(_review(user="human"),)), NOTE),
+], ids=["no-bypass-note", "not-self-merge", "human-reviewer", "stale-head",
+        "copilot-asks-changes", "other-reviewer-asks", "draft", "conflict", "closed",
+        "no-copilot-review"])
+def test_approval_needs_every_piece_of_evidence(flow: Any, snap: pc.PRSnapshot,
+                                                note: str | None) -> None:
+    assert bypass_review_approval(flow, snap, note) is None
+
+
+def _payload(checks_state: str = "success", **merge: Any) -> dict[str, Any]:
+    block: dict[str, Any] = {
+        "operation": "direct", "verdict": "COMMENTED", "merge_state": "open",
+        "mergeable": True, "conflict": False, "held": [], "wip": False, "eligible": False,
+        "ready_for_direct_merge": False, "review_assessment_required": True,
+    }
+    block.update(merge)
+    return {"checks_state": checks_state, "checks_complete": True, "merge": block}
+
+
+def test_pr_watch_is_ready_to_merge_only_with_green_ci_and_mergeable() -> None:
+    merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL)["merge"]
+    assert merge["approved_via_review_bypass"] and merge["ready_for_direct_merge"]
+    assert merge["occupancy"] == "needs-merge"
+    for payload in (_payload("pending"), _payload("failure"), _payload(mergeable=None)):
+        merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL)["merge"]
+        assert merge["approved_via_review_bypass"] and not merge["ready_for_direct_merge"]
+
+
+@pytest.mark.parametrize("merge", [
+    {"held": ["do-not-merge"]}, {"wip": True}, {"conflict": True},
+    {"verdict": "CHANGES_REQUESTED"}, {"merge_state": "merged"},
+])
+def test_pr_watch_approval_never_overrides_a_veto(merge: dict[str, Any]) -> None:
+    out = apply_bypass_approval(_payload(**merge), BYPASS_APPROVAL_LABEL)["merge"]
+    assert "approved_via_review_bypass" not in out and not out["ready_for_direct_merge"]
+
+
+def test_pr_watch_without_an_approval_is_unchanged() -> None:
+    assert apply_bypass_approval(_payload(), None) == _payload()
+
+
+_SELF_MERGE: dict[str, Any] = {
+    "approval_required": True, "review_blocking": False, "hold_labels": ("do-not-merge",),
+    "wip_title_prefixes": (), "review_bypass": True, "bypass_reviewer": "copilot",
+}
+
+
+def _bar_snap(*, review: dict[str, Any] | None = None, **fields: Any) -> pr_bar.Snapshot:
+    values: dict[str, Any] = {
+        "state": "OPEN", "head": HEAD, "head_after": HEAD, "author": "author",
+        "mergeable": "MERGEABLE", "review_decision": "REVIEW_REQUIRED",
+        "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "reviews": [{"author": pr_bar.COPILOT_REVIEWER, "bot": True, "state": "COMMENTED",
+                     "commit": HEAD, "body": "", "at": "2026-10-06T10:00:00Z", "id": 1,
+                     **(review or {})}],
+    }
+    values.update(fields)
+    return pr_bar.Snapshot(repo="owner/repo", number=7, **values)
+
+
+def _merge_policy(snap: pr_bar.Snapshot, **policy: Any) -> pr_bar.Clause:
+    bar = pr_bar.evaluate(snap, policy={**_SELF_MERGE, **policy})
+    return {c.id: c for c in bar.clauses}["merge_policy"]
+
+
+def test_the_bar_counts_a_bypassed_review_plus_copilot_on_head_as_approval() -> None:
+    clause = _merge_policy(_bar_snap())
+    assert clause.status == "met" and BYPASS_APPROVAL_LABEL in clause.evidence
+
+
+@pytest.mark.parametrize("review, policy", [
+    ({"commit": OLD}, {}),
+    ({}, {"review_bypass": False}),
+    ({}, {"bypass_reviewer": "someone"}),
+    ({}, {"bypass_reviewer": ""}),
+], ids=["stale-head", "no-bypass", "human-reviewer", "not-self-merge"])
+def test_the_bar_needs_every_piece_of_evidence(review: dict[str, Any],
+                                               policy: dict[str, Any]) -> None:
+    assert _merge_policy(_bar_snap(review=review), **policy).status == "pending"
+
+
+def test_the_bar_keeps_a_demoted_actor_waiting_for_a_person() -> None:
+    assert _merge_policy(_bar_snap(), human_approval_required=True).status == "pending"
+
+
+def test_the_bar_bypass_never_overrides_a_hold_or_change_request() -> None:
+    assert _merge_policy(_bar_snap(labels=["do-not-merge"])).status == "failed"
+    asks = _bar_snap(review={"state": "CHANGES_REQUESTED"})
+    assert _merge_policy(asks).status == "failed"

@@ -553,39 +553,6 @@ def test_the_providers_own_change_request_decision_fails_the_policy():
     assert _status(_bar(FakeGh(review_decision="REVIEW_REQUIRED"), policy=bypass))["merge_policy"] == "met"
 
 
-SELF_MERGE = {**NO_APPROVAL, "approval_required": True, "review_blocking": False}
-
-
-def test_a_bypassed_required_review_plus_copilot_on_head_is_approved_for_merge():
-    """Self-merge with Copilot as the configured reviewer: a verified bypass of the
-    unmet required review and Copilot's (COMMENTED) review on the head meet the policy."""
-    policy = {**SELF_MERGE, "review_bypass": True, "bypass_reviewer": "copilot"}
-    bar = _bar(FakeGh(review_decision="REVIEW_REQUIRED"), policy=policy)
-    clause = {c.id: c for c in bar.clauses}["merge_policy"]
-    assert clause.status == "met" and "maintainer bypass + Copilot review on head" in clause.evidence
-    assert bar.verdict == "met"
-
-
-@pytest.mark.parametrize("policy,reviews", [
-    ({"review_bypass": True, "bypass_reviewer": "copilot"}, [_review(commit=OLD)]),
-    ({"bypass_reviewer": "copilot"}, None),
-    ({"review_bypass": True, "bypass_reviewer": "someone"}, None),
-    ({"review_bypass": True, "bypass_reviewer": ""}, None),
-    ({"review_bypass": True, "bypass_reviewer": "copilot", "human_approval_required": True}, None),
-], ids=["stale-head", "no-bypass", "human-reviewer", "not-self-merge", "demoted-actor"])
-def test_bypass_approval_needs_every_piece_of_evidence(policy, reviews):
-    bar = _bar(FakeGh(review_decision="REVIEW_REQUIRED", reviews=reviews), policy={**SELF_MERGE, **policy})
-    assert _status(bar)["merge_policy"] == "pending"
-
-
-def test_bypass_approval_never_overrides_a_hold_or_change_request():
-    policy = {**SELF_MERGE, "review_bypass": True, "bypass_reviewer": "copilot"}
-    held = FakeGh(review_decision="REVIEW_REQUIRED", labels=("do-not-merge",))
-    assert _status(_bar(held, policy=policy))["merge_policy"] == "failed"
-    asks = FakeGh(review_decision="REVIEW_REQUIRED", reviews=[_review(state="CHANGES_REQUESTED")])
-    assert _status(_bar(asks, policy=policy))["merge_policy"] == "failed"
-
-
 def test_checks_for_another_commit_are_unknown_not_the_heads():
     """A head that moves and comes back between pages (A -> B -> A) can't pass B's
     checks off as A's: every checks page must be for the head."""
