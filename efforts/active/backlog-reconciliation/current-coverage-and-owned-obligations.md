@@ -7,6 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [native-readiness and whole-program comparison](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
+qualifies #15003's actual controlled report origin and complete original:
+its evidence upload succeeded, but installed Manager exercise failed and
+semantic/attempt-binding checks skipped. Thirteen later #4876 refinements
+and complete #6234/#6274/#6394 original/discussion units preserve their
+independent acceptance, bounded source-credit tiers and actual BT4 owner
+decision. All five stay OPEN. Protected #5472 is metadata-only.
+At the retained 570 identities there are 285 pending, 228 current-retained,
+34 retained-prior, eleven retained-new, six spent-open, five excluded and one
+coordination record. Only five outcome/gap pairs change; no new census,
+tracker effect, final verification unit, native operation or custody transfer
+occurs. Historical fields, other nodes and all source/copy restrictions remain.
+
 The [two further runtime-copy report receiving](two-further-runtime-copy-reports.md)
 preserves complete #8985/#9092 work in existing OPEN #5939 after reviewed
 intent, entire actual intake/readback and independent acknowledgment,

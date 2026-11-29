@@ -138,7 +138,7 @@ Module: plugins/agent-bridge/libs/update-driver/scripts/versioned_runtime.py
   exact accepted keeper, then conditionally close it `NOT_PLANNED`, not
   `COMPLETED`. Independently verify the acknowledgment, proper reason,
   unchanged whole original and metadata, and still-OPEN #5939.
-- [ ] Verify the same ordinary lookup selects #5939 after each source
+- [x] Verify the same ordinary lookup selects #5939 after each source
   supersession, record a complete whole-queue observation and factual outcome
   through normal review, and return to the parent's unresolved gates.
 
@@ -187,5 +187,6 @@ Its title/body and producer qualification remain unread/unestablished.
 This settles report-token supersession, not technical decomposition,
 source/copy identity, propagation, obsolete code, owner/resource transfer or
 campaign completion. All sixteen receiver implementation clauses and all
-parent gates remain OPEN. The final gate above still includes factual
-publication and post-merge parent return.
+parent gates remain OPEN. Factual publication merged in #15014, followed by
+exact source reconciliation and return to the current parent Goal, all sixteen
+primary clauses, supported digest and retained parent agenda.
