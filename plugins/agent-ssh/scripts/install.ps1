@@ -888,6 +888,26 @@ function Materialize-SnapshotInstallerEngine {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
+    $support = Get-SshInstallerSupport
+    foreach ($name in @(
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $PSScriptRoot $name
+        if (-not [IO.File]::Exists($source)) {
+            $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
+                Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+            } else { Join-Path $support $name }
+        }
+        if (-not [IO.File]::Exists($source) -and $name -like 'bootstrap-capture.*') {
+            $source = Join-Path $PSScriptRoot "_bootstrap_python/$name"
+        }
+        if (-not [IO.File]::Exists($source)) { throw "Snapshot installer support is unavailable: $name" }
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
     $installSh = Join-Path $scriptsDir 'install.sh'
     if (Test-Path $installSh) {
         $shText = [System.IO.File]::ReadAllText($installSh)
@@ -1203,6 +1223,11 @@ $NativeWheelSelection = $null
 $script:SshInstallerSelection = $null
 if (-not $WheelProfile -and -not $DryRun -and $Action -in @('install', 'update', 'provision')) {
     Initialize-SshBootstrap -Operation Prepare
+} elseif (-not $WheelProfile -and $Action -in @('stamp', 'status') -and (
+    (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+    (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+)) {
+    Initialize-SshBootstrap -Operation Inspect
 }
 Initialize-SourceRuntime
 if ($WheelProfile) {

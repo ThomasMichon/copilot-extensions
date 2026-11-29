@@ -23,6 +23,10 @@ pytestmark = [
 ]
 prepared_uninstall_python = _source.prepared_uninstall_python
 seed = _source.seed
+test_ssh_source_status_reuses_bootstrap = _source.test_ssh_source_status_reuses_bootstrap
+test_ssh_stamp_retains_bootstrap_after_checkout_removal = (
+    _source.test_ssh_stamp_retains_bootstrap_after_checkout_removal
+)
 
 
 @pytest.mark.parametrize("shell", _source.support.HOSTS)

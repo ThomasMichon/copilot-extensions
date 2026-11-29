@@ -57,7 +57,10 @@ Source-qualified `status` retains its existing receipt validation and can
 refuse when preparation is missing; status does not install prerequisites.
 The independent closed-wheel interpreter remains authoritative. Raw and
 materialized layouts use the same request and bounded native capture, with
-isolated Python and bytecode writes disabled. Application construction, feed
+isolated Python and bytecode writes disabled. Source-qualified stamp/status
+select once in the installer parent and reuse that selection across receipt
+checks. Raw stamp snapshots retain the bootstrap request, providers and native
+capture closure so later provisioning does not need the checkout. Application construction, feed
 discovery and the existing staging, transaction and publication owners are
 unchanged.
 

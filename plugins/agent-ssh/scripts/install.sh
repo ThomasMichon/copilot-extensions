@@ -654,6 +654,29 @@ _materialize_snapshot_installer_engine() {
             cp -f "$source" "$destination"
         fi
     done
+    local name support
+    support="$(_ssh_installer_support)" || return 1
+    for name in bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+        native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
+        source="$SCRIPT_DIR/$name"
+        if [[ ! -f "$source" ]]; then
+            case "$name" in
+                native_owned.sh|native_capture.sh)
+                    source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                *) source="$support/$name" ;;
+            esac
+        fi
+        if [[ ! -f "$source" && "$name" == bootstrap-capture.* ]]; then
+            source="$SCRIPT_DIR/_bootstrap_python/$name"
+        fi
+        [[ -f "$source" ]] || {
+            _fail "Snapshot installer support is unavailable: $name"; return 1;
+        }
+        destination="$snapshot_dir/scripts/$name"
+        if [[ "$source" != "$destination" ]]; then
+            cp -f "$source" "$destination" || return 1
+        fi
+    done
     local install_sh="$snapshot_dir/scripts/install.sh"
     if [[ -f "$install_sh" ]]; then
         sed 's|\. "\$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"|. "$SCRIPT_DIR/installer-engine.sh"|g' "$install_sh" > "$install_sh.tmp"
@@ -985,6 +1008,12 @@ PACKAGE_VERSION="$SRC_VERSION"
 . "$SCRIPT_DIR/installer-bootstrap.sh"
 case "$ACTION:${DRY_RUN:-0}" in
     install:0|update:0|provision:0) _initialize_ssh_bootstrap Prepare || exit $? ;;
+    stamp:*|status:*)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_ssh_bootstrap Inspect || exit $?
+        fi
+        ;;
 esac
 _initialize_source_runtime || exit 1
 if [[ "$ACTION" == uninstall ]]; then
