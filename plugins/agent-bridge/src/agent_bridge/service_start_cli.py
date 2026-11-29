@@ -113,27 +113,65 @@ def _held_daemon_lease(lock_dir: Any, *, own_lock_name: str) -> str | None:
 
     The singleton is port-scoped, so owning this start's lease does not rule
     out an incumbent on a different (explicit) port. Each existing lease file
-    is probed with a non-blocking acquire that is released immediately.
+    is probed read-only (see :func:`_lease_is_held`), never rewriting its
+    recorded owner pid.
     """
     from pathlib import Path
-
-    from single_instance_lease import AlreadyRunningError, SingleInstance
 
     root = Path(lock_dir)
     candidates = [root / "agent-bridge.lock", *sorted(root.glob("agent-bridge.*.lock"))]
     for path in candidates:
-        if path.name == own_lock_name or not path.is_file():
-            continue
-        probe = SingleInstance(root, service="agent-bridge", lock_name=path.name)
-        try:
-            found = path.stat()
-            probe.acquire(expected_file_identity=(found.st_dev, found.st_ino))
-        except AlreadyRunningError:
+        if path.name != own_lock_name and _lease_is_held(path):
             return path.name
-        except OSError:
-            continue
-        probe.release()
     return None
+
+
+# Must match single_instance_lease's Windows lock byte (disjoint from the pid record).
+_WIN_LEASE_LOCK_OFFSET = 1 << 30
+
+
+def _lease_is_held(path: Any) -> bool:
+    """True when a live process holds the lease lock on *path*.
+
+    Opens the existing regular file read-only (no create, no symlink follow)
+    and tries the same non-blocking exclusive lock the lease uses, releasing
+    it immediately; the file's contents are never written.
+    """
+    import stat as _stat
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return False
+    try:
+        opened = os.fstat(fd)
+        current = os.lstat(str(path))
+        if not _stat.S_ISREG(current.st_mode) or not os.path.samestat(opened, current):
+            return False
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, _WIN_LEASE_LOCK_OFFSET, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            os.lseek(fd, _WIN_LEASE_LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _cmd_source_start(_args: argparse.Namespace) -> None:

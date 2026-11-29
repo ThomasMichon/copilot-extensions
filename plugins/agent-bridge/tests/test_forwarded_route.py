@@ -542,6 +542,24 @@ def test_direct_start_keeps_a_stale_forward_while_another_port_holds_a_daemon(
     assert not (tmp_path / "active.json.stale-forward").exists()
 
 
+def test_lease_probe_never_rewrites_an_available_lease(tmp_path: Path) -> None:
+    """Probing other ports' leases must leave their recorded owner pid untouched."""
+    from single_instance_lease import SingleInstance
+
+    from agent_bridge.service_start_cli import _lease_is_held
+
+    lock = tmp_path / "agent-bridge.0.lock"
+    lock.write_text("12345               ", encoding="ascii")
+    assert not _lease_is_held(lock)
+    assert lock.read_text(encoding="ascii") == "12345               "
+    held = SingleInstance(tmp_path, service="agent-bridge", port=39002)
+    held.acquire()
+    try:
+        assert _lease_is_held(tmp_path / "agent-bridge.39002.lock")
+    finally:
+        held.release()
+
+
 def test_set_aside_only_moves_the_forward_it_assessed(tmp_path: Path) -> None:
     from agent_bridge.routing_state import set_aside_stale_forward
 
