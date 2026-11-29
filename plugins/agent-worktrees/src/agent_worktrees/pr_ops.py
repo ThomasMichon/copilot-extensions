@@ -1106,9 +1106,9 @@ def _ensure_pr_claim(
         for c in record.resources
     )
     try:
-        tracking.add_resource_claim(  # type: ignore[attr-defined]
+        tracking.add_resource_claim(
             record,
-            tracking.ResourceClaim(  # type: ignore[attr-defined]
+            tracking.ResourceClaim(
                 kind="pr", ref=ref, created_at=tracking._now_iso(),
                 state=obligations.ACTIVE,
                 note=f"PR #{pr.number}" + (f" ({pr.repo})" if pr.repo else ""),
@@ -1142,7 +1142,7 @@ def _release_pr_claim(record: tracking.WorktreeRecord | None, pr: PRRecord | Non
     match = next((c for c in record.resources if c.kind == "pr" and c.ref == ref), None)
     if match is None or not match.is_live:
         return None
-    settled = tracking.settle_resource_claim(record, ref, obligations.RELEASED, save=False)  # type: ignore[attr-defined]
+    settled = tracking.settle_resource_claim(record, ref, obligations.RELEASED, save=False)
     return ref if settled is not None else None
 
 
@@ -1792,15 +1792,13 @@ def _live_pr_state(
         from . import pr_config
 
         flow = pr_config._profile_for_pr_config(prcfg)
-        self_merge_note = self_merge_bypass_note(
-            flow, provider, target_repo, active.number,
+        gate: dict[str, Any] = dict(
             api_base=getattr(prcfg, "api_base", "") or "", token=token,
-            expected_head_sha=snap.head_sha,
             hold_labels=tuple(getattr(prcfg, "hold_labels", ()) or ()),
-            wip_title_prefixes=tuple(
-                getattr(prcfg, "wip_title_prefixes", ()) or ()
-            ),
+            wip_title_prefixes=tuple(getattr(prcfg, "wip_title_prefixes", ()) or ()),
         )
+        self_merge_note = self_merge_bypass_note(
+            flow, provider, target_repo, active.number, expected_head_sha=snap.head_sha, **gate)
     live: dict[str, Any] = {
         **pr_checks.checks_payload(snap.checks_state, snap.check_failures, complete=snap.checks_complete, omitted=snap.check_failures_omitted),
         "verdict": st.verdict,
@@ -1819,6 +1817,16 @@ def _live_pr_state(
     }
     if self_merge_note:
         live["self_merge_note"] = self_merge_note
+        from .pr_bypass_note import (BYPASS_APPROVAL_LABEL, bypass_occupancy, bypass_ready,
+                                     bypass_review_state, required_checks_pass)
+
+        review_state = bypass_review_state(flow, snap, self_merge_note)
+        if review_state and not st.conflict and st.verdict != "CHANGES_REQUESTED":
+            live.update(approved_via_review_bypass=True, approval_basis=BYPASS_APPROVAL_LABEL)
+            assess = live["review_assessment_required"] = review_state != "APPROVED"
+            ready = not assess and bypass_ready(snap) and required_checks_pass(
+                provider, target_repo, active.number, snap.head_sha, **gate)
+            live["occupancy"] = bypass_occupancy(assess, ready, live["occupancy"])
     if snap.observation is not None:
         live["observation"] = snap.observation.to_dict()
     return {"live": live}

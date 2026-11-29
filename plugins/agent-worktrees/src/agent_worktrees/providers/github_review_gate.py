@@ -4,19 +4,45 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from typing import Any
 from urllib.parse import quote
 
 from .github_required_checks import (
     RequiredChecksError,
     ReviewExceptionIneligible,
     review_exception_evidence,
+    verified_merge_head,
 )
 
 
-def pull_review_exception(
-    provider, repo: str, number: int, *, expected_head_sha: str,
+def pull_required_checks(
+    provider: Any, repo: str, number: int, *, expected_head_sha: str,
     hold_labels: tuple[str, ...] = (), wip_title_prefixes: tuple[str, ...] = (),
-    api_base: str = "", token: str | None = None, invoke: Callable,
+    api_base: str = "", token: str | None = None, invoke: Callable[..., Any],
+) -> bool:
+    """Live proof that every declared required check passed on ``expected_head_sha``.
+
+    Reuses the merge path's verifier, so a required check that never reported
+    (or a check that is merely optional) cannot stand in for required CI.
+    """
+    if not expected_head_sha:
+        return False
+    host = provider.authority_endpoint(api_base)
+    try:
+        verified_merge_head(
+            repo, number, host=host, expected_head_sha=expected_head_sha,
+            hold_labels=hold_labels, wip_title_prefixes=wip_title_prefixes,
+            invoke=lambda argv: invoke(argv, env=provider._env(token, host=host)),
+        )
+    except RequiredChecksError:
+        return False
+    return True
+
+
+def pull_review_exception(
+    provider: Any, repo: str, number: int, *, expected_head_sha: str,
+    hold_labels: tuple[str, ...] = (), wip_title_prefixes: tuple[str, ...] = (),
+    api_base: str = "", token: str | None = None, invoke: Callable[..., Any],
 ) -> tuple[bool, bool, str]:
     host = provider.authority_endpoint(api_base)
     try:
@@ -33,8 +59,8 @@ def pull_review_exception(
 
 
 def pull_review_gate(
-    provider, repo: str, number: int, *, api_base: str = "", token: str | None = None,
-    invoke: Callable,
+    provider: Any, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+    invoke: Callable[..., Any],
 ) -> tuple[bool, bool | None]:
     """Live required-review status and ruleset actor-bypass capability."""
     host = provider.authority_endpoint(api_base)

@@ -10,7 +10,7 @@ from types import ModuleType
 from typing import Any, Callable
 
 from . import config as cfg
-from . import git_ops, output, providers, tracking, worktree_identity
+from . import git_ops, output, pr_bypass_note, providers, tracking, worktree_identity
 from .pr_checks import print_check_failures
 from .pr_read_context import scoped_read_dispatch
 
@@ -637,6 +637,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             return 0
 
         baseline = pc.Baseline.from_cursor(args.since) if args.since else None
+        watch_fetch = pr_bypass_note.SnapshotRecorder(fetch)
         tracked_head_sha, head_observed_at = _tracked_pr_head_evidence(
             config,
             args.repo,
@@ -656,7 +657,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             pr=args.pr,
             until=until,
             baseline=baseline,
-            fetch=fetch,
+            fetch=watch_fetch,
             timeout=args.timeout,
             interval=args.interval,
             automerge_label=getattr(prcfg, "automerge_label", "") or "",
@@ -710,23 +711,23 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                         args.token if args.token is not None
                         else providers.account_token_for_slug(args.repo, prcfg)
                     )
+                    gate: dict[str, Any] = dict(
+                        api_base=args.host or prcfg.api_base or "", token=watch_token,
+                        hold_labels=tuple(getattr(prcfg, "hold_labels", ()) or ()),
+                        wip_title_prefixes=tuple(
+                            getattr(prcfg, "wip_title_prefixes", ()) or ()),
+                    )
                     bypass_note: Callable[..., str | None] = getattr(pr_ops, "self_merge_bypass_note")
                     self_merge_note = bypass_note(
                         actor_flow.flow, watch_provider, args.repo, args.pr,
-                        api_base=args.host or prcfg.api_base or "",
-                        token=watch_token,
-                        expected_head_sha=result.payload.get("head_sha", ""),
-                        hold_labels=tuple(
-                            getattr(prcfg, "hold_labels", ()) or ()
-                        ),
-                        wip_title_prefixes=tuple(
-                            getattr(prcfg, "wip_title_prefixes", ()) or ()
-                        ),
-                    )
+                        expected_head_sha=result.payload.get("head_sha", ""), **gate)
                 except Exception:
                     self_merge_note = None
                 if self_merge_note:
                     result.payload["self_merge_note"] = self_merge_note
+                    watch_fetch.apply(result.payload, actor_flow.flow, self_merge_note,
+                                      lambda head: pr_bypass_note.required_checks_pass(
+                                          watch_provider, args.repo, args.pr, head, **gate))
         if not result.matched:
             # #3486: a timeout still carries the current-state snapshot (verdict
             # / merge state / consent / labels) when a poll succeeded, so a
@@ -758,6 +759,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                 self_merge_note = payload.get("self_merge_note")
                 if self_merge_note:
                     print(f"pr-watch: {self_merge_note}", file=sys.stderr)
+                pr_bypass_note.print_bypass_approval(merge, args.repo, args.pr)
             return 124
         print(_json.dumps(result.payload))
         if not args.json:
@@ -789,6 +791,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             self_merge_note = result.payload.get("self_merge_note")
             if self_merge_note:
                 print(f"pr-watch: {self_merge_note}", file=sys.stderr)
+            pr_bypass_note.print_bypass_approval(merge, args.repo, args.pr)
         return 0
     except ProviderError as exc:
         output.err(f"pr-watch: {exc}")

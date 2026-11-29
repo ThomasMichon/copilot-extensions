@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import json
+import logging
 import os
 import re
+import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -35,7 +40,192 @@ from .execution import (
 from .target import bind_target
 from .plugin_auth import plugin_management_environment, redact_plugin_credentials
 
+from .inventory import _cached_origin_url, _require_unlinked_path
+from .remote_identity import normalize_remote
+
 _GIT_SELECTORS = GIT_REPOSITORY_SELECTORS
+_NATIVE_CACHE_MARKER = ".native-cache-complete.json"
+
+
+class _NativeCommandFailure(RuntimeError):
+    """A native plugin command ran against the cache and failed."""
+
+
+def _shareable(definition: dict[str, Any]) -> bool:
+    """Only default-branch GitHub marketplaces are shared across preparations.
+
+    Pinned (ref/sha), path and non-GitHub origins keep the per-preparation temporary cache,
+    so a persisted cache never serves content that differs from what a declaration pins.
+    """
+    origin = definition.get("source")
+    return (
+        set(definition) == {"source"} and isinstance(origin, dict)
+        and set(origin) == {"source", "repo"} and origin["source"] == "github"
+        and isinstance(origin["repo"], str) and bool(origin["repo"])
+    )
+
+
+def _origin_matches(repo: str, url: str | None) -> bool:
+    expected = normalize_remote(f"https://github.com/{repo}.git")
+    actual = normalize_remote(url or "")
+    return expected is not None and actual is not None and expected.casefold() == actual.casefold()
+
+
+def _remove_tree(path: Path) -> None:
+    def writable(function: Callable[..., Any], failed: str, *_: Any) -> None:
+        # Git object files are read-only on Windows.
+        os.chmod(failed, stat.S_IWRITE)
+        function(failed)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=writable)
+    else:
+        shutil.rmtree(path, onerror=writable)
+
+
+def _native_cache_fault(
+    key_dir: Path, definition: dict[str, Any], environment: Mapping[str, str] | None,
+) -> str | None:
+    """Return why a persisted native cache cannot be reused, or None once its identity verifies."""
+    cache = key_dir / "cache"
+    try:
+        if strict_json(key_dir / _NATIVE_CACHE_MARKER) != {"definition": definition}:
+            return "incomplete-or-foreign-cache"
+        clones = 0
+        for clone in sorted((cache / "marketplaces").iterdir()):
+            if not clone.is_dir():
+                continue
+            _require_unlinked_path(cache, clone)
+            _require_unlinked_path(cache, clone / ".git" / "HEAD")
+            if not _origin_matches(definition["source"]["repo"], _cached_origin_url(clone)):
+                return "origin-mismatch"
+            try:
+                # --git-dir pins the clone's own repository: a clone without one must not
+                # resolve through the enclosing repository's HEAD.
+                _git(
+                    clone, "--git-dir", str(clone / ".git"), "rev-parse", "--verify", "--quiet",
+                    "HEAD^{commit}", environment=environment,
+                )
+            except (subprocess.SubprocessError, OSError, ValueError):
+                return "unresolvable-head"
+            clones += 1
+    except (OSError, ValueError):
+        return "unreadable-cache"
+    return None if clones else "no-clone"
+
+
+class _NativeCaches:
+    """Default-branch GitHub marketplace caches persisted in the repository's common Git directory.
+
+    Other origins keep one temporary cache per preparation, deleted when it ends.
+
+    Every worktree of one repository shares a cache per marketplace origin, so a new
+    worktree refreshes (fetches) an unchanged marketplace instead of re-cloning it. A cache
+    is reused only after its recorded identity, origin and HEAD commit verify; otherwise it
+    is discarded, or bypassed with a temporary cache. Each use holds the cache lock only
+    around the native commands that need it, and every degradation is reported.
+    """
+
+    def __init__(
+        self, stack: contextlib.ExitStack, base: Path, environment: Mapping[str, str] | None,
+        outcomes: list[dict[str, Any]],
+    ) -> None:
+        self._stack = stack
+        self._base = base
+        self._environment = environment
+        self._outcomes = outcomes
+        self._refreshed: set[str] = set()
+        self._temporary: dict[str, Path] = {}
+        self._logger = logging.getLogger("plugin-resolve")
+
+    @staticmethod
+    def _key(definition: dict[str, Any]) -> str:
+        # Short on purpose (Windows path budget); the marker records the full definition,
+        # so a collision is discarded as a foreign cache rather than reused.
+        return hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()[:16]
+
+    def _outcome(self, source: str, status: str, reason: str | None = None) -> None:
+        self._outcomes.append({"source": source, "status": status, **({"reason": reason} if reason else {})})
+        if reason:
+            self._logger.warning("%s native marketplace cache: %s (%s)", source, status, reason)
+
+    def _open(
+        self, held: contextlib.ExitStack, key: str, source: str, definition: dict[str, Any],
+    ) -> tuple[Path, bool]:
+        key_dir = self._base / key
+        _require_unlinked_path(self._base, key_dir, allow_missing=True)
+        held.enter_context(checkout_lock(key_dir))
+        root = key_dir / "cache"
+        _require_unlinked_path(self._base, root, allow_missing=True)
+        verified = False
+        if root.exists() and any(root.iterdir()):
+            fault = _native_cache_fault(key_dir, definition, self._environment)
+            if fault is None:
+                verified = True
+            else:
+                (key_dir / _NATIVE_CACHE_MARKER).unlink(missing_ok=True)
+                _remove_tree(root)
+                self._outcome(source, "native-cache-discarded", fault)
+        root.mkdir(parents=True, exist_ok=True)
+        return root, verified
+
+    @contextlib.contextmanager
+    def session(
+        self, source: str, definition: dict[str, Any],
+    ) -> Iterator[tuple[Path, bool, Callable[[], None]]]:
+        """Yield the cache root, whether it needs a refresh first, and a way to invalidate it.
+
+        Entered only when native commands will run; the lock covers just this use.
+        """
+        key = self._key(definition)
+        key_dir = self._base / key
+        with contextlib.ExitStack() as held:
+            root = self._temporary.get(key)
+            persisted = root is None and _shareable(definition)
+            verified = False
+            if persisted:
+                try:
+                    root, verified = self._open(held, key, source, definition)
+                except (OSError, ValueError) as error:
+                    persisted = False
+                    self._outcome(source, "native-cache-unavailable", f"{type(error).__name__}: {error}")
+            if root is None:
+                # Ineligible origin, or the shared cache is unavailable: the original
+                # per-preparation temporary cache, deleted when the preparation ends.
+                root = self._temporary[key] = Path(self._stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="copilot-venue-cache-"),
+                ))
+            refresh = persisted and verified and key not in self._refreshed
+            if refresh:
+                self._outcome(source, "native-cache-reused")
+
+            def discard() -> None:
+                if persisted:
+                    with contextlib.suppress(OSError):
+                        (key_dir / _NATIVE_CACHE_MARKER).unlink(missing_ok=True)
+                        _remove_tree(key_dir / "cache")
+
+            try:
+                yield root, refresh, discard
+            except (_NativeCommandFailure, subprocess.TimeoutExpired):
+                # A native command ran against this cache and failed: drop it. Credential,
+                # executable and cancellation errors never reach here, so they keep it.
+                discard()
+                raise
+            if not persisted:
+                return
+            if not verified:
+                try:
+                    atomic_json(key_dir / _NATIVE_CACHE_MARKER, {"definition": definition})
+                except OSError as error:
+                    with contextlib.suppress(OSError):
+                        (key_dir / _NATIVE_CACHE_MARKER).unlink(missing_ok=True)
+                    self._outcome(
+                        source, "native-cache-unverified",
+                        f"completion marker not written: {type(error).__name__}: {error}",
+                    )
+                    return
+            self._refreshed.add(key)
 
 
 @contextlib.contextmanager
@@ -79,7 +269,7 @@ def _failure(
         else:
             lines.append(re.sub(r"https?://\S+", "[URL]", line))
     cause = " ".join(lines)[:500] or "no diagnostic was returned"
-    return RuntimeError(f"{operation} failed: {source} (exit {result.returncode}): {cause}")
+    return _NativeCommandFailure(f"{operation} failed: {source} (exit {result.returncode}): {cause}")
 
 
 def _git(repo: Path, *args: str, environment: Mapping[str, str] | None = None) -> str:
@@ -164,6 +354,7 @@ def _install(source: str, definition: dict[str, Any], home: Path, repo: Path,
              runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
              authentication: Callable[[dict[str, Any], Mapping[str, str], Path], dict[str, str]] | None = None,
              cache_root: Path | None = None,
+             native_cache: Callable[[], contextlib.AbstractContextManager[tuple[Path, bool, Callable[[], None]]]] | None = None,
              ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     check_cancelled()
     name, marketplace = identity(source)
@@ -225,7 +416,7 @@ def _install(source: str, definition: dict[str, Any], home: Path, repo: Path,
         settings.setdefault("extraKnownMarketplaces", {})[marketplace] = definition
         check_cancelled()
         atomic_json(settings_path, settings)
-    with _installation_workspace(retain_failed=runner is not None) as neutral:
+    with _installation_workspace(retain_failed=runner is not None) as neutral, contextlib.ExitStack() as native_scope:
         if Path(neutral).resolve().is_relative_to(repo.resolve()):
             raise ValueError("Native installation commands require a neutral cwd outside the target checkout")
         if cache_root is None:
@@ -264,14 +455,28 @@ def _install(source: str, definition: dict[str, Any], home: Path, repo: Path,
                 raise _failure(operation, source, result, environment=env)
             check_cancelled()
 
-        if reusable and _installed_metadata(home, source, required=False) is None:
+        # Credentials and the executable are resolved above, so their failures never touch the
+        # shared cache; it is entered only when a native command is about to run.
+        refresh_cache = False
+        invalidate: Callable[[], None] | None = None
+        if native_cache is not None:
+            cache_root, refresh_cache, invalidate = native_scope.enter_context(native_cache())
+            env = {**env, "COPILOT_CACHE_HOME": str(cache_root)}
+        if refresh_cache or (reusable and _installed_metadata(home, source, required=False) is None):
             command(["plugin", "marketplace", "update", marketplace], "Required marketplace refresh")
         if not reusable:
             command(["plugin", "install", source], "Required plugin installation")
-        metadata, entry = cast(
-            tuple[dict[str, Any], dict[str, Any]],
-            _installed_metadata(home, source, cache_root=cache_root),
-        )
+        try:
+            metadata, entry = cast(
+                tuple[dict[str, Any], dict[str, Any]],
+                _installed_metadata(home, source, cache_root=cache_root),
+            )
+        except ValueError:
+            # The shared cache holds an ambiguous, linked or unreadable catalog although the
+            # native commands succeeded: no later preparation may reuse it.
+            if invalidate is not None:
+                invalidate()
+            raise
     if _settings_document(settings_path).get("extraKnownMarketplaces", {}).get(marketplace) != definition:
         raise ValueError(f"Registered marketplace origin changed during installation: {marketplace}")
     manifest = strict_json(payload / "plugin.json") or strict_json(
@@ -464,18 +669,18 @@ def prepare(
     roots = {}
     enabled = {}
     publications = {}
-    # One native cache per marketplace origin for this preparation: each
-    # fresh cache re-clones the whole marketplace, which dominates install time.
+    # One native cache per marketplace origin, persisted in the repository's common Git
+    # directory: a fresh cache re-clones the whole marketplace, which dominates install
+    # time, so every worktree's preparation reuses (and refreshes) the verified one.
     native_caches = contextlib.ExitStack()
-    shared_caches: dict[str, Path] = {}
-
-    def native_cache(definition: dict[str, Any]) -> Path:
-        key = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
-        if key not in shared_caches:
-            shared_caches[key] = Path(native_caches.enter_context(
-                tempfile.TemporaryDirectory(prefix="copilot-venue-cache-"),
-            ))
-        return shared_caches[key]
+    common_git_dir = Path(_git(repo, "rev-parse", "--git-common-dir", environment=environment))
+    if not common_git_dir.is_absolute():
+        common_git_dir = repo / common_git_dir
+    cache_outcomes: list[dict[str, Any]] = []
+    caches = _NativeCaches(
+        native_caches, common_git_dir.resolve(strict=True) / "copilot-venue-native-cache",
+        environment, cache_outcomes,
+    )
 
     with native_caches:
         for item in selection:
@@ -549,7 +754,7 @@ def prepare(
                         copilot_command,
                         environment=environment, execution_cwd=execution_cwd,
                         check_cancelled=check_cancelled,
-                        cache_root=native_cache(item["marketplace"]),
+                        native_cache=functools.partial(caches.session, source, item["marketplace"]),
                     )
                 payloads[source] = str(payload)
                 enabled[source] = item["enable"]
@@ -585,6 +790,10 @@ def prepare(
         prepared_context=prepared_context,
         omitted_sources=omitted,
     )
+    if prepared_context is not None and cache_outcomes:
+        # Reaches the SSH caller through the compiled context; the engine's diagnostics
+        # frame is replayed by the caller's report_diagnostic, which only knows companions.
+        prepared_context["native_cache"] = cache_outcomes
     for source in sorted(omitted):
         diagnostic = {"source": source, "status": "missing-local-allowed"}
         if diagnostics is not None:
