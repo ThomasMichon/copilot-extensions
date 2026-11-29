@@ -102,7 +102,8 @@ def test_ssh_application_construction(
                 "function Invoke-VersionedSlotClean {}\n"
                 f"function Ensure-Uv {{ {_quote(seed.uv, shell)} }}\n"
                 "function Ensure-UvIndex {}\nfunction Write-Fail { param($Message) throw $Message }\n"
-                "function Write-Ok {}\nfunction Write-Skip {}\n"
+                "function Write-Ok {}\nfunction Write-Skip {}\nfunction Write-Step {}\n"
+                "function Write-Warn { param($Message) [Console]::Error.WriteLine($Message) }\n"
             )
             if scenario == "unprepared":
                 program += f"$env:UV_PYTHON_INSTALL_DIR={_quote(empty_store, shell)}\n"
