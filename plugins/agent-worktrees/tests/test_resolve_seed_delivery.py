@@ -160,6 +160,41 @@ def _tool_preparation_result(monkeypatch: pytest.MonkeyPatch, *, blocked: bool) 
                             tool_roster_blocked=blocked))
 
 
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("no_resume", [False, True])
+def test_json_resume_selects_model_policy_before_building_the_native_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], recovery: bool, no_resume: bool,
+) -> None:
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path)
+    create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory,
+    )
+    builder = m._build_launch_cmd
+    _stub_launch_plumbing(monkeypatch, config)
+    monkeypatch.setattr(m, "_build_launch_cmd", builder)
+    monkeypatch.setattr(sessions, "find_latest_session_id_fast", lambda *a: "history-s1")
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+    }), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert resolve_cli.cmd_resolve(_args(
+        no_mux=True, recovery=recovery, no_resume=no_resume,
+    )) == 0
+    command = json.loads(capfd.readouterr().out)["launch"]["cmd"]
+    native = json.loads(command[command.index("-NativeArgumentsJson") + 1])["args"] \
+        if "-NativeArgumentsJson" in command else command
+    assert ("--model" in native) is no_resume
+    assert ("--reasoning-effort" in native) is no_resume
+    assert ("--resume=history-s1" in native) is not no_resume
+    assert native[native.index("--context") + 1] == "long_context"
+
+
 @pytest.mark.parametrize("surface", ["json", "interactive"])
 @pytest.mark.parametrize("defer", [False, True])
 @pytest.mark.parametrize("blocked", [False, True])
