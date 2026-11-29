@@ -7,6 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [whole Resume and attestation report comparison](journal/2026/11.29-resume-recurrences-and-attestation-errors.md)
+qualifies three originals and all twenty-four automation discussion
+generations before reading all 39 discussions. #10945/#10946 retain their
+distinct later native failures and existing repair owners; #10990 retains
+identity-token retrieval, transparency-log creation500 and fetch404 errors.
+None is fully discharged by earlier bounded repair credit or a different-input
+successor run. All three remain OPEN. Three further research pairs become
+current-retained; the retained 570-identity partition is now 274 pending,
+237 current-retained, 36 retained-prior, eleven retained-new, six spent-open,
+five excluded and one coordination record. Earlier partitions below remain
+historical observations, not competing current totals. There is no new census,
+tracker effect, final verification unit, native execution or source/copy waiver.
+
 The [controlled report-origin and Resume comparison](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
 qualifies the current #7378/#7872 creation-only bot revisions through their
 actual controlled reporting steps and all later member-authored edits.
