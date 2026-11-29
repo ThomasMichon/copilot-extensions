@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import agent_procutil
 import pytest
 
 from agent_machines import managed_python_tool as T
@@ -92,7 +93,9 @@ class FakeUv:
                 check=True, capture_output=True,
             )
             return
-        (slot / "pyvenv.cfg").write_text("home = x\ninclude-system-site-packages = false\n")
+        # A present base interpreter directory: the slot's base must exist for it to be reused or launched.
+        home = Path(sys.executable).resolve().parent
+        (slot / "pyvenv.cfg").write_text(f"home = {home}\ninclude-system-site-packages = false\n")
         scripts = slot / ("Scripts" if WIN else "bin")
         scripts.mkdir()
         (scripts / ("python.exe" if WIN else "python")).write_text("python")
@@ -136,7 +139,7 @@ class Rig:
     def set_version(self, version: str, body: str = "x = 1\n") -> None:
         self._version = version
         (self.src / "pyproject.toml").write_text(
-            f'[project]\nname = "demo-tool"\nversion = "{version}"\n', encoding="utf-8",
+            f'[project]\nname = "demo-tool"\nversion = "{version}"\nrequires-python = ">=3.9"\n', encoding="utf-8",
         )
         (self.src / "demo_tool.py").write_text(body + f"# {version}\n", encoding="utf-8")
 
@@ -177,6 +180,53 @@ class Rig:
 @pytest.fixture
 def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
     return Rig(tmp_path, monkeypatch)
+
+
+#: An interpreter that is not agent-machines' own environment: the base the test venv was made from.
+HOST_PYTHON = str(Path(getattr(sys, "_base_executable", "") or sys.executable).resolve())
+#: Selection settings a caller's shell may carry; the shim must not let them reach the lookup.
+HOSTILE_SELECTION = {"UV_PYTHON": sys.executable, "UV_NO_MANAGED_PYTHON": "1", "VIRTUAL_ENV": sys.prefix}
+
+
+def _fake_uv_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, found: str | None = HOST_PYTHON,
+) -> Path:
+    """Put a ``uv`` first on PATH whose ``python find`` answers ``found`` (or nothing, exit 2).
+
+    It logs every argv and any selection variable that reached it, so a test can show what the
+    shim asked for without depending on which Pythons uv manages on this machine.
+    """
+    where = tmp_path / "fake-uv"
+    where.mkdir(exist_ok=True)
+    log = where / "uv.log"
+    names = sorted(HOSTILE_SELECTION)
+    if WIN:
+        lines = ["@echo off", f'>>"{log}" echo ARGS %*']
+        lines += [f'if defined {name} >>"{log}" echo LEAK {name}' for name in names]
+        lines += [f"echo {found}" if found else "exit /b 2"]
+        (where / "uv.cmd").write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    else:
+        lines = ["#!/bin/sh", f"printf 'ARGS %s\\n' \"$*\" >> '{log}'"]
+        lines += [f"[ -n \"${{{name}+x}}\" ] && printf 'LEAK {name}\\n' >> '{log}'" for name in names]
+        lines += [f"printf '%s\\n' '{found}'" if found else "exit 2"]
+        script = where / "uv"
+        script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(where) + os.pathsep + os.environ.get("PATH", ""))
+    for name, value in HOSTILE_SELECTION.items():
+        monkeypatch.setenv(name, value)
+    return log
+
+
+def _lookups(log: Path) -> list[str]:
+    return log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+
+
+def _assert_prepared_only_lookup(log: Path, request: str) -> None:
+    lines = _lookups(log)
+    assert lines and not [line for line in lines if line.startswith("LEAK")], lines
+    for line in lines:
+        assert line.startswith("ARGS " + " ".join(T.FIND_ARGS)) and request in line, line
 
 
 # --------------------------------------------------------------------------- #
@@ -508,6 +558,7 @@ def test_after_a_switch_an_old_process_keeps_its_slot_and_a_new_start_uses_the_n
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    lookup = _fake_uv_on_path(tmp_path, monkeypatch)
     probe = tmp_path / "probe.py"
     probe.write_text(PROBE)
     assert rig.reconcile().action == "install"
@@ -533,6 +584,8 @@ def test_after_a_switch_an_old_process_keeps_its_slot_and_a_new_start_uses_the_n
         fresh.wait(timeout=30)
     finally:
         _kill_tree(old)
+    _assert_prepared_only_lookup(lookup, ">=3.9")  # each start asked uv for the project's managed Python
+    assert len([line for line in _lookups(lookup) if line.startswith("ARGS")]) == 2
     rig.set_version("0.4.0")
     assert rig.reconcile().action == "update"
     assert "0.1.0" not in rig.slots()  # once the old process exited, cleanup reclaimed it
@@ -549,6 +602,10 @@ def _installed_layout(tmp_path: Path) -> tuple[Path, Path]:
         Path(T.__file__).resolve().parent, site / "agent_machines",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    shutil.copytree(  # a declared runtime dependency, installed beside the package
+        Path(agent_procutil.__file__).resolve().parent, site / "agent_procutil",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     payload = tmp_path / "payload"
     (payload / "scripts").mkdir(parents=True)
     for name in T._REQUIRED_HELPERS:
@@ -557,11 +614,14 @@ def _installed_layout(tmp_path: Path) -> tuple[Path, Path]:
     return site, payload
 
 
-def _run_installed(site: Path, code: str, payload: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_installed(
+    site: Path, code: str, payload: Path | None = None, *, extra: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k != T.PAYLOAD_ROOT_ENV}
     env["PYTHONPATH"] = os.pathsep.join([str(site), *sys.path])  # the installed copy resolves first
     if payload is not None:
         env[T.PAYLOAD_ROOT_ENV] = str(payload)
+    env.update(extra or {})
     return subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300,
     )
@@ -636,14 +696,23 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 '''
 
 
+def _managed_python_dir() -> Path | None:
+    """The uv-managed install directory the test interpreter came from, if it came from one."""
+    base = Path(sys.base_prefix)
+    return base.parent if base.name.startswith(("cpython-", "pypy-")) else None
+
+
 @pytest.mark.skipif(UV is None, reason="uv is not installed")
 def test_a_real_uv_install_works_from_the_installed_layout(tmp_path: Path) -> None:
+    managed = _managed_python_dir()
+    if managed is None:
+        pytest.skip("the test interpreter is not uv-managed, so no managed Python is known to be prepared")
     site, payload = _installed_layout(tmp_path)
     project = tmp_path / "project"
     project.mkdir()
     (project / "pyproject.toml").write_text(
         '[build-system]\nrequires = []\nbuild-backend = "_backend"\nbackend-path = ["."]\n'
-        '[project]\nname = "demo-tool"\nversion = "0.1.0"\n', encoding="utf-8",
+        '[project]\nname = "demo-tool"\nversion = "0.1.0"\nrequires-python = ">=3.9"\n', encoding="utf-8",
     )
     (project / "_backend.py").write_text(BACKEND, encoding="utf-8")
     (project / "demo_tool.py").write_text('def main():\n    print("demo-tool 0.1.0")\n', encoding="utf-8")
@@ -660,13 +729,20 @@ def test_a_real_uv_install_works_from_the_installed_layout(tmp_path: Path) -> No
         "        for _ in range(2)]\n"
         "print(json.dumps([T.__file__, [[o.action, o.detail] for o in outs]]))\n"
     )
-    done = _run_installed(site, code, payload)
+    # A shell that selects agent-machines' own interpreter (and forbids managed Python) must not
+    # change what the install builds on or what a launch runs under.
+    hostile = {**HOSTILE_SELECTION, "UV_PYTHON_INSTALL_DIR": str(managed)}
+    done = _run_installed(site, code, payload, extra=hostile)
     assert done.returncode == 0, done.stderr
     module, outs = json.loads(done.stdout)
     assert Path(module).is_relative_to(site)
     assert [action for action, _ in outs] == ["install", "none"], outs
+    cfg = (root / "versions" / "0.1.0" / "pyvenv.cfg").read_text(encoding="utf-8")
+    home = next(line.split("=", 1)[1].strip() for line in cfg.splitlines() if line.startswith("home"))
+    assert Path(home).resolve().is_relative_to(managed.resolve()), cfg  # the slot's base is uv-managed
+    assert not (root / "launcher" / "base-python").exists()  # and no interpreter was recorded
     shim = bin_dir / ("demo-a.cmd" if WIN else "demo-a")
-    ran = subprocess.run([str(shim)], capture_output=True, text=True, timeout=120)
+    ran = subprocess.run([str(shim)], capture_output=True, text=True, timeout=120, env={**os.environ, **hostile})
     assert ran.returncode == 0 and ran.stdout.strip() == "demo-tool 0.1.0", ran.stderr
     # The build ran in a staged copy: the project is untouched, and the stage went with the candidate.
     assert sorted(p.name for p in project.iterdir()) == ["_backend.py", "demo_tool.py", "pyproject.toml"]
@@ -862,7 +938,7 @@ def test_a_failed_switch_undoes_the_launchers_the_run_created(
     assert rig.current() == first and not rig.shim("demo-b").exists()
 
 
-def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_stable_interpreter(
+def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_managed_interpreter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Rig(tmp_path, monkeypatch, real_venv=True)
@@ -872,10 +948,9 @@ def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_sta
         rig.set_version(version)
         assert rig.reconcile().action in {"install", "update"}
     assert "0.1.0" not in rig.slots()  # collected: neither current nor the rollback generation
-    base = (rig.root / "launcher" / "base-python").read_text().strip()
-    assert Path(base).is_file() and not Path(base).resolve().is_relative_to(rig.root.resolve())
+    assert not (rig.root / "launcher" / "base-python").exists()  # no recorded interpreter to fall back on
     done = subprocess.run(  # what a shim that read "0.1.0" before the collection would run
-        [base, str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), "0.1.0",
+        [HOST_PYTHON, "-I", "-B", str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), "0.1.0",
          "demo-a", str(probe)],
         capture_output=True, text=True, timeout=60,
     )
@@ -888,21 +963,122 @@ def test_the_shim_does_not_need_the_selected_generations_own_interpreter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    lookup = _fake_uv_on_path(tmp_path, monkeypatch)
     probe = tmp_path / "probe.py"
     probe.write_text(PROBE)
     assert rig.reconcile().action == "install"
     (rig.root / "versions" / "0.1.0" / "Scripts" / "python.exe").unlink()  # the slot's python is gone
     done = subprocess.run([str(rig.shim()), str(probe)], capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0, done.stderr  # the stable interpreter still started the launcher
+    assert done.returncode == 0, done.stderr  # the managed interpreter uv found still started the launcher
     assert Path(done.stdout.strip()).name == "0.1.0"
+    _assert_prepared_only_lookup(lookup, ">=3.9")
 
 
-def test_the_shim_reads_the_recorded_interpreter_before_the_generations_own(rig: Rig) -> None:
+# --- the project's uv-managed Python: prepared on install, found (never fetched) on launch ---- #
+def test_construction_asks_uv_for_managed_python_matching_the_project(rig: Rig) -> None:
     assert rig.reconcile().action == "install"
-    assert (rig.root / "launcher" / "base-python").is_file()
-    text = rig.shim().read_text(encoding="utf-8")
-    assert text.index("base-python") < text.index("launcher.py")
-    assert text.index("base-python") < text.rindex("python" + (".exe" if WIN else ""))
+    argv = {step: args for step, _cwd, args in rig.uv.invocations}
+    for step in ("build", "venv"):
+        assert argv[step][argv[step].index("--managed-python") + 1:][:2] == ["--python", ">=3.9"], argv[step]
+    rig.overrides["python"] = "3.11"  # an explicit option narrows the project's own requirement
+    assert rig.reconcile().action == "update"
+    assert [args for step, _cwd, args in rig.uv.invocations if step == "venv"][-1][-3:] == [
+        "--managed-python", "--python", "3.11"]
+
+
+def test_construction_children_do_not_inherit_interpreter_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in HOSTILE_SELECTION.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("UV_PYTHON_PREFERENCE", "only-system")
+    monkeypatch.setenv("AM_UNRELATED", "kept")
+    env = T._child_env()
+    assert not {*HOSTILE_SELECTION, "UV_PYTHON_PREFERENCE"} & {key.upper() for key in env}
+    assert env["AM_UNRELATED"] == "kept"
+
+
+def test_a_project_without_a_python_request_or_with_an_unsafe_one_is_an_error(rig: Rig) -> None:
+    (rig.src / "pyproject.toml").write_text('[project]\nname = "demo-tool"\nversion = "0.1.0"\n')
+    out = rig.reconcile()
+    assert out.action == "error" and "requires-python" in out.detail and rig.uv.calls == []
+    rig.overrides["python"] = '3.11" & calc'
+    out = rig.reconcile()
+    assert out.action == "error" and "interpreter request" in out.detail and rig.uv.calls == []
+    rig.overrides["python"] = "3.11"
+    assert rig.reconcile().action == "install"
+
+
+def test_both_shim_forms_find_the_projects_managed_python_and_record_no_interpreter(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert rig.reconcile().action == "install"
+    assert not (rig.root / "launcher" / "base-python").exists()
+    spec = T.ToolSpec(name="demo-tool", source=rig.src, entry_points=ENTRIES, root=rig.root.resolve(),
+                      bin_dir=rig.bin, python=">=3.9")
+    for windows in (True, False):
+        monkeypatch.setattr(T, "_windows", lambda windows=windows: windows)
+        text = T._shim_text(spec, "demo-a")
+        assert " ".join(T.FIND_ARGS) in text and ">=3.9" in text and "-I -B" in text
+        assert "agent-machines restore" in text and str(T.EXIT_UNAVAILABLE) in text
+        for name in agent_procutil.managed_python._SELECTION_ENV:  # cleared for the lookup only
+            assert (f'set "{name}="' if windows else name) in text
+        for recorded in ("base-python", sys.executable, HOST_PYTHON, "python.exe"):
+            assert recorded not in text
+        assert text.index("python find") < text.index("launcher.py")
+
+
+def test_without_the_prepared_python_a_launch_fails_with_an_action_and_downloads_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    marker = tmp_path / "ran"
+    probe = tmp_path / "probe.py"
+    probe.write_text(f"open({str(marker)!r}, 'w').close()\n")
+    assert rig.reconcile().action == "install"
+    lookup = _fake_uv_on_path(tmp_path, monkeypatch, found=None)  # uv knows no matching managed Python
+    done = subprocess.run([str(rig.shim()), str(probe)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == T.EXIT_UNAVAILABLE, (done.stdout, done.stderr)
+    assert "agent-machines restore" in done.stderr and ">=3.9" in done.stderr
+    assert "never downloads" in done.stderr and not marker.exists()  # nothing of the tool started
+    _assert_prepared_only_lookup(lookup, ">=3.9")  # one prepared-only lookup (--no-python-downloads --offline)
+
+
+@pytest.mark.skipif(UV is None, reason="uv is not installed")
+def test_a_real_uv_launch_without_a_matching_managed_python_does_not_download_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    rig.overrides["python"] = ">=3.99"  # no such Python is prepared (or released)
+    assert rig.reconcile().action == "install"
+    store = tmp_path / "managed-pythons"
+    store.mkdir()
+    env = {**os.environ, **HOSTILE_SELECTION, "UV_PYTHON_INSTALL_DIR": str(store)}
+    env["UV_PYTHON"] = HOST_PYTHON  # a system interpreter offered by the caller is not substituted
+    done = subprocess.run([str(rig.shim())], capture_output=True, text=True, timeout=120, env=env)
+    assert done.returncode == T.EXIT_UNAVAILABLE, (done.stdout, done.stderr)
+    assert "agent-machines restore" in done.stderr
+    assert not any(store.iterdir())  # nothing was downloaded
+
+
+def test_a_launch_whose_slot_lost_its_managed_base_fails_with_an_action(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    slot = rig.root / "versions" / "0.1.0"
+    (slot / "pyvenv.cfg").write_text(f"home = {rig.tmp / 'gone'}\n", encoding="utf-8")
+    done = subprocess.run(
+        [HOST_PYTHON, "-I", "-B", str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), "0.1.0",
+         "demo-a"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == T.EXIT_UNAVAILABLE and "agent-machines restore" in done.stderr, done.stderr
+    assert "never downloads" in done.stderr
+
+
+def test_a_slot_whose_managed_base_is_gone_is_rebuilt_not_reused(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    (rig.root / "versions" / "0.1.0" / "pyvenv.cfg").write_text(f"home = {rig.tmp / 'gone'}\n")
+    out = rig.reconcile()
+    assert out.action == "repair", out.detail
+    assert (rig.current() or "").startswith("0.1.0+repair.") and rig.uv.calls[-4:] == ["build", "venv", "pip", "verify"]
+    assert rig.reconcile().action == "none"
 
 
 # --- unsupported input is an explicit error, never an exception ------------------------------- #
@@ -1004,7 +1180,9 @@ def _run_generated_binstub(tmp_path: Path, home: Path, site: Path, binstub: Path
         "import os\n__path__.append(os.environ['REAL_PACKAGE'])\n", encoding="utf-8")
     (stub / "__main__.py").write_text(STUB_MAIN, encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if k != T.PAYLOAD_ROOT_ENV}
-    env.update(USERPROFILE=str(home), HOME=str(home), PYTHONPATH=str(stub.parent),
+    # The stub's directory comes first (its agent_machines wins); the installed site supplies the
+    # declared runtime dependencies such as agent_procutil.
+    env.update(USERPROFILE=str(home), HOME=str(home), PYTHONPATH=os.pathsep.join([str(stub.parent), str(site)]),
                REAL_PACKAGE=str(site / "agent_machines"))
     done = subprocess.run([str(binstub)], env=env, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr

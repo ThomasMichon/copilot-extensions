@@ -41,6 +41,21 @@ process and cleanup never removes a slot a launcher (or any live process) still
 uses. After a switch, idle generations other than the current one and the one
 just replaced (kept for rollback) are removed.
 
+The interpreter is project-owned and uv-managed only (the install contract's
+*project-owned managed Python*). The request is the declaration's ``python``
+option, else the project's ``[project] requires-python``; without either the
+reconcile fails rather than let uv pick a default. Construction passes
+``--managed-python --python <request>`` to ``uv build`` and ``uv venv`` with the
+interpreter-selection environment removed (``agent_procutil.managed_python``'s
+list), so neither a system Python nor ``UV_PYTHON``/``VIRTUAL_ENV`` can be chosen.
+Launchers record no interpreter: each start asks ``uv python find --system
+--no-project --managed-python --no-python-downloads --offline --no-config`` for
+the same request under the same cleared environment, so a launch never downloads
+Python, never borrows agent-machines' own interpreter and never falls back to
+another one. When the prepared interpreter (or the slot's managed base) is
+missing, the launch exits 69 with a message that names ``agent-machines
+restore``, and the next reconcile rebuilds a slot whose managed base is gone.
+
 The runtime helpers (``versioned_runtime`` and friends, ``installer_engine_process``)
 come from the payload's ``scripts`` directory: ``AGENT_MACHINES_PAYLOAD_ROOT`` (set by
 the plugin's own launchers), else the install record the PATH binstub uses to find its
@@ -70,10 +85,14 @@ import sys
 import tempfile
 import uuid
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
+
+# The prepared-only UV boundary's interpreter-selection variables (reused, not restated): cleared
+# for every construction child and for the launchers' managed-interpreter lookup.
+from agent_procutil.managed_python import _SELECTION_ENV
 
 from .managed_python_tool_assets import LAUNCHER_PY, VERIFY
 
@@ -97,6 +116,20 @@ _REJECTED = ("version", "minimum_version", "blocked_versions", "pin", "unpin", "
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SLOT_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+#: An interpreter request (a version, specifier list or uv request key) that the launchers can
+#: embed literally in cmd and sh: no quoting, expansion or command characters.
+_REQUEST = re.compile(r"[A-Za-z0-9.,<>=!~*+_][A-Za-z0-9.,<>=!~*+_ -]*")
+
+#: The prepared-only lookup each launch runs (``agent_procutil.managed_python.resolve_runtime_python``
+#: and ``runtime_application_binstubs.slot_binstubs`` flags): never a download, a project, a config
+#: file, the network or a virtual environment.
+FIND_ARGS = (
+    "python", "find", "--system", "--no-project", "--managed-python", "--no-python-downloads",
+    "--offline", "--no-config",
+)
+#: Launch exit codes: no prepared interpreter, no active version (pin failures exit 75).
+EXIT_UNAVAILABLE = 69
+EXIT_NO_VERSION = 70
 
 LOCK_NAME = "install"
 LOCK_KIND = "reconcile"
@@ -339,6 +372,16 @@ def _output(stdout: str | bytes | None, stderr: str | bytes | None) -> str:
     return f"--- stdout ---\n{text(stdout).rstrip()}\n--- stderr ---\n{text(stderr).rstrip()}"
 
 
+def _child_env() -> dict[str, str]:
+    """The environment of every construction child: interpreter selection removed.
+
+    The same variables the prepared-only UV boundary strips, so ``--managed-python --python
+    <request>`` is the only selection input (operator settings such as ``UV_PYTHON_INSTALL_DIR``
+    stay).
+    """
+    return {key: value for key, value in os.environ.items() if key.upper() not in _SELECTION_ENV}
+
+
 def _run_child(
     argv: list[str], *, cwd: Path, timeout: float, custody: Custody,
 ) -> subprocess.CompletedProcess[str]:
@@ -351,7 +394,7 @@ def _run_child(
     command = subprocess.list2cmdline(argv)
     try:
         return cast(subprocess.CompletedProcess[str], owned.run_owned(
-            argv, cwd=cwd, env=dict(os.environ), timeout=timeout, procutil=_procutil(),
+            argv, cwd=cwd, env=_child_env(), timeout=timeout, procutil=_procutil(),
             construction_fd=custody.descriptor, runtime_root=custody.root,
             runtime_version=custody.generation, runtime_path=Path(cast(str, custody.runtime.__file__)),
         ))
@@ -413,8 +456,8 @@ def _spec(desired: dict[str, Any], home: Path, scripts: Path | None = None) -> T
     )
 
 
-def _project(source: Path) -> tuple[str, str]:
-    """The project's distribution name and slot version (static ``[project]`` metadata only)."""
+def _project(source: Path) -> tuple[str, str, str | None]:
+    """The project's distribution name, slot version and ``requires-python`` (static metadata only)."""
     path = source / "pyproject.toml"
     try:
         tomllib = importlib.import_module("tomllib")  # stdlib from 3.11; lazy so importing this module never needs it
@@ -429,7 +472,29 @@ def _project(source: Path) -> tuple[str, str]:
         raise ToolError(f"{path} must declare a static [project] name and version")
     if not _SLOT_VERSION.fullmatch(version) or version.endswith(".") or version.lower() == "dev":
         raise ToolError(f"{path}: version {version!r} cannot name a runtime slot")
-    return name, version
+    requires = project.get("requires-python")
+    if "requires-python" in (project.get("dynamic") or []) or not (requires is None or isinstance(requires, str)):
+        raise ToolError(f"{path}: requires-python must be a static string")
+    return name, version, (requires.strip() or None) if requires else None
+
+
+def _request(spec: ToolSpec, requires: str | None, project: Path) -> str:
+    """The project-owned interpreter request: the declared ``python`` option, else ``requires-python``.
+
+    There is no default, so uv never picks an interpreter on its own, and the request is embedded
+    literally in the launchers, so it may hold only version/specifier characters.
+    """
+    request = (spec.python or requires or "").strip()
+    if not request:
+        raise ToolError(
+            f"{project / 'pyproject.toml'} declares no requires-python and the declaration has no "
+            "python option; declare one (the tool's uv-managed Python is never selected implicitly)"
+        )
+    if not _REQUEST.fullmatch(request):
+        raise ToolError(
+            f"interpreter request {request!r} may contain only letters, digits, spaces and . , < > = ! ~ * + _ -"
+        )
+    return request
 
 
 def _source_files(source: Path) -> list[Path]:
@@ -460,8 +525,9 @@ def _fingerprint(runtime: ModuleType, source: Path) -> str:
 def _identity(fingerprint: str, spec: ToolSpec) -> str:
     """What a generation must match to be reused: the source *and* the declaration it was built for.
 
-    The interpreter request and the entry-point list are not part of the source files, but a slot
-    built for another interpreter or another set of commands is a different tool.
+    The interpreter request (``spec.python`` is the effective request, see ``_request``) and the
+    entry-point list are not part of the source files, but a slot built for another interpreter or
+    another set of commands is a different tool.
     """
     record = {"source": fingerprint, "python": spec.python, "entry_points": sorted(spec.entry_points)}
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
@@ -494,34 +560,59 @@ def _marker(spec: ToolSpec, entry: str) -> str:
     return f"{OWNER_PREFIX}: id={spec.name} root={spec.root} entry={entry}"
 
 
+def _unavailable_message(spec: ToolSpec) -> str:
+    return (
+        f"agent-machines: {spec.name} needs uv on PATH and a uv-managed Python matching "
+        f"'{spec.python}', which is not prepared on this machine; a launch never downloads or "
+        "substitutes Python. Run agent-machines restore to prepare it."
+    )
+
+
 def _shim_text(spec: ToolSpec, entry: str) -> str:
+    """The launcher for one entry point: resolve, find the prepared interpreter, pin, run.
+
+    No interpreter is recorded. Every start asks uv for the project's managed request with
+    downloads, the network, config files and the selection environment off (the variables are
+    cleared only for that lookup, never for the tool), then runs the stdlib launcher under it,
+    which pins the generation before anything of the tool starts.
+    """
     root = str(spec.root)
+    request = cast(str, spec.python)
     if _windows():
+        clear = "".join(f'set "{name}="\r\n' for name in sorted(_SELECTION_ENV))
+        message = _unavailable_message(spec).replace("^", "^^").replace("<", "^<").replace(">", "^>")
         return (
             "@echo off\r\n"
             f"rem {_marker(spec, entry)}\r\n"
-            "setlocal\r\n"
+            "setlocal EnableExtensions DisableDelayedExpansion\r\n"
+            'set "AM_V="\r\n'
             f'set /p AM_V=<"{root}\\current-version"\r\n'
-            f'if not defined AM_V (echo agent-machines: no active version of {spec.name} 1>&2 & exit /b 70)\r\n'
-            # The launcher runs under the stable interpreter recorded beside it, so a generation
-            # removed after the line above cannot take its own interpreter away; the generation's
-            # python is only the fallback. The launcher re-resolves before anything of the tool starts.
+            f"if not defined AM_V (echo agent-machines: no active version of {spec.name} 1>&2 & "
+            f"exit /b {EXIT_NO_VERSION})\r\n"
             'set "AM_PY="\r\n'
-            f'if exist "{root}\\launcher\\base-python" set /p AM_PY=<"{root}\\launcher\\base-python"\r\n'
-            'if defined AM_PY if not exist "%AM_PY%" set "AM_PY="\r\n'
-            f'if not defined AM_PY set "AM_PY={root}\\versions\\%AM_V%\\Scripts\\python.exe"\r\n'
-            f'"%AM_PY%" "{root}\\launcher\\launcher.py" "{root}" "%AM_V%" "{entry}" %*\r\n'
+            "setlocal\r\n"
+            f"{clear}"
+            f'for /f "usebackq delims=" %%P in (`uv {" ".join(FIND_ARGS)} "{request}" 2^>nul`) do '
+            'if not defined AM_PY set "AM_PY=%%P"\r\n'
+            'endlocal & set "AM_PY=%AM_PY%"\r\n'
+            "if defined AM_PY goto am_run\r\n"
+            f"echo {message} 1>&2\r\n"
+            f"exit /b {EXIT_UNAVAILABLE}\r\n"
+            ":am_run\r\n"
+            f'"%AM_PY%" -I -B "{root}\\launcher\\launcher.py" "{root}" "%AM_V%" "{entry}" %*\r\n'
             "exit /b %ERRORLEVEL%\r\n"
         )
     quoted = shlex.quote(root)
+    clear = " ".join(sorted(_SELECTION_ENV))
     return (
         "#!/bin/sh\n"
         f"# {_marker(spec, entry)}\n"
         f'v=$(head -n 1 {quoted}/current-version 2>/dev/null) || v=""\n'
-        f'[ -n "$v" ] || {{ echo "agent-machines: no active version of {spec.name}" >&2; exit 70; }}\n'
-        f'py=$(head -n 1 {quoted}/launcher/base-python 2>/dev/null) || py=""\n'
-        f'{{ [ -n "$py" ] && [ -x "$py" ]; }} || py={quoted}/versions/"$v"/bin/python\n'
-        f'exec "$py" {quoted}/launcher/launcher.py {quoted} "$v" {shlex.quote(entry)} "$@"\n'
+        f'[ -n "$v" ] || {{ echo "agent-machines: no active version of {spec.name}" >&2; exit {EXIT_NO_VERSION}; }}\n'
+        f"py=$( (unset {clear}; uv {' '.join(FIND_ARGS)} {shlex.quote(request)}) 2>/dev/null "
+        '| head -n 1) || py=""\n'
+        f'[ -n "$py" ] || {{ echo {shlex.quote(_unavailable_message(spec))} >&2; exit {EXIT_UNAVAILABLE}; }}\n'
+        f'exec "$py" -I -B {quoted}/launcher/launcher.py {quoted} "$v" {shlex.quote(entry)} "$@"\n'
     )
 
 
@@ -546,11 +637,11 @@ def _shim_state(spec: ToolSpec, entry: str) -> tuple[str, Path]:
 
 
 def _assets(spec: ToolSpec) -> dict[Path, bytes]:
+    """The launcher directory: the stdlib launcher and its runtime helpers (no interpreter record)."""
     scripts = spec.scripts or _scripts_dir()
     directory = spec.root / "launcher"
     assets = {directory / name: (scripts / name).read_bytes() for name in RUNTIME_FILES}
     assets[directory / "launcher.py"] = LAUNCHER_PY.encode("utf-8")
-    assets[directory / "base-python"] = (str(getattr(sys, "_base_executable", None) or sys.executable) + "\n").encode()
     return assets
 
 
@@ -721,6 +812,23 @@ def _claim_owner(spec: ToolSpec) -> None:
 # --------------------------------------------------------------------------- #
 # Plan and apply
 # --------------------------------------------------------------------------- #
+def _base_present(runtime: ModuleType, spec: ToolSpec, generation: str) -> bool:
+    """Whether the generation's managed base interpreter (``pyvenv.cfg`` ``home``) still exists.
+
+    A slot whose uv-managed Python was uninstalled cannot run; it is rebuilt rather than selected.
+    A slot without a readable ``home`` is not judged here (its verification decides).
+    """
+    try:
+        lines = (runtime.version_dir(spec.root, generation) / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError, ValueError):
+        return True
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator and key.strip().lower() == "home" and value.strip():
+            return Path(value.strip()).is_dir()
+    return True
+
+
 def _plan(runtime: ModuleType, spec: ToolSpec, payload_hash: str) -> Plan:
     states = [_shim_state(spec, entry) for entry in spec.entry_points]
     for state, path in states:
@@ -734,6 +842,8 @@ def _plan(runtime: ModuleType, spec: ToolSpec, payload_hash: str) -> Plan:
         selected = current is not None and runtime.is_complete(spec.root, current, expect_hash=payload_hash)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ToolError(f"cannot read the active version under {spec.root}: {exc}") from exc
+    if selected and not _base_present(runtime, spec, cast(str, current)):
+        return Plan("repair", current)  # reuse fails verification, so a new generation is built
     launchers = all(state == "current" for state, _ in states) and _assets_current(spec)
     if selected and launchers:
         return Plan("none", current)
@@ -753,7 +863,8 @@ def reconcile(
         scripts = _scripts_dir(home)
         spec = _spec(desired, home, scripts)
         _check_owner(spec)  # a foreign root is refused before anything else, also for a dry run
-        dist, version = _project(spec.source)
+        dist, version, requires = _project(spec.source)
+        spec = replace(spec, python=_request(spec, requires, spec.source))  # the effective request
         runtime = _load_runtime(scripts)
         payload_hash = _identity(_fingerprint(runtime, spec.source), spec)
         plan = _plan(runtime, spec, payload_hash)
@@ -762,8 +873,9 @@ def reconcile(
         if dry_run:
             return Outcome(
                 plan.action, True,
-                f"would {plan.action} {spec.name} {version} into {spec.root}: build a wheel, install it "
-                f"into a new generation, verify, then switch current-version",
+                f"would {plan.action} {spec.name} {version} into {spec.root}: build a wheel with a "
+                f"uv-managed Python matching '{spec.python}', install it into a new generation, "
+                "verify, then switch current-version",
             )
         uv = shutil.which("uv")
         if not uv:
@@ -796,7 +908,7 @@ def _repair_generation(version: str) -> str:
 
 def _generation(runtime: ModuleType, spec: ToolSpec, version: str, payload_hash: str) -> tuple[str, bool]:
     decision = runtime.check_admission(spec.root, version, payload_hash=payload_hash)
-    if decision == runtime.ADMIT_REUSE:
+    if decision == runtime.ADMIT_REUSE and _base_present(runtime, spec, version):
         return version, True
     if decision == runtime.ADMIT_CONSTRUCT and not runtime.version_dir(spec.root, version).exists():
         return version, False
@@ -903,7 +1015,7 @@ def _check_staged(
 
     Otherwise the completion record would describe content the slot does not hold.
     """
-    if _project(source) != (dist, version) or _identity(_fingerprint(runtime, source), spec) != payload_hash:
+    if _project(source)[:2] != (dist, version) or _identity(_fingerprint(runtime, source), spec) != payload_hash:
         raise ToolError(
             f"the source of {spec.name} changed while this reconcile was running; nothing was built or "
             "published (rerun restore)"
@@ -930,14 +1042,16 @@ def _construct(
             raise
         raise ToolError(f"cannot stage {spec.source} for the build: {exc}") from exc
     try:
-        _child([uv, "build", "--wheel", "--out-dir", str(wheel_dir), str(source)],
-               cwd=source, custody=custody)
+        request = cast(str, spec.python)
+        _child([uv, "build", "--wheel", "--managed-python", "--python", request,
+                "--out-dir", str(wheel_dir), str(source)], cwd=source, custody=custody)
         wheels = sorted(wheel_dir.glob("*.whl"))
         if len(wheels) != 1:
             raise ToolError(f"`uv build --wheel` left {len(wheels)} wheels in {wheel_dir}; expected 1")
         wheel_version = wheels[0].name.split("-")[1]
-        venv = [uv, "venv", str(slot)] + (["--python", spec.python] if spec.python else [])
-        _child(venv, cwd=source, custody=custody)
+        # The installer-engine's construction form (``uv venv <dir> --managed-python --python``):
+        # the slot's base is a uv-managed interpreter for the project's request, never a default.
+        _child([uv, "venv", str(slot), "--managed-python", "--python", request], cwd=source, custody=custody)
         _child([uv, "pip", "install", "--python", str(python), str(wheels[0])],
                cwd=source, custody=custody)
         _verify_installed(spec, dist, wheel_version, slot, custody)

@@ -270,7 +270,7 @@ Converge a package-manager package. Identity is `(manager, id)`, so the same
 | `entry_points` | `versioned-python-tool` | Explicit list of console-script names to publish as launchers. |
 | `install_root` | no | `versioned-python-tool`: where slots live (default `~/.agent-machines/tools/<id>`). |
 | `bin_dir` | no | `versioned-python-tool`: the shared launcher directory (default `$UV_TOOL_BIN_DIR`, `$XDG_BIN_HOME`, else `~/.local/bin`). |
-| `python` | no | `versioned-python-tool`: interpreter request passed to `uv venv --python`. |
+| `python` | no | `versioned-python-tool`: the uv-managed interpreter request (version or specifier). Defaults to the project's `[project] requires-python`; one of the two is required. |
 | `pin` | no | Hold at `version` where supported. With a schema-5 compatibility declaration, explicit `false` removes a WinGet pin; omission preserves pin metadata. |
 | `process_guard.names` | no | Exact process image names that defer replacement/removal while running. Windows process probing is supported now; an unavailable/unsupported probe defers safely. |
 | `platforms` | no | Restrict to a subset of `windows` / `linux` / `wsl`. |
@@ -400,15 +400,32 @@ family, and children run through `installer_engine_process.run_owned`.
   stage once none of the construction, retention and publication leases is held, the
   same test slot cleanup applies. A process still running from the candidate after install also blocks
   publication.
+- **Project-owned managed Python.** The tool's interpreter is the project's, not
+  agent-machines': the request is the declaration's `python` option, else the
+  project's `requires-python` (a project with neither is an `error`; uv never picks
+  a default). The build and the generation's environment are created with
+  `--managed-python --python <request>`, and the build children run with the
+  interpreter-selection variables (`UV_PYTHON`, `UV_NO_MANAGED_PYTHON`,
+  `VIRTUAL_ENV`, ...) removed, so a shell or the agent-machines runtime cannot
+  steer them to a system interpreter. This is the same boundary as the
+  [project-owned managed Python](../../../docs/install-contract.md#project-owned-managed-python)
+  contract: install prepares, a launch only finds. A generation whose recorded
+  base interpreter is gone is rebuilt (`<version>+repair.<id>`), never reused.
 - **Running tools keep their slot.** A launcher resolves the selected generation
   once per start and holds a shared lease on it while the tool runs, so a switch
-  never changes a running process and a new start uses the new generation. The
-  shim starts the launcher under a stable interpreter recorded beside it
-  (`launcher/base-python`, the generation's own python only as a fallback), so a
-  generation removed after the shim read `current-version` cannot take its own
-  interpreter away; if it was removed before the lease could be taken, the
-  launcher resolves `current-version` again and pins that. This happens before any
-  part of the tool has started, so a tool is never run twice.
+  never changes a running process and a new start uses the new generation. No
+  interpreter is recorded: every start asks `uv` on `PATH` for an already prepared
+  managed Python matching the request (`uv python find --system --no-project
+  --managed-python --no-python-downloads --offline --no-config`, with the selection
+  variables cleared for that lookup only) and runs the stdlib launcher under it
+  (`-I -B`). Both shim forms (`.cmd` and POSIX `sh`) do this. A launch never
+  downloads or substitutes an interpreter: if none is prepared, or the generation's
+  base interpreter is missing, the shim or launcher exits 69 with a message to run
+  `agent-machines restore`, before anything of the tool starts. A generation removed
+  after the shim read `current-version` cannot take the launcher's interpreter away;
+  if it was removed before the lease could be taken, the launcher resolves
+  `current-version` again and pins that. This happens before any part of the tool
+  has started, so a tool is never run twice.
 - **Cleanup.** After a switch, idle generations are removed, except the current
   one, the generation just replaced (kept for rollback) and any generation with
   a live lease or process. A kept generation is reclaimed by a later update once
@@ -425,7 +442,7 @@ family, and children run through `installer_engine_process.run_owned`.
 - **No-op and dry-run.** A current install takes no lock and writes nothing.
   `--dry-run` reads state without taking a lease and writes nothing.
 
-Constraints: the manager needs `uv` on `PATH` and the plugin payload's `scripts/`
+Constraints: the manager needs `uv` on `PATH` (at install and at every launch) and the plugin payload's `scripts/`
 helpers. It finds them through `AGENT_MACHINES_PAYLOAD_ROOT` (which the plugin's own
 launchers export for the payload they run from), else through the install record
 the PATH binstub itself uses to find its payload (`~/.agent-machines/payload-dir`,

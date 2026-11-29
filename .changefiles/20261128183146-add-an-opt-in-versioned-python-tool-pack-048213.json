@@ -1,5 +1,5 @@
 {
-  "comment": "Add an opt-in versioned-python-tool package manager that installs a local Python project into immutable generations under a kernel lease, switches only after a verified build, and cleans up idle generations without disturbing running processes.",
+  "comment": "Add an opt-in versioned-python-tool package manager that installs a local Python project into immutable generations under a kernel lease, switches only after a verified build, and cleans up idle generations without disturbing running processes. The tool runs on the project's own uv-managed Python (the python option, else requires-python): install builds with --managed-python and a cleared selection environment, and every launch only finds a prepared interpreter through a prepared-only, offline uv lookup, failing with an actionable message instead of downloading or falling back to the installer's interpreter. Contract impact: none for existing managers; the new path composes the project-owned managed-Python boundary.",
   "changes": [
     {
       "plugin": "agent-machines",

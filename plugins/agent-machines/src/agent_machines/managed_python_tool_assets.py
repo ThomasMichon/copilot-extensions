@@ -11,7 +11,8 @@ Usage: launcher.py <root> <version> <entry> [args...]
 
 The shim resolved <version> once; this process pins that generation with a
 shared retention lease for as long as the tool runs, then runs its entry point.
-It runs under a stable interpreter (launcher/base-python) and never under the
+It runs under the uv-managed interpreter the shim found for the tool's own
+request (prepared-only: no download, no fallback) and never under the
 generation it is about to pin, so a generation removed after the shim read the
 selector cannot stop it from re-resolving the current one.
 """
@@ -20,6 +21,19 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+
+def _base_home(slot):
+    """The slot's base interpreter directory (pyvenv.cfg ``home``), or None when unrecorded."""
+    try:
+        lines = (slot / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for line in lines:
+        key, separator, value = line.partition("=")
+        if separator and key.strip().lower() == "home" and value.strip():
+            return Path(value.strip())
+    return None
 
 
 def main() -> int:
@@ -50,6 +64,15 @@ def main() -> int:
             print(f"agent-machines: cannot pin {version} of {entry}: {exc}", file=sys.stderr)
             return 75
     try:
+        home = _base_home(slot)
+        if home is not None and not home.is_dir():
+            print(
+                f"agent-machines: the prepared environment of {entry} ({version}) is missing its "
+                f"uv-managed Python {home}; a launch never downloads or substitutes Python. "
+                "Run agent-machines restore to rebuild it.",
+                file=sys.stderr,
+            )
+            return 69
         windows = os.name == "nt"
         exe = slot / ("Scripts" if windows else "bin") / (entry + (".exe" if windows else ""))
         return subprocess.call([str(exe), *args])
