@@ -391,6 +391,18 @@ the existing file is one byte below its size cap; detailed qualification stays
 in the provider-owned contract. Required hosted CI and a new passing review
 remain delivery gates.
 
+PR #14968 merged as `a85380e6122ff276e91658b7d7d154accff0fe18` after
+the current-head review resolved the high-severity continuation finding and
+left no Medium/High findings. The remaining Low performance-assessment
+finding was addressed in the PR description without a new source push.
+Required CI passed again after that metadata change. The managed merge
+used only the repository-authorized additional-CODEOWNER exception;
+all 15 authored file blobs match the squash merge and guarded source
+reconciliation retained its recovery ref. The eight remaining Plan/Validation
+items stay open, including separate consumer provenance and native/scale
+acceptance. The next consumer step can adopt the exact merged hint bridge;
+no provider or service was activated by this source delivery.
+
 ### 2026-11-28 - Implemented external provider hint bridge
 
 The shared connector now negotiates exact v1 hint intent and independently
