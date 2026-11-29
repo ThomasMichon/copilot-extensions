@@ -56,11 +56,12 @@ registration names a member repository. Explicitly conflicting owners remain
 separate. Missing liveness, hosting and transport evidence remains unknown.
 
 On a cold cache, passive workspace reads can retain compatible row identities
-from a stale or incomplete source. They do not replace a previously good
-snapshot, renew its observation window or make discovery complete. Until a
-good snapshot exists, later nonempty degraded reads can update the retained
-identities. An exact
-cached `last_session_id` can join a native registration with missing project
+from a stale or incomplete source. This includes exposed project sources and
+inventory-only sources, with or without classification. They do not replace
+a previously good snapshot, renew its observation window or make discovery
+complete. Until a good snapshot exists, later nonempty degraded reads can
+update the retained identities. Explicit current-refresh requests still reject
+degraded responses. An exact cached `last_session_id` can join a native registration with missing project
 or machine metadata; conflicting scope remains separate. Live registration
 proves its own liveness. Stale workspace hints do not prove current liveness,
 control or permission to resume.

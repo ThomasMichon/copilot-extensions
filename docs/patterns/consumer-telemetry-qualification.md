@@ -4,7 +4,7 @@ This source-only packet closes the bounded qualification part of #13545.
 It measures the existing implementation of the
 [v1 contract](consumer-telemetry-command.md), under the existing
 [Portable Telemetry](../../visions/telemetry/README.md) intent. It does not
-change admission, schemas, deadlines or selection. The pressure regression also
+change admission, schemas, production deadlines or selection. The pressure regression also
 requires the existing writer to retry Windows CRT `ENOSPC` on its nonblocking
 pipe within the original write deadline. Other platforms still propagate that
 error. Native positive readback and deterministic deadline controls cover this
@@ -26,6 +26,12 @@ against its exact checkout on Windows and Linux and retains JUnit artifacts.
 The unrelated handoff cases that the Dispatch expression deselects are not
 qualified by this packet. No installed service, plugin update, external
 collector, credentials or network sink is a fixture.
+
+Dispatch's 49-operation HTTP fixture and startup-failure cleanup control each
+have a 60-second test allowance, including application construction and
+lifespan setup. The enclosing packet still has its 120-second command cap and
+600-second plugin cap. This fixture allowance is not a production latency
+budget or an overhead service-level objective.
 
 ## Measurement boundaries
 
@@ -58,6 +64,9 @@ sessions, and Dispatch creates distinct queued tasks. The property retains all
 HTTP, database, assertion and timer costs. They do not measure terminating a live agent or an installed
 daemon. Independent legacy/disabled/reading/slow/nonreading/failing cases
 preserve the same ordinary operation results.
+Dispatch also reports `fixture_preparation_wall_ns`, split into preparation
+before the application, application construction and lifespan startup. These
+phases stay outside the 49 HTTP samples; no synthetic baseline is subtracted.
 The Bridge reading fixture waits, after producer timing, for a finite
 receiver-written witness that all 98 records completed fsync. This settlement
 has a five-second fixture bound and is reported as

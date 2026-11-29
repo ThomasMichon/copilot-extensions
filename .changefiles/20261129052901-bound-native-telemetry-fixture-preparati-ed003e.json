@@ -1,0 +1,9 @@
+{
+  "comment": "Bound native telemetry fixture preparation separately from HTTP measurements and use scoped test allowances.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "dev"
+    }
+  ]
+}
