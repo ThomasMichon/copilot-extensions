@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import ModuleType
@@ -17,13 +18,24 @@ if TYPE_CHECKING:
 
 PROVIDER_SOURCE_CONTRACT = "external-provider-source-v1"
 _runtime_lookup_cleanup: OwnedCleanupError | None = None
+_runtime_admission_lock = threading.Lock()
 
 
 class NativeRuntimeUnavailable(RuntimeError):
     """The optional hosted runtime or required core contract is unavailable."""
 
 
-def _settle_runtime_lookup() -> None:
+@contextmanager
+def _runtime_admission() -> Iterator[None]:
+    if not _runtime_admission_lock.acquire(blocking=False):
+        raise NativeRuntimeUnavailable("worker runtime admission already in progress")
+    try:
+        yield
+    finally:
+        _runtime_admission_lock.release()
+
+
+def _settle_runtime_lookup_locked() -> None:
     global _runtime_lookup_cleanup
     if _runtime_lookup_cleanup is None:
         return
@@ -37,6 +49,11 @@ def _settle_runtime_lookup() -> None:
     _runtime_lookup_cleanup = None
 
 
+def _settle_runtime_lookup() -> None:
+    with _runtime_admission():
+        _settle_runtime_lookup_locked()
+
+
 def _worker_python(python: str) -> str:
     import subprocess
 
@@ -44,16 +61,18 @@ def _worker_python(python: str) -> str:
     from agent_procutil.owned_process import OwnedCleanupError, OutputLimitExceeded
 
     global _runtime_lookup_cleanup
-    try:
-        return resolve_runtime_python(python, uv=os.environ.get("AGENT_INDEX_UV"))
-    except OwnedCleanupError as exc:
-        _runtime_lookup_cleanup = exc
-        _settle_runtime_lookup()
-        raise NativeRuntimeUnavailable(
-            "worker runtime lookup failed; retained native cleanup completed"
-        ) from exc
-    except (subprocess.TimeoutExpired, OutputLimitExceeded) as exc:
-        raise NativeRuntimeUnavailable(f"worker runtime lookup failed: {exc}") from exc
+    with _runtime_admission():
+        _settle_runtime_lookup_locked()
+        try:
+            return resolve_runtime_python(python, uv=os.environ.get("AGENT_INDEX_UV"))
+        except OwnedCleanupError as exc:
+            _runtime_lookup_cleanup = exc
+            _settle_runtime_lookup_locked()
+            raise NativeRuntimeUnavailable(
+                "worker runtime lookup failed; retained native cleanup completed"
+            ) from exc
+        except (subprocess.TimeoutExpired, OutputLimitExceeded) as exc:
+            raise NativeRuntimeUnavailable(f"worker runtime lookup failed: {exc}") from exc
 
 
 @contextmanager

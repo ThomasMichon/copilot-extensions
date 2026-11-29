@@ -386,6 +386,9 @@ Settled lookup timeouts/output-limit failures return the normal pre-effect CLI
 error. Unconfirmed native cleanup retains its exact process/Job owner and retries
 through that owner's bounded cleanup API before any subsequent runtime admission;
 pending cleanup is never converted into a settled refusal or a replacement lookup.
+The cleanup check, lookup and owner publication/settlement share one admission
+guard. An overlapping embedded admission refuses immediately rather than starting
+another lookup or overwriting an unsettled owner.
 
 Git/GitHub forms, defaults and source/account identities retain their existing
 baseline without requiring this optional capability. `config` still reports

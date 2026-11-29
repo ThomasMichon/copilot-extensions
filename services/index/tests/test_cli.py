@@ -197,6 +197,68 @@ def test_pending_runtime_cleanup_keeps_exact_owner_and_blocks_replacement(
     assert composition._runtime_lookup_cleanup is None
 
 
+def test_overlapping_runtime_admission_cannot_replace_pending_cleanup_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_procutil import managed_python
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    entered = threading.Event()
+    release = threading.Event()
+    lookups: list[str] = []
+    settled = False
+
+    def cleanup(deadline: float) -> None:
+        if not settled:
+            raise OSError("fixture owner remains unsettled")
+
+    first = OwnedCleanupError(
+        SimpleNamespace(pid=12345, returncode=None), object(), cleanup_retry=cleanup,
+    )
+    second = OwnedCleanupError(
+        SimpleNamespace(pid=12346, returncode=None), object(), cleanup_retry=cleanup,
+    )
+
+    def selected(python: str, **kwargs: Any) -> str:
+        lookups.append(python)
+        if len(lookups) > 1:
+            raise second
+        entered.set()
+        assert release.wait(5), "fixture admission was not released"
+        raise first
+
+    monkeypatch.setattr(composition, "_runtime_lookup_cleanup", None)
+    monkeypatch.setattr(managed_python, "resolve_runtime_python", selected)
+    monkeypatch.setattr(composition, "load_core", lambda **kw: None)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("isolated probe started"),
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(composition.require_installed_core, provider_sources=True)
+        try:
+            assert entered.wait(5), "fixture lookup did not start"
+            with pytest.raises(composition.NativeRuntimeUnavailable, match="already in progress"):
+                composition.require_installed_core(provider_sources=True)
+        finally:
+            release.set()
+        with pytest.raises(OwnedCleanupError) as caught:
+            future.result(timeout=5)
+        assert caught.value is first
+    assert len(lookups) == 1
+    assert composition._runtime_lookup_cleanup is first
+    with pytest.raises(OwnedCleanupError) as caught:
+        composition.require_installed_core(provider_sources=True)
+    assert caught.value is first
+    assert composition._runtime_lookup_cleanup is first
+    assert len(lookups) == 1
+    settled = True
+    composition._settle_runtime_lookup()
+    assert composition._runtime_lookup_cleanup is None
+
+
 def test_provider_compatibility_tracks_actual_callables_and_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

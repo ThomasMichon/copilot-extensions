@@ -106,6 +106,26 @@ def test_provider_name_cannot_select_all_tasks(api: SimpleNamespace) -> None:
     }
 
 
+def test_busy_admission_cannot_settle_or_replace_its_owner(
+    api: SimpleNamespace,
+) -> None:
+    attempts: list[float] = []
+    pending = SimpleNamespace(
+        retry_cleanup=lambda *, deadline: attempts.append(deadline),
+    )
+    api.composition._runtime_lookup_cleanup = pending
+    with api.composition._runtime_admission():
+        with pytest.raises(
+            api.composition.NativeRuntimeUnavailable, match="already in progress"
+        ):
+            api.composition._settle_runtime_lookup()
+        assert api.composition._runtime_lookup_cleanup is pending
+        assert not attempts
+    api.composition._settle_runtime_lookup()
+    assert len(attempts) == 1
+    assert api.composition._runtime_lookup_cleanup is None
+
+
 @pytest.mark.parametrize(
     "field",
     ["type-missing", "path", "ref", "auth", "trust_domain", "remote", "unknown"],
