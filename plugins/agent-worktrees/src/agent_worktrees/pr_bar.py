@@ -12,7 +12,10 @@ A PR clears the bar when, **on one head**, every clause is ``met``:
 - ``merge_policy`` -- the repo's own merge policy, through the shared
   ``pr_contract.classify_state`` classifier: no hold label, not a draft or WIP
   title, no provider-level change request, and an approval on the head where the
-  policy requires one. Without a supplied policy it is ``unknown``.
+  policy requires one. For a self-merge repo whose configured reviewer is Copilot,
+  a provider-verified Maintainer bypass of the unmet required review plus
+  Copilot's review on the head counts as that approval. Without a supplied
+  policy it is ``unknown``.
 
 Each clause is ``met`` | ``pending`` (waiting on someone else) | ``failed`` (the
 author has something to do) | ``unknown`` (it couldn't be read). The rules that
@@ -35,6 +38,7 @@ verdict can be replayed from recorded snapshots.
 from __future__ import annotations
 
 import re
+from typing import Any
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
@@ -83,9 +87,9 @@ class Snapshot:
     draft: bool = False
     title: str = ""
     labels: list[str] = field(default_factory=list)
-    checks: list[dict] = field(default_factory=list)    # {name, status, conclusion}
-    reviews: list[dict] = field(default_factory=list)   # {author, bot, state, commit, body, at}
-    threads: list[dict] = field(default_factory=list)   # {resolved, outdated, path, author}
+    checks: list[dict[str, Any]] = field(default_factory=list)    # {name, status, conclusion}
+    reviews: list[dict[str, Any]] = field(default_factory=list)   # {author, bot, state, commit, body, at}
+    threads: list[dict[str, Any]] = field(default_factory=list)   # {resolved, outdated, path, author}
     errors: dict[str, str] = field(default_factory=dict)
 
 
@@ -99,7 +103,7 @@ class Bar:
     clauses: list[Clause]
     observed_at: str
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "clauses": [asdict(c) for c in self.clauses]}
 
 
@@ -130,14 +134,14 @@ def _ci(snap: Snapshot) -> Clause:
 _EFFECTIVE = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
 
 
-def _order(review: dict) -> tuple[str, int]:
+def _order(review: dict[str, Any]) -> tuple[str, int]:
     """Review order: submission time, then the provider's review id (reviews can share
     a second-level timestamp)."""
     rid = review.get("id")
     return (review.get("at") or "", rid if isinstance(rid, int) else 0)
 
 
-def _latest_by(snap: Snapshot, login: str) -> dict | None:
+def _latest_by(snap: Snapshot, login: str) -> dict[str, Any] | None:
     mine = [r for r in snap.reviews if (r.get("author") or "").lower() == login.lower()
             and r.get("state") in _EFFECTIVE]
     return max(mine, key=_order) if mine else None
@@ -201,7 +205,7 @@ def _threads(snap: Snapshot) -> Clause:
     return Clause("threads_unresolved_zero", "met", f"0 unresolved of {len(snap.threads)}")
 
 
-def _is_human(review: dict, snap: Snapshot, reviewer: str) -> bool:
+def _is_human(review: dict[str, Any], snap: Snapshot, reviewer: str) -> bool:
     """A reviewer who is a person: not an app (GraphQL's ``Bot``; a REST login's
     ``[bot]`` suffix, Copilot's reviewer), not the PR's author. A person named as the
     reviewer of record still counts: their change request is a human one."""
@@ -237,7 +241,7 @@ def _mergeable(snap: Snapshot) -> Clause:
     return Clause("mergeable", "pending", f"the provider hasn't computed mergeability ({value or 'unset'})")
 
 
-def _open(thread: dict) -> bool:
+def _open(thread: dict[str, Any]) -> bool:
     """Still open: neither resolved nor outdated (outdated is terminal in the shared
     thread contract, ``pr_contract.CommentThread``)."""
     return not thread.get("resolved") and not thread.get("outdated")
@@ -249,7 +253,7 @@ def _outstanding_change_requests(snap: Snapshot) -> list[str]:
     return list(outstanding_change_requests(snap.reviews, snap.author))
 
 
-def _policy(snap: Snapshot, policy: dict | None) -> Clause:
+def _policy(snap: Snapshot, policy: dict[str, Any] | None) -> Clause:
     """The repo's merge policy (``approval_required``, ``hold_labels``,
     ``wip_title_prefixes``, ``review_blocking``) through the shared classifier."""
     if policy is None:
@@ -297,14 +301,35 @@ def _policy(snap: Snapshot, policy: dict | None) -> Clause:
             return Clause("merge_policy", "pending", "this actor needs a person's approval on "
                           f"{_short(snap.head)} (a reviewer app's doesn't count)")
     if policy.get("approval_required", True) and state.verdict != "APPROVED":
+        basis = _bypass_review_basis(snap, policy)
+        if basis:
+            return Clause("merge_policy", "met", f"no hold, not a draft or WIP, {basis}")
         return Clause("merge_policy", "pending", f"the repo's policy requires an approval on "
                       f"{_short(snap.head)} (verdict: {state.verdict or 'none'})")
     required = "approved" if policy.get("approval_required", True) else "no approval required"
     return Clause("merge_policy", "met", f"no hold, not a draft or WIP, {required}")
 
 
+def _bypass_review_basis(snap: Snapshot, policy: dict[str, Any]) -> str:
+    """The self-merge approval basis: the provider affirmed this actor may bypass
+    the unmet required review, the repo's configured reviewer is Copilot, and
+    Copilot's latest review is on the head. Never for a demoted actor."""
+    from .pr_bypass_note import BYPASS_APPROVAL_LABEL, is_copilot_login
+    if policy.get("review_bypass") is not True or policy.get("human_approval_required"):
+        return ""
+    reviewer = policy.get("bypass_reviewer") or ""
+    if not is_copilot_login(reviewer):
+        return ""
+    latest = _latest_by(snap, COPILOT_REVIEWER)
+    if latest is None or latest.get("commit") != snap.head:
+        return ""
+    if latest.get("state") not in ("APPROVED", "COMMENTED"):
+        return ""
+    return f"{BYPASS_APPROVAL_LABEL} ({_short(snap.head)})"
+
+
 def evaluate(snap: Snapshot, *, reviewer: str = COPILOT_REVIEWER, now: str = "",
-             policy: dict | None = None) -> Bar:
+             policy: dict[str, Any] | None = None) -> Bar:
     """The bar for one snapshot -- pure, so recorded snapshots replay exactly. *policy*
     is the repo's merge policy (see :func:`_policy`); without it ``merge_policy``
     is ``unknown``, so the bar can't be met by default."""
