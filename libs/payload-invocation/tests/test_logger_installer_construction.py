@@ -144,16 +144,18 @@ def test_logger_application_construction(
 
 @pytest.mark.parametrize("shell", ("pwsh",))
 @pytest.mark.parametrize("failure", (False, True), ids=("success", "failure"))
+@pytest.mark.parametrize("plugin", ("agent-logger", "agent-ssh"))
 def test_logger_construction_restores_environment(
-    tmp_path: Path, shell: str, failure: bool,
+    tmp_path: Path, shell: str, failure: bool, plugin: str,
 ) -> None:
     root = Path(__file__).resolve().parents[3]
-    script = root / "plugins/agent-logger/scripts/install.ps1"
-    match = re.search(r"^function New-LoggerApplicationVenv \{.*?^\}", script.read_text(), re.M | re.S)
+    title = "Ssh" if plugin == "agent-ssh" else "Logger"
+    script = root / "plugins" / plugin / "scripts/install.ps1"
+    match = re.search(rf"^function New-{title}ApplicationVenv \{{.*?^\}}", script.read_text(), re.M | re.S)
     assert match is not None
     program = (
         "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
-        f"function Get-LoggerInstallerSupport {{ {_quote(root / 'libs/installer-engine', shell)} }}\n"
+        f"function Get-{title}InstallerSupport {{ {_quote(root / 'libs/installer-engine', shell)} }}\n"
         f". {_quote(root / 'libs/installer-engine/bootstrap-uv.ps1', shell)}\n"
         "$keys=@((Get-UvBootstrapEnvironment).Keys)+@('UV_CONFIG_FILE','UV_NO_CONFIG')\n"
         "foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key,'foreign','Process') }\n"
@@ -166,7 +168,7 @@ def test_logger_construction_restores_environment(
         " if ($env:UV_NO_CONFIG -cne '1') { throw 'UV configuration is not isolated' }\n"
         + (" throw 'fixture-construction-failure'\n" if failure else " return $true\n")
         + "}\n" + match.group() + "\n"
-        "try { $created=New-LoggerApplicationVenv }\n"
+        f"try {{ $created=New-{title}ApplicationVenv }}\n"
         "catch { if ($_.Exception.Message -cne 'fixture-construction-failure') { throw } }\n"
         "$changed=@($keys | Where-Object { $_ -ne 'CONDA_PREFIX' -and "
         "[Environment]::GetEnvironmentVariable($_,'Process') -cne 'foreign' })\n"
