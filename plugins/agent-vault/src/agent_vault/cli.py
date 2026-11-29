@@ -16,8 +16,8 @@ from agent_procutil import no_window_kwargs
 
 from . import config, launch, rendezvous
 from .cache_manifests import read_cache_manifest
-from .cache_machine_cli import cmd_cache_verify as cmd_cache_verify, register_prepare
-from .cache_observation_client import command as cmd_cache_inspect
+from .cache_machine_cli import cmd_cache_verify as cmd_cache_verify, register_prepare, register_verify
+from .cache_observation_client import command as cmd_cache_inspect, register as register_inspect  # noqa: F401
 from .cache_targets import command_entries as command_entries, command_plan, status_command as cmd_cache_status
 from .cli_status import (
     _TRANSPORT_LABELS as _TRANSPORT_LABELS,
@@ -1397,27 +1397,9 @@ def _main(argv: list[str] | None = None) -> int | None:
     p.add_argument("--json", action="store_true", help="Print JSON")
     p.set_defaults(func=cmd_cache_status)
 
-    p = sub.add_parser("cache-inspect", help="Observe an existing selected service's cache without maintenance")
-    p.add_argument("--entry", action="append", metavar="PATH[:FIELD]",
-                   help="Target to inspect (repeatable; FIELD defaults to password)")
-    p.add_argument("--manifest", help="File of 'entry | field' targets")
-    p.add_argument("--machine", help="Machine hint passed to declared cache sources")
-    p.add_argument("--max-age-seconds", type=int, help="Record retention threshold (not provider expiry)")
-    p.add_argument("--json", action="store_true", help="Print secret-free observation JSON")
-    p.set_defaults(func=cmd_cache_inspect)
-
+    register_inspect(sub)
     register_prepare(sub)
-    p = sub.add_parser("cache-verify",
-                       help="Check the persistent cache holds a set of entries "
-                            "(no unlock); exit 2 if any missing")
-    p.add_argument("--entry", action="append", metavar="PATH[:FIELD]",
-                   help="An entry to check (repeatable; FIELD defaults to password)")
-    p.add_argument("--manifest", help="File of 'entry | field' lines to check")
-    p.add_argument("--machine", help="Machine hint passed to cache-source extensions")
-    p.add_argument("--json", action="store_true", help="Print JSON")
-    p.add_argument("--machine-fallback", action="store_true",
-                   help="Verify through the redundant machine copy, without user decryption")
-    p.set_defaults(func=cmd_cache_verify)
+    register_verify(sub)
 
     p = sub.add_parser("vault", help="Manage named vaults")
     vault_sub = p.add_subparsers(dest="vault_command")

@@ -17,6 +17,8 @@ from .ssh_key_files import _ordinary
 if TYPE_CHECKING:
     from .service import VaultService
 
+_UNAVAILABLE = object()
+
 
 def _witness(paths: list[tuple[Path, int | None]]) -> list[object]:
     result: list[object] = []
@@ -34,7 +36,21 @@ def _witness(paths: list[tuple[Path, int | None]]) -> list[object]:
                 result.append(cache_recovery._bytes(path, limit))
         except FileNotFoundError:
             result.append(None)
+        except (OSError, RuntimeError, ValueError, ImportError):
+            result.append(_UNAVAILABLE)
     return result
+
+
+def _artifact(path: Path, limit: int, unavailable: set[Path]) -> bytes | None:
+    if path in unavailable:
+        return None
+    try:
+        return cache_recovery._bytes(path, limit)[0]
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError, ValueError, ImportError):
+        unavailable.add(path)
+        return None
 
 
 def _paths(persistent: PersistentCache) -> list[tuple[Path, int | None]]:
@@ -59,29 +75,35 @@ def _paths(persistent: PersistentCache) -> list[tuple[Path, int | None]]:
 def _inspect_locked(
     persistent: PersistentCache, selected: ServiceCacheStore,
     targets: list[tuple[str, str]], blocked: set[str], max_age: int | None,
-    result: dict[str, Any],
+    result: dict[str, Any], unavailable: set[Path],
 ) -> None:
     primary = persistent._cache_file
     key = persistent._key_file
-    primary_bytes = cache_recovery._bytes(primary, cache_recovery.MAX_CACHE_BYTES)[0] if primary.exists() else None
-    key_bytes = cache_recovery._bytes(key, 65536)[0] if key.exists() else None
+    primary_bytes = _artifact(primary, cache_recovery.MAX_CACHE_BYTES, unavailable)
+    key_bytes = _artifact(key, 65536, unavailable)
     result["primary"]["protection"] = (
         "unknown" if primary_bytes is None else "user-dpapi" if primary_bytes.startswith(MAGIC) else "fernet"
     )
     envelope = (
-        "not-required" if key_bytes is None and primary_bytes is not None and primary_bytes.startswith(MAGIC)
+        "unknown" if key in unavailable
+        else "not-required" if key_bytes is None and primary_bytes is not None and primary_bytes.startswith(MAGIC)
         else "unknown" if key_bytes is None else "dpapi" if key_bytes.startswith(kek.WRAP_MAGIC + b"D")
         else "raw-wrapper" if key_bytes.startswith(kek.WRAP_MAGIC + b"R")
         else "unknown" if kek.is_wrapped(key_bytes) else "bare"
     )
     result["key"] = {
-        "state": "missing" if key_bytes is None else "present", "envelope": envelope,
+        "state": "unavailable" if key in unavailable else "missing" if key_bytes is None else "present",
+        "envelope": envelope,
         "rewrap_on_write": envelope == "bare" if key_bytes is not None else None,
     }
     store = None
     # Read the primary separately: a usable replica must not hide primary failure.
     try:
-        if not IS_WINDOWS and (
+        if primary in unavailable or (
+            key in unavailable and not (primary_bytes is not None and primary_bytes.startswith(MAGIC))
+        ) or primary_bytes is not None and not persistent._crypto_available():
+            result["primary"]["state"] = "unavailable"
+        elif not IS_WINDOWS and (
             primary_bytes is not None and primary_bytes.startswith(MAGIC)
             or envelope == "dpapi"
         ):
@@ -95,40 +117,51 @@ def _inspect_locked(
         result["primary"]["state"] = "invalid"
     except (OSError, RuntimeError, ValueError, ImportError):
         result["primary"]["state"] = "unavailable"
-    if cache_machine.enabled(persistent):
-        try:
+    try:
+        replica_dir = persistent._base_dir / cache_machine.DIRECTORY
+        if replica_dir in unavailable or replica_dir / cache_machine.FILENAME in unavailable:
+            result["replica"] = {"state": "unavailable", "matches_primary": None}
+        elif cache_machine.enabled(persistent):
             cache_machine.read_store(persistent)
             result["replica"] = {"state": "readable", "matches_primary": True}
-        except (OSError, RuntimeError, ValueError, ImportError):
-            result["replica"] = {"state": "unavailable", "matches_primary": None}
-    else:
-        result["replica"] = {
-            "state": "not-applicable" if (persistent._base_dir / cache_machine.DIRECTORY).exists() else "absent",
-            "matches_primary": None,
-        }
+        else:
+            result["replica"] = {
+                "state": "not-applicable" if replica_dir.exists() else "absent",
+                "matches_primary": None,
+            }
+    except (OSError, RuntimeError, ValueError, ImportError):
+        result["replica"] = {"state": "unavailable", "matches_primary": None}
     epochs = None
     try:
+        if persistent._root_dir / service_cache_epochs.FILENAME in unavailable:
+            raise CacheDecryptionUnavailable("revocation witness unavailable")
         epochs = service_cache_epochs.read(persistent._root_dir)
         path = persistent._root_dir / service_cache_epochs.FILENAME
         result["revocations"].update(
             state="readable" if path.exists() else "missing",
             bytes=path.stat().st_size if path.exists() else 0, fence_count=len(epochs),
         )
+    except CacheDecryptionUnavailable:
+        epochs = None
     except CacheProtectionError:
+        epochs = None
         result["revocations"]["state"] = "invalid"
     except (OSError, RuntimeError, ValueError, ImportError):
-        pass
+        epochs = None
     if store is not None and epochs is not None:
         try:
             result["targets"] = classify(selected, store, epochs, targets, blocked, max_age)
         except (CacheProtectionError, ValueError, TypeError):
             result["primary"]["state"] = "invalid"
-    result["state"] = "missing" if primary_bytes is None else "inspected"
+    result["state"] = (
+        "unavailable" if primary in unavailable else "missing" if primary_bytes is None else "inspected"
+    )
     result["complete"] = (
         result["primary"]["state"] == "readable" and epochs is not None
         and result["key"]["envelope"] != "unknown"
         and result["replica"]["state"] in {"absent", "readable"}
         and result["selection"]["coordination"] in {"not-required", "complete"}
+        and not unavailable
     )
 
 
@@ -146,6 +179,15 @@ def observe(
             persistent._refresh_selection()
             paths = _paths(persistent)
             before = _witness(paths)
+            unavailable = {path for (path, _limit), value in zip(paths, before) if value is _UNAVAILABLE}
+            independent = {
+                persistent._cache_file, persistent._key_file,
+                persistent._root_dir / service_cache_epochs.FILENAME,
+                persistent._base_dir / cache_machine.DIRECTORY,
+                persistent._base_dir / cache_machine.DIRECTORY / cache_machine.FILENAME,
+            }
+            if unavailable - independent:
+                return result
             base, recovery = persistent._base_dir, persistent._recovery
             result["selection"] = {
                 "identity": cache_recovery.source_key(persistent._root_dir),
@@ -165,7 +207,7 @@ def observe(
                 cipher = persistent._fernet
                 try:
                     selected = ServiceCacheStore(persistent, kpdb, group)
-                    _inspect_locked(persistent, selected, targets, blocked, max_age, result)
+                    _inspect_locked(persistent, selected, targets, blocked, max_age, result, unavailable)
                 finally:
                     persistent._fernet = cipher
                 after_selection = cache_recovery.selected_cache(persistent._root_dir)

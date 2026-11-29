@@ -53,6 +53,19 @@ valid but incomplete snapshot; exit 1 means incompatible/unavailable transport,
 invalid selection or unconfirmed response. Effect owners must recheck their
 own preconditions later; inspection grants no maintenance permission.
 
+## Validation portfolio
+
+The three actor-free Vault observation presentation controls in
+`tools/promotion_unit_tests/test_vault_cache_observation.py` export their
+original plugin tests unchanged. They exercise the actual contract validator:
+boolean/effectful advertisement refusal, unknown-versus-negative predicates,
+secret-shaped extra output rejection and incomplete-snapshot qualification.
+The source/test closure is hash-bound; only the presentation contract is a new
+coverage target. The separate `agent-vault/tests/test_cache_observation*.py`
+packet retains real parser/TCP dispatch, protected I/O, native DPAPI, recovery,
+key-envelope and revocation-pressure checks under the contained plugin runner.
+Those integration/native effects are not added to required unit-only CI.
+
 ## See also
 
 - [Vault README](../README.md)

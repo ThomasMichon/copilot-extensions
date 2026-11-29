@@ -169,6 +169,69 @@ def test_invalid_or_replaced_receiver_refuses_before_protected_read(
     assert inspect(vault, **options)["ok"] is False
 
 
+def test_missing_crypto_does_not_turn_existing_records_into_confirmed_absence(
+    observation_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, persistent, kpdb, _clock = observation_service
+    context(monkeypatch, kpdb)
+    assert vault.handle_request({"action": "get", "entry": "entry", "group": "Allowed"})["ok"]
+    before = files(persistent._root_dir)
+    monkeypatch.setattr(cache_observation, "IS_WINDOWS", False)
+    monkeypatch.setattr(persistent, "_crypto_available", lambda: False)
+    forbid_effects(monkeypatch, vault, persistent)
+    result = inspect(vault)["snapshot"]
+    assert valid_snapshot(result, 1) and not result["complete"]
+    assert result["primary"]["state"] == "unavailable"
+    assert result["targets"][0]["state"] == "unknown"
+    assert result["targets"][0]["binding_matches"] is None
+    assert result["key"]["state"] == "present"
+    assert files(persistent._root_dir) == before
+
+
+@pytest.mark.parametrize("artifact", ["primary", "key", "epochs", "replica"])
+@pytest.mark.parametrize("recovers", [False, True])
+def test_unreadable_artifact_retains_independent_metadata_but_not_qualification(
+    observation_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch,
+    artifact: str, recovers: bool,
+) -> None:
+    vault, persistent, kpdb, _clock = observation_service
+    context(monkeypatch, kpdb)
+    assert vault.handle_request({"action": "get", "entry": "entry", "group": "Allowed"})["ok"]
+    denied = {
+        "primary": persistent._cache_file, "key": persistent._key_file,
+        "epochs": persistent._root_dir / service_cache_epochs.FILENAME,
+        "replica": persistent._base_dir / cache_machine.DIRECTORY / cache_machine.FILENAME,
+    }[artifact]
+    original = cache_recovery._bytes
+    calls = 0
+
+    def read(path: Path, limit: int) -> Any:
+        nonlocal calls
+        if path == denied:
+            calls += 1
+            if not recovers or calls == 1:
+                raise PermissionError("fixture-private-artifact")
+        return original(path, limit)
+
+    before = files(persistent._root_dir)
+    monkeypatch.setattr(cache_recovery, "_bytes", read)
+    forbid_effects(monkeypatch, vault, persistent)
+    result = inspect(vault)["snapshot"]
+    assert valid_snapshot(result, 1) and not result["complete"]
+    if recovers:
+        assert result["state"] == "changed"
+    else:
+        assert result["selection"]["identity"] is not None
+        assert result["key"]["state"] == ("unavailable" if artifact == "key" else "present")
+        assert result["revocations"]["state"] == ("unavailable" if artifact == "epochs" else "missing")
+        assert result["primary"]["state"] == ("unavailable" if artifact in {"primary", "key"} else "readable")
+        assert result["targets"][0]["state"] == ("valid" if artifact == "replica" else "unknown")
+        if artifact == "replica":
+            assert result["replica"] == {"state": "unavailable", "matches_primary": None}
+    assert files(persistent._root_dir) == before
+    assert "fixture-private-artifact" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("caller_database", [True, False])
 def test_parser_and_private_tcp_preserve_one_selection_and_skip_expiry(
     observation_service: ServiceFixture, selected: Any, monkeypatch: pytest.MonkeyPatch,

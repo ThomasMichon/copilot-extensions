@@ -200,3 +200,26 @@ recheck their own preconditions at the effect boundary.
   No timeout, lifecycle behavior or required check was weakened.
 - Required review/CI, authentic promotion and released native qualification
   remain open. No production credential access or adopter rollout is claimed.
+
+### 2026-11-29 - Partial observations and focused qualification
+
+- An unavailable decryption backend must not turn an existing primary into a
+  readable empty store. Inspection now leaves those record predicates unknown.
+- Per-artifact witness and read failures retain independent metadata while
+  keeping the snapshot incomplete; readability transitions still invalidate
+  the snapshot. Nine regression cases cover these outcomes without writeback.
+- Extracted cache parser registration and pure health metadata into their
+  existing responsibility boundaries, keeping the large CLI/service modules
+  below their shrink-only ceilings. Health composition retains the service's
+  build, generation and handoff bindings.
+- Updated the actor-free attachment fixtures to execute the actual health
+  builder and observation description, not a copied implementation. The
+  admitted inventory and five-minute CI budget are unchanged.
+- The focused native/regression packet passed 191 tests. The portable
+  attachment/presentation cohort passed 103 tests under bounded containment;
+  changed-file strict typing passed on both checker targets, as did lint,
+  module ceilings and staged blob-size checks.
+- The full unit packet is not locally qualified: a Windows run failed, and
+  the narrowed export-consumer cohort refused its POSIX destination before
+  reaching the modeled writer. The exact Linux CI packet remains required;
+  neither its inventory nor its checks are weakened for the local limitation.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -11,6 +12,19 @@ from .cache_observation_contract import (
     CONTRACT, MAX_TARGETS, VERSION, supported, valid_snapshot,
 )
 from .command_transport import CommandRoute
+
+
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "cache-inspect", help="Observe an existing selected service's cache without maintenance",
+    )
+    parser.add_argument("--entry", action="append", metavar="PATH[:FIELD]",
+                        help="Target to inspect (repeatable; FIELD defaults to password)")
+    parser.add_argument("--manifest", help="File of 'entry | field' targets")
+    parser.add_argument("--machine", help="Machine hint passed to declared cache sources")
+    parser.add_argument("--max-age-seconds", type=int, help="Record retention threshold (not provider expiry)")
+    parser.add_argument("--json", action="store_true", help="Print secret-free observation JSON")
+    parser.set_defaults(func=command)
 
 
 def _failure(message: str) -> int:

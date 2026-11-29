@@ -20,6 +20,24 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "plugins/agent-vault/src/agent_vault"
 
 
+def health_builder(namespace: dict[str, Any]) -> None:
+    """Compose the actual pure health owner without importing the service actor."""
+    contract: dict[str, Any] = {}
+    exec(compile(
+        (SOURCE / "cache_observation_contract.py").read_bytes(),
+        str(SOURCE / "cache_observation_contract.py"), "exec",
+    ), contract)
+    namespace["describe"] = contract["describe"]
+    tree = ast.parse((SOURCE / "service_health.py").read_bytes())
+    node = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "generation_health"
+    )
+    exec(compile(
+        ast.Module(body=[node], type_ignores=[]), str(SOURCE / "service_health.py"), "exec",
+    ), namespace)
+
+
 class MissingPath:
     suffix = ""
 
@@ -609,6 +627,7 @@ def test_capability_tracks_supported_cli_input_custody(
         cache_warm_selection=SimpleNamespace(capabilities=lambda: {}),
         supported_versions=lambda: [],
     )
+    health_builder(namespace)
     exec(
         compile(
             ast.Module(body=[health], type_ignores=[]),
@@ -629,6 +648,7 @@ def test_capability_tracks_supported_cli_input_custody(
                 _generation=None,
                 _runtime_can_work=True,
                 _attachment_import_owner="synthetic-owner",
+                _cache_observation_receiver="a" * 32,
             )
         )
         assert result["key_attachment_import_versions"] == ([1] if capable else [])

@@ -9067,17 +9067,6 @@ evidence separate.
 
 ## Unit-only promotion packet
 
-The three actor-free Vault observation presentation controls in
-`tools/promotion_unit_tests/test_vault_cache_observation.py` export their
-original plugin tests unchanged. They exercise the actual contract validator:
-boolean/effectful advertisement refusal, unknown-versus-negative predicates,
-secret-shaped extra output rejection and incomplete-snapshot qualification.
-The source/test closure is hash-bound; only the presentation contract is a new
-coverage target. The separate `agent-vault/tests/test_cache_observation*.py`
-packet retains real parser/TCP dispatch, protected I/O, native DPAPI, recovery,
-key-envelope and revocation-pressure checks under the contained plugin runner.
-Those integration/native effects are not added to required unit-only CI.
-
 The point-domain receipt units use in-memory receipt bytes to check exact
 scope/protocol selection, malformed and duplicate binding refusal, unchanged
 protocol-1 metadata, save-time downgrade refusal, late marking and nested/lazy default-reader
