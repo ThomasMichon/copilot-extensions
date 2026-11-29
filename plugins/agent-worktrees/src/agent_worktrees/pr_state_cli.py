@@ -387,16 +387,17 @@ def _reminder_state(result: dict[str, Any], live: dict[str, Any]) -> str:
         state = pc.PR_STATE_MERGED
     elif live.get("conflict"):
         state = pc.PR_STATE_CONFLICT
-    elif verdict == "APPROVED":
-        state = pc.PR_STATE_APPROVED
     elif verdict in ("CHANGES_REQUESTED", "CHANGE_REQUESTED", "REQUEST_CHANGES"):
         state = pc.PR_STATE_CHANGES_REQUESTED
     elif live.get("approved_via_review_bypass"):
         # Self-merge: verified Maintainer bypass of the unmet required review
         # plus the configured Copilot review on the head (pr_bypass_note). A
-        # COMMENTED review keeps the feedback-first reminder until assessed.
+        # COMMENTED review keeps the feedback-first reminder until assessed,
+        # even when an earlier (older-head) approval is still the verdict.
         state = (pc.PR_STATE_COMMENTED if live.get("review_assessment_required")
                  else pc.PR_STATE_APPROVED)
+    elif verdict == "APPROVED":
+        state = pc.PR_STATE_APPROVED
     elif verdict in ("COMMENT", "COMMENTED"):
         state = pc.PR_STATE_COMMENTED
     elif result.get("has_pr"):

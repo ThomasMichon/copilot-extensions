@@ -190,11 +190,12 @@ def test_the_bar_bypass_never_overrides_a_hold_or_change_request() -> None:
     assert _merge_policy(asks).status == "failed"
 
 
-@pytest.mark.parametrize("assess, expected", [
-    (True, pc.PR_STATE_COMMENTED), (False, pc.PR_STATE_APPROVED),
-])
+@pytest.mark.parametrize("verdict, assess, expected", [
+    ("COMMENTED", True, pc.PR_STATE_COMMENTED), ("COMMENTED", False, pc.PR_STATE_APPROVED),
+    ("APPROVED", True, pc.PR_STATE_COMMENTED),
+], ids=["commented", "copilot-approved", "earlier-approval"])
 def test_pr_status_keeps_the_feedback_first_reminder_until_assessed(
-        assess: bool, expected: str) -> None:
-    live = {"verdict": "COMMENTED", "approved_via_review_bypass": True,
+        verdict: str, assess: bool, expected: str) -> None:
+    live = {"verdict": verdict, "approved_via_review_bypass": True, "approval_stale": True,
             "review_assessment_required": assess}
     assert pr_state_cli._reminder_state({"has_pr": True}, live) == expected
