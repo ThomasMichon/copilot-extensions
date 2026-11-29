@@ -203,14 +203,18 @@ def test_vendored_registry_uses_prepared_stdlib_reader(
     if scenario != "registry-missing":
         (library / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
     registry = Path(env["USERPROFILE"]) / ".git-repos"
+    repositories = (
+        "repos:\n  other.repo: {}\n  .hidden: {}\n"
+        "  'owner''s repo': {}\n  \"other: repo\": {}\n  \"copilot-extensions\":\n"
+    )
     if scenario == "registry-srcroot":
         content = (
             "srcroot: " + json.dumps(str(checkout.parent)) +
-            "\nrepos:\n  copilot-extensions:\n    class: worktree\n"
+            "\n" + repositories + "    class: worktree\n"
         )
     else:
         path = "~/" + checkout.relative_to(home).as_posix() if scenario == "registry-home" else str(checkout)
-        content = "repos:\n  copilot-extensions:\n    path: " + json.dumps(path) + "\n"
+        content = repositories + "    path: " + json.dumps(path) + "\n"
     if scenario == "invalid-registry":
         content = "repos: [invalid\n"
     registry.write_text(content, encoding="utf-8")

@@ -12,7 +12,8 @@ interpreter, arguments, isolated execution and exit status before runtime code.
 The vendored-library registry controls use the real prepared helper without
 site packages. They cover explicit checkout paths, `srcroot`, home expansion,
 Unicode/spaces/apostrophes, missing libraries, malformed registry input and
-missing preparation. Vendored and checkout precedence, source-qualified
+missing preparation, including unrelated dotted and quoted repository keys.
+Vendored and checkout precedence, source-qualified
 missing-dependency refusal and optional common-checkout fallback remain intact.
 Registry and caller environment are preserved; the fixtures acquire no
 interpreter, create no application runtime and start no service or engine.

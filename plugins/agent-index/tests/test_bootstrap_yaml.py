@@ -110,3 +110,29 @@ def test_fallback_dedented_comment_ends_block_without_becoming_content() -> None
 ])
 def test_fallback_preserves_whitespace_content_and_folded_boundaries(body: str, expected: str) -> None:
     assert _module()._parse_simple_yaml(body) == {"description": expected}
+
+
+@pytest.mark.parametrize(("key", "expected"), [
+    ("other.repo", "other.repo"),
+    (".hidden", ".hidden"),
+    ("'quoted.repo'", "quoted.repo"),
+    ('"quoted: repo"', "quoted: repo"),
+    ("'owner''s repo'", "owner's repo"),
+])
+@pytest.mark.parametrize("flow", [False, True])
+def test_fallback_preserves_legacy_registry_string_keys(
+    key: str, expected: str, flow: bool,
+) -> None:
+    body = "repos: {" + key + ": {}}\n" if flow else f"repos:\n  {key}: {{}}\n"
+    assert _module()._parse_simple_yaml(body) == {"repos": {expected: {}}}
+
+
+@pytest.mark.parametrize("flow", [False, True])
+def test_fallback_rejects_duplicate_keys_after_quote_decoding(flow: bool) -> None:
+    module = _module()
+    body = (
+        'repos: {other.repo: {}, "other.repo": {}}\n'
+        if flow else 'repos:\n  other.repo: {}\n  "other.repo": {}\n'
+    )
+    with pytest.raises(module.ConfigError, match="duplicate key: other.repo"):
+        module._parse_simple_yaml(body)
