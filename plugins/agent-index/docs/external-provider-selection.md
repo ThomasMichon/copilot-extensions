@@ -47,10 +47,11 @@ versions. The actual `indexing.engine.run_reindex` and default
 explicit v1 support on both selected callables without executing either.
 Metadata on another callable or a package stamp cannot substitute for them.
 
-This is core receiving support, not standalone host admission. `services/index`
-still accepts its existing Git/GitHub `HostConfig` forms; conditional admission
-against the actual loaded and isolated worker runtime is separate work under
-[#15037](https://github.com/ThomasMichon/copilot-extensions/issues/15037).
+The standalone host's
+[explicit provider source form](../../../services/index/README.md#explicit-external-provider-sources)
+requires this support from the actual loaded core and isolated worker runtime
+before effectful service admission. Existing Git/GitHub forms retain their
+legacy baseline; unsupported provider configurations have no built-in fallback.
 Existing immutable-runtime, service/canary, data and deployment owners retain
 their responsibilities. No source or running service selection is implied.
 
