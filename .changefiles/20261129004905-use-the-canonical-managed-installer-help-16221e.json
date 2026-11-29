@@ -1,0 +1,9 @@
+{
+  "comment": "Use the canonical managed installer helper for standalone Logger source and publication readers",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

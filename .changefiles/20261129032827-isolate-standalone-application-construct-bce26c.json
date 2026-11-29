@@ -1,0 +1,9 @@
+{
+  "comment": "Isolate standalone application construction and reuse canonical managed feed discovery",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

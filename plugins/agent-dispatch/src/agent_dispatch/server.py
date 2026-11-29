@@ -25,10 +25,10 @@ from .config import (
     has_live_local_coordinator,
     load_config,
     requires_token_bind,
-    resolve_control_token,
     routing_dir,
     run_dir,
 )
+from .control_authority import ControlAuthority, as_control_authority
 from .coordinator import create_app
 from .queue import TaskQueue
 from .registrar_discovery import RegistrarSources
@@ -90,11 +90,20 @@ def check_bind_safety(cfg: Config) -> None:
         )
 
 
+def _default_config() -> Config:
+    """Environment config whose control authority resolves on demand.
+
+    Never fetches the control token at startup: a credential store that is
+    briefly unavailable must not crash or degrade the coordinator.
+    """
+    return replace(load_config(), control_token=ControlAuthority.from_env())
+
+
 def build_app(
     cfg: Config | None = None, *, replay_consumer_factory: Callable[..., Any] | None = None,
 ) -> FastAPI:
     """Construct the coordinator; only a trusted embedding selects replay."""
-    cfg = cfg or replace(load_config(), control_token=resolve_control_token())
+    cfg = cfg or _default_config()
     from .assignment_admission import configured_writer
 
     ordinary_local = cfg.relationship_admission == "local-ordinary"
@@ -142,7 +151,9 @@ def build_app(
         replay_consumer_factory=replay_consumer_factory,
         cohort_sources=RegistrarSources(),
         pool_publication_enabled=cfg.pool_publication_enabled,
-        periodic_relevance_interval=60.0 if cfg.control_token else 0.0,
+        periodic_relevance_interval=(
+            60.0 if as_control_authority(cfg.control_token).configured else 0.0
+        ),
         consumer_telemetry=telemetry_policy,
     )
     from .source_start import behavior_identity, config_identity
@@ -370,7 +381,7 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
     from . import procutil
     procutil.relocate_off_payload()
 
-    cfg = cfg or replace(load_config(), control_token=resolve_control_token())
+    cfg = cfg or _default_config()
     start_lock: SingleInstance | None = None
     if not passive:
         # Keyed by routing_dir() -- the directory the actual raced-over

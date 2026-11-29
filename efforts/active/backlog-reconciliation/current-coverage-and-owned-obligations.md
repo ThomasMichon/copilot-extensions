@@ -7,6 +7,217 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [controlled report-origin and Resume comparison](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
+qualifies the current #7378/#7872 creation-only bot revisions through their
+actual controlled reporting steps and all later member-authored edits.
+Whole current bodies retain 66 publisher and forty reuse technical cases OPEN.
+#10841's failed native packet and missing evidence are not proved repaired by
+#10843's materialized dependency-preparation change. All three issues remain
+OPEN with their complete acceptance, diagnostics and custodians.
+Only three research outcome/gap pairs change; at retained 570 identities there
+are 277 pending, 234 current-retained, 36 retained-prior, eleven retained-new,
+six spent-open, five excluded and one coordination record.
+No new census, tracker effect, native execution or source/copy waiver occurs.
+
+The [policy-compatible coverage and retained-consumer comparison](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
+separates #6409's delivered source consolidation from later unit-only policy
+and remaining coverage/budget evidence. After reviewed #15020, a single
+title-only clarification sets OPEN #6409 to
+`Qualify policy-compatible payload-CWD coverage and CI budgets`.
+Fresh complete qualification and independent entire original/discussion and
+native rename-history audits preserve its exact incumbent and owner conditions.
+The actual #6542 description retains #6471's independent native/adopter gate;
+complete unchanged #6443/#6464 studies and whole current #6470 retain their
+distinct keeper, real-consumer and supplier/execution obligations.
+All five remain OPEN; this title outcome creates no closure or new census.
+At retained 570 identities there are 280 pending, 231 current-retained,
+36 retained-prior, eleven retained-new, six spent-open, five excluded and one
+coordination record. The five research judgments remain; only #6409's gap
+description changes for this factual outcome. Historical fields, other nodes
+and every actual source/copy/resource restriction remain.
+
+The [native-readiness and whole-program comparison](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
+qualifies #15003's actual controlled report origin and complete original:
+its evidence upload succeeded, but installed Manager exercise failed and
+semantic/attempt-binding checks skipped. Thirteen later #4876 refinements
+and complete #6234/#6274/#6394 original/discussion units preserve their
+independent acceptance, bounded source-credit tiers and actual BT4 owner
+decision. All five stay OPEN. Protected #5472 is metadata-only.
+At the retained 570 identities there are 285 pending, 228 current-retained,
+34 retained-prior, eleven retained-new, six spent-open, five excluded and one
+coordination record. Only five outcome/gap pairs change; no new census,
+tracker effect, final verification unit, native operation or custody transfer
+occurs. Historical fields, other nodes and all source/copy restrictions remain.
+
+The [two further runtime-copy report receiving](two-further-runtime-copy-reports.md)
+preserves complete #8985/#9092 work in existing OPEN #5939 after reviewed
+intent, entire actual intake/readback and independent acknowledgment,
+proper-reason, preservation and ordinary lookup audits. The generated report
+tokens are CLOSED / NOT_PLANNED, not technically completed.
+Both independent supplier bindings remain unchecked technical obligations;
+no code identity, propagated split or resource transfer is inferred.
+The [live projection comparison](journal/2026/11.29-further-copy-receiving-and-live-projection.md)
+retains #14424 and #6712: the newer reported copy still exists in observed Main,
+and absence of the old path does not establish complete cohesive extraction.
+
+Two equal complete six-page observations and equal fifteen-member rosters at
+2026-11-29 01:13:27 America/Los_Angeles measure 570 whole OPEN: 270
+original-cohort and 300 inflow. Exactly those two reports depart from the
+retained 571 identities; metadata-only #15003 arrives, with no unrelated
+departure. Its producer/original/discussion qualification remains pending.
+The current partition is 290 pending, 224 current-retained, 34 retained-prior,
+ten retained-new, six spent-open, five excluded and one coordination record.
+Only the three affected existing outcome/gap pairs and new arrival change;
+all historical fields, observations and other nodes remain.
+No technical completion, final source-completion unit, code/copy-access waiver,
+native operation or resource transfer is claimed.
+
+The [exact release readback and reused keeper coverage](journal/2026/11.29-release-readback-and-reused-keepers.md)
+establishes #7352's present release/tag existence for its exact reported source.
+The published prerelease has zero assets; neither existence nor a later source
+merge establishes successful publication or a case-specific durable repair.
+Six complete unchanged #8632/#8634/#8660/#8985/#9092/#9317 studies are reused
+with their actual retained producer, candidate-binding, copy/consumer and
+provider-state gaps. No new source or generated-copy body is read.
+
+Only these seven outcome/gap pairs change. At the retained 571-identity
+observation the classifications are 290 pending, 224 current-retained,
+35 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. All seven issues remain OPEN. No new census, closure,
+final verification unit, product/native execution or resource transfer occurs;
+all historical columns, other nodes and source/copy/ownership limits remain.
+
+The [remaining cutover diagnostics and owned acceptance](journal/2026/11.28-remaining-cutover-diagnostics-and-owned-acceptance.md)
+comparison distinguishes #14974's delivered lazy control-authority source from
+#14962's remaining successor-exit diagnostics and persistent cutover-failure
+handling. After reviewed #15004, the title and
+[disclosed explanation](https://github.com/ThomasMichon/copilot-extensions/issues/14962#issuecomment-7252490607)
+name those remaining requirements. Independent live readback verifies the issue
+OPEN with its complete original and sole prior owner discussion unchanged,
+the exact sole new explanation, and unchanged labels/assignment.
+Credential-fetch backoff is not generic cutover-failure backoff;
+#14975 remains independently owned.
+
+The whole #14983 original and reviewed #14986 proposal retain observation-only
+selected-cache inspection before implementation, release and native receiving
+qualification. Complete current #6934/#7031 originals and discussions preserve
+hosted-Linux native history continuity and future exclusive plugin-content
+switching respectively, reusing their earlier source studies. #6712's canonical
+module remains oversized, without complete split, old-copy correspondence or
+consumer-validation proof; no held generated copy is read or released.
+
+Only these five outcome/gap pairs change. At the retained 571-identity
+observation the research classifications become 296 pending, 224 current-retained,
+29 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. This reclassifies research, not live queue identities:
+no new census, closure, final unit, product test or native execution occurred.
+All earlier reference columns, historical observations, other rows and source,
+copy, ownership and resource boundaries remain.
+
+The [registration-authority fixture correspondence](journal/2026/11.28-registration-authority-fixture-correspondence.md)
+matches #6708/#6709's complete shared three-failure context to the fixture-only
+#6726 repair, not only their differing title tests. The exact current terminal,
+owning-project fallback and ambient-preference assertions remain, with the
+registration-specific resolver bound to their synthetic project configuration.
+Separate passing final metadata units, disclosed acknowledgments and independent
+provider/whole-preservation audits verify both reports CLOSED / COMPLETED.
+Each original/title, report label and assignment is unchanged; neither report
+had prior discussion, and each now has its exact sole acknowledgment.
+
+Two equal complete six-page identity observations, with equal creator/creation
+fields and complete fifteen-member rosters at
+**2026-11-28 22:40:55 America/Los_Angeles**, measure **571 whole OPEN:
+270 original-cohort and 301 inflow**. This includes all excluded creators
+and automation records: 481 roster-member, 85 automation-candidate and five
+outside-or-unknown creators. The only departures from the previous 573 set
+are #6708/#6709; there are no arrivals or unrelated departures.
+
+The actual current intersection is 299 pending, 221 current-retained,
+29 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. No candidate remains from this fixture slice.
+Only those two outcome/gap pairs change; all other rows, historical values
+and source/resource limits remain. Global census/roster reads do not renew
+either report's spent final unit; no product test or native result is claimed.
+
+The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
+reuses #6636's complete qualified original and source study. A matching
+successful hosted build closes its previously unverified witness gap:
+the immutable workflow uses the exact #6633 helper, the actual composed
+candidate build succeeds and the conditional artifact upload runs successfully.
+The separate passing final metadata unit, disclosed acknowledgment and
+independent provider/whole-preservation audit now verify #6636
+CLOSED / COMPLETED. Its original/title, report label and assignment are
+unchanged; no earlier discussion is lost.
+
+Two equal complete six-page identity observations, with equal creator/creation
+fields and complete fifteen-member rosters at
+**2026-11-28 22:13:21 America/Los_Angeles**, measure **573 whole OPEN:
+272 original-cohort and 301 inflow**. This includes all excluded creators
+and automation records: 481 roster-member, 87 automation-candidate and five
+outside-or-unknown creators. There are no arrivals from the prior 575 set.
+#6636 is this campaign's completed disposition; #14979 is an unrelated
+provider-confirmed CLOSED / COMPLETED departure with no campaign completion
+credit. Its title/body and discussion remain unread.
+
+The actual current intersection is 299 pending, 221 current-retained,
+31 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. No candidate remains from that unsigned-build slice. Only #6636/#14979's outcome/gap
+pairs change; all other rows, historical values and source/resource limits
+remain. Global census/roster reads do not renew #6636's spent final unit.
+
+The [publisher repair and retained-boundary comparison](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
+now records actual #6632 CLOSED / COMPLETED after reviewed correspondence,
+the separate final metadata unit, one disclosed acknowledgment and independent
+provider/whole-preservation audits. Its original, all four owner discussions,
+report label and assignment are unchanged. #6535/#6639/#14975 and the parent
+remain OPEN; no source, backup, claim or resource is released.
+
+Two complete six-page observations with equal identity, creator/creation
+fields and complete fifteen-member rosters at
+**2026-11-28 21:13:55 America/Los_Angeles** measure **575 whole OPEN:
+273 original-cohort and 302 inflow**. All excluded creators and automation
+records count. The current creator partition is 482 roster-member,
+88 automation-candidate and five outside-or-unknown records; that is not
+blanket content admission.
+
+Actual #6632 departs while #14979/#14983 arrive. No unrelated departure
+occurred. Both arrivals remain metadata-only with explicit source-qualification
+gaps; neither title nor body was requested. The actual current intersection is
+300 pending, 221 current-retained, 32 retained-prior, ten retained-new, six
+spent-open, five excluded and one coordination record. No candidate remains
+from that publisher slice. Only #6632's existing outcome/gap pair changes and two
+post-snapshot rows are added. Other rows, historical values and restrictions
+remain. Global census/roster reads do not renew #6632's spent final unit.
+
+The [source-admission and residual-tracker reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
+qualifies #6600's five repository-automation source origins under the current
+report class, preserves its earlier refusal, and reuses the complete
+#6600/#6617 correspondence rather than repeating implementation studies.
+Both remain OPEN. Four new whole originals and their complete owner
+discussions preserve distinct outcomes. #14943's verified title clarification follows
+its owner's retained fixture scope; its original and both earlier comments
+are unchanged. No issue is closed by this campaign.
+
+The owner's later qualified outcome and actual merge metadata establish
+#14961's external CLOSED / COMPLETED state after its bounded source delivery.
+Its broader release/adoption and parent owners remain; this is not campaign
+closure credit. A complete six-page observation at
+**2026-11-28 19:39:16 America/Los_Angeles** measures **574 whole OPEN:
+274 original-cohort and 300 inflow**. The earlier paired 574-identity
+observation is preserved separately: #14961 has since departed and
+metadata-only #14975 has arrived. Equal counts are not equal identity sets.
+Relative to the preceding complete 570-identity observation, the actual
+current arrivals are #14943/#14962/#14970/#14975, with no departure from
+that older set.
+
+Current coverage is 300 pending, 220 current-retained, 33 retained-prior,
+nine retained-new, six spent-open, five excluded and one coordination record.
+The new external-closed classification records provider state without
+claiming this campaign's final verification. #14975's title/body and current
+source qualification remain unread/unresolved. Historical counts below
+retain their own observation times. Other nodes, historical values and
+source/resource boundaries remain.
+
 The [materializer and JSON-freeze comparison](journal/2026/11.27-materializer-and-json-freeze.md)
 adds two whole current reports and both discussions. Exact original/follow-up
 source and normal promoted composition correspondence support only a conditional

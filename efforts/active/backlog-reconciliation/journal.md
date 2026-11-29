@@ -3,6 +3,20 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Controlled receiver-origin qualification and an unresolved four-consumer Resume failure](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
+
+- [2026-11-29 - Reviewed #6409 title clarified; whole original, sole explanation and owner conditions independently preserved](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md#independently-verified-open-title-clarification)
+
+- [2026-11-29 - Policy-compatible payload-CWD title proposal and four whole retained consumer/keeper contracts](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
+
+- [2026-11-29 - New native-readiness failure and four whole retained program/phase contracts](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
+
+- [2026-11-29 - Whole runtime-copy receiving; two audited NOT_PLANNED report supersessions and a complete 570-open observation](journal/2026/11.29-further-copy-receiving-and-live-projection.md#actual-whole-receiving-and-separately-audited-supersession)
+
+- [2026-11-29 - Two conditional runtime-copy report receivings and a live instruction-projection keeper](journal/2026/11.29-further-copy-receiving-and-live-projection.md)
+
+- [2026-11-29 - Exact release/tag existence without publication fulfillment; six unchanged keeper studies reused](journal/2026/11.29-release-readback-and-reused-keepers.md)
+
 - [2026-11-27 - One audited materializer completion, distinct JSON failure retained and 570 whole open](journal/2026/11.27-materializer-and-json-freeze.md)
 
 - [2026-11-27 - Two audited earlier verifier report retirements, unchanged human keeper and 571 whole open](journal/2026/11.27-earlier-verifier-inputs.md)

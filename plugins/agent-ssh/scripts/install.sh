@@ -435,16 +435,14 @@ _versioned_activate() {
 # === end install-contract:v3 versioned-venv ===
 
 _bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    if [[ "${ACTION:-}" == uninstall ]]; then
+        . "$SCRIPT_DIR/uninstall-runtime.sh"
+        _uninstall_python
+        return
+    fi
+    [[ -n "${SSH_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_ssh_bootstrap Inspect || return
+    printf '%s\n' "$SSH_BOOTSTRAP_PYTHON"
 }
 
 _payload_hash() {
@@ -516,16 +514,7 @@ _versioned_mark_complete() {
 }
 
 _source_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 &&
-                "$candidate" -I -c 'import sys; assert sys.version_info >= (3, 10)' >/dev/null 2>&1; then
-            command -v "$candidate"
-            return 0
-        fi
-    done
-    _fail 'Source runtime selection requires a bootstrap Python interpreter'
-    return 1
+    _bootstrap_python
 }
 
 _source_runtime_identity() {
@@ -586,19 +575,38 @@ _git_info() {
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_ssh_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    if [[ -n "$site_prefix" && "$site_prefix" != /* ]]; then
+        site_prefix="$PWD/$site_prefix"
+    fi
+    py="$(_bootstrap_python)" || return
+    idx="$(cd -- "$PLUGIN_DIR" && "$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
+
+_create_application_venv() (
+    local support
+    support="$(_ssh_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.11
+    ' ssh-application-construction "$support" "$UV_CMD" "$VENV_DIR"
+)
 _resolve_snapshot_installer_engine_source() {
     local ext="$1"
     local local_engine="$SCRIPT_DIR/installer-engine.$ext"
@@ -663,6 +671,30 @@ _materialize_snapshot_installer_engine() {
         destination="$snapshot_dir/scripts/installer-engine.$ext"
         if [[ "$(cd "$(dirname "$source")" && pwd)/$(basename "$source")" != "$(cd "$(dirname "$destination")" && pwd)/$(basename "$destination")" ]]; then
             cp -f "$source" "$destination"
+        fi
+    done
+    local name support
+    support="$(_ssh_installer_support)" || return 1
+    for name in installer_pip_index.py installer_dependency_policy.py installer_dependency_config.py \
+        bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+        native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
+        source="$SCRIPT_DIR/$name"
+        if [[ ! -f "$source" ]]; then
+            case "$name" in
+                native_owned.sh|native_capture.sh)
+                    source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                *) source="$support/$name" ;;
+            esac
+        fi
+        if [[ ! -f "$source" && "$name" == bootstrap-capture.* ]]; then
+            source="$SCRIPT_DIR/_bootstrap_python/$name"
+        fi
+        [[ -f "$source" ]] || {
+            _fail "Snapshot installer support is unavailable: $name"; return 1;
+        }
+        destination="$snapshot_dir/scripts/$name"
+        if [[ "$source" != "$destination" ]]; then
+            cp -f "$source" "$destination" || return 1
         fi
     done
     local install_sh="$snapshot_dir/scripts/install.sh"
@@ -993,6 +1025,16 @@ _enter_install_lock() {
 # === end install-transaction lock ===
 
 PACKAGE_VERSION="$SRC_VERSION"
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+case "$ACTION:${DRY_RUN:-0}" in
+    install:0|update:0|provision:0) _initialize_ssh_bootstrap Prepare || exit $? ;;
+    stamp:*|status:*)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_ssh_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
 _initialize_source_runtime || exit 1
 if [[ "$ACTION" == uninstall ]]; then
     source "$SCRIPT_DIR/uninstall-runtime.sh"
@@ -1139,23 +1181,7 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-PYTHON_CMD=""
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        if "$candidate" --version 2>&1 | grep -qi python; then
-            PYTHON_CMD="$candidate"
-            break
-        fi
-    fi
-done
-if [[ -z "$PYTHON_CMD" ]]; then
-    _fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-fi
-_ok "Python: $PYTHON_CMD"
-
-_ensure_uv_index
-UV_CMD="$(ensure_uv "$INSTALL_DIR" tool 1 || true)"
+UV_CMD="$SSH_INSTALLER_UV"
 
 mkdir -p "$INSTALL_DIR" "$LOCAL_BIN"
 _ok "Directories: $INSTALL_DIR"
@@ -1172,23 +1198,13 @@ _ok "Session-start hook: $BIN_HOOK_DIR/bootstrap-check.sh"
 
 _versioned_slot_clean || exit 1
 if [[ "$_RUNTIME_CONSTRUCTION_REUSE" != 1 ]]; then
+_ensure_uv_index || exit 1
 if [[ "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" ]]; then
     _versioned_slot_clean
-    if [[ -n "$UV_CMD" ]]; then
-        if ! new_signed_venv "$UV_CMD" "$VENV_DIR" "3.11"; then
-            _step 'uv venv creation failed -- falling back to python -m venv'
-            "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1 || {
-                _fail "Failed to create venv at $VENV_DIR"
-                exit 1
-            }
-        fi
-    else
-        _step 'uv unavailable -- falling back to python -m venv'
-        "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1 || {
-            _fail "Failed to create venv at $VENV_DIR"
-            exit 1
-        }
-    fi
+    _create_application_venv || {
+        _fail "Failed to create managed venv at $VENV_DIR"
+        exit 1
+    }
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1

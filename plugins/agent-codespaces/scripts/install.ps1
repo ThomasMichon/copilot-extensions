@@ -81,6 +81,14 @@ function Copy-InstallerStageDirectory {
 }
 # === end install-contract:v4 payload-copy ===
 . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:CodespacesInstallerSelection = $null
+if (-not $WheelProfile -and $env:OS -eq 'Windows_NT' -and
+    $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
+    $Action -in @('install', 'update', 'provision')) {
+    Initialize-CodespacesBootstrap -Operation Prepare
+    $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:CodespacesInstallerSelection.Python
+}
 
 if ($env:OS -eq 'Windows_NT' -and
     $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
@@ -95,9 +103,13 @@ if ($env:OS -eq 'Windows_NT' -and
             $driverOptions += $name
         }
     }
+    $driverBootstrapPython = if ($script:CodespacesInstallerSelection) {
+        $script:CodespacesInstallerSelection.Python
+    } else { '' }
     $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
         -Plugin 'agent-codespaces' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv
+        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+        -BootstrapPython $driverBootstrapPython
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
@@ -603,37 +615,8 @@ function Remove-ConsoleTrampolines {
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    <# A python to run the stdlib-only versioned_runtime.py helper (#935).
-       Prefers a real base Python via the `py` launcher or PATH -- avoiding the
-       Windows Store alias stub -- before considering a completed active slot.
-       Returns $null if none. #>
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $exe = (Invoke-Hidden -FilePath py -ArgList @('-3', '-c', 'import sys; print(sys.executable)') | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    $uv = Get-Command uv -ErrorAction SilentlyContinue
-    if ($uv) {
-        $previousErrorAction = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $exe = (& $uv.Source python find 3.11 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-                return $exe
-            }
-            $exe = (& $uv.Source run --no-project --python 3.11 python -I -c 'import sys; print(sys.executable)' 2>$null |
-                Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path -LiteralPath $exe -PathType Leaf)) {
-                return $exe
-            }
-        } finally {
-            $ErrorActionPreference = $previousErrorAction
-        }
-    }
-    return $null
+    if (-not $script:CodespacesInstallerSelection) { Initialize-CodespacesBootstrap -Operation Inspect }
+    return $script:CodespacesInstallerSelection.Python
 }
 
 function Invoke-VersionedRuntime {
@@ -644,16 +627,10 @@ function Invoke-VersionedRuntime {
     $ErrorActionPreference = 'Continue'
     try {
         if ($py) {
-            $output = (& $py $vr @Arguments 2>&1 | Out-String -Width 4096).Trim()
+            $output = (& $py -I -B $vr @Arguments 2>&1 | Out-String -Width 4096).Trim()
             return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
         }
-        $uv = Get-Command uv -ErrorAction SilentlyContinue
-        if ($uv) {
-            $output = (& $uv.Source run --no-project --python 3.11 $vr @Arguments 2>&1 |
-                Out-String -Width 4096).Trim()
-            return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
-        }
-        return [pscustomobject]@{ ExitCode = 127; Output = 'no bootstrap Python or uv is available' }
+        return [pscustomobject]@{ ExitCode = 127; Output = 'prepared managed installer Python is unavailable' }
     } finally {
         $ErrorActionPreference = $previousErrorAction
     }
@@ -1025,10 +1002,8 @@ function Invoke-Dev {
     [void](Start-RuntimeConstruction -Python $py -Helper $vr -Root $InstallDir `
         -Version $devVersion -PayloadHash $payloadHash -LinkName '.venv' -DevOwner $owner)
     try {
-    $result = Invoke-UvVenvResilient -VenvDir $devDir `
-        -Arguments @('--python', '3.11', '--allow-existing') -UvCommand $UvCommand
-    if ($result.ExitCode -ne 0 -or -not (Test-PythonVenv -Dir $devDir -Python $devPython)) {
-        Write-ServiceErr "Development venv creation failed at ${devDir}: $($result.Output)"
+    if (-not (New-CodespacesApplicationVenv -Directory $devDir -Python $devPython)) {
+        Write-ServiceErr "Development venv creation failed at ${devDir}"
         return $false
     }
 
@@ -1086,6 +1061,36 @@ function Select-InstallRuntimeGeneration {
     $script:LinkPython = $VenvPython
 }
 
+function New-CodespacesApplicationVenv {
+    param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$Python)
+    $support = Get-CodespacesInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $Directory -VenvPython $Python -UvCommand $UvCommand `
+            -PythonVersion '3.11' -MinimumSignedBaseVersion ([version]'3.11') -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
 function Deploy-Venv {
     Assert-SourceRuntime
     <# Create the Python venv via uv. Deps come from pyproject at package
@@ -1098,49 +1103,8 @@ function Deploy-Venv {
     [void](Invoke-VersionedSlotClean)
     if ($script:RuntimeConstructionReuse) { return $true }
     Assert-Uv
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    # Prefer a SAC-trusted signed base Python via `--copies` so the venv
-    # python.exe is itself signed (Smart App Control blocks the unsigned
-    # uv-managed python + console-script trampoline). Fall back to uv.
-    $signedBase = $null
-    if ($env:OS -eq 'Windows_NT' -and (Get-Command py -ErrorAction SilentlyContinue)) {
-        foreach ($v in '3.13', '3.12', '3.11') {
-            $cand = (& py "-$v" -c "import sys;print(sys.executable)" 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path $cand)) {
-                try { if ((Get-AuthenticodeSignature $cand).Status -eq 'Valid') { $signedBase = $cand; break } } catch {}
-            }
-        }
-    }
-    if ($signedBase -and -not (Test-Path $VenvPython)) {
-        & $signedBase -m venv --copies --without-pip $VenvDir 2>&1 | Out-Null
-        $signedRc = $LASTEXITCODE
-        if (Test-PythonVenv -Dir $VenvDir -Python $VenvPython) {
-            if ($signedRc -ne 0) {
-                Write-ServiceWarn "Signed Python venv creation exited $signedRc after producing a usable venv"
-            }
-        } else {
-            $ErrorActionPreference = $prevEAP
-            Write-ServiceErr "Signed Python venv creation failed validation (exit $signedRc); construction aborted"
-            return $false
-        }
-    }
-    if (-not (Test-Path $VenvPython)) {
-        $result = Invoke-UvVenvResilient -VenvDir $VenvDir `
-            -Arguments @('--python', '3.11', '--allow-existing') -UvCommand $UvCommand
-        if ($result.ExitCode -ne 0 -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-            $result = Invoke-UvVenvResilient -VenvDir $VenvDir `
-                -Arguments @('--allow-existing') -UvCommand $UvCommand
-            if ($result.ExitCode -ne 0 -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-                $ErrorActionPreference = $prevEAP
-                Write-ServiceErr "Venv creation failed (exit $($result.ExitCode)): $($result.Output)"
-                return $false
-            }
-        }
-    }
-    $ErrorActionPreference = $prevEAP
-
-    if (-not (Test-PythonVenv -Dir $VenvDir -Python $VenvPython)) {
+    if (-not (New-CodespacesApplicationVenv -Directory $VenvDir -Python $VenvPython) -or
+        -not (Test-PythonVenv -Dir $VenvDir -Python $VenvPython)) {
         Write-ServiceErr "Venv validation failed at $VenvDir"
         return $false
     }
@@ -1946,6 +1910,17 @@ $installTransaction = $null
 try {
     $ScriptDir = $PSScriptRoot
     . (Join-Path $ScriptDir 'source-runtime.ps1')
+    if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision', 'dev')) {
+        if (-not $script:CodespacesInstallerSelection) { Initialize-CodespacesBootstrap -Operation Prepare }
+    } elseif ($Action -eq 'stamp' -and (
+        (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+        (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')))) {
+        Initialize-CodespacesBootstrap -Operation Inspect
+    }
+    if ($script:CodespacesInstallerSelection) {
+        $script:UvCommand = $script:CodespacesInstallerSelection.Uv
+        $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:CodespacesInstallerSelection.Python
+    }
     if ($Action -eq 'uninstall') {
         . (Join-Path $ScriptDir 'uninstall-runtime.ps1')
         Invoke-StatePreservingUninstall -AdmissionOnly

@@ -233,25 +233,59 @@ class _SessionsMixin:
         self, session_id: str, enabled: bool, *, expected_stop_token: str | None = None,
     ) -> bool:
         """Persist recovery permission only if no newer durable stop forbids it."""
+        from .cold_outages import defer_background_recovery
+        from .managed_stop_state import TOKEN_FAMILY
+
         self = cast("Database", self)
+        if defer_background_recovery(self, session_id, enabled, expected_stop_token):
+            enabled = False
         cursor = self.execute_write(
             "UPDATE sessions SET background_recovery_enabled=? WHERE id=? "
-            "AND (?=0 OR (cold_recovery_stop_token IS ? AND runtime_custody_json IS NULL))",
-            (1 if enabled else 0, session_id, 1 if enabled else 0, expected_stop_token),
+            "AND (?=0 OR (cold_recovery_stop_token IS ? AND runtime_custody_json IS NULL "
+            "AND (cold_recovery_stop_token IS NULL OR instr(cold_recovery_stop_token,?)<>1)))",
+            (1 if enabled else 0, session_id, 1 if enabled else 0, expected_stop_token, TOKEN_FAMILY),
         )
         return enabled and cursor.rowcount == 1
 
-    def request_cold_recovery_stop(self, session_id: str) -> str:
+    def request_cold_recovery_stop(self, session_id: str, *, exact_stop: bool = False) -> str:
         """Persist fresh stop intent before teardown can yield to recovery."""
+        from .managed_stop_state import TOKEN_FAMILY, TOKEN_PREFIX, require_reader_support
+
         self = cast("Database", self)
-        token = uuid.uuid4().hex
-        cursor = self.execute_write(
-            "UPDATE sessions SET cold_recovery_stop_token=?, "
-            "background_recovery_enabled=0 WHERE id=?",
-            (token, session_id),
-        )
-        if cursor.rowcount != 1:
-            raise KeyError(session_id)
+        if exact_stop:
+            from .managed_stop_state import require_writer_support
+
+            require_writer_support()
+        if self.read_only:
+            raise PermissionError("Read-only database cannot execute writes")
+        self.flush()
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT cold_recovery_stop_token FROM sessions WHERE id=?", (session_id,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(session_id)
+                previous = row["cold_recovery_stop_token"]
+                try:
+                    require_reader_support(previous)
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from exc
+                token = uuid.uuid4().hex
+                # Renew an existing contract even while new exact-stop writes are disabled.
+                if exact_stop or previous is not None and previous.startswith(TOKEN_FAMILY):
+                    token = TOKEN_PREFIX + token
+                conn.execute(
+                    "UPDATE sessions SET cold_recovery_stop_token=?, "
+                    "background_recovery_enabled=0 WHERE id=?",
+                    (token, session_id),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
         return token
 
     def clear_cold_recovery_stop(self, session_id: str, expected_token: str | None) -> bool:

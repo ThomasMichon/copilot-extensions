@@ -240,6 +240,19 @@ After the reviewed proposal, the operator admitted execution:
   corpus-wide listing. The bounded opt-in GitHub hinted-item slice
   [#14679](https://github.com/ThomasMichon/copilot-extensions/issues/14679)
   uses the existing page journal; larger discussions and full repair stay open.
+- [x] Realize the reviewed
+  [external provider change-hints proposal](external-provider-hints.md)
+  under [#14961](https://github.com/ThomasMichon/copilot-extensions/issues/14961):
+  negotiate exact v1 intent and optional hinted pages without changing
+  ordinary providers, polling cursors or existing journal ownership.
+  The [source contract](../../../plugins/agent-index/docs/external-provider-hints.md)
+  documents the bounded bridge and its independent release/adoption gates;
+  no live source migrates from this source change.
+- [x] Review and qualify the additive
+  [external-provider work-observation proposal](external-provider-work-observations.md)
+  under [#14979](https://github.com/ThomasMichon/copilot-extensions/issues/14979).
+  Preserve invocation-local counters and unavailable-versus-zero semantics
+  without changing acquisition admission or creating another telemetry owner.
 - [ ] Move authoritative full enumeration into separately budgeted, resumable
   reconciliation slices. A missing checkpoint or expired cursor requests
   visible repair; it must not disguise an unlimited rebuild as a tiny update.
@@ -328,6 +341,10 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   #4222/#4220/#8733/#5302 owners and separate source, consumer, native, release
   and serving evidence.
 
+- [ ] Contribute [strict standalone provider-source admission](standalone-provider-sources.md)
+  under #15037, preserving #5768's service ownership; review the explicit
+  source form and selected-runtime contract before implementation.
+
 ## Validation Plan
 
 - [x] Resolve ALL GP1-GP3 retrieval Plan clauses AND the GPV1-GPV3 technical
@@ -354,6 +371,10 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   distinguishes source retention, required actor-free cases and native execution.
 - [ ] Require separate consumer evidence: shared-engine calls, exact vendored
   provenance, stable retrieval results and measured stage counts on real deltas.
+- [ ] Qualify the [standalone provider-source matrix](standalone-provider-sources.md#validation-matrix):
+  strict parsing, positive external selection, actual selected-core/worker
+  support and pre-effect refusal across upgrade/rollback; native composition
+  stays separate from small required pure controls.
 
 ## Proposal
 
@@ -364,6 +385,10 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+- [2026-11-28/29 external provider boundaries](journal/2026/11.28%20external-provider-boundaries.md):
+  reviewed hint bridge, optional work observations, fresh-worker bootstrap and
+  retained source, consumer and live-adoption gates.
 
 ### 2026-11-25 - Compatibility and retained-regression acceptance
 

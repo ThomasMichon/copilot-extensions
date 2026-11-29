@@ -233,7 +233,7 @@ def test_health_only_advertises_reconciliation_with_control_authority(
         assert health.status_code == 200
         assert (health.json().get("handoff_claim_contract") == CONTRACT) == bool(control_token)
         assert api.post("/tasks/T1/handoff-claim", json={}).status_code == (
-            503 if control_token is None else 403
+            403 if control_token else 503
         )
 
 

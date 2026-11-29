@@ -1,0 +1,9 @@
+{
+  "comment": "Retain passive workspace identity during degraded discovery and resolve exact native assignments.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

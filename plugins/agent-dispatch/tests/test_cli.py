@@ -2,22 +2,34 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import shutil
 import subprocess
+import sys
 import time
 import types
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from agent_dispatch import (
+    coordinator_cli,
+    create_cli,
+    shared_cli,
+    supervisor_status_io,
+    task_lifecycle_cli,
+    task_query_cli,
+)
 from agent_dispatch.__main__ import (
     _parse_affinity,
-    _resolve_bind_host_resilient,
     _resolve_client_target,
     build_parser,
     main,
 )
+from agent_dispatch.coordinator_cli import _resolve_bind_host_resilient
 
 # `printf` is not available as a standalone executable on Windows; skip the
 # one test below that shells out to it (no-shell subprocess, shlex-split) on
@@ -29,7 +41,7 @@ _needs_printf = pytest.mark.skipif(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_cli_discovery(monkeypatch, tmp_path):
+def _isolate_cli_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Point endpoint + routing discovery at empty tmp dirs so target resolution is
     deterministic and never reads a live coordinator's rendezvous / routing table."""
     monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(tmp_path / "run"))
@@ -41,14 +53,16 @@ def _isolate_cli_discovery(monkeypatch, tmp_path):
 # -- SSH-transport failover routing (_should_ssh_failover + _client) ---------
 
 
-def test_should_ssh_failover_none_when_unset(monkeypatch):
+def test_should_ssh_failover_none_when_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__ as m
 
     monkeypatch.delenv("AGENT_DISPATCH_FAILOVER_MACHINE", raising=False)
     assert m._should_ssh_failover(_args(["list"])) is None
 
 
-def test_should_ssh_failover_none_on_explicit_url_or_shared(monkeypatch):
+def test_should_ssh_failover_none_on_explicit_url_or_shared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_dispatch import __main__ as m
 
     monkeypatch.setenv("AGENT_DISPATCH_FAILOVER_MACHINE", "peer-host")
@@ -58,7 +72,7 @@ def test_should_ssh_failover_none_on_explicit_url_or_shared(monkeypatch):
     assert m._should_ssh_failover(_args(["--shared", "list"])) is None
 
 
-def test_should_ssh_failover_none_when_local_live(monkeypatch):
+def test_should_ssh_failover_none_when_local_live(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__ as m
 
     monkeypatch.setenv("AGENT_DISPATCH_FAILOVER_MACHINE", "peer-host")
@@ -67,7 +81,7 @@ def test_should_ssh_failover_none_when_local_live(monkeypatch):
     assert m._should_ssh_failover(_args(["list"])) is None
 
 
-def test_should_ssh_failover_none_when_not_a_peer(monkeypatch):
+def test_should_ssh_failover_none_when_not_a_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__ as m
 
     monkeypatch.setenv("AGENT_DISPATCH_FAILOVER_MACHINE", "myself")
@@ -76,7 +90,7 @@ def test_should_ssh_failover_none_when_not_a_peer(monkeypatch):
     assert m._should_ssh_failover(_args(["list"])) is None
 
 
-def test_should_ssh_failover_returns_peer_when_local_down(monkeypatch):
+def test_should_ssh_failover_returns_peer_when_local_down(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__ as m
 
     monkeypatch.setenv("AGENT_DISPATCH_FAILOVER_MACHINE", "peer-host")
@@ -85,7 +99,7 @@ def test_should_ssh_failover_returns_peer_when_local_down(monkeypatch):
     assert m._should_ssh_failover(_args(["list"])) == "peer-host"
 
 
-def test_client_opens_and_owns_ssh_tunnel_on_failover(monkeypatch):
+def test_client_opens_and_owns_ssh_tunnel_on_failover(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__ as m
 
     monkeypatch.setattr(m, "_should_ssh_failover", lambda _args: "peer-host")
@@ -95,7 +109,7 @@ def test_client_opens_and_owns_ssh_tunnel_on_failover(monkeypatch):
         base_url = "http://127.0.0.1:59123"
         closed = False
 
-        def close(self):
+        def close(self) -> None:
             type(self).closed = True
 
     fake = _FakeTunnel()
@@ -107,14 +121,14 @@ def test_client_opens_and_owns_ssh_tunnel_on_failover(monkeypatch):
     assert _FakeTunnel.closed is True
 
 
-def test_client_failover_tunnel_unavailable_exits(monkeypatch):
+def test_client_failover_tunnel_unavailable_exits(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__ as m
     from agent_dispatch import ssh_tunnel
 
     monkeypatch.setattr(m, "_should_ssh_failover", lambda _args: "peer-host")
     monkeypatch.setattr(m, "_ensure_local_coordinator", lambda _args: None)
 
-    def _boom(_peer):
+    def _boom(_peer: Any) -> None:
         raise ssh_tunnel.TunnelUnavailable("ssh down")
 
     monkeypatch.setattr("agent_dispatch.ssh_tunnel.open_coordinator_tunnel", _boom)
@@ -122,7 +136,7 @@ def test_client_failover_tunnel_unavailable_exits(monkeypatch):
         m._client(_args(["list"]))
 
 
-def test_parse_affinity():
+def test_parse_affinity() -> None:
     assert _parse_affinity(["agent=w1", "worktree=wt-2"]) == {"agent": "w1", "worktree": "wt-2"}
     assert _parse_affinity(None) == {}
 
@@ -130,17 +144,20 @@ def test_parse_affinity():
 # -- steer wake ownership ----------------------------------------------------
 
 
-def test_steer_uses_coordinator_wake_result(monkeypatch, capsys):
+def test_steer_uses_coordinator_wake_result(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def steer(self, task_id, **kwargs):
+        def steer(self, task_id: Any, **kwargs: Any) -> Any:
             assert task_id == "task-1"
             assert kwargs["wake"] is True
             return {
@@ -162,18 +179,18 @@ def test_steer_uses_coordinator_wake_result(monkeypatch, capsys):
 
 
 def test_steer_never_performs_local_wake_for_old_coordinator(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     import json
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def steer(self, task_id, **_kwargs):
+        def steer(self, task_id: Any, **_kwargs: Any) -> Any:
             return {"id": task_id, "owner": "host/worktree-1"}
 
     monkeypatch.setattr("agent_dispatch.__main__._client", lambda _args: FakeClient())
@@ -185,19 +202,22 @@ def test_steer_never_performs_local_wake_for_old_coordinator(
     assert output["wake_status"] == "unsupported"
 
 
-def test_card_set_routes_through_root_owner_and_client(monkeypatch, capsys):
+def test_card_set_routes_through_root_owner_and_client(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__ as m
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def set_card(self, task_id, worker_id, *, card):
+        def set_card(self, task_id: Any, worker_id: Any, *, card: Any) -> Any:
             seen.update(task_id=task_id, worker_id=worker_id, card=card)
             return {"id": task_id, "card": card}
 
@@ -225,17 +245,20 @@ def test_card_set_routes_through_root_owner_and_client(monkeypatch, capsys):
     assert output["id"] == "task-9"
 
 
-def test_card_draft_save_routes_through_root_client(monkeypatch, capsys):
-    saved = {}
+def test_card_draft_save_routes_through_root_client(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    saved: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def save_card_draft(self, task_id, *, fields):
+        def save_card_draft(self, task_id: Any, *, fields: Any) -> Any:
             saved.update(task_id=task_id, fields=fields)
             return {"id": task_id, "fields": fields}
 
@@ -248,21 +271,24 @@ def test_card_draft_save_routes_through_root_client(monkeypatch, capsys):
     assert output["id"] == "task-8"
 
 
-def test_card_show_routes_through_root_client(monkeypatch, capsys):
-    seen = {"get": [], "steer_log": []}
+def test_card_show_routes_through_root_client(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen: dict[str, list[Any]] = {"get": [], "steer_log": []}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             seen["get"].append(task_id)
             return {"card": {"title": "Need answer"}, "awaiting_steer": True, "card_draft": None}
 
-        def steer_log(self, task_id):
+        def steer_log(self, task_id: Any) -> Any:
             seen["steer_log"].append(task_id)
             return [{"fields": {"decision": "revise"}}]
 
@@ -277,17 +303,20 @@ def test_card_show_routes_through_root_client(monkeypatch, capsys):
     assert output["awaiting_steer"] is True
 
 
-def test_card_draft_clear_routes_through_root_client(monkeypatch, capsys):
+def test_card_draft_clear_routes_through_root_client(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     cleared = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def clear_card_draft(self, task_id):
+        def clear_card_draft(self, task_id: Any) -> Any:
             cleared["task_id"] = task_id
             return {"id": task_id, "cleared": True}
 
@@ -300,19 +329,22 @@ def test_card_draft_clear_routes_through_root_client(monkeypatch, capsys):
     assert output == {"id": "task-5", "cleared": True}
 
 
-def test_steer_take_routes_through_root_owner_and_client(monkeypatch, capsys):
+def test_steer_take_routes_through_root_owner_and_client(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__ as m
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def steer_take(self, task_id, worker_id, *, all_pending=False):
+        def steer_take(self, task_id: Any, worker_id: Any, *, all_pending: Any = False) -> Any:
             seen.update(task_id=task_id, worker_id=worker_id, all_pending=all_pending)
             return [{"task_id": task_id, "worker_id": worker_id}]
 
@@ -329,37 +361,36 @@ def test_steer_take_routes_through_root_owner_and_client(monkeypatch, capsys):
 # -- coordinator target resolution: local vs shared/elected -----------------
 
 
-def _args(argv):
+def _args(argv: list[str]) -> argparse.Namespace:
     return build_parser().parse_args(argv)
 
 
-def test_spawn_route_default_is_local_discovery():
-    from agent_dispatch import __main__ as m
+def test_spawn_route_default_is_local_discovery() -> None:
 
-    assert m._spawn_route(_args(["create", "x", "--spawn"])) == ""
-
-
-def test_spawn_route_shared_is_moniker():
-    from agent_dispatch import __main__ as m
-
-    assert m._spawn_route(_args(["--shared", "create", "x", "--spawn"])) == " --shared"
+    assert create_cli._spawn_route(_args(["create", "x", "--spawn"])) == ""
 
 
-def test_spawn_route_raw_url_fails_loud():
-    from agent_dispatch import __main__ as m
+def test_spawn_route_shared_is_moniker() -> None:
+
+    assert create_cli._spawn_route(_args(["--shared", "create", "x", "--spawn"])) == " --shared"
+
+
+def test_spawn_route_raw_url_fails_loud() -> None:
 
     with pytest.raises(SystemExit, match="cannot be pinned to a raw --url"):
-        m._spawn_route(_args(["--url", "http://x:9847", "create", "y", "--spawn"]))
+        create_cli._spawn_route(_args(["--url", "http://x:9847", "create", "y", "--spawn"]))
 
 
-def test_resolve_target_explicit_url_wins(monkeypatch):
+def test_resolve_target_explicit_url_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_DISPATCH_SHARED_URL", "https://coordinator.example/dispatch")
     args = _args(["--url", "http://direct:9847", "--shared", "list"])
     url, _ = _resolve_client_target(args)
     assert url == "http://direct:9847"  # --url trumps --shared
 
 
-def test_resolve_target_shared_routes_to_shared_coordinator(monkeypatch):
+def test_resolve_target_shared_routes_to_shared_coordinator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("AGENT_DISPATCH_SHARED_URL", "https://coordinator.example/dispatch")
     monkeypatch.setenv("AGENT_DISPATCH_SHARED_TOKEN", "shared-secret")
     args = _args(["--shared", "list"])
@@ -368,7 +399,7 @@ def test_resolve_target_shared_routes_to_shared_coordinator(monkeypatch):
     assert token == "shared-secret"
 
 
-def test_resolve_target_shared_unconfigured_errors_loudly(monkeypatch):
+def test_resolve_target_shared_unconfigured_errors_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
     import pytest
 
     monkeypatch.delenv("AGENT_DISPATCH_SHARED_URL", raising=False)
@@ -377,7 +408,7 @@ def test_resolve_target_shared_unconfigured_errors_loudly(monkeypatch):
         _resolve_client_target(args)
 
 
-def test_resolve_target_local_default(monkeypatch):
+def test_resolve_target_local_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_DISPATCH_URL", raising=False)
     monkeypatch.delenv("AGENT_DISPATCH_SHARED_URL", raising=False)
     monkeypatch.setattr("agent_dispatch.netinfo.is_wsl", lambda: False)
@@ -386,7 +417,9 @@ def test_resolve_target_local_default(monkeypatch):
     assert url == "http://127.0.0.1:9847"
 
 
-def test_resolve_target_falls_back_to_shared_when_local_down(monkeypatch):
+def test_resolve_target_falls_back_to_shared_when_local_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Failover: local coordinator not live + a shared coordinator configured ->
     # dispatch transparently onto the shared/hosted (standby) coordinator.
     monkeypatch.delenv("AGENT_DISPATCH_URL", raising=False)
@@ -399,7 +432,7 @@ def test_resolve_target_falls_back_to_shared_when_local_down(monkeypatch):
     assert token == "shared-secret"
 
 
-def test_resolve_target_prefers_local_when_live(monkeypatch):
+def test_resolve_target_prefers_local_when_live(monkeypatch: pytest.MonkeyPatch) -> None:
     # A shared coordinator is configured, but the local one is live -> local wins
     # (no unnecessary cross-machine hop).
     monkeypatch.delenv("AGENT_DISPATCH_URL", raising=False)
@@ -421,7 +454,7 @@ def test_resolve_target_prefers_local_when_live(monkeypatch):
 # flags so a pinned target keeps applying to every tick, but nothing else.
 
 
-def test_reexec_argv_default_has_no_extra_flags():
+def test_reexec_argv_default_has_no_extra_flags() -> None:
     from agent_dispatch.producers_cli import _reexec_argv
 
     args = _args(["emitter", "serve", "spec.json", "--holder", "h"])
@@ -429,7 +462,7 @@ def test_reexec_argv_default_has_no_extra_flags():
     assert argv[1:] == ["-m", "agent_dispatch"]
 
 
-def test_reexec_argv_preserves_pinned_url_and_token():
+def test_reexec_argv_preserves_pinned_url_and_token() -> None:
     from agent_dispatch.producers_cli import _reexec_argv
 
     args = _args(
@@ -449,7 +482,7 @@ def test_reexec_argv_preserves_pinned_url_and_token():
     ]
 
 
-def test_reexec_argv_preserves_shared_flag():
+def test_reexec_argv_preserves_shared_flag() -> None:
     from agent_dispatch.producers_cli import _reexec_argv
 
     args = _args(["--shared", "schedule", "serve", "spec.json"])
@@ -457,7 +490,10 @@ def test_reexec_argv_preserves_shared_flag():
     assert argv[1:] == ["-m", "agent_dispatch", "--shared"]
 
 
-def test_cmd_emitter_serve_wires_reexec_argv_through(tmp_path, monkeypatch):
+def test_cmd_emitter_serve_wires_reexec_argv_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Integration coverage: ``agent-dispatch emitter serve`` must actually
     pass ``_reexec_argv(args)`` (not a stale/hand-built prefix) to
     ``emitter.serve`` -- proving the pinned-target/local-discovery routing
@@ -471,7 +507,7 @@ def test_cmd_emitter_serve_wires_reexec_argv_through(tmp_path, monkeypatch):
 
     captured = {}
 
-    def fake_serve(spec, **kwargs):
+    def fake_serve(spec: Any, **kwargs: Any) -> None:
         captured["spec"] = spec
         captured["kwargs"] = kwargs
 
@@ -492,7 +528,10 @@ def test_cmd_emitter_serve_wires_reexec_argv_through(tmp_path, monkeypatch):
     ]
 
 
-def test_cmd_schedule_serve_wires_reexec_argv_through(tmp_path, monkeypatch):
+def test_cmd_schedule_serve_wires_reexec_argv_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Same integration coverage as above, for the plain (non-registry)
     ``schedule serve`` branch."""
     from agent_dispatch import producers_cli
@@ -503,7 +542,7 @@ def test_cmd_schedule_serve_wires_reexec_argv_through(tmp_path, monkeypatch):
 
     captured = {}
 
-    def fake_serve(spec, **kwargs):
+    def fake_serve(spec: Any, **kwargs: Any) -> None:
         captured["spec"] = spec
         captured["kwargs"] = kwargs
 
@@ -520,7 +559,7 @@ def test_cmd_schedule_serve_wires_reexec_argv_through(tmp_path, monkeypatch):
 # -- supervise override (operator kill-switch) -------------------------------
 
 
-def _write_reviewer_loop(path):
+def _write_reviewer_loop(path: Path) -> None:
     path.parent.mkdir(parents=True)
     path.write_text(
         json.dumps(
@@ -549,26 +588,31 @@ def _write_reviewer_loop(path):
 
 
 class _LoopClient:
-    def __init__(self, registrations=None, tasks=None, reservations=None):
+    def __init__(
+        self,
+        registrations: Any = None,
+        tasks: Any = None,
+        reservations: Any = None,
+    ) -> None:
         self.registrations = registrations or []
         self.tasks = tasks or []
         self.reservations = reservations or []
-        self.list_calls = []
+        self.list_calls: list[dict[str, Any]] = []
 
-    def __enter__(self):
+    def __enter__(self) -> Any:
         return self
 
-    def __exit__(self, *_args):
+    def __exit__(self, *_args: Any) -> None:
         return None
 
-    def list_registrations(self, **_scope):
+    def list_registrations(self, **_scope: Any) -> Any:
         return self.registrations
 
-    def list(self, **_scope):
+    def list(self, **_scope: Any) -> Any:
         self.list_calls.append(_scope)
         return self.tasks
 
-    def list_reservations(self, **_scope):
+    def list_reservations(self, **_scope: Any) -> Any:
         task_id = _scope.get("task_id")
         matches = [
             reservation
@@ -579,8 +623,8 @@ class _LoopClient:
 
 
 def test_reviewer_loop_setup_registers_repo_pointer_idempotently(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
     registrar_dir = tmp_path / "state"
     _write_reviewer_loop(declaration)
@@ -601,7 +645,10 @@ def test_reviewer_loop_setup_registers_repo_pointer_idempotently(
     assert second["changed"] is False
 
 
-def test_reviewer_loop_setup_rejects_non_repo_declaration(tmp_path, capsys):
+def test_reviewer_loop_setup_rejects_non_repo_declaration(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     declaration = tmp_path / "plain" / "review.json"
     _write_reviewer_loop(declaration)
 
@@ -611,8 +658,8 @@ def test_reviewer_loop_setup_rejects_non_repo_declaration(tmp_path, capsys):
 
 
 def test_reviewer_loop_setup_refuses_pointer_name_collision(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch.registrar_discovery import add_pointer
 
     declaration = tmp_path / "one" / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -626,8 +673,8 @@ def test_reviewer_loop_setup_refuses_pointer_name_collision(
 
 
 def test_reviewer_loop_setup_overlay_preserves_existing_pointer_owner(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch.registrar_discovery import add_pointer
 
     repo = tmp_path / "repo"
@@ -653,8 +700,8 @@ def test_reviewer_loop_setup_overlay_preserves_existing_pointer_owner(
 
 
 def test_reviewer_loop_inspect_expands_declared_units(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -676,8 +723,8 @@ def test_reviewer_loop_inspect_expands_declared_units(
 
 
 def test_reviewer_loop_inspect_resolves_a_repo_root_relative_extends_ref(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Regression guard: `_reviewer_loop_declarations` must derive
     `repo_root` and pass it to `read_declaration_file_set`, since a
     repo-local `extends:` ref is defined relative to the repo root -- not
@@ -736,8 +783,8 @@ def test_reviewer_loop_inspect_resolves_a_repo_root_relative_extends_ref(
 
 
 def test_reviewer_loop_status_reports_joined_healthy_state(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -751,9 +798,9 @@ def test_reviewer_loop_status_reports_joined_healthy_state(
     monkeypatch.setattr(
         "agent_dispatch.remote_dispatch.local_machine", lambda: "host-a"
     )
-    from agent_dispatch.supervisor_daemon import supervisor_lease_scope
+    from agent_dispatch.supervisor_registration import supervisor_lease_scope
 
-    status_path = m._supervisor_runtime_status_path(
+    status_path = supervisor_status_io.runtime_status_path(
         supervisor_lease_scope("host-a", "default")
     )
     status_path.parent.mkdir(parents=True, exist_ok=True)
@@ -783,8 +830,8 @@ def test_reviewer_loop_status_reports_joined_healthy_state(
 
 
 def test_reviewer_loop_status_requires_pointer_owner_match(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -807,10 +854,10 @@ def test_reviewer_loop_status_requires_pointer_owner_match(
 
 
 def test_reviewer_loop_status_rejects_fresh_snapshot_after_daemon_exit(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
-    from agent_dispatch.supervisor_daemon import supervisor_lease_scope
+    from agent_dispatch.supervisor_registration import supervisor_lease_scope
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
     _write_reviewer_loop(declaration)
@@ -822,7 +869,7 @@ def test_reviewer_loop_status_rejects_fresh_snapshot_after_daemon_exit(
     capsys.readouterr()
     monkeypatch.setattr(m, "_client", lambda _args, **_kwargs: _LoopClient())
     monkeypatch.setattr("agent_dispatch.single_instance.is_locked", lambda _path: False)
-    status_path = m._supervisor_runtime_status_path(
+    status_path = supervisor_status_io.runtime_status_path(
         supervisor_lease_scope("host-a", "default")
     )
     status_path.parent.mkdir(parents=True, exist_ok=True)
@@ -854,14 +901,14 @@ def test_reviewer_loop_status_rejects_fresh_snapshot_after_daemon_exit(
 
 
 def test_reviewer_loop_doctor_reports_supervisor_stalled_not_merely_unserved(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The daemon is alive (running=True, is_locked=True) and its last-known
     ``running`` list is fresh, but a reconcile cycle started long ago and
     never finished -- the exact live-incident signature (a wedged single-
     threaded reconcile call), distinct from a genuinely dead daemon."""
     from agent_dispatch import __main__ as m
-    from agent_dispatch.supervisor_daemon import supervisor_lease_scope
+    from agent_dispatch.supervisor_registration import supervisor_lease_scope
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
     _write_reviewer_loop(declaration)
@@ -873,7 +920,7 @@ def test_reviewer_loop_doctor_reports_supervisor_stalled_not_merely_unserved(
     capsys.readouterr()
     monkeypatch.setattr(m, "_client", lambda _args, **_kwargs: _LoopClient())
     monkeypatch.setattr("agent_dispatch.single_instance.is_locked", lambda _path: True)
-    status_path = m._supervisor_runtime_status_path(
+    status_path = supervisor_status_io.runtime_status_path(
         supervisor_lease_scope("host-a", "default")
     )
     status_path.parent.mkdir(parents=True, exist_ok=True)
@@ -908,8 +955,8 @@ def test_reviewer_loop_doctor_reports_supervisor_stalled_not_merely_unserved(
 
 
 def test_reviewer_loop_status_canonicalizes_repository_filter(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -946,8 +993,8 @@ def test_reviewer_loop_status_canonicalizes_repository_filter(
 
 
 def test_reviewer_loop_status_reports_transport_failure_as_json(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -957,7 +1004,7 @@ def test_reviewer_loop_status_reports_transport_failure_as_json(
     capsys.readouterr()
 
     class UnavailableClient(_LoopClient):
-        def list_registrations(self, **_scope):
+        def list_registrations(self, **_scope: Any) -> None:
             raise httpx.ConnectError("coordinator unavailable")
 
     import httpx
@@ -977,8 +1024,8 @@ def test_reviewer_loop_status_reports_transport_failure_as_json(
 
 
 def test_reviewer_loop_doctor_reports_missing_unserved_and_recovery(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -1041,8 +1088,8 @@ def test_reviewer_loop_doctor_reports_missing_unserved_and_recovery(
 
 
 def test_reviewer_loop_doctor_does_not_suggest_impossible_rearm(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -1081,7 +1128,10 @@ def test_reviewer_loop_doctor_does_not_suggest_impossible_rearm(
     assert "requires at least 3 failed spawns" in item["recovery"]
 
 
-def test_reviewer_loop_requires_unambiguous_owner(tmp_path, capsys):
+def test_reviewer_loop_requires_unambiguous_owner(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     declaration = tmp_path / "unregistered" / "review.json"
     _write_reviewer_loop(declaration)
 
@@ -1091,8 +1141,8 @@ def test_reviewer_loop_requires_unambiguous_owner(tmp_path, capsys):
 
 
 def test_reviewer_loop_disable_and_enable_are_loop_wide(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -1118,8 +1168,8 @@ def test_reviewer_loop_disable_and_enable_are_loop_wide(
 
 
 def test_reviewer_loop_disable_does_not_require_coordinator(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -1148,15 +1198,15 @@ def test_reviewer_loop_disable_does_not_require_coordinator(
 
 
 def test_reviewer_loop_side_load_uses_declared_emitter(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
     _write_reviewer_loop(declaration)
-    observed = {}
+    observed: dict[str, Any] = {}
 
-    def fake_side_load(client, registration, change_ref, **scope):
+    def fake_side_load(client: Any, registration: Any, change_ref: Any, **scope: Any) -> Any:
         observed.update(
             client=client,
             registration=registration,
@@ -1195,8 +1245,8 @@ def test_reviewer_loop_side_load_uses_declared_emitter(
 
 
 def test_reviewer_loop_side_load_refuses_inactive_source(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -1231,8 +1281,8 @@ def test_reviewer_loop_side_load_refuses_inactive_source(
 
 
 def test_reviewer_loop_side_load_refuses_disabled_source(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
 
     declaration = tmp_path / "repo" / ".agent-dispatch" / "registrar" / "review.json"
@@ -1266,8 +1316,8 @@ def test_reviewer_loop_side_load_refuses_disabled_source(
 
 
 def test_reviewer_loop_honors_equivalent_legacy_override(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
     from agent_dispatch.overrides import save_overrides
     from agent_dispatch.registrar_discovery import read_declaration_file_set
@@ -1321,8 +1371,8 @@ def test_reviewer_loop_honors_equivalent_legacy_override(
 
 
 def test_reviewer_loop_does_not_adopt_conflicting_direct_registration(
-    tmp_path, monkeypatch, capsys
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__ as m
     from agent_dispatch.overrides import save_overrides
     from agent_dispatch.registrar_discovery import read_declaration_file_set
@@ -1366,7 +1416,7 @@ def test_reviewer_loop_does_not_adopt_conflicting_direct_registration(
     }
 
 
-def test_override_parser_shapes_namespace():
+def test_override_parser_shapes_namespace() -> None:
     args = _args(["supervise", "override", "disable", "declared:general:general",
                   "--reason", "runaway"])
     assert args.supervise_command == "override"
@@ -1375,7 +1425,11 @@ def test_override_parser_shapes_namespace():
     assert args.reason == "runaway"
 
 
-def test_override_disable_enable_roundtrip_via_cli(monkeypatch, tmp_path, capsys):
+def test_override_disable_enable_roundtrip_via_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     from agent_dispatch import overrides as ov
@@ -1404,7 +1458,7 @@ def test_override_disable_enable_roundtrip_via_cli(monkeypatch, tmp_path, capsys
     assert ov.load_overrides(ovpath) == {}
 
 
-def test_override_parser_shapes_the_machine_flag():
+def test_override_parser_shapes_the_machine_flag() -> None:
     args = _args(["supervise", "override", "disable", "u1", "--machine", "peer-box"])
     assert args.machine == "peer-box"
     args = _args(["supervise", "override", "enable", "u1", "--machine", "peer-box"])
@@ -1414,7 +1468,11 @@ def test_override_parser_shapes_the_machine_flag():
         _args(["supervise", "override", "list", "--machine", "peer-box"])
 
 
-def test_override_disable_with_machine_local_is_unaffected(monkeypatch, tmp_path, capsys):
+def test_override_disable_with_machine_local_is_unaffected(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """`--machine` naming *this* machine (or left unset) must behave exactly
     like no `--machine` at all -- `is_peer_machine` already returns False for
     the local machine, so the existing local code path runs unchanged."""
@@ -1435,7 +1493,10 @@ def test_override_disable_with_machine_local_is_unaffected(monkeypatch, tmp_path
     assert ov.overridden_off_ids(ov.load_overrides(ovpath)) == {"u1"}
 
 
-def test_override_disable_with_machine_dispatches_remotely(monkeypatch, capsys):
+def test_override_disable_with_machine_dispatches_remotely(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """`--machine <peer>` must run the mutation *on the peer* over SSH,
     streaming its JSON straight through -- never touch this machine's own
     override store."""
@@ -1444,7 +1505,7 @@ def test_override_disable_with_machine_dispatches_remotely(monkeypatch, capsys):
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "this-box")
     captured = {}
 
-    def fake_browse_remote(machine, argv, **kwargs):
+    def fake_browse_remote(machine: Any, argv: list[str], **kwargs: Any) -> Any:
         captured["machine"] = machine
         captured["argv"] = argv
         return types.SimpleNamespace(
@@ -1469,13 +1530,16 @@ def test_override_disable_with_machine_dispatches_remotely(monkeypatch, capsys):
     assert out == {"id": "u1", "overridden_off": True, "reason": "boom"}
 
 
-def test_override_enable_with_machine_dispatches_remotely(monkeypatch, capsys):
+def test_override_enable_with_machine_dispatches_remotely(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import remote_dispatch
 
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "this-box")
     captured = {}
 
-    def fake_browse_remote(machine, argv, **kwargs):
+    def fake_browse_remote(machine: Any, argv: list[str], **kwargs: Any) -> Any:
         captured["machine"] = machine
         captured["argv"] = argv
         return types.SimpleNamespace(
@@ -1494,7 +1558,10 @@ def test_override_enable_with_machine_dispatches_remotely(monkeypatch, capsys):
     assert out == {"id": "u1", "overridden_off": False, "cleared": True}
 
 
-def test_override_with_machine_propagates_remote_failure(monkeypatch, capsys):
+def test_override_with_machine_propagates_remote_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """A failed remote mutation (non-zero exit) surfaces the same diagnosed
     error `_browse_peer` already produces for a peer-queue browse, and the
     command's own exit code reflects the remote failure."""
@@ -1502,7 +1569,7 @@ def test_override_with_machine_propagates_remote_failure(monkeypatch, capsys):
 
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "this-box")
 
-    def fake_browse_remote(machine, argv, **kwargs):
+    def fake_browse_remote(machine: Any, argv: list[str], **kwargs: Any) -> Any:
         return types.SimpleNamespace(returncode=127, stdout="", stderr="")
 
     monkeypatch.setattr(remote_dispatch, "browse_remote", fake_browse_remote)
@@ -1515,12 +1582,15 @@ def test_override_with_machine_propagates_remote_failure(monkeypatch, capsys):
     assert "not installed" in err
 
 
-def test_override_with_machine_reports_unavailable_ssh(monkeypatch, capsys):
+def test_override_with_machine_reports_unavailable_ssh(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import remote_dispatch
 
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "this-box")
 
-    def fake_browse_remote(machine, argv, **kwargs):
+    def fake_browse_remote(machine: Any, argv: list[str], **kwargs: Any) -> None:
         raise remote_dispatch.RemoteDispatchUnavailable("ssh not found on PATH")
 
     monkeypatch.setattr(remote_dispatch, "browse_remote", fake_browse_remote)
@@ -1531,7 +1601,7 @@ def test_override_with_machine_reports_unavailable_ssh(monkeypatch, capsys):
     assert "unavailable" in capsys.readouterr().err
 
 
-def test_parser_create_flags():
+def test_parser_create_flags() -> None:
     args = build_parser().parse_args(
         [
             "create",
@@ -1552,7 +1622,7 @@ def test_parser_create_flags():
     assert args.require_verification is True
 
 
-def test_parser_create_goal_flags():
+def test_parser_create_goal_flags() -> None:
     args = build_parser().parse_args(
         ["create", "pursue", "--goal", "reach X", "--done-criteria", "X is met"]
     )
@@ -1560,13 +1630,13 @@ def test_parser_create_goal_flags():
     assert args.done_criteria == "X is met"
 
 
-def test_parser_create_goal_flags_default_none():
+def test_parser_create_goal_flags_default_none() -> None:
     args = build_parser().parse_args(["create", "plain"])
     assert args.goal is None
     assert args.done_criteria is None
 
 
-def test_parser_create_producer_fence_flags():
+def test_parser_create_producer_fence_flags() -> None:
     args = build_parser().parse_args(
         [
             "create",
@@ -1591,23 +1661,26 @@ def test_parser_create_producer_fence_flags():
     assert args.producer_request_id == "request-4"
 
 
-def test_producer_fence_status_and_handoff_cli(monkeypatch, capsys):
+def test_producer_fence_status_and_handoff_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
-    calls = []
+    calls: list[tuple[Any, ...]] = []
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def producer_scope_status(self, repo, source):
+        def producer_scope_status(self, repo: Any, source: Any) -> Any:
             calls.append(("status", repo, source))
             return {"managed": False, "scope": {"repo": repo, "source": source}}
 
-        def handoff_producer_scope(self, repo, source, **kwargs):
+        def handoff_producer_scope(self, repo: Any, source: Any, **kwargs: Any) -> Any:
             calls.append(("handoff", repo, source, kwargs))
             return {
                 "managed": True,
@@ -1649,19 +1722,22 @@ def test_producer_fence_status_and_handoff_cli(monkeypatch, capsys):
     }
 
 
-def test_create_cli_sends_producer_fence(monkeypatch, capsys):
+def test_create_cli_sends_producer_fence(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def create(self, title, **kwargs):
+        def create(self, title: Any, **kwargs: Any) -> Any:
             seen.update(title=title, **kwargs)
             return {"id": "task-1", "status": "queued", "owner": None}
 
@@ -1700,19 +1776,22 @@ def test_create_cli_sends_producer_fence(monkeypatch, capsys):
     assert seen["producer_request_id"] == "request-1"
 
 
-def test_create_cli_criteria_json_merges_into_labels(monkeypatch, capsys):
+def test_create_cli_criteria_json_merges_into_labels(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def create(self, title, **kwargs):
+        def create(self, title: Any, **kwargs: Any) -> Any:
             seen.update(title=title, **kwargs)
             return {"id": "task-1", "status": "queued", "owner": None}
 
@@ -1735,14 +1814,20 @@ def test_create_cli_criteria_json_merges_into_labels(monkeypatch, capsys):
     assert seen["labels"] == ["manual", "review", "docs"]
 
 
-def test_create_cli_criteria_json_invalid_json_errors(monkeypatch, capsys):
+def test_create_cli_criteria_json_invalid_json_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr("agent_dispatch.__main__._scope_repo", lambda _args: "repo")
     args = _args(["create", "x", "--criteria-json", "not json"])
     assert args.func(args) == 2
     assert "must be valid JSON" in capsys.readouterr().err
 
 
-def test_create_cli_criteria_json_rejects_non_array(monkeypatch, capsys):
+def test_create_cli_criteria_json_rejects_non_array(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     monkeypatch.setattr("agent_dispatch.__main__._scope_repo", lambda _args: "repo")
@@ -1753,18 +1838,18 @@ def test_create_cli_criteria_json_rejects_non_array(monkeypatch, capsys):
 
 
 def test_create_cli_ignores_capability_env_for_unmanaged_create(
-    monkeypatch, capsys
-):
-    seen = {}
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def create(self, title, **kwargs):
+        def create(self, title: Any, **kwargs: Any) -> Any:
             seen.update(title=title, **kwargs)
             return {"id": "task-1", "status": "queued", "owner": None}
 
@@ -1785,18 +1870,18 @@ def test_create_cli_ignores_capability_env_for_unmanaged_create(
 
 
 def test_create_cli_uses_capability_env_for_complete_fence_tuple(
-    monkeypatch, capsys
-):
-    seen = {}
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def create(self, title, **kwargs):
+        def create(self, title: Any, **kwargs: Any) -> Any:
             seen.update(title=title, **kwargs)
             return {"id": "task-1", "status": "queued", "owner": None}
 
@@ -1832,17 +1917,20 @@ def test_create_cli_uses_capability_env_for_complete_fence_tuple(
     capsys.readouterr()
 
 
-def test_create_cli_prefers_capability_command_resolver(monkeypatch, capsys):
-    seen = {}
+def test_create_cli_prefers_capability_command_resolver(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def create(self, title, **kwargs):
+        def create(self, title: Any, **kwargs: Any) -> Any:
             seen.update(title=title, **kwargs)
             return {"id": "task-1", "status": "queued", "owner": None}
 
@@ -1875,20 +1963,23 @@ def test_create_cli_prefers_capability_command_resolver(monkeypatch, capsys):
     capsys.readouterr()
 
 
-def test_cli_emits_structured_producer_rejection(monkeypatch, capsys):
+def test_cli_emits_structured_producer_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     from agent_dispatch import __main__ as m
     from agent_dispatch.client import DispatchError
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def producer_scope_status(self, _repo, _source):
+        def producer_scope_status(self, _repo: Any, _source: Any) -> None:
             raise DispatchError(
                 409,
                 {
@@ -1908,17 +1999,20 @@ def test_cli_emits_structured_producer_rejection(monkeypatch, capsys):
     assert error["error"]["reason"] == "generation_mismatch"
 
 
-def test_create_cli_reads_remote_capability_envelope(monkeypatch, capsys):
-    seen = {}
+def test_create_cli_reads_remote_capability_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen: dict[str, Any] = {}
 
     class FakeClient:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def create(self, title, **kwargs):
+        def create(self, title: Any, **kwargs: Any) -> Any:
             seen.update(title=title, **kwargs)
             return {"id": "task-1", "status": "queued", "owner": None}
 
@@ -1957,7 +2051,7 @@ def test_create_cli_reads_remote_capability_envelope(monkeypatch, capsys):
     capsys.readouterr()
 
 
-def test_parser_claim_flags():
+def test_parser_claim_flags() -> None:
     # The bare positional is now the TASK id (consistent with start/complete/yield);
     # the owner/worker id moved to the explicit --worker/--as flag.
     args = build_parser().parse_args(
@@ -1970,7 +2064,7 @@ def test_parser_claim_flags():
     assert args.all_repos is False
 
 
-def test_parser_claim_worker_flag():
+def test_parser_claim_worker_flag() -> None:
     # Explicit owner override via --worker (and its --as alias).
     a = build_parser().parse_args(["claim", "--worker", "m/wt"])
     assert a.worker_id == "m/wt" and a.task_id is None
@@ -1978,18 +2072,21 @@ def test_parser_claim_worker_flag():
     assert b.worker_id == "m/wt" and b.task_id == "t1"
 
 
-def test_parser_requires_subcommand():
+def test_parser_requires_subcommand() -> None:
     import pytest
 
     with pytest.raises(SystemExit):
         build_parser().parse_args([])
 
 
-def test_cmd_serve_reroots_cwd_to_runtime_dir(monkeypatch, tmp_path):
+def test_cmd_serve_reroots_cwd_to_runtime_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     import argparse
     from pathlib import Path
 
-    from agent_dispatch import __main__, runtime_version, server
+    from agent_dispatch import runtime_version, server
 
     start = tmp_path / "payload"
     runtime = tmp_path / "runtime"
@@ -1999,7 +2096,7 @@ def test_cmd_serve_reroots_cwd_to_runtime_dir(monkeypatch, tmp_path):
 
     seen = {}
 
-    def fake_serve(cfg, *, passive=False, force=False):
+    def fake_serve(cfg: Any, *, passive: Any = False, force: Any = False) -> None:
         seen["cwd"] = Path.cwd()
         seen["cfg"] = cfg
         seen["passive"] = passive
@@ -2009,21 +2106,24 @@ def test_cmd_serve_reroots_cwd_to_runtime_dir(monkeypatch, tmp_path):
         host="127.0.0.1", port=None, db=None, token=None, passive=False
     )
 
-    assert __main__._cmd_serve(args) == 0
+    assert coordinator_cli._cmd_serve(args) == 0
     assert seen["cwd"] == runtime
     assert seen["cwd"] != start
     assert runtime.is_dir()
 
 
 @_needs_printf
-def test_cmd_serve_resolves_control_token_via_command(monkeypatch, tmp_path):
-    """The coordinator's actual serve path must receive a command-fetched
-    control token, not just the client-side ``client_control_token()``
-    helper -- ``_cmd_serve`` constructs ``Config`` directly rather than
-    calling it."""
+def test_cmd_serve_resolves_control_token_via_command(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The coordinator's actual serve path must receive an on-demand
+    control authority backed by the token command, not just the client-side
+    ``client_control_token()`` helper -- ``_cmd_serve`` constructs ``Config``
+    directly rather than calling it. Startup must not fetch the token."""
     import argparse
 
-    from agent_dispatch import __main__, runtime_version, server
+    from agent_dispatch import runtime_version, server
 
     monkeypatch.setattr(runtime_version, "install_dir", lambda: tmp_path / "runtime")
     monkeypatch.delenv("AGENT_DISPATCH_CONTROL_TOKEN", raising=False)
@@ -2031,7 +2131,7 @@ def test_cmd_serve_resolves_control_token_via_command(monkeypatch, tmp_path):
 
     seen = {}
 
-    def fake_serve(cfg, *, passive=False, force=False):
+    def fake_serve(cfg: Any, *, passive: Any = False, force: Any = False) -> None:
         seen["cfg"] = cfg
 
     monkeypatch.setattr(server, "serve", fake_serve)
@@ -2039,13 +2139,17 @@ def test_cmd_serve_resolves_control_token_via_command(monkeypatch, tmp_path):
         host="127.0.0.1", port=None, db=None, token=None, passive=False
     )
 
-    assert __main__._cmd_serve(args) == 0
-    assert seen["cfg"].control_token == "fetched-ctl"
+    assert coordinator_cli._cmd_serve(args) == 0
+    authority = seen["cfg"].control_token
+    assert authority.configured and authority.peek() is None
+    assert authority.current() is None  # never fetches on the caller
+    assert authority.wait_for_fetch(10.0)
+    assert authority.current() == "fetched-ctl"
 
 
 def test_cmd_serve_runtime_dir_resolution_failure_is_nonfatal(
-    monkeypatch, tmp_path, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     import argparse
     from pathlib import Path
 
@@ -2064,7 +2168,7 @@ def test_cmd_serve_runtime_dir_resolution_failure_is_nonfatal(
 
     seen = {}
 
-    def fake_serve(cfg, *, passive=False, force=False):
+    def fake_serve(cfg: Any, *, passive: Any = False, force: Any = False) -> None:
         seen["cwd"] = Path.cwd()
 
     monkeypatch.setattr(server, "serve", fake_serve)
@@ -2072,7 +2176,7 @@ def test_cmd_serve_runtime_dir_resolution_failure_is_nonfatal(
         host="127.0.0.1", port=None, db=None, token=None, passive=False
     )
 
-    assert __main__._cmd_serve(args) == 0
+    assert coordinator_cli._cmd_serve(args) == 0
     assert seen["cwd"] == fallback
     assert "could not resolve runtime cwd" in capsys.readouterr().err
 
@@ -2080,7 +2184,10 @@ def test_cmd_serve_runtime_dir_resolution_failure_is_nonfatal(
 # -- non-passive serve() refuses to seize an already-live route (#3066) -----
 
 
-def test_cmd_serve_refuses_when_coordinator_already_live(monkeypatch, capsys):
+def test_cmd_serve_refuses_when_coordinator_already_live(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import argparse
 
     from agent_dispatch import __main__, server
@@ -2092,7 +2199,7 @@ def test_cmd_serve_refuses_when_coordinator_already_live(monkeypatch, capsys):
         host="127.0.0.1", port=None, db=None, token=None, passive=False, force=False,
     )
 
-    rc = __main__._cmd_serve(args)
+    rc = coordinator_cli._cmd_serve(args)
 
     assert rc == 2
     assert not calls, "serve() must never be invoked when a live coordinator exists"
@@ -2101,7 +2208,10 @@ def test_cmd_serve_refuses_when_coordinator_already_live(monkeypatch, capsys):
     assert "#3066" in err
 
 
-def test_cmd_serve_force_bypasses_live_coordinator_guard(monkeypatch, tmp_path):
+def test_cmd_serve_force_bypasses_live_coordinator_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     import argparse
 
     from agent_dispatch import __main__, runtime_version, server
@@ -2114,7 +2224,7 @@ def test_cmd_serve_force_bypasses_live_coordinator_guard(monkeypatch, tmp_path):
         host="127.0.0.1", port=None, db=None, token=None, passive=False, force=True,
     )
 
-    rc = __main__._cmd_serve(args)
+    rc = coordinator_cli._cmd_serve(args)
 
     assert rc == 0
     assert len(calls) == 1
@@ -2123,8 +2233,8 @@ def test_cmd_serve_force_bypasses_live_coordinator_guard(monkeypatch, tmp_path):
 
 
 def test_cmd_serve_force_refusal_message_does_not_suggest_force_again(
-    monkeypatch, tmp_path, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """When serve() itself raises CoordinatorAlreadyLiveError for a forced
     start (the shared start-lock is held by a concurrent starter/transition,
     not the liveness check --force already bypasses), the CLI must not tell
@@ -2138,7 +2248,7 @@ def test_cmd_serve_force_refusal_message_does_not_suggest_force_again(
     monkeypatch.setattr(__main__, "has_live_local_coordinator", lambda **_: False)
     monkeypatch.setattr(runtime_version, "install_dir", lambda: tmp_path / "runtime")
 
-    def _fake_serve(*_a, **_k):
+    def _fake_serve(*_a: Any, **_k: Any) -> None:
         raise server.CoordinatorAlreadyLiveError(
             "another process is concurrently starting a coordinator on this host"
         )
@@ -2148,7 +2258,7 @@ def test_cmd_serve_force_refusal_message_does_not_suggest_force_again(
         host="127.0.0.1", port=None, db=None, token=None, passive=False, force=True,
     )
 
-    rc = __main__._cmd_serve(args)
+    rc = coordinator_cli._cmd_serve(args)
 
     assert rc == 2
     err = capsys.readouterr().err
@@ -2156,7 +2266,10 @@ def test_cmd_serve_force_refusal_message_does_not_suggest_force_again(
     assert "pass --force" not in err
 
 
-def test_cmd_serve_passive_bypasses_live_coordinator_guard(monkeypatch, tmp_path):
+def test_cmd_serve_passive_bypasses_live_coordinator_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     # A passive cutover instance is intentionally spawned while the old
     # coordinator is still live -- the orchestrator, not this guard, owns
     # the drain/retire sequence for that case.
@@ -2172,7 +2285,7 @@ def test_cmd_serve_passive_bypasses_live_coordinator_guard(monkeypatch, tmp_path
         host="127.0.0.1", port=None, db=None, token=None, passive=True, force=False,
     )
 
-    rc = __main__._cmd_serve(args)
+    rc = coordinator_cli._cmd_serve(args)
 
     assert rc == 0
     assert len(calls) == 1
@@ -2180,7 +2293,10 @@ def test_cmd_serve_passive_bypasses_live_coordinator_guard(monkeypatch, tmp_path
     assert kwargs.get("passive") is True
 
 
-def test_cmd_serve_proceeds_when_no_coordinator_live(monkeypatch, tmp_path):
+def test_cmd_serve_proceeds_when_no_coordinator_live(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     import argparse
 
     from agent_dispatch import __main__, runtime_version, server
@@ -2193,13 +2309,13 @@ def test_cmd_serve_proceeds_when_no_coordinator_live(monkeypatch, tmp_path):
         host="127.0.0.1", port=None, db=None, token=None, passive=False, force=False,
     )
 
-    rc = __main__._cmd_serve(args)
+    rc = coordinator_cli._cmd_serve(args)
 
     assert rc == 0
     assert len(calls) == 1
 
 
-def test_parser_dashdash_tail_captured_for_drive_and_run():
+def test_parser_dashdash_tail_captured_for_drive_and_run() -> None:
     """`recipes drive` (leading positional) and `run` capture a verbatim
     `-- <command>` tail via `_dashdash_tail`, robustly across CPython versions
     (argparse's raw `--` + nargs='*' handling raised on 3.11 but not 3.12, #383).
@@ -2218,7 +2334,7 @@ def test_parser_dashdash_tail_captured_for_drive_and_run():
     assert r._dashdash_tail == ["sleep", "5"]
 
 
-def test_parser_dashdash_left_intact_for_other_subcommands():
+def test_parser_dashdash_left_intact_for_other_subcommands() -> None:
     """The `--` interception is scoped to run / recipes-drive (resolved by the
     parsed subcommand, not token membership); other subcommands keep argparse's
     native `--` "end of options" escape hatch."""
@@ -2227,7 +2343,7 @@ def test_parser_dashdash_left_intact_for_other_subcommands():
     assert a.title == "-weird-title"
 
 
-def test_parser_dashdash_scoping_ignores_positional_named_run():
+def test_parser_dashdash_scoping_ignores_positional_named_run() -> None:
     """A positional VALUE equal to 'run' (here create's title) must NOT be
     mistaken for the `run` subcommand and trigger `--` interception (#383 review).
     """
@@ -2243,7 +2359,7 @@ def test_parser_dashdash_scoping_ignores_positional_named_run():
         build_parser().parse_args(["create", "run", "--", "-weird"])
 
 
-def test_parser_create_spawn_flags():
+def test_parser_create_spawn_flags() -> None:
     args = build_parser().parse_args(
         ["create", "x", "--spawn", "--spawn-agent", "w", "--async"]
     )
@@ -2252,13 +2368,13 @@ def test_parser_create_spawn_flags():
     assert args.run_async is True
 
 
-def test_parser_claim_task_flag():
+def test_parser_claim_task_flag() -> None:
     # `--task` remains a back-compat alias for the positional task id.
     args = build_parser().parse_args(["claim", "--task", "t9"])
     assert args.task == "t9" and args.task_id is None
 
 
-def test_parser_consume_flags():
+def test_parser_consume_flags() -> None:
     args = build_parser().parse_args(
         ["consume", "t9", "--worktree", "wt-1", "--result-ref", "consumed:wt-1"]
     )
@@ -2268,31 +2384,36 @@ def test_parser_consume_flags():
     assert args.result_ref == "consumed:wt-1"
 
 
-def test_spawn_helper_degrades_gracefully(monkeypatch, capsys):
+def test_spawn_helper_degrades_gracefully(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import argparse
 
-    from agent_dispatch import __main__, bridge, session_acquisition
+    from agent_dispatch import bridge, session_acquisition
 
-    def boom(*_a, **_k):
+    def boom(*_a: Any, **_k: Any) -> None:
         raise bridge.BridgeUnavailable("no bridge")
 
     monkeypatch.setattr(session_acquisition, "acquire", boom)
     args = argparse.Namespace(spawn_agent="task-worker", run_async=False, url=None)
-    __main__._do_spawn(args, {"id": "t1"})
+    create_cli._do_spawn(args, {"id": "t1"})
     err = capsys.readouterr().err
     assert "--spawn skipped" in err
     assert "t1" in err
 
 
-def test_do_spawn_forwards_retained_facts_to_ordinary_bridge(monkeypatch):
+def test_do_spawn_forwards_retained_facts_to_ordinary_bridge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """One-shot startup shares the ordinary reservation-bound startup helper."""
     import argparse
 
-    from agent_dispatch import __main__, ordinary_bridge
+    from agent_dispatch import ordinary_bridge
 
     captured = {}
 
-    def fake_spawn_or_resume_worker(task, **kwargs):
+    def fake_spawn_or_resume_worker(task: Any, **kwargs: Any) -> Any:
         captured.update(task)
         return {"mode": "acp", "session": "local-body:sid", "native_session_id": "native", "worktree": "wt-1"}
 
@@ -2309,20 +2430,20 @@ def test_do_spawn_forwards_retained_facts_to_ordinary_bridge(monkeypatch):
         "spawn_conversation_retired": False,
         "spawn_session_handle": None,
     }
-    __main__._do_spawn(args, task)
+    create_cli._do_spawn(args, task)
     assert captured["spawn_worktree_ownership"] == "reused"
     assert captured["spawn_conversation_retired"] is False
 
 
-def test_do_spawn_conveys_retirement_to_ordinary_bridge(monkeypatch):
+def test_do_spawn_conveys_retirement_to_ordinary_bridge(monkeypatch: pytest.MonkeyPatch) -> None:
     """Retirement facts remain available to the reservation-bound helper."""
     import argparse
 
-    from agent_dispatch import __main__, ordinary_bridge
+    from agent_dispatch import ordinary_bridge
 
     captured = {}
 
-    def fake_spawn_or_resume_worker(task, **kwargs):
+    def fake_spawn_or_resume_worker(task: Any, **kwargs: Any) -> Any:
         captured.update(task)
         return {"mode": "acp", "session": "local-body:sid", "native_session_id": "native", "worktree": "wt-1"}
 
@@ -2339,16 +2460,16 @@ def test_do_spawn_conveys_retirement_to_ordinary_bridge(monkeypatch):
         "spawn_conversation_retired": True,
         "spawn_session_handle": None,
     }
-    __main__._do_spawn(args, task)
+    create_cli._do_spawn(args, task)
     assert captured["spawn_conversation_retired"] is True
 
 
-def test_parser_worktree_status():
+def test_parser_worktree_status() -> None:
     args = build_parser().parse_args(["worktree-status"])
     assert args.command == "worktree-status"
 
 
-def test_parser_suspended_lifecycle_verbs():
+def test_parser_suspended_lifecycle_verbs() -> None:
     suspend = build_parser().parse_args(
         ["suspend", "task-1", "worker-1", "--reason", "waiting"]
     )
@@ -2379,20 +2500,23 @@ def test_parser_suspended_lifecycle_verbs():
     assert release.reason == "replace it"
 
 
-def test_cmd_suspend_forwards_cooldown_kwargs_when_given(monkeypatch, capsys):
+def test_cmd_suspend_forwards_cooldown_kwargs_when_given(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__ as m
 
     class FakeClient:
-        def __init__(self):
-            self.suspend_kwargs: dict = {}
+        def __init__(self) -> None:
+            self.suspend_kwargs: dict[str, Any] = {}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: Any) -> None:
             return None
 
-        def suspend(self, task_id, worker_id, *, reason, **kwargs):
+        def suspend(self, task_id: Any, worker_id: Any, *, reason: Any, **kwargs: Any) -> Any:
             self.suspend_kwargs = kwargs
             return {"id": task_id, "owner": worker_id, "status": "suspended", "reason": reason}
 
@@ -2419,7 +2543,7 @@ def test_cmd_suspend_forwards_cooldown_kwargs_when_given(monkeypatch, capsys):
     assert fake.suspend_kwargs == {"cooldown_seconds": None}
 
 
-def test_cmd_suspend_rejects_conflicting_cooldown_flags(monkeypatch):
+def test_cmd_suspend_rejects_conflicting_cooldown_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__ as m
 
     monkeypatch.setattr(m, "_resolve_owner", lambda args, *, verb: "m/wt-1")
@@ -2435,24 +2559,24 @@ def test_cmd_suspend_rejects_conflicting_cooldown_flags(monkeypatch):
     assert wakes.task_id == "task-1"
 
 
-def test_parser_steer_take_all():
+def test_parser_steer_take_all() -> None:
     args = build_parser().parse_args(["steer", "take", "task-1", "--all"])
     assert args.all_pending is True
 
 
-def test_parser_claimant():
+def test_parser_claimant() -> None:
     args = build_parser().parse_args(["claimant", "task-123"])
     assert args.command == "claimant"
     assert args.task_id == "task-123"
 
 
-def test_parser_find_by_session():
+def test_parser_find_by_session() -> None:
     args = build_parser().parse_args(["find-by-session", "sess-abc"])
     assert args.command == "find-by-session"
     assert args.session_id == "sess-abc"
 
 
-def test_find_by_session_forwards_to_client(monkeypatch):
+def test_find_by_session_forwards_to_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """find-by-session is a _simple() handler: it forwards the session id to
     client.tasks_for_session and emits the result verbatim."""
     import argparse
@@ -2463,7 +2587,7 @@ def test_find_by_session_forwards_to_client(monkeypatch):
     from agent_dispatch import __main__
 
     class _FakeClient:
-        def tasks_for_session(self, session_id):
+        def tasks_for_session(self, session_id: Any) -> Any:
             assert session_id == "sess-shared"
             return [
                 {"task_id": "t2", "worktree_id": "wt-2", "machine": "m2",
@@ -2473,11 +2597,11 @@ def test_find_by_session_forwards_to_client(monkeypatch):
             ]
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
-    handler = __main__._simple("tasks_for_session", "session_id")
+    handler = shared_cli._simple("tasks_for_session", "session_id")
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = handler(argparse.Namespace(session_id="sess-shared"))
@@ -2487,8 +2611,8 @@ def test_find_by_session_forwards_to_client(monkeypatch):
     assert out[0]["worktree_id"] == "wt-2"
 
 
-def test_split_owner():
-    from agent_dispatch.__main__ import _split_owner
+def test_split_owner() -> None:
+    from agent_dispatch.shared_cli import _split_owner
 
     assert _split_owner("anomalous-potato/wt-abc") == ("anomalous-potato", "wt-abc")
     assert _split_owner(None) == (None, None)
@@ -2500,7 +2624,7 @@ def test_split_owner():
     assert _split_owner("m/a/b") == ("m", "a/b")
 
 
-def test_claimant_reports_owner_when_claimed(monkeypatch):
+def test_claimant_reports_owner_when_claimed(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
     import contextlib
     import io
@@ -2509,7 +2633,7 @@ def test_claimant_reports_owner_when_claimed(monkeypatch):
     from agent_dispatch import __main__
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             return {
                 "id": task_id, "status": "started",
                 "owner": "anomalous-potato/wt-abc",
@@ -2518,13 +2642,13 @@ def test_claimant_reports_owner_when_claimed(monkeypatch):
             }
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claimant(argparse.Namespace(task_id="t1"))
+        rc = task_lifecycle_cli._cmd_claimant(argparse.Namespace(task_id="t1"))
     assert rc == 0
     out = json.loads(buf.getvalue())
     assert out["claimed"] is True
@@ -2534,7 +2658,7 @@ def test_claimant_reports_owner_when_claimed(monkeypatch):
     assert out["owner_session_id"] == "sess-9"
 
 
-def test_claimant_falls_back_to_target_when_unclaimed(monkeypatch):
+def test_claimant_falls_back_to_target_when_unclaimed(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
     import contextlib
     import io
@@ -2543,20 +2667,20 @@ def test_claimant_falls_back_to_target_when_unclaimed(monkeypatch):
     from agent_dispatch import __main__
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             return {
                 "id": task_id, "status": "queued", "owner": None,
                 "target_worktree": "wt-pin", "target_machine": "m2", "repo": "r",
             }
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claimant(argparse.Namespace(task_id="t2"))
+        rc = task_lifecycle_cli._cmd_claimant(argparse.Namespace(task_id="t2"))
     assert rc == 0
     out = json.loads(buf.getvalue())
     assert out["claimed"] is False
@@ -2567,7 +2691,7 @@ def test_claimant_falls_back_to_target_when_unclaimed(monkeypatch):
 
 # ── claim-status (claim-provider-pattern effort: dispatch-task: callback) ────
 
-def test_claim_status_exists(monkeypatch):
+def test_claim_status_exists(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
     import contextlib
     import io
@@ -2576,27 +2700,29 @@ def test_claim_status_exists(monkeypatch):
     from agent_dispatch import __main__
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             return {"id": task_id, "status": "started", "owner": "m/wt-abc"}
 
     captured = {}
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         captured.update(kw)
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claim_status(argparse.Namespace(task_id="t1"))
+        rc = task_lifecycle_cli._cmd_claim_status(argparse.Namespace(task_id="t1"))
     assert rc == 0
     assert captured.get("ensure") is False  # never pay coordinator lazy-startup within the callback budget
     out = json.loads(buf.getvalue())
     assert out == {"exists": True, "state": "started", "detail": "m/wt-abc"}
 
 
-def test_claim_status_prefers_run_waiter_command_over_bare_owner(monkeypatch):
+def test_claim_status_prefers_run_waiter_command_over_bare_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """2026-10-05: a suspended task has no `owner` (no live session), which
     previously left `detail` blank -- giving a claims-ledger reader (e.g.
     `agent-worktrees claims show`) no insight into *why* the worktree still
@@ -2611,7 +2737,7 @@ def test_claim_status_prefers_run_waiter_command_over_bare_owner(monkeypatch):
     from agent_dispatch import __main__
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             return {
                 "id": task_id,
                 "status": "suspended",
@@ -2622,13 +2748,13 @@ def test_claim_status_prefers_run_waiter_command_over_bare_owner(monkeypatch):
             }
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claim_status(argparse.Namespace(task_id="t1"))
+        rc = task_lifecycle_cli._cmd_claim_status(argparse.Namespace(task_id="t1"))
     assert rc == 0
     out = json.loads(buf.getvalue())
     assert out == {
@@ -2638,7 +2764,9 @@ def test_claim_status_prefers_run_waiter_command_over_bare_owner(monkeypatch):
     }
 
 
-def test_claim_status_falls_back_to_owner_without_a_waiter(monkeypatch):
+def test_claim_status_falls_back_to_owner_without_a_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import argparse
     import contextlib
     import io
@@ -2647,24 +2775,24 @@ def test_claim_status_falls_back_to_owner_without_a_waiter(monkeypatch):
     from agent_dispatch import __main__
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             return {"id": task_id, "status": "started", "owner": "m/wt-abc",
                      "run_waiter": None}
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claim_status(argparse.Namespace(task_id="t1"))
+        rc = task_lifecycle_cli._cmd_claim_status(argparse.Namespace(task_id="t1"))
     assert rc == 0
     out = json.loads(buf.getvalue())
     assert out == {"exists": True, "state": "started", "detail": "m/wt-abc"}
 
 
-def test_claim_status_not_found(monkeypatch):
+def test_claim_status_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
     import contextlib
     import io
@@ -2674,23 +2802,25 @@ def test_claim_status_not_found(monkeypatch):
     from agent_dispatch.client import DispatchError
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> None:
             raise DispatchError(404, "no such task")
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claim_status(argparse.Namespace(task_id="t404"))
+        rc = task_lifecycle_cli._cmd_claim_status(argparse.Namespace(task_id="t404"))
     assert rc == 0
     out = json.loads(buf.getvalue())
     assert out == {"exists": False, "detail": "no such task"}
 
 
-def test_claim_status_coordinator_error_is_not_false_absence(monkeypatch):
+def test_claim_status_coordinator_error_is_not_false_absence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A non-404 DispatchError (auth/5xx) must exit non-zero -- never a
     false ``exists: false`` that could make a live claim look reclaimable."""
     import argparse
@@ -2701,22 +2831,24 @@ def test_claim_status_coordinator_error_is_not_false_absence(monkeypatch):
     from agent_dispatch.client import DispatchError
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> None:
             raise DispatchError(500, "coordinator exploded")
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claim_status(argparse.Namespace(task_id="t500"))
+        rc = task_lifecycle_cli._cmd_claim_status(argparse.Namespace(task_id="t500"))
     assert rc != 0
     assert buf.getvalue() == ""
 
 
-def test_claim_status_transport_error_is_not_false_absence(monkeypatch):
+def test_claim_status_transport_error_is_not_false_absence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import argparse
     import contextlib
     import io
@@ -2724,28 +2856,28 @@ def test_claim_status_transport_error_is_not_false_absence(monkeypatch):
     from agent_dispatch import __main__
 
     class _FakeClient:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> None:
             raise ConnectionError("coordinator unreachable")
 
     @contextlib.contextmanager
-    def _fake_client(args, **kw):
+    def _fake_client(args: Any, **kw: Any) -> Any:
         yield _FakeClient()
 
     monkeypatch.setattr(__main__, "_client", _fake_client)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = __main__._cmd_claim_status(argparse.Namespace(task_id="t-unreachable"))
+        rc = task_lifecycle_cli._cmd_claim_status(argparse.Namespace(task_id="t-unreachable"))
     assert rc != 0
     assert buf.getvalue() == ""
 
 
-def test_identity_flags_take_precedence(monkeypatch):
+def test_identity_flags_take_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
 
     from agent_dispatch import __main__, identity
 
     # If both flags are present, no resolution subprocess is attempted.
-    def boom():
+    def boom() -> None:
         raise AssertionError("resolve_identity should not be called when both flags given")
 
     monkeypatch.setattr(identity, "resolve_identity", boom)
@@ -2753,7 +2885,7 @@ def test_identity_flags_take_precedence(monkeypatch):
     assert __main__._identity(args) == ("m1", "w1")
 
 
-def test_identity_falls_back_to_resolution(monkeypatch):
+def test_identity_falls_back_to_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     import argparse
 
     from agent_dispatch import __main__, identity
@@ -2763,7 +2895,7 @@ def test_identity_falls_back_to_resolution(monkeypatch):
     assert __main__._identity(args) == ("host-a", "wt-7")
 
 
-def test_parser_inbox_defaults():
+def test_parser_inbox_defaults() -> None:
     args = build_parser().parse_args(["inbox"])
     assert args.command == "inbox"
     assert args.status == "proposed"
@@ -2771,7 +2903,7 @@ def test_parser_inbox_defaults():
     assert args.limit == 200
 
 
-def test_parser_inbox_flags():
+def test_parser_inbox_flags() -> None:
     args = build_parser().parse_args(
         ["inbox", "--machine", "host-a", "--status", "proposed,queued", "--limit", "5"]
     )
@@ -2780,7 +2912,7 @@ def test_parser_inbox_flags():
     assert args.limit == 5
 
 
-def test_parser_inbox_awaiting_steer_flag():
+def test_parser_inbox_awaiting_steer_flag() -> None:
     args = build_parser().parse_args(["inbox", "--awaiting-steer"])
     assert args.awaiting_steer is True
     # Default off.
@@ -2790,22 +2922,25 @@ def test_parser_inbox_awaiting_steer_flag():
 class _FakeClient:
     """A stand-in DispatchClient capturing the params passed to ``list``."""
 
-    def __init__(self, tasks):
+    def __init__(self, tasks: Any) -> None:
         self._tasks = tasks
-        self.calls: list[dict] = []
+        self.calls: list[dict[str, Any]] = []
 
-    def list(self, **params):
+    def list(self, **params: Any) -> Any:
         self.calls.append(params)
         return list(self._tasks)
 
-    def __enter__(self):
+    def __enter__(self) -> Any:
         return self
 
-    def __exit__(self, *_exc):
+    def __exit__(self, *_exc: Any) -> None:
         return None
 
 
-def test_inbox_scopes_cross_lane_to_this_machine(monkeypatch, capsys):
+def test_inbox_scopes_cross_lane_to_this_machine(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     from agent_dispatch import __main__, identity
@@ -2833,7 +2968,10 @@ def test_inbox_scopes_cross_lane_to_this_machine(monkeypatch, capsys):
     assert ids == {"t1", "t2"}
 
 
-def test_inbox_requires_a_machine(monkeypatch, capsys):
+def test_inbox_requires_a_machine(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__, identity
 
     monkeypatch.setattr(__main__, "_client", lambda args: _FakeClient([]))
@@ -2844,7 +2982,10 @@ def test_inbox_requires_a_machine(monkeypatch, capsys):
     assert "could not resolve this machine" in capsys.readouterr().err
 
 
-def test_inbox_awaiting_steer_surfaces_proposed_plus_awaiting(monkeypatch, capsys):
+def test_inbox_awaiting_steer_surfaces_proposed_plus_awaiting(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     from agent_dispatch import __main__, identity
@@ -2890,7 +3031,7 @@ def test_inbox_awaiting_steer_surfaces_proposed_plus_awaiting(monkeypatch, capsy
 # -- Deferred-completion pickup (takeover) + complete owner auto-resolution ---
 
 
-def test_parser_complete_owner_optional():
+def test_parser_complete_owner_optional() -> None:
     # Both `complete <id>` and `complete <id> <owner>` parse.
     a = build_parser().parse_args(["complete", "t1"])
     assert a.task_id == "t1" and a.worker_id is None
@@ -2902,7 +3043,7 @@ def test_parser_complete_owner_optional():
     assert c.result_json == '{"ok":true}' and c.result_file is None
 
 
-def test_parser_complete_result_inputs_are_mutually_exclusive():
+def test_parser_complete_result_inputs_are_mutually_exclusive() -> None:
     with pytest.raises(SystemExit):
         build_parser().parse_args(
             [
@@ -2916,7 +3057,7 @@ def test_parser_complete_result_inputs_are_mutually_exclusive():
         )
 
 
-def test_parser_start_owner_optional():
+def test_parser_start_owner_optional() -> None:
     # Both `start <id>` and `start <id> <owner>` parse (worktree-identity symmetry).
     a = build_parser().parse_args(["start", "t1"])
     assert a.task_id == "t1" and a.worker_id is None
@@ -2924,14 +3065,14 @@ def test_parser_start_owner_optional():
     assert b.worker_id == "m/wt"
 
 
-def test_parser_yield_owner_optional():
+def test_parser_yield_owner_optional() -> None:
     a = build_parser().parse_args(["yield", "t1", "--note", "blocked"])
     assert a.task_id == "t1" and a.worker_id is None and a.note == "blocked"
     b = build_parser().parse_args(["yield", "t1", "m/wt"])
     assert b.worker_id == "m/wt"
 
 
-def test_parser_yield_exclude_self_and_deprecated_alias():
+def test_parser_yield_exclude_self_and_deprecated_alias() -> None:
     """`--exclude-self` is the clear name; `--not-me` stays a back-compat alias."""
     a = build_parser().parse_args(["yield", "t1", "--exclude-self", "worktree"])
     assert a.exclude_self == "worktree"
@@ -2939,21 +3080,28 @@ def test_parser_yield_exclude_self_and_deprecated_alias():
     assert b.exclude_self == "machine"
 
 
-def test_yield_exclude_self_appends_scoped_exclusion(monkeypatch):
+def test_yield_exclude_self_appends_scoped_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
     """`yield --exclude-self worktree` translates to a worktree-scoped exclusion."""
     from agent_dispatch import __main__, identity
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class _C:
-        def yield_task(self, task_id, worker_id, *, note=None, exclude=None):
+        def yield_task(
+            self,
+            task_id: Any,
+            worker_id: Any,
+            *,
+            note: Any = None,
+            exclude: Any = None,
+        ) -> Any:
             seen.update(task_id=task_id, worker_id=worker_id, note=note, exclude=exclude)
             return {"id": task_id, "status": "queued"}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -2964,25 +3112,34 @@ def test_yield_exclude_self_appends_scoped_exclusion(monkeypatch):
     assert seen["exclude"] == "worktree:wt-7"
 
 
-def test_abandon_duplicate_of_implies_permit_and_records_ref(monkeypatch):
+def test_abandon_duplicate_of_implies_permit_and_records_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """`abandon --duplicate-of REF` self-permits and folds the dedup ref into the reason."""
     from agent_dispatch import __main__
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class _C:
-        def get(self, task_id):
+        def get(self, task_id: Any) -> Any:
             return {"id": task_id, "spawn_reservation": None}
 
-        def abandon(self, task_id, *, worker_id=None, permitted=False, reason=None,
-                    expected_status=None):
+        def abandon(
+            self,
+            task_id: Any,
+            *,
+            worker_id: Any = None,
+            permitted: Any = False,
+            reason: Any = None,
+            expected_status: Any = None,
+        ) -> Any:
             seen.update(task_id=task_id, worker_id=worker_id, permitted=permitted, reason=reason)
             return {"id": task_id, "status": "abandoned"}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -2993,28 +3150,41 @@ def test_abandon_duplicate_of_implies_permit_and_records_ref(monkeypatch):
     assert "duplicate of pr/42" in seen["reason"]
 
 
-def test_pause_and_unpause_cli(monkeypatch):
+def test_pause_and_unpause_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__
 
     seen = {}
 
     class _C:
-        def set_hold(self, task_id, *, reason, actor, expected_status=None):
+        def set_hold(
+            self,
+            task_id: Any,
+            *,
+            reason: Any,
+            actor: Any,
+            expected_status: Any = None,
+        ) -> Any:
             seen["set_hold"] = dict(
                 task_id=task_id, reason=reason, actor=actor, expected_status=expected_status
             )
             return {"id": task_id, "hold_reason": reason}
 
-        def clear_hold(self, task_id, *, actor=None, expected_status=None):
+        def clear_hold(
+            self,
+            task_id: Any,
+            *,
+            actor: Any = None,
+            expected_status: Any = None,
+        ) -> Any:
             seen["clear_hold"] = dict(
                 task_id=task_id, actor=actor, expected_status=expected_status
             )
             return {"id": task_id, "hold_reason": None}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3038,22 +3208,29 @@ def test_pause_and_unpause_cli(monkeypatch):
     }
 
 
-def test_unexclude_cli(monkeypatch):
+def test_unexclude_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__
 
     seen = {}
 
     class _C:
-        def clear_exclude(self, task_id, *, exclude=None, actor=None, expected_status=None):
+        def clear_exclude(
+            self,
+            task_id: Any,
+            *,
+            exclude: Any = None,
+            actor: Any = None,
+            expected_status: Any = None,
+        ) -> Any:
             seen["clear_exclude"] = dict(
                 task_id=task_id, exclude=exclude, actor=actor, expected_status=expected_status
             )
             return {"id": task_id, "excludes": []}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3076,20 +3253,27 @@ def test_unexclude_cli(monkeypatch):
     assert seen["clear_exclude"]["exclude"] is None
 
 
-def test_pause_defaults_actor_to_resolved_identity(monkeypatch):
+def test_pause_defaults_actor_to_resolved_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__
 
     seen = {}
 
     class _C:
-        def set_hold(self, task_id, *, reason, actor, expected_status=None):
+        def set_hold(
+            self,
+            task_id: Any,
+            *,
+            reason: Any,
+            actor: Any,
+            expected_status: Any = None,
+        ) -> Any:
             seen["actor"] = actor
             return {"id": task_id, "hold_reason": reason}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3100,12 +3284,19 @@ def test_pause_defaults_actor_to_resolved_identity(monkeypatch):
     assert seen["actor"] == "m/wt"
 
 
-def test_embody_interactive_cli_runs_transaction(monkeypatch):
+def test_embody_interactive_cli_runs_transaction(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
-    def fake_launch(client, task_id, *, machine, project=None, **kwargs):
+    def fake_launch(
+        client: Any,
+        task_id: Any,
+        *,
+        machine: Any,
+        project: Any = None,
+        **kwargs: Any,
+    ) -> Any:
         seen.update(task_id=task_id, machine=machine, project=project)
         return {"task_id": task_id, "worktree": "wt-1", "session": "s1"}
 
@@ -3115,10 +3306,10 @@ def test_embody_interactive_cli_runs_transaction(monkeypatch):
     monkeypatch.setattr("agent_dispatch.identity.resolve_machine", lambda: "m1")
 
     class _C:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3128,11 +3319,14 @@ def test_embody_interactive_cli_runs_transaction(monkeypatch):
     assert seen == {"task_id": "t1", "machine": "m1", "project": None}
 
 
-def test_embody_interactive_cli_reports_transaction_error(monkeypatch, capsys):
+def test_embody_interactive_cli_reports_transaction_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__
     from agent_dispatch.interactive_embody import InteractiveEmbodimentError
 
-    def fake_launch(*_a, **_k):
+    def fake_launch(*_a: Any, **_k: Any) -> None:
         raise InteractiveEmbodimentError("task t1 is started; not eligible")
 
     monkeypatch.setattr(
@@ -3141,10 +3335,10 @@ def test_embody_interactive_cli_reports_transaction_error(monkeypatch, capsys):
     monkeypatch.setattr("agent_dispatch.identity.resolve_machine", lambda: "m1")
 
     class _C:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3154,19 +3348,19 @@ def test_embody_interactive_cli_reports_transaction_error(monkeypatch, capsys):
     assert "not eligible" in capsys.readouterr().err
 
 
-def test_embody_interactive_cli_requires_machine(monkeypatch):
+def test_embody_interactive_cli_requires_machine(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("agent_dispatch.identity.resolve_machine", lambda: None)
 
     args = build_parser().parse_args(["embody", "t1", "--interactive"])
     assert args.func(args) == 2
 
 
-def test_force_stop_cli_runs(monkeypatch):
+def test_force_stop_cli_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
-    def fake_force_stop(client, task_id, *, local_machine, actor):
+    def fake_force_stop(client: Any, task_id: Any, *, local_machine: Any, actor: Any) -> Any:
         seen.update(task_id=task_id, local_machine=local_machine, actor=actor)
         return {"task_id": task_id, "session_stopped": True}
 
@@ -3174,10 +3368,10 @@ def test_force_stop_cli_runs(monkeypatch):
     monkeypatch.setattr("agent_dispatch.identity.resolve_machine", lambda: "m1")
 
     class _C:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3187,21 +3381,24 @@ def test_force_stop_cli_runs(monkeypatch):
     assert seen == {"task_id": "t1", "local_machine": "m1", "actor": "alice"}
 
 
-def test_force_stop_cli_reports_error(monkeypatch, capsys):
+def test_force_stop_cli_reports_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__
     from agent_dispatch.force_stop import ForceStopError
 
-    def fake_force_stop(*_a, **_k):
+    def fake_force_stop(*_a: Any, **_k: Any) -> None:
         raise ForceStopError("task t1 is queued; force-stop requires started")
 
     monkeypatch.setattr("agent_dispatch.force_stop.force_stop", fake_force_stop)
     monkeypatch.setattr("agent_dispatch.identity.resolve_machine", lambda: "m1")
 
     class _C:
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3211,20 +3408,20 @@ def test_force_stop_cli_reports_error(monkeypatch, capsys):
     assert "requires started" in capsys.readouterr().err
 
 
-def test_reset_cli_runs(monkeypatch):
+def test_reset_cli_runs(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import __main__
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class _C:
-        def reset(self, task_id, *, reason=None, expected_status=None):
+        def reset(self, task_id: Any, *, reason: Any = None, expected_status: Any = None) -> Any:
             seen.update(task_id=task_id, reason=reason, expected_status=expected_status)
             return {"id": task_id, "status": "proposed"}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3234,12 +3431,12 @@ def test_reset_cli_runs(monkeypatch):
     assert seen == {"task_id": "t1", "reason": "not like this", "expected_status": None}
 
 
-def test_reset_cli_rejects_unsupported_target():
+def test_reset_cli_rejects_unsupported_target() -> None:
     args = build_parser().parse_args(["reset", "t1", "--to", "started"])
     assert args.func(args) == 2
 
 
-def test_parser_progress_owner_optional_and_fields():
+def test_parser_progress_owner_optional_and_fields() -> None:
     a = build_parser().parse_args(
         ["progress", "t1", "--phase", "impl", "--summary", "did the thing"]
     )
@@ -3251,24 +3448,33 @@ def test_parser_progress_owner_optional_and_fields():
     assert b.worker_id == "m/wt" and b.pr == "pr/9" and b.blocker == "b"
 
 
-def test_progress_resolves_owner_from_identity(monkeypatch):
+def test_progress_resolves_owner_from_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     """`progress <id>` (no owner) resolves owner = machine/worktree from CWD."""
     from agent_dispatch import __main__, identity
 
-    seen = {}
+    seen: dict[str, Any] = {}
 
     class _C:
-        def progress(self, task_id, worker_id, *, phase="", summary, blocker=None, pr=None):
+        def progress(
+            self,
+            task_id: Any,
+            worker_id: Any,
+            *,
+            phase: Any = "",
+            summary: Any,
+            blocker: Any = None,
+            pr: Any = None,
+        ) -> Any:
             seen.update(
                 task_id=task_id, worker_id=worker_id, phase=phase,
                 summary=summary, blocker=blocker, pr=pr,
             )
             return {"id": task_id, "status": "started", "owner": worker_id}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3284,22 +3490,22 @@ def test_progress_resolves_owner_from_identity(monkeypatch):
     }
 
 
-def test_start_resolves_owner_from_identity(monkeypatch):
+def test_start_resolves_owner_from_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     """`start <id>` (no owner) resolves owner = machine/worktree from CWD."""
     from agent_dispatch import __main__, identity
 
     seen = {}
 
     class _C:
-        def start(self, task_id, owner):
+        def start(self, task_id: Any, owner: Any) -> Any:
             seen["task_id"] = task_id
             seen["owner"] = owner
             return {"id": task_id, "status": "started", "owner": owner}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3310,24 +3516,31 @@ def test_start_resolves_owner_from_identity(monkeypatch):
     assert seen == {"task_id": "T5", "owner": "anomalous-potato/wt-7"}
 
 
-def test_yield_resolves_owner_from_identity(monkeypatch):
+def test_yield_resolves_owner_from_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     """`yield <id>` (no owner) resolves owner = machine/worktree from CWD."""
     from agent_dispatch import __main__, identity
 
     seen = {}
 
     class _C:
-        def yield_task(self, task_id, owner, *, note=None, exclude=None):
+        def yield_task(
+            self,
+            task_id: Any,
+            owner: Any,
+            *,
+            note: Any = None,
+            exclude: Any = None,
+        ) -> Any:
             seen["task_id"] = task_id
             seen["owner"] = owner
             seen["note"] = note
             seen["exclude"] = exclude
             return {"id": task_id, "status": "queued", "owner": owner}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3340,7 +3553,10 @@ def test_yield_resolves_owner_from_identity(monkeypatch):
     }
 
 
-def test_start_without_identity_errors(monkeypatch, capsys):
+def test_start_without_identity_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """`start <id>` with no owner and no resolvable identity fails cleanly."""
     from agent_dispatch import identity
 
@@ -3350,7 +3566,7 @@ def test_start_without_identity_errors(monkeypatch, capsys):
     assert "could not resolve the owner for start" in capsys.readouterr().err
 
 
-def test_parser_consume_defer_complete_flag():
+def test_parser_consume_defer_complete_flag() -> None:
     a = build_parser().parse_args(["consume", "t9"])
     assert a.defer_complete is False
     b = build_parser().parse_args(["consume", "t9", "--defer-complete"])
@@ -3360,7 +3576,7 @@ def test_parser_consume_defer_complete_flag():
 # -- serve bind-host resolution (coordinator inversion) ---------------------
 
 
-def _serve_args(**kw):
+def _serve_args(**kw: Any) -> argparse.Namespace:
     import argparse
 
     base = dict(host=None, port=None, db=None, token=None)
@@ -3368,60 +3584,70 @@ def _serve_args(**kw):
     return argparse.Namespace(**base)
 
 
-def test_resolve_serve_host_explicit_flag_wins(monkeypatch):
-    from agent_dispatch import __main__
+def test_resolve_serve_host_explicit_flag_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch.config import load_config
 
-    monkeypatch.setattr(__main__.sys, "platform", "win32")
-    host = __main__._resolve_serve_host(_serve_args(host="0.0.0.0"), load_config())  # noqa: S104
+    monkeypatch.setattr(sys, "platform", "win32")
+    host = coordinator_cli._resolve_serve_host(_serve_args(host="0.0.0.0"), load_config())  # noqa: S104
     assert host == "0.0.0.0"  # noqa: S104 -- operator explicitly asked for it
 
 
-def test_resolve_serve_host_env_override(monkeypatch):
-    from agent_dispatch import __main__, config
+def test_resolve_serve_host_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_dispatch import config
 
-    monkeypatch.setattr(__main__.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setenv("AGENT_DISPATCH_HOST", "172.19.240.1")
     base = config.load_config()  # picks up the env host
-    assert __main__._resolve_serve_host(_serve_args(), base) == "172.19.240.1"
+    assert coordinator_cli._resolve_serve_host(_serve_args(), base) == "172.19.240.1"
 
 
-def test_resolve_serve_host_windows_resolves_bind(monkeypatch):
-    from agent_dispatch import __main__, config
+def test_resolve_serve_host_windows_resolves_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_dispatch import config
 
     monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
-    monkeypatch.setattr(__main__.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("agent_dispatch.netinfo.resolve_bind_host", lambda: "172.19.240.9")
-    assert __main__._resolve_serve_host(_serve_args(), config.load_config()) == "172.19.240.9"
+    host = coordinator_cli._resolve_serve_host(_serve_args(), config.load_config())
+    assert host == "172.19.240.9"
 
 
-def test_resolve_serve_host_linux_uses_default(monkeypatch):
-    from agent_dispatch import __main__, config
+def test_resolve_serve_host_linux_uses_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_dispatch import config
 
     monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
-    monkeypatch.setattr(__main__.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     base = config.load_config()
-    assert __main__._resolve_serve_host(_serve_args(), base) == base.host
+    assert coordinator_cli._resolve_serve_host(_serve_args(), base) == base.host
 
 
-def test_complete_resolves_owner_from_identity(monkeypatch, capsys):
+def test_complete_resolves_owner_from_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """`complete <id>` (no owner) resolves owner = machine/worktree from CWD."""
     from agent_dispatch import __main__, identity
 
     completed = {}
 
     class _C:
-        def complete(self, task_id, worker_id, *, result_ref=None, result=None):
+        def complete(
+            self,
+            task_id: Any,
+            worker_id: Any,
+            *,
+            result_ref: Any = None,
+            result: Any = None,
+        ) -> Any:
             completed["task_id"] = task_id
             completed["worker_id"] = worker_id
             completed["result_ref"] = result_ref
             completed["result"] = result
             return {"id": task_id, "status": "submitted", "owner": worker_id}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3437,15 +3663,26 @@ def test_complete_resolves_owner_from_identity(monkeypatch, capsys):
     }
 
 
-def test_complete_reads_structured_result_file(monkeypatch, tmp_path, capsys):
+def test_complete_reads_structured_result_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__
 
     result_path = tmp_path / "result.json"
     result_path.write_text('{"checks":[{"name":"unit","passed":true}]}', encoding="utf-8")
-    completed = {}
+    completed: dict[str, Any] = {}
 
     class _C:
-        def complete(self, task_id, worker_id, *, result_ref=None, result=None):
+        def complete(
+            self,
+            task_id: Any,
+            worker_id: Any,
+            *,
+            result_ref: Any = None,
+            result: Any = None,
+        ) -> Any:
             completed.update(
                 task_id=task_id,
                 worker_id=worker_id,
@@ -3454,10 +3691,10 @@ def test_complete_reads_structured_result_file(monkeypatch, tmp_path, capsys):
             )
             return {"id": task_id, "status": "submitted", "result": result}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3482,7 +3719,10 @@ def test_complete_reads_structured_result_file(monkeypatch, tmp_path, capsys):
     }
 
 
-def test_complete_reads_utf8_bom_result_file(monkeypatch, tmp_path):
+def test_complete_reads_utf8_bom_result_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     from agent_dispatch import __main__
 
     result_path = tmp_path / "result.json"
@@ -3492,14 +3732,21 @@ def test_complete_reads_utf8_bom_result_file(monkeypatch, tmp_path):
     completed = {}
 
     class _C:
-        def complete(self, task_id, worker_id, *, result_ref=None, result=None):
+        def complete(
+            self,
+            task_id: Any,
+            worker_id: Any,
+            *,
+            result_ref: Any = None,
+            result: Any = None,
+        ) -> Any:
             completed["result"] = result
             return {"id": task_id, "status": "submitted", "result": result}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3530,26 +3777,33 @@ def test_complete_reads_utf8_bom_result_file(monkeypatch, tmp_path):
     ],
 )
 def test_complete_accepts_utf8_bom_from_inline_and_windows_style_stdin(
-    monkeypatch, argv, stdin
-):
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], stdin: Any
+) -> None:
     from agent_dispatch import __main__
 
     completed = {}
 
     class _C:
-        def complete(self, task_id, worker_id, *, result_ref=None, result=None):
+        def complete(
+            self,
+            task_id: Any,
+            worker_id: Any,
+            *,
+            result_ref: Any = None,
+            result: Any = None,
+        ) -> Any:
             completed["result"] = result
             return {"id": task_id, "status": "submitted", "result": result}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
     if stdin is not None:
-        monkeypatch.setattr(__main__.sys, "stdin", stdin)
+        monkeypatch.setattr(sys, "stdin", stdin)
     args = build_parser().parse_args(argv)
 
     assert args.func(args) == 0
@@ -3557,10 +3811,10 @@ def test_complete_accepts_utf8_bom_from_inline_and_windows_style_stdin(
 
 
 def test_complete_rejects_oversized_result_file_before_http(
-    monkeypatch, tmp_path, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__
-    from agent_dispatch.queue import DEFAULT_RESULT_MAX_BYTES
+    from agent_dispatch.queue_common import DEFAULT_RESULT_MAX_BYTES
 
     result_path = tmp_path / "result.json"
     result_path.write_text(
@@ -3581,10 +3835,10 @@ def test_complete_rejects_oversized_result_file_before_http(
 
 
 def test_complete_prechecks_canonical_not_raw_result_file_size(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     from agent_dispatch import __main__
-    from agent_dispatch.queue import DEFAULT_RESULT_MAX_BYTES
+    from agent_dispatch.queue_common import DEFAULT_RESULT_MAX_BYTES
 
     result_path = tmp_path / "result.json"
     result_path.write_text(
@@ -3594,14 +3848,21 @@ def test_complete_prechecks_canonical_not_raw_result_file_size(
     completed = {}
 
     class _C:
-        def complete(self, task_id, worker_id, *, result_ref=None, result=None):
+        def complete(
+            self,
+            task_id: Any,
+            worker_id: Any,
+            *,
+            result_ref: Any = None,
+            result: Any = None,
+        ) -> Any:
             completed["result"] = result
             return {"id": task_id, "status": "submitted", "result": result}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3615,8 +3876,8 @@ def test_complete_prechecks_canonical_not_raw_result_file_size(
 
 @pytest.mark.parametrize("raw", ["null", '"{\\"ok\\":true}"', "7"])
 def test_complete_rejects_non_structured_json_before_http(
-    monkeypatch, capsys, raw
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], raw: Any
+) -> None:
     from agent_dispatch import __main__
 
     monkeypatch.setattr(
@@ -3632,7 +3893,10 @@ def test_complete_rejects_non_structured_json_before_http(
     assert "result must be a JSON object or array" in capsys.readouterr().err
 
 
-def test_complete_rejects_invalid_result_json_before_http(monkeypatch, capsys):
+def test_complete_rejects_invalid_result_json_before_http(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__
 
     monkeypatch.setattr(
@@ -3648,21 +3912,24 @@ def test_complete_rejects_invalid_result_json_before_http(monkeypatch, capsys):
     assert "invalid result: not valid JSON" in capsys.readouterr().err
 
 
-def test_result_command_retrieves_envelope_and_raw(monkeypatch, capsys):
+def test_result_command_retrieves_envelope_and_raw(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__
 
     class _C:
-        def result(self, task_id):
+        def result(self, task_id: Any) -> Any:
             return {
                 "task_id": task_id,
                 "ref": "artifact/7",
                 "result": {"ok": True},
             }
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3672,21 +3939,24 @@ def test_result_command_retrieves_envelope_and_raw(monkeypatch, capsys):
     assert capsys.readouterr().out == '{"ok": true}\n'
 
 
-def test_claim_positional_is_the_task(monkeypatch, capsys):
+def test_claim_positional_is_the_task(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """`claim <id>` targets THAT task (positional == task id), not the worker."""
     from agent_dispatch import __main__, identity
 
     seen = {}
 
     class _C:
-        def claim(self, **kw):
+        def claim(self, **kw: Any) -> Any:
             seen.update(kw)
             return {"id": kw.get("task_id"), "owner": "m/wt", "status": "claimed"}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3701,20 +3971,23 @@ def test_claim_positional_is_the_task(monkeypatch, capsys):
     assert seen["all_repos"] is False
 
 
-def test_claim_all_repos_uses_explicit_administrative_mode(monkeypatch, capsys):
+def test_claim_all_repos_uses_explicit_administrative_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__, identity
 
     seen = {}
 
     class _C:
-        def claim(self, **kwargs):
+        def claim(self, **kwargs: Any) -> Any:
             seen.update(kwargs)
             return {"id": "abc123", "status": "claimed"}
 
-        def __enter__(self):
+        def __enter__(self) -> Any:
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: Any) -> None:
             return None
 
     monkeypatch.setattr(__main__, "_client", lambda args: _C())
@@ -3732,7 +4005,10 @@ def test_claim_all_repos_uses_explicit_administrative_mode(monkeypatch, capsys):
     capsys.readouterr()
 
 
-def test_claim_conflicting_task_ids_errors(monkeypatch, capsys):
+def test_claim_conflicting_task_ids_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """A positional task id that disagrees with --task is refused (exit 2)."""
     from agent_dispatch import __main__
 
@@ -3756,13 +4032,13 @@ class _PickupClient:
 
     def __init__(
         self,
-        status="queued",
+        status: Any = "queued",
         *,
-        owner=None,
-        owner_session_id=None,
-        generation=0,
-        labels=None,
-        source=None,
+        owner: Any = None,
+        owner_session_id: Any = None,
+        generation: Any = 0,
+        labels: Any = None,
+        source: Any = None,
         claim_error: Exception | None = None,
         start_error: Exception | None = None,
         complete_error: Exception | None = None,
@@ -3771,7 +4047,7 @@ class _PickupClient:
         empty_claim: bool = False,
         status_after_claim_failure: str | None = None,
         bind_owner_session_error: Exception | None = None,
-    ):
+    ) -> None:
         self.status = status
         self.owner = owner
         self.owner_session_id = owner_session_id
@@ -3779,8 +4055,8 @@ class _PickupClient:
         self.labels = labels
         self.source = source
         self.transitions: list[str] = []
-        self.resume_kwargs: dict = {}
-        self.bind_owner_session_kwargs: dict = {}
+        self.resume_kwargs: dict[str, Any] = {}
+        self.bind_owner_session_kwargs: dict[str, Any] = {}
         self.bind_owner_session_error = bind_owner_session_error
         self.claim_error = claim_error
         self.start_error = start_error
@@ -3790,9 +4066,9 @@ class _PickupClient:
         self.empty_claim = empty_claim
         self.status_after_claim_failure = status_after_claim_failure
         self._get_calls = 0
-        self.complete_kwargs: dict = {}
+        self.complete_kwargs: dict[str, Any] = {}
 
-    def get(self, task_id):
+    def get(self, task_id: Any) -> Any:
         self._get_calls += 1
         owner = self.owner
         status = self.status
@@ -3812,11 +4088,11 @@ class _PickupClient:
             "source": self.source,
         }
 
-    def approve(self, task_id):
+    def approve(self, task_id: Any) -> Any:
         self.transitions.append("approve")
         return {"id": task_id, "status": "queued"}
 
-    def claim(self, **kw):
+    def claim(self, **kw: Any) -> Any:
         self.transitions.append("claim")
         if self.claim_error is not None:
             raise self.claim_error
@@ -3832,7 +4108,13 @@ class _PickupClient:
             "generation": self.generation,
         }
 
-    def bind_owner_session(self, task_id, owner, owner_session_id, **kwargs):
+    def bind_owner_session(
+        self,
+        task_id: Any,
+        owner: Any,
+        owner_session_id: Any,
+        **kwargs: Any,
+    ) -> Any:
         self.transitions.append("bind_owner_session")
         self.bind_owner_session_kwargs = {"owner_session_id": owner_session_id, **kwargs}
         if self.bind_owner_session_error is not None:
@@ -3840,38 +4122,41 @@ class _PickupClient:
         self.owner_session_id = owner_session_id
         return {"id": task_id, "owner": owner, "owner_session_id": owner_session_id}
 
-    def start(self, task_id, owner):
+    def start(self, task_id: Any, owner: Any) -> Any:
         self.transitions.append("start")
         if self.start_error is not None:
             raise self.start_error
         return {"id": task_id, "status": "started", "owner": owner}
 
-    def resume(self, task_id, owner, **kwargs):
+    def resume(self, task_id: Any, owner: Any, **kwargs: Any) -> Any:
         self.transitions.append("resume")
         self.resume_kwargs = kwargs
         if self.resume_error is not None:
             raise self.resume_error
         return {"id": task_id, "status": "started", "owner": owner}
 
-    def complete(self, task_id, owner, **kwargs):
+    def complete(self, task_id: Any, owner: Any, **kwargs: Any) -> Any:
         self.transitions.append("complete")
         self.complete_kwargs = kwargs
         if self.complete_error is not None:
             raise self.complete_error
         return {"id": task_id, "status": "submitted", "owner": owner}
 
-    def payload(self, task_id):
+    def payload(self, task_id: Any) -> Any:
         self.transitions.append("payload")
         return {"payload": "THE-ACTUAL-BRIEF-CONTENT"}
 
-    def __enter__(self):
+    def __enter__(self) -> Any:
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_: Any) -> None:
         return None
 
 
-def test_consume_baton_completes_on_pickup(monkeypatch, capsys):
+def test_consume_baton_completes_on_pickup(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__, identity
 
     # Isolated from any ambient real session identity: this test exercises
@@ -3892,7 +4177,10 @@ def test_consume_baton_completes_on_pickup(monkeypatch, capsys):
     assert "THE-ACTUAL-BRIEF-CONTENT" in capsys.readouterr().out
 
 
-def test_consume_defer_complete_stops_at_started(monkeypatch, capsys):
+def test_consume_defer_complete_stops_at_started(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__, identity
 
     # See test_consume_baton_completes_on_pickup's comment -- isolates this
@@ -3912,8 +4200,8 @@ def test_consume_defer_complete_stops_at_started(monkeypatch, capsys):
 
 
 def test_consume_deferred_suspended_task_resumes_preserved_owner(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__, identity
 
     fake = _PickupClient(
@@ -3938,7 +4226,10 @@ def test_consume_deferred_suspended_task_resumes_preserved_owner(
     assert "THE-ACTUAL-BRIEF-CONTENT" in capsys.readouterr().out
 
 
-def test_consume_baton_completes_suspended_task_directly(monkeypatch, capsys):
+def test_consume_baton_completes_suspended_task_directly(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__, identity
 
     fake = _PickupClient(
@@ -3966,7 +4257,13 @@ def test_consume_baton_completes_suspended_task_directly(monkeypatch, capsys):
 class _SpentHandoffClient:
     """A fake client whose task is an already-spent handoff baton."""
 
-    def __init__(self, *, labels=None, source=None, status="submitted"):
+    def __init__(
+        self,
+        *,
+        labels: Any = None,
+        source: Any = None,
+        status: Any = "submitted",
+    ) -> None:
         self._task = {
             "id": "T1",
             "status": status,
@@ -3977,35 +4274,38 @@ class _SpentHandoffClient:
         }
         self.transitions: list[str] = []
 
-    def get(self, task_id):
+    def get(self, task_id: Any) -> Any:
         return dict(self._task, id=task_id)
 
-    def approve(self, task_id):
+    def approve(self, task_id: Any) -> Any:
         self.transitions.append("approve")
         return self._task
 
-    def claim(self, **kw):
+    def claim(self, **kw: Any) -> Any:
         self.transitions.append("claim")
         return {"owner": "m/wt"}
 
-    def start(self, task_id, owner):
+    def start(self, task_id: Any, owner: Any) -> None:
         self.transitions.append("start")
 
-    def complete(self, task_id, owner, *, result_ref=None):
+    def complete(self, task_id: Any, owner: Any, *, result_ref: Any = None) -> None:
         self.transitions.append("complete")
 
-    def payload(self, task_id):
+    def payload(self, task_id: Any) -> Any:
         self.transitions.append("payload")
         return {"payload": "PAYLOAD-XYZZY"}
 
-    def __enter__(self):
+    def __enter__(self) -> Any:
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, *_: Any) -> None:
         return None
 
 
-def test_consume_completed_handoff_is_not_replayed(monkeypatch, capsys):
+def test_consume_completed_handoff_is_not_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """A spent (completed) handoff baton is refused with exit 3, never replayed --
     so a re-seeded live-cutover successor does not redo finished work."""
     from agent_dispatch import __main__, identity
@@ -4024,7 +4324,10 @@ def test_consume_completed_handoff_is_not_replayed(monkeypatch, capsys):
     assert fake.transitions == []
 
 
-def test_consume_completed_handoff_by_source_is_not_replayed(monkeypatch, capsys):
+def test_consume_completed_handoff_by_source_is_not_replayed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """The handoff is recognized by source=context-handoff too (no label)."""
     from agent_dispatch import __main__, identity
 
@@ -4039,7 +4342,10 @@ def test_consume_completed_handoff_by_source_is_not_replayed(monkeypatch, capsys
     assert fake.transitions == []
 
 
-def test_consume_completed_non_handoff_still_prints_payload(monkeypatch, capsys):
+def test_consume_completed_non_handoff_still_prints_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """The debounce is scoped to handoffs: a completed *non-handoff* task
     consumed again still just prints its payload (unchanged behavior)."""
     from agent_dispatch import __main__, identity
@@ -4057,7 +4363,10 @@ def test_consume_completed_non_handoff_still_prints_payload(monkeypatch, capsys)
     assert fake.transitions == ["payload"]
 
 
-def test_consume_abandoned_handoff_is_not_delivered(monkeypatch, capsys):
+def test_consume_abandoned_handoff_is_not_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """A handoff abandoned because a newer one superseded it (or because it
     was aborted) is refused with exit 3 -- its stale brief is never handed to
     the successor that was seeded with it."""
@@ -4077,7 +4386,10 @@ def test_consume_abandoned_handoff_is_not_delivered(monkeypatch, capsys):
     assert fake.transitions == []
 
 
-def test_consume_abandoned_non_handoff_still_prints_payload(monkeypatch, capsys):
+def test_consume_abandoned_non_handoff_still_prints_payload(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """The refusal is scoped to handoffs: an abandoned non-handoff task still
     just prints its payload."""
     from agent_dispatch import __main__, identity
@@ -4098,8 +4410,8 @@ def test_consume_abandoned_non_handoff_still_prints_payload(monkeypatch, capsys)
 
 
 def test_consume_claim_failure_with_no_other_owner_is_a_real_error(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The core bug this covers: a failed claim must never silently fall
     through to printing the payload and exiting 0 while the task sits
     completely untouched (status still queued, no owner at all)."""
@@ -4119,8 +4431,8 @@ def test_consume_claim_failure_with_no_other_owner_is_a_real_error(
 
 
 def test_consume_claim_failure_with_legitimate_concurrent_owner_refuses_replay(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A failed claim that lost a legitimate race must NOT replay the
     payload to the losing caller -- exactly-once handoff delivery means
     only the actual winner gets the brief; the loser is refused like an
@@ -4147,7 +4459,10 @@ def test_consume_claim_failure_with_legitimate_concurrent_owner_refuses_replay(
     assert "complete" not in fake.transitions
 
 
-def test_consume_empty_claim_with_no_exception_is_a_real_error(monkeypatch, capsys):
+def test_consume_empty_claim_with_no_exception_is_a_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """DispatchClient.claim() can legitimately return None/ownerless with a
     200 (coordinator draining, task no longer claimable) -- no DispatchError
     raised at all. This must be treated identically to a raised claim
@@ -4168,8 +4483,8 @@ def test_consume_empty_claim_with_no_exception_is_a_real_error(monkeypatch, caps
 
 
 def test_consume_empty_claim_with_legitimate_concurrent_owner_refuses_replay(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """An empty claim result that lost a legitimate race must also refuse to
     replay the payload to the losing caller (same exactly-once contract)."""
     from agent_dispatch import __main__, identity
@@ -4190,8 +4505,8 @@ def test_consume_empty_claim_with_legitimate_concurrent_owner_refuses_replay(
 
 
 def test_consume_claim_lost_to_winner_who_already_completed_is_spent_not_error(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """If the winning consumer reaches complete() before this invocation's
     re-fetch, the refreshed task is a spent handoff with its owner already
     cleared (baton-mode completion clears ownership) -- checking ownership
@@ -4218,8 +4533,8 @@ def test_consume_claim_lost_to_winner_who_already_completed_is_spent_not_error(
 
 
 def test_consume_claim_lost_to_winner_who_completed_a_non_handoff_prints_payload(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The handoff-only spent-baton refusal must not apply to a non-handoff
     task: if a concurrent claimant completed a queued non-handoff task
     before this invocation's re-fetch, the documented contract is
@@ -4248,8 +4563,8 @@ def test_consume_claim_lost_to_winner_who_completed_a_non_handoff_prints_payload
 
 
 def test_consume_claim_failure_with_concurrent_abandon_refuses_handoff(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """``abandoned`` must be classified the same way the initial-snapshot
     check classifies it: if another caller abandons (supersedes or aborts)
     the handoff between the initial ``get()`` and this failed claim, the
@@ -4279,8 +4594,8 @@ def test_consume_claim_failure_with_concurrent_abandon_refuses_handoff(
 
 
 def test_consume_claim_failure_with_concurrent_abandon_prints_non_handoff_payload(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The retired-handoff refusal is scoped to handoffs: a non-handoff task
     abandoned before the re-fetch still gets idempotent payload delivery."""
     from agent_dispatch import __main__, identity
@@ -4304,8 +4619,8 @@ def test_consume_claim_failure_with_concurrent_abandon_prints_non_handoff_payloa
 
 
 def test_consume_rejects_an_initially_claimed_task_owned_by_someone_else(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """If the winning consumer already claimed the task before this
     invocation's very first get() (the initial snapshot is already
     claimed/started/suspended, never 'queued'/'proposed'), blindly copying
@@ -4329,8 +4644,8 @@ def test_consume_rejects_an_initially_claimed_task_owned_by_someone_else(
 
 
 def test_consume_accepts_an_initially_started_task_owned_by_this_invocation(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The matching-owner case must still work: an invocation that genuinely
     already owns a started task (its own resolved machine/worktree matches
     the task's owner) proceeds normally."""
@@ -4353,7 +4668,10 @@ def test_consume_accepts_an_initially_started_task_owned_by_this_invocation(
     assert fake.transitions == ["start", "complete", "payload"]
 
 
-def test_consume_without_session_identity_skips_bind_as_before(monkeypatch, capsys):
+def test_consume_without_session_identity_skips_bind_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """No `COPILOT_AGENT_SESSION_ID` available (e.g. a bare CLI invocation
     outside a tracked session) leaves this unfenced: `bind_owner_session` is
     never called, and the matching-worker_id case proceeds directly to
@@ -4373,8 +4691,8 @@ def test_consume_without_session_identity_skips_bind_as_before(monkeypatch, caps
 
 
 def test_consume_binds_session_identity_for_initially_claimed_task(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """With a durable per-session identity available, the matching-worker-ID
     case additionally binds it exclusively before start/complete, closing
     the race worker_id equality alone cannot: worker_id is shared by every
@@ -4397,8 +4715,8 @@ def test_consume_binds_session_identity_for_initially_claimed_task(
 
 
 def test_consume_rejects_a_concurrent_session_that_lost_the_bind_race(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Two successor sessions in the same worktree resolve to the identical
     worker_id and both pass the owner==worker_id check -- the second one's
     `bind_owner_session` call must be refused (the first already bound its
@@ -4429,7 +4747,10 @@ def test_consume_rejects_a_concurrent_session_that_lost_the_bind_race(
     assert "THE-ACTUAL-BRIEF-CONTENT" not in capsys.readouterr().out
 
 
-def test_consume_binds_session_identity_after_a_successful_claim(monkeypatch, capsys):
+def test_consume_binds_session_identity_after_a_successful_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Claiming clears owner_session_id, and worker_id is shared by every
     session in the same worktree -- a second session can therefore race in
     and claim the SAME worker_id right after this invocation's own claim
@@ -4459,8 +4780,8 @@ def test_consume_binds_session_identity_after_a_successful_claim(monkeypatch, ca
 
 
 def test_consume_rejects_a_concurrent_session_that_lost_the_bind_race_after_claim(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The same lost-race refusal applies right after a successful claim,
     not only on an already-claimed snapshot: a second session's claim can
     also succeed (the coordinator can't distinguish them by worker_id
@@ -4490,8 +4811,8 @@ def test_consume_rejects_a_concurrent_session_that_lost_the_bind_race_after_clai
 
 
 def test_consume_bind_failure_that_is_not_a_cas_conflict_is_a_real_error(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Only a 409 CAS conflict supports "a concurrent session won the
     race" -- a missing task (404), a coordinator failure (5xx), or any
     other non-409 `DispatchError` from `bind_owner_session` must surface as
@@ -4518,7 +4839,10 @@ def test_consume_bind_failure_that_is_not_a_cas_conflict_is_a_real_error(
     assert "complete" not in fake.transitions
 
 
-def test_consume_start_failure_is_a_real_error(monkeypatch, capsys):
+def test_consume_start_failure_is_a_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """We already hold ownership by the time start() runs -- a failure here
     is never a benign race and must surface as a real error."""
     from agent_dispatch import __main__, identity
@@ -4536,7 +4860,10 @@ def test_consume_start_failure_is_a_real_error(monkeypatch, capsys):
     assert "complete" not in fake.transitions
 
 
-def test_consume_complete_failure_is_a_real_error(monkeypatch, capsys):
+def test_consume_complete_failure_is_a_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__, identity
     from agent_dispatch.client import DispatchError
 
@@ -4551,7 +4878,10 @@ def test_consume_complete_failure_is_a_real_error(monkeypatch, capsys):
     assert "could not complete" in err
 
 
-def test_consume_resume_failure_is_a_real_error(monkeypatch, capsys):
+def test_consume_resume_failure_is_a_real_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import __main__, identity
     from agent_dispatch.client import DispatchError
 
@@ -4571,8 +4901,8 @@ def test_consume_resume_failure_is_a_real_error(monkeypatch, capsys):
 
 
 def test_consume_suspended_baton_complete_failure_is_a_real_error(
-    monkeypatch, capsys
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     from agent_dispatch import __main__, identity
     from agent_dispatch.client import DispatchError
 
@@ -4591,14 +4921,14 @@ def test_consume_suspended_baton_complete_failure_is_a_real_error(
     assert "boom" in capsys.readouterr().err
 
 
-def test_focus_writes_through_status_core(monkeypatch):
+def test_focus_writes_through_status_core(monkeypatch: pytest.MonkeyPatch) -> None:
     # Convergence: `focus <text>` forwards to the worktree record via
     # aw_set_summary (the `agent-worktrees status` verb), not a parallel store.
     from agent_dispatch import identity
 
     seen = {}
 
-    def _set_summary(summary):
+    def _set_summary(summary: Any) -> Any:
         seen["summary"] = summary
         return True
 
@@ -4609,7 +4939,10 @@ def test_focus_writes_through_status_core(monkeypatch):
     assert seen["summary"] == "driving Phase 8"
 
 
-def test_focus_list_derives_from_records(monkeypatch, capsys):
+def test_focus_list_derives_from_records(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     # `focus --list` derives from `agent-worktrees list --json`; a record with
     # no summary contributes no focus line.
     from agent_dispatch import identity
@@ -4626,7 +4959,10 @@ def test_focus_list_derives_from_records(monkeypatch, capsys):
     assert "wt-8" not in out
 
 
-def test_focus_write_through_failure_errors(monkeypatch, capsys):
+def test_focus_write_through_failure_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import identity
 
     monkeypatch.setattr(identity, "resolve_identity", lambda: ("anomalous-potato", "wt-7"))
@@ -4636,7 +4972,10 @@ def test_focus_write_through_failure_errors(monkeypatch, capsys):
     assert "write-through failed" in capsys.readouterr().err
 
 
-def test_focus_without_identity_errors(monkeypatch, capsys):
+def test_focus_without_identity_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import identity
 
     monkeypatch.setattr(identity, "resolve_identity", lambda: (None, None))
@@ -4648,13 +4987,16 @@ def test_focus_without_identity_errors(monkeypatch, capsys):
 # -- Peer-queue browse (Phase 8 Slice 8c) ------------------------------------
 
 
-def test_parser_list_machine_flag():
+def test_parser_list_machine_flag() -> None:
     args = build_parser().parse_args(["list", "--machine", "emancipation-cube"])
     assert args.command == "list"
     assert args.machine == "emancipation-cube"
 
 
-def test_list_peer_browse_delegates_over_ssh(monkeypatch, capsys):
+def test_list_peer_browse_delegates_over_ssh(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import types
 
     from agent_dispatch import __main__, remote_dispatch
@@ -4664,7 +5006,7 @@ def test_list_peer_browse_delegates_over_ssh(monkeypatch, capsys):
 
     captured = {}
 
-    def fake_browse(machine, argv, **kw):
+    def fake_browse(machine: Any, argv: list[str], **kw: Any) -> Any:
         captured["machine"] = machine
         captured["argv"] = argv
         return types.SimpleNamespace(returncode=0, stdout='[{"id": "t-remote"}]\n', stderr="")
@@ -4686,7 +5028,10 @@ def test_list_peer_browse_delegates_over_ssh(monkeypatch, capsys):
     assert "t-remote" in capsys.readouterr().out
 
 
-def test_inbox_peer_browse_delegates_over_ssh(monkeypatch, capsys):
+def test_inbox_peer_browse_delegates_over_ssh(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import types
 
     from agent_dispatch import __main__, remote_dispatch
@@ -4695,7 +5040,7 @@ def test_inbox_peer_browse_delegates_over_ssh(monkeypatch, capsys):
 
     captured = {}
 
-    def fake_browse(machine, argv, **kw):
+    def fake_browse(machine: Any, argv: list[str], **kw: Any) -> Any:
         captured["machine"] = machine
         captured["argv"] = argv
         return types.SimpleNamespace(returncode=0, stdout="[]\n", stderr="")
@@ -4714,12 +5059,15 @@ def test_inbox_peer_browse_delegates_over_ssh(monkeypatch, capsys):
     assert captured["argv"][captured["argv"].index("--machine") + 1] == "emancipation-cube"
 
 
-def test_peer_browse_degrades_when_ssh_unavailable(monkeypatch, capsys):
+def test_peer_browse_degrades_when_ssh_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_dispatch import remote_dispatch
 
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "anomalous-potato")
 
-    def fake_browse(machine, argv, **kw):
+    def fake_browse(machine: Any, argv: list[str], **kw: Any) -> None:
         raise remote_dispatch.RemoteDispatchUnavailable("ssh not found on PATH")
 
     monkeypatch.setattr(remote_dispatch, "browse_remote", fake_browse)
@@ -4729,14 +5077,17 @@ def test_peer_browse_degrades_when_ssh_unavailable(monkeypatch, capsys):
     assert "unavailable" in capsys.readouterr().err
 
 
-def test_peer_browse_surfaces_actionable_diagnosis_on_127(monkeypatch, capsys):
+def test_peer_browse_surfaces_actionable_diagnosis_on_127(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import types
 
     from agent_dispatch import remote_dispatch
 
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "anomalous-potato")
 
-    def fake_browse(machine, argv, **kw):
+    def fake_browse(machine: Any, argv: list[str], **kw: Any) -> Any:
         return types.SimpleNamespace(
             returncode=127, stdout="", stderr="bash: agent-dispatch: command not found\n"
         )
@@ -4756,14 +5107,14 @@ def test_peer_browse_surfaces_actionable_diagnosis_on_127(monkeypatch, capsys):
 # -- bind-host resolution retry (NAT logon-before-WSL race, #2889) -----------
 
 
-def test_bind_host_resilient_returns_first_success():
+def test_bind_host_resilient_returns_first_success() -> None:
     calls = []
 
-    def resolver():
+    def resolver() -> str:
         calls.append(1)
         return "127.0.0.1"
 
-    slept = []
+    slept: list[float] = []
     got = _resolve_bind_host_resilient(
         resolver, retries=5, delay=0.01, sleep=slept.append, log=lambda m: None
     )
@@ -4772,19 +5123,19 @@ def test_bind_host_resilient_returns_first_success():
     assert slept == []              # no retry, no sleep
 
 
-def test_bind_host_resilient_retries_until_adapter_ready():
+def test_bind_host_resilient_retries_until_adapter_ready() -> None:
     # Simulate NAT: the vEthernet(WSL) adapter is not up for the first 2 tries
     # (resolve_bind_host raises), then it comes up and resolves.
     attempts = {"n": 0}
 
-    def resolver():
+    def resolver() -> str:
         attempts["n"] += 1
         if attempts["n"] < 3:
             raise RuntimeError("vEthernet (WSL) has no IPv4 yet")
         return "172.19.240.1"
 
-    slept = []
-    logs = []
+    slept: list[float] = []
+    logs: list[str] = []
     got = _resolve_bind_host_resilient(
         resolver, retries=10, delay=0.01, sleep=slept.append, log=logs.append
     )
@@ -4794,13 +5145,13 @@ def test_bind_host_resilient_retries_until_adapter_ready():
     assert len(logs) == 2           # each failed attempt logged
 
 
-def test_bind_host_resilient_reraises_after_exhaustion():
+def test_bind_host_resilient_reraises_after_exhaustion() -> None:
     import pytest
 
-    def resolver():
+    def resolver() -> str:
         raise RuntimeError("vEthernet (WSL) never came up")
 
-    slept = []
+    slept: list[float] = []
     with pytest.raises(RuntimeError, match="never came up"):
         _resolve_bind_host_resilient(
             resolver, retries=3, delay=0.01, sleep=slept.append, log=lambda m: None
@@ -4808,12 +5159,12 @@ def test_bind_host_resilient_reraises_after_exhaustion():
     assert len(slept) == 2          # sleeps between the 3 attempts, not after the last
 
 
-def test_bind_host_resilient_reads_env_defaults(monkeypatch):
+def test_bind_host_resilient_reads_env_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_DISPATCH_BIND_RETRIES", "2")
     monkeypatch.setenv("AGENT_DISPATCH_BIND_RETRY_DELAY", "0")
     attempts = {"n": 0}
 
-    def resolver():
+    def resolver() -> str:
         attempts["n"] += 1
         raise RuntimeError("still down")
 
@@ -4828,29 +5179,26 @@ def test_bind_host_resilient_reads_env_defaults(monkeypatch):
 
 
 class TestConfirmReopenCLI:
-    def test_confirm_parses(self):
-        from agent_dispatch import __main__ as m
+    def test_confirm_parses(self) -> None:
         a = _args(["confirm", "t-1", "--actor", "operator"])
-        assert a.func is m._cmd_confirm
+        assert a.func is task_lifecycle_cli._cmd_confirm
         assert a.task_id == "t-1"
         assert a.actor == "operator"
 
-    def test_reopen_parses_with_repeated_fields(self):
-        from agent_dispatch import __main__ as m
+    def test_reopen_parses_with_repeated_fields(self) -> None:
         a = _args([
             "reopen", "t-1", "--reason", "not done",
             "--field", "k1=v1", "--field", "k2=v2", "--sender", "operator",
         ])
-        assert a.func is m._cmd_reopen
+        assert a.func is task_lifecycle_cli._cmd_reopen
         assert a.task_id == "t-1"
         assert a.reason == "not done"
         assert a.field == ["k1=v1", "k2=v2"]
         assert a.sender == "operator"
 
-    def test_reopen_parses_with_no_fields(self):
-        from agent_dispatch import __main__ as m
+    def test_reopen_parses_with_no_fields(self) -> None:
         a = _args(["reopen", "t-1"])
-        assert a.func is m._cmd_reopen
+        assert a.func is task_lifecycle_cli._cmd_reopen
         assert not a.field
 
 
@@ -4858,11 +5206,10 @@ class TestConfirmReopenCLI:
 
 
 class TestInboxBoard:
-    def _grp(self, **kw):
-        from agent_dispatch import __main__ as m
-        return m._board_group(kw)
+    def _grp(self, **kw: Any) -> str:
+        return task_query_cli._board_group(kw)
 
-    def test_group_mapping(self):
+    def test_group_mapping(self) -> None:
         assert self._grp(status="proposed") == "Proposed"
         assert self._grp(status="queued") == "Queued"
         assert self._grp(status="claimed") == "Started"
@@ -4873,21 +5220,21 @@ class TestInboxBoard:
         assert self._grp(status="abandoned") == "Abandoned"
         assert self._grp(status="dead_letter") == "Abandoned"
 
-    def test_awaiting_steer_is_blocked(self):
+    def test_awaiting_steer_is_blocked(self) -> None:
         # A live task blocked on the operator's steer reads as Blocked, whatever
         # its underlying lifecycle state.
         assert self._grp(status="started", awaiting_steer=True) == "Blocked"
         assert self._grp(status="claimed", awaiting_steer=True) == "Blocked"
         assert self._grp(status="suspended", awaiting_steer=True) == "Blocked"
 
-    def test_terminal_wins_over_stale_awaiting_steer(self):
+    def test_terminal_wins_over_stale_awaiting_steer(self) -> None:
         # A task abandoned/completed WHILE awaiting-steer keeps a stale flag; it
         # must group as concluded, never Blocked.
         assert self._grp(status="abandoned", awaiting_steer=True) == "Abandoned"
         assert self._grp(status="submitted", awaiting_steer=True) == "Submitted"
         assert self._grp(status="completed", awaiting_steer=True) == "Completed"
 
-    def test_hold_reason_is_paused_and_wins_over_blocked(self):
+    def test_hold_reason_is_paused_and_wins_over_blocked(self) -> None:
         # Phase 7 follow-up (2026-09-29): a durable operator-set hold is its
         # own group, distinct from system-Suspended and from Blocked, and
         # takes priority over awaiting_steer -- but never over a terminal
@@ -4901,8 +5248,7 @@ class TestInboxBoard:
         assert self._grp(status="abandoned", hold_reason="p") == "Abandoned"
         assert self._grp(status="completed", hold_reason="p") == "Completed"
 
-    def test_activity_is_independent_from_lifecycle_phase(self):
-        from agent_dispatch import __main__ as m
+    def test_activity_is_independent_from_lifecycle_phase(self) -> None:
 
         active = {
             "status": "started",
@@ -4918,24 +5264,23 @@ class TestInboxBoard:
             "activity_updated_at": 900.0,
         }
 
-        assert m._board_group(active) == "Started"
-        assert m._board_activity(active, now=1001.0) == "ACTIVE"
-        assert m._board_group(blocked_but_active) == "Blocked"
-        assert m._board_activity(blocked_but_active, now=1001.0) == "ACTIVE"
-        assert m._board_activity(idle, now=1001.0) is None
-        assert m._board_activity(stale_owner, now=1001.0) is None
+        assert task_query_cli._board_group(active) == "Started"
+        assert task_query_cli._board_activity(active, now=1001.0) == "ACTIVE"
+        assert task_query_cli._board_group(blocked_but_active) == "Blocked"
+        assert task_query_cli._board_activity(blocked_but_active, now=1001.0) == "ACTIVE"
+        assert task_query_cli._board_activity(idle, now=1001.0) is None
+        assert task_query_cli._board_activity(stale_owner, now=1001.0) is None
 
-    def test_stalled_turn_is_not_reported_active(self):
-        from agent_dispatch import __main__ as m
+    def test_stalled_turn_is_not_reported_active(self) -> None:
 
         task = {
             "status": "started",
             "activity": "STALLED",
             "activity_updated_at": 1000.0,
         }
-        assert m._board_activity(task, now=1001.0) == "STALLED"
+        assert task_query_cli._board_activity(task, now=1001.0) == "STALLED"
 
-    def test_picker_manifest_badges_activity_separately_from_group(self):
+    def test_picker_manifest_badges_activity_separately_from_group(self) -> None:
         import json
         from pathlib import Path
 
@@ -4949,7 +5294,7 @@ class TestInboxBoard:
         assert manifest["entry"]["group"] == "group"
         assert manifest["entry"]["badges"] == ["activity", "labels"]
 
-    def test_picker_manifest_wt_column_is_styled_for_at_a_glance_visibility(self):
+    def test_picker_manifest_wt_column_is_styled_for_at_a_glance_visibility(self) -> None:
         """Operator feedback 2026-09-20 (item 2): a worktree-bearing Started
         task must be unmistakable at a glance. This manifest declares
         `columns` (table mode), so `entry.badges` never renders for it
@@ -4968,8 +5313,7 @@ class TestInboxBoard:
         )
         assert wt_column.get("style")
 
-    def test_sort_orders_by_group_priority(self):
-        from agent_dispatch import __main__ as m
+    def test_sort_orders_by_group_priority(self) -> None:
         tasks = [
             {"status": "submitted", "updated_at": 100},
             {"status": "started", "awaiting_steer": True, "updated_at": 100},
@@ -4979,53 +5323,50 @@ class TestInboxBoard:
             {"status": "started", "updated_at": 100},
             {"status": "suspended", "updated_at": 100},
         ]
-        tasks.sort(key=m._board_sort_key)
-        assert [m._board_group(t) for t in tasks] == [
+        tasks.sort(key=task_query_cli._board_sort_key)
+        assert [task_query_cli._board_group(t) for t in tasks] == [
             "Blocked", "Proposed", "Started", "Queued", "Suspended",
             "Submitted", "Abandoned",
         ]
 
-    def test_sort_within_group_is_recent_first(self):
-        from agent_dispatch import __main__ as m
+    def test_sort_within_group_is_recent_first(self) -> None:
         older = {"status": "started", "updated_at": 100}
         newer = {"status": "started", "updated_at": 200}
-        got = sorted([older, newer], key=m._board_sort_key)
+        got = sorted([older, newer], key=task_query_cli._board_sort_key)
         assert got == [newer, older]
 
-    def test_recency_keep_active_always_terminal_windowed(self):
-        from agent_dispatch import __main__ as m
+    def test_recency_keep_active_always_terminal_windowed(self) -> None:
         cutoff = 1000.0
         # Active tasks are always kept regardless of age.
-        assert m._board_keep({"status": "started", "updated_at": 0}, cutoff) is True
-        assert m._board_keep({"status": "proposed"}, cutoff) is True
+        assert task_query_cli._board_keep({"status": "started", "updated_at": 0}, cutoff) is True
+        assert task_query_cli._board_keep({"status": "proposed"}, cutoff) is True
         # Terminal tasks: kept only when their terminal time is at/after cutoff.
-        assert m._board_keep(
+        assert task_query_cli._board_keep(
             {"status": "submitted", "completed_at": 1500}, cutoff) is True
-        assert m._board_keep(
+        assert task_query_cli._board_keep(
             {"status": "abandoned", "completed_at": 500}, cutoff) is False
         # Missing terminal timestamp -> dropped (can't prove it's recent).
-        assert m._board_keep({"status": "submitted"}, cutoff) is False
+        assert task_query_cli._board_keep({"status": "submitted"}, cutoff) is False
 
-    def test_parser_accepts_board_flags(self):
+    def test_parser_accepts_board_flags(self) -> None:
         args = _args(["inbox", "--machine", "m1", "--board", "--recent-mins", "30"])
         assert args.board is True
         assert args.recent_mins == 30
 
     def test_board_render_reads_relay_without_shelling_out(
-        self, monkeypatch, capsys
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         from agent_dispatch import __main__ as m
-        from agent_dispatch import board_cli
 
         seen = {}
         class _Client:
-            def __enter__(self):
+            def __enter__(self) -> Any:
                 return self
 
-            def __exit__(self, *_exc):
+            def __exit__(self, *_exc: Any) -> None:
                 return None
 
-            def list(self, **_params):
+            def list(self, **_params: Any) -> Any:
                 return [{
                     "id": "t1",
                     "status": "started",
@@ -5035,7 +5376,7 @@ class TestInboxBoard:
                     "updated_at": 10.0,
                 }]
 
-            def worktree_status_relays(self, refs):
+            def worktree_status_relays(self, refs: Any) -> Any:
                 seen["refs"] = list(refs)
                 return {
                     ("github.com/example/repo", "wt1"): {
@@ -5060,7 +5401,7 @@ class TestInboxBoard:
         monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(
             AssertionError("render path must not shell out")
         ))
-        monkeypatch.setattr(board_cli.time, "time", lambda: 1000.0)
+        monkeypatch.setattr(time, "time", lambda: 1000.0)
 
         args = _args(["inbox", "--machine", "m1", "--board"])
         assert args.func(args) == 0
@@ -5068,7 +5409,7 @@ class TestInboxBoard:
         assert seen["refs"] == [("github.com/example/repo", "wt1")]
         assert rows[0]["artifacts_summary"] == "none"
 
-    def test_board_defaults(self):
+    def test_board_defaults(self) -> None:
         args = _args(["inbox", "--board"])
         assert args.board is True
         assert args.recent_mins == 120     # documented default

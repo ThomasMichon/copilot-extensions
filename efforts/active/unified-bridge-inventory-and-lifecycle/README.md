@@ -10,6 +10,25 @@ conversation identity across hosting modes and a separate potential-target
 surface. This outcome statement is the agent's reading of the request, not
 additional authority.
 
+**Latest operator completion directive:**
+
+> fix and deploy agent-bridge to properly see and resolve all sessions, and ensure the work unifying CLI and ACP session representations is DONE.
+
+The existing author retains this root and its work in progress. Reconcile
+current source, existing pull requests and their owners before further changes;
+do not launch a competing writer. Deliver relevant source fixes through normal
+review, required CI, merge and Main release, then coordinate authorized Bridge
+rollout with the retained installer and per-host owners. There is no blanket
+service or agent restart authority.
+
+**Root acceptance:** one supported inventory, representation and resolver finds
+and deduplicates actual CLI and ACP native conversations by durable identity and
+handle. Supported reads and safe contact preserve hosting mode and exact session,
+with truthful native delivery and receipt states. Include interrupted and resumed
+sessions and explicit unreachable-source coverage. Exercise the real consumer
+path; schemas, service health and Host counts alone do not prove this outcome.
+A completed stop/send child pull request does not complete this root.
+
 **Corrected operator rule:**
 
 > "resuming worktrees routes to the previous session in that worktree". Creating a new worktree should create a new session within it.
@@ -33,6 +52,12 @@ archive-publication prerequisite through normal source review, tests and
 release gates, including a reviewed bounded archive-contract revision if
 needed. Preserve complete source content, existing owners and all retained
 holds. This does not authorize a competing repair, CI bypass or local rollout.
+
+**Stored-stop sequencing amendment:** the operator selected `reader-first`:
+ship the stored-stop readers before enabling stop writes, then use a reviewed
+rollback-support transition. The new writer stays disabled during reader
+expansion. This is source sequencing, not proof of installed reader adoption
+or authority for installation, service changes or queue replay.
 
 - **Kind:** completion
 - **Now:** the scoped and explicit-host inventory slice merged in #14034.
@@ -211,9 +236,11 @@ holds. This does not authorize a competing repair, CI bypass or local rollout.
   valid owned source bindings and the 300-second budget. The opt-in caller
   is source-released. Stop/end selectors, default lifecycle migration,
   full-flow qualification and installed adoption are not complete.
-  The ordinary resume default follow-up uses the common selector in both
-  hosting modes and refuses a changed head. Its publication, qualification
-  and release gates remain open.
+  Ordinary resume defaults merge in #14739 on November 26 at 13:02:42 UTC as
+  `559d355878703d9290e5db28df54902bc9c4d307`, after current-head approval,
+  resolved threads, required source CI and both native OS jobs. All 13
+  published files match the confirmed squash merge. The caller uses the
+  common selector in both hosting modes and refuses a changed head.
   Existing strict and hosting-fenced forms keep their original selectors
   without a Dispatch update or new child environment. This preserves running,
   older and rolled-back producers while unqualified ordinary resume uses the
@@ -221,7 +248,63 @@ holds. This does not authorize a competing repair, CI bypass or local rollout.
   generated singleton-profile recovery hints select legacy matching.
   All 267 focused source-effect controls pass without forbidden effects.
   The five Python files in the reduced final diff pass whole-file strict
-  checks for Linux and Windows. Publication and final hosted gates remain open.
+  checks for Linux and Windows. The final manifest retains all 11,183 target
+  nodes in order and adds 21 controls under the unchanged budget. Normal
+  source release is verified in Main
+  `c13efa6353e358323d27e6becaf70fd9c9e6b810`, Bridge `0.9.578-dev1`,
+  after successful promotion `45826076819`. All nine released content files
+  match, with the complete 11,204-node census, order, owned source bindings
+  and 300-second budget preserved. No installed adoption is claimed.
+  Reader-first stored-stop support merges in #14767 as
+  `7684e5b1d789542e0a5ba5b0046a83d5bf7d36eb` after exact-head approval,
+  resolved threads, required source CI and both native OS jobs. All 25
+  published blobs match the confirmed merge; both commit trailers also survive.
+  Production exact-stop writes remain disabled. Natural Dev CI
+  `46237087560` and normal promotion `46237725105` pass. All 20 released
+  content paths match Main `d2040f8cfee801f9e061eac463a120676a49d77f`,
+  Bridge `0.9.588-dev1`, after #15006. The projected admission keeps all
+  11,269 nodes in order, 196 Bridge controls and the 300-second budget.
+  One retained installer owner now reports canonical reader adoption with
+  protected consumers and unrelated selections preserved. Older-reader
+  retirement remains unconfirmed, so writer activation stays closed.
+  A real project-scoped exact lookup still returns incomplete inventory while
+  all-project lookup finds the same native CLI without project/worktree/machine
+  metadata. The passive-owner counterexample now has a source correction and
+  contained HTTP qualification. Compatible stale identity rows can seed a cold
+  cache without refresh credit, and an exact owner native ID joins an
+  unqualified registration. Consecutive degraded reads can update retained
+  identities until a good snapshot exists. The correction merges in #15016 as
+  `8f49358603e25d55363222d99c7f6f62a11ab56c` after current-head approval,
+  resolved threads, required source CI and both native jobs. All 15 published
+  blobs and both trailers match the merge. Exact-source CI qualifies all eight
+  changed Python files on Linux and Windows; local strict checking had stopped
+  before MyPy. Natural Dev CI `46252305272` and normal promotion `46252813829`
+  pass. All ten released content files match Main
+  `09f3279e33902e3d460ab62c2002b090ae7b37c3`, Bridge `0.9.590-dev1`,
+  after #15022. The logical admission retains all 11,280 nodes in order,
+  576 coverage targets and the 300-second budget. Production stop writes remain
+  disabled. The retained installer reports successful component-scoped adoption
+  with all preservation gates passing. Independent observation confirms serving
+  `0.9.590-dev1`, but the original scoped lookup still returns 503; all-project
+  lookup finds the same native CLI without workspace scope. Exposed project
+  sources still reject stale rows, unlike inventory-only sources. The expanded
+  exposed-source regression now fails at the same selection boundary before
+  correction. The two-line caller correction passes all 80 inventory,
+  source-evidence and metadata cases without granting stale liveness, control
+  or current-refresh credit. Normal review, required source CI, both native
+  jobs, Main release and owner-coordinated real consumer validation remain
+  open. The first candidate receives exact-head approval and passing required
+  source CI; all Bridge packets pass on both native platforms. The wider
+  Windows job exposes separate Dispatch setup and 49-request fixture timeouts.
+  Focused controls pass. The operator-approved budget amendment now permits
+  scoped per-test corrections under unchanged aggregate caps, with separate
+  fixture preparation measurements. The revised functional source passes both
+  native platform jobs. A redundant testing-guide summary exceeded its file cap
+  and is removed without changing the qualified runtime, tests or workflow.
+  Fresh review and required source CI remain open after that documentation
+  correction. Continue the root rather than declare the released slice complete.
+  Preserve the separate registration/Driver owners and continue the remaining
+  root plan and owner-coordinated rollout.
 - **Return:** finish the remaining selector, guarded lifecycle, qualification
   and release gates below, then return the driving worktree to its retained
   earlier objectives. Do not equate this source slice with receiving recovery.
@@ -229,7 +312,9 @@ holds. This does not authorize a competing repair, CI bypass or local rollout.
 **Acceptance:** every applicable Plan and Validation Plan item is resolved or
 explicitly transferred to a named tracked objective; source changes are reviewed,
 merged and verified in the normal release; the public docs and guidance describe
-the new contract. Source delivery does not require or authorize a live rollout.
+the new contract. The latest directive also requires owner-coordinated Bridge
+rollout and the real inventory, resolution, read and safe-contact evidence above.
+Do not treat source release as installed adoption.
 
 - **Slug:** `unified-bridge-inventory-and-lifecycle`
 - **Repo:** copilot-extensions
@@ -302,11 +387,13 @@ The operator explicitly approved the proposed normalization and assigned vision,
 effort capture and implementation. Normal relevant source tests, source PRs,
 understood rebases and required review/CI are included.
 
-This assignment does not authorize live installation, daemon replacement,
+The initial source assignment did not authorize live installation, daemon replacement,
 extension reload, receiver enrollment, queue replay, credential/access changes,
 conversation replacement, unrelated source repair or fleet rollout. Preserve
 existing installer, registration, receiving and resource owners. A reviewed
 plan, a released package or a process observation is not new effect authority.
+The later completion directive below extends this to owner-coordinated Bridge
+rollout, without transferring those owners' custody.
 
 The later ordered assignment permits a bounded real sender/target reproduction
 of queued delivery. It does not authorize replay of previously uncertain
@@ -393,6 +480,31 @@ runtime or service intervention, installer operation, receiver enrollment,
 queue replay, credential/access change, private-worker activation, claim
 override, review bypass outside the normal resolved role, or CI bypass is added.
 
+### Native telemetry fixture budget amendment
+
+Source: the authenticated operator's `validation_budget_scope` chooser in the
+continuing Bridge root assignment. The tool supplied no exact response timestamp.
+Question, verbatim:
+
+> ThomasMichon/copilot-extensions#15031 is approved. Required source CI and the selected Bridge packets pass on Linux and Windows. The wider Windows job timed out in Dispatch setup and its 49-request telemetry test. Focused controls pass; the 48 measured requests take about 2 seconds, with variable application setup.
+>
+> Your earlier approval explicitly preserved timeout limits. May I make reviewed per-test deadline corrections for these native telemetry fixtures, while retaining the 120-second packet cap, 600-second plugin cap, all 49 durable requests, metrics, assertions and normal review/CI? I would start with a 60-second test deadline. This covers subsequent corrections and revalidation until qualification completes; it adds no runtime or deployment authority. Earlier failures remain recorded under the original limit.
+
+Response: **`reviewed-budget-corrections`**, selecting **Allow reviewed
+native-validation budget corrections (recommended)** over **Keep current
+deadlines and continue diagnosis**.
+
+This amends the earlier per-test timeout constraint for the named native HTTP
+telemetry fixtures. It covers reviewed corrections and normal revalidation until
+qualification completes, not a revision-pinned or one-attempt run. The initial
+candidate is 60 seconds per affected test; the existing 120-second packet,
+600-second plugin and CI job caps remain unchanged. Preserve all 49 durable
+requests, measurements, assertions, required source checks and review.
+Earlier failures remain failures under the original 30-second test limit; a
+passing revised qualification does not erase them or prove a runtime defect.
+No Driver-core, unrelated tooling, runtime, rollout, queue, enrollment,
+credential, private-worker or resource-custody authority is added.
+
 ### Complete-source archive publication prerequisite
 
 Source: the authenticated operator's `archive_prerequisite_scope` chooser.
@@ -437,6 +549,49 @@ normalization. Normal managed publication, exact owned head leases, review,
 required CI and native qualification remain mandatory. No source discard,
 default-branch history change, tool-source repair, runtime action or retained
 hold is lifted. No revision pin, count cap or expiry was specified.
+
+### Reader-first stored-stop compatibility
+
+Source: the authenticated operator's `stored_stop_compatibility` chooser.
+Question, verbatim:
+
+> The stored-state review found a rollback conflict: the proposed stop token requires explicit resume, but released older readers can ignore that meaning and resume on send. No existing guard prevents this before effects. Which compatibility approach should this effort use? I recommend reader-first staging. All options keep normal source review, tests and CI; none authorizes installation, service changes or queue replay.
+
+Response: **`reader-first`**, selecting **Stage reader support, then enable stop
+writes after a reviewed rollback-support transition (recommended)**. The
+alternatives retained existing rollback readers until a compatible adapter was
+proved, or deferred stop writes while continuing other Bridge source work.
+
+Deliver reader support first with production stop writes disabled. Qualify the
+stored contract through real serialization and supported prior/rollback readers
+before enabling the writer in a later reviewed source stage. Do not infer that a
+source release upgraded installed readers, declare a support window closed by
+fiat, or substitute package identity for contract support. All existing
+Driver-core, installation, service, enrollment, replay, credential, private-worker
+and resource holds remain. Normal source review, required CI, native
+qualification and release gates still apply.
+
+### Root completion and owner-coordinated Bridge rollout
+
+Source: the later authenticated operator completion directive, whose public-safe
+root wording is quoted in Goal. The existing author retains source custody and
+the current validation and work in progress. Relevant source fixes, tests, normal
+review, required CI, merge and Main release remain assigned. After source
+delivery, coordinate authorized Bridge rollout through the retained installer
+and per-host owners; do not make a blanket service or agent restart.
+
+Preserve a host owner's ongoing self-repair and coordinate rather than overlap
+it. Separate transport receipt propagation and launch-settings work retain their
+own owners and acceptance gates. Do not remove identity checks to hide a
+transport fault, or enter another author's launch-settings lane.
+
+This amendment changes the former source-only completion boundary, not the
+independent custody, review or safety gates. It does not authorize blind prompt
+replay, review or CI bypass, unknown-effect cleanup, credential or TLS bypass,
+global authentication switching, or uncoordinated replacement of conversations,
+receivers or services. Preserve prior source-freeze and resource holds outside
+the newly assigned Bridge rollout. Public artifacts remain generic and contain
+no private control-plane references or private topology.
 
 ## Plan
 
@@ -483,6 +638,15 @@ Installed fleet adoption is not claimed.
   explicit unavailable-source evidence.
 - [x] Prove the source CLI against a mixed isolated consumer fixture before
   promoting this slice through its required checks and source PR.
+- [x] Qualify and release the passive cold-cache identity correction and exact
+  native-head join, retaining degraded source evidence and all liveness,
+  conflicting-scope and effect-owner boundaries.
+  Source #15016 and normal Main promotion #15022 are verified. All ten released
+  content paths and the complete logical admission match Bridge `0.9.590-dev1`;
+  installed adoption remains separate.
+- [ ] Qualify and release compatible degraded-identity retention for exposed
+  project discovery, not only inventory-only sources; preserve good snapshots,
+  explicit current-refresh refusal and independent liveness/control evidence.
 
 ### Phase 3 - Align selectors and separate potential targets
 
@@ -557,11 +721,15 @@ Installed fleet adoption is not claimed.
   published blobs match the merge. All ten released content paths match Main
   `ddf9a6ee0681`, Bridge `0.9.575-dev1`, with the complete original admission
   census and order preserved. No local rollout is authorized.
-- [ ] Qualify and release ordinary resume defaults over the exact provider,
+- [x] Qualify and release ordinary resume defaults over the exact provider,
   preserving explicit legacy selection, specialized writer/recovery contracts,
   the hosting choice and existing programmatic retained-resume producers.
-  Local consumer, strict, source-effect and static checks pass; publication,
-  exact-head required CI, native OS qualification and release remain open.
+  #14739 merges as `559d35587870` after current-head approval, resolved threads,
+  both exact-source CI runs and both native OS jobs. All 13 published files
+  match the merge. Local consumer, strict, source-effect and static checks
+  pass. All nine released content paths match Main `c13efa6353e3`, Bridge
+  `0.9.578-dev1`, after normal promotion `45826076819`; the complete
+  11,204-node admission census and order remain preserved.
 - [ ] Route the remaining ordinary send, read, wait, resume, stop and end selectors
   through the common bridge identity with equivalent ACP and Mux semantics.
   Local and explicit-host observations and sends, including ordinary defaults,
@@ -588,6 +756,19 @@ Installed fleet adoption is not claimed.
   refusal. Do not select result-owner IDs from a different host's merged row.
   Legacy history, event-cursor, attention and workspace
   following remain unchanged until their replacement contracts are ready.
+- [x] Release reader-first stored exact-stop support with production writers
+  disabled, and qualify its serialized record and explicit-resume behavior.
+  #14767's 25 published blobs match its merge. All 20 released content paths
+  match Main `d2040f8cfee8`, Bridge `0.9.588-dev1`, after successful normal
+  promotion `46237725105` and #15006. Serialized readers and real public/managed
+  recovery controls pass. Writer activation and installed adoption are not claimed.
+- [ ] Qualify and release the provider-first exact local managed stop operation
+  after the reviewed rollback-support transition.
+  Bind the persisted, in-memory and live-client native identities under the
+  existing lifecycle owner; preserve workspace, history, pending prompts,
+  background-work refusal and unknown teardown outcomes. The additive HTTP
+  provider does not migrate CLI callers, reclaim Hosts or implement durable
+  placement release.
 - [ ] Separate potential placements from bridges, including empty worktrees,
   eligible roots, containers, CodeSpaces, configured ACP hosts and external
   endpoints, with occupancy and allocation behavior visible.
@@ -609,11 +790,14 @@ Installed fleet adoption is not claimed.
 - [ ] Qualify the full new/list/send/read/stop/resume/end flow in isolated
   consumers without touching retained operator conversations.
 
-### Phase 5 - Release and close the source assignment
+### Phase 5 - Release, coordinate rollout and close the root
 
 - [x] Resolve the approved Dispatch native-validation prerequisite in #14329:
   both native jobs pass with the original workload, assertions, timeouts and
   source/resource owners preserved.
+- [x] Requalify the native HTTP telemetry fixtures with the reviewed per-test
+  budget correction, retaining all 49 durable requests and aggregate caps;
+  qualify the exact source on both native platforms.
 - [x] Qualify the original multi-package emission prerequisite: #14339's
   materializer matches normal Main promotion `60abcf8e8e7c`. The separate
   #14349 source-resource follow-up and regression match Main `5fac4d477175`.
@@ -629,6 +813,14 @@ Installed fleet adoption is not claimed.
 - [ ] Complete documentation-impact review, changefiles and supported-contract
   migration notes, and drive all owned PRs through required review and CI.
 - [ ] Verify actual release source and required packaged consumer closures.
+- [ ] Reconcile the current inventory, resolver and lifecycle source and existing
+  pull-request custody against the complete root, preserving independent owners.
+- [ ] Coordinate authorized Bridge rollout with the retained installer and
+  per-host owners after Main release; retain explicit unavailable coverage and
+  do not overlap an owner's ongoing host repair.
+- [ ] Prove real CLI and ACP inventory, durable-identity deduplication, handle
+  resolution, supported reads and safe contact after rollout, including
+  interrupted/resumed sessions and truthful native delivery/receipt states.
 - [ ] Reconcile all Plan and Validation Plan items, publish the Done/archive
   disposition and finalize only this effort's eligible source worktrees.
 - [ ] Return the driving worktree to its explicitly retained earlier objectives;
@@ -666,6 +858,9 @@ Installed fleet adoption is not claimed.
   controls pass; record any unavailable live external lane without claiming it.
 - [ ] Reviewed source is merged and released; no unapproved local rollout or
   earlier receiving acceptance is reported as complete.
+- [ ] The authorized, owner-coordinated Bridge rollout and real consumer path
+  satisfy Root acceptance; zero Host count never substitutes for the CLI
+  registration census, and unreachable sources never become false empty results.
 
 ## Proposal
 
@@ -679,7 +874,9 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-11-29](journal/2026/11.29-passive-scoped-inventory.md) - Passive cold-cache counterexample and exact native identity correction.
 - [2026-11-26](journal/2026/11.26-identity-pinned-resume.md) - Exact-resume merge, qualification and source-release return.
+- [2026-11-26](journal/2026/11.26-exact-managed-stop.md) - Exact managed-stop qualification and unknown teardown boundaries.
 - [2026-11-25](journal/2026/11.25-default-selection-review.md) - Default-selector review corrections and consumer qualification.
 - [2026-11-24](journal/2026/11.24-remote-results-and-validation.md) - Result bounds, delivery and validation.
 - [2026-11-23](journal/2026/11.23-exact-observations-and-sends.md) - Exact inspection, observations and sends.

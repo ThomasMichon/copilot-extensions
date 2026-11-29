@@ -13,6 +13,7 @@ scope again.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -44,8 +45,9 @@ def _extract_bash_function(text: str, func_name: str) -> str:
     line endings or incidental reformatting unrelated to behavior)."""
     text = text.replace("\r\n", "\n")
     start_marker = f"{func_name}() {{"
-    assert text.count(start_marker) == 1, f"expected exactly one {func_name}() definition"
-    start = text.index(start_marker)
+    starts = list(re.finditer(rf"(?m)^{re.escape(start_marker)}", text))
+    assert len(starts) == 1, f"expected exactly one top-level {func_name}() definition"
+    start = starts[0].start()
     brace_start = start + len(start_marker) - 1  # index of the opening '{'
     depth = 0
     i = brace_start
@@ -246,54 +248,43 @@ def test_payload_hash_matches_canonical_fingerprint_source(tmp_path: Path) -> No
     assert shell_hash == result.stdout.strip()
 
 
-def test_bootstrap_python_falls_back_to_uv_when_no_system_python_is_found(
-    tmp_path: Path,
+@pytest.mark.parametrize("prepared", (False, True))
+def test_bootstrap_python_requires_prepared_managed_selection(
+    tmp_path: Path, prepared: bool,
 ) -> None:
-    """The exact regression this round's audit found: without a uv-backed
-    fallback, a genuinely python-less first install would compute NO
-    payload hash at all (the two earlier lookups both fail), write an
-    UNHASHED completion marker, then find a REAL hash available on the
-    very next run once the venv's own python exists -- wrongly reporting
-    unchanged content as a payload conflict. Shadows the `command` builtin
-    (never touches PATH, which is fragile to manipulate portably) so only
-    `command -v python3`/`command -v python` report "not found", while
-    every other use of `command` still delegates to the real builtin."""
+    """Source helpers inspect preparation; they never borrow a slot or acquire."""
     bash = _bash()
     fn = _extract_bootstrap_python()
     real_python = Path(sys.executable).as_posix()
-
-    fake_uv = tmp_path / "fake-uv.sh"
-    state_file = tmp_path / "uv-python-installed"
-    fake_uv.write_text(
-        "#!/usr/bin/env bash\n"
-        'if [[ "$1" == "python" && "$2" == "find" ]]; then\n'
-        f"    if [[ -f {state_file.as_posix()!r} ]]; then\n"
-        f"        printf '%s' {real_python!r}\n"
-        "    fi\n"
-        "    exit 0\n"
-        'elif [[ "$1" == "python" && "$2" == "install" ]]; then\n'
-        f"    : > {state_file.as_posix()!r}\n"
-        "    exit 0\n"
-        "fi\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    fake_uv.chmod(0o755)
+    calls = tmp_path / "calls"
+    slot = tmp_path / "slot"
+    (slot / "bin").mkdir(parents=True)
+    candidate = slot / "bin/python"
+    candidate.write_text("#!/bin/sh\nexit 91\n", encoding="utf-8")
+    candidate.chmod(0o755)
 
     script = f"""
 set -euo pipefail
-VENV_DIR={(tmp_path / "no-such-venv").as_posix()!r}
-LINK_DIR={(tmp_path / "no-such-link").as_posix()!r}
-UV_CMD={fake_uv.as_posix()!r}
-command() {{
-    if [[ "$1" == "-v" && ( "$2" == "python3" || "$2" == "python" ) ]]; then
-        return 1
-    fi
-    builtin command "$@"
+VENV_DIR={slot.as_posix()!r}
+LINK_DIR="$VENV_DIR"
+forbidden() {{ printf forbidden >> {calls.as_posix()!r}; return 91; }}
+python() {{ forbidden; }}
+python3() {{ forbidden; }}
+py() {{ forbidden; }}
+uv() {{ forbidden; }}
+UV_CMD=uv
+_initialize_pull_requests_bootstrap() {{
+    printf '%s\\n' "$1" >> {calls.as_posix()!r}
+    [[ "$1" == Inspect && {int(prepared)} == 1 ]] || return 1
+    PULL_REQUESTS_BOOTSTRAP_PYTHON={real_python!r}
 }}
 {fn}
 _bootstrap_python
 """
-    result = subprocess.run([bash, "-c", script], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == real_python
+    result = subprocess.run(
+        [bash, "-c", script], capture_output=True, text=True, timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert (result.returncode == 0) == prepared, result.stderr
+    assert result.stdout.strip() == (real_python if prepared else "")
+    assert calls.read_text() == "Inspect\n"

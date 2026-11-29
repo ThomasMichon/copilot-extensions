@@ -38,6 +38,19 @@ on:
       - libs/payload-invocation/tests/test_codespaces_ready_source.py
       - libs/payload-invocation/tests/test_codespaces_metadata_source.py
       - libs/payload-invocation/tests/test_codespaces_prepared_uninstall_source.py
+      - libs/payload-invocation/tests/test_pull_requests_prepared_uninstall_source.py
+      - libs/payload-invocation/tests/test_pull_requests_installer_construction.py
+      - libs/payload-invocation/tests/test_codespaces_installer_bootstrap.py
+      - libs/payload-invocation/tests/test_codespaces_installer_construction.py
+      - plugins/agent-codespaces/scripts/installer-bootstrap.sh
+      - plugins/agent-codespaces/scripts/installer-bootstrap.ps1
+      - plugins/agent-pull-requests/scripts/installer-bootstrap.sh
+      - plugins/agent-pull-requests/scripts/installer-bootstrap.ps1
+      - plugins/agent-pull-requests/scripts/install.sh
+      - plugins/agent-pull-requests/scripts/install.ps1
+      - plugins/agent-pull-requests/scripts/uninstall-runtime.sh
+      - plugins/agent-pull-requests/scripts/uninstall-runtime.ps1
+      - plugins/agent-pull-requests/tests/test_prepared_uninstall.py
       - plugins/agent-codespaces/scripts/uninstall-runtime.sh
       - plugins/agent-codespaces/scripts/uninstall-runtime.ps1
       - plugins/agent-codespaces/tests/native_uninstall/test_external_uninstall_interpreter.py
@@ -48,11 +61,31 @@ on:
       - libs/payload-invocation/tests/test_containers_ready_source.py
       - libs/payload-invocation/tests/test_ssh_ready_source.py
       - libs/payload-invocation/tests/test_ssh_metadata_source.py
+      - libs/payload-invocation/tests/test_ssh_prepared_uninstall_source.py
+      - libs/payload-invocation/tests/test_ssh_installer_construction.py
+      - libs/payload-invocation/tests/test_ssh_installer_feed.py
+      - plugins/agent-ssh/scripts/installer-bootstrap.sh
+      - plugins/agent-ssh/scripts/installer-bootstrap.ps1
+      - plugins/agent-ssh/scripts/install.sh
+      - plugins/agent-ssh/scripts/install.ps1
+      - plugins/agent-ssh/tests/test_installer_bootstrap.py
+      - plugins/agent-ssh/scripts/uninstall-runtime.sh
+      - plugins/agent-ssh/scripts/uninstall-runtime.ps1
+      - plugins/agent-ssh/tests/test_prepared_uninstall.py
       - plugins/agent-ssh/scripts/bootstrap-check.sh
       - plugins/agent-ssh/tests/test_bootstrap_native_metadata.py
       - plugins/agent-ssh/tests/test_bootstrap_driver.py
       - plugins/agent-ssh/tests/test_bootstrap_check_reconcile_always_on.py
       - libs/payload-invocation/tests/test_logger_ready_source.py
+      - libs/payload-invocation/tests/test_logger_installer_bootstrap.py
+      - libs/payload-invocation/tests/test_logger_installer_construction.py
+      - libs/payload-invocation/tests/test_logger_installer_feed.py
+      - libs/payload-invocation/tests/test_logger_prepared_uninstall_source.py
+      - plugins/agent-logger/scripts/installer-bootstrap.sh
+      - plugins/agent-logger/scripts/installer-bootstrap.ps1
+      - plugins/agent-logger/scripts/install.sh
+      - plugins/agent-logger/scripts/install.ps1
+      - plugins/agent-logger/tests/test_prepared_uninstall.py
       - libs/payload-invocation/tests/test_pull_requests_ready_source.py
       - libs/payload-invocation/tests/test_worktrees_ready_source.py
       - plugins/agent-worktrees/scripts/invoke-payload-runtime.sh
@@ -609,7 +642,7 @@ jobs:
           cases=[c for p in Path('qualification-evidence/native-helper-bindings').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           native=[c for c in cases if c.find('skipped') is None];
-          assert len(cases)==40 and len(native)==(24 if os.name=='nt' else 28);
+          assert len(cases)==46 and len(native)==(30 if os.name=='nt' else 31);
           assert all(c.find(t) is None for c in native for t in ('error','failure'))"
       - name: Qualify prepared-only native readers and real managed driver admission
         if: runner.os == 'Linux'
@@ -1627,7 +1660,8 @@ jobs:
           2 if r['shell']=='bash' else 6)
           and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'codespaces_command_admission':reports},sort_keys=True))"
-      - name: Prepare the retained macOS installation-management prerequisite
+      - &installer-management-bash
+        name: Prepare the retained macOS installation-management prerequisite
         if: runner.os == 'macOS'
         run: |
           prefix="$(brew --prefix bash)"
@@ -1641,6 +1675,60 @@ jobs:
               { printf "%s\n" "Native installation management requires Bash 4.4+" >&2; exit 1; }
             printf "Retained management Bash: %s (%s)\n" "$BASH" "$BASH_VERSION"
           '
+      - name: Qualify Codespaces early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-codespaces and ${{ env.CODESPACES_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/codespaces-seed
+      - name: Require all early bootstrap and prepared-only controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.CODESPACES_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=20 if os.name=='nt' else 18;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='codespaces_installer_seed'];
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={'agent-codespaces'};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'codespaces_installer_seed':reports},sort_keys=True))"
+      - name: Qualify Codespaces managed construction and canonical feed discovery
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_construction.py --allow-explicit-tiers
+          -k "${{ env.CODESPACES_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/codespaces-construction
+      - name: Require every applicable construction and feed control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.CODESPACES_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-construction').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=10 if os.name=='nt' and os.environ['QUALIFIED_SHELL']=='pwsh' else 8 if os.name=='nt' else 36;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name'] in ('codespaces_application_construction','codespaces_feed_discovery')];
+          assert len(reports)==(8 if os.name=='nt' else 36);
+          assert {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert all(r['network']=='disabled' and r['ambient_calls']==0
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          construction=[r for r in reports if 'application_python' in r];
+          assert len(construction)==8 and all(r['bootstrap_python']=='3.10.20'
+          and r['application_python']=='3.11.18'
+          and len(r['samples_seconds'])==(2 if r['scenario'] in ('install','dev') else 1)
+          for r in construction);
+          print(json.dumps({'codespaces_construction_and_feed':reports},sort_keys=True))"
       - name: Qualify Codespaces prepared legacy uninstall and preserved custody
         run: >-
           python tools/run-plugin-tests.py payload-invocation
@@ -1700,21 +1788,39 @@ jobs:
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
 
       - name: Retain Codespaces installed-readiness and checkout-import isolation
-        run: >-
+        if: runner.os != 'Windows' || env.CODESPACES_QUALIFICATION_SHELL != 'pwsh'
+        run: &codespaces-readiness-run >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_readiness_dispatcher_imports.py --allow-explicit-tiers
           -k "agent-codespaces and ${{ env.CODESPACES_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/codespaces-readiness
       - name: Require every retained readiness assertion without skips
+        if: runner.os != 'Windows' || env.CODESPACES_QUALIFICATION_SHELL != 'pwsh'
         env:
           QUALIFIED_SHELL: ${{ env.CODESPACES_QUALIFICATION_SHELL }}
-        run: >-
+        run: &codespaces-readiness-proof >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/codespaces-readiness').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           expected=32 if os.environ['QUALIFIED_SHELL']=='pwsh' else 16;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+
+  codespaces-retained-readiness-windows:
+    runs-on: windows-latest
+    env:
+      CODESPACES_QUALIFICATION_SHELL: pwsh
+      QUALIFIED_SHELL: pwsh
+    timeout-minutes: 4
+    steps:
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - name: Retain Codespaces installed-readiness and checkout-import isolation
+        run: *codespaces-readiness-run
+      - name: Require every retained readiness assertion without skips
+        run: *codespaces-readiness-proof
 
   codespaces-ready-admission-linux:
     runs-on: ubuntu-latest
@@ -1916,6 +2022,125 @@ jobs:
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify raw SSH early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-ssh and raw and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-seed/raw
+      - name: Qualify materialized SSH early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-ssh and materialized and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-seed/materialized
+      - name: Require all SSH bootstrap and prepared-only controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==22 and len({c.attrib['name'] for c in cases})==22;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='codespaces_installer_seed'];
+          assert len(reports)==22 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={'agent-ssh'};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert {r['mode'] for r in reports}=={'Prepare','Inspect','missing-uv','missing-request',
+          'unprepared','cold-uv','source-install','source-stamp','source-status','snapshot','status'};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'ssh_installer_seed':reports},sort_keys=True))"
+      - name: Qualify SSH managed application construction
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_installer_construction.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-construction/application
+      - name: Qualify SSH constructor environment restoration
+        if: env.SSH_QUALIFICATION_SHELL == 'pwsh'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_construction.py --allow-explicit-tiers
+          -k "agent-ssh and pwsh"
+          --junit-dir qualification-evidence/ssh-construction/environment
+      - name: Qualify SSH canonical feed discovery
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_feed.py --allow-explicit-tiers
+          -k "agent-ssh and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-construction/feed
+      - name: Require every SSH construction and feed control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-construction').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=38 if os.environ['QUALIFIED_SHELL']=='pwsh' else 36;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[(p.attrib['name'],json.loads(p.attrib['value'])) for root in roots
+          for p in root.iter('property') if p.attrib['name'] in
+          ('ssh_application_construction','ssh_feed_discovery')];
+          assert len(reports)==36 and {r['shell'] for _,r in reports}=={os.environ['QUALIFIED_SHELL']};
+          construction=[r for name,r in reports if name=='ssh_application_construction'];
+          feeds=[r for name,r in reports if name=='ssh_feed_discovery'];
+          assert len(construction)==6 and {(r['materialized'],r['scenario']) for r in construction}==
+          {(m,s) for m in (False,True) for s in ('install','unprepared','reuse')};
+          assert all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.11.18'
+          for r in construction);
+          assert len(feeds)==30 and {(r['materialized'],r['scenario']) for r in feeds}==
+          {(m,s) for m in (False,True) for s in ('pip-env','caller-default','payload-default',
+          'relative-site','absolute-site','relative-config','absolute-config','explicit-uv',
+          'invalid-config','relative-uv-config','absolute-uv-config','relative-uv-working-dir',
+          'absolute-uv-working-dir','missing-support','reuse-invalid-config')};
+          assert all(r['network']=='disabled' and r['ambient_calls']==0 and
+          len(r['samples_seconds'])==(2 if name=='ssh_application_construction' and
+          r['scenario']=='install' else 1) and all(v>0 for v in r['samples_seconds'])
+          for name,r in reports);
+          print(json.dumps({'ssh_construction':reports},sort_keys=True))"
+      - name: Qualify raw SSH prepared removal and preview
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }} and never_uses_ambient_python and raw"
+          --junit-dir qualification-evidence/ssh-uninstall/raw
+      - name: Qualify materialized SSH prepared removal and preview
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }} and never_uses_ambient_python and materialized"
+          --junit-dir qualification-evidence/ssh-uninstall/materialized
+      - name: Qualify retained SSH executable and prefix exclusion
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }} and agent-ssh"
+          --junit-dir qualification-evidence/ssh-uninstall/prefix
+      - name: Require every SSH removal control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-uninstall').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==30 and len({c.attrib['name'] for c in cases})==30;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='ssh_prepared_uninstall'];
+          assert len(reports)==22 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {(r['materialized'],r['mode']) for r in reports}==
+          {(m,s) for m in (False,True) for s in ('remove','remove-versioned','preview',
+          'missing-uv','missing-python','missing-provider','internal-bootstrap','foreign',
+          'transport','reconnect','static-ssh')};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 for r in reports);
+          print(json.dumps({'ssh_prepared_uninstall':reports},sort_keys=True))"
       - name: Qualify native SSH drift metadata and retained Linux handoff
         if: runner.os != 'Windows'
         shell: bash
@@ -1994,6 +2219,99 @@ jobs:
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify prepared-only Logger removal and preserved state
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.LOGGER_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/logger-uninstall
+      - name: Require every Logger removal and refusal control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.LOGGER_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/logger-uninstall').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==16 and len({c.attrib['name'] for c in cases})==16;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='logger_prepared_uninstall'];
+          assert len(reports)==16 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {(r['materialized'],r['mode']) for r in reports}==
+          {(m,s) for m in (False,True) for s in ('remove','remove-versioned','preview','missing-uv',
+          'missing-python','missing-provider','internal-bootstrap','foreign')};
+          assert all(r['network']=='disabled' and r['ambient_calls']==0 and
+          r['bootstrap_python']=='3.11.18' and r['removal_supported']==
+          (os.environ['RUNNER_OS']!='macOS') and len(r['samples_seconds'])==
+          (2 if r['mode'] in ('remove','remove-versioned') and r['removal_supported'] else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'logger_uninstall':reports},sort_keys=True))"
+      - name: Qualify Logger early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_bootstrap.py --allow-explicit-tiers
+          -k "${{ env.LOGGER_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/logger-seed
+      - name: Require all Logger helper and prepared-only controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.LOGGER_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/logger-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==26 and len({c.attrib['name'] for c in cases})==26;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='logger_installer_seed'];
+          assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {(r['materialized'],r['mode']) for r in reports}==
+          {(m,s) for m in (False,True) for s in ('Prepare','Inspect','missing-uv','missing-request',
+          'unprepared','cold-uv','cold-source-install','source-install','source-stamp','plain-stamp','smoke','status','snapshot')};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==1
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'logger_installer_seed':reports},sort_keys=True))"
+      - name: Qualify Logger managed application construction
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_construction.py --allow-explicit-tiers
+          -k "agent-logger and ${{ env.LOGGER_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/logger-construction/application
+      - name: Qualify Logger canonical feed discovery
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_feed.py --allow-explicit-tiers
+          -k "agent-logger and ${{ env.LOGGER_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/logger-construction/feed
+      - name: Require every Logger construction and feed control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.LOGGER_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/logger-construction').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=38 if os.environ['QUALIFIED_SHELL']=='pwsh' else 36;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[(p.attrib['name'],json.loads(p.attrib['value'])) for root in roots
+          for p in root.iter('property') if p.attrib['name'] in
+          ('logger_application_construction','logger_feed_discovery')];
+          assert len(reports)==36 and {r['shell'] for _,r in reports}=={os.environ['QUALIFIED_SHELL']};
+          construction=[r for name,r in reports if name=='logger_application_construction'];
+          feeds=[r for name,r in reports if name=='logger_feed_discovery'];
+          assert len(construction)==6 and {(r['materialized'],r['scenario']) for r in construction}==
+          {(m,s) for m in (False,True) for s in ('install','unprepared','reuse')};
+          assert len(feeds)==30 and {(r['materialized'],r['scenario']) for r in feeds}==
+          {(m,s) for m in (False,True) for s in ('pip-env','caller-default','payload-default',
+          'relative-site','absolute-site','relative-config','absolute-config','explicit-uv',
+          'invalid-config','relative-uv-config','absolute-uv-config','relative-uv-working-dir',
+          'absolute-uv-working-dir','missing-support','reuse-invalid-config')};
+          assert all(r['network']=='disabled' and r['ambient_calls']==0 and
+          len(r['samples_seconds'])==(2 if name=='logger_application_construction' and
+          r['scenario']=='install' else 1) and all(v>0 for v in r['samples_seconds'])
+          for name,r in reports);
+          print(json.dumps({'logger_construction':reports},sort_keys=True))"
       - name: Qualify six prepared Logger commands without session or sync effects
         run: >-
           python tools/run-plugin-tests.py payload-invocation
@@ -2047,6 +2365,82 @@ jobs:
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify prepared Pull Requests removal and external-prefix refusal
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_pull_requests_prepared_uninstall_source.py --allow-explicit-tiers
+          -k "${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }} and (preserves_state_without or agent-pull-requests)"
+          --junit-dir qualification-evidence/pull-requests-uninstall
+      - name: Require every prepared removal and retained prefix control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/pull-requests-uninstall').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==22 and len({c.attrib['name'] for c in cases})==22;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='pull_requests_prepared_uninstall'];
+          assert len(reports)==14 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert {r['mode'] for r in reports}=={'remove','remove-versioned','missing-uv','missing-python',
+          'missing-provider','internal-bootstrap','foreign'};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 for r in reports);
+          print(json.dumps({'pull_requests_prepared_uninstall':reports},sort_keys=True))"
+      - name: Qualify Pull Requests early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-pull-requests and ${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/pull-requests-seed
+      - name: Require all Pull Requests bootstrap and prepared-only controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/pull-requests-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=20 if os.name=='nt' else 18;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='codespaces_installer_seed'];
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={'agent-pull-requests'};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'pull_requests_installer_seed':reports},sort_keys=True))"
+      - name: Qualify isolated Pull Requests application construction
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_pull_requests_installer_construction.py --allow-explicit-tiers
+          -k "${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/pull-requests-construction
+      - name: Require all application construction and caller restoration controls without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.PULL_REQUESTS_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/pull-requests-construction').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=8 if os.environ['QUALIFIED_SHELL']=='pwsh' else 6;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='pull_requests_application_construction'];
+          assert len(reports)==6 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert {r['scenario'] for r in reports}=={'install','unprepared','reuse'};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.10.20'
+          and r['application_python']=='3.11.18' and r['ambient_calls']==0
+          and len(r['samples_seconds'])==(2 if r['scenario']=='install' else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'pull_requests_application_construction':reports},sort_keys=True))"
       - name: Qualify prepared Pull Requests commands without provider or host effects
         run: >-
           python tools/run-plugin-tests.py payload-invocation

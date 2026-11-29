@@ -20,6 +20,7 @@ __all__ = [
     "get_connector",
     "register_connector",
     "registered_source_prefixes",
+    "require_provider_source",
 ]
 
 
@@ -44,20 +45,50 @@ def registered_source_prefixes() -> frozenset[str]:
     return frozenset(_CONNECTORS)
 
 
-def get_connector(source: str, **kwargs: Any) -> SourceConnector:
-    """Return a connector instance for the given source name.
-
-    Exact names win first; otherwise the longest registered ``prefix:`` match
-    wins so connector families can own hierarchical source names.
-    """
+def _connector_factory(source: str) -> ConnectorFactory:
     if source in _CONNECTORS:
-        return _CONNECTORS[source](source=source, **kwargs)
+        return _CONNECTORS[source]
 
     for prefix in sorted(_CONNECTORS, key=len, reverse=True):
         if source.startswith(f"{prefix}:"):
-            return _CONNECTORS[prefix](source=source, **kwargs)
+            return _CONNECTORS[prefix]
 
     raise ValueError(f"Unknown source: {source!r}. No connector is registered.")
+
+
+def _provider_factory(source: str) -> ConnectorFactory:
+    from agent_index.sources.provider_factory import ExternalProviderFactory
+
+    try:
+        factory = _connector_factory(source)
+    except ValueError as exc:
+        raise ValueError(
+            f"External provider required for {source!r}; no admitted manifest-backed "
+            "factory is registered. Check providers.d findings."
+        ) from exc
+    if not isinstance(factory, ExternalProviderFactory):
+        raise ValueError(
+            f"External provider required for {source!r}; selected factory is not "
+            "manifest-backed. Check providers.d findings."
+        )
+    return factory
+
+
+def require_provider_source(source: str) -> None:
+    """Refuse a non-provider selection without constructing any connector."""
+    _provider_factory(source)
+
+
+def get_connector(
+    source: str, *, require_provider: object = False, **kwargs: Any,
+) -> SourceConnector:
+    """Resolve exact/longest prefix, optionally requiring an external factory."""
+    if type(require_provider) is not bool:
+        raise ValueError("require_provider must be a bool")
+    factory = _provider_factory(source) if require_provider else _connector_factory(source)
+    return factory(source=source, **kwargs)
+
+
 register_connector("git", GitRepoConnector)
 register_connector("github", GitHubConnector)
 register_connector("ado", AzureDevOpsConnector)

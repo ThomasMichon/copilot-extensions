@@ -8,7 +8,7 @@ import uuid
 from fastapi import Depends, FastAPI, HTTPException
 
 from .companion import process_start_token
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_execution_scopes import ExecutionScopeBody
 from .events import EventBus
 from .execution_scope_binding import resolve_execution_installation
@@ -30,11 +30,11 @@ def coordinator_incarnation(app: FastAPI) -> str:
     """Share one server-created incarnation across this application's senders."""
     if not hasattr(app.state, "execution_incarnation"):
         app.state.execution_incarnation = uuid.uuid4().hex
-    return app.state.execution_incarnation
+    return str(app.state.execution_incarnation)
 
 
 def register_execution_runtime_routes(
-    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: str | None
+    app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: ControlTokenLike
 ) -> None:
     governance = LoopGovernance()
     incarnation = coordinator_incarnation(app)

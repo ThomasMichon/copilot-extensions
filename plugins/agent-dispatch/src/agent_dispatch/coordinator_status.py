@@ -11,6 +11,7 @@ from . import __version__
 from .coordinator_loops import DrainGate, LoopHealth
 from .events import EventBus, sse_format
 from .queue import TaskQueue
+from .control_authority import ControlTokenLike, as_control_authority
 from .coordinator_task_recovery import RECOVERY_CONTRACT
 from .coordinator_pool_catalog import pool_catalog_contract
 from .coordinator_standing import standing_capability
@@ -69,7 +70,7 @@ def register_status_routes(
     queue: TaskQueue,
     bus: EventBus,
     *,
-    control_token: str | None = None,
+    control_token: ControlTokenLike = None,
     data_auth_required: bool = False,
     cohort_source_owned: bool = False,
 ) -> None:
@@ -129,7 +130,8 @@ def register_status_routes(
             "task_execution_intent": 1,
             "exact_dedup_lookup": 1,
             "handoff_claim_contract": (
-                "context-handoff-creator-claim/v1" if control_token else None
+                "context-handoff-creator-claim/v1"
+                if as_control_authority(control_token).configured else None
             ),
             "pool_catalog_transport": pool_catalog_contract(
                 control_token, source_owned=cohort_source_owned,

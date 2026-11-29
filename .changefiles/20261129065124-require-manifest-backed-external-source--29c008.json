@@ -1,0 +1,9 @@
+{
+  "comment": "Require manifest-backed external source selection before connector construction or store effects, with callable-bound core and worker compatibility.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}

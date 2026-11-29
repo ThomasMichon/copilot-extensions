@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from .worktree_refresh import DiscoveryReadError
+from .worktree_refresh import DiscoveryReadError, ObservedRows, inventory_window, passive_inventory_window
 from .worktree_reporting import reported_machine
 
 log = logging.getLogger("agent-bridge")
@@ -187,3 +187,18 @@ def parse_worktree_list(raw: str, agent_name: str) -> list[WorktreeEntry]:
             )
         )
     return entries
+
+
+def observe_worktree_list(
+    raw: str, agent_name: str, *, read_started: float, fresh: bool = False,
+    retain: bool = False,
+) -> ObservedRows[WorktreeEntry]:
+    """Keep passive identity rows distinct from a successful current refresh."""
+    diagnostic = None
+    if retain and not fresh:
+        observed, valid_until, diagnostic = passive_inventory_window(raw, read_started=read_started)
+    else:
+        observed, valid_until = inventory_window(raw, fresh=fresh, read_started=read_started)
+    return ObservedRows(
+        parse_worktree_list(raw, agent_name), observed, valid_until, diagnostic=diagnostic,
+    )

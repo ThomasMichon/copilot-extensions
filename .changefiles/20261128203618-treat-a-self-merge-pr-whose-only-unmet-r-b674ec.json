@@ -1,0 +1,9 @@
+{
+  "comment": "Treat a self-merge PR whose only unmet review rule is a maintainer-bypassable required review, with a clean Copilot review on the current head, as approved for merge in pr-status, pr-watch and the PR bar",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

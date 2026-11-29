@@ -1,0 +1,459 @@
+"""Standalone early setup uses managed Python without ambient interpreter fallback."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+_path = ROOT / "plugins/agent-codespaces/tests/native_uninstall/test_external_uninstall_interpreter.py"
+_spec = importlib.util.spec_from_file_location("_codespaces_seed_support", _path)
+assert _spec is not None and _spec.loader is not None
+support = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = support
+_spec.loader.exec_module(support)
+prepared_uninstall_python = support.prepared_uninstall_python
+pytestmark = [
+    pytest.mark.portfolio_tier("T2"), pytest.mark.effect("process"),
+    pytest.mark.effect("filesystem"),
+]
+
+
+@dataclass
+class Seed:
+    scripts: Path
+    root: Path
+    support: Path
+    tools: Path
+    uv: Path
+    python: Path
+    env: dict[str, str]
+    log: Path
+
+
+def _quote(value: object, shell: str) -> str:
+    text = str(value)
+    return "'" + text.replace("'", "'\\''" if shell == "bash" else "''") + "'"
+
+
+@pytest.fixture
+def seed(
+    tmp_path: Path, materialized: bool, shell: str,
+    prepared_uninstall_python: tuple[Path, Path, Path],
+    request: pytest.FixtureRequest,
+) -> Seed:
+    support._host(shell)
+    uv, python, store = prepared_uninstall_python
+    payload, root, internal, _ = support._case(
+        tmp_path, getattr(request, "param", "agent-codespaces"), ".venv", provisioned=False,
+    )
+    root.chmod(0o700)
+    scripts = payload / "scripts"
+    # Keep the actual raw partial-provider shape and its canonical engine reference.
+    helper_root = support._prepared_payload(payload, materialized, shell)
+    tools = support._path_bin(tmp_path / "private tools", None)
+    shutil.copy2(uv, tools / uv.name)
+    for name in ("sh", "cp"):
+        if os.name != "nt":
+            executable = shutil.which(name)
+            assert executable
+            (tools / name).symlink_to(executable)
+    for name in ("python", "python3", "py"):
+        poison = tools / (name + ".cmd" if os.name == "nt" else name)
+        poison.write_text(
+            '@echo off\n> "%AMBIENT_MARKER%" echo called\nexit /b 91\n' if os.name == "nt" else
+            '#!/bin/sh\nprintf called > "$AMBIENT_MARKER"\nexit 91\n', encoding="utf-8",
+        )
+        poison.chmod(0o700)
+    log = tmp_path / "uv-calls"
+    env = support._environment(root.parent, [tools])
+    for name in ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "XDG_BIN_HOME", "XDG_DATA_HOME"):
+        env.pop(name, None)
+    env.update(
+        UV_PYTHON_INSTALL_DIR=str(store), UV_CACHE_DIR=str(tmp_path / "uv-cache"),
+        UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
+        UV_PYTHON="unrelated-python", UV_NO_MANAGED_PYTHON="1",
+        UV_CONFIG_FILE="missing-relative.toml", VIRTUAL_ENV=str(internal),
+        PYTHONHOME="unrelated", PYTHONPATH="unrelated",
+        AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
+        COPILOT_EXT_NO_FLOCK="1", COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
+    )
+    if os.name == "nt" and payload.name == "agent-pull-requests":
+        # Governance has its own existing setup binding, before the helper under test.
+        env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(python)
+    return Seed(scripts, root, helper_root, tools, tools / uv.name, python, env, log)
+
+
+def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[str]:
+    probe = (
+        "import json,sys; print(json.dumps({'python':sys.executable,"
+        "'version':list(sys.version_info[:3]),'stdin':sys.stdin.read(),"
+        "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
+    )
+    pull_requests = seed.scripts.parent.name == "agent-pull-requests"
+    ssh = seed.scripts.parent.name == "agent-ssh"
+    source_identity = pull_requests or ssh
+    stem = "pull_requests" if pull_requests else "ssh" if ssh else "codespaces"
+    title = "PullRequests" if pull_requests else "Ssh" if ssh else "Codespaces"
+    target = "versioned_runtime_source.py" if source_identity else "versioned_runtime.py"
+    (seed.scripts / target).write_text(probe, encoding="utf-8")
+    installer = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
+    expression = (
+        r"^_source_runtime_identity\(\) \{.*?^\}" if source_identity and shell == "bash" else
+        r"^function Get-SourceRuntimeIdentity \{.*?^\}" if source_identity else
+        r"^_run_versioned_runtime\(\) \{.*?^\}" if shell == "bash" else
+        r"^function Invoke-VersionedRuntime \{.*?^\}"
+    )
+    helper = re.search(expression, installer.read_text(), re.M | re.S)
+    assert helper is not None
+    source_python = ""
+    if ssh and shell == "bash":
+        selector = re.search(r"^_source_python\(\) \{.*?^\}", installer.read_text(), re.M | re.S)
+        assert selector is not None
+        source_python = selector.group()
+    if shell == "bash":
+        code = (
+            f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
+            f"SCRIPT_DIR={_quote(seed.scripts, shell)}\n"
+            f"PLUGIN_DIR={_quote(seed.scripts.parent, shell)}\nPACKAGE_VERSION=1.0.0\n"
+            f"{support._bootstrap(seed.scripts.parent, shell)}\n{source_python}\n{helper.group()}\n"
+            f"_initialize_{stem}_bootstrap {operation} || exit $?\n"
+            + ("_source_runtime_identity\n" if source_identity else "_run_versioned_runtime --fixture\n")
+        )
+        command = [support._host(shell), "--noprofile", "--norc", "-c", code]
+    else:
+        code = (
+            "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
+            f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
+            f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
+            f"$WheelProfile=''\n$Action='install'\n$script:{title}InstallerSelection=$null\n"
+            f"$PluginDir={_quote(seed.scripts.parent, shell)}\n$PackageVersion='1.0.0'\n"
+            f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
+            f"Initialize-{title}Bootstrap -Operation {operation}\n"
+            + ("Get-SourceRuntimeIdentity\n" if source_identity else
+               "$result=Invoke-VersionedRuntime -Arguments @('--fixture')\n"
+               "$result.Output\nexit $result.ExitCode\n")
+        )
+        harness = seed.scripts / "seed-probe.ps1"
+        harness.write_text(code, encoding="utf-8")
+        command = [support._host(shell), "-NoProfile", "-File", str(harness)]
+    return subprocess.run(
+        command, input="caller input\n", capture_output=True, text=True,
+        env=seed.env, cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+    )
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests", "agent-ssh"), indirect=True)
+@pytest.mark.parametrize(
+    "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
+             "cold-uv", "source-install", "source-stamp", "status"),
+)
+def test_codespaces_installer_seed(
+    seed: Seed, shell: str, materialized: bool, mode: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    if mode in ("missing-uv", "cold-uv", "status"):
+        hidden = seed.uv.with_name("unavailable-" + seed.uv.name)
+        seed.uv.rename(hidden)
+        seed.env["SEED_TEST_UV"] = str(hidden)
+    if mode == "missing-request":
+        (seed.support / "installer-instance-python-version.txt").unlink()
+    if mode == "unprepared":
+        store = seed.root.parent / "empty-store"
+        store.mkdir()
+        seed.env["UV_PYTHON_INSTALL_DIR"] = str(store)
+    if mode == "cold-uv":
+        destination = seed.root.parent / "user tools"
+        seed.env["UV_INSTALL_DIR"] = str(destination)
+        if shell == "bash":
+            downloader = seed.tools / "curl"
+            downloader.write_text(
+                "#!/bin/sh\ncat <<'INERT_INSTALLER'\n"
+                'mkdir -p "$UV_INSTALL_DIR"\n'
+                'cp "$SEED_TEST_UV" "$UV_INSTALL_DIR/uv"\n'
+                'chmod +x "$UV_INSTALL_DIR/uv"\n'
+                "INERT_INSTALLER\n", encoding="utf-8",
+            )
+            downloader.chmod(0o700)
+        else:
+            entry = seed.scripts / "installer-bootstrap.ps1"
+            text = entry.read_text()
+            entry.write_text(text[:text.index("if ($PrepareUv) {")] + (
+                "if ($PrepareUv) {\n"
+                " [void][IO.Directory]::CreateDirectory($env:UV_INSTALL_DIR)\n"
+                " [IO.File]::Copy($env:SEED_TEST_UV,"
+                f" (Join-Path $env:UV_INSTALL_DIR '{seed.uv.name}'))\nexit 0\n}}\n"
+            ), encoding="utf-8")
+    before = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    samples = []
+    for _ in range(2 if mode in ("Prepare", "Inspect") else 1):
+        started = time.monotonic()
+        if mode in ("source-install", "source-stamp", "source-status", "status"):
+            proof = seed.root.parent / "source-proof.json"
+            seed.env["SEED_SOURCE_PROOF"] = str(proof)
+            (seed.scripts / "versioned_runtime_source.py").write_text(
+                "import json,os,sys\nfrom pathlib import Path\n"
+                "target=Path(os.environ['SEED_SOURCE_PROOF'])\n"
+                "calls=json.loads(target.read_text())['calls'] if target.exists() else 0\n"
+                "target.write_text(json.dumps({'calls':calls+1,"
+                "'python':sys.executable,'isolated':sys.flags.isolated,"
+                "'bytecode':sys.dont_write_bytecode}),encoding='utf-8')\n"
+                "print(json.dumps({'runtime_version':'1.0.0'}))\n", encoding="utf-8",
+            )
+            seed.env.update(
+                COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN="fixture",
+                COPILOT_EXTENSIONS_RUNTIME_SOURCE_TARGET="fixture",
+            )
+            action = mode.removeprefix("source-")
+            entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
+            text = entry.read_text()
+            marker = (
+                "_initialize_source_runtime || exit 1\n"
+                if shell == "bash" and seed.scripts.parent.name == "agent-ssh" else
+                "Initialize-SourceRuntime\n"
+                if shell != "bash" and seed.scripts.parent.name == "agent-ssh" else
+                "    _initialize_source_runtime || exit 1\n"
+                if shell == "bash" and seed.scripts.parent.name == "agent-pull-requests" else
+                "if ($Action -in @('install', 'update', 'stamp', 'provision')) { Initialize-SourceRuntime }\n"
+                if seed.scripts.parent.name == "agent-pull-requests" else
+                "        _initialize_source_runtime || exit 1\n" if shell == "bash" else
+                "        Initialize-SourceRuntime\n"
+            )
+            assert text.count(marker) == 1
+            replacement = (
+                marker.replace("Initialize-SourceRuntime }", "Initialize-SourceRuntime; exit 0 }")
+                if shell != "bash" and seed.scripts.parent.name == "agent-pull-requests" else
+                marker + "        exit 0\n"
+            )
+            if seed.scripts.parent.name == "agent-ssh":
+                replacement = marker + (
+                    "_assert_source_runtime_identity || exit 1\n" * 2 + "exit 0\n"
+                    if shell == "bash" else "Assert-SourceRuntimeIdentity\n" * 2 + "exit 0\n"
+                )
+            entry.write_text(text.replace(marker, replacement), encoding="utf-8")
+            command = (
+                [support._host(shell), str(entry), action, "--install-dir", str(seed.root)]
+                if shell == "bash" else
+                [support._host(shell), "-NoProfile", "-File", str(entry),
+                 "-Action", action, "-InstallDir", str(seed.root)]
+            )
+            result = subprocess.run(
+                command, capture_output=True, text=True, env=seed.env,
+                cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+            )
+        else:
+            operation = "Prepare" if mode in ("Prepare", "cold-uv") else "Inspect"
+            result = _run(seed, shell, operation)
+        samples.append(time.monotonic() - started)
+        success = mode not in ("missing-uv", "missing-request", "unprepared", "status")
+        if mode == "status":
+            if seed.scripts.parent.name == "agent-ssh":
+                # SSH retains source-receipt validation on status, but never acquires.
+                assert result.returncode != 0, result.stdout + result.stderr
+            else:
+                expected = "agent-pull-requests status" if seed.scripts.parent.name == "agent-pull-requests" else "Agent Codespaces Status"
+                assert expected in result.stdout, result.stdout + result.stderr
+        else:
+            assert (result.returncode == 0) == success, result.stdout + result.stderr
+        assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+        if mode in ("Prepare", "Inspect", "cold-uv"):
+            observed = json.loads(result.stdout)
+            assert Path(observed["python"]).resolve() == seed.python
+            assert observed["version"] == [3, 11, 18]
+            assert observed["stdin"] == "caller input\n"
+            assert observed["isolated"] == 1 and observed["bytecode"]
+        elif mode.startswith("source-"):
+            observed = json.loads(proof.read_text())
+            assert Path(observed["python"]).resolve() == seed.python
+            assert observed["isolated"] == 1 and observed["bytecode"]
+            if seed.scripts.parent.name == "agent-ssh":
+                assert observed["calls"] == 3
+        elif mode == "status":
+            assert not proof.exists()
+        if not success or mode == "status":
+            assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before
+    calls = seed.log.read_text().splitlines() if seed.log.exists() else []
+    assert not any(" pip " in call or " run " in call for call in calls)
+    if mode not in ("Prepare", "cold-uv", "source-install"):
+        assert not any("python install" in call for call in calls)
+    if mode == "status":
+        assert not calls
+    elif mode in ("Prepare", "Inspect", "cold-uv", "source-install", "source-stamp", "source-status"):
+        assert any(
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+            in call for call in calls
+        )
+    if seed.scripts.parent.name == "agent-ssh" and mode.startswith("source-"):
+        assert sum("python find" in call for call in calls) == 1, calls
+    record_property("codespaces_installer_seed", json.dumps({
+        "plugin": seed.scripts.parent.name,
+        "shell": shell, "materialized": materialized, "mode": mode,
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "uv_calls": calls, "samples_seconds": samples,
+    }, sort_keys=True))
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-ssh",), indirect=True)
+def test_ssh_source_status_reuses_bootstrap(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    test_codespaces_installer_seed(seed, shell, materialized, "source-status", record_property)
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-ssh",), indirect=True)
+def test_ssh_stamp_retains_bootstrap_after_checkout_removal(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    source = seed.scripts.parents[2]
+    capture = source / "libs/agent-procutil/src/agent_procutil"
+    capture.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "libs/agent-procutil/src/agent_procutil/native_owned.sh", capture)
+    for name in (
+        "agent-procutil", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
+        "fleet-contracts", "machine-transport", "plugin-resolve", "update-driver",
+        "single-instance-lease",
+    ):
+        library = source / "libs" / name
+        library.mkdir(parents=True, exist_ok=True)
+        (library / "pyproject.toml").write_text(
+            f'[project]\nname="{name}"\nversion="1.0.0"\n', encoding="utf-8",
+        )
+    # Keep real stamp copying, materializers and publication; isolate binstub enrollment.
+    suffix = "sh" if shell == "bash" else "ps1"
+    entry = seed.scripts / ("install." + suffix)
+    text = entry.read_text()
+    pattern = r"^_deploy_binstub\(\) \{.*?^\}" if shell == "bash" else r"^function Write-Binstubs \{.*?^\}"
+    text, count = re.subn(
+        pattern, "_deploy_binstub() { :; }" if shell == "bash" else "function Write-Binstubs {}",
+        text, flags=re.M | re.S,
+    )
+    assert count == 1
+    entry.write_text(text, encoding="utf-8")
+    if os.name != "nt":
+        move = shutil.which("mv")
+        assert move
+        (seed.tools / "mv").symlink_to(move)
+
+    def run_entry(path: Path, action: str) -> subprocess.CompletedProcess[str]:
+        command = (
+            [support._host(shell), str(path), action, "--install-dir", str(seed.root)]
+            if shell == "bash" else
+            [support._host(shell), "-NoProfile", "-File", str(path),
+             "-Action", action, "-InstallDir", str(seed.root)]
+        )
+        return subprocess.run(
+            command, capture_output=True, text=True, env=seed.env,
+            cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+        )
+
+    before = {p.relative_to(seed.root): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    started = time.monotonic()
+    result = run_entry(entry, "stamp")
+    assert result.returncode == 0, result.stdout + result.stderr
+    snapshot = Path((seed.root / "payload-dir").read_text().strip())
+    assert snapshot.parent == seed.root / "snapshots"
+    for name in (
+        "bootstrap-uv.sh", "bootstrap-uv.ps1", "installer-instance-python-version.txt",
+        "native_owned.sh", "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+    ):
+        assert (snapshot / "scripts" / name).is_file(), name
+    assert all((seed.root / name).read_bytes() == value for name, value in before.items())
+    source.rename(source.with_name("unavailable-source"))
+    published = replace(seed, scripts=snapshot / "scripts", support=snapshot / "scripts")
+    entry = published.scripts / ("install." + suffix)
+    text = entry.read_text()
+    marker = "_initialize_source_runtime || exit 1\n" if shell == "bash" else "Initialize-SourceRuntime\n"
+    assert text.count(marker) == 1
+    probe = "import json,sys; print(json.dumps(sys.executable))"
+    stop = (
+        f'"$SSH_BOOTSTRAP_PYTHON" -I -B -c {_quote(probe, shell)}\nexit $?\n'
+        if shell == "bash" else
+        f"& $script:SshInstallerSelection.Python -I -B -c {_quote(probe, shell)}\nexit $LASTEXITCODE\n"
+    )
+    entry.write_text(text.replace(marker, marker + stop), encoding="utf-8")
+    result = run_entry(entry, "provision")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert Path(json.loads(result.stdout)).resolve() == seed.python
+    assert all((seed.root / name).read_bytes() == value for name, value in before.items())
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    record_property("codespaces_installer_seed", json.dumps({
+        "plugin": "agent-ssh", "shell": shell, "materialized": materialized, "mode": "snapshot",
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "samples_seconds": [time.monotonic() - started],
+    }, sort_keys=True))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows installer-driver entry")
+@pytest.mark.parametrize("shell", ("powershell", "pwsh"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests"), indirect=True)
+def test_codespaces_native_installer_prepares_before_driver(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    hidden = seed.uv.with_name("unavailable-" + seed.uv.name)
+    seed.uv.rename(hidden)
+    destination = seed.root.parent / "user tools"
+    seed.env.update(UV_INSTALL_DIR=str(destination), SEED_TEST_UV=str(hidden))
+    seed.env.pop("COPILOT_EXTENSIONS_TEST_CONTAINED", None)
+    entry = seed.scripts / "installer-bootstrap.ps1"
+    text = entry.read_text()
+    entry.write_text(text[:text.index("if ($PrepareUv) {")] + (
+        "if ($PrepareUv) {\n"
+        " [void][IO.Directory]::CreateDirectory($env:UV_INSTALL_DIR)\n"
+        " [IO.File]::Copy($env:SEED_TEST_UV,"
+        f" (Join-Path $env:UV_INSTALL_DIR '{seed.uv.name}'))\nexit 0\n}}\n"
+    ), encoding="utf-8")
+    proof = seed.root.parent / "driver-proof.json"
+    seed.env["SEED_DRIVER_PROOF"] = str(proof)
+    (seed.scripts / "installer_driver.py").write_text(
+        "import json,os,sys\nfrom pathlib import Path\n"
+        "Path(os.environ['SEED_DRIVER_PROOF']).write_text(json.dumps({"
+        "'python':sys.executable,'arguments':sys.argv[1:],"
+        "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode,"
+        "'contained':os.environ.get('COPILOT_EXTENSIONS_TEST_CONTAINED')}),encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    before = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    started = time.monotonic()
+    result = subprocess.run(
+        [support._host(shell), "-NoProfile", "-File", str(seed.scripts / "install.ps1"),
+         "-Action", "install", "-InstallDir", str(seed.root)],
+        capture_output=True, text=True, env=seed.env, cwd=seed.root.parent,
+        timeout=40, creationflags=support.FLAGS,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(proof.read_text())
+    assert Path(observed["python"]).resolve() == seed.python
+    assert observed["isolated"] == 1 and observed["bytecode"]
+    assert observed["contained"] is None
+    assert observed["arguments"][-2:] == ["--action", "install"]
+    assert (destination / seed.uv.name).is_file()
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before
+    calls = seed.log.read_text().splitlines()
+    assert any("python find" in call and "--managed-python" in call for call in calls)
+    record_property("codespaces_installer_seed", json.dumps({
+        "plugin": seed.scripts.parent.name,
+        "shell": shell, "materialized": materialized, "mode": "native-entry",
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
+    }, sort_keys=True))

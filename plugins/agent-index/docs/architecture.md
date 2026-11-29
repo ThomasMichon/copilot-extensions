@@ -79,6 +79,21 @@ escapes requests and shutdown without permitting a replacement lookup or worker.
 
 ## Incremental connector and reuse contracts
 
+External `providers.d` manifests are discovered independently at retrieval-server
+startup and in each admitted default indexing worker, under its existing writer
+boundary before connector resolution. Server registrations are process-local;
+a fresh worker does not inherit them. Discovery remains additive and logs skipped
+or colliding entries without replacing registered factories. Explicit consumer
+indexers, point executors and terminal no-ops do not run this bootstrap.
+An unavailable non-built-in source retains the ordinary source/task failure
+status and cannot authorize deletion. Legacy source names do not express an
+external-only selection or override the existing collision winner.
+
+[Explicit provider source selection](external-provider-selection.md) requires
+a manifest-backed factory before stores or connector construction, including
+hinted acquisition. Its actual-callable support is separate from standalone
+host admission; legacy source forms and hashes retain their meaning.
+
 The shared engine exposes additive, round-local
 [work counts](work-counts.md) for measured acquisition, chunk/checkpoint,
 embedding, primary row-upsert and maintenance work. Unmeasured provider work
@@ -430,8 +445,12 @@ It is checked before entries or paths are returned, protecting snapshot-derived
 tombstones as well as explicit deltas. These calls introduce neither new flags
 nor additional metadata probes; direct non-negotiated calls retain the legacy
 baseline. Old callers can ignore the additive echo and metadata; new callers
-handle supported rollback without guessing new syntax. Provider
-hint consumption remains unadvertised. These providers must retain the baseline
+handle supported rollback without guessing new syntax. Optional
+[external hint consumption](external-provider-hints.md) negotiates its own
+flat/page capabilities on this same boundary. Optional
+[external work observations](external-provider-work.md) retain separate
+diagnostic availability and never change acquisition admission.
+These providers must retain the baseline
 through the consumer-upgrade and provider-rollback window; retirement requires
 a separate contract revision.
 
@@ -1461,7 +1480,9 @@ It must return a complete validated `SourceDelta` and preserve `last_commit`
 exactly, including `None`: targeted events do not prove coverage of intervening
 poll changes. An unchanged or changed polling cursor is not inferred from event
 IDs. Existing unadvertised workers still park hinted tasks after rollback.
-External CLI providers do not yet support hinted acquisition.
+External CLI providers can opt into the separately negotiated
+[flat/hinted-page contract](external-provider-hints.md); missing support still
+refuses required hint intent rather than downgrading it.
 
 For bounded in-process work, a connector can instead expose
 `discover_hints_page(hints, last_commit, cursor, *, cancel_check=None)`.

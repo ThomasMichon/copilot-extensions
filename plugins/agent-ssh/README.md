@@ -48,11 +48,42 @@ network-backed retained-source qualification under #5379 remain separate.
 The backend-free [command controls](tests/README.md) cover raw and materialized
 payloads without opening connections or modifying SSH configuration.
 
+Standalone early installer helpers select the exact managed installer Python
+through the existing UV bootstrap owner, not ambient Python, launcher
+registrations or the application runtime. Explicit `install`, `update` and
+`provision` prepare prerequisites before source-receipt validation; `stamp`
+and lazy helper selection inspect existing preparation without acquisition.
+Source-qualified `status` retains its existing receipt validation and can
+refuse when preparation is missing; status does not install prerequisites.
+The independent closed-wheel interpreter remains authoritative. Raw and
+materialized layouts use the same request and bounded native capture, with
+isolated Python and bytecode writes disabled. Source-qualified stamp/status
+select once in the installer parent and reuse that selection across receipt
+checks. Raw stamp snapshots retain the bootstrap request, providers and native
+capture closure so later provisioning does not need the checkout.
+
+Standalone application construction uses the shared managed Python 3.11
+constructor independently of the exact installer-helper request. Inherited
+Python/UV selection and project configuration cannot redirect that construction;
+missing preparation fails without falling back to ambient Python or pip.
+Completed-slot reuse skips construction and feed discovery. Fresh dependency
+installation uses the canonical pip-index reader with the prepared helper and
+the package installer's actual source working directory, retaining explicit UV
+configuration, caller site-prefix settings and relative configuration semantics.
+Closed-wheel inputs and the existing staging, transaction and publication
+owners are unchanged.
+
 The installer's `uninstall` action serializes with install/update. It removes
 only explicitly named runtime code and selectors, retaining configuration,
 authentication, forward keepers, host/workspace settings, warning state, unknown
 entries, transaction locks and `.install-stage` coordination. It requires a
 matching deployment owner and an installer-engine with entry-list removal.
+Removal and preview select the existing exact UV-managed installer interpreter
+through bounded capture, independently of the application runtime. Missing UV,
+prepared Python or bootstrap support refuses without downloading, acquiring
+dependencies or using ambient Python/launcher registrations. Executable,
+prefix, base-prefix and base-executable paths must remain outside the removal
+root, including resolved links.
 Linked roots and configured SSH reconnect closures refuse before removal;
 unowned binstubs remain untouched. The canonical uninstall engine holds runtime, snapshot and
 redirect-publication custody throughout finite native cleanup. Persistent

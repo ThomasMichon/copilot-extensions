@@ -522,6 +522,149 @@ the non-public approval conversation.
 
 ## Plan
 
+The [controlled report-origin and Resume comparison](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
+qualifies #7378/#7872's actual original reporting steps and creation-only
+bot revision, with all later receiver/discussion edits by current members.
+Whole current receiving retains 66 publisher and forty source-reuse technical
+cases independently OPEN. New #10841 research distinguishes its failed
+four-consumer Resume packet and missing evidence from #10843's narrower
+preparation repair; the actual initiating cause and native qualification remain
+unproved. Three research pairs change, with no tracker effect, final unit,
+new census, product/native operation or source/custody waiver.
+
+The [policy-compatible coverage and retained-consumer comparison](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
+reads three whole current contracts, eight discussions and three qualified
+source descriptions while reusing two unchanged complete studies.
+#6414's source credit and #7269's later unit-only policy support the reviewed
+title-only clarification of OPEN #6409 after #15020. Fresh complete
+qualification, one title update and independent entire original/discussion
+and native rename-history audits preserve its exact incumbent and owner
+conditions. This neither restores retired PR integration nor completes
+remaining coverage/budget acceptance.
+#6542's actual description independently retains #6471's native/adopter gate;
+#6443/#6464/#6470 retain their keeper, consumer and custody conditions.
+The original five research judgments remain; the factual title outcome
+changes only #6409's gap description. No closure, final unit, new census,
+product/native operation or source/custody waiver follows.
+
+The [native-readiness and whole-program comparison](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
+qualifies new report #15003 without confusing successful artifact retention
+with its failed installed-Manager readiness step and skipped semantics/binding.
+Thirteen later #4876 refinements and three whole #6234/#6274/#6394 contracts
+retain their distinct program, operational and actual-owner decision gaps.
+The #6394 unsupported-retirement correction remains in force; planned receiving
+or another contributor's claim is not the retained BT4 owner's decision.
+Five research pairs change, with all five issues OPEN and no tracker effect,
+final completion unit, fresh census, native operation or source/custody waiver.
+
+The [further runtime-copy receiving](two-further-runtime-copy-reports.md)
+preserves both complete #8985/#9092 requests in existing OPEN #5939 after
+reviewed #15011, entire actual receiving/readback, disclosed acknowledgments
+and independent proper-reason/preservation audits. Both generated report
+tokens are CLOSED / NOT_PLANNED; their independent technical cases and all
+sixteen old/new acceptance clauses remain OPEN with unproved supplier bindings.
+Actual ordinary literal-path lookups select #5939 after each supersession.
+Two equal complete six-page observations and equal fifteen-member rosters at
+2026-11-29 01:13:27 America/Los_Angeles measure **570 whole OPEN: 270
+original-cohort and 300 inflow**. Those two tokens depart from the retained
+571 identities while metadata-only #15003 arrives; no unrelated departure
+occurs. Its producer/original/discussion qualification remains pending.
+The [live projection comparison](journal/2026/11.29-further-copy-receiving-and-live-projection.md)
+keeps #14424/#6712 OPEN. No technical completion, final source-completion unit,
+code/copy-access waiver or operational action follows from report supersession.
+
+The [exact release readback and reused keeper coverage](journal/2026/11.29-release-readback-and-reused-keepers.md)
+establishes #7352's present source-bound release/tag existence, but not artifact
+publication or a durable repair. Six unchanged whole keeper studies are reused
+with their specific acceptance gaps. Seven research pairs change; all seven
+issues, the parent gates and source/resource boundaries remain OPEN.
+No tracker effect, final verification unit, new census or native execution follows.
+
+The [remaining cutover diagnostics and owned acceptance](journal/2026/11.28-remaining-cutover-diagnostics-and-owned-acceptance.md)
+comparison credits #14974's lazy control-authority repair without completing
+#14962's successor diagnostics and persistent-cutover-failure requirements.
+After reviewed #15004, its title and disclosed explanation now name those
+remaining requirements. Independent readback verifies OPEN state and exact
+original/owner-discussion preservation. #14983's proposal is not an implemented
+observation boundary; #6934/#7031 retain their distinct native and future-source acceptance.
+#6712 retains its actual decomposition and copy-correspondence gap.
+No closure, new census, final verification unit or operational action occurred.
+
+The [registration-authority fixture correspondence](journal/2026/11.28-registration-authority-fixture-correspondence.md)
+reuses the complete #6708/#6709 studies and matches all three reported failure
+contexts to #6726's fixture-only correction. The actual registration assertions
+and resolver bindings remain in the observed Main and Dev files.
+Both reports are CLOSED / COMPLETED after separate passing final metadata
+units, disclosed acknowledgments and independent preservation audits.
+The complete 571-open observation verifies those two departures with no
+arrivals or unrelated departures. Broader native and resource owners remain.
+
+The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
+reuses #6636's complete qualified study and verifies the previously missing
+successful hosted build with the exact repaired helper. #6636 is now
+CLOSED / COMPLETED after reviewed intent, its separate passing final metadata
+unit, one disclosed acknowledgment and an independent preservation audit.
+The complete 573-open observation distinguishes this closure from #14979's
+unrelated departure; its title/body remain unread. Broader publication,
+adoption, conversation and resource owners remain independent.
+
+The [publisher repair and retained boundaries](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
+record verifies #6632 CLOSED / COMPLETED after the reviewed correspondence,
+one final metadata unit, disclosed acknowledgment and independent
+whole-preservation audit. #6535/#6639 retain their broader owner conditions;
+#14975 retains the distinct federation-client/coordinator outcome.
+The complete 575-open observation includes two new metadata-only arrivals,
+#14979/#14983, rather than treating one closure as a net queue reduction.
+All source/resource limits and the pending #4876 frontier remain.
+
+The [source-admission and residual-tracker reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
+reuses the complete #6600/#6617 correspondence after current qualification,
+preserves distinct arrival outcomes, and narrows #14943's title to its
+owner-retained fixture work without changing its original or closing it.
+#14961 is externally CLOSED after its owner's bounded source delivery;
+release/adoption and parent ownership remain separate. The latest complete
+observation measures 574 whole OPEN, including metadata-only #14975,
+all excluded creators and inflow. Actual source/copy and resource holds
+remain; the pending source-qualification frontier is still #4876.
+
+The [identity, supervision and finite-consumer comparison](journal/2026/11.28-identity-supervision-and-finite-consumers.md)
+reads six whole current originals and all forty-three discussions, plus five
+separately qualified terminal-owner comments. It credits the enrolled-profile,
+auditing, fixture, local-UI and native-module increments without completing
+their broader acceptance. #5694 is CLOSED/unmerged, with remaining work
+explicitly retained under #5682 and no branch, WIP or resource release.
+Six outcome/gap pairs change; the pending source-qualification frontier remains
+#4876. No tracker mutation, completion unit, census or operational action follows.
+
+The [canonical and consumer acceptance comparison](journal/2026/11.28-canonical-and-consumer-acceptance.md)
+reads five whole current originals and all twenty-one discussions. It restores
+the already-recorded prospective #4477 admission correction, credits completed
+source increments and the released documentation participant, and retains
+the distinct deployment, accounting, transport, materials and presentation
+outcomes OPEN. Five outcome/gap pairs change; the pending pointer advances
+to #4876 with its original creation time and unresolved source qualification.
+No tracker mutation, completion unit, census or operational action is proposed.
+
+The [dated delivery record](journal/2026/11.28-canonical-and-consumer-acceptance.md#reviewed-delivery-and-retained-parent)
+owns publication evidence. Current Goal, all sixteen complete primary clauses
+and the existing agenda parent remain active.
+
+The preceding [transport, custody and staging comparison](journal/2026/11.28-transport-custody-and-staging.md)
+reads eight whole current originals and all forty-one discussions.
+Completed Sync-progress, ownership-observation, cancellation-closeout,
+static-SSH and Darwin-source increments receive their bounded credit.
+Complete transport, history, relay, recovery, resource, process and staging
+acceptance remains independently OPEN. Eight outcome/gap pairs change; the
+structured pending pointer advanced to #4477 with its original creation time,
+without then admitting its text or clearing its case-specific source gap.
+No tracker mutation, completion unit, census or operational action is proposed.
+
+The four-file comparison merged in #14959 after genuine current-head
+Copilot approval and actual required CI. Independent provider/source checks
+preserve every authored blob, all eight requests, the then-unread source frontier,
+both unread-origin reports and #7556 OPEN. Current Goal, all sixteen primary
+clauses and the existing agenda parent remain active without a census.
+
 The [umbrella-contract and finite-credit comparison](journal/2026/11.27-umbrella-contracts-and-finite-credits.md)
 reads seven complete current originals and all sixty-five discussions.
 The design-only, cancellation, hook and local-only-sync slices receive
@@ -531,6 +674,12 @@ Seven coverage outcome/gap pairs become current retentions; the matching
 structured pending pointer advances to #4183 with its original creation time.
 All ownership, conditional demand, historical fields and parent gates remain;
 no tracker write, completion unit, census or operational action is proposed.
+
+The four-file comparison merged in #14948 after genuine current-head
+Copilot approval and actual required CI. Independent provider/source checks
+preserve all authored blobs, the seven requests, the next pointer, both
+unread-origin reports and #7556 OPEN. Current Goal, all sixteen primary
+clauses and the existing agenda parent remain active without a census.
 
 The [privacy and custody-keeper comparison](journal/2026/11.27-privacy-and-custody-keepers.md)
 reads nine complete current originals and all thirty-three discussions.

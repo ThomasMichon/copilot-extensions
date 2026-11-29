@@ -57,6 +57,7 @@ def consumer(
     })
     instance = SimpleNamespace(
         cli=backend, _attachment_import_owner="synthetic-owner", _runtime_can_work=True,
+        _cache_observation_receiver="a" * 32,
         keepalive=lambda: None, _check_password_ttl=lambda: None,
         ensure_unlocked=lambda *_a, **_kw: pytest.fail("must not unlock"),
     )

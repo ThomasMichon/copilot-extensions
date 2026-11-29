@@ -47,3 +47,65 @@ on Ubuntu and macOS, with 22 retained handoff/routing controls additionally on
 Linux, without skips. Actual driver submission remains Linux/Bash-qualified;
 macOS retains its existing refusal. These are isolated source controls, not
 SSH connectivity, installed rollout or complete hook-latency qualification.
+
+## Prepared-only removal
+
+`tests/test_ssh_prepared_uninstall_source.py` in payload-invocation exposes the
+shared native removal fixture without importing SSH application dependencies.
+Run its raw, materialized and retained-prefix partitions separately:
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers -k "bash and never_uses_ambient_python and raw"
+tools/run-tests payload-invocation --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers -k "bash and never_uses_ambient_python and materialized"
+tools/run-tests payload-invocation --test-file tests/test_ssh_prepared_uninstall_source.py --allow-explicit-tiers -k "bash and agent-ssh"
+```
+
+Use the native Windows host name instead of `bash` on Windows. The existing
+native workflow requires all 30 cases per shell without skips: actual removal
+from both legacy/versioned layouts, preview, missing UV/Python/provider,
+an internal bootstrap, foreign ownership, active keepers, reconnect
+configuration, harmless static SSH configuration and retained executable/
+prefix/base-prefix exclusion. Real offline UV and prepared CPython 3.11.18
+are required; poisoned ambient interpreters must never execute. Only private
+fixture runtimes are removed; durable state and SSH configuration remain
+unchanged. This is not installed-host removal or continuity qualification.
+
+## Early standalone installer bootstrap
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers -k "agent-ssh and bash and raw"
+tools/run-tests payload-invocation --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers -k "agent-ssh and bash and materialized"
+```
+
+The shared packet and `test_installer_bootstrap.py` exercise the real SSH
+source-identity adapters through offline UV and prepared CPython 3.11.18.
+Each native SSH host requires all twenty-two cases without skips, including
+repeated prepared selection, missing UV/request/Python, inert cold-UV setup,
+actual install/stamp entry before source validation and acquisition-free
+status refusal. Source-qualified stamp/status perform one UV selection across
+initialization and repeated receipt assertions. A real stamp preserves the
+bootstrap support closure and its provision entry executes after the fixture
+checkout is renamed away, before application construction. Ambient Python/launcher commands are poisoned, inherited
+selectors are hostile, helper arguments/stdin survive and fixture runtime
+contents remain unchanged. Closed-wheel construction, network acquisition,
+production installation and installed-host continuity are not qualified here.
+
+## Application construction and dependency feeds
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_ssh_installer_construction.py --allow-explicit-tiers -k bash
+tools/run-tests payload-invocation --test-file tests/test_logger_installer_feed.py --allow-explicit-tiers -k "agent-ssh and bash"
+```
+
+The shared feed packet includes Logger compatibility controls; select the SSH
+partition separately to retain the runner's storage bound. Raw/materialized
+construction selects prepared application Python 3.11.18 independently of a
+3.10.20 helper, retains caller selectors after construction, refuses missing
+managed preparation and skips reused slots. The feed controls poison ambient
+pip, retain the actual source CWD, and cover explicit UV/pip configuration,
+relative site/config/working-directory inputs, invalid configuration, missing
+reader support and reuse. The native workflow requires all 36 controls per
+addressed shell without skips, plus two PowerShell environment-restoration
+controls on `pwsh`. Local missing interpreters or shell hosts remain unqualified,
+not passing. These offline controls do not perform production installation,
+SSH configuration changes or installed-host continuity qualification.

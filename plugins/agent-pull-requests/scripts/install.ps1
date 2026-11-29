@@ -105,6 +105,14 @@ if ($Action -cne 'status') {
 }
 
 . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:PullRequestsInstallerSelection = $null
+if (-not $WheelProfile -and $env:OS -eq 'Windows_NT' -and
+    $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
+    $Action -in @('install', 'update', 'provision')) {
+    Initialize-PullRequestsBootstrap -Operation Prepare
+    $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:PullRequestsInstallerSelection.Python
+}
 
 if ($env:OS -eq 'Windows_NT' -and
     $env:COPILOT_EXTENSIONS_TEST_CONTAINED -ne '1' -and
@@ -114,9 +122,13 @@ if ($env:OS -eq 'Windows_NT' -and
         else { Join-Path $env:USERPROFILE '.agent-pull-requests' }
     $driverOptions = @()
     if ($Force) { $driverOptions += 'Force' }
+    $driverBootstrapPython = if ($script:PullRequestsInstallerSelection) {
+        $script:PullRequestsInstallerSelection.Python
+    } else { '' }
     $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
         -Plugin 'agent-pull-requests' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv
+        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+        -BootstrapPython $driverBootstrapPython
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
@@ -473,38 +485,37 @@ function Remove-ConsoleTrampolines {
 # === install-contract:v4 marker/toss helpers (#935) ===
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        # Windows venv layout first; `bin/python` is the POSIX layout pwsh sees off Windows.
-        if ($d) { foreach ($rel in 'Scripts\python.exe', 'bin/python') { $p = Join-Path $d $rel; if (Test-Path $p) { return $p } } }
-    }
-    if (Get-Command py -ErrorAction SilentlyContinue) {
-        $launcher = (Get-Command py -ErrorAction Stop).Source
-        $exe = (Invoke-Hidden -FilePath $launcher -ArgList @('-3', '-c', 'import sys; print(sys.executable)')).Trim()
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe)) { return $exe }
-    }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -ErrorAction SilentlyContinue
-        if ($c -and $c.Source -notmatch 'WindowsApps') { return $c.Source }
-    }
-    # No working system Python found -- uv (already a hard install
-    # prerequisite, resolved earlier into $script:uvPath) can provision one
-    # on demand. Without this fallback, a genuinely python-less first
-    # install would compute no payload hash at all, write an unhashed
-    # completion marker, then find a REAL hash available on the very next
-    # run (once the venv's own python exists) -- wrongly reporting
-    # unchanged content as a payload conflict.
-    if ($script:uvPath) {
-        $prevEAP = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $found = (& $script:uvPath python find 2>$null | Out-String).Trim()
-        if (-not $found) {
-            & $script:uvPath python install --quiet 2>$null | Out-Null
-            $found = (& $script:uvPath python find 2>$null | Out-String).Trim()
+    if (-not $script:PullRequestsInstallerSelection) { Initialize-PullRequestsBootstrap -Operation Inspect }
+    return $script:PullRequestsInstallerSelection.Python
+}
+
+function New-PullRequestsApplicationVenv {
+    $support = Get-PullRequestsInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
         }
-        $ErrorActionPreference = $prevEAP
-        if ($found -and (Test-Path $found)) { return $found }
+        return (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' `
+            -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
     }
-    return $null
 }
 
 function Get-SourceRuntimeIdentity {
@@ -862,6 +873,17 @@ function Invoke-Stamp {
     Write-Ok 'Stamped: agent-pull-requests binstub on PATH; runtime provisions on first use.'
 }
 
+if (-not $WheelProfile -and $Action -in @('install', 'update', 'provision')) {
+    if (-not $script:PullRequestsInstallerSelection) { Initialize-PullRequestsBootstrap -Operation Prepare }
+} elseif ($Action -eq 'stamp' -and (
+    (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+    (Test-Path -LiteralPath (Join-Path $PluginDir 'runtime-source.json')))) {
+    Initialize-PullRequestsBootstrap -Operation Inspect
+}
+if ($script:PullRequestsInstallerSelection) {
+    $script:uvPath = $script:PullRequestsInstallerSelection.Uv
+    $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $script:PullRequestsInstallerSelection.Python
+}
 if ($Action -eq 'uninstall') {
     . (Join-Path $PSScriptRoot 'uninstall-runtime.ps1')
     Invoke-StatePreservingUninstall -AdmissionOnly
@@ -914,15 +936,11 @@ try {
         exit 1
     }
 
-    $uvPath = if ($WheelProfile) { $WheelUv } else { Ensure-Uv -InstallRoot $InstallDir }
+    $uvPath = if ($WheelProfile) { $WheelUv } else { $script:PullRequestsInstallerSelection.Uv }
     if (-not $uvPath) {
         Write-Fail 'uv is required but could not be resolved or acquired'
         exit 1
     }
-    # Script-scoped so Get-BootstrapPython (defined earlier, but only ever
-    # CALLED after this point) can reach it as a last-resort Python
-    # provisioner without needing an explicit parameter threaded through
-    # every helper that transitively calls Get-BootstrapPython.
     $script:uvPath = $uvPath
     foreach ($dir in @($InstallDir, $LocalBin)) {
         if (-not (Test-Path $dir)) {
@@ -958,7 +976,7 @@ try {
 
     if (-not $slotAlreadyComplete) {
         if ($Force -or -not (Test-Path $VenvPython) -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-            if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython -PythonVersion '3.11' -UvCommand $uvPath -RequireSignedBase ($env:OS -eq 'Windows_NT') -AllowExisting $true -WithoutPip)) {
+            if (-not (New-PullRequestsApplicationVenv)) {
                 Write-Fail "Venv creation failed -- $VenvPython not found"
                 exit 1
             }

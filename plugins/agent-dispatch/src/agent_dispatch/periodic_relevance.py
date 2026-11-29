@@ -29,11 +29,15 @@ log = logging.getLogger(__name__)
 
 
 def validate_periodic_relevance(
-    interval: float, sources: Any, is_active: Any, control_token: str | None,
+    interval: float, sources: Any, is_active: Any, control_token: Any,
 ) -> None:
+    """Validate against *configured* control authority; never fetch the secret."""
+    from .control_authority import as_control_authority
+
     if not math.isfinite(interval) or interval < 0:
         raise ValueError("periodic relevance interval must be finite and nonnegative")
-    if interval > 0 and (sources is None or not callable(is_active) or not control_token):
+    configured = as_control_authority(control_token).configured
+    if interval > 0 and (sources is None or not callable(is_active) or not configured):
         raise ValueError("periodic relevance requires registrar, active owner and control authority")
 
 

@@ -55,6 +55,7 @@ async def read_receipt(
 async def submit(
     manager: Any, session_id: str, request: NativeSendPrompt,
 ) -> dict[str, Any]:
+    from .managed_stop_state import prompt_fenced
     from .native_keyed_admission import stored_receipt
     from .native_send_settlement import require_unsettled
     from .session_manager import DaemonDrainingError
@@ -78,6 +79,8 @@ async def submit(
             saved = stored_receipt(manager.db, session_id, request)
             if saved is not None:
                 return saved
+            if prompt_fenced(manager, session_id):
+                raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
             require_unsettled(manager.db, request)
             if manager.is_draining:
                 raise DaemonDrainingError("turn")

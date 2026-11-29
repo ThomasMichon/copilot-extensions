@@ -385,29 +385,15 @@ _bootstrap_python() {
         _uninstall_python
         return
     fi
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Only returns a PATH interpreter or
-    # a completed active runtime; an incomplete target slot is never trusted to
-    # inspect or delete itself. Prints nothing + returns 1 if none found (#935).
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    if [[ -f "$LINK_DIR/.install-complete.json" && -x "$LINK_DIR/bin/python" ]]; then
-        echo "$LINK_DIR/bin/python"
-        return 0
-    fi
-    return 1
+    [[ -n "${CODESPACES_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_codespaces_bootstrap Inspect || return
+    printf '%s\n' "$CODESPACES_BOOTSTRAP_PYTHON"
 }
 
 _run_versioned_runtime() {
     local py
     if py="$(_bootstrap_python)" && [[ -n "$py" ]]; then
-        "$py" "$SCRIPT_DIR/versioned_runtime.py" "$@"
-        return
-    fi
-    if command -v uv >/dev/null 2>&1; then
-        uv run --no-project --python 3.11 "$SCRIPT_DIR/versioned_runtime.py" "$@"
+        "$py" -I -B "$SCRIPT_DIR/versioned_runtime.py" "$@"
         return
     fi
     return 127
@@ -512,9 +498,10 @@ _assert_uv() {
 # a same-version path dep, leaving the venv stale).
 #
 # Development generations use the same non-editable installation recipe.
-_install_package_into() {
+_install_package_into() (
     local py="$1"
     _assert_source_runtime || return 1
+    export UV_PROJECT="${UV_PROJECT:-$PLUGIN_DIR}"
     if [[ ! -f "$SSH_MGR_DIR/pyproject.toml" ]]; then
         _fail "ssh-manager source not found at $SSH_MGR_DIR"
         return 1
@@ -569,7 +556,7 @@ _install_package_into() {
         _fail "agent-codespaces closure install failed: $output"
         return 1
     fi
-}
+)
 
 # Stamp _build_info.py into the INSTALLED site-packages copy (post-install).
 _stamp_build_info() {
@@ -596,33 +583,46 @@ BUILD_INFO: dict[str, str] = {
 PYEOF
 }
 
-# Mirror pip's configured index to uv when uv has none of its own. A governed box
-# sets pip's internal feed (a system/global pip.conf index-url) but NOT uv, so
-# uv/`uv pip install` still default to the TLS-blocked public PyPI and provisioning
-# fails. Best-effort: if neither UV_INDEX_URL nor UV_DEFAULT_INDEX is set but pip
-# has an index-url, export it for uv. No-op where pip is absent (e.g. pristine --
-# there the index arrives via env/the clean-room fixture).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    # Prefer `pip config get` when pip is on PATH.
-    if command -v pip &>/dev/null; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 &>/dev/null; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    # Else parse the standard pip.conf files directly -- a governed box carries the
-    # conf (index-url policy) but may not have pip on PATH in this context.
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_codespaces_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    if [[ -n "$site_prefix" && "$site_prefix" != /* ]]; then
+        site_prefix="$PWD/$site_prefix"
+    fi
+    py="$(_bootstrap_python)" || return
+    idx="$(
+        export UV_PROJECT="${UV_PROJECT:-$PLUGIN_DIR}"
+        "$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+            --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null
+    )" || return
     if [[ -n "$idx" ]]; then
         export UV_DEFAULT_INDEX="$idx"
         _step "uv index derived from pip config (governed-feed bridge)"
     fi
 }
+
+_create_application_venv() (
+    local support
+    support="$(_codespaces_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        invoke_uv_venv_resilient "$2" "$3" --python 3.11 --managed-python --allow-existing
+    ' codespaces-application-construction "$support" "$UV_CMD" "$1"
+)
 
 _select_install_runtime_generation() {
     _assert_source_runtime || return 1
@@ -647,15 +647,13 @@ deploy_venv() {
     _versioned_slot_clean || return 1
     [[ "$_RUNTIME_CONSTRUCTION_REUSE" == 1 ]] && return 0
     _assert_uv || return 1
-    _ensure_uv_index
+    _ensure_uv_index || return 1
     mkdir -p "$VENV_DIR"
     _versioned_slot_clean || return 1
     local venv_out
-    if ! venv_out="$(invoke_uv_venv_resilient "$UV_CMD" "$VENV_DIR" --python 3.11 --allow-existing 2>&1)"; then
-        if ! venv_out="$(invoke_uv_venv_resilient "$UV_CMD" "$VENV_DIR" --allow-existing 2>&1)"; then
-            _fail "Venv creation failed: $venv_out"
-            return 1
-        fi
+    if ! venv_out="$(_create_application_venv "$VENV_DIR" 2>&1)"; then
+        _fail "Venv creation failed: $venv_out"
+        return 1
     fi
     if [[ ! -f "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed"
@@ -725,7 +723,7 @@ do_dev() (
     dev_python="$dev_dir/bin/python"
 
     _assert_uv || return 1
-    _ensure_uv_index
+    _ensure_uv_index || return 1
     local prev_version claim_args=(--root "$INSTALL_DIR" dev-claim --owner "$owner")
     prev_version="$(_run_versioned_runtime --root "$INSTALL_DIR" --link-name .venv current 2>/dev/null || true)"
     [[ -n "$prev_version" ]] && claim_args+=(--previous-version "$prev_version")
@@ -752,7 +750,7 @@ do_dev() (
     _runtime_construction_begin "$py" "$vr" "$INSTALL_DIR" "$dev_version" \
         "$payload_hash" '.venv' "$owner" || return 1
     local venv_out
-    if ! venv_out="$(invoke_uv_venv_resilient "$UV_CMD" "$dev_dir" --python 3.11 --allow-existing 2>&1)"; then
+    if ! venv_out="$(_create_application_venv "$dev_dir" 2>&1)"; then
         _fail "Development venv creation failed: $venv_out"
         return 1
     fi
@@ -1282,6 +1280,22 @@ do_provision() {
 source "$SCRIPT_DIR/source-runtime.sh"
 PACKAGE_VERSION="$SRC_VERSION"
 SOURCE_RUNTIME_IDENTITY=""
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+CODESPACES_BOOTSTRAP_PYTHON=""
+CODESPACES_UV=""
+case "$ACTION" in
+    install|update|provision|dev) _initialize_codespaces_bootstrap Prepare || exit $? ;;
+    stamp)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_codespaces_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
+if [[ -n "$CODESPACES_BOOTSTRAP_PYTHON" ]]; then
+    UV_CMD="$CODESPACES_UV"
+    export COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON="$CODESPACES_BOOTSTRAP_PYTHON"
+fi
 if [[ "$ACTION" == uninstall ]]; then
     source "$SCRIPT_DIR/uninstall-runtime.sh"
     uninstall_state_preserving_runtime 1 validate || exit 1

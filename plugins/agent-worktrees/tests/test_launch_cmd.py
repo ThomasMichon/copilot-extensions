@@ -537,6 +537,49 @@ def test_launch_never_overrides_explicit_model_flag(
     assert cmd[cmd.index("--model") + 1] == "gpt-5.4"
 
 
+@pytest.mark.parametrize("arguments,resume_session", [
+    ([], "retained"),
+    (["--resume=retained"], None),
+    (["--resume", "retained"], None),
+    (["-r", "retained"], None),
+    (["--continue"], None),
+])
+@pytest.mark.parametrize("recovery", [False, True])
+def test_resume_does_not_inject_ambient_model_or_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    arguments: list[str], resume_session: str | None, recovery: bool,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+    }), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    args = _args(arguments)
+    args.recovery = recovery
+    cmd = m._build_launch_cmd(_config(), args, "/w/wt", resume_session=resume_session)
+    native = json.loads(cmd[cmd.index("-NativeArgumentsJson") + 1])["args"] \
+        if "-NativeArgumentsJson" in cmd else cmd
+    assert "--model" not in native and "--reasoning-effort" not in native
+    assert native[-2:] == ["--context", "long_context"]
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--prompt", "--resume=literal"], ["--", "--resume=literal"],
+])
+def test_resume_shaped_data_does_not_suppress_new_session_preferences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str],
+) -> None:
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(
+        json.dumps({"model": "gpt-6.1-sol", "effortLevel": "medium"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    cmd = m._build_launch_cmd(_config(), _args(arguments), "/w/wt")
+    assert "--model" in cmd and "--reasoning-effort" in cmd
+
+
 def test_launch_never_overrides_flag_embedded_in_configured_template(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1871,6 +1914,72 @@ def test_pinned_resume_directory_survives_normalized_powershell_launch(
     assert Path(cwd_marker.read_text(encoding="utf-8").strip()) == selected
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native PowerShell launch consumer")
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("override", [
+    [],
+    ["--model=fusion", "--auto-tier=intelligence"],
+    ["--model=claude-sonnet-5", "--reasoning-effort=high"],
+])
+def test_resume_preferences_reach_the_native_consumer_without_ambient_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: bool, override: list[str],
+) -> None:
+    from agent_procutil import no_window_kwargs
+    from agent_worktrees import installer
+    from agent_worktrees.embody_resume import with_resume
+
+    shell = shutil.which("pwsh")
+    if not shell:
+        pytest.skip("pwsh is unavailable")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    _stage_launch_command(scripts)
+    (scripts / "default-setup.ps1").write_bytes(
+        (Path(_SCRIPTS_DIR) / "default-setup.ps1").read_bytes(),
+    )
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+    }), encoding="utf-8")
+    consumer = tmp_path / "consumer.ps1"
+    consumer.write_text(
+        "ConvertTo-Json -Compress -InputObject @{argv=@($args); cwd=$PWD.Path}\n"
+        "$global:LASTEXITCODE = 0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(installer, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    config = dataclasses.replace(_config(), platform="windows")
+    config.repos["ext"] = cfg.RepoConfig(
+        anchor=str(tmp_path), worktree_root=str(tmp_path),
+        copilot_path={"windows": str(consumer)},
+    )
+    args = _args(override)
+    args.recovery = recovery
+    command = with_resume(m._build_launch_cmd(
+        config, args, str(tmp_path), resume_session="retained-conversation",
+    ), "retained-conversation")
+    command[0] = shell
+    env = {
+        **os.environ, "HOME": str(home), "USERPROFILE": str(home),
+        "PATH": str(tmp_path),
+        "AGENT_WORKTREES_MACHINE_SETTINGS_RECONCILED": "1",
+    }
+    env.pop("AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT", None)
+    completed = subprocess.run(
+        command, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20,
+        **no_window_kwargs(),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    received = json.loads(completed.stdout.splitlines()[-1])
+    assert received["argv"] == [
+        "-C", str(tmp_path), *override, "--allow-all", "--experimental",
+        "--context", "long_context", "--resume=retained-conversation",
+    ]
+    assert Path(received["cwd"]) == tmp_path
+
+
 def _stage_launch_command(tmp_path: Path) -> Path:
     """Copy the real launch-command.ps1 into *tmp_path* so a fake
     default-setup.ps1 placed alongside it resolves as launch-command.ps1's
@@ -2410,14 +2519,19 @@ def test_supported_setup_surface_rejects_stateless_destination_before_hook(
 
 # ---------------------------------------------------------------------------
 # cmd_launch: Windows launcher-depth handoff (copilot-extensions #102).
-# Interactive launches hand off straight to pwsh (no cmd.exe shim); ACP/--stdio
-# launches keep the cmd.exe -> .cmd shim for verbatim stdin forwarding.
+# Interactive launches hand off straight to pwsh (no cmd.exe shim). ACP/--stdio
+# launches also start launch-session.ps1 directly with the .cmd's own flags, so
+# long --plugin-dir argv is bounded by CreateProcess (32767), not cmd.exe (8191).
 # ---------------------------------------------------------------------------
 
-def _fake_popen(captured: list[list[str]]) -> Callable[..., _WaitableProcess]:
+def _fake_popen(
+    captured: list[list[str]], envs: list[object] | None = None,
+) -> Callable[..., _WaitableProcess]:
     class _P:
         def __init__(self, argv: Sequence[str], *a: object, **k: object) -> None:
             captured.append(list(argv))
+            if envs is not None:
+                envs.append(k.get("env"))
 
         def wait(self, timeout: float | None = None) -> int:
             return 0
@@ -2451,10 +2565,87 @@ def test_windows_interactive_launch_bypasses_cmd_shim(
     assert "cmd.exe" not in argv
 
 
-def test_windows_stdio_launch_keeps_cmd_shim(
+def test_windows_stdio_launch_starts_ps1_directly_like_the_cmd_shim(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(shutil, "which", lambda name: r"C:\tools\pwsh.exe")
+    monkeypatch.setenv("PYTHONHOME", r"C:\leaked\python")
+    monkeypatch.setenv("KEEP_ME", "1")
+    captured: list[list[str]] = []
+    envs: list[object] = []
+    monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured, envs))
+
+    with pytest.raises(SystemExit):
+        m.cmd_launch(["--", "--acp", "--stdio"])
+    argv = captured[0]
+    # Same host and flags launch-session.cmd uses, minus the cmd.exe hop.
+    assert argv[:7] == [
+        r"C:\tools\pwsh.exe", "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass",
+        "-File", str(tmp_path / "bin" / "launch-session.ps1"),
+    ]
+    assert "cmd.exe" not in argv
+    assert not any(a.endswith("launch-session.cmd") for a in argv)
+    # The ACP passthrough is preserved verbatim (after any resolved --project).
+    assert argv[-3:] == ["--", "--acp", "--stdio"]
+    # Mirrors the .cmd's `set "PYTHONHOME="` without dropping the rest of the env.
+    env = envs[0]
+    assert isinstance(env, dict)
+    assert "PYTHONHOME" not in env
+    assert env.get("KEEP_ME") == "1"
+
+
+def test_windows_stdio_launch_falls_back_to_windows_powershell_without_pwsh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setenv("SystemRoot", r"C:\Win")
+    captured: list[list[str]] = []
+    monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured))
+
+    with pytest.raises(SystemExit):
+        m.cmd_launch(["--stdio"])
+    assert captured[0][0] == os.path.join(
+        r"C:\Win", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
+
+
+def test_windows_stdio_launch_long_argv_bypasses_cmd_exe_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """~118 --plugin-dir args made the cmd.exe line ~12.6k chars (> the 8191
+    cmd.exe limit: "The command line is too long."). The direct ps1 launch must
+    carry them all with no cmd.exe hop (CreateProcess allows 32767)."""
+    monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: _win_launch_dir(tmp_path) / "bin")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(shutil, "which", lambda name: r"C:\tools\pwsh.exe")
+    plugin_dirs = [
+        f"--plugin-dir=C:\\Users\\someone\\.copilot\\installed-plugins\\market\\plugin-{i:03d}-{'x' * 60}"
+        for i in range(118)
+    ]
+    captured: list[list[str]] = []
+    monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured))
+
+    with pytest.raises(SystemExit):
+        m.cmd_launch(["--", "--acp", "--stdio", *plugin_dirs])
+    argv = captured[0]
+    assert len(subprocess.list2cmdline(argv)) > 8191  # would have broken cmd.exe /c
+    assert len(subprocess.list2cmdline(argv)) < 32767  # still fits CreateProcess
+    assert argv[0] == r"C:\tools\pwsh.exe"
+    assert "cmd.exe" not in argv
+    assert all(p in argv for p in plugin_dirs)
+
+
+def test_windows_stdio_launch_falls_back_to_cmd_shim_when_ps1_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    bind = tmp_path / "bin"
+    bind.mkdir()
+    (bind / "launch-session.cmd").write_text("@echo off\n")  # no .ps1
+    monkeypatch.setattr(m, "_usable_worktree_manager_launcher_dir", lambda: tmp_path / "bin")
     monkeypatch.setattr(cfg, "detect_platform", lambda: "windows")
     captured: list[list[str]] = []
     monkeypatch.setattr(m.subprocess, "Popen", _fake_popen(captured))
@@ -2464,7 +2655,6 @@ def test_windows_stdio_launch_keeps_cmd_shim(
     argv = captured[0]
     assert argv[0] == "cmd.exe"
     assert any(a.endswith("launch-session.cmd") for a in argv)
-    # The ACP passthrough is preserved verbatim through the shim.
     assert "--stdio" in argv
 
 

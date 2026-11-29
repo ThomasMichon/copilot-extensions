@@ -46,6 +46,25 @@ installers run its actual CLI in isolation with `--help`. A successful package
 import alone is not candidate health; a failed entry point leaves the prior
 selection and completion intact.
 
+Standalone legacy `install`, `update` and `provision` prepare UV and the
+shared exact managed installer Python before source-identity reads or Windows
+driver entry. The source helper does not borrow an application slot, ambient
+Python or the Windows launcher. Source-qualified `stamp` requires those
+prerequisites already prepared; `status` and `uninstall` do not acquire them.
+Closed-wheel inputs keep their explicitly admitted Python/UV binding.
+Standalone application construction uses the shared managed-only Python 3.11
+constructor with inherited Python/project selectors and UV configuration
+isolated for that operation. The early helper remains independently versioned.
+The caller environment is restored before dependency installation, whose
+canonical seasoning and caller-relative feed/configuration policy is unchanged.
+Legacy removal also requires that exact managed helper already prepared.
+Both native adapters inspect it without acquiring prerequisites or searching
+ambient Python or launcher registrations, and refuse a selected executable,
+prefix, base prefix or base executable within the removal root. Missing
+preparation leaves runtime and durable state intact. This selection change
+does not alter application construction, state-removal policy or
+installation-cell admission.
+
 The Windows legacy `install`, `update`, and `provision` actions enter the finite
 native installation driver before staging, then adopt the finite launch broker
 after immutable-slot completion and before runtime selection. Construction

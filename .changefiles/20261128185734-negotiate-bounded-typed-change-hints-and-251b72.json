@@ -1,0 +1,9 @@
+{
+  "comment": "Negotiate bounded typed change hints and resumable hinted pages for external source providers.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}

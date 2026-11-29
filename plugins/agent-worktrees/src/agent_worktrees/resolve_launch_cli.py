@@ -108,10 +108,12 @@ def _build_launch_cmd(
     config: cfg.Config, args: argparse.Namespace, work_dir: str,
     profile: cfg.CopilotProfile | None = None, *, preflight: LaunchPreflight | None = None,
     fallback_copilot_path: str | None = None,
+    resume_session: str | None = None,
 ) -> list[str]:
     return _core_helper("_build_launch_cmd", _build_launch_cmd)(
         config, args, work_dir, profile, preflight=preflight,
         fallback_copilot_path=fallback_copilot_path,
+        resume_session=resume_session,
     )
 
 
@@ -675,6 +677,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         record.worktree_path,
         profile=selection.profile,
         preflight=launch_preflight,
+        resume_session=None if bare_resume else resume_target,
     )
     merged_env = _dispatch_apply_assignment_env(
         _build_env(
