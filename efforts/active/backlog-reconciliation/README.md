@@ -523,13 +523,13 @@ the non-public approval conversation.
 ## Plan
 
 The [publisher repair and retained boundaries](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
-comparison supports only a conditional COMPLETED disposition for #6632:
-the canonical fix is present in the exact trusted source of a successful
-same-contract publisher job. Reviewed correspondence, the existing final
-metadata-verification unit and acknowledged provider-confirmed closure remain
-separate. #6535/#6639 retain their broader owner conditions; #14975 retains
-the distinct federation-client/coordinator outcome. No issue is closed by
-this proposal, and the pending source frontier remains #4876.
+record verifies #6632 CLOSED / COMPLETED after the reviewed correspondence,
+one final metadata unit, disclosed acknowledgment and independent
+whole-preservation audit. #6535/#6639 retain their broader owner conditions;
+#14975 retains the distinct federation-client/coordinator outcome.
+The complete 575-open observation includes two new metadata-only arrivals,
+#14979/#14983, rather than treating one closure as a net queue reduction.
+All source/resource limits and the pending #4876 frontier remain.
 
 The [source-admission and residual-tracker reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
 reuses the complete #6600/#6617 correspondence after current qualification,
