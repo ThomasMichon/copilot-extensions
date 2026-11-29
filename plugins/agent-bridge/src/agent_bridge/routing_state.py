@@ -240,8 +240,8 @@ def set_aside_stale_forward(
 ) -> bool:
     """Move a stale forward's ``active.json`` aside so a local daemon can publish.
 
-    Runs under zdd's routing lock and only when ``active`` still equals the
-    record the caller assessed and the table is still older than ``grace``
+    Runs under zdd's routing lock and only when ``active`` is still a forward,
+    still equals the record the caller assessed, and the table is still older than ``grace``
     (a relaunched venue may have just rewritten it, possibly with identical
     contents, so the freshness check is repeated under the lock). The forward is never demoted to ``previous``: it has no daemon
     identity, so predecessor retirement must not treat it as a local daemon.
@@ -257,7 +257,12 @@ def set_aside_stale_forward(
     try:
         with routing.routing_lock(config_dir, deadline=time.monotonic() + lock_timeout):
             table = routing.read_table(config_dir, strict=True)
-            if not isinstance(table, dict) or table.get("active") != expected_active:
+            if not isinstance(table, dict):
+                return False
+            active = table.get("active")
+            if not isinstance(active, dict) or not active_route_is_forward(active):
+                return False
+            if active != expected_active:
                 return False
             if (now or time.time)() - path.stat().st_mtime < grace:
                 return False

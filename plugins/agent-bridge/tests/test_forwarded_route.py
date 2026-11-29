@@ -547,6 +547,26 @@ def test_set_aside_keeps_a_forward_renewed_with_identical_contents(tmp_path: Pat
     assert (tmp_path / "active.json").exists()
 
 
+def test_set_aside_never_moves_a_native_daemon_route(tmp_path: Path) -> None:
+    """A forward replaced by a native daemon row is not reclaimed, even if it matches."""
+    from agent_bridge import routing_state
+    from zdd import routing
+
+    routing_state.publish_daemon_route_unless_forwarded(
+        tmp_path, bind="127.0.0.1", port=39881, pid=os.getpid(), version="0.4.4",
+    )
+    table = routing.read_table(tmp_path)
+    assert isinstance(table, dict)
+    native = table["active"]
+    assert isinstance(native, dict) and not routing_state.active_route_is_forward(native)
+    path = tmp_path / "active.json"
+    old = path.stat().st_mtime - 3600
+    os.utime(path, (old, old))
+    assert not routing_state.set_aside_stale_forward(tmp_path, native)
+    assert path.exists()
+    assert not (tmp_path / "active.json.stale-forward").exists()
+
+
 def test_route_publication_always_refuses_a_forward(tmp_path: Path) -> None:
     """Publication never demotes a forward: a stale one is set aside first."""
     from agent_bridge import routing_state
