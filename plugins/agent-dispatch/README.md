@@ -1229,7 +1229,16 @@ credential. Keep it out of process arguments; set it directly, or resolve it
 `AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND` for `--shared`) -- a fetch
 command (e.g. a credential/vault CLI) so the secret need not persist in the
 environment, mirroring `AGENT_DISPATCH_SHARED_TOKEN_COMMAND`'s pattern for the
-ordinary shared bearer. A
+ordinary shared bearer. The coordinator never fetches the control token at
+startup: a configured command only marks control authority as *configured*
+(enabling pool publication, periodic relevance and the advertised
+capabilities), and the secret is resolved on first use by a single
+background fetch -- no request ever waits on it. A successful fetch is
+cached; a failed fetch is never cached and is retried after a bounded backoff
+(5s doubling to 60s), so a vault that is briefly unavailable when the service
+starts never crashes or degrades it -- control-authorized requests return a
+retryable `503` ("control authority temporarily unavailable") until the fetch
+succeeds, then recover without a restart. A
 tokenless local coordinator still refuses to manage scopes until a control
 token is explicitly configured. Each successful new transition mints a
 high-entropy `producer_capability`, stores only its SHA-256 hash, and returns

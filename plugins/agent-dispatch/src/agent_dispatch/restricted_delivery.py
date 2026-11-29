@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import sqlite3
+from typing import TYPE_CHECKING, Any
+
 import json
 from dataclasses import asdict
 
 from fastapi import Depends, HTTPException
 
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .queue_records import SpawnReservation, SpawnState, Status, TaskError
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
+    from .events import EventBus
+    from .queue import TaskQueue
+    from .queue_common import Task
 
 DRIVER = "restricted-bridge"
 _BASE = {"kind", "worker_id", "task_generation", "coordinator_epoch", "configuration", "charter"}
 _OPTIONAL = {"binding_id", "agent", "session_id", "native_session_id", "send_attempted", "delivered"}
 
 
-def validate_receipt(info: dict) -> None:
+def validate_receipt(info: dict[str, Any]) -> None:
     if (
         not isinstance(info, dict) or not _BASE <= info.keys()
         or info.keys() - _BASE - _OPTIONAL or info["kind"] != DRIVER
@@ -45,7 +55,7 @@ def validate_receipt(info: dict) -> None:
         raise TaskError("restricted delivery stages are out of order")
 
 
-def record(queue, key: str, info: dict) -> SpawnReservation:
+def record(queue: TaskQueue, key: str, info: dict[str, Any]) -> SpawnReservation:
     validate_receipt(info)
     with queue._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -98,7 +108,7 @@ def record(queue, key: str, info: dict) -> SpawnReservation:
     return SpawnReservation._from_row(result)
 
 
-def validate_start(row, task, native_id: str | None) -> None:
+def validate_start(row: sqlite3.Row, task: Task, native_id: str | None) -> None:
     if not row["agent_info"]:
         raise TaskError("restricted start requires its retained delivery receipt")
     info = json.loads(row["agent_info"])
@@ -115,7 +125,7 @@ def validate_start(row, task, native_id: str | None) -> None:
         raise TaskError("restricted start owner or delivery incarnation changed")
 
 
-def wake_identity(reservation: SpawnReservation, task) -> tuple[str, str]:
+def wake_identity(reservation: SpawnReservation, task: Task) -> tuple[str, str]:
     """Keep restricted receipts distinct from ordinary worktree creation facts."""
     info = reservation.agent_info
     if not isinstance(info, dict):
@@ -133,7 +143,8 @@ def wake_identity(reservation: SpawnReservation, task) -> tuple[str, str]:
     return info["session_id"], info["native_session_id"]
 
 
-def register_routes(app, queue, bus, control_token: str | None, *, authenticated_ingress: bool) -> None:
+def register_routes(
+    app: FastAPI, queue: TaskQueue, bus: EventBus, control_token: ControlTokenLike, *, authenticated_ingress: bool) -> None:
     auth = _make_control_auth(
         control_token, lambda kind, detail: bus.publish({"type": kind, **detail}),
         operation="restricted_delivery", code_prefix="restricted_delivery",
@@ -143,7 +154,7 @@ def register_routes(app, queue, bus, control_token: str | None, *, authenticated
     )
 
     @app.post("/spawn-reservations/{key}/restricted-delivery", dependencies=[Depends(auth)])
-    def receipt(key: str, body: dict) -> dict:
+    def receipt(key: str, body: dict[str, Any]) -> dict[str, Any]:
         if not authenticated_ingress:
             raise HTTPException(503, detail="restricted delivery requires authenticated coordinator ingress")
         try:

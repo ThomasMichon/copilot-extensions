@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_task_views import _event_task_dict
 from .queue import TaskQueue
 from .queue_records import TaskError
@@ -62,7 +62,7 @@ def publish_task_transition(queue: TaskQueue, bus: Any, outcome: CompletionOutco
 
 
 def register_relevance_routes(
-    app: FastAPI, queue: TaskQueue, *, control_token: str | None,
+    app: FastAPI, queue: TaskQueue, *, control_token: ControlTokenLike,
     sources: RegistrarSources | None = None,
 ) -> None:
     source = RelevanceSource(sources)
