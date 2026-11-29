@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
 BASH = str(GIT_BASH) if GIT_BASH.is_file() else shutil.which("bash")
 PWSH = shutil.which("pwsh")
-MANAGED_UNINSTALL = {"agent-machines", "agent-containers"}
+MANAGED_UNINSTALL = {"agent-machines", "agent-containers", "agent-logger"}
 SITES = (
     ("agent-bridge", "install.sh", "_bridge_uninstall_tool"),
     ("agent-bridge", "uninstall-runtime.sh", "_finite_runtime_uninstall"),
@@ -128,6 +128,13 @@ def _payload(tmp_path: Path, plugin: str, root: Path) -> tuple[Path, Path, dict[
             ):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
+            if plugin == "agent-logger":
+                changes = owner["materialize_ref_into"](
+                    source_consumer_dir=REPO / "plugins" / plugin,
+                    dest_consumer_dir=payload, canonical_root=REPO,
+                    dest_root=tmp_path,
+                )
+                assert changes and not any(line.startswith("SKIP") for line in changes), changes
             fixture = runpy.run_path(str(
                 REPO / "plugins/agent-machines/tests/managed_command_fixture.py",
             ))
@@ -232,6 +239,8 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
         utilities: tuple[str, ...] = ("dirname", "bash")
         if plugin in MANAGED_UNINSTALL:
             utilities += ("wc", "cat", "mktemp", "mkfifo", "sleep", "rm", "rmdir", "mkdir")
+        if plugin == "agent-logger":
+            utilities += ("grep",)
         for name in utilities:
             executable = shutil.which(name)
             assert executable is not None, f"Required native fixture utility missing: {name}"
@@ -256,6 +265,8 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
     )
     source = REPO / "plugins" / plugin / "scripts" / filename
     bootstrap = ""
+    if plugin == "agent-logger":
+        bootstrap = '. "$SCRIPT_DIR/installer-bootstrap.sh"'
     if plugin == "agent-index":
         if availability == "none":
             bootstrap = "_bootstrap_python() { return 1; }"

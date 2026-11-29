@@ -66,6 +66,11 @@ def test_logger_prepared_uninstall_preserves_state_without_ambient_python(
         systemctl = tools / "systemctl"
         systemctl.write_text("#!/bin/sh\nexit 1\n")
         systemctl.chmod(0o700)
+        if not (tools / "flock").exists():
+            # This private fixture has no contender; retain the exact lock-call seam.
+            lock = tools / "flock"
+            lock.write_text('#!/bin/sh\n[ "$#" = 2 ] && [ "$1" = -n ] && [ "$2" = 8 ]\n')
+            lock.chmod(0o700)
         command = [
             host, str(payload / "scripts/install.sh"), "uninstall", "--install-dir", str(root),
             *(["--dry-run"] if mode == "preview" else []),
@@ -90,7 +95,9 @@ def test_logger_prepared_uninstall_preserves_state_without_ambient_python(
         selected_store = support._internal_store(root, bootstrap, store)
     log = tmp_path / "uv-calls"
     marker = tmp_path / "ambient-ran"
-    environment = support._environment(root.parent, [tools])
+    environment = support._environment(
+        root.parent, [tools, Path(host).parent] if os.name == "nt" else [tools],
+    )
     environment.update(
         UV_PYTHON_INSTALL_DIR=str(selected_store), UV_CACHE_DIR=str(tmp_path / "uv-cache"),
         UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
@@ -104,8 +111,12 @@ def test_logger_prepared_uninstall_preserves_state_without_ambient_python(
         str(path.relative_to(root)): None if path.is_dir() else path.read_bytes()
         for path in root.rglob("*")
     }
+    removal_supported = sys.platform != "darwin"
+    removing = mode in ("remove", "remove-versioned")
+    unsupported = removing and not removal_supported
+    success = mode == "preview" or (removing and removal_supported)
     samples = []
-    for _ in range(2 if mode in ("remove", "remove-versioned") else 1):
+    for _ in range(2 if removing and removal_supported else 1):
         started = time.monotonic()
         result = subprocess.run(
             command, cwd=tmp_path, env=environment, capture_output=True, text=True,
@@ -113,10 +124,9 @@ def test_logger_prepared_uninstall_preserves_state_without_ambient_python(
         )
         samples.append(time.monotonic() - started)
         detail = result.stdout + result.stderr
-        success = mode in ("remove", "remove-versioned", "preview")
         assert (result.returncode == 0) == success, detail
         assert not marker.exists(), detail
-        if mode in ("remove", "remove-versioned"):
+        if removing and removal_supported:
             assert not internal.exists(), detail
         else:
             assert before == {
@@ -124,9 +134,14 @@ def test_logger_prepared_uninstall_preserves_state_without_ambient_python(
                 for path in root.rglob("*")
             }, detail
         support._retained(root, durable)
+        if unsupported:
+            assert (
+                "requires supported native process inspection" in detail
+                or "process inventory is unavailable" in detail
+            ), detail
     calls = log.read_text().splitlines() if log.exists() else []
     assert not any("python install" in call or " run " in call for call in calls), calls
-    if success:
+    if success or unsupported:
         assert any("python find" in call and "--managed-python" in call
                    and "--no-python-downloads" in call for call in calls), calls
     if mode == "foreign":
@@ -134,5 +149,5 @@ def test_logger_prepared_uninstall_preserves_state_without_ambient_python(
     record_property("logger_prepared_uninstall", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
-        "uv_calls": calls, "samples_seconds": samples,
+        "uv_calls": calls, "samples_seconds": samples, "removal_supported": removal_supported,
     }, sort_keys=True))
