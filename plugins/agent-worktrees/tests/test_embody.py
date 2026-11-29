@@ -1169,6 +1169,24 @@ class TestCmdEmbody:
         assert selected["resume_session"] == "head-1" and selected["allocate_new"] is False
         assert json.loads(capfd.readouterr().out)["resume_session"] == "head-1"
 
+    @pytest.mark.parametrize("recovery", [False, True])
+    def test_resume_model_intent_reaches_builder_before_late_resume_argument(
+        self, monkeypatch, capfd, tmp_path, recovery,
+    ):
+        self._stub_existing(monkeypatch, tmp_path)
+        seen = []
+
+        def build(*args, **kwargs):
+            seen.append(kwargs["resume_session"])
+            return ["copilot"]
+
+        monkeypatch.setattr(m, "_build_launch_cmd", build)
+        assert m.cmd_embody(_ns(
+            worktree_id="wtR", dry_run=True, recovery=recovery,
+        )) == 0
+        assert seen == ["head-1"]
+        assert "--resume=head-1" in json.loads(capfd.readouterr().out)["cmd"]
+
     def test_changed_profile_bound_head_refuses_before_claiming_startup_text(
         self, monkeypatch, capfd, tmp_path,
     ):

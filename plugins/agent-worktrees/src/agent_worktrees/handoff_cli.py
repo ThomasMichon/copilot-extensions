@@ -378,15 +378,16 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
     if getattr(args, "dry_run", False):
         if acquisition and (error := bridge_acquisition_launch.refusal(args, record, wt_id)):
             return output._json_error(error, exit_code=3)
+        resume_target = (
+            None if already else embody_resume.resume_target(args, record, seed, make_new=make_new)
+        )
         launch_cmd = _build_launch_cmd(
             config,
             args,
             work_dir,
             profile=selection.profile,
             preflight=launch_preflight,
-        )
-        resume_target = (
-            None if already else embody_resume.resume_target(args, record, seed, make_new=make_new)
+            resume_session=resume_target,
         )
         launch_cmd = embody_resume.with_resume(launch_cmd, resume_target)
         output._json_output(
@@ -421,6 +422,7 @@ def _cmd_embody(args: argparse.Namespace, target: dict) -> int:
         work_dir,
         profile=selection.profile,
         preflight=launch_preflight,
+        resume_session=profile_resume,
     )
     env = _apply_assignment_env(
         _build_env(

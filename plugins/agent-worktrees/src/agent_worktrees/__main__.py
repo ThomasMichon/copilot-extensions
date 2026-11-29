@@ -2161,6 +2161,7 @@ def _build_launch_cmd(
     *,
     preflight: LaunchPreflight | None = None,
     fallback_copilot_path: str | None = None,
+    resume_session: str | None = None,
 ) -> list[str]:
     """Build the launch command from config or fallback convention.
 
@@ -2362,9 +2363,9 @@ def _build_launch_cmd(
     # Re-express the persisted model/effort/context-tier preference
     # (agent-machines' copilot.settings is the sole writer of
     # ~/.copilot/settings.json) as explicit CLI flags. Copilot CLI has been
-    # observed to ignore the persisted settings values at startup, so every
-    # worktree create/resume launch must carry the facility's current
-    # preference explicitly rather than rely on the settings file alone.
+    # observed to ignore persisted settings at startup. Existing conversations
+    # must instead retain their own selection. Some callers append --resume
+    # after this builder, so carry that intent separately too.
     # Never overrides a flag already present ANYWHERE in the command so far
     # (a configured `launch` template may already embed one, not just
     # `copilot_args`/profile args). Skipped for ACP sessions: Copilot ignores
@@ -2372,7 +2373,10 @@ def _build_launch_cmd(
     # model/effort through its own configuration path there instead (context
     # tier is not yet carried through ACP -- a separate, tracked gap).
     if not is_acp:
-        generated.extend(resolve_launch_pref_flags(native_options))
+        resuming = bool(resume_session) or any(
+            flag in native_options for flag in ("--resume", "-r", "--continue")
+        )
+        generated.extend(resolve_launch_pref_flags(native_options, resuming=resuming))
         cmd = bind_execution_directory(cmd, work_dir, LaunchPreflightError,
             passthrough_start=passthrough_start, native_suffix=generated)
     else:

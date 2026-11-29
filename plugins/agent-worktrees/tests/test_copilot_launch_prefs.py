@@ -121,3 +121,14 @@ def test_only_overridden_keys_are_skipped_others_still_injected(tmp_path, monkey
     assert prefs.resolve_launch_pref_flags(["--model", "gpt-5.4"]) == [
         "--reasoning-effort", "medium",
     ]
+
+
+def test_resume_leaves_model_and_effort_to_the_conversation(tmp_path, monkeypatch):
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags([], resuming=True) == ["--context", "long_context"]
+    assert prefs.resolve_launch_pref_flags(
+        ["--model=fusion", "--auto-tier=intelligence", "--context=default"], resuming=True,
+    ) == []

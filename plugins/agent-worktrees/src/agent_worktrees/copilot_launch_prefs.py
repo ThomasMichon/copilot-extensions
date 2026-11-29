@@ -10,8 +10,9 @@ behalf. ``agent-machines`` remains the single source of truth for the
 preference on a managed machine (it is typically the sole writer of that
 settings file, see its ``copilot.settings`` resource); this module only
 re-expresses whatever is already persisted as the matching CLI flag, so
-every worktree create/resume launch carries the intended model even when
-the persisted setting alone would be ignored.
+new conversations carry the intended model even when the persisted setting
+alone would be ignored. Resumed conversations keep Copilot's own saved model
+selection, including Fusion routing/tier or named-model reasoning effort.
 
 Deliberately reads the plain settings file rather than depending on
 ``agent-machines`` itself: that keeps this launch-time translation correct
@@ -92,7 +93,7 @@ def _flag_already_present(passthrough: list[str], flag: str) -> bool:
     return False
 
 
-def resolve_launch_pref_flags(passthrough: list[str]) -> list[str]:
+def resolve_launch_pref_flags(passthrough: list[str], *, resuming: bool = False) -> list[str]:
     """Return the CLI flags needed to carry the persisted model/effort/
     context preference through to this launch.
 
@@ -102,10 +103,16 @@ def resolve_launch_pref_flags(passthrough: list[str]) -> list[str]:
     ``--reasoning-effort``/``--context`` already present anywhere in it
     always wins over the ambient settings.json default, so this never
     duplicates or overrides one of those, however it was supplied.
+
+    On Resume, do not turn ambient model or reasoning defaults into explicit
+    overrides of the conversation. Context remains an independent launch
+    preference. Explicit caller options remain untouched.
     """
     settings = _user_copilot_settings()
     flags: list[str] = []
     for key, flag in _LAUNCH_PREF_FLAGS.items():
+        if resuming and key in {"model", "effortLevel"}:
+            continue
         value = settings.get(key)
         if not isinstance(value, str):
             continue

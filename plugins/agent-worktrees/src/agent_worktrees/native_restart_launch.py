@@ -217,6 +217,7 @@ def cmd_embody(args: argparse.Namespace) -> int:
                 raise ValueError(preflight.error)
             command = cli._build_launch_cmd(
                 config, args, expected["worktree_path"], profile=None, preflight=preflight,
+                resume_session=expected["native_session_id"],
             )
             command = embody_resume.with_seed(
                 embody_resume.with_resume(command, expected["native_session_id"]), _seed(request),

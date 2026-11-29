@@ -859,6 +859,13 @@ and [CLI Reference](docs/cli-reference.md#session-lifecycle).
 
 ## Balanced Profile Assignment
 
+Native conversation Resume, including recovery and restart Resume, leaves
+model selection to Copilot's saved conversation. Worktrees does not convert
+machine-wide `model` or `effortLevel` defaults into CLI overrides on that path.
+This preserves Fusion's routing/tier separately from named-model reasoning
+effort. Explicit launch arguments still win. New conversations retain default
+injection, and context, permissions and other launch preferences are unchanged.
+
 Agent-worktrees can optionally assign eligible new interactive session
 generations from a user-owned pool of existing `copilot_profiles` using a
 balanced shuffled bag. The feature is off by default. Once the policy is valid,
