@@ -365,6 +365,19 @@ _bootstrap_python() {
     printf '%s\n' "$PULL_REQUESTS_BOOTSTRAP_PYTHON"
 }
 
+_create_application_venv() (
+    local support
+    support="$(_pull_requests_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.11
+    ' pull-requests-application-construction "$support" "$UV_CMD" "$VENV_DIR"
+)
+
 _source_runtime_identity() {
     local py
     py="$(_bootstrap_python)" || return 1
@@ -704,7 +717,7 @@ if [[ "$VERSIONED_RUNTIME" == 1 ]]; then
 fi
 
 if [[ "$SLOT_ALREADY_COMPLETE" -eq 0 && ( "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" || ! -f "$VENV_DIR/pyvenv.cfg" ) ]]; then
-    if ! new_signed_venv "$UV_CMD" "$VENV_DIR" "3.11"; then
+    if ! _create_application_venv; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1
     fi
