@@ -7,6 +7,79 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [materializer and JSON-freeze comparison](journal/2026/11.27-materializer-and-json-freeze.md)
+adds two whole current reports and both discussions. Exact original/follow-up
+source and normal promoted composition correspondence support only a conditional
+#14310 completion, with final verification and acknowledged preservation gates
+still separate. #14423 retains its distinct unidentified JSON parser/input and
+correction gap. Two outcome/gap pairs change; at the retained 571-identity
+observation there are 364 pending, 155 current-retained and one candidate.
+No fresh census, tracker effect, product/native execution or ownership transfer
+follows.
+
+After reviewed #14924, the separate final metadata unit, disclosed
+acknowledgment and independent proper-reason/whole-preservation audits,
+#14310 is CLOSED / COMPLETED with its original, both discussions and report
+label/custody unchanged. #14423 remains OPEN. Two equal complete six-page
+observations and equal complete fifteen-member rosters at
+**2026-11-27 19:56:41 America/Los_Angeles** measure **570 whole OPEN:
+274 original-cohort and 296 inflow**. Exactly #14310 departs, with no arrival
+or unrelated departure. The actual current intersection is 364 pending,
+155 current-retained, 33 retained-prior, six retained-new, six spent-open,
+five excluded and one coordination record; no conditional candidate remains
+from this slice. All historical fields, other nodes and source/resource
+boundaries remain unchanged. Global census checks do not renew the spent
+final verification.
+
+The [earlier-verifier input comparison](journal/2026/11.27-earlier-verifier-inputs.md)
+adds three whole current originals and all six discussions. #10651 retains
+its human keep-open condition and four independent failed inputs. Only the
+two generated #11691/#11756 tokens are conditional administrative candidates,
+after additive receiving of all three cases as OPEN in #12078 while preserving
+its six existing cases and discussions. Four outcome/gap pairs change; at the
+retained 573-identity observation there are 366 pending, 154 current-retained
+and two candidates. No fresh census, technical completion, tracker effect,
+workflow retry or ownership transfer follows.
+
+After reviewed #14920, whole actual nine-case #12078 receiving and separate
+eligibility, acknowledgment, routing and whole-preservation audits, both
+candidate report tokens are CLOSED / NOT_PLANNED. All nine technical cases
+and the unchanged human keeper #10651 remain OPEN. Two equal complete
+six-page observations and equal complete fifteen-member rosters at
+**2026-11-27 19:15:25 America/Los_Angeles** measure **571 whole OPEN:
+274 original-cohort and 297 inflow**. Exactly the two tokens depart, with no
+arrival or unrelated departure. The actual current intersection is 366 pending,
+154 current-retained, 33 retained-prior, six retained-new, six spent-open,
+five excluded and one coordination record; no conditional candidate remains
+from this slice. All historical fields, other nodes and source/resource
+boundaries remain unchanged.
+
+The [promotion-verifier recurrence comparison](journal/2026/11.27-promotion-verifier-recurrences.md)
+adds six complete current originals and all six discussions. #12078 retains
+its human keep-open condition and unresolved initialization cause, with five
+later occurrences proposed as individually OPEN receiving cases. #12952
+retains its three distinct skipped-qualification refusals. Only the four
+redundant generated tokens #13170/#13405/#13660/#13764 are conditional
+administrative candidates, after reviewed complete receiving and separate
+eligibility, routing and whole-preservation audits. At the retained
+577-identity observation this changes six pending outcome/gap pairs to two
+current-retained and four candidates: 369 pending, 153 current-retained,
+four candidates. No new census, technical completion, tracker effect,
+workflow retry or custody transfer is claimed.
+
+After reviewed #14918, complete actual #12078 receiving and each independent
+eligibility, acknowledgment, routing and whole-preservation audit, the four
+candidate report tokens are CLOSED / NOT_PLANNED. All six technical rows and
+the three separate #12952 cases remain OPEN. Two equal complete six-page
+observations and equal complete fifteen-member rosters at
+**2026-11-27 18:46:37 America/Los_Angeles** measure **573 whole OPEN:
+274 original-cohort and 299 inflow**. Exactly those four tokens depart, with
+no arrival or unrelated departure. The actual current intersection is
+369 pending, 153 current-retained, 33 retained-prior, six retained-new,
+six spent-open, five excluded and one coordination record; no conditional
+candidate remains from this slice. The frozen frame, historical outcomes,
+all other nodes and source/resource boundaries remain unchanged.
+
 ## Counting snapshot and current metadata
 
 The complete 2026-11-26 16:37:05 America/Los_Angeles counting snapshot

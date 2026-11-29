@@ -522,6 +522,229 @@ the non-public approval conversation.
 
 ## Plan
 
+The [umbrella-contract and finite-credit comparison](journal/2026/11.27-umbrella-contracts-and-finite-credits.md)
+reads seven complete current originals and all sixty-five discussions.
+The design-only, cancellation, hook and local-only-sync slices receive
+their actual bounded credit without completing expanded authority, messaging,
+operation-model, reliability, reaping, project-context or row-display contracts.
+Seven coverage outcome/gap pairs become current retentions; the matching
+structured pending pointer advances to #4183 with its original creation time.
+All ownership, conditional demand, historical fields and parent gates remain;
+no tracker write, completion unit, census or operational action is proposed.
+
+The [privacy and custody-keeper comparison](journal/2026/11.27-privacy-and-custody-keepers.md)
+reads nine complete current originals and all thirty-three discussions.
+All six specifically reported privacy surfaces have zero report-derived
+matching lines at the inspected Dev snapshot; this is not the requested
+configured whole-tree validation or historical erasure. The other eight
+requests retain their distinct acceptance, partial-delivery credit and owners.
+Nine coverage outcome/gap pairs become current retentions without tracker
+writes, final-completion units or a fresh census. The prose and structured
+pending pointer advance to #3761 with its original creation time. Two bot-edit
+origins remain unqualified and their issue
+titles and originals remain unread.
+
+The four-file comparison merged in #14946 after the dependent structured
+pointer was corrected, current-head Copilot approval and actual required CI.
+Independent provider/source checks retain every authored blob, all eleven
+sources and #7556 OPEN, and all sixteen primary clauses. The existing agenda
+parent continues; no tracker mutation, census or resource handback occurred.
+
+The [qualified promotion-report triage](journal/2026/11.27-qualified-promotion-report-triage.md)
+admits three repository-owned reports only after their actual workflow,
+reporter source and successful filing-step origins are qualified. All three
+whole originals and four human discussions retain distinct unresolved input,
+artifact-fetch and bootstrap questions. Two other reports remain unread
+pending their extra bot-edit origins. After review, two nonclosing notes will
+clarify the previously untriaged ref and bootstrap reports; no closure, retry
+or final-completion unit is proposed. The human pending pointer remains #3444.
+
+The four-file comparison merged in #14941 after genuine current-head approval
+and actual required CI. Provider/source checks preserve every authored blob
+and all OPEN sources. The two reviewed nonclosing notes were posted once and
+independently verified with exact originals preserved. All sixteen primary
+clauses and the existing agenda parent remain open; no census followed.
+
+The [startup, release and lease-refusal comparison](journal/2026/11.27-startup-release-lease-retentions.md)
+reads three complete current originals and all seventy-five discussions.
+The standalone planner repair and bounded release milestones receive actual
+credit without completing full-roster startup, the release programme or cold
+unbound-store refusal qualification. Three coverage outcome/gap pairs become
+specific current retentions without issue writes or completion units.
+The pending pointer advances to #3444; all primary gates and counts remain.
+
+The four-file comparison merged in #14939 after genuine current-head approval
+and actual required CI. Independent provider/source checks retain every
+authored blob, all three OPEN issues and all sixteen primary clauses. The
+existing agenda parent continues without a census or resource handback.
+
+The [phase, monitor, hosted and skill-review comparison](journal/2026/11.27-phase-monitor-hosted-skill-retentions.md)
+reads four complete current originals and all twenty-one discussions.
+Phase 10 keeps its parked-root and transactional-application boundaries;
+monitor publication keeps complete event/reader acceptance; the hosted
+lifecycle remains a final-OPEN keeper; and skill review retains its actual
+assigned loader/rubric contract. Four coverage outcome/gap pairs become
+specific current retentions without issue writes or completion units.
+The pending pointer advances to #3303; all primary gates and counts remain.
+
+The four-file comparison merged in #14936 after genuine current-head approval
+and actual required CI. Independent provider/source checks retain every
+authored blob, all four OPEN issues and all sixteen primary clauses. The
+existing agenda parent continues without a census or resource handback.
+
+The [uninstall, performance and activation comparison](journal/2026/11.27-uninstall-performance-activation-retentions.md)
+reads five complete current originals and all nineteen discussions.
+Installer-readiness classification does not deliver symmetric reference-safe
+teardown. Supervisor CPU/event latency, caller-owned interactive SSH, the
+original foreground-contention confirmation and shared activation conventions
+retain distinct acceptance. Five coverage outcome/gap pairs become specific
+current retentions; all five issues remain OPEN without redundant comments,
+dispositions or final-completion verification units. The pending pointer
+advances to #2423; historical counts and all primary gates remain.
+
+The four-file comparison merged in #14934 after genuine current-head approval
+and actual required CI. Independent provider/source checks retain every
+authored blob, all five OPEN issues and all sixteen primary clauses. The
+existing agenda parent continues without a census or resource handback.
+
+The [privacy, reviewer, proxy and Index comparison](journal/2026/11.27-privacy-reviewer-proxy-index-retentions.md)
+reads four complete current originals and all twelve discussions. Current
+identifier aggregation and editable-install cleanup do not establish the
+requested repository-text scanner. Reviewer registration composition and
+relocated discovery code do not establish declaration-only adoption. The
+proxy contributor's excluded scope and Index's mode-qualified assigned
+acceptance remain independent. Four coverage outcome/gap pairs become
+specific current retentions; all four issues remain OPEN without redundant
+comments, dispositions or final-completion verification units. The pending
+pointer advances to #1886; counting history and all primary gates remain.
+
+The four-file comparison merged in #14932 after genuine current-head approval
+and actual required CI. Independent provider/source checks retain the four
+authored blobs, all four OPEN issues and all sixteen primary clauses. The
+existing agenda parent continues without a new census or resource handback.
+
+The [Vault lifecycle and oldest retained contracts comparison](journal/2026/11.27-vault-and-oldest-retained-contracts.md)
+reads five complete current originals and all twenty-two discussions.
+Current POSIX Vault lifecycle verbs still require systemd, and current Vault
+generation startup still opens TCP alongside native IPC. Trigger ownership,
+the Draft Bridge compatibility foundation and proposed resume-generation
+recovery retain distinct unfinished acceptance. Five coverage outcome/gap
+pairs become specific current retentions; all five issues remain OPEN without
+redundant comments, dispositions or final-completion verification units.
+The existing 570 observation is historical, not a refreshed census.
+
+The four-file comparison merged in #14930 after genuine current-head approval
+and actual required CI. Provider/source readback preserves the four authored
+blobs and all five OPEN issues. Parent return retains all sixteen primary
+gates and the existing agenda continuation; no fresh census followed.
+
+The [Bridge, comment and IPC comparison](journal/2026/11.27-bridge-comment-and-ipc-retentions.md)
+reads four complete current originals and all five discussions. #9357 retains
+disabled-task and cooperative-maintenance lifecycle acceptance; #12770's
+merged runtime-only provider is a source lead, not established whole native/
+release acceptance or proof of #9357. Current source still contradicts
+#6815's prose-only/identity-deduplicated comments and #1803's large-response
+async client framing. Positive failed-write, server-budget and no-replay
+behavior is credited without claiming the missing outcomes. Four coverage
+outcome/gap pairs become specific current retentions; all four issues remain
+OPEN with no tracker mutation or final-completion unit. The last independently
+verified 570 observation is retained, not refreshed. All parent gates remain.
+
+The four-file comparison merged in #14928 after genuine current-head approval
+and actual required CI. Independent provider/source checks preserve all four
+authored blobs and all four OPEN issues. Parent return retains all sixteen
+primary gates; no issue disposition or fresh census followed.
+
+The [materializer and JSON-freeze comparison](journal/2026/11.27-materializer-and-json-freeze.md)
+qualifies and reads two complete reports and both discussions.
+#14310 is a conditional completion candidate only after matching the original
+multi-package notice defect and retained contained-sibling follow-up to
+#14339/#14349, exact corrected source/candidate/Main correspondence and an
+actual successful normal composition/publication witness in #14366.
+Separate final metadata verification and acknowledged provider/preservation
+audits remain gates. #14423 retains its distinct unidentified JSON parser/input
+and delivering-correction gap. Only two outcome/gap pairs change; the retained
+571-identity observation has 364 pending, 155 current-retained and one candidate.
+No fresh census, tracker effect, product/native execution or custody transfer
+follows from this proposal.
+
+After reviewed #14924 and the recorded final issue/complete-roster/primary-PR
+metadata verification unit, the disclosed acknowledgment, independent
+proper-reason provider readback and whole-preservation audit verify #14310
+CLOSED / COMPLETED. Its original, both discussions and report label/custody
+remain unchanged; the distinct #14423 JSON gap remains OPEN. Two equal
+complete six-page observations and equal complete fifteen-member rosters at
+2026-11-27 19:56:41 America/Los_Angeles measure **570 whole OPEN:
+274 original-cohort and 296 inflow**. Exactly #14310 departs from 571,
+with no arrival or unrelated departure. There are 364 pending,
+155 current-retained and no conditional candidate from this slice. All parent
+Plan and global Validation gates remain OPEN.
+
+The five-file factual outcome merged in #14925 after genuine current-head
+approval and all actual required CI. Exact source reconciliation and parent
+return preserve that completion, the distinct JSON keeper, the spent final
+verification and every remaining campaign gate.
+
+The [earlier-verifier input comparison](journal/2026/11.27-earlier-verifier-inputs.md)
+qualifies and reads three whole originals and all six discussions.
+#10651 retains its explicit human keep-open condition and four distinct
+failed inputs; a later different-source release is not same-SHA transient
+proof or cause resolution. Two generated tokens may conditionally retire
+only after reviewed additive receiving of their three separate OPEN cases
+in #12078, unchanged incumbent six-case receiving and discussions, and
+independent eligibility/routing/preservation audits. Only four outcome/gap
+pairs change; the retained 573-identity observation has 366 pending,
+154 current-retained and two candidates. No fresh census, tracker effect,
+implementation, workflow retry or custody transfer follows from this proposal.
+
+After reviewed #14920, whole actual nine-case #12078 receiving and separate
+eligibility, disclosed acknowledgment, exact-signature routing, proper-reason
+and whole-preservation audits verify #11691/#11756 CLOSED / NOT_PLANNED.
+All nine verifier cases remain individually OPEN; #10651 remains wholly
+unchanged with its four distinct failed inputs and human keep-open condition,
+and #12952 remains separate. Two equal complete six-page observations and
+equal complete fifteen-member rosters at 2026-11-27 19:15:25
+America/Los_Angeles measure **571 whole OPEN: 274 original-cohort and
+297 inflow**. Exactly those two tokens depart from 573, with no arrival or
+unrelated departure. There are 366 pending, 154 current-retained and no
+conditional candidate from this slice. All parent Plan and global Validation
+gates remain OPEN.
+
+The five-file factual outcome merged in #14921 after genuine current-head
+approval and all actual required CI. Exact source reconciliation and parent
+return preserve those two dispositions, all nine receiver cases, the
+unchanged four-input human keeper and every remaining campaign gate.
+
+The [promotion-verifier recurrence comparison](journal/2026/11.27-promotion-verifier-recurrences.md)
+qualifies and reads six complete originals and all six discussions.
+OPEN #12078 retains its explicit human keep-open condition and unresolved
+initialization cause; bounded recovery is not completion. Four later generated
+report tokens may conditionally retire only after reviewed additive receiving
+of all five later occurrences as individually OPEN cases, actual whole
+readback and separate routing/preservation audits. #12952's three skipped
+Manager qualification failures remain separate and OPEN. Only six coverage
+outcome/gap pairs change; the retained 577-identity observation has 369 pending,
+153 current-retained and four candidates. No fresh census, tracker effect,
+implementation, workflow retry or custody transfer follows from this proposal.
+
+After reviewed #14918 and whole actual #12078 receiving, four separate
+eligibility, disclosed acknowledgment, exact-signature routing, proper-reason
+and whole-preservation audits verify #13170/#13405/#13660/#13764
+CLOSED / NOT_PLANNED. All six verifier cases remain individually OPEN in
+#12078 with its unchanged human keep-open discussions; #12952's three
+qualification refusals remain separate and OPEN. Two equal complete six-page
+observations and equal complete fifteen-member rosters at
+2026-11-27 18:46:37 America/Los_Angeles measure **573 whole OPEN:
+274 original-cohort and 299 inflow**. Exactly those four tokens depart from
+577, with no arrival or unrelated departure. There are 369 pending,
+153 current-retained and no conditional candidates from this slice.
+All parent Plan and global Validation gates remain OPEN.
+
+The five-file factual outcome merged in #14919 after genuine current-head
+approval and all actual required CI. Exact source reconciliation and parent
+return preserve those four dispositions, all six OPEN verifier cases,
+the separate qualification keeper and every remaining campaign gate.
+
 The [canonical-copy input comparison](journal/2026/11.27-canonical-copy-input-cases.md)
 retains complete current #1096/#1266/#1303 and their fifty-five discussions.
 The coexistence effort stays explicitly parked; AHP and portfolio acceptance
@@ -544,6 +767,11 @@ complete fifteen-member rosters at 2026-11-27 18:00:28 America/Los_Angeles
 measure **577 whole OPEN: 274 original-cohort and 303 inflow**, with exactly
 those five departures, no arrival and no unrelated departure. All parent
 Plan and global Validation gates remain OPEN.
+
+The five-file factual outcome merged in #14916 after genuine current-head
+approval and all actual required CI. Exact source reconciliation and parent
+return preserve those five dispositions, six OPEN technical cases and all
+remaining campaign gates.
 
 The [older-umbrella and first-use-doctor comparison](journal/2026/11.27-old-umbrellas-and-first-use-doctor.md)
 retains four complete current requests and all twenty-eight discussions.
