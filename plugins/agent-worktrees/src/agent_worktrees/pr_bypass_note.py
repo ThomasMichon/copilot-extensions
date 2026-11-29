@@ -123,6 +123,15 @@ def bypass_review_state(flow: Any, snap: Any, bypass_note: str | None) -> str:
     return state if state in ("APPROVED", "COMMENTED") else ""
 
 
+def bypass_occupancy(assess: bool, ready: bool, current: str) -> str:
+    """Next step for a bypass-approved PR; unmet CI never reads as consent or merge."""
+    if assess:
+        return "needs-review-assessment"
+    if ready:
+        return "needs-merge"
+    return "needs-ci" if current in ("needs-consent", "needs-merge") else current
+
+
 def apply_bypass_approval(
     payload: dict[str, Any], approval: str | None, review_state: str = "COMMENTED",
 ) -> dict[str, Any]:
@@ -160,9 +169,14 @@ def apply_bypass_approval(
     ):
         merge.update(eligible=True, ready_for_direct_merge=True, clear_to_merge=True,
                      reason=approval)
+    else:
+        merge["reason"] = f"{approval}; waiting for green CI and required gates"
     from .pr_occupancy import occupancy_from_readiness
 
-    payload["merge"] = occupancy_from_readiness(merge)
+    merge = occupancy_from_readiness(merge)
+    merge["occupancy"] = bypass_occupancy(assess, merge["ready_for_direct_merge"],
+                                          str(merge.get("occupancy") or ""))
+    payload["merge"] = merge
     return payload
 
 

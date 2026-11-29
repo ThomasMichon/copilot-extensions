@@ -214,3 +214,12 @@ def test_pr_status_keeps_the_feedback_first_reminder_until_assessed(
     live = {"verdict": verdict, "approved_via_review_bypass": True, "approval_stale": True,
             "review_assessment_required": assess}
     assert pr_state_cli._reminder_state({"has_pr": True}, live) == expected
+
+
+@pytest.mark.parametrize("checks", ["pending", "failure"])
+@pytest.mark.parametrize("consent_action", ["apply", "already"])
+def test_blocked_ci_never_reads_as_consent_or_merge(checks: str, consent_action: str) -> None:
+    payload = _payload(checks, operation="direct", consent_action=consent_action)
+    merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
+    assert merge["occupancy"] == "needs-ci"
+    assert not merge["ready_for_direct_merge"] and "green CI" in merge["reason"]
