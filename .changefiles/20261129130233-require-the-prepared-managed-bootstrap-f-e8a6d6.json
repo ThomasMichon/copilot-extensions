@@ -1,0 +1,9 @@
+{
+  "comment": "Require the prepared managed bootstrap for finite legacy runtime removal without ambient Python discovery.",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    }
+  ]
+}

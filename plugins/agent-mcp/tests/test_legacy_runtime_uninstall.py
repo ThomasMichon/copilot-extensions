@@ -5,7 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -32,6 +32,16 @@ def test_packaged_legacy_uninstall_has_no_canonical_checkout_dependency(tmp_path
     shutil.copytree(SCRIPTS, payload / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
     for name in ("plugin.json", "pyproject.toml"):
         shutil.copyfile(SCRIPTS.parent / name, payload / name)
+    previous = sys.path[:]
+    try:
+        source = SCRIPTS.parents[2]
+        owner = runpy.run_path(str(source / "tools/materialize_installer_engine.py"))
+        for original, target in owner["derived_file_pairs"](
+            source, tmp_path, copied_consumer=(SCRIPTS.parent, payload),
+        ):
+            shutil.copy2(original, target)
+    finally:
+        sys.path[:] = previous
     assert not (tmp_path / "libs" / "installer-engine").exists()
     result = subprocess.run(
         [cast(str, shutil.which("bash")), str(payload / "scripts" / "init.sh"),
@@ -640,7 +650,9 @@ def test_round2_only_verified_installer_parent_is_excluded(
     assert helper._verified_uninstall_parent(root, pid, arguments, image) is (invalid == "none")
 
 
-def test_round2_windows_launcher_only_bootstrap(tmp_path: Path, review_shell: str) -> None:
+def test_round2_windows_launcher_cannot_replace_prepared_bootstrap(
+    tmp_path: Path, review_shell: str,
+) -> None:
     if os.name != "nt":
         pytest.skip("native Windows Python launcher boundary")
     launcher = shutil.which("py")
@@ -655,33 +667,10 @@ def test_round2_windows_launcher_only_bootstrap(tmp_path: Path, review_shell: st
     assert shutil.which("python3", path=env["PATH"]) is None
     absent = tmp_path / "never-installed"
     result = _run(review_shell, absent, env)
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode != 0
+    assert "prepared uv-managed bootstrap Python" in result.stdout + result.stderr
     assert not absent.exists()
     _assert_derived(root, present=True)
-    # Exercise the same resolver with an existing runtime candidate that must
-    # never be selected by uninstall, without executing or modifying that runtime.
-    text = (SCRIPTS / "init.ps1").read_text(encoding="utf-8")
-    match = re.search(r"(?ms)^function Get-FiniteUninstallPython \{.*?^\}", text)
-    assert match is not None
-    candidate = root / "versions" / "1.0.0" / "Scripts" / "python.exe"
-    candidate.parent.mkdir()
-    candidate.write_bytes(b"not an executable")
-    quoted_scripts = str(SCRIPTS).replace("'", "''")
-    quoted_slot = str(candidate.parent.parent).replace("'", "''")
-    command = (
-        "$ErrorActionPreference='Stop'; "
-        f". '{quoted_scripts}\\versioned_runtime_native.ps1'; "
-        f"$VenvDir='{quoted_slot}'; $LinkDir=$VenvDir; "
-        + match.group() + f"; Get-FiniteUninstallPython -InstallRoot '{str(root).replace(chr(39), chr(39) * 2)}'"
-    )
-    resolved = subprocess.run(
-        [review_shell, "-NoProfile", "-NonInteractive", "-Command", command],
-        env=env, capture_output=True, text=True, timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    assert resolved.returncode == 0, resolved.stdout + resolved.stderr
-    assert Path(resolved.stdout.strip()).is_file()
-    assert not Path(resolved.stdout.strip()).is_relative_to(root)
 
 
 @pytest.mark.parametrize("action", ("check", "remove"))

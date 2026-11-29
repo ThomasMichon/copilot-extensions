@@ -875,59 +875,41 @@ function Exit-InstallLock {
 
 function Get-FiniteUninstallPython {
     param([Parameter(Mandatory)][string]$InstallRoot)
-    $probe = @'
-import sys
-assert sys.version_info >= (3, 10)
-from pathlib import Path
-root = Path(sys.argv[1]).absolute()
-assert ".." not in root.parts
-roots = (root, root.resolve())
-paths = (sys.argv[2], sys.executable, sys.prefix, sys.base_prefix,
-         getattr(sys, "_base_executable", sys.executable))
-for value in paths:
-    path = Path(value).absolute()
-    for actual in (path, path.resolve(strict=True)):
-        assert all(not actual.is_relative_to(boundary) for boundary in roots)
-print(Path(sys.executable).resolve(strict=True))
-'@
-    $candidates = @()
-    foreach ($name in @('python3', 'python')) {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | ForEach-Object { $_.Source })
+    $support = Get-McpInstallerSupport
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        . (Join-Path $support 'bootstrap-capture.ps1')
     }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                foreach ($match in [regex]::Matches("$listed", '(?m)([A-Za-z]:[\\/].*python(?:[0-9.]*)?\.exe)"?\s*$')) {
-                    $candidates += $match.Groups[1].Value
-                }
-            }
-        } catch { }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $budget = 30000
+    $capture = {
+        param([string]$FilePath, [string[]]$ArgList, [hashtable]$Environment)
+        $remaining = $budget - $clock.ElapsedMilliseconds
+        if ($remaining -le 1) { throw [TimeoutException]::new('WATCHDOG: uninstall bootstrap deadline.') }
+        $cleanup = [int][Math]::Min(3000, [Math]::Max(1, [Math]::Floor($remaining / 4)))
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            return Invoke-BootstrapOwnedCapture -FilePath $FilePath -ArgList $ArgList `
+                -Environment $Environment -TimeoutMilliseconds ([int]$remaining) -CleanupMilliseconds $cleanup
+        }
+        $diagnostic = ''
+        $output = Invoke-Hidden -FilePath $FilePath -ArgList $ArgList -Environment $Environment `
+            -InputText '' -ErrorOutput ([ref]$diagnostic) `
+            -TimeoutMilliseconds ([int]$remaining) -CleanupMilliseconds $cleanup
+        [pscustomobject]@{ ExitCode = $LASTEXITCODE; Stdout = [string]$output; Stderr = $diagnostic }
     }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        try {
-            $nativeError = ''
-            $selected = Invoke-Hidden -FilePath $candidate -ArgList @(
-                '-I', '-B', '-c', $probe, $InstallRoot, $candidate
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0 -and $selected -and [IO.File]::Exists($selected.Trim())) {
-                return $selected.Trim()
-            }
-        } catch { }
-    }
-    return $null
+    return Resolve-NativeBootstrapPython -Action uninstall -Root $InstallRoot `
+        -BootstrapDirectory $support -InvokeCaptured $capture
 }
 
 $ScriptDir = $PSScriptRoot
 . (Join-Path $ScriptDir 'source-runtime.ps1')
+. (Join-Path $ScriptDir 'installer-bootstrap.ps1')
 $script:McpInstallerSelection = $null
 $UninstallPython = $null
 if ($Action -eq 'uninstall') {
     $UninstallPython = Get-FiniteUninstallPython -InstallRoot $InstallDir
-    if (-not $UninstallPython) { throw 'Uninstall requires an existing Python 3.10+ outside the runtime' }
+    if (-not $UninstallPython) {
+        throw 'Uninstall requires the prepared uv-managed bootstrap Python outside runtime and prefix closure; nothing removed'
+    }
     $nativeError = ''
     $status = Invoke-Hidden -FilePath $UninstallPython -ArgList @(
         '-I', '-B', (Join-Path $ScriptDir 'uninstall_runtime.py'), 'check',
@@ -936,7 +918,6 @@ if ($Action -eq 'uninstall') {
     if ($LASTEXITCODE -ne 0) { throw $nativeError }
     if ($status.Trim() -eq 'absent') { Write-Ok 'Legacy MCP runtime is already absent'; exit 0 }
 } else {
-    . (Join-Path $ScriptDir 'installer-bootstrap.ps1')
     $driverPython = Get-Variable McpBootstrapPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if (-not $WheelProfile -and -not $driverPython) {
         if ($Action -in @('install', 'init', 'provision')) {
