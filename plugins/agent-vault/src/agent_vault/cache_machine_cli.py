@@ -46,6 +46,21 @@ def register_prepare(subparsers: argparse._SubParsersAction[argparse.ArgumentPar
     parser.set_defaults(func=cmd_cache_machine_prepare)
 
 
+def register_verify(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    parser = subparsers.add_parser(
+        "cache-verify",
+        help="Check the persistent cache holds a set of entries (no unlock); exit 2 if any missing",
+    )
+    parser.add_argument("--entry", action="append", metavar="PATH[:FIELD]",
+                        help="An entry to check (repeatable; FIELD defaults to password)")
+    parser.add_argument("--manifest", help="File of 'entry | field' lines to check")
+    parser.add_argument("--machine", help="Machine hint passed to cache-source extensions")
+    parser.add_argument("--json", action="store_true", help="Print JSON")
+    parser.add_argument("--machine-fallback", action="store_true",
+                        help="Verify through the redundant machine copy, without user decryption")
+    parser.set_defaults(func=cmd_cache_verify)
+
+
 def cmd_cache_verify(args: Any) -> int:
     """Verify selected cache entries without exposing values or starting a service."""
     from .cache import get_cache

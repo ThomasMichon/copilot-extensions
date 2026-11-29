@@ -404,7 +404,7 @@ Supported built-in command groups:
 | Service | `ping`, `start`, `stop`, `lock`, `unlock` (`--terminal`/`--here`) |
 | Config | `which`, `vault list`, `vault add`, `vault set-default`, `vault remove` |
 | Git HTTPS credentials | `git-credential get|store|erase` (delegates allowlisted hosts to local Git Credential Manager) |
-| Persistent cache | `cache-populate`, `cache-status`, `cache-clear`, `cache-verify`, `cache-machine-prepare` |
+| Persistent cache | `cache-populate`, `cache-status`, `cache-clear`, `cache-verify`, `cache-inspect`, `cache-machine-prepare` |
 | Envelope KEK | `seal`, `unseal`, `kek-list` |
 | Shared owner key | `identity-key context --json`, `identity-key setup --entry Identity/PR-attribution` |
 
@@ -968,6 +968,10 @@ providers mutate the backend requires explicit cache invalidation/repopulation;
 retained service-cache state across that downgrade is not supported.
 A live read whose service-cache write fails reports additive
 `cache_warning: "service_cache_write_failed"`.
+
+For observation without maintenance, use `cache-inspect` against an existing
+selected service. Its [observation contract](docs/cache-observation.md) documents
+compatibility, metadata, partial results and protected-state guarantees.
 
 Successful unlocks also enqueue bounded service-owned warming of configured
 cache-source targets, without another unlock or a database scan. Existing `ping`
