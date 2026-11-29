@@ -526,8 +526,10 @@ The [registration-authority fixture correspondence](journal/2026/11.28-registrat
 reuses the complete #6708/#6709 studies and matches all three reported failure
 contexts to #6726's fixture-only correction. The actual registration assertions
 and resolver bindings remain in the observed Main and Dev files.
-Both reports become separate conditional candidates, with their own final
-metadata units still unspent. No tracker effect or fresh census is claimed.
+Both reports are CLOSED / COMPLETED after separate passing final metadata
+units, disclosed acknowledgments and independent preservation audits.
+The complete 571-open observation verifies those two departures with no
+arrivals or unrelated departures. Broader native and resource owners remain.
 
 The [unsigned artifact-build correspondence](journal/2026/11.28-unsigned-artifact-build-correspondence.md)
 reuses #6636's complete qualified study and verifies the previously missing
