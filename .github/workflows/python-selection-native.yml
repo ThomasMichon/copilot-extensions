@@ -62,6 +62,8 @@ on:
       - libs/payload-invocation/tests/test_ssh_ready_source.py
       - libs/payload-invocation/tests/test_ssh_metadata_source.py
       - libs/payload-invocation/tests/test_ssh_prepared_uninstall_source.py
+      - libs/payload-invocation/tests/test_ssh_installer_construction.py
+      - libs/payload-invocation/tests/test_ssh_installer_feed.py
       - plugins/agent-ssh/scripts/installer-bootstrap.sh
       - plugins/agent-ssh/scripts/installer-bootstrap.ps1
       - plugins/agent-ssh/scripts/install.sh
@@ -2053,6 +2055,55 @@ jobs:
           and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
           and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'ssh_installer_seed':reports},sort_keys=True))"
+      - name: Qualify SSH managed application construction
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_installer_construction.py --allow-explicit-tiers
+          -k "${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-construction/application
+      - name: Qualify SSH constructor environment restoration
+        if: env.SSH_QUALIFICATION_SHELL == 'pwsh'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_construction.py --allow-explicit-tiers
+          -k "agent-ssh and pwsh"
+          --junit-dir qualification-evidence/ssh-construction/environment
+      - name: Qualify SSH canonical feed discovery
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_logger_installer_feed.py --allow-explicit-tiers
+          -k "agent-ssh and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-construction/feed
+      - name: Require every SSH construction and feed control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-construction').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=38 if os.environ['QUALIFIED_SHELL']=='pwsh' else 36;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[(p.attrib['name'],json.loads(p.attrib['value'])) for root in roots
+          for p in root.iter('property') if p.attrib['name'] in
+          ('ssh_application_construction','ssh_feed_discovery')];
+          assert len(reports)==36 and {r['shell'] for _,r in reports}=={os.environ['QUALIFIED_SHELL']};
+          construction=[r for name,r in reports if name=='ssh_application_construction'];
+          feeds=[r for name,r in reports if name=='ssh_feed_discovery'];
+          assert len(construction)==6 and {(r['materialized'],r['scenario']) for r in construction}==
+          {(m,s) for m in (False,True) for s in ('install','unprepared','reuse')};
+          assert all(r['bootstrap_python']=='3.10.20' and r['application_python']=='3.11.18'
+          for r in construction);
+          assert len(feeds)==30 and {(r['materialized'],r['scenario']) for r in feeds}==
+          {(m,s) for m in (False,True) for s in ('pip-env','caller-default','payload-default',
+          'relative-site','absolute-site','relative-config','absolute-config','explicit-uv',
+          'invalid-config','relative-uv-config','absolute-uv-config','relative-uv-working-dir',
+          'absolute-uv-working-dir','missing-support','reuse-invalid-config')};
+          assert all(r['network']=='disabled' and r['ambient_calls']==0 and
+          len(r['samples_seconds'])==(2 if name=='ssh_application_construction' and
+          r['scenario']=='install' else 1) and all(v>0 for v in r['samples_seconds'])
+          for name,r in reports);
+          print(json.dumps({'ssh_construction':reports},sort_keys=True))"
       - name: Qualify raw SSH prepared removal and preview
         run: >-
           python tools/run-plugin-tests.py payload-invocation
@@ -2225,13 +2276,13 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_logger_installer_construction.py --allow-explicit-tiers
-          -k "${{ env.LOGGER_QUALIFICATION_SHELL }}"
+          -k "agent-logger and ${{ env.LOGGER_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/logger-construction/application
       - name: Qualify Logger canonical feed discovery
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_logger_installer_feed.py --allow-explicit-tiers
-          -k "${{ env.LOGGER_QUALIFICATION_SHELL }}"
+          -k "agent-logger and ${{ env.LOGGER_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/logger-construction/feed
       - name: Require every Logger construction and feed control without skips
         env:

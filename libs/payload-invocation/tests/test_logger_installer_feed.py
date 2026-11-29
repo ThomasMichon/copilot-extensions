@@ -1,4 +1,4 @@
-"""Logger feed discovery preserves the actual dependency caller's configuration."""
+"""Standalone feed discovery preserves the actual dependency caller's configuration."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -31,7 +31,7 @@ SCENARIOS = (
 
 @pytest.mark.parametrize("shell", support.HOSTS)
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
-@pytest.mark.parametrize("seed", ("agent-logger",), indirect=True)
+@pytest.mark.parametrize("seed", ("agent-logger", "agent-ssh"), indirect=True)
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_logger_feed_discovery(
     seed: Seed, shell: str, materialized: bool, scenario: str,
@@ -40,6 +40,8 @@ def test_logger_feed_discovery(
     reuse = scenario == "reuse-invalid-config"
     caller = seed.root.parent / "caller"
     caller.mkdir()
+    ssh = seed.scripts.parent.name == "agent-ssh"
+    dependency_cwd = seed.scripts.parent if ssh else caller
     for name in tuple(seed.env):
         if name.startswith(("PIP_", "UV_")) and name not in (
             "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR", "UV_OFFLINE", "UV_PYTHON_DOWNLOADS",
@@ -59,12 +61,12 @@ def test_logger_feed_discovery(
     if scenario.endswith("uv-working-dir"):
         expected = "__absent__"
         selected_host = "selected-uv.example.invalid"
-        context = caller / "uv-context"
+        context = dependency_cwd / "uv-context"
         context.mkdir()
         (context / "selected.toml").write_text(
             '[[index]]\nname="fixture"\nurl="https://selected-uv.example.invalid/simple"\ndefault=true\n',
         )
-        (caller / "selected.toml").write_text(
+        (dependency_cwd / "selected.toml").write_text(
             '[[index]]\nname="wrong"\nurl="https://unintended.example.invalid/simple"\ndefault=true\n',
         )
         seed.env["UV_WORKING_DIR"] = (
@@ -74,7 +76,7 @@ def test_logger_feed_discovery(
     elif scenario.endswith("uv-config"):
         expected = "__absent__"
         selected_host = "explicit-uv.example.invalid"
-        explicit = caller / "explicit-uv.toml"
+        explicit = dependency_cwd / "explicit-uv.toml"
         explicit.write_text(
             '[[index]]\nname="fixture"\nurl="https://explicit-uv.example.invalid/simple"\ndefault=true\n',
         )
@@ -88,11 +90,11 @@ def test_logger_feed_discovery(
         (configured / "uv.toml").write_text(
             '[[index]]\nname="fixture"\nurl="https://uv.example.invalid/simple"\ndefault=true\n',
         )
-        if scenario == "caller-default":
+        if configured == dependency_cwd:
             expected = "__absent__"
             selected_host = "uv.example.invalid"
     elif scenario.endswith("config"):
-        explicit = caller / "pip.conf"
+        explicit = dependency_cwd / "pip.conf"
         expected = "https://explicit.example.invalid/simple"
         selected_host = "explicit.example.invalid"
         explicit.write_text(
@@ -101,7 +103,7 @@ def test_logger_feed_discovery(
             ) else
             "[global\nindex-url=https://private.example.invalid/secret-value\n",
         )
-        (seed.scripts.parent / "pip.conf").write_text(
+        (caller if ssh else seed.scripts.parent).joinpath("pip.conf").write_text(
             "[global]\nindex-url=https://unintended.example.invalid/simple\n",
         )
         seed.env["PIP_CONFIG_FILE"] = (
@@ -131,7 +133,10 @@ def test_logger_feed_discovery(
         FEED_INSTALL_PROOF=str(proof), FEED_INSTALL_CWD=str(cwd_proof),
         FEED_REUSE_PROOF=str(reuse_proof),
     )
-    if shell == "bash":
+    if ssh:
+        from test_ssh_installer_feed import feed_program
+        program = feed_program(seed, shell, reuse)
+    elif shell == "bash":
         construction = _function(seed, shell, "install_package").split("  # Local first-party")[0] + "}\n"
         program = (
             "set -euo pipefail\n"
@@ -201,7 +206,8 @@ def test_logger_feed_discovery(
     elapsed = time.monotonic() - started
     if reuse:
         assert result.returncode == 0, result.stdout + result.stderr
-        assert reuse_proof.read_text() == "reactivated"
+        if not ssh:
+            assert reuse_proof.read_text() == "reactivated"
         assert not proof.exists() and not cwd_proof.exists()
         assert not (seed.root / "candidate").exists()
     elif scenario in ("invalid-config", "missing-support"):
@@ -217,12 +223,12 @@ def test_logger_feed_discovery(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == expected
-        assert Path(cwd_proof.read_text().strip()) == caller
+        assert Path(cwd_proof.read_text().strip()) == dependency_cwd
         installation = proof.read_text()
         assert selected_host in installation, installation
         assert "unintended.example.invalid" not in installation
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
-    record_property("logger_feed_discovery", json.dumps({
+    record_property("ssh_feed_discovery" if ssh else "logger_feed_discovery", json.dumps({
         "shell": shell, "materialized": materialized, "scenario": scenario,
         "network": "disabled", "samples_seconds": [elapsed], "ambient_calls": 0,
     }, sort_keys=True))

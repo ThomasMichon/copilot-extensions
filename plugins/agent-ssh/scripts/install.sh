@@ -575,19 +575,38 @@ _git_info() {
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip >/dev/null 2>&1; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 >/dev/null 2>&1; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_ssh_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    if [[ -n "$site_prefix" && "$site_prefix" != /* ]]; then
+        site_prefix="$PWD/$site_prefix"
+    fi
+    py="$(_bootstrap_python)" || return
+    idx="$(cd -- "$PLUGIN_DIR" && "$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
+
+_create_application_venv() (
+    local support
+    support="$(_ssh_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.11
+    ' ssh-application-construction "$support" "$UV_CMD" "$VENV_DIR"
+)
 _resolve_snapshot_installer_engine_source() {
     local ext="$1"
     local local_engine="$SCRIPT_DIR/installer-engine.$ext"
@@ -656,7 +675,8 @@ _materialize_snapshot_installer_engine() {
     done
     local name support
     support="$(_ssh_installer_support)" || return 1
-    for name in bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
+    for name in installer_pip_index.py installer_dependency_policy.py installer_dependency_config.py \
+        bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
         native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
         source="$SCRIPT_DIR/$name"
         if [[ ! -f "$source" ]]; then
@@ -1161,23 +1181,7 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-PYTHON_CMD=""
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-        if "$candidate" --version 2>&1 | grep -qi python; then
-            PYTHON_CMD="$candidate"
-            break
-        fi
-    fi
-done
-if [[ -z "$PYTHON_CMD" ]]; then
-    _fail 'Python not found on PATH (need 3.10+)'
-    exit 1
-fi
-_ok "Python: $PYTHON_CMD"
-
-_ensure_uv_index
-UV_CMD="$(ensure_uv "$INSTALL_DIR" tool 1 || true)"
+UV_CMD="$SSH_INSTALLER_UV"
 
 mkdir -p "$INSTALL_DIR" "$LOCAL_BIN"
 _ok "Directories: $INSTALL_DIR"
@@ -1194,23 +1198,13 @@ _ok "Session-start hook: $BIN_HOOK_DIR/bootstrap-check.sh"
 
 _versioned_slot_clean || exit 1
 if [[ "$_RUNTIME_CONSTRUCTION_REUSE" != 1 ]]; then
+_ensure_uv_index || exit 1
 if [[ "$FORCE" -eq 1 || ! -x "$VENV_PYTHON" ]]; then
     _versioned_slot_clean
-    if [[ -n "$UV_CMD" ]]; then
-        if ! new_signed_venv "$UV_CMD" "$VENV_DIR" "3.11"; then
-            _step 'uv venv creation failed -- falling back to python -m venv'
-            "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1 || {
-                _fail "Failed to create venv at $VENV_DIR"
-                exit 1
-            }
-        fi
-    else
-        _step 'uv unavailable -- falling back to python -m venv'
-        "$PYTHON_CMD" -m venv "$VENV_DIR" >/dev/null 2>&1 || {
-            _fail "Failed to create venv at $VENV_DIR"
-            exit 1
-        }
-    fi
+    _create_application_venv || {
+        _fail "Failed to create managed venv at $VENV_DIR"
+        exit 1
+    }
     if [[ ! -x "$VENV_PYTHON" ]]; then
         _fail "Venv creation failed -- $VENV_PYTHON not found"
         exit 1

@@ -60,9 +60,18 @@ materialized layouts use the same request and bounded native capture, with
 isolated Python and bytecode writes disabled. Source-qualified stamp/status
 select once in the installer parent and reuse that selection across receipt
 checks. Raw stamp snapshots retain the bootstrap request, providers and native
-capture closure so later provisioning does not need the checkout. Application construction, feed
-discovery and the existing staging, transaction and publication owners are
-unchanged.
+capture closure so later provisioning does not need the checkout.
+
+Standalone application construction uses the shared managed Python 3.11
+constructor independently of the exact installer-helper request. Inherited
+Python/UV selection and project configuration cannot redirect that construction;
+missing preparation fails without falling back to ambient Python or pip.
+Completed-slot reuse skips construction and feed discovery. Fresh dependency
+installation uses the canonical pip-index reader with the prepared helper and
+the package installer's actual source working directory, retaining explicit UV
+configuration, caller site-prefix settings and relative configuration semantics.
+Closed-wheel inputs and the existing staging, transaction and publication
+owners are unchanged.
 
 The installer's `uninstall` action serializes with install/update. It removes
 only explicitly named runtime code and selectors, retaining configuration,
