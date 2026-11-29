@@ -1,0 +1,13 @@
+{
+  "comment": "Use prepared uv-managed Python for Pull Requests legacy removal and retain shared prefix/state qualification.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "dev"
+    }
+  ]
+}
