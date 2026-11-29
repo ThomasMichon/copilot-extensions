@@ -513,7 +513,7 @@
     [14961, "inflow", "member", null, false, null, "external-closed", "owner-reported-six-clause-source-completion-with-release-adoption-and-parent-owners-retained"],
     [14962, "inflow", "member", null, false, null, "retained-new", "lazy-control-authority-success-cache-retryable-unavailability-same-process-recovery-and-cutover-diagnostics-unfinished"],
     [14970, "inflow", "member", null, false, null, "retained-new", "bounded-forward-health-admission-recovery-and-self-retire-with-separate-ssh-orphan-finding"],
-    [14975, "inflow", "member", null, false, null, "pending", "current-original-editor-discussion-and-source-qualification-unread"]
+    [14975, "inflow", "member", null, false, null, "retained-new", "distinct-federation-client-and-coordinator-on-demand-success-cache-bounded-retry-with-optional-rotation-invalidation"]
   ],
   "nodes": [
     [54, "original", "member", 7, true, "semantic-snapshot", "retained-current", "native-preference-and-Bridge-policy-acceptance"],
@@ -728,9 +728,9 @@
     [6608, "original", "member", 1, true, "semantic-snapshot", "retained-current", "first-use-no-flock-dead-reaper-and-EPERM-acceptance-including-generated-binstub-consumers"],
     [6617, "original", "member", 18, true, "semantic-snapshot", "retained-current", "five-phase-fleet-authority-placement-and-exact-phase-acceptance-after-credited-source-increments"],
     [6620, "original", "member", 16, true, "semantic-snapshot", "pending", "qualified-change-evidence"],
-    [6632, "original", "automation", 11, false, "metadata-only", "retained-prior", "preserve-specific-prior-gap"],
+    [6632, "original", "automation", 11, false, "metadata-only", "candidate", "reviewed-correspondence-one-standing-final-metadata-unit-and-acknowledged-COMPLETED-after6633-and-same-contract-hosted-witness"],
     [6636, "original", "automation", 1, false, "metadata-only", "retained-prior", "preserve-specific-prior-gap"],
-    [6639, "original", "member", 6, true, "semantic-snapshot", "pending", "qualified-change-evidence"],
+    [6639, "original", "member", 6, true, "semantic-snapshot", "retained-current", "primary-owner-reconciliation-and-finite-newer-older-partial-retry-refusal-final-inventory-download-hash-tag-binding"],
     [6644, "original", "member", 5, true, "semantic-snapshot", "pending", "qualified-change-evidence"],
     [6677, "original", "member", 5, true, "semantic-snapshot", "pending", "qualified-change-evidence"],
     [6708, "original", "automation", 0, false, "metadata-only", "retained-prior", "preserve-specific-prior-gap"],
@@ -2105,5 +2105,47 @@
     "new_current_product_code_or_native_qualification": false,
     "product_or_native_execution": false,
     "all_other_nodes_and_historical_fields_preserved": true
+  },
+  "later_publisher_index_candidate_and_retained_boundaries": {
+    "narrative": "../journal/2026/11.28-publisher-repair-and-retained-boundaries.md",
+    "whole_current_originals": [6535, 6632, 6639, 14975],
+    "complete_discussions": 49,
+    "complete_collaborator_roster_members": 15,
+    "verified_repository_report_origins": [6535, 6632],
+    "specific_6639_reference_and_report_source_author_conditions_reconciled_prospectively": true,
+    "linked_original_copy_ROOT_raw_and_resource_holds_preserved": true,
+    "6535_existing_retained_current_row_preserved_exact": true,
+    "6639_prior_complete_correspondence_reused": true,
+    "conditional_completed_candidate": 6632,
+    "actual_fulfilling_PR": 6633,
+    "actual_fulfilling_merge": "871dd56f430ee787ff60fa5395992729192fa383",
+    "actual_containing_main_PR": 6642,
+    "actual_trusted_source": "f327cf44793c60321bc205eddadccaeda3d5ee43",
+    "trusted_promotion_helper_blob_exact_canonical_fix": "aa194743791e74d6ed63683a5856182194bcbc24",
+    "same_contract_existing_success_run": 38664339697,
+    "actual_publisher_job": 116203558540,
+    "actual_unconditional_publisher_step_success": true,
+    "workflow_pins_actual_trusted_source": true,
+    "newer_candidate_units_v3_run_not_substituted_for_original_proof": true,
+    "retained_open": [6535, 6639, 14975],
+    "original_remote_Picker_publication_adoption_conversation_and_cleanup_owners_preserved": true,
+    "no_new_receiving_or_ownership_transfer": true,
+    "source_results_and_broader_programmes_not_conflated": true,
+    "actual_outcomes_at_retained574": {
+      "pending": 298,
+      "retained-current": 221,
+      "retained-prior": 32,
+      "retained-new": 10,
+      "spent-open": 6,
+      "excluded": 5,
+      "coordination": 1,
+      "candidate": 1
+    },
+    "candidate_final_metadata_unit_spent": false,
+    "tracker_effects": 0,
+    "fresh_census": false,
+    "oldest_pending_source_qualification_unchanged": 4876,
+    "new_product_or_native_execution": false,
+    "all_other_nodes_and_historical_values_preserved": true
   }
 }

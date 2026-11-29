@@ -7,6 +7,23 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [publisher repair and retained-boundary comparison](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
+changes #6632 to a conditional completion candidate, not an actual closure.
+Its exact temporary-index repair is present in the trusted source of a
+successful original publisher job; a newer pipeline profile is not substituted
+for that witness. The already-retained #6535 row stays exact. Complete
+#6639 correspondence and #14975's distinct federation request remain open.
+Specific current report-origin qualification does not release linked originals,
+ROOTs, containing copies, raw packets or resource custody.
+
+At the **retained 574-identity observation**, the three outcome/gap changes
+yield 298 pending, 221 current-retained, 32 retained-prior, ten retained-new,
+six spent-open, five excluded, one coordination record and one candidate.
+This is neither a fresh census nor closure credit. The separate final
+metadata unit, acknowledgment and provider/whole-preservation audits remain
+before any #6632 disposition. Historical observations below keep their own
+identity sets, classifications and times.
+
 The [source-admission and residual-tracker reconciliation](journal/2026/11.28-source-admission-and-residual-trackers.md)
 qualifies #6600's five repository-automation source origins under the current
 report class, preserves its earlier refusal, and reuses the complete

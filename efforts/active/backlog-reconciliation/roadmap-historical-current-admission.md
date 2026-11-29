@@ -110,16 +110,17 @@ These 24 identities are within the creator-eligible population. Do not remove
 them from 456, add them again to the 441 excluded creators, subtract them from
 897, or treat them as proposed retirements.
 
-## Actual provenance-gap identities
+## Recorded provenance-gap identities
 
 #1303, #3336, #4783, #4876, #5286, #5761, #6007, #6057,
 #6234, #6237, #6266, #6274, #6379, #6476, #6600, #6639,
 #6812, #6820, #6832, #7028, #7030, #7556, #8669 and #8736.
 
-All 24 have actual linked-source author failures; #1303 additionally has
-an unqualified cross-reference actor, and #6237 has the enumeration condition
-above. These are not solely historical commit-author identities or a numerical
-citation to a restricted source.
+All 24 had actual linked-source author failures at that observation; #1303
+additionally had an unqualified cross-reference actor, and #6237 had the
+enumeration condition above. These were not solely historical commit-author
+identities or a numerical citation to a restricted source. Later specific
+source-admission decisions below do not change this recorded partition.
 
 The raw #7556 umbrella's qualification gap does not taint independently
 qualified canonical effort files or make their own content a proxy for the
@@ -278,6 +279,14 @@ qualifies the five actual repository-automation report sources prospectively
 under the current report class before complete #6600 reading. Its linked
 source/copy and resource holds are not released. The serial audit and
 292-identity partition are unchanged.
+
+The [publisher repair and retained-boundary comparison](journal/2026/11.28-publisher-repair-and-retained-boundaries.md)
+separately qualifies #6639's two actual repository-automation report sources,
+#6535/#6632, under the current report class and reconciles its particular
+earlier numerical-reference predicate. Complete current original/discussion
+reading then reuses the already-complete correspondence. Actual #4876
+original/copy and other source/resource restrictions remain; no global
+admission exception or whole-follow-up completion follows.
 
 ## Continuing exit
 
