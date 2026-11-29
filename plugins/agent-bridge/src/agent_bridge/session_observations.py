@@ -108,6 +108,12 @@ def admit(state: Any, request: ReadRequest) -> KnownSource:
         if row.get("status") != "live":
             raise ObservationError("source-unavailable", "represented registration is not live")
         worktree, project = row.get("worktree_id"), None
+        if worktree != selection.worktree_id or project != selection.project:
+            from .represented_scope import registration_scope
+
+            scoped = registration_scope(state, row)
+            if scoped is not row:
+                worktree, project = scoped.get("worktree_id"), scoped.get("repo")
         from .live_representation import MergePendingError
 
         try:

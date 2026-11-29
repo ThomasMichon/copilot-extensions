@@ -113,6 +113,149 @@ def test_native_workspace_assignment_supplies_scope_without_guessing_an_executio
     assert "machine" not in registration if conflict != "machine" else registration["machine"] == "different"
 
 
+def represented_scope(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Any, dict[str, Any]]:
+    root = "_represented_owner_scope"
+    package(monkeypatch, root)
+    package(monkeypatch, root + ".routes")
+    for name in ("bridge_inventory", "bridge_observations", "live_peer_address"):
+        load(monkeypatch, root + "." + name, BRIDGE + name + ".py")
+    load(monkeypatch, root + ".routes.worktree_refresh", BRIDGE + "routes/worktree_refresh.py")
+    helper = load(monkeypatch, root + ".represented_scope", BRIDGE + "represented_scope.py")
+    native = {"session_id": "native", "cwd": "/fixture", "status": "live"}
+    entry = {
+        "id": "workspace", "machine": "fixture", "path": "/fixture",
+        "last_session_id": "native",
+    }
+    cached = SimpleNamespace(
+        id="workspace", machine="fixture", last_session_id="native",
+        to_dict=lambda: dict(entry),
+    )
+    resolver = SimpleNamespace(
+        agents={}, inventory_sources={"inventory:example": SimpleNamespace(
+            project="example", worktree_discovery=True, host=None, provider=None,
+        )}, _local_machine=SimpleNamespace(key="fixture"),
+    )
+    state = SimpleNamespace(
+        resolver=resolver,
+        db=SimpleNamespace(
+            list_live_sessions=lambda **kwargs: (
+                [dict(native)] if native.get("worktree_id") == kwargs["worktree_id"] else []
+            ),
+            get_live_session_exact=lambda session_id: (
+                dict(native) if session_id == native["session_id"] else None
+            ),
+            get_live_session=lambda session_id: (
+                dict(native) if session_id == native["session_id"] else None
+            ),
+            resolve_live_session=lambda *_args, **_kwargs: None,
+        ),
+        worktree_discovery_cache=SimpleNamespace(
+            get_all=lambda: {"inventory:example": [cached]},
+            _refresh=SimpleNamespace(metadata=lambda: {
+                "freshness": "stale", "completeness": "incomplete",
+            }),
+        ),
+    )
+    return helper, state, native
+
+
+@pytest.mark.parametrize("conflict", ["none", "machine", "repo", "worktree_id", "cwd"])
+def test_represented_scope_fills_missing_owner_identity_without_mutating_or_weakening_conflicts(
+    monkeypatch: pytest.MonkeyPatch, conflict: str,
+) -> None:
+    helper, state, row = represented_scope(monkeypatch)
+    if conflict != "none":
+        row[conflict] = "different"
+    original = dict(row)
+    selected = helper.registration_scope(state, row)
+    if conflict in {"none", "repo"}:
+        assert (selected["machine"], selected["repo"], selected["worktree_id"]) == (
+            "fixture", "example", "workspace",
+        )
+        assert selected["session_id"] == "native" and selected["status"] == "live"
+    else:
+        assert selected is row
+    assert row == original
+
+
+@pytest.mark.parametrize("missing", ["host", "cache", "configured-owner", "exact-native"])
+def test_represented_scope_never_guesses_an_unavailable_owner(
+    monkeypatch: pytest.MonkeyPatch, missing: str,
+) -> None:
+    helper, state, row = represented_scope(monkeypatch)
+    if missing == "host":
+        state.resolver._local_machine = None
+    elif missing == "cache":
+        state.worktree_discovery_cache = None
+    elif missing == "configured-owner":
+        state.resolver.inventory_sources = {}
+    else:
+        row["session_id"] = "other-native"
+    assert helper.registration_scope(state, row) is row
+
+
+@pytest.mark.parametrize("roster_size", [0, 250])
+def test_repeated_scope_projection_work_is_selected_not_roster_sized(
+    monkeypatch: pytest.MonkeyPatch, roster_size: int,
+) -> None:
+    helper, state, row = represented_scope(monkeypatch)
+    original_rows = state.worktree_discovery_cache.get_all()["inventory:example"]
+    unrelated = [
+        SimpleNamespace(
+            id=f"other-{index}", machine="fixture", last_session_id=f"other-native-{index}",
+        )
+        for index in range(roster_size)
+    ]
+    state.worktree_discovery_cache.get_all = lambda: {
+        "inventory:example": original_rows + unrelated,
+    }
+    state.session_manager = SimpleNamespace(list_sessions=lambda: [
+        SimpleNamespace(
+            acp_session_id=f"other-native-{index}",
+            target=SimpleNamespace(worktree_id=f"other-{index}"),
+        )
+        for index in range(roster_size)
+    ])
+    original = helper.project_bridges
+    counts: list[int] = []
+
+    def selected_project(
+        targets: list[dict[str, Any]], sources: dict[str, Any],
+    ) -> dict[str, Any]:
+        counts.append(len(targets))
+        result: dict[str, Any] = original(targets, sources)
+        return result
+
+    monkeypatch.setattr(helper, "project_bridges", selected_project)
+    for _ in range(10):
+        assert helper.registration_scope(state, row)["worktree_id"] == "workspace"
+    assert counts == [2] * 10
+
+
+@pytest.mark.parametrize("conflict", ["native", "workspace"])
+def test_selected_owner_keeps_other_assignments_of_its_workspace_or_native(
+    monkeypatch: pytest.MonkeyPatch, conflict: str,
+) -> None:
+    helper, state, row = represented_scope(monkeypatch)
+    entries = state.worktree_discovery_cache.get_all()["inventory:example"]
+    competing = {
+        "id": "other" if conflict == "native" else "workspace",
+        "last_session_id": "native" if conflict == "native" else "other-native",
+        "machine": "fixture", "path": "/fixture",
+    }
+    entries.append(SimpleNamespace(**competing, to_dict=lambda: dict(competing)))
+    state.worktree_discovery_cache.get_all = lambda: {"inventory:example": entries}
+    assert helper.registration_scope(state, row) is row
+    if conflict == "native":
+        def unexpected_freshness(*_args: Any, **_kwargs: Any) -> bool:
+            pytest.fail("ambiguous owner must refuse before heartbeat admission")
+
+        monkeypatch.setitem(sys.modules, "_represented_owner_scope.db_core", SimpleNamespace(
+            live_session_is_fresh=unexpected_freshness,
+        ))
+        assert helper.resolve_registration(state, "workspace", now=1000.0) is None
+
+
 def exact_resume_client(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, type[Any]]:
     package(monkeypatch, "_exact_resume")
     load(monkeypatch, "_exact_resume.client_read_budget", BRIDGE + "client_read_budget.py")

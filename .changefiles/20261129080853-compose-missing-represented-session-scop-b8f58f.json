@@ -1,0 +1,9 @@
+{
+  "comment": "Compose missing represented-session scope from exact cached owner identity for resolution, observation and automatic peer replies.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

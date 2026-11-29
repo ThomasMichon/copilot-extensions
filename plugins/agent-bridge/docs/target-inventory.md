@@ -66,6 +66,30 @@ or machine metadata; conflicting scope remains separate. Live registration
 proves its own liveness. Stale workspace hints do not prove current liveness,
 control or permission to resume.
 
+The represented `/live-sessions/resolve` consumer also composes missing scope
+through this passive owner projection. An exact native ID can supply its
+host-qualified automatic reply address without changing its stored registration.
+The resolved peer's `repo` is the canonical owning project; a stored member
+repository remains unchanged in the raw registration.
+Worktree and qualified live handles require a fresh live registration for the
+same unambiguous native owner; cached identity does not renew a heartbeat or
+make a wedged, expired or missing registration sendable. Conflicting owners
+refuse rather than selecting another conversation. Exact registration-ID and
+alias lookup retain their existing compatibility behavior. No registration,
+receiver, workspace or session lifecycle effect is performed by resolution.
+When a cached owner is known, a qualified address that conflicts with that
+owner cannot fall back to a fully scoped raw registration. Without a cached
+owner, the existing registration-only resolution remains available.
+Older providers can still return missing scope or refuse the same handle;
+callers must not treat a newer payload as installed support.
+
+Repeated represented-scope checks project only the selected owner's connected
+workspace/native-identity component, retaining every competing cached assignment.
+Registration reads use those workspace and native IDs; unrelated managed sessions
+do not require database serialization. Each check reads current owner inputs
+instead of caching a projection by refresh generation. Case-equivalent local
+machine names join before projection without changing stored owner records.
+
 Select remote Bridge hosts explicitly with repeatable `--host`:
 
 ```text
