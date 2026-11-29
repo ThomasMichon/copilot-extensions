@@ -108,6 +108,72 @@ def _bind_listen_socket(host: str, port: int) -> socket.socket:
     return sock
 
 
+def _held_daemon_lease(lock_dir: Any, *, own_lock_name: str) -> str | None:
+    """Name another daemon lease in *lock_dir* that a live process holds.
+
+    The singleton is port-scoped, so owning this start's lease does not rule
+    out an incumbent on a different (explicit) port. Each existing lease file
+    is probed read-only (see :func:`_lease_is_held`), never rewriting its
+    recorded owner pid.
+    """
+    from pathlib import Path
+
+    root = Path(lock_dir)
+    candidates = [root / "agent-bridge.lock", *sorted(root.glob("agent-bridge.*.lock"))]
+    for path in candidates:
+        if path.name != own_lock_name and _lease_is_held(path):
+            return path.name
+    return None
+
+
+# Must match single_instance_lease's Windows lock byte (disjoint from the pid record).
+_WIN_LEASE_LOCK_OFFSET = 1 << 30
+
+
+def _lease_is_held(path: Any) -> bool:
+    """True when a live process holds the lease lock on *path*.
+
+    Opens the existing regular file read-only (no create, no symlink follow)
+    and tries the same non-blocking exclusive lock the lease uses, releasing
+    it immediately; the file's contents are never written.
+    """
+    import stat as _stat
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return False
+    try:
+        opened = os.fstat(fd)
+        current = os.lstat(str(path))
+        if not _stat.S_ISREG(current.st_mode) or not os.path.samestat(opened, current):
+            return False
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, _WIN_LEASE_LOCK_OFFSET, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            os.lseek(fd, _WIN_LEASE_LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _cmd_source_start(_args: argparse.Namespace) -> None:
     from .source_start import start_installed_slot
 
@@ -227,23 +293,55 @@ def _run_start(
     if idle is not None:
         cfg.idle_shutdown_seconds = idle
 
+    stale_forward: dict[str, Any] | None = None
+    reason = ""
     if passive:
         cfg.enable_credential_relay = False
     elif core._active_endpoint_is_forward():
-        message = (
-            "[agent-bridge] SKIP: this machine reaches a host bridge through "
-            "a forward (active.json); not publishing or starting a local daemon "
-            "over it."
+        from .routing_state import (
+            FORWARD_LIVE, FORWARD_PENDING, active_route, assess_forwarded_route,
+            set_aside_stale_forward,
         )
-        print(message)
-        logging.getLogger("agent-bridge").info(message)
-        return
+
+        forward = active_route(core._INSTALL_DIR)
+        state, reason = assess_forwarded_route(core._INSTALL_DIR, forward)
+        if state == FORWARD_LIVE:
+            message = (
+                "[agent-bridge] SKIP: this machine reaches a host bridge through "
+                "a forward (active.json); not publishing or starting a local daemon "
+                "over it."
+            )
+            print(message)
+            logging.getLogger("agent-bridge").info(message)
+            return
+        if state == FORWARD_PENDING or forward is None:
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not answering yet ({reason}); exiting non-zero so the "
+                "supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
+        stale_forward = forward
 
     singleton = SingleInstance(config_dir(), port=cfg.port)
     try:
         singleton.acquire()
     except AlreadyRunningError as exc:
         holder = f" (pid {exc.holder_pid})" if exc.holder_pid else ""
+        if stale_forward is not None:
+            # The stale forward stays in place: removing it here would leave
+            # the running daemon's (possibly dynamic) port unpublished while
+            # this start reported success.
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not live, but another daemon is already running{holder}; "
+                "not reclaiming the route, exiting non-zero so the supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
         print(
             f"[agent-bridge] Another daemon is already running{holder} for "
             f"{config_dir()} port {cfg.port} -- not starting a duplicate.",
@@ -251,6 +349,38 @@ def _run_start(
         )
         logging.getLogger("agent-bridge").info("Singleton guard: %s -- exiting", exc)
         return
+
+    if stale_forward is not None:
+        incumbent = _held_daemon_lease(
+            config_dir(), own_lock_name=f"agent-bridge.{cfg.port}.lock",
+        )
+        if incumbent is not None:
+            singleton.release()
+            message = (
+                "[agent-bridge] WAIT: active.json names a forwarded host bridge "
+                f"that is not live, but another daemon holds {incumbent}; not "
+                "reclaiming the route, exiting non-zero so the supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
+        if not set_aside_stale_forward(core._INSTALL_DIR, stale_forward):
+            singleton.release()
+            message = (
+                "[agent-bridge] WAIT: the stale forwarded route in active.json "
+                "changed while being reclaimed; exiting non-zero so the "
+                "supervisor retries."
+            )
+            print(message, file=sys.stderr)
+            logging.getLogger("agent-bridge").warning(message)
+            sys.exit(1)
+        message = (
+            "[agent-bridge] RECLAIM: active.json named a forwarded host bridge "
+            f"that is not live ({reason}); moved it aside to "
+            "active.json.stale-forward and starting a local daemon."
+        )
+        print(message, file=sys.stderr)
+        logging.getLogger("agent-bridge").warning(message)
 
     app = create_app(config=cfg, token=token)
     if runtime_origins is not None:
