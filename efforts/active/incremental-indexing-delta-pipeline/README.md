@@ -240,6 +240,12 @@ After the reviewed proposal, the operator admitted execution:
   corpus-wide listing. The bounded opt-in GitHub hinted-item slice
   [#14679](https://github.com/ThomasMichon/copilot-extensions/issues/14679)
   uses the existing page journal; larger discussions and full repair stay open.
+- [ ] Realize the reviewed
+  [external provider change-hints proposal](external-provider-hints.md)
+  under [#14961](https://github.com/ThomasMichon/copilot-extensions/issues/14961):
+  negotiate exact v1 intent and optional hinted pages without changing
+  ordinary providers, polling cursors or existing journal ownership.
+  This proposal is not implemented or permission to migrate a live source.
 - [ ] Move authoritative full enumeration into separately budgeted, resumable
   reconciliation slices. A missing checkpoint or expired cursor requests
   visible repair; it must not disguise an unlimited rebuild as a tiny update.
@@ -364,6 +370,18 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-11-28 - Proposed external provider change-hints bridge
+
+Issue #14961 claims the bounded [wire proposal](external-provider-hints.md).
+The current external bridge cannot carry the existing in-process v1 hinted
+contract; advertising ordinary deltas/pages is not equivalent to preserving
+required event intent. The proposal reuses executing-provider negotiation,
+the existing typed codec and journal, with bounded stdin rather than
+platform-limited argv payloads. Runtime implementation follows review.
+Point v2, polling-refresh transport, cross-process HTTP accounting and live
+provider migration remain separate; existing correctness/service owners and
+the rest of this Plan/Validation Plan retain their gates.
 
 ### 2026-11-25 - Compatibility and retained-regression acceptance
 
