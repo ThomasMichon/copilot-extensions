@@ -58,6 +58,7 @@ def test_direct_vector_delete_requires_matching_rows(api: SimpleNamespace, prese
         delete=lambda predicate: events.append(("delete", predicate)),
     )
     vectors = object.__new__(api.vectors.VectorTable)
+    vectors._table = table
     vectors._get_or_create_table = lambda: table
     vectors._table_name = "vectors_code"
     vectors._source_domain = SimpleNamespace(
@@ -76,6 +77,7 @@ def test_direct_presence_failure_cannot_authorize_delete(api: SimpleNamespace) -
         raise RuntimeError("presence unavailable")
 
     vectors = object.__new__(api.vectors.VectorTable)
+    vectors._table = object()
     vectors._table_name = "vectors_code"
     vectors._get_or_create_table = lambda: SimpleNamespace(
         count_rows=unavailable,
@@ -85,6 +87,52 @@ def test_direct_presence_failure_cannot_authorize_delete(api: SimpleNamespace) -
         effect=lambda _operation: pytest.fail("effect before successful lookup"),
     )
     with pytest.raises(RuntimeError, match="presence unavailable"):
+        vectors.delete_by_chunk_ids(["removed"])
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_uncached_delete_observes_complete_table_catalog_without_creating(
+    api: SimpleNamespace, present: bool,
+) -> None:
+    pages: list[str | None] = []
+    effects: list[str] = []
+
+    def list_tables(*, page_token: str | None) -> SimpleNamespace:
+        pages.append(page_token)
+        if page_token is None:
+            return SimpleNamespace(tables=["another_model"], page_token="next")
+        assert page_token == "next"
+        return SimpleNamespace(tables=["vectors_code"] if present else [], page_token=None)
+
+    vectors = object.__new__(api.vectors.VectorTable)
+    vectors._table = None
+    vectors._table_name = "vectors_code"
+    vectors._db = SimpleNamespace(list_tables=list_tables)
+    vectors._source_domain = SimpleNamespace(effect=lambda operation: effects.append(operation))
+
+    def existing_table() -> SimpleNamespace:
+        assert present
+        return SimpleNamespace(
+            count_rows=lambda _predicate: 1,
+            delete=lambda _predicate: effects.append("delete"),
+        )
+
+    vectors._get_or_create_table = existing_table
+    vectors.delete_by_chunk_ids(["removed"])
+    assert pages == [None, "next"]
+    assert effects == (["vector-delete:vectors_code", "delete"] if present else [])
+
+
+def test_catalog_failure_cannot_create_or_mutate_a_model(api: SimpleNamespace) -> None:
+    def unavailable(**kwargs: object) -> None:
+        raise RuntimeError("catalog unavailable")
+
+    vectors = object.__new__(api.vectors.VectorTable)
+    vectors._table = None
+    vectors._table_name = "vectors_code"
+    vectors._db = SimpleNamespace(list_tables=unavailable)
+    vectors._get_or_create_table = lambda: pytest.fail("creation after failed catalog")
+    with pytest.raises(RuntimeError, match="catalog unavailable"):
         vectors.delete_by_chunk_ids(["removed"])
 
 
