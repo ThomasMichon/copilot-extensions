@@ -1,0 +1,9 @@
+{
+  "comment": "Package the canonical SSH installer dependency-feed support declaration",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
