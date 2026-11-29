@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [controlled report-origin and Resume comparison](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
+qualifies the current #7378/#7872 creation-only bot revisions through their
+actual controlled reporting steps and all later member-authored edits.
+Whole current bodies retain 66 publisher and forty reuse technical cases OPEN.
+#10841's failed native packet and missing evidence are not proved repaired by
+#10843's materialized dependency-preparation change. All three issues remain
+OPEN with their complete acceptance, diagnostics and custodians.
+Only three research outcome/gap pairs change; at retained 570 identities there
+are 277 pending, 234 current-retained, 36 retained-prior, eleven retained-new,
+six spent-open, five excluded and one coordination record.
+No new census, tracker effect, native execution or source/copy waiver occurs.
+
 The [policy-compatible coverage and retained-consumer comparison](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
 separates #6409's delivered source consolidation from later unit-only policy
 and remaining coverage/budget evidence. After reviewed #15020, a single
