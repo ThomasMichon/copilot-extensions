@@ -7,6 +7,29 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [remaining cutover diagnostics and owned acceptance](journal/2026/11.28-remaining-cutover-diagnostics-and-owned-acceptance.md)
+comparison distinguishes #14974's delivered lazy control-authority source from
+#14962's remaining successor-exit diagnostics and persistent cutover-failure
+handling. The proposed tracker clarification keeps the issue OPEN and preserves
+its complete original and sole owner discussion. Credential-fetch backoff is
+not generic cutover-failure backoff; #14975 remains independently owned.
+
+The whole #14983 original and reviewed #14986 proposal retain observation-only
+selected-cache inspection before implementation, release and native receiving
+qualification. Complete current #6934/#7031 originals and discussions preserve
+hosted-Linux native history continuity and future exclusive plugin-content
+switching respectively, reusing their earlier source studies. #6712's canonical
+module remains oversized, without complete split, old-copy correspondence or
+consumer-validation proof; no held generated copy is read or released.
+
+Only these five outcome/gap pairs change. At the retained 571-identity
+observation the research classifications become 296 pending, 224 current-retained,
+29 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. This reclassifies research, not live queue identities:
+no new census, closure, final unit, product test or native execution occurred.
+All earlier reference columns, historical observations, other rows and source,
+copy, ownership and resource boundaries remain.
+
 The [registration-authority fixture correspondence](journal/2026/11.28-registration-authority-fixture-correspondence.md)
 matches #6708/#6709's complete shared three-failure context to the fixture-only
 #6726 repair, not only their differing title tests. The exact current terminal,
