@@ -143,6 +143,7 @@ def test_mixed_provider_capability_refuses_incompatible_reader(
     assert not supports(tmp_path, source_schema="dispatch.lifecycle.v1")
 
 
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("mode", [
     "legacy", "disabled", "reading", "slow", "failed", "nonreading", "bridge-only",
 ])
@@ -150,6 +151,7 @@ def test_ordinary_dispatch_create_wall_cpu_tail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
     record_property: Callable[[str, object], None],
 ) -> None:
+    preparation_started = time.perf_counter_ns()
     from agent_dispatch import server
 
     helper = runpy.run_path(str(
@@ -165,9 +167,12 @@ def test_ordinary_dispatch_create_wall_cpu_tail(
     if mode != "legacy":
         policy_file(tmp_path, {REPO_A: str(root)})
     monkeypatch.setattr(server, "_owns_active_route", lambda: True)
+    application_started = time.perf_counter_ns()
     app = build_app(Config(db_path=str(tmp_path / "tasks.db"), token="fixture-data"))
+    application_ready = time.perf_counter_ns()
     consumer = app.state.consumer_telemetry
     with TestClient(app) as client:
+        lifespan_ready = time.perf_counter_ns()
         def operation() -> None:
             result = client.post("/tasks", headers=AUTH, json={
                 "title": "fixture", "repo": REPO_A,
@@ -200,6 +205,11 @@ def test_ordinary_dispatch_create_wall_cpu_tail(
     record_property("consumer_telemetry_http_performance", json.dumps({
         "version": 1, "source": "agent-dispatch", "mode": mode,
         "boundary": "authenticated HTTP task creation; 49 distinct tasks",
+        "fixture_preparation_wall_ns": {
+            "before_application": application_started - preparation_started,
+            "application_build": application_ready - application_started,
+            "lifespan_start": lifespan_ready - application_ready,
+        },
         "cold_operation": cold, "measurement": measured, "shutdown_wall_ns": shutdown_ns,
         "readback_records": len(rows),
         "fsync_confirmed_records": receiver_cost["records"] if receiver_cost is not None else None,
@@ -484,6 +494,7 @@ def test_configured_policy_does_not_import_legacy_factory(
     assert not app.state.consumer_telemetry.legacy
 
 
+@pytest.mark.timeout(60)
 def test_startup_failure_retires_the_owner_without_changing_original_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

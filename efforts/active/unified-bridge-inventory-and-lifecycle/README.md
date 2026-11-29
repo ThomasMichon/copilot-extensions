@@ -273,11 +273,36 @@ or authority for installation, service changes or queue replay.
   contained HTTP qualification. Compatible stale identity rows can seed a cold
   cache without refresh credit, and an exact owner native ID joins an
   unqualified registration. Consecutive degraded reads can update retained
-  identities until a good snapshot exists. The first source CI passes units
-  and both native jobs; its strict check identifies a parser re-export error,
-  now corrected through the defining module. Fresh exact-source CI, review
-  and release remain open. Local strict checking stops while constructing its
-  temporary installer view, before MyPy; no local type verdict is claimed.
+  identities until a good snapshot exists. The correction merges in #15016 as
+  `8f49358603e25d55363222d99c7f6f62a11ab56c` after current-head approval,
+  resolved threads, required source CI and both native jobs. All 15 published
+  blobs and both trailers match the merge. Exact-source CI qualifies all eight
+  changed Python files on Linux and Windows; local strict checking had stopped
+  before MyPy. Natural Dev CI `46252305272` and normal promotion `46252813829`
+  pass. All ten released content files match Main
+  `09f3279e33902e3d460ab62c2002b090ae7b37c3`, Bridge `0.9.590-dev1`,
+  after #15022. The logical admission retains all 11,280 nodes in order,
+  576 coverage targets and the 300-second budget. Production stop writes remain
+  disabled. The retained installer reports successful component-scoped adoption
+  with all preservation gates passing. Independent observation confirms serving
+  `0.9.590-dev1`, but the original scoped lookup still returns 503; all-project
+  lookup finds the same native CLI without workspace scope. Exposed project
+  sources still reject stale rows, unlike inventory-only sources. The expanded
+  exposed-source regression now fails at the same selection boundary before
+  correction. The two-line caller correction passes all 80 inventory,
+  source-evidence and metadata cases without granting stale liveness, control
+  or current-refresh credit. Normal review, required source CI, both native
+  jobs, Main release and owner-coordinated real consumer validation remain
+  open. The first candidate receives exact-head approval and passing required
+  source CI; all Bridge packets pass on both native platforms. The wider
+  Windows job exposes separate Dispatch setup and 49-request fixture timeouts.
+  Focused controls pass. The operator-approved budget amendment now permits
+  scoped per-test corrections under unchanged aggregate caps, with separate
+  fixture preparation measurements. The revised functional source passes both
+  native platform jobs. A redundant testing-guide summary exceeded its file cap
+  and is removed without changing the qualified runtime, tests or workflow.
+  Fresh review and required source CI remain open after that documentation
+  correction. Continue the root rather than declare the released slice complete.
   Preserve the separate registration/Driver owners and continue the remaining
   root plan and owner-coordinated rollout.
 - **Return:** finish the remaining selector, guarded lifecycle, qualification
@@ -455,6 +480,31 @@ runtime or service intervention, installer operation, receiver enrollment,
 queue replay, credential/access change, private-worker activation, claim
 override, review bypass outside the normal resolved role, or CI bypass is added.
 
+### Native telemetry fixture budget amendment
+
+Source: the authenticated operator's `validation_budget_scope` chooser in the
+continuing Bridge root assignment. The tool supplied no exact response timestamp.
+Question, verbatim:
+
+> ThomasMichon/copilot-extensions#15031 is approved. Required source CI and the selected Bridge packets pass on Linux and Windows. The wider Windows job timed out in Dispatch setup and its 49-request telemetry test. Focused controls pass; the 48 measured requests take about 2 seconds, with variable application setup.
+>
+> Your earlier approval explicitly preserved timeout limits. May I make reviewed per-test deadline corrections for these native telemetry fixtures, while retaining the 120-second packet cap, 600-second plugin cap, all 49 durable requests, metrics, assertions and normal review/CI? I would start with a 60-second test deadline. This covers subsequent corrections and revalidation until qualification completes; it adds no runtime or deployment authority. Earlier failures remain recorded under the original limit.
+
+Response: **`reviewed-budget-corrections`**, selecting **Allow reviewed
+native-validation budget corrections (recommended)** over **Keep current
+deadlines and continue diagnosis**.
+
+This amends the earlier per-test timeout constraint for the named native HTTP
+telemetry fixtures. It covers reviewed corrections and normal revalidation until
+qualification completes, not a revision-pinned or one-attempt run. The initial
+candidate is 60 seconds per affected test; the existing 120-second packet,
+600-second plugin and CI job caps remain unchanged. Preserve all 49 durable
+requests, measurements, assertions, required source checks and review.
+Earlier failures remain failures under the original 30-second test limit; a
+passing revised qualification does not erase them or prove a runtime defect.
+No Driver-core, unrelated tooling, runtime, rollout, queue, enrollment,
+credential, private-worker or resource-custody authority is added.
+
 ### Complete-source archive publication prerequisite
 
 Source: the authenticated operator's `archive_prerequisite_scope` chooser.
@@ -588,9 +638,15 @@ Installed fleet adoption is not claimed.
   explicit unavailable-source evidence.
 - [x] Prove the source CLI against a mixed isolated consumer fixture before
   promoting this slice through its required checks and source PR.
-- [ ] Qualify and release the passive cold-cache identity correction and exact
+- [x] Qualify and release the passive cold-cache identity correction and exact
   native-head join, retaining degraded source evidence and all liveness,
   conflicting-scope and effect-owner boundaries.
+  Source #15016 and normal Main promotion #15022 are verified. All ten released
+  content paths and the complete logical admission match Bridge `0.9.590-dev1`;
+  installed adoption remains separate.
+- [ ] Qualify and release compatible degraded-identity retention for exposed
+  project discovery, not only inventory-only sources; preserve good snapshots,
+  explicit current-refresh refusal and independent liveness/control evidence.
 
 ### Phase 3 - Align selectors and separate potential targets
 
@@ -739,6 +795,9 @@ Installed fleet adoption is not claimed.
 - [x] Resolve the approved Dispatch native-validation prerequisite in #14329:
   both native jobs pass with the original workload, assertions, timeouts and
   source/resource owners preserved.
+- [x] Requalify the native HTTP telemetry fixtures with the reviewed per-test
+  budget correction, retaining all 49 durable requests and aggregate caps;
+  qualify the exact source on both native platforms.
 - [x] Qualify the original multi-package emission prerequisite: #14339's
   materializer matches normal Main promotion `60abcf8e8e7c`. The separate
   #14349 source-resource follow-up and regression match Main `5fac4d477175`.
