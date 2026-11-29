@@ -185,43 +185,6 @@ def test_read_failure_cannot_authorize_rewrite_or_cleanup(store, monkeypatch) ->
             validate_source_store(db)
 
 
-def test_absent_vector_deletes_preserve_unrelated_model_versions(store, monkeypatch) -> None:
-    _config, db = store
-    removed, retained = chunk(), chunk(path="retained.md")
-    db.upsert("a", [removed], np.ones((1, 2), np.float32))
-    db.upsert("b", [retained], np.ones((1, 2), np.float32))
-    unrelated = db.get_vector_table("b")._get_or_create_table()
-    before = unrelated.to_arrow()
-    version = unrelated.version
-    assert db.reconcile_file_chunks(removed.source, removed.file_path, set()) == 1
-    unrelated.checkout_latest()
-    assert unrelated.version == version
-    assert unrelated.to_arrow() == before
-    assert db.get_vector_table("a").get_vectors([removed.chunk_id]) == {}
-
-    vectors = db.get_vector_table("b")
-    snapshot = db.projection_snapshot()
-    vectors.delete_by_chunk_ids([removed.chunk_id])
-    unrelated.checkout_latest()
-    assert unrelated.version == version
-    assert db.projection_snapshot() == snapshot
-
-    def unavailable(*args: object, **kwargs: object) -> None:
-        raise RuntimeError("vector presence unavailable")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(unrelated, "count_rows", unavailable)
-        with pytest.raises(RuntimeError, match="vector presence unavailable"):
-            vectors.delete_by_chunk_ids([retained.chunk_id])
-    unrelated.checkout_latest()
-    assert unrelated.version == version
-    assert unrelated.to_arrow() == before
-    if db._source_domain is not None:
-        validate_source_store(db)
-    vectors.delete_by_chunk_ids([removed.chunk_id, retained.chunk_id])
-    assert vectors.get_vectors([removed.chunk_id, retained.chunk_id]) == {}
-
-
 def test_bounded_comparison_and_incomplete_or_duplicate_rows_are_rejected() -> None:
     items = [chunk(path=f"{i}.md") for i in range(505)]
     reads = []

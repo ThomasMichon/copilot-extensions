@@ -48,8 +48,13 @@ def api(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 @pytest.mark.parametrize("present", [False, True])
 def test_direct_vector_delete_requires_matching_rows(api: SimpleNamespace, present: bool) -> None:
     events: list[tuple[str, Any]] = []
+
+    def count_rows(predicate: str) -> int:
+        events.append(("lookup", predicate))
+        return int(present)
+
     table = SimpleNamespace(
-        count_rows=lambda predicate: events.append(("lookup", predicate)) or int(present),
+        count_rows=count_rows,
         delete=lambda predicate: events.append(("delete", predicate)),
     )
     vectors = object.__new__(api.vectors.VectorTable)
@@ -117,10 +122,15 @@ def test_canonical_cleanup_checks_models_before_bucket_effects(
         search=lambda: query,
         delete=lambda predicate: events.append(("content-delete", predicate)),
     )
+
+    def count_rows(predicate: str) -> int:
+        events.append(("lookup", predicate))
+        return int(present)
+
     vector_table = SimpleNamespace(
         name="vectors_code",
         schema=SimpleNamespace(names=["vector"]),
-        count_rows=lambda predicate: events.append(("lookup", predicate)) or int(present),
+        count_rows=count_rows,
         delete=lambda predicate: events.append(("vector-delete", predicate)),
     )
     content = SimpleNamespace(
