@@ -13,6 +13,7 @@ from typing import Any, ParamSpec, TypeVar, cast
 
 from . import agent_policy, config as cfg, output, profile_assignment, sessions, tracking, tracking_write, worktree_identity
 from .launch_preflight import LaunchPreflight
+from .embody_codename import _resolve_codename_anywhere as _resolve_codename_anywhere
 from . import launch_admission, launch_seed_state, embody_resume, embody_completion, embody_receipt
 from . import reclaim_cli, resolve_launch_cli, status_monitor_runtime
 from .worktree_creation import LaunchSeedStagingFailure
@@ -57,7 +58,7 @@ def _monitor_retire_handoff_predecessor(*args: Any, **kwargs: Any) -> tuple[int,
 def _monitor_maybe_process_handoff_record(*args: Any, **kwargs: Any) -> None: _core()._monitor_maybe_process_handoff_record(*args, **kwargs)
 def _monitor_session_state_handoff_path(*args: Any, **kwargs: Any) -> Path | None: return _core_helper("_monitor_session_state_handoff_path", status_monitor_runtime._monitor_session_state_handoff_path)(*args, **kwargs)
 def _monitor_read_session_state_handoff(*args: Any, **kwargs: Any) -> dict[str, Any] | None: return _core_helper("_monitor_read_session_state_handoff", status_monitor_runtime._monitor_read_session_state_handoff)(*args, **kwargs)
-def resolve_worktree_id_by_codename(*args: Any, **kwargs: Any) -> str: return cast(str, _core().resolve_worktree_id_by_codename(*args, **kwargs))
+def resolve_worktree_id_by_codename(*args: Any, **kwargs: Any) -> str | None: return cast(str | None, _core().resolve_worktree_id_by_codename(*args, **kwargs))
 
 
 def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
@@ -173,35 +174,6 @@ def cmd_handoff_cutover(args: argparse.Namespace) -> int:
     rc, response = _handoff_cutover_spawn_result(args)
     output._json_output(response)
     return rc
-
-
-def _resolve_codename_anywhere(codename_arg: str) -> tuple[str | None, str | None]:
-    """Resolve *codename_arg* to a LOCAL worktree id, falling back to a
-    cross-machine SSH scan (pr-attribution-codenames Phase 3) when no local
-    match exists.
-
-    Returns ``(worktree_id, None)`` on a local match, or ``(None, message)``
-    where *message* is a ready-to-surface error string covering all three
-    "not usable" outcomes: genuinely unmatched anywhere, matched on exactly
-    one OTHER machine (fail-closed -- this never attempts a remote launch,
-    only reports where to go), or an ambiguous cross-machine collision.
-    """
-    resolved_id = resolve_worktree_id_by_codename(codename_arg)
-    if resolved_id is not None:
-        return resolved_id, None
-    from . import codename_reverse_lookup
-    try:
-        remote = codename_reverse_lookup.resolve_codename_cross_machine_unique(codename_arg)
-    except codename_reverse_lookup.AmbiguousCodenameError as exc:
-        return None, str(exc)
-    if remote is not None:
-        return None, (
-            f"Codename '{codename_arg}' resolves to worktree "
-            f"'{remote.worktree_id}' on machine '{remote.machine}', not this "
-            f"machine. Resolve/embody it there directly (e.g. SSH to "
-            f"'{remote.machine}') -- remote launch is not supported."
-        )
-    return None, f"No worktree found with codename '{codename_arg}'"
 
 
 def cmd_embody(args: argparse.Namespace) -> int:

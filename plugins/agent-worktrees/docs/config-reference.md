@@ -972,8 +972,8 @@ repos:
 
 ### Persisted model/effort/context preference at launch
 
-Every launch built by `_build_launch_cmd` (interactive worktree create,
-resume, and recovery) appends `--model`, `--reasoning-effort`, and `--context`
+Fresh-conversation launches built by `_build_launch_cmd` append `--model`,
+`--reasoning-effort`, and `--context`
 flags derived from the persisted `~/.copilot/settings.json` keys `model`,
 `effortLevel`, and `contextTier` — whichever of the three are present and
 non-empty. This exists because Copilot CLI has been observed to ignore its
@@ -984,6 +984,15 @@ facility's `agent-machines` plugin, which is typically the sole writer of
 that settings file). The settings file may contain `//` line comments
 (JSON-with-comments); the reader tolerates them rather than silently
 dropping every preference on a strict-JSON parse failure.
+
+Resume, including recovery, embodiment and restart of an existing conversation,
+does not inject ambient `model` or `effortLevel` defaults. Copilot retains the
+conversation's own model selection, including Fusion routing/tier or named-model
+reasoning effort. Fusion tier is not reasoning effort. Context remains an
+independent launch preference and still uses `contextTier` when not overridden.
+The resume target is selected before preference injection. Embodiment refuses a
+fresh/resume transition during preparation rather than launching a command with
+the wrong preference policy.
 
 An explicit `--model`, `--reasoning-effort`, or `--context` already present
 *anywhere* in the assembled launch command — a configured `launch` template,
