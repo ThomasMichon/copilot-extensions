@@ -20,7 +20,7 @@ def validate(decl: dict[str, Any]) -> None:
     """Raise ``ValueError`` for an invalid ``package.source`` declaration."""
     if "source" not in decl:
         return
-    if decl.get("manager") == "versioned-python-tool":
+    if decl.get("type") == "package" and decl.get("manager") == "versioned-python-tool":
         return  # local path only; validated with that manager's other fields
     source = decl["source"]
     if decl.get("type") != "package" or decl.get("manager") not in SOURCE_MANAGERS:

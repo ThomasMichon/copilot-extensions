@@ -8,19 +8,23 @@ come from the plugin's shipped ``versioned_runtime`` helpers.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from agent_machines import managed_python_tool as T
+from agent_machines import package_source
 from agent_machines import resources as R
 from agent_machines.manifest import ManifestError, load_package
 from agent_machines.resources import ResourceContext, apply_resources
@@ -40,6 +44,8 @@ class FakeUv:
         self.rig, self.real_venv = rig, real_venv
         self.calls: list[str] = []
         self.generations: list[str] = []
+        #: (step, cwd, argv) of every child, in order
+        self.invocations: list[tuple[str, Path, list[str]]] = []
         #: step -> an exception instance to raise, or an int return code to report
         self.fail: dict[str, BaseException | int] = {}
         self.install_effect: Callable[[Path], None] | None = None
@@ -56,9 +62,12 @@ class FakeUv:
             return "verify"
         raise AssertionError(f"unexpected child: {argv}")
 
-    def __call__(self, argv, *, cwd, timeout, custody):  # noqa: ANN001
+    def __call__(
+        self, argv: list[str], *, cwd: Path, timeout: float, custody: T.Custody,
+    ) -> subprocess.CompletedProcess[str]:
         step = self.step(argv)
         self.calls.append(step)
+        self.invocations.append((step, cwd, list(argv)))
         assert custody.descriptor >= 0 and custody.root == self.rig.root.resolve()
         self.generations.append(custody.generation)
         outcome = self.fail.get(step)
@@ -103,7 +112,8 @@ class FakeUv:
             self.install_effect(python)
 
     def _verify(self, argv: list[str]) -> None:
-        assert argv[4:6] == ["demo-tool", self.rig.wheel_version()]
+        # A fresh build verifies the exact wheel version; a reused generation passes "-" (unknown).
+        assert argv[4] == "demo-tool" and argv[5] in {self.rig.wheel_version(), "-"}, argv
 
 
 class Rig:
@@ -114,6 +124,7 @@ class Rig:
         self.root = tmp_path / "root"
         self.bin = tmp_path / "bin"
         self.runtime = T._load_runtime()
+        self.overrides: dict[str, Any] = {}  # declaration fields a test changes (python, entry_points, id, ...)
         self.uv = FakeUv(self, real_venv=real_venv)
         monkeypatch.setattr(T, "_run_child", self.uv)
         monkeypatch.setattr(
@@ -132,11 +143,11 @@ class Rig:
         return self._version
 
     @property
-    def declaration(self) -> dict:
+    def declaration(self) -> dict[str, Any]:
         return {
             "type": "package", "id": "demo-tool", "manager": T.MANAGER,
             "source": {"path": str(self.src)}, "entry_points": list(ENTRIES),
-            "install_root": str(self.root), "bin_dir": str(self.bin),
+            "install_root": str(self.root), "bin_dir": str(self.bin), **self.overrides,
         }
 
     def reconcile(self, *, dry_run: bool = False, lock_timeout: float = 5.0) -> T.Outcome:
@@ -148,7 +159,8 @@ class Rig:
         return sorted(p.name for p in versions.iterdir()) if versions.is_dir() else []
 
     def current(self) -> str | None:
-        return self.runtime.current_version(self.root)
+        current: str | None = self.runtime.current_version(self.root)
+        return current
 
     def shim(self, entry: str = "demo-a") -> Path:
         return self.bin / (entry + (".cmd" if WIN else ""))
@@ -238,7 +250,7 @@ with rt._kernel_lease(Path(sys.argv[1]), "install", kind="reconcile", shared=Fal
 """
 
 
-def _first_line(proc: subprocess.Popen, timeout: float = 30.0) -> str:
+def _first_line(proc: subprocess.Popen[str], timeout: float = 30.0) -> str:
     assert proc.stdout is not None
     stream = proc.stdout
     box: list[str] = []
@@ -249,8 +261,8 @@ def _first_line(proc: subprocess.Popen, timeout: float = 30.0) -> str:
     return box[0].strip()
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
-    if WIN:
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    if sys.platform == "win32":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
     else:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -280,7 +292,7 @@ def test_a_reconcile_that_waited_rechecks_under_the_lock_and_does_not_rebuild(
     real_plan = T._plan
     state = {"racing": False}
 
-    def plan_then_lose_the_race(runtime, spec, payload_hash):  # noqa: ANN001
+    def plan_then_lose_the_race(runtime: Any, spec: T.ToolSpec, payload_hash: str) -> T.Plan:
         plan = real_plan(runtime, spec, payload_hash)
         if not state["racing"]:
             state["racing"] = True
@@ -296,7 +308,7 @@ def test_a_reconcile_that_waited_rechecks_under_the_lock_and_does_not_rebuild(
 # --------------------------------------------------------------------------- #
 # Failures keep the previous selection
 # --------------------------------------------------------------------------- #
-def _installed_then_bumped(rig: Rig) -> dict:
+def _installed_then_bumped(rig: Rig) -> dict[str, Any]:
     assert rig.reconcile().action == "install"
     rig.set_version("0.2.0")
     return {"selected": rig.current(), "shims": {e: rig.shim(e).read_bytes() for e in ENTRIES}}
@@ -373,10 +385,10 @@ def test_run_child_settles_or_leaves_unconfirmed_as_the_owned_runner_reports(
     class ChildLaunchError(RuntimeError):
         pass
 
-    seen: dict = {}
-    mode: dict = {}
+    seen: dict[str, Any] = {}
+    mode: dict[str, Any] = {}
 
-    def run_owned(argv, **kwargs):  # noqa: ANN001
+    def run_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.update(kwargs)
         failure = mode.get("raise")
         if failure:
@@ -476,7 +488,8 @@ def test_a_stale_own_launcher_is_repaired_without_a_rebuild(rig: Rig) -> None:
     calls = list(rig.uv.calls)
     out = rig.reconcile()
     assert out.action == "repair" and rig.shim("demo-a").read_text() == good
-    assert rig.uv.calls == calls and rig.current() == "0.1.0"
+    # no rebuild: the generation is reused, and verified like a fresh one before launchers are republished
+    assert rig.uv.calls == [*calls, "verify"] and rig.current() == "0.1.0"
 
 
 # --------------------------------------------------------------------------- #
@@ -498,7 +511,7 @@ def test_after_a_switch_an_old_process_keeps_its_slot_and_a_new_start_uses_the_n
     probe.write_text(PROBE)
     assert rig.reconcile().action == "install"
 
-    def start(*args: str) -> subprocess.Popen:
+    def start(*args: str) -> subprocess.Popen[str]:
         return subprocess.Popen(
             [str(rig.shim()), str(probe), *args], stdout=subprocess.PIPE, text=True,
             start_new_session=not WIN,
@@ -525,10 +538,431 @@ def test_after_a_switch_an_old_process_keeps_its_slot_and_a_new_start_uses_the_n
 
 
 # --------------------------------------------------------------------------- #
+# Review fixes: deployed layout, ownership, launcher publication, reuse, ordering,
+# unsupported input and staging
+# --------------------------------------------------------------------------- #
+def _installed_layout(tmp_path: Path) -> tuple[Path, Path]:
+    """A copy of the package as a runtime environment holds it, next to a separate payload."""
+    site = tmp_path / "site-packages"
+    shutil.copytree(
+        Path(T.__file__).resolve().parent, site / "agent_machines",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    payload = tmp_path / "payload"
+    (payload / "scripts").mkdir(parents=True)
+    for name in T._REQUIRED_HELPERS:
+        shutil.copy2(SCRIPTS / name, payload / "scripts" / name)
+    (payload / "plugin.json").write_text("{}", encoding="utf-8")
+    return site, payload
+
+
+def _run_installed(site: Path, code: str, payload: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k != T.PAYLOAD_ROOT_ENV}
+    env["PYTHONPATH"] = os.pathsep.join([str(site), *sys.path])  # the installed copy resolves first
+    if payload is not None:
+        env[T.PAYLOAD_ROOT_ENV] = str(payload)
+    return subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300,
+    )
+
+
+def test_the_helpers_resolve_from_the_deployed_payload_not_from_the_installed_package(
+    tmp_path: Path,
+) -> None:
+    site, payload = _installed_layout(tmp_path)
+    code = (
+        "import json, agent_machines.managed_python_tool as T\n"
+        "runtime = T._load_runtime()\n"
+        "print(json.dumps([T.__file__, str(T._scripts_dir()), runtime.__file__]))\n"
+    )
+    done = _run_installed(site, code, payload)
+    assert done.returncode == 0, done.stderr
+    module, scripts, runtime = json.loads(done.stdout)
+    assert Path(module).is_relative_to(site)  # really the installed copy, not the source tree
+    assert Path(scripts) == payload / "scripts"
+    assert Path(runtime).is_relative_to(payload / "scripts")
+
+
+def test_without_a_payload_the_installed_package_says_where_it_looked(tmp_path: Path) -> None:
+    site, _payload = _installed_layout(tmp_path)
+    (tmp_path / "scripts").mkdir()  # the source-tree guess holds only part of the helper family
+    shutil.copy2(SCRIPTS / "versioned_runtime.py", tmp_path / "scripts" / "versioned_runtime.py")
+    code = (
+        "import agent_machines.managed_python_tool as T\n"
+        "try:\n"
+        "    T._scripts_dir()\n"
+        "except T.ToolError as exc:\n"
+        "    print(exc)\n"
+    )
+    done = _run_installed(site, code)
+    assert done.returncode == 0, done.stderr
+    assert T.PAYLOAD_ROOT_ENV in done.stdout and str(tmp_path / "scripts") in done.stdout
+
+
+UV = shutil.which("uv")
+
+#: A PEP 517 backend that ships with the project and needs nothing from an index, so the real-uv
+#: test builds, installs and runs a wheel with no network.
+BACKEND = '''\
+import base64, hashlib, zipfile
+from pathlib import Path
+
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    dist = "demo_tool-0.1.0"
+    files = {
+        "demo_tool.py": Path("demo_tool.py").read_bytes(),
+        dist + ".dist-info/METADATA": b"Metadata-Version: 2.1\\nName: demo-tool\\nVersion: 0.1.0\\n",
+        dist + ".dist-info/WHEEL": (
+            b"Wheel-Version: 1.0\\nGenerator: demo\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"),
+        dist + ".dist-info/entry_points.txt": (
+            b"[console_scripts]\\ndemo-a = demo_tool:main\\ndemo-b = demo_tool:main\\n"),
+    }
+    record = [
+        f"{n},sha256={base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b'=').decode()},{len(d)}"
+        for n, d in files.items()
+    ] + [dist + ".dist-info/RECORD,,"]
+    files[dist + ".dist-info/RECORD"] = ("\\n".join(record) + "\\n").encode()
+    name = dist + "-py3-none-any.whl"
+    with zipfile.ZipFile(Path(wheel_directory) / name, "w") as archive:
+        for member, data in files.items():
+            archive.writestr(member, data)
+    return name
+'''
+
+
+@pytest.mark.skipif(UV is None, reason="uv is not installed")
+def test_a_real_uv_install_works_from_the_installed_layout(tmp_path: Path) -> None:
+    site, payload = _installed_layout(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "_backend"\nbackend-path = ["."]\n'
+        '[project]\nname = "demo-tool"\nversion = "0.1.0"\n', encoding="utf-8",
+    )
+    (project / "_backend.py").write_text(BACKEND, encoding="utf-8")
+    (project / "demo_tool.py").write_text('def main():\n    print("demo-tool 0.1.0")\n', encoding="utf-8")
+    root, bin_dir = tmp_path / "root", tmp_path / "bin"
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "import agent_machines.managed_python_tool as T\n"
+        f"desired = {{'id': 'demo-tool', 'manager': T.MANAGER, 'source': {{'path': {str(project)!r}}},\n"
+        f"           'entry_points': ['demo-a', 'demo-b'], 'install_root': {str(root)!r},\n"
+        f"           'bin_dir': {str(bin_dir)!r}}}\n"
+        "plat = 'windows' if T._windows() else 'linux'\n"
+        f"outs = [T.reconcile(desired, platform=plat, home=Path({str(tmp_path)!r}), dry_run=False)\n"
+        "        for _ in range(2)]\n"
+        "print(json.dumps([T.__file__, [[o.action, o.detail] for o in outs]]))\n"
+    )
+    done = _run_installed(site, code, payload)
+    assert done.returncode == 0, done.stderr
+    module, outs = json.loads(done.stdout)
+    assert Path(module).is_relative_to(site)
+    assert [action for action, _ in outs] == ["install", "none"], outs
+    shim = bin_dir / ("demo-a.cmd" if WIN else "demo-a")
+    ran = subprocess.run([str(shim)], capture_output=True, text=True, timeout=120)
+    assert ran.returncode == 0 and ran.stdout.strip() == "demo-tool 0.1.0", ran.stderr
+    # The build ran in a staged copy: the project is untouched, and the stage went with the candidate.
+    assert sorted(p.name for p in project.iterdir()) == ["_backend.py", "demo_tool.py", "pyproject.toml"]
+    assert not any((root / "staging").iterdir())
+
+
+# --- the install root belongs to one tool -------------------------------------------------- #
+def test_a_root_owned_by_another_tool_is_refused_with_no_writes(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
+    assert record == {"schema": 1, "manager": T.MANAGER, "id": "demo-tool"}
+    before, calls, current = rig.tree(), list(rig.uv.calls), rig.current()
+    rig.overrides["id"] = "other-tool"
+    for dry_run in (False, True):
+        out = rig.reconcile(dry_run=dry_run)
+        assert out.action == "blocked" and "belongs to another install" in out.detail
+    assert rig.tree() == before and rig.uv.calls == calls and rig.current() == current
+
+
+def test_a_non_empty_root_without_an_ownership_record_is_refused(rig: Rig) -> None:
+    rig.root.mkdir()
+    (rig.root / "something.txt").write_text("not ours", encoding="utf-8")
+    before = rig.tree()
+    out = rig.reconcile()
+    assert out.action == "blocked" and "not empty" in out.detail
+    assert rig.tree() == before and rig.uv.calls == []
+
+
+def test_a_root_holding_only_lease_files_is_claimed(rig: Rig) -> None:
+    with rig.runtime._kernel_lease(rig.root, "install", kind="reconcile", shared=False, timeout=5):
+        pass  # what a crash between taking the lease and recording the owner leaves behind
+    assert (rig.root / ".reconcile-leases").is_dir()
+    assert rig.reconcile().action == "install"
+    assert (rig.root / T.OWNER_FILE).is_file()
+
+
+# --- shared launcher directory: atomic no-overwrite publish -------------------------------- #
+def _tool_spec(tmp_path: Path, name: str, entries: tuple[str, ...] = ("demo-a",)) -> T.ToolSpec:
+    return T.ToolSpec(
+        name=name, source=tmp_path / "src", entry_points=entries, root=tmp_path / name,
+        bin_dir=tmp_path / "bin", python=None,
+    )
+
+
+def test_two_installs_racing_for_one_launcher_name_leave_exactly_one_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = _tool_spec(tmp_path, "tool-a"), _tool_spec(tmp_path, "tool-b")
+    real, seen, gate = T._shim_state, threading.local(), threading.Barrier(2)
+
+    def state(spec: T.ToolSpec, entry: str) -> tuple[str, Path]:
+        found = real(spec, entry)
+        if not getattr(seen, "waited", False):
+            seen.waited = True
+            gate.wait(timeout=10)  # both installs have now seen the name as absent
+        return found
+
+    monkeypatch.setattr(T, "_shim_state", state)
+    results: dict[str, object] = {}
+
+    def publish(spec: T.ToolSpec) -> None:
+        try:
+            results[spec.name] = T._write_shims(spec)
+        except T.Blocked as exc:
+            results[spec.name] = exc
+
+    threads = [threading.Thread(target=publish, args=(spec,)) for spec in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    winners = [name for name, result in results.items() if isinstance(result, T.Published)]
+    losers = [name for name, result in results.items() if isinstance(result, T.Blocked)]
+    assert len(winners) == 1 and len(losers) == 1, results
+    assert "created by another install" in str(results[losers[0]])
+    shim = tmp_path / "bin" / ("demo-a.cmd" if WIN else "demo-a")
+    assert f"id={winners[0]} " in shim.read_text(encoding="utf-8")  # the loser changed nothing
+    assert sorted(p.name for p in shim.parent.iterdir()) == [shim.name]  # and left no temp file
+
+
+def test_a_failed_publish_undoes_the_launchers_it_created_and_restores_those_it_replaced(
+    tmp_path: Path,
+) -> None:
+    spec = _tool_spec(tmp_path, "tool-a", entries=("demo-a", "demo-b", "demo-c"))
+    T._write_shims(spec)
+    stale = T._shim_path(spec, "demo-a")
+    old = stale.read_bytes().replace(b"current-version", b"old-selector")
+    stale.write_bytes(old)  # ours but outdated: the next publish replaces it
+    T._shim_path(spec, "demo-b").unlink()  # missing: the next publish creates it
+    T._shim_path(spec, "demo-c").write_text("echo not ours", encoding="utf-8")  # foreign: blocks
+    with pytest.raises(T.Blocked):
+        T._write_shims(spec)
+    assert stale.read_bytes() == old  # replaced, then put back
+    assert not T._shim_path(spec, "demo-b").exists()  # created, then removed
+    assert T._shim_path(spec, "demo-c").read_text(encoding="utf-8") == "echo not ours"
+
+
+# --- what may be reused ---------------------------------------------------------------------- #
+def test_a_changed_interpreter_request_is_a_different_install(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    first = rig.current()
+    rig.overrides["python"] = "3.11"
+    out = rig.reconcile()
+    assert out.action == "update", out.detail
+    venv = [argv for step, _cwd, argv in rig.uv.invocations if step == "venv"][-1]
+    assert venv[-2:] == ["--python", "3.11"]
+    assert rig.current() != first and (rig.current() or "").startswith("0.1.0+repair.")
+    assert rig.reconcile().action == "none"  # and it is stable afterwards
+
+
+def test_a_changed_entry_point_list_is_a_different_install(rig: Rig) -> None:
+    assert rig.reconcile().action == "install"
+    rig.overrides["entry_points"] = ["demo-a"]
+    out = rig.reconcile()
+    assert out.action == "update", out.detail
+    assert rig.reconcile().action == "none"
+
+
+def test_a_reused_generation_is_verified_before_it_is_selected(rig: Rig) -> None:
+    rig.reconcile()  # 0.1.0
+    rig.set_version("0.2.0")
+    rig.reconcile()  # 0.1.0 is kept as the rollback generation
+    rig.set_version("0.1.0")  # the source is back to what the kept generation holds
+    before = len(rig.uv.calls)
+    out = rig.reconcile()
+    assert out.action == "update" and rig.current() == "0.1.0", out.detail
+    assert rig.uv.calls[before:] == ["verify"]  # reused without a build, but verified first
+    assert rig.uv.invocations[-1][2][5] == "-"  # (the wheel version is not known on reuse)
+
+
+def test_a_reused_generation_that_does_not_verify_is_rebuilt_not_selected(rig: Rig) -> None:
+    rig.reconcile()
+    rig.set_version("0.2.0")
+    rig.reconcile()
+    scripts = rig.root / "versions" / "0.1.0" / ("Scripts" if WIN else "bin")
+    (scripts / ("demo-b" + (".exe" if WIN else ""))).unlink()  # the kept generation lost an entry
+    rig.set_version("0.1.0")
+    out = rig.reconcile()
+    assert out.action == "update", out.detail
+    assert (rig.current() or "").startswith("0.1.0+repair.")
+    assert rig.uv.calls[-5:] == ["verify", "build", "venv", "pip", "verify"]
+
+
+# --- the selector moves last ------------------------------------------------------------------ #
+def test_every_launcher_exists_before_the_selector_moves(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = rig.runtime.activate
+    seen: dict[str, dict[str, bool]] = {}
+
+    def activate(root: Path, generation: str, **kwargs: Any) -> Any:
+        seen["shims"] = {entry: rig.shim(entry).is_file() for entry in ENTRIES}
+        return real(root, generation, **kwargs)
+
+    monkeypatch.setattr(rig.runtime, "activate", activate)
+    assert rig.reconcile().action == "install"
+    assert seen["shims"] == {entry: True for entry in ENTRIES}
+
+
+def test_a_launcher_lost_to_another_install_keeps_the_old_selection(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig.overrides["entry_points"] = ["demo-a"]
+    assert rig.reconcile().action == "install"
+    first, old = rig.current(), rig.shim("demo-a").read_bytes()
+    rig.overrides["entry_points"] = list(ENTRIES)  # demo-b is new
+    real = T._create_exclusive
+
+    def lose_the_race(path: Path, data: bytes, **kwargs: Any) -> None:
+        if path.name.startswith("demo-b"):
+            raise FileExistsError(path)  # someone else created it between the check and the publish
+        real(path, data, **kwargs)
+
+    monkeypatch.setattr(T, "_create_exclusive", lose_the_race)
+    out = rig.reconcile()
+    assert out.action == "blocked" and "created by another install" in out.detail
+    assert rig.current() == first and rig.shim("demo-a").read_bytes() == old
+    assert not rig.shim("demo-b").exists()
+
+
+def test_a_failed_switch_undoes_the_launchers_the_run_created(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig.overrides["entry_points"] = ["demo-a"]
+    assert rig.reconcile().action == "install"
+    first = rig.current()
+    rig.overrides["entry_points"] = list(ENTRIES)
+
+    def boom(root: Path, generation: str, **kwargs: object) -> None:
+        raise OSError("selector write failed")
+
+    monkeypatch.setattr(rig.runtime, "activate", boom)
+    out = rig.reconcile()
+    assert out.action == "error" and "selector write failed" in out.detail
+    assert rig.current() == first and not rig.shim("demo-b").exists()
+
+
+def test_a_launcher_whose_resolved_generation_vanished_repins_to_the_current_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    assert rig.reconcile().action == "install"
+    slot = rig.root / "versions" / "0.1.0"
+    python = slot / ("Scripts" if WIN else "bin") / ("python.exe" if WIN else "python")
+    done = subprocess.run(  # the shim resolved "9.9.9", which a switch and its cleanup have since removed
+        [str(python), str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), "9.9.9",
+         "demo-a", str(probe)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert Path(done.stdout.strip()).name == "0.1.0"
+
+
+# --- unsupported input is an explicit error, never an exception ------------------------------- #
+def test_a_symlink_in_the_source_is_an_explicit_error_before_any_change(rig: Rig) -> None:
+    try:
+        (rig.src / "linked.py").symlink_to(rig.src / "demo_tool.py")
+    except (OSError, NotImplementedError):
+        pytest.skip("symbolic links cannot be created here")
+    before = rig.tree()
+    for dry_run in (False, True):
+        out = rig.reconcile(dry_run=dry_run)
+        assert out.action == "error" and "symbolic link" in out.detail
+    assert rig.tree() == before and rig.uv.calls == [] and not rig.root.exists()
+
+
+def test_an_input_the_fingerprint_cannot_cover_is_an_error_not_an_exception(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unsupported(paths: object, **kwargs: object) -> str:
+        raise ValueError("unsupported file type")
+
+    monkeypatch.setattr(rig.runtime, "fingerprint_source", unsupported)
+    out = rig.reconcile()
+    assert out.action == "error" and "cannot fingerprint" in out.detail
+    assert "unsupported file type" in out.detail and rig.uv.calls == [] and not rig.root.exists()
+
+
+def test_an_unexpected_oserror_or_valueerror_is_reported_as_an_error_outcome(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(T, "_project", lambda source: (_ for _ in ()).throw(ValueError("odd metadata")))
+    out = rig.reconcile()
+    assert out.action == "error" and "unexpected ValueError: odd metadata" in out.detail
+
+
+def test_a_source_on_a_non_package_resource_is_not_waved_through_by_this_manager() -> None:
+    with pytest.raises(ValueError, match="package source is only valid"):
+        package_source.validate({"type": "file", "manager": T.MANAGER, "source": {"path": "/x"}})
+    package_source.validate({"type": "package", "manager": T.MANAGER, "source": {"path": "/x"}})
+
+
+# --- the build is staged inside the root and reclaimed with the candidate ---------------------- #
+def test_the_build_is_staged_inside_the_root_and_nothing_is_left_in_temp_or_the_project(rig: Rig) -> None:
+    project = sorted(p.name for p in rig.src.iterdir())
+
+    def temp_wheels() -> set[str]:
+        return {p.name for p in Path(tempfile.gettempdir()).glob("demo-tool-wheel-*")}
+
+    before = temp_wheels()
+    assert rig.reconcile().action == "install"
+    _step, cwd, argv = next(inv for inv in rig.uv.invocations if inv[0] == "build")
+    staging = rig.root.resolve() / "staging"
+    assert Path(argv[argv.index("--out-dir") + 1]).is_relative_to(staging)
+    assert cwd.is_relative_to(staging)  # built from the staged copy, not from the project
+    assert not any(staging.iterdir())  # reclaimed with the candidate
+    assert temp_wheels() == before and sorted(p.name for p in rig.src.iterdir()) == project
+
+
+def test_a_settled_failure_removes_the_stage_with_the_candidate(rig: Rig) -> None:
+    rig.uv.fail["pip"] = 2
+    assert rig.reconcile().action == "error"
+    assert not any((rig.root / "staging").iterdir()) and rig.slots() == []
+
+
+def test_an_unconfirmed_stop_keeps_the_stage_while_its_lease_is_held_and_reclaims_it_after(
+    rig: Rig,
+) -> None:
+    _installed_then_bumped(rig)
+    rig.uv.fail["pip"] = RuntimeError("stop API failed")
+    assert rig.reconcile().action == "error"
+    stage = rig.root.resolve() / "staging" / "0.2.0"
+    assert stage.is_dir()  # kept with the unconfirmed candidate
+    rig.uv.fail.clear()
+    with rig.runtime.construction_lease(rig.root, "0.2.0"):  # the unconfirmed writer's owner is still there
+        assert rig.reconcile().action == "update"
+        assert stage.is_dir()  # never deleted under a writer
+    rig.set_version("0.3.0")
+    rig.reconcile()
+    assert not stage.exists()  # reclaimed once its owner was gone
+
+
+# --------------------------------------------------------------------------- #
 # Manifest, merge and resource handler
 # --------------------------------------------------------------------------- #
-def _decl(**over: object) -> dict:
-    decl: dict = {
+def _decl(**over: object) -> dict[str, Any]:
+    decl: dict[str, Any] = {
         "type": "package", "id": "demo-tool", "manager": T.MANAGER,
         "source": {"path": "tools/demo"}, "entry_points": ["demo-b", "demo-a"],
     }
@@ -536,7 +970,7 @@ def _decl(**over: object) -> dict:
     return decl
 
 
-def _pkg(tmp_path: Path, name: str, resources: list[dict]):
+def _pkg(tmp_path: Path, name: str, resources: list[dict[str, Any]]) -> Any:
     path = write_package(tmp_path / name.replace("/", "_"), "pkg.yaml",
                          base_package(name=name, gate=["box-1"], resources=resources))
     return load_package(path, source_repo=name.split("/")[0])
@@ -568,7 +1002,9 @@ def test_a_valid_declaration_resolves_with_its_options_and_an_anchored_source(tm
         ({"python": "--upgrade"}, "python"),
     ],
 )
-def test_the_manifest_rejects_an_invalid_declaration(tmp_path: Path, patch: dict, message: str) -> None:
+def test_the_manifest_rejects_an_invalid_declaration(
+    tmp_path: Path, patch: dict[str, Any], message: str,
+) -> None:
     with pytest.raises(ManifestError, match=message):
         _pkg(tmp_path, "acme/a", [_decl(**patch)])
 
@@ -593,7 +1029,7 @@ def test_conflicting_options_across_packages_are_a_resource_conflict(tmp_path: P
 
 
 def _ctx(tmp_path: Path) -> ResourceContext:
-    def no_package_manager(argv):  # noqa: ANN001
+    def no_package_manager(argv: list[str]) -> R.RunOutcome:
         pytest.fail(f"no package-manager command may run for this manager: {argv}")
 
     return ResourceContext(home=tmp_path, repo_paths={"acme": tmp_path}, platform=PLATFORM,
@@ -644,10 +1080,10 @@ def test_uv_tool_argv_resolution_and_apply_do_not_involve_the_managed_tool(
     desired = next(r for r in resolved if r.type == "package").desired
     assert not {"entry_points", "install_root", "bin_dir", "python"} & set(desired)
     monkeypatch.setattr(T, "reconcile", lambda *a, **k: pytest.fail("uv-tool must not use the managed tool"))
-    monkeypatch.setattr(R.shutil, "which", lambda name: "uv")
+    monkeypatch.setattr(shutil, "which", lambda name: "uv")
     calls: list[list[str]] = []
 
-    def runner(argv):  # noqa: ANN001
+    def runner(argv: list[str]) -> R.RunOutcome:
         calls.append(argv)
         return R.RunOutcome(0, "", "")
 

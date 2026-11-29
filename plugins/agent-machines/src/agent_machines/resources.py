@@ -586,20 +586,8 @@ class PackageResourceHandler(ResourceHandler):
         outcome = managed_python_tool.reconcile(
             d, platform=ctx.platform, home=ctx.home, dry_run=dry_run,
         )
-        if outcome.action == "skip":
-            return ResourceResult(
-                self.TYPE, d["id"], False, dry_run, "skip", skipped_reason=outcome.reason,
-            )
-        if outcome.action == "blocked":
-            return ResourceResult(
-                self.TYPE, d["id"], False, dry_run, "blocked",
-                detail=outcome.detail, blocked_reason=outcome.reason,
-            )
-        if outcome.action == "error":
-            return ResourceResult(self.TYPE, d["id"], True, False, "error", detail=outcome.detail)
-        return ResourceResult(
-            self.TYPE, d["id"], outcome.changed, dry_run, outcome.action, detail=outcome.detail,
-        )
+        changed, planned, action, fields = outcome.as_result(dry_run)
+        return ResourceResult(self.TYPE, d["id"], changed, planned, action, **fields)
 
     def apply(
         self, resolved: ResolvedResource, ctx: ResourceContext, dry_run: bool

@@ -356,46 +356,74 @@ resources:
 ```
 
 The install root holds immutable generations (`versions/<generation>`), a
-plain-text `current-version` selector, and a `launcher/` directory; each entry
-point gets a launcher in the shared `bin_dir`. The runtime helpers are the
-plugin's shipped `versioned_runtime` family, and children run through
-`installer_engine_process.run_owned`.
+plain-text `current-version` selector, an ownership record
+(`.agent-machines-tool.json`), a `staging/` directory for in-progress builds and
+a `launcher/` directory; each entry point gets a launcher in the shared
+`bin_dir`. The runtime helpers are the plugin's shipped `versioned_runtime`
+family, and children run through `installer_engine_process.run_owned`.
 
 - **One owner at a time.** A reconcile takes an exclusive kernel lease on the
   normalized install root and re-checks under it, so a second reconcile waits
   (and reports `blocked` after the timeout). The lock file is never deleted and
   the OS releases it when its holder dies; there is no PID or timestamp
   staleness logic.
-- **Build, verify, then switch.** The source is built into a wheel, installed
-  into a new private generation, and its version and entry points are verified.
-  Only then is the generation marked complete and `current-version` switched
-  atomically. A failed build, install or verification leaves the previous
-  selection untouched and discards the candidate. A source change without a
-  version bump installs a new generation (`<version>+repair.<id>`).
+- **One tool per install root.** The root records its owner (manager and `id`)
+  under that lease. A root that is non-empty without the record, or that records
+  another `id`, is reported `blocked` with no changes (also for `--dry-run`), so
+  two tools never flip each other's `current-version` or collect each other's
+  generations. Give each tool its own `install_root`.
+- **Build, verify, then switch.** The source is copied into `staging/<generation>/`
+  inside the root and built into a wheel there (the project is never written to),
+  installed into a new private generation, and its version and every declared entry
+  point are verified. Only then is the generation marked complete. All launchers
+  are published **before** `current-version` is switched atomically; if a launcher
+  cannot be published or the switch fails, the previous selection stays and the
+  launchers this run created or replaced are put back. A failed build, install or
+  verification leaves the previous selection untouched and discards the candidate
+  together with its stage.
+- **What counts as the same install.** A generation is reused only if the source
+  fingerprint **and** the declaration (`python`, `entry_points`) match. A source
+  change without a version bump, or a changed `python` or `entry_points`, installs a
+  new generation (`<version>+repair.<id>`). A generation that is reused (for example
+  the rollback generation after reverting the source) is verified like a fresh one
+  first; one that no longer verifies is not selected, a new generation is built.
+- **Unsupported input.** A symbolic link in the source, or anything else the
+  source fingerprint cannot cover, is reported as an `error` for that resource
+  before any change; it never aborts the rest of the run.
 - **Unconfirmed stops.** If a child's process tree cannot be confirmed stopped (a
   timeout whose teardown failed, or a stop-API error) nothing is switched and the
-  candidate is kept untouched: its construction lease stays held by the installer
-  guardian while the process runs, cleanup skips it, and the next run retries in
-  a new generation. A process still running from the candidate after install also
-  blocks publication.
+  candidate and its stage are kept untouched: its construction lease stays held by
+  the installer guardian while the process runs, cleanup skips them, and the next
+  run retries in a new generation. A later run reclaims the stage once that lease is
+  free. A process still running from the candidate after install also blocks
+  publication.
 - **Running tools keep their slot.** A launcher resolves the selected generation
   once per start and holds a shared lease on it while the tool runs, so a switch
-  never changes a running process and a new start uses the new generation.
+  never changes a running process and a new start uses the new generation. If the
+  resolved generation was removed before the lease could be taken, the launcher
+  resolves `current-version` again and pins that.
 - **Cleanup.** After a switch, idle generations are removed, except the current
   one, the generation just replaced (kept for rollback) and any generation with
   a live lease or process. A kept generation is reclaimed by a later update once
   its owner has exited. Cleanup output may include the runtime's own
   `gc:` notices.
-- **Shared launcher directory.** A launcher is only written when it is absent or
-  already owned (by its first-line marker, id and root). An existing command that
-  is not owned, including a Windows `.exe`/`.bat`/`.com` that `PATHEXT` would run
-  first (for example from an earlier `uv tool install`), is never overwritten:
-  the resource reports `blocked` until it is removed.
+- **Shared launcher directory.** A launcher is created with an atomic
+  no-overwrite publish, so of two installs racing for one name exactly one wins
+  and the loser reports `blocked` having changed nothing. An outdated launcher is
+  replaced only while it still carries this install's first-line marker (id and
+  root). An existing command that is not owned, including a Windows
+  `.exe`/`.bat`/`.com` that `PATHEXT` would run first (for example from an earlier
+  `uv tool install`), is never overwritten: the resource reports `blocked` until it
+  is removed.
 - **No-op and dry-run.** A current install takes no lock and writes nothing.
   `--dry-run` reads state without taking a lease and writes nothing.
 
-Constraints: the manager needs `uv` on `PATH`, and the plugin's `scripts/`
-helpers beside the installed package (the layout the marketplace installs).
+Constraints: the manager needs `uv` on `PATH` and the plugin payload's `scripts/`
+helpers. It finds them through `AGENT_MACHINES_PAYLOAD_ROOT` (which the
+`agent-machines` launcher exports for the payload it runs from), and only without
+it falls back to the `scripts/` directory beside the package's own source tree
+(a checkout or an editable install). The installed package lives in a separate
+runtime environment, so it is never assumed to sit next to the payload.
 
 #### Minimum plus known-bad exclusions
 

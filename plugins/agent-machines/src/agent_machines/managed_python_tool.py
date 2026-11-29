@@ -12,15 +12,28 @@ A reconcile takes one kernel lease (``versioned_runtime``'s ``_kernel_lease``,
 kind ``reconcile``) on the install root, so a concurrent reconcile waits or is
 reported blocked. The lock file is never deleted and the OS releases it when
 its holder dies; nothing here reads a PID or a timestamp to decide ownership.
-Under the lease it re-checks, builds a wheel, installs it into a *new*
-generation through ``installer_engine_process.run_owned`` (holding that slot's
-construction lease), verifies the version and entry points, marks the slot
-complete and only then switches ``current-version``. A failed build, install or
-verification leaves the previous selection untouched. If a child's process tree
+
+The install root belongs to exactly one tool: it carries an ownership record
+(``.agent-machines-tool.json``: manager and id) written under that lease. A root
+that is non-empty without the record, or that records another id, is refused with
+no changes (also for a dry run), so two tools can never flip each other's
+selector or collect each other's generations.
+
+Under the lease it re-checks, then builds a wheel from a copy of the source staged
+inside the root (``staging/<generation>/``, reclaimed with the candidate's
+construction lease), installs it into a *new* generation through
+``installer_engine_process.run_owned`` (holding that slot's construction lease),
+verifies the version and every declared entry point, marks the slot complete and
+only then switches ``current-version``. What may be reused is decided by the
+source fingerprint *and* the declaration (interpreter, entry points), and a reused
+generation is verified like a fresh one. All launchers are published before the
+selector moves; if anything fails the old selection stays and the launchers this
+run created are removed. A failed build, install or verification leaves the
+previous selection untouched. If a child's process tree
 cannot be confirmed stopped (a timeout or stop-API error), nothing is switched
-and the unconfirmed candidate is kept: its construction lease stays held by the
-installer guardian while it runs, cleanup skips it, and the next run retries
-into a new generation.
+and the unconfirmed candidate (and its staging) is kept: its construction lease
+stays held by the installer guardian while it runs, cleanup skips it, and the
+next run retries into a new generation.
 
 Launchers resolve the selected generation once per start and hold a shared
 retention lease on it while the tool runs, so a switch never changes a running
@@ -28,14 +41,25 @@ process and cleanup never removes a slot a launcher (or any live process) still
 uses. After a switch, idle generations other than the current one and the one
 just replaced (kept for rollback) are removed.
 
+The runtime helpers (``versioned_runtime`` and friends, ``installer_engine_process``)
+come from the payload's ``scripts`` directory: ``AGENT_MACHINES_PAYLOAD_ROOT`` (set by
+the ``agent-machines`` launcher) in a deployed install, the source tree's own
+``scripts`` directory otherwise. They are never looked up relative to the installed
+package, which lives in a separate runtime environment.
+
 The manager only supports a local project ``source: {path: ...}`` and explicit
-``entry_points``. It never overwrites a launcher it does not own, and ``--dry-run``
-(``dry_run=True``) performs no writes: it reads state without taking a lease.
+``entry_points``. A launcher is created with an atomic no-overwrite publish, so
+two installs racing for one name in a shared directory leave exactly one winner
+and the loser changes nothing; it never overwrites a launcher it does not own.
+``--dry-run`` (``dry_run=True``) performs no writes: it reads state without taking
+a lease.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import os
 import re
 import shlex
@@ -45,13 +69,19 @@ import sys
 import tempfile
 import uuid
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any, cast
 
 MANAGER = "versioned-python-tool"
 PLATFORMS = frozenset({"windows", "linux", "wsl"})
+#: Exported by the ``agent-machines`` launcher: the payload (plugin) directory it runs from.
+PAYLOAD_ROOT_ENV = "AGENT_MACHINES_PAYLOAD_ROOT"
+OWNER_FILE = ".agent-machines-tool.json"
+STAGING_DIR = "staging"
+#: What the vendored kernel leases leave behind in an otherwise empty root (never deleted).
+_LEASE_DIR = re.compile(r"\.[a-z]+-leases")
 
 #: Declaration fields this manager accepts (besides the common resource fields).
 _COMMON_FIELDS = frozenset({
@@ -79,6 +109,8 @@ RUNTIME_FILES = (
     "versioned_runtime_construction.py", "versioned_runtime_publication.py",
     "versioned_runtime_cache.py",
 )
+#: Everything this manager loads or copies from a ``scripts`` directory.
+_REQUIRED_HELPERS = (*RUNTIME_FILES, "installer_engine_process.py")
 
 _SKIP_DIRS = frozenset({
     "__pycache__", ".git", ".venv", "venv", "build", "dist", ".pytest_cache", ".mypy_cache",
@@ -107,12 +139,25 @@ def main() -> int:
     runtime = importlib.util.module_from_spec(spec)
     sys.modules["versioned_runtime"] = runtime
     spec.loader.exec_module(runtime)
-    try:
-        lease = runtime.retention_lease(Path(root), version)
-        slot = lease.__enter__()
-    except Exception as exc:
-        print(f"agent-machines: cannot pin {version} of {entry}: {exc}", file=sys.stderr)
-        return 75
+    lease = slot = None
+    for attempt in range(3):
+        try:
+            lease = runtime.retention_lease(Path(root), version)
+            slot = lease.__enter__()
+            break
+        except Exception as exc:
+            lease = None
+            # A switch and its cleanup can run between the shim reading current-version and
+            # this lease: resolve once more and pin what is current now.
+            try:
+                newer = runtime.current_version(Path(root))
+            except Exception:
+                newer = None
+            if newer and newer != version and attempt < 2:
+                version = newer
+                continue
+            print(f"agent-machines: cannot pin {version} of {entry}: {exc}", file=sys.stderr)
+            return 75
     try:
         windows = os.name == "nt"
         exe = slot / ("Scripts" if windows else "bin") / (entry + (".exe" if windows else ""))
@@ -129,7 +174,7 @@ _VERIFY = (
     "import sys, importlib.metadata as m\n"
     "name, version, *entries = sys.argv[1:]\n"
     "d = m.distribution(name)\n"
-    "if d.version != version:\n"
+    "if version != '-' and d.version != version:\n"
     "    sys.exit(f'installed {name} is {d.version}, expected {version}')\n"
     "declared = {e.name for e in d.entry_points if e.group == 'console_scripts'}\n"
     "missing = [e for e in entries if e not in declared]\n"
@@ -154,6 +199,18 @@ class Unconfirmed(ToolError):
     """A child's process tree could not be confirmed stopped: nothing is switched or deleted."""
 
 
+class _NotReusable(ToolError):
+    """An existing generation matches by fingerprint but does not verify; build a new one instead."""
+
+
+@dataclass
+class Published:
+    """The launchers one run wrote, so a failed run can put the shared directory back."""
+
+    created: dict[Path, str] = field(default_factory=dict)  # path -> entry
+    replaced: dict[Path, tuple[str, bytes]] = field(default_factory=dict)  # path -> (entry, old bytes)
+
+
 @dataclass(frozen=True)
 class Outcome:
     """What a reconcile did, independent of the resource-result type."""
@@ -162,6 +219,16 @@ class Outcome:
     changed: bool = False
     detail: str = ""
     reason: str | None = None
+
+    def as_result(self, dry_run: bool) -> tuple[bool, bool, str, dict[str, Any]]:
+        """The ``ResourceResult`` fields: ``(changed, dry_run, action, extra keyword fields)``."""
+        if self.action == "skip":
+            return False, dry_run, "skip", {"skipped_reason": self.reason}
+        if self.action == "blocked":
+            return False, dry_run, "blocked", {"detail": self.detail, "blocked_reason": self.reason}
+        if self.action == "error":
+            return True, False, "error", {"detail": self.detail}
+        return self.changed, dry_run, self.action, {"detail": self.detail}
 
 
 @dataclass(frozen=True)
@@ -258,13 +325,26 @@ _modules: dict[str, ModuleType] = {}
 
 
 def _scripts_dir() -> Path:
-    scripts = Path(__file__).resolve().parents[2] / "scripts"
-    if not (scripts / "versioned_runtime.py").is_file():
-        raise ToolError(
-            "the agent-machines runtime helpers (scripts/versioned_runtime.py) are not available "
-            "next to this package"
-        )
-    return scripts
+    """The payload's ``scripts`` directory holding the runtime helpers.
+
+    Deployed, ``agent_machines`` is installed in a runtime environment that is separate from the
+    payload, so the helpers are found through the payload the ``agent-machines`` launcher exports
+    (``AGENT_MACHINES_PAYLOAD_ROOT``). Only without it is the package's own source tree tried
+    (a checkout, an editable install). A directory counts only if it holds every helper.
+    """
+    candidates: list[Path] = []
+    declared = os.environ.get(PAYLOAD_ROOT_ENV)
+    if declared and Path(declared).is_absolute():
+        candidates.append(Path(declared) / "scripts")
+    candidates.append(Path(__file__).resolve().parents[2] / "scripts")
+    for scripts in candidates:
+        if all((scripts / name).is_file() for name in _REQUIRED_HELPERS):
+            return scripts
+    raise ToolError(
+        "the agent-machines runtime helpers (scripts/versioned_runtime.py and its family) were not "
+        f"found; looked in {', '.join(str(path) for path in candidates)}. Run through the "
+        f"agent-machines launcher, or set {PAYLOAD_ROOT_ENV} to the agent-machines payload directory"
+    )
 
 
 def _load_file_module(name: str, path: Path) -> ModuleType:
@@ -404,9 +484,17 @@ def _project(source: Path) -> tuple[str, str]:
 
 
 def _source_files(source: Path) -> list[Path]:
+    """Every regular file the build and the fingerprint cover; a symlink is an explicit error."""
     files: list[Path] = []
     for directory, dirs, names in os.walk(source):
         dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not d.endswith(".egg-info"))
+        for name in [*dirs, *sorted(names)]:
+            path = Path(directory) / name
+            if path.is_symlink():
+                raise ToolError(
+                    f"unsupported source: {path} is a symbolic link; replace it with the real "
+                    "file or directory (nothing was changed)"
+                )
         files += [Path(directory) / n for n in sorted(names) if not n.endswith((".pyc", ".pyo"))]
     if not files:
         raise ToolError(f"no source files under {source}")
@@ -416,8 +504,34 @@ def _source_files(source: Path) -> list[Path]:
 def _fingerprint(runtime: ModuleType, source: Path) -> str:
     try:
         return str(runtime.fingerprint_source(_source_files(source)))
-    except OSError as exc:
-        raise ToolError(f"cannot fingerprint {source}: {exc}") from exc
+    except (OSError, ValueError) as exc:  # ValueError: an input the shipped fingerprint cannot cover
+        raise ToolError(f"cannot fingerprint {source}: {exc} (nothing was changed)") from exc
+
+
+def _identity(fingerprint: str, spec: ToolSpec) -> str:
+    """What a generation must match to be reused: the source *and* the declaration it was built for.
+
+    The interpreter request and the entry-point list are not part of the source files, but a slot
+    built for another interpreter or another set of commands is a different tool.
+    """
+    record = {"source": fingerprint, "python": spec.python, "entry_points": sorted(spec.entry_points)}
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _staging_dir(spec: ToolSpec, generation: str) -> Path:
+    return spec.root / STAGING_DIR / generation
+
+
+def _stage_source(spec: ToolSpec, stage: Path) -> Path:
+    """Copy exactly the files that were fingerprinted, so the build never writes into the project."""
+    target = stage / "src"
+    for path in _source_files(spec.source):
+        destination = target / path.relative_to(spec.source)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(path.read_bytes())
+        if not _windows():  # on Windows a copied read-only bit would only block removing the stage
+            destination.chmod(path.stat().st_mode & 0o777)
+    return target
 
 
 # --------------------------------------------------------------------------- #
@@ -512,13 +626,134 @@ def _write_assets(spec: ToolSpec) -> None:
             _atomic_write(path, data)
 
 
-def _write_shims(spec: ToolSpec) -> None:
-    for entry in spec.entry_points:
-        state, path = _shim_state(spec, entry)  # re-checked at write time
-        if state == "foreign":
-            raise Blocked(f"{path} is not owned by this install; it was left untouched")
-        if state != "current":
-            _atomic_write(path, _shim_text(spec, entry).encode("utf-8"), executable=True)
+def _create_exclusive(path: Path, data: bytes, *, executable: bool = False) -> None:
+    """Publish ``data`` at ``path`` only if nothing exists there; ``FileExistsError`` otherwise.
+
+    The content is written to a temporary file first and then linked/renamed into place with an
+    operation that fails rather than replaces, so of two racing creators exactly one wins and the
+    other changes nothing. (A filesystem without hard links falls back to an exclusive create.)
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if executable and not _windows():
+            os.chmod(name, 0o755)
+        if _windows():
+            os.rename(name, path)  # fails if ``path`` exists (never replaces)
+            return
+        try:
+            os.link(name, path)  # fails with FileExistsError if ``path`` exists
+        except FileExistsError:
+            raise
+        except OSError:  # no hard links here: an exclusive create, not atomic in its content
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            with os.fdopen(os.open(path, flags, 0o755 if executable else 0o644), "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _write_shims(spec: ToolSpec) -> Published:
+    """Publish every launcher (all of them, or none: a failure undoes what this call wrote)."""
+    done = Published()
+    try:
+        for entry in spec.entry_points:
+            state, path = _shim_state(spec, entry)  # re-checked at write time
+            if state == "foreign":
+                raise Blocked(f"{path} is not owned by this install; it was left untouched")
+            if state == "current":
+                continue
+            data = _shim_text(spec, entry).encode("utf-8")
+            if state == "absent":
+                try:
+                    _create_exclusive(path, data, executable=True)
+                except FileExistsError:
+                    raise Blocked(
+                        f"{path} was created by another install while this one was publishing it; "
+                        "it was left untouched"
+                    ) from None
+                done.created[path] = entry
+            else:  # stale: ours and outdated, so replaced (this root is serialized by its lease)
+                done.replaced[path] = (entry, path.read_bytes())
+                _atomic_write(path, data, executable=True)
+    except BaseException:
+        _undo_shims(spec, done)
+        raise
+    return done
+
+
+def _undo_shims(spec: ToolSpec, done: Published) -> None:
+    """Put the shared launcher directory back: created launchers removed, replaced ones restored.
+
+    A file is touched only while it still carries this install's marker.
+    """
+    for path, entry in done.created.items():
+        if _shim_state(spec, entry)[0] in {"current", "stale"}:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    for path, (entry, old) in done.replaced.items():
+        if _shim_state(spec, entry)[0] in {"current", "stale"}:
+            try:
+                _atomic_write(path, old, executable=True)
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# Install-root ownership
+# --------------------------------------------------------------------------- #
+def _owner_record(spec: ToolSpec) -> bytes:
+    return json.dumps({"schema": 1, "manager": MANAGER, "id": spec.name}, sort_keys=True).encode("utf-8")
+
+
+def _check_owner(spec: ToolSpec) -> bool:
+    """``True`` when the install root already carries this tool's ownership record.
+
+    ``False`` when it is free to claim (absent, empty or holding only lease files). ``Blocked``
+    for anything else, before any change: a root that is not a directory, is unreadable, is
+    non-empty without a record, or records another manager or id.
+    """
+    root = spec.root
+    if not os.path.lexists(root):
+        return False
+    if not root.is_dir():
+        raise Blocked(f"{root} exists and is not a directory, so it cannot be this tool's install root")
+    marker = root / OWNER_FILE
+    try:
+        record = json.loads(marker.read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        try:
+            names = [entry.name for entry in root.iterdir()]
+        except OSError as exc:
+            raise Blocked(f"cannot inspect {root}: {exc}") from exc
+        if all(_LEASE_DIR.fullmatch(name) for name in names):
+            return False
+        raise Blocked(
+            f"{root} is not empty and is not an install root of '{spec.name}' (no {OWNER_FILE}). "
+            "Nothing was changed; choose another install_root or remove it."
+        )
+    except (OSError, ValueError) as exc:
+        raise Blocked(f"{marker} is unreadable ({exc}); {root} was not used and nothing was changed") from exc
+    if isinstance(record, dict) and record.get("manager") == MANAGER and record.get("id") == spec.name:
+        return True
+    owner = record.get("id") if isinstance(record, dict) else None
+    raise Blocked(
+        f"{root} belongs to another install ({owner!r}), not '{spec.name}'. "
+        "Nothing was changed; give each tool its own install_root."
+    )
+
+
+def _claim_owner(spec: ToolSpec) -> None:
+    """Record this tool as the root's owner (under the reconcile lease, before any other write)."""
+    _atomic_write(spec.root / OWNER_FILE, _owner_record(spec))
 
 
 # --------------------------------------------------------------------------- #
@@ -554,9 +789,10 @@ def reconcile(
         return Outcome("skip", reason=f"manager '{MANAGER}' not supported on '{platform}'")
     try:
         spec = _spec(desired, home)
+        _check_owner(spec)  # a foreign root is refused before anything else, also for a dry run
         dist, version = _project(spec.source)
         runtime = _load_runtime()
-        payload_hash = _fingerprint(runtime, spec.source)
+        payload_hash = _identity(_fingerprint(runtime, spec.source), spec)
         plan = _plan(runtime, spec, payload_hash)
         if plan.action == "none":
             return Outcome("none", detail=f"present@{version} (generation {plan.current})")
@@ -577,6 +813,8 @@ def reconcile(
         except TimeoutError as exc:
             raise Blocked(f"another reconcile holds the install lock for {spec.root}: {exc}") from exc
         with stack:
+            if not _check_owner(spec):  # re-checked under the lease: another tool may have claimed it
+                _claim_owner(spec)
             plan = _plan(runtime, spec, payload_hash)  # re-check under the lease
             if plan.action == "none":
                 return Outcome("none", detail=f"present@{version} (applied by a concurrent reconcile)")
@@ -585,6 +823,12 @@ def reconcile(
         return Outcome("blocked", detail=str(exc), reason=str(exc))
     except ToolError as exc:
         return Outcome("error", detail=str(exc))
+    except (OSError, ValueError) as exc:  # an input this manager cannot use must not abort the whole run
+        return Outcome("error", detail=f"unexpected {type(exc).__name__}: {exc}")
+
+
+def _repair_generation(version: str) -> str:
+    return f"{version}+repair.{uuid.uuid4().hex}"  # never touch an unfinished or conflicting slot
 
 
 def _generation(runtime: ModuleType, spec: ToolSpec, version: str, payload_hash: str) -> tuple[str, bool]:
@@ -593,35 +837,97 @@ def _generation(runtime: ModuleType, spec: ToolSpec, version: str, payload_hash:
         return version, True
     if decision == runtime.ADMIT_CONSTRUCT and not runtime.version_dir(spec.root, version).exists():
         return version, False
-    return f"{version}+repair.{uuid.uuid4().hex}", False  # never touch an unfinished or conflicting slot
+    return _repair_generation(version), False
 
 
 def _apply(
     runtime: ModuleType, spec: ToolSpec, uv: str, dist: str, version: str, payload_hash: str, plan: Plan,
 ) -> Outcome:
     previous = plan.current
+    _sweep_staging(runtime, spec)  # stages of earlier candidates whose owners are gone
     generation, reuse = _generation(runtime, spec, version, payload_hash)
-    with runtime.construction_lease(spec.root, generation, timeout=CONSTRUCTION_TIMEOUT_S) as descriptor:
-        if not reuse:
-            _construct(runtime, spec, uv, dist, generation, payload_hash, Custody(
-                runtime, spec.root, generation, descriptor,
-            ))
-        with runtime.retention_lease(spec.root, generation):
-            _write_assets(spec)
-            runtime.activate(spec.root, generation, link_free=True)  # the atomic switch
-            _write_shims(spec)
+    while True:
+        try:
+            _install_generation(runtime, spec, uv, dist, version, payload_hash, generation, reuse)
+        except _NotReusable:  # complete by fingerprint but it does not verify: build a new one instead
+            generation, reuse = _repair_generation(version), False
+            continue
+        break
     kept = [previous] if previous and previous != generation else []
     try:
         removed = runtime.gc(spec.root, keep=kept, protect_pids=True, min_age_days=0)
         cleanup = f"; removed idle generations: {', '.join(removed)}" if removed else ""
     except Exception as exc:  # the switch already succeeded; cleanup retries on the next update
         cleanup = f"; cleanup deferred: {exc}"
+    _sweep_staging(runtime, spec)
     action = "repair" if plan.action == "repair" else ("update" if previous else "install")
     done = {"install": "installed", "update": "updated", "repair": "repaired"}[action]
     return Outcome(
         action, True,
         f"{done} {spec.name} {version} as generation {generation} (was: {previous or 'none'}){cleanup}",
     )
+
+
+def _install_generation(
+    runtime: ModuleType, spec: ToolSpec, uv: str, dist: str, version: str, payload_hash: str,
+    generation: str, reuse: bool,
+) -> None:
+    """Make ``generation`` complete and verified, publish every launcher, then switch the selector.
+
+    The selector moves last. If a launcher cannot be published (or the switch itself fails) the old
+    selection stays and the launchers this call created or replaced are put back.
+    """
+    with runtime.construction_lease(spec.root, generation, timeout=CONSTRUCTION_TIMEOUT_S) as descriptor:
+        custody = Custody(runtime, spec.root, generation, descriptor)
+        if reuse:
+            try:  # an existing generation is verified exactly like a fresh one before it is selected
+                _verify_installed(spec, dist, None, runtime.version_dir(spec.root, generation), custody)
+            except Unconfirmed:
+                raise
+            except ToolError as exc:
+                raise _NotReusable(str(exc)) from exc
+        else:
+            _construct(runtime, spec, uv, dist, generation, payload_hash, custody)
+        with runtime.retention_lease(spec.root, generation):
+            _write_assets(spec)
+            published = _write_shims(spec)  # every entry exists before the selector can move
+            try:
+                runtime.activate(spec.root, generation, link_free=True)  # the atomic switch
+            except BaseException:
+                _undo_shims(spec, published)
+                raise
+
+
+def _verify_installed(
+    spec: ToolSpec, dist: str, expected_version: str | None, slot: Path, custody: Custody,
+) -> None:
+    """The slot runs, the distribution (and version, if known) is installed, every entry exists."""
+    scripts = "Scripts" if _windows() else "bin"
+    python = slot / scripts / ("python.exe" if _windows() else "python")
+    _child([str(python), "-I", "-c", _VERIFY, dist, expected_version or "-", *spec.entry_points],
+           cwd=spec.source, custody=custody)
+    for entry in spec.entry_points:
+        exe = slot / scripts / (entry + (".exe" if _windows() else ""))
+        if not exe.is_file():
+            raise ToolError(f"entry point {entry} was not installed ({exe} is missing)")
+
+
+def _sweep_staging(runtime: ModuleType, spec: ToolSpec) -> None:
+    """Remove stages whose candidate's construction lease is free (its builder is gone).
+
+    A stage whose lease is still held (a build in progress, or an install tree that could not be
+    confirmed stopped) is left alone; the sweep after it exits reclaims it, so nothing is deleted
+    under a writer and nothing is left behind for good.
+    """
+    staging = spec.root / STAGING_DIR
+    if not staging.is_dir():
+        return
+    for stage in sorted(staging.iterdir()):
+        try:
+            with runtime.construction_lease(spec.root, stage.name, timeout=0):
+                shutil.rmtree(stage, ignore_errors=True)
+        except (TimeoutError, ValueError, OSError):
+            continue  # owned, or not a generation name: leave it
 
 
 def _construct(
@@ -631,24 +937,29 @@ def _construct(
     slot = runtime.slot(spec.root, generation)
     scripts = "Scripts" if _windows() else "bin"
     python = slot / scripts / ("python.exe" if _windows() else "python")
-    wheel_dir = Path(tempfile.mkdtemp(prefix=f"{spec.name}-wheel-"))
+    stage = _staging_dir(spec, generation)  # inside the root: it lives and dies with this candidate
+    try:  # nothing has run yet, so a failure here is a settled one
+        source = _stage_source(spec, stage)
+        wheel_dir = stage / "wheel"
+        wheel_dir.mkdir(parents=True)
+    except (OSError, ToolError) as exc:
+        _discard(runtime, spec, generation)
+        shutil.rmtree(stage, ignore_errors=True)
+        if isinstance(exc, ToolError):
+            raise
+        raise ToolError(f"cannot stage {spec.source} for the build: {exc}") from exc
     try:
-        _child([uv, "build", "--wheel", "--out-dir", str(wheel_dir), str(spec.source)],
-               cwd=spec.source, custody=custody)
+        _child([uv, "build", "--wheel", "--out-dir", str(wheel_dir), str(source)],
+               cwd=source, custody=custody)
         wheels = sorted(wheel_dir.glob("*.whl"))
         if len(wheels) != 1:
             raise ToolError(f"`uv build --wheel` left {len(wheels)} wheels in {wheel_dir}; expected 1")
         wheel_version = wheels[0].name.split("-")[1]
         venv = [uv, "venv", str(slot)] + (["--python", spec.python] if spec.python else [])
-        _child(venv, cwd=spec.source, custody=custody)
+        _child(venv, cwd=source, custody=custody)
         _child([uv, "pip", "install", "--python", str(python), str(wheels[0])],
-               cwd=spec.source, custody=custody)
-        _child([str(python), "-I", "-c", _VERIFY, dist, wheel_version, *spec.entry_points],
-               cwd=spec.source, custody=custody)
-        for entry in spec.entry_points:
-            exe = slot / scripts / (entry + (".exe" if _windows() else ""))
-            if not exe.is_file():
-                raise ToolError(f"entry point {entry} was not installed ({exe} is missing)")
+               cwd=source, custody=custody)
+        _verify_installed(spec, dist, wheel_version, slot, custody)
         if generation in runtime._versions_with_live_process(spec.root):
             raise Unconfirmed(
                 f"a process is still running from candidate {slot} after its installer returned"
@@ -657,15 +968,15 @@ def _construct(
             runtime.mark_complete(spec.root, generation, payload_hash=payload_hash)
         except Exception as exc:
             raise ToolError(f"cannot publish candidate {slot} as complete: {exc}") from exc
-    except Unconfirmed as exc:
+    except Unconfirmed as exc:  # the stage stays with the candidate: a writer may still be using both
         raise Unconfirmed(_retained(slot, exc)) from exc
     except ToolError:
         _discard(runtime, spec, generation)
-        shutil.rmtree(wheel_dir, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
         raise
     except Exception as exc:
         raise Unconfirmed(_retained(slot, exc)) from exc
-    shutil.rmtree(wheel_dir, ignore_errors=True)
+    shutil.rmtree(stage, ignore_errors=True)
 
 
 def _retained(slot: Path, exc: BaseException) -> str:
