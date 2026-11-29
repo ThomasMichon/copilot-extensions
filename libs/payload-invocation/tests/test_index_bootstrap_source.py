@@ -28,3 +28,6 @@ test_explicit_closed_wheel_python_keeps_its_admission_owner = (
     _original.test_explicit_closed_wheel_python_keeps_its_admission_owner
 )
 test_actual_entry_selects_before_runtime = _original.test_actual_entry_selects_before_runtime
+test_vendored_registry_uses_prepared_stdlib_reader = (
+    _original.test_vendored_registry_uses_prepared_stdlib_reader
+)

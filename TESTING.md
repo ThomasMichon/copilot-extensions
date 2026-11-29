@@ -350,21 +350,9 @@ capture helper while retaining configuration, unknown helpers and the original
 transaction lock. This focused control does not qualify whole-uninstall
 application admission or current-user process census.
 
-Index's `tests/test_managed_bootstrap_reader_ps1.py` retains 38 controls across
-Windows PowerShell and PowerShell Core. Raw and materialized prepared-only
-readers reject missing UV, interpreter, provider and request inputs without
-ambient/cached/incumbent fallback; explicit closed-wheel binding stays with its
-existing owner. Actual early-cell and native-driver entries retain the selected
-interpreter, arguments, isolated execution and exit status before runtime code.
-Four repeated offline reader reports distinguish helper 3.11.18 from application
-runtime selection; they do not qualify full installation, CPU or latency tails.
-The existing mixed-Python native job requires all 38 controls, with separate
-19-case/two-report assertions and output directories for each host, in serial
-batches of at most seven copied fixtures. The lightweight
-payload-invocation source adapter exports the original tests and fixture without
-installing Index's unrelated application dependencies or pooling native processes.
-No worker or five-minute deadline is added, and all prior native controls remain required.
-The fixtures start no service or engine and change no installed state.
+Index's [bootstrap qualification guide](plugins/agent-index/tests/README.md)
+owns the prepared-only PowerShell readers, registry fallback and early ingress
+controls, lightweight source adapter, native no-skip gates and measurement limits.
 The preceding launch/owner tails also move intact: Windows command owns the
 eight source/publication controls with their original Python/source context;
 mixed-Python owns the 33 Codespaces controls and both reports; bootstrap-owner
