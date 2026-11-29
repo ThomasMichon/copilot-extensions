@@ -526,8 +526,8 @@ The [identity, supervision and finite-consumer comparison](journal/2026/11.28-id
 reads six whole current originals and all forty-three discussions, plus five
 separately qualified terminal-owner comments. It credits the enrolled-profile,
 auditing, fixture, local-UI and native-module increments without completing
-their broader acceptance. The old #5694 OPEN assertion is superseded by actual
-CLOSED/unmerged state and explicit retained work under #5682, not claim release.
+their broader acceptance. #5694 is CLOSED/unmerged, with remaining work
+explicitly retained under #5682 and no branch, WIP or resource release.
 Six outcome/gap pairs change; the pending source-qualification frontier remains
 #4876. No tracker mutation, completion unit, census or operational action follows.
 
@@ -540,11 +540,9 @@ outcomes OPEN. Five outcome/gap pairs change; the pending pointer advances
 to #4876 with its original creation time and unresolved source qualification.
 No tracker mutation, completion unit, census or operational action is proposed.
 
-The four-file comparison merged in #14964 after genuine current-head
-Copilot approval and all actual required CI. Independent provider/source
-readback preserves the five requests, pending source gaps and #7556 OPEN,
-with every authored blob exact. Current Goal, all sixteen complete primary
-clauses and the existing agenda parent remain active.
+The [dated delivery record](journal/2026/11.28-canonical-and-consumer-acceptance.md#reviewed-delivery-and-retained-parent)
+owns publication evidence. Current Goal, all sixteen complete primary clauses
+and the existing agenda parent remain active.
 
 The preceding [transport, custody and staging comparison](journal/2026/11.28-transport-custody-and-staging.md)
 reads eight whole current originals and all forty-one discussions.
