@@ -260,8 +260,7 @@ def _selector_harness(
             else "uninstall_state_preserving_runtime 1 validate"
         )
         operation = action if invoke else (
-            'printf "%s\\n" "$(_uninstall_python)"' if payload.name == "agent-pull-requests" else
-            'printf "%s\\n" "$(_bootstrap_python)" "$(_uninstall_python)"'
+            'printf "%s\\n" "$(_uninstall_python)"'
         )
         text = f"""
 set -euo pipefail
@@ -280,8 +279,7 @@ source "$SCRIPT_DIR/uninstall-runtime.sh"
         operation = (
             "Invoke-StatePreservingUninstall -AdmissionOnly"
             if invoke
-            else "Write-Output (Get-UninstallPython)" if payload.name == "agent-pull-requests"
-            else "Write-Output (Get-BootstrapPython); Write-Output (Get-UninstallPython)"
+            else "Write-Output (Get-UninstallPython)"
         )
         text = f"""
 $ErrorActionPreference='Stop'
@@ -405,11 +403,8 @@ def test_real_native_installer_removes_internal_runtime_using_external_python(
     )
     assert control.returncode == 0, control.stdout + control.stderr
     selected = control.stdout.strip().splitlines()
-    assert len(selected) == (1 if plugin == "agent-pull-requests" else 2), control.stdout + control.stderr
-    if plugin == "agent-ssh":
-        assert Path(selected[0]).resolve() == _python(internal).resolve()
-    else:
-        assert _python(internal).is_file()
+    assert len(selected) == 1, control.stdout + control.stderr
+    assert _python(internal).is_file()
     assert not Path(selected[-1]).resolve().is_relative_to(root.resolve())
     command = _install_command(tmp_path, payload, root, shell)
     result = _run(command, root.parent, paths, tmp_path)
@@ -465,11 +460,8 @@ def test_real_selector_enforces_executable_and_prefix_closure(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         selected = result.stdout.strip().splitlines()
-        assert len(selected) == (1 if plugin == "agent-pull-requests" else 2), result.stdout
-        if plugin == "agent-ssh":
-            assert Path(selected[0]).resolve() == _python(internal).resolve()
-        else:
-            assert _python(internal).is_file()
+        assert len(selected) == 1, result.stdout
+        assert _python(internal).is_file()
         assert not Path(selected[-1]).resolve().is_relative_to(root.resolve())
     _retained(root, durable)
 

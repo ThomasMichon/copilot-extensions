@@ -48,6 +48,22 @@ network-backed retained-source qualification under #5379 remain separate.
 The backend-free [command controls](tests/README.md) cover raw and materialized
 payloads without opening connections or modifying SSH configuration.
 
+Standalone early installer helpers select the exact managed installer Python
+through the existing UV bootstrap owner, not ambient Python, launcher
+registrations or the application runtime. Explicit `install`, `update` and
+`provision` prepare prerequisites before source-receipt validation; `stamp`
+and lazy helper selection inspect existing preparation without acquisition.
+Source-qualified `status` retains its existing receipt validation and can
+refuse when preparation is missing; status does not install prerequisites.
+The independent closed-wheel interpreter remains authoritative. Raw and
+materialized layouts use the same request and bounded native capture, with
+isolated Python and bytecode writes disabled. Source-qualified stamp/status
+select once in the installer parent and reuse that selection across receipt
+checks. Raw stamp snapshots retain the bootstrap request, providers and native
+capture closure so later provisioning does not need the checkout. Application construction, feed
+discovery and the existing staging, transaction and publication owners are
+unchanged.
+
 The installer's `uninstall` action serializes with install/update. It removes
 only explicitly named runtime code and selectors, retaining configuration,
 authentication, forward keepers, host/workspace settings, warning state, unknown
