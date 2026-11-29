@@ -60,8 +60,11 @@ def delete_canonical(content: Any, predicate: str, *, return_ids: bool = False) 
                 selected.extend(ids)
             sql = ", ".join(f"'{_sql_str(cid)}'" for cid in ids)
             for vector in vectors:
+                vector_predicate = f"chunk_id IN ({sql})"
+                if vector.count_rows(vector_predicate) == 0:
+                    continue
                 with domain.bucket_mutation(vector.name, "vector-delete:" + vector.name, batch_sources):
-                    vector.delete(f"chunk_id IN ({sql})")
+                    vector.delete(vector_predicate)
     finally:
         reader.close()
     if total:
