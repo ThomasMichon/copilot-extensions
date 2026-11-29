@@ -1775,21 +1775,39 @@ jobs:
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
 
       - name: Retain Codespaces installed-readiness and checkout-import isolation
-        run: >-
+        if: runner.os != 'Windows' || env.CODESPACES_QUALIFICATION_SHELL != 'pwsh'
+        run: &codespaces-readiness-run >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_readiness_dispatcher_imports.py --allow-explicit-tiers
           -k "agent-codespaces and ${{ env.CODESPACES_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/codespaces-readiness
       - name: Require every retained readiness assertion without skips
+        if: runner.os != 'Windows' || env.CODESPACES_QUALIFICATION_SHELL != 'pwsh'
         env:
           QUALIFIED_SHELL: ${{ env.CODESPACES_QUALIFICATION_SHELL }}
-        run: >-
+        run: &codespaces-readiness-proof >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/codespaces-readiness').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           expected=32 if os.environ['QUALIFIED_SHELL']=='pwsh' else 16;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+
+  codespaces-retained-readiness-windows:
+    runs-on: windows-latest
+    env:
+      CODESPACES_QUALIFICATION_SHELL: pwsh
+      QUALIFIED_SHELL: pwsh
+    timeout-minutes: 4
+    steps:
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - name: Retain Codespaces installed-readiness and checkout-import isolation
+        run: *codespaces-readiness-run
+      - name: Require every retained readiness assertion without skips
+        run: *codespaces-readiness-proof
 
   codespaces-ready-admission-linux:
     runs-on: ubuntu-latest
