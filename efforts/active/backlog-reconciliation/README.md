@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [transport, custody and staging comparison](journal/2026/11.28-transport-custody-and-staging.md)
+reads eight whole current originals and all forty-one discussions.
+Completed Sync-progress, ownership-observation, cancellation-closeout,
+static-SSH and Darwin-source increments receive their bounded credit.
+Complete transport, history, relay, recovery, resource, process and staging
+acceptance remains independently OPEN. Eight outcome/gap pairs change; the
+structured pending pointer advances to #4477 with its original creation time,
+without admitting its text or clearing its case-specific source gap.
+No tracker mutation, completion unit, census or operational action is proposed.
+
 The [umbrella-contract and finite-credit comparison](journal/2026/11.27-umbrella-contracts-and-finite-credits.md)
 reads seven complete current originals and all sixty-five discussions.
 The design-only, cancellation, hook and local-only-sync slices receive
@@ -531,6 +541,12 @@ Seven coverage outcome/gap pairs become current retentions; the matching
 structured pending pointer advances to #4183 with its original creation time.
 All ownership, conditional demand, historical fields and parent gates remain;
 no tracker write, completion unit, census or operational action is proposed.
+
+The four-file comparison merged in #14948 after genuine current-head
+Copilot approval and actual required CI. Independent provider/source checks
+preserve all authored blobs, the seven requests, the next pointer, both
+unread-origin reports and #7556 OPEN. Current Goal, all sixteen primary
+clauses and the existing agenda parent remain active without a census.
 
 The [privacy and custody-keeper comparison](journal/2026/11.27-privacy-and-custody-keepers.md)
 reads nine complete current originals and all thirty-three discussions.
