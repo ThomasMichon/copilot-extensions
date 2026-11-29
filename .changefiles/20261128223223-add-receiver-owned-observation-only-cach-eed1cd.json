@@ -1,0 +1,9 @@
+{
+  "comment": "Add receiver-owned observation-only cache inspection with negotiated support and secret-free metadata",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}

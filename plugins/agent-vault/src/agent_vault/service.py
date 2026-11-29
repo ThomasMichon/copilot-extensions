@@ -90,6 +90,7 @@ UNLOCK_REQUIRED_ACTIONS = frozenset({
 _DISPATCH_WITHOUT_CREDENTIAL_LOCK = frozenset({
     "ping", "stop", "handoff-export", "git-credential", "seal", "unseal", "kek-list",
     "set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
+    "cache-observation",
 })
 
 log = logging.getLogger("agent-vault.service")  # marketplace-isolation: allow logger-namespace
@@ -112,6 +113,7 @@ class VaultService:
         self._shutdown = False
         self._runtime_can_work = True
         self._attachment_import_owner = uuid4().hex
+        self._cache_observation_receiver = uuid4().hex
         self._default_kpdb: str | None = None
         self.ttl_override: int | None = None  # 0 = persistent (never expire)
         self._unlock_lock = threading.Lock()  # prevents concurrent GUI prompts
@@ -569,12 +571,15 @@ class VaultService:
         return self._handle_admitted_request(request, peer, transport)
 
     def _generation_health(self) -> dict[str, Any]:
+        from .cache_observation_contract import describe
+
         return {
             "ok": True,
             "pid": os.getpid(),
             "version": _PROCESS_VERSION,
             "runtime_generation": PROCESS_GENERATION,
             "generation_protocol": PROTOCOL,
+            "cache_observation": describe(self._cache_observation_receiver),
             **cache_warm_selection.capabilities(),
             "accepting_work": self._runtime_can_work,
             "key_attachment_import_versions": (
@@ -619,6 +624,10 @@ class VaultService:
             return invalid
         if action == "ping" and request.get("health_only") is True:
             return self._generation_health()
+        if action == "cache-observation":
+            from .cache_observation import handle as observe_cache
+
+            return observe_cache(self, request, get_cache)
         if action == "export-key-nonactivating":
             from .attachment_export import handle_request as export_request
 

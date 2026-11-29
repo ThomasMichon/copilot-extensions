@@ -8,7 +8,7 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** Independent proposal and implementation PRs against `dev`
 - **Created:** 2026-11-28
-- **Status:** Draft
+- **Status:** Active
 - **Vision:** [Vault](../../../visions/vault/README.md), especially
   discovery without ceremonies, honest readiness and secret-free presentation
 - **Umbrella issue:** [#14983](https://github.com/ThomasMichon/copilot-extensions/issues/14983)
@@ -76,36 +76,36 @@ applicable authorization.
 ### Phase 1 - Reviewed contract
 
 - [x] Claim the generic source stretch in #14983 and reconcile adjacent work.
-- [ ] Merge this proposal before implementing the capability.
-- [ ] Finalize a small, versioned receiver-owned observation contract and its
+- [x] Merge this proposal before implementing the capability.
+- [x] Finalize a small, versioned receiver-owned observation contract and its
   compatibility/refusal behavior through the existing Vault boundary.
 
 ### Phase 2 - Native provider and client
 
-- [ ] Implement a supported service observation operation and explicit CLI
+- [x] Implement a supported service observation operation and explicit CLI
   surface, separate from verification and population.
-- [ ] Advertise support through the existing health-only discovery response;
+- [x] Advertise support through the existing health-only discovery response;
   bind the request and response to the selected context and running receiver.
   Neither discovery nor dispatch may trigger password expiry processing,
   warming, provider acquisition, a ceremony or service activation.
-- [ ] Observe a coherent selection using existing protection and coordination
+- [x] Observe a coherent selection using existing protection and coordination
   owners without creating missing locks or protected state. Report busy,
   missing, invalid, unreadable and changed-selection states truthfully.
-- [ ] Return sufficient non-secret qualification metadata for the selected
+- [x] Return sufficient non-secret qualification metadata for the selected
   compartment/recovery state, primary/key protection and envelope, applicable
   replica, legacy rotation, relevant revocation fences and record validity.
   Distinguish an unavailable predicate from a negative result; retain partial
   results without calling an incomplete observation successful qualification.
-- [ ] Preserve ordinary reads, explicit maintenance, expiry, rotation,
+- [x] Preserve ordinary reads, explicit maintenance, expiry, rotation,
   revocation and anti-resurrection behavior. Do not repair state, rewrap keys,
   compact epochs or publish a replica while observing.
-- [ ] Reject unsupported receivers explicitly without invoking old status or
+- [x] Reject unsupported receivers explicitly without invoking old status or
   verification, using caller-owned protected storage, changing providers or
   replaying an uncertain request.
 
 ### Phase 3 - Qualification and delivery
 
-- [ ] Add the focused validation below, update authoritative Vault
+- [x] Add the focused validation below, update authoritative Vault
   documentation and include the plugin changefile.
 - [ ] Pass the repository's applicable lint, typing, unit, install/contract and
   documentation checks under its contained runners.
@@ -120,7 +120,7 @@ applicable authorization.
 
 ## Validation Plan
 
-- [ ] The actual CLI/parser, selected transport and service dispatch exercise
+- [x] The actual CLI/parser, selected transport and service dispatch exercise
   the observation boundary; tests do not mock past the potentially mutating
   store or lifetime-processing path.
 - [ ] Existing native and portable protection fixtures cover current and
@@ -130,19 +130,19 @@ applicable authorization.
 - [ ] Missing files or locks, corrupt/unreadable state, unsupported protection,
   ownership mismatch, contention, selection changes and partial observations
   are explicit outcomes. No missing artifact is created as a diagnostic aid.
-- [ ] Before/after assertions cover protected cache/key bytes, epoch metadata,
+- [x] Before/after assertions cover protected cache/key bytes, epoch metadata,
   replicas, recovery markers and directory membership. Observation does not
   populate, refresh, discard, rotate, rewrap, compact, repair or unlock.
-- [ ] Secret values, key material, decrypted payloads, private paths and
+- [x] Secret values, key material, decrypted payloads, private paths and
   unrelated credential inventory never appear in replies, errors or logs.
   Provider calls and authentication-state expiry are forbidden controls.
-- [ ] New/new peers use the advertised contract; new clients with older,
+- [x] New/new peers use the advertised contract; new clients with older,
   malformed or rolled-back receivers refuse before the observation request.
   Existing clients retain their prior operations against the expanded provider.
-- [ ] Existing credential reads and explicit maintenance still enforce
+- [x] Existing credential reads and explicit maintenance still enforce
   freshness, invalidation and anti-resurrection. Observation cannot make a
   revoked value usable or roll back revocation history.
-- [ ] Keep required CI actor-free and change-scoped. Real transport, process and
+- [x] Keep required CI actor-free and change-scoped. Real transport, process and
   native-protection assertions stay in focused, contained integration/native
   lanes; do not add an exhaustive matrix to required PR CI.
 - [ ] The promoted release contains the implementation and its declared
@@ -151,7 +151,7 @@ applicable authorization.
 
 ## Proposal
 
-Add a distinct observation contract, provisionally
+Add a distinct observation contract,
 `agent-vault.cache-observation` version 1, and an explicit inspection command.
 Keep existing maintenance semantics unchanged. Extend the existing health-only
 advertisement rather than introducing a prerequisite handshake or inferring
@@ -175,3 +175,28 @@ recheck their own preconditions at the effect boundary.
 - Reconciled the current verification/store path and ordinary dispatch against
   the Vault vision and version-skew-safe service-contract pattern.
 - Proposal only: no runtime implementation, release or production operation.
+
+### 2026-11-28 - Reviewed proposal
+
+- Proposal #14986 merged after current-head Copilot approval and required
+  checks; the implementation tracker remains open.
+- The source worktree reconciled onto the merged contribution before beginning
+  native provider/client implementation. Runtime, release and qualification
+  obligations remain open.
+
+### 2026-11-28 - Source implementation
+
+- Implemented the version-1 running-receiver contract and `cache-inspect`,
+  separate from existing status, verification and population semantics.
+- The contained focused packet passed 172 tests, including actual parser/TCP
+  dispatch, unchanged protected bytes and directory membership, native DPAPI,
+  machine-copy agreement, recovery coordination, legacy key envelopes and a
+  revocation ledger near its capacity limit.
+- Whole-file strict checks passed for the eleven changed Python files on both
+  Linux and Windows checker targets. Touched-code lint, documentation
+  consistency and the runtime install-contract guard passed.
+- An expanded existing generation suite recorded an expired eight-second
+  backend fixture; that unchanged case passed its bounded isolated retry.
+  No timeout, lifecycle behavior or required check was weakened.
+- Required review/CI, authentic promotion and released native qualification
+  remain open. No production credential access or adopter rollout is claimed.

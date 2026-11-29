@@ -17,6 +17,7 @@ from agent_procutil import no_window_kwargs
 from . import config, launch, rendezvous
 from .cache_manifests import read_cache_manifest
 from .cache_machine_cli import cmd_cache_verify as cmd_cache_verify, register_prepare
+from .cache_observation_client import command as cmd_cache_inspect
 from .cache_targets import command_entries as command_entries, command_plan, status_command as cmd_cache_status
 from .cli_status import (
     _TRANSPORT_LABELS as _TRANSPORT_LABELS,
@@ -1395,6 +1396,15 @@ def _main(argv: list[str] | None = None) -> int | None:
     p = sub.add_parser("cache-status", help="Show persistent cache status")
     p.add_argument("--json", action="store_true", help="Print JSON")
     p.set_defaults(func=cmd_cache_status)
+
+    p = sub.add_parser("cache-inspect", help="Observe an existing selected service's cache without maintenance")
+    p.add_argument("--entry", action="append", metavar="PATH[:FIELD]",
+                   help="Target to inspect (repeatable; FIELD defaults to password)")
+    p.add_argument("--manifest", help="File of 'entry | field' targets")
+    p.add_argument("--machine", help="Machine hint passed to declared cache sources")
+    p.add_argument("--max-age-seconds", type=int, help="Record retention threshold (not provider expiry)")
+    p.add_argument("--json", action="store_true", help="Print secret-free observation JSON")
+    p.set_defaults(func=cmd_cache_inspect)
 
     register_prepare(sub)
     p = sub.add_parser("cache-verify",
