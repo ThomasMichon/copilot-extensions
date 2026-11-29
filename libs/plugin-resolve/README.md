@@ -155,12 +155,13 @@ persistent cache at `copilot-venue-native-cache/<key>/cache` in the repository's
 common Git directory, where `<key>` is the first 16 hex digits of the SHA-256 of
 the canonical declaration. Every worktree of that repository therefore shares
 one cache per such declaration, and normal completion does not remove it; a new
-worktree refreshes the existing clone instead of cloning the marketplace again.
-Any other declaration (a pinned `ref` or `sha`, a `path`, or a non-GitHub origin)
-keeps a private temporary cache for that preparation. Its plugins of the same
-declaration share it and it is removed when the preparation ends. Native catalog
-metadata is read from the cache and retained in the completed operation receipt;
-legacy persisted caches under an installation home remain readable.
+worktree reuses a verified clone and refreshes it natively rather than starting
+from an empty cache. Any other declaration (a pinned `ref` or `sha`, a `path`,
+or a non-GitHub origin) keeps a private temporary cache for that preparation. Its
+plugins of the same declaration share it and it is removed when the preparation
+ends. Native catalog metadata is read from the cache and retained in the
+completed operation receipt; legacy persisted caches under an installation home
+remain readable.
 
 The completion marker `<key>/.native-cache-complete.json` records the full
 declaration and is written only after the native commands for that source
@@ -168,15 +169,19 @@ succeed. Before reuse, the cache must verify: the marker equals the requested
 declaration, at least one clone exists, no clone path is linked, each clone's
 cached `origin` matches the declared repository, and each clone's own `HEAD`
 resolves to a commit. The first reuse in a preparation then runs the native
-`copilot plugin marketplace update NAME` (a fetch, not a full clone) before any
-installation, so a changed revision is picked up; later plugins of that
-marketplace in the same preparation skip the refresh. A cache that fails
-verification, including one whose marker was never written, is deleted with its
-marker and cloned again in place. If a native command against a persisted cache
-fails or times out, or leaves a missing, ambiguous, linked or invalid catalog, that
-cache and its marker are deleted and the original error propagates; there is no
-fallback to stale or unverified content. Credential, executable and cancellation
-errors do not discard it. The cache's checkout lock is held only around one
+`copilot plugin marketplace update NAME` before any installation; later plugins
+of that marketplace in the same preparation do not repeat this routine refresh
+(an old receipt that lacks its catalog can still run `update` separately). A
+cache that fails verification, including one whose marker was never written, is
+deleted with its marker and cloned again in place. If a native command against a
+persisted cache fails or times out, or the clone's catalog is then rejected by
+`_installed_metadata` (missing, ambiguous, linked or without owner metadata),
+the preparation fails with that error and the cache and marker are removed on a
+best-effort basis, ignoring cleanup errors; there is no fallback to stale or
+unverified content. Other failures after the native commands, such as missing
+plugin version metadata, fail the preparation without removing the cache. A
+failure to resolve credentials, which happens before any native command starts,
+does not touch the cache. The cache's checkout lock is held only around one
 plugin's native commands, so other marketplaces and other worktrees' preparations
 proceed concurrently; no lock spans the whole preparation, and a plugin already
 satisfied by its receipt never enters the cache. If the shared location cannot be
@@ -185,18 +190,20 @@ uses a temporary cache instead. If only the marker cannot be written after a
 successful install, the install is kept and the next preparation discards and
 clones that cache again.
 
-When the caller supplies a `prepared_context`, any cache event is reported in
-its `native_cache` list as `{"source", "status"}` entries, with a `reason` for
-the degraded statuses. Statuses are `native-cache-reused` (a verified cache was
-reused and refreshed; once per declaration per preparation), `native-cache-discarded`
-(reason: the verification fault, such as `incomplete-or-foreign-cache`,
-`no-clone`, `origin-mismatch`, `unresolvable-head` or `unreadable-cache`),
+After a successful preparation, any cache events are copied into a caller-supplied
+`prepared_context["native_cache"]` as a list of `{"source", "status"}` entries,
+with a `reason` for the degraded statuses; a failed preparation does not set it.
+Statuses are `native-cache-reused` (a verified cache was reused and refreshed;
+once per declaration per preparation), `native-cache-discarded` (reason: the
+verification fault, such as `incomplete-or-foreign-cache`, `no-clone`,
+`origin-mismatch`, `unresolvable-head` or `unreadable-cache`),
 `native-cache-unavailable` (reason: the error that kept the shared location from
 being used) and `native-cache-unverified` (reason: the marker was not written).
-Statuses with a reason are also logged as warnings. The list travels in the
-compiled prepared context, not in `diagnostics`, whose replay understands only
-companion requirements. A first clone, a private temporary cache and a
-receipt-satisfied plugin report nothing.
+Statuses with a reason are also logged as warnings when they occur. The list
+belongs to the prepared context, not to `diagnostics`. A declaration that is not
+eligible for sharing, the first clone of a new shared cache and a plugin already
+satisfied by its receipt produce no event; an unusable shared location that falls
+back to a temporary cache reports `native-cache-unavailable`.
 
 The acquisition-only `plugin_resolve.preparation.prepare_payload` entry reuses
 that same per-source installer without calling repository registration, but not
@@ -431,8 +438,9 @@ Both CLI and ACP must await preparation. CLI consumes repository settings
 without repeating those identities as external `--plugin-dir` entries, which
 would load them twice. ACP additionally receives a directory flag for every
 effective prepared/native plugin. Surviving-child reattachment does not repeat
-preparation. Restricted containers do not receive this projection; static SSH
-and elevated launch integration are separate work.
+preparation. Restricted containers do not receive this projection. Static SSH ACP
+preparation uses this engine on the receiver, in the request mode described under
+Same-filesystem preparation; elevated launch integration is separate work.
 
 The isolated installation home, snapshots, locks and ownership receipt remain
 inside the checkout's Git metadata (including linked-worktree metadata), and the
@@ -466,12 +474,18 @@ identify reference registrations explicitly for repeat owned-projection
 recovery. Native operator origins, disablement, locking, atomic publication
 and effective-selection checks remain the same. Copy mode is the default when a
 request omits `local_mode`. Bridge's local-checkout preparation and its static
-SSH ACP preparation opt into reference mode. The SSH receiver plan is still
-built in copy mode, so its request mode only lets the receiver reuse an
-already-installed identical plugin from its own user home; absent or mismatched
-inventory falls back to the receiver's installation. Bridge's script-transport
-venue preparation, the codespace and container preparations, and agent-ssh's
-headed CLI preparation send no `local_mode` and keep copy mode.
+SSH ACP preparation set `"local_mode": "reference"`. For SSH the controller still
+builds the plan in copy mode, so reflected controller payloads are unpacked from
+their archives; only the receiver resolves in reference mode. For a remote
+marketplace declaration it first looks for a usable installed plugin or native
+Git cache in its own user home and otherwise installs as before. That lookup
+checks that the registered declaration equals the requested one and that the
+installed directory has the requested plugin name and marketplace; a matching
+registration does not prove the installed revision. A corrupt installed
+identity, or an item with no declaration whose plugin is not installed, fails
+preparation instead of falling back. Bridge's script-transport venue
+preparation, the codespace and container preparations, and agent-ssh's headed
+CLI preparation send no `local_mode` and keep copy mode.
 
 When controller and native selections use the same marketplace name but
 different physical catalogs, native registration stays unchanged. Controller
