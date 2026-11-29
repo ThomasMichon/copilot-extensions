@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import time
 import venv
 from collections.abc import Callable
 from pathlib import Path
@@ -84,6 +85,7 @@ def _path_bin(directory: Path, candidate: Path | None) -> Path:
             "chmod",
             "readlink",
             "link",
+            "ln",
             "mktemp",
             "sleep",
             "flock",
@@ -242,9 +244,12 @@ def _selector_harness(
     shell: str,
     *,
     invoke: bool,
+    prepared_candidate: Path | None = None,
 ) -> list[str]:
     host = _host(shell)
     scripts = payload / "scripts"
+    if payload.name == "agent-pull-requests":
+        _bind_uninstall_selection(payload, shell, prepared_candidate)
 
     def q(value: Path | str) -> str:
         return _quote(value, shell)
@@ -296,6 +301,26 @@ function Get-ScheduledTask {{ param($ErrorAction) }}
         args = [host, "-NoProfile", "-NonInteractive", "-File", str(path)]
     path.write_text(text, encoding="utf-8")
     return args
+
+
+def _bind_uninstall_selection(payload: Path, shell: str, candidate: Path | None) -> None:
+    """Inject selection only; keep real executable/prefix admission and removal."""
+    support = payload.parents[1] / "libs/installer-engine"
+    if shell == "bash":
+        body = f"printf '%s\\n' {_quote(candidate, shell)}" if candidate else "return 1"
+        text = f"resolve_uv_bootstrap_python() {{ {body}; }}\n"
+    else:
+        body = (
+            "[pscustomobject]@{Status='selected';Python=" + _quote(candidate, shell) + "}"
+            if candidate else "[pscustomobject]@{Status='unavailable'}"
+        )
+        text = (
+            "function Get-UvBootstrapEnvironment { @{} }\n"
+            "function Resolve-UvBootstrapPython { " + body + " }\n"
+        )
+    (support / ("bootstrap-uv.sh" if shell == "bash" else "bootstrap-uv.ps1")).write_text(
+        text, encoding="utf-8",
+    )
 
 
 def _run(
@@ -368,9 +393,14 @@ def test_real_native_installer_removes_internal_runtime_using_external_python(
 ) -> None:
     _host(shell)
     payload, root, internal, durable = _case(tmp_path, plugin, layout)
+    if plugin == "agent-pull-requests":
+        _isolate_uninstall_consumers(payload)
     paths = [_path_bin(tmp_path / "path", None), Path(str(getattr(sys, "_base_executable"))).parent]
     control = _run(
-        _selector_harness(tmp_path, payload, root, internal, shell, invoke=False),
+        _selector_harness(
+            tmp_path, payload, root, internal, shell, invoke=False,
+            prepared_candidate=Path(str(getattr(sys, "_base_executable"))),
+        ),
         root.parent,
         paths,
         tmp_path,
@@ -421,11 +451,19 @@ def test_real_selector_enforces_executable_and_prefix_closure(
     if mode == "internal-before-external":
         paths.append(Path(str(getattr(sys, "_base_executable"))).parent)
     negative = mode in ("missing", "internal-only", "linked-internal")
-    command = _selector_harness(tmp_path, payload, root, internal, shell, invoke=negative)
+    prepared_candidate = (
+        Path(str(getattr(sys, "_base_executable")))
+        if mode == "internal-before-external" else candidate
+    )
+    command = _selector_harness(
+        tmp_path, payload, root, internal, shell, invoke=negative,
+        prepared_candidate=prepared_candidate,
+    )
     result = _run(command, root.parent, paths, tmp_path)
     if negative:
         assert result.returncode != 0, result.stdout + result.stderr
-        assert "existing external Python" in result.stdout + result.stderr
+        expected = "prepared uv-managed" if plugin == "agent-pull-requests" else "existing external Python"
+        assert expected in result.stdout + result.stderr
         assert _python(internal).is_file()
     else:
         assert result.returncode == 0, result.stdout + result.stderr
@@ -445,10 +483,13 @@ def test_external_venv_with_internal_base_prefix_is_refused(
     tmp_path: Path,
     plugin: str,
     shell: str,
+    request: pytest.FixtureRequest,
 ) -> None:
     _host(shell)
     payload, root, internal, durable = _case(tmp_path, plugin, ".venv")
     base = Path(str(getattr(sys, "_base_executable")))
+    if sys.platform == "darwin":
+        _, base, _ = request.getfixturevalue("prepared_uninstall_python")
     internal_base = root / "base"
     internal_base.mkdir()
     copied_base = internal_base / base.name
@@ -465,10 +506,22 @@ def test_external_venv_with_internal_base_prefix_is_refused(
 
         version = f"python{sys.version_info.major}.{sys.version_info.minor}"
         (internal_base / "lib").mkdir()
-        _link(internal_base / "lib" / version, Path(sysconfig.get_path("stdlib")))
+        stdlib = (
+            base.parent.parent / "lib" / version
+            if sys.platform == "darwin" else Path(sysconfig.get_path("stdlib"))
+        )
+        _link(internal_base / "lib" / version, stdlib)
         copied_base.chmod(0o755)
     external = tmp_path / "external-venv"
-    venv.EnvBuilder(with_pip=False, symlinks=False).create(external)
+    if sys.platform == "darwin":
+        created = subprocess.run(
+            [str(base), "-I", "-B", "-m", "venv", "--copies", "--without-pip", str(external)],
+            env=_environment(root.parent, [base.parent]),
+            capture_output=True, text=True, timeout=15, creationflags=FLAGS, check=False,
+        )
+        assert created.returncode == 0, created.stdout + created.stderr
+    else:
+        venv.EnvBuilder(with_pip=False, symlinks=False).create(external)
     configuration = external / "pyvenv.cfg"
     text = configuration.read_text()
     text = re.sub(r"(?m)^home = .*", f"home = {internal_base.as_posix()}", text)
@@ -496,13 +549,17 @@ def test_external_venv_with_internal_base_prefix_is_refused(
     assert not prefix.resolve().is_relative_to(root.resolve())
     assert base_prefix.resolve().is_relative_to(root.resolve())
     result = _run(
-        _selector_harness(tmp_path, payload, root, internal, shell, invoke=True),
+        _selector_harness(
+            tmp_path, payload, root, internal, shell, invoke=True,
+            prepared_candidate=_python(external),
+        ),
         root.parent,
         paths,
         tmp_path,
     )
     assert result.returncode != 0
-    assert "existing external Python" in result.stdout + result.stderr
+    expected = "prepared uv-managed" if plugin == "agent-pull-requests" else "existing external Python"
+    assert expected in result.stdout + result.stderr
     assert copied_base.is_file()
     _retained(root, durable)
 
@@ -563,8 +620,13 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
     text = provider.read_text(encoding="utf-8")
     assert text.count(invocation) == 1
     provider.write_text(text.replace(invocation, observation + invocation), encoding="utf-8")
-    # The fixture module has no host consumers; keep filesystem qualification
-    # independent of unrelated privileged processes in the host's POSIX census.
+    _isolate_uninstall_consumers(payload)
+    return support
+
+
+def _isolate_uninstall_consumers(payload: Path) -> None:
+    """Keep the synthetic module's census separate from shared-host processes."""
+    scripts = payload / "scripts"
     helper = scripts / "installer_engine_uninstall.py"
     text = helper.read_text(encoding="utf-8")
     needle = '    """Observe current-user consumers; observation never grants stop authority."""\n'
@@ -576,7 +638,6 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
     (payload.parents[1] / "libs/installer-engine/installer_engine_uninstall.py").write_text(
         observed, encoding="utf-8",
     )
-    return support
 
 
 def _internal_store(root: Path, bootstrap: Path, store: Path) -> Path:
@@ -614,12 +675,29 @@ def test_codespaces_prepared_uninstall_preserves_state_and_never_uses_ambient_py
     prepared_uninstall_python: tuple[Path, Path, Path],
     record_property: Callable[[str, object], None],
 ) -> None:
+    prepared_uninstall_case(
+        tmp_path, shell, materialized, mode, prepared_uninstall_python, record_property,
+        plugin="agent-codespaces",
+    )
+
+
+def prepared_uninstall_case(
+    tmp_path: Path,
+    shell: str,
+    materialized: bool,
+    mode: str,
+    prepared_uninstall_python: tuple[Path, Path, Path],
+    record_property: Callable[[str, object], None],
+    *,
+    plugin: str,
+) -> None:
+    """Exercise the actual removal caller with real offline UV and prepared Python."""
     _host(shell)
     if mode == "no-flock" and shell != "bash":
         pytest.skip("Native PowerShell has no POSIX flock fallback")
     uv, bootstrap, store = prepared_uninstall_python
     payload, root, internal, durable = _case(
-        tmp_path, "agent-codespaces", ".venv",
+        tmp_path, plugin, "versions" if mode == "remove-versioned" else ".venv",
     )
     root.chmod(0o700)
     support = _prepared_payload(payload, materialized, shell)
@@ -662,9 +740,12 @@ def test_codespaces_prepared_uninstall_preserves_state_and_never_uses_ambient_py
         UV_CONFIG_FILE="missing-relative.toml", VIRTUAL_ENV=str(internal),
         PYTHONHOME="unrelated", PYTHONPATH="unrelated",
         AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
-        COPILOT_EXT_NO_FLOCK="1" if mode == "no-flock" else "0",
+        COPILOT_EXT_NO_FLOCK="1" if mode in ("no-flock", "remove-versioned") else "0",
         COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
     )
+    if os.name == "nt" and plugin == "agent-pull-requests":
+        # Governance precedes removal and retains its independent setup binding.
+        env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(bootstrap)
     command = _install_command(tmp_path, payload, root, shell, dry_run=mode == "preview")
     if mode == "owner" and shell != "bash":
         wrapper = Path(command[-1])
@@ -693,6 +774,7 @@ def test_codespaces_prepared_uninstall_preserves_state_and_never_uses_ambient_py
         )
         assert evidence.returncode == 0, evidence.stdout + evidence.stderr
         assert Path(evidence.stdout.strip()).resolve().is_relative_to(root.resolve())
+    started = time.monotonic()
     try:
         result = subprocess.run(
             command, cwd=tmp_path, env=env, capture_output=True, text=True,
@@ -700,7 +782,7 @@ def test_codespaces_prepared_uninstall_preserves_state_and_never_uses_ambient_py
         )
     except subprocess.TimeoutExpired as error:
         pytest.fail(str(error.stderr))
-    success = mode in ("remove", "no-flock", "preview")
+    success = mode in ("remove", "remove-versioned", "no-flock", "preview")
     detail = result.stdout + result.stderr
     assert (result.returncode == 0) == success, detail
     assert not (tmp_path / "ambient-ran").exists(), detail
@@ -709,7 +791,12 @@ def test_codespaces_prepared_uninstall_preserves_state_and_never_uses_ambient_py
     if success:
         assert any("python find" in call and "--managed-python" in call
                    and "--no-python-downloads" in call for call in calls), calls
-    if mode in ("remove", "no-flock"):
+    if plugin == "agent-pull-requests":
+        expected_calls = (6 if os.name == "nt" else 4) if success else (
+            0 if mode in ("missing-uv", "missing-provider") else 2
+        )
+        assert len(calls) == expected_calls, calls
+    if mode in ("remove", "remove-versioned", "no-flock"):
         assert not internal.exists(), detail
     else:
         assert before == {
@@ -721,8 +808,8 @@ def test_codespaces_prepared_uninstall_preserves_state_and_never_uses_ambient_py
             mode
         ] in detail.lower(), detail
     _retained(root, durable)
-    record_property("codespaces_prepared_uninstall", json.dumps({
+    record_property(plugin.removeprefix("agent-").replace("-", "_") + "_prepared_uninstall", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
-        "uv_calls": calls,
+        "uv_calls": calls, "elapsed_seconds": time.monotonic() - started,
     }))
