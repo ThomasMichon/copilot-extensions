@@ -360,39 +360,9 @@ _versioned_activate() {
 # === end install-contract:v3 versioned-venv ===
 
 _bootstrap_python() {
-    if [[ -x "$VENV_DIR/bin/python" ]]; then echo "$VENV_DIR/bin/python"; return 0; fi
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c __resolved
-    for __c in python3 python; do
-        __resolved="$(command -v "$__c" 2>/dev/null)" || continue
-        # `command -v` only confirms a PATH entry exists -- on Windows this
-        # can resolve to the broken WindowsApps "App execution alias"
-        # stub, which still fails when actually invoked. Confirm it
-        # genuinely runs before trusting it.
-        if "$__resolved" -c '' >/dev/null 2>&1; then
-            printf '%s' "$__resolved"
-            return 0
-        fi
-    done
-    # No working system Python found -- uv (already a hard install
-    # prerequisite, resolved earlier into $UV_CMD) can provision one on
-    # demand. Without this fallback, a genuinely python-less first install
-    # would compute no payload hash at all, write an unhashed completion
-    # marker, then find a REAL hash available on the very next run (once
-    # the venv's own python exists) -- wrongly reporting unchanged content
-    # as a payload conflict.
-    if [[ -n "${UV_CMD:-}" ]]; then
-        __resolved="$("$UV_CMD" python find 2>/dev/null)" || __resolved=""
-        if [[ -z "$__resolved" ]]; then
-            "$UV_CMD" python install --quiet >/dev/null 2>&1 || true
-            __resolved="$("$UV_CMD" python find 2>/dev/null)" || __resolved=""
-        fi
-        if [[ -n "$__resolved" && -x "$__resolved" ]]; then
-            printf '%s' "$__resolved"
-            return 0
-        fi
-    fi
-    return 1
+    [[ -n "${PULL_REQUESTS_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_pull_requests_bootstrap Inspect || return
+    printf '%s\n' "$PULL_REQUESTS_BOOTSTRAP_PYTHON"
 }
 
 _source_runtime_identity() {
@@ -590,6 +560,22 @@ _install_hook_files() {
     _ok "Session-start hook: $bin_hook_dir/bootstrap-check.sh"
 }
 
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+PULL_REQUESTS_BOOTSTRAP_PYTHON=""
+PULL_REQUESTS_UV=""
+case "$ACTION" in
+    install|update|provision) _initialize_pull_requests_bootstrap Prepare || exit $? ;;
+    stamp)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_pull_requests_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
+if [[ -n "$PULL_REQUESTS_BOOTSTRAP_PYTHON" ]]; then
+    UV_CMD="$PULL_REQUESTS_UV"
+    export COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON="$PULL_REQUESTS_BOOTSTRAP_PYTHON"
+fi
 if [[ "$ACTION" == install || "$ACTION" == update || "$ACTION" == stamp || "$ACTION" == provision ]]; then
     _initialize_source_runtime || exit 1
 fi
@@ -688,7 +674,7 @@ if [[ ! -d "$PKG_SRC_DIR" ]]; then
     exit 1
 fi
 
-UV_CMD="$(ensure_uv "$INSTALL_DIR" tool 1 || true)"
+UV_CMD="$PULL_REQUESTS_UV"
 if [[ -z "$UV_CMD" ]]; then
     _fail 'uv is required but could not be resolved or acquired'
     exit 1

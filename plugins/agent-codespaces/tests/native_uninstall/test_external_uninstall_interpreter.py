@@ -99,6 +99,10 @@ def _path_bin(directory: Path, candidate: Path | None) -> Path:
             "cut",
             "cksum",
             "ps",
+            "id",
+            "openssl",
+            "od",
+            "diff",
         ):
             command = shutil.which(name)
             if command:
@@ -158,6 +162,16 @@ def _case(
         assert (payload / "scripts" / name).read_bytes() == (
             original / "scripts" / name
         ).read_bytes()
+    previous = sys.path[:]
+    try:
+        owner = runpy.run_path(str(SOURCE / "tools/materialize_installer_engine.py"))
+        for source, target in owner["derived_file_pairs"](
+            SOURCE, fixture_source, copied_consumer=(original, payload),
+        ):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+    finally:
+        sys.path[:] = previous
     profile_path = payload / "scripts" / "uninstall-profile.json"
     profile = json.loads(profile_path.read_text())
     profile["module"] = "fixture_external_uninstall_" + plugin.replace("-", "_")
@@ -240,8 +254,9 @@ def _selector_harness(
             if payload.name == "agent-pull-requests"
             else "uninstall_state_preserving_runtime 1 validate"
         )
-        operation = (
-            action if invoke else 'printf "%s\\n" "$(_bootstrap_python)" "$(_uninstall_python)"'
+        operation = action if invoke else (
+            'printf "%s\\n" "$(_uninstall_python)"' if payload.name == "agent-pull-requests" else
+            'printf "%s\\n" "$(_bootstrap_python)" "$(_uninstall_python)"'
         )
         text = f"""
 set -euo pipefail
@@ -260,6 +275,7 @@ source "$SCRIPT_DIR/uninstall-runtime.sh"
         operation = (
             "Invoke-StatePreservingUninstall -AdmissionOnly"
             if invoke
+            else "Write-Output (Get-UninstallPython)" if payload.name == "agent-pull-requests"
             else "Write-Output (Get-BootstrapPython); Write-Output (Get-UninstallPython)"
         )
         text = f"""
@@ -360,12 +376,12 @@ def test_real_native_installer_removes_internal_runtime_using_external_python(
     )
     assert control.returncode == 0, control.stdout + control.stderr
     selected = control.stdout.strip().splitlines()
-    assert len(selected) == 2, control.stdout + control.stderr
-    if plugin != "agent-codespaces":
+    assert len(selected) == (1 if plugin == "agent-pull-requests" else 2), control.stdout + control.stderr
+    if plugin == "agent-ssh":
         assert Path(selected[0]).resolve() == _python(internal).resolve()
     else:
         assert _python(internal).is_file()
-    assert not Path(selected[1]).resolve().is_relative_to(root.resolve())
+    assert not Path(selected[-1]).resolve().is_relative_to(root.resolve())
     command = _install_command(tmp_path, payload, root, shell)
     result = _run(command, root.parent, paths, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -413,12 +429,12 @@ def test_real_selector_enforces_executable_and_prefix_closure(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         selected = result.stdout.strip().splitlines()
-        assert len(selected) == 2, result.stdout
-        if plugin != "agent-codespaces":
+        assert len(selected) == (1 if plugin == "agent-pull-requests" else 2), result.stdout
+        if plugin == "agent-ssh":
             assert Path(selected[0]).resolve() == _python(internal).resolve()
         else:
             assert _python(internal).is_file()
-        assert not Path(selected[1]).resolve().is_relative_to(root.resolve())
+        assert not Path(selected[-1]).resolve().is_relative_to(root.resolve())
     _retained(root, durable)
 
 
@@ -514,13 +530,13 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
         owner = runpy.run_path(str(SOURCE / "tools/materialize_installer_engine.py"))
         for original, target in owner["derived_file_pairs"](
             SOURCE, payload.parents[1],
-            copied_consumer=(SOURCE / "plugins/agent-codespaces", payload),
+            copied_consumer=(SOURCE / "plugins" / payload.name, payload),
         ):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, target)
         if materialized:
             changes = owner["materialize_ref_into"](
-                source_consumer_dir=SOURCE / "plugins/agent-codespaces",
+                source_consumer_dir=SOURCE / "plugins" / payload.name,
                 dest_consumer_dir=payload, canonical_root=SOURCE,
                 dest_root=payload.parents[1],
             )

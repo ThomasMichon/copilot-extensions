@@ -42,6 +42,10 @@ on:
       - libs/payload-invocation/tests/test_codespaces_installer_construction.py
       - plugins/agent-codespaces/scripts/installer-bootstrap.sh
       - plugins/agent-codespaces/scripts/installer-bootstrap.ps1
+      - plugins/agent-pull-requests/scripts/installer-bootstrap.sh
+      - plugins/agent-pull-requests/scripts/installer-bootstrap.ps1
+      - plugins/agent-pull-requests/scripts/install.sh
+      - plugins/agent-pull-requests/scripts/install.ps1
       - plugins/agent-codespaces/scripts/uninstall-runtime.sh
       - plugins/agent-codespaces/scripts/uninstall-runtime.ps1
       - plugins/agent-codespaces/tests/native_uninstall/test_external_uninstall_interpreter.py
@@ -1645,7 +1649,7 @@ jobs:
               { printf "%s\n" "Native installation management requires Bash 4.4+" >&2; exit 1; }
             printf "Retained management Bash: %s (%s)\n" "$BASH" "$BASH_VERSION"
           '
-      - name: Qualify Codespaces early managed installer bootstrap
+      - name: Qualify Codespaces and Pull Requests early managed installer bootstrap
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
@@ -1658,12 +1662,14 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-seed').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          expected=20 if os.name=='nt' else 18;
+          per_plugin=20 if os.name=='nt' else 18; expected=2*per_plugin;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_installer_seed'];
           assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert all(sum(r['plugin']==plugin for r in reports)==per_plugin
+          for plugin in ('agent-codespaces','agent-pull-requests'));
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
           and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
