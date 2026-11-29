@@ -172,6 +172,7 @@ def test_logger_feed_discovery(
             f"$VenvDir={_quote(seed.root / 'candidate', shell)}\n"
             "$VenvPython=$script:LoggerInstallerSelection.Python\n"
             f"$WheelProfile=''\n$script:RuntimeConstructionReuse=${str(reuse).lower()}\n"
+            "$publishGlobalBinstubs=$false\n"
             f"function Ensure-Uv {{ {_quote(seed.uv, shell)} }}\n"
             "function Assert-SourceRuntime {}\nfunction Invoke-VersionedSlotClean {}\n"
             "function Invoke-VersionedActivate {\n"
