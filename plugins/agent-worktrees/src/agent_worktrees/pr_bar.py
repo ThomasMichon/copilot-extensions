@@ -12,7 +12,10 @@ A PR clears the bar when, **on one head**, every clause is ``met``:
 - ``merge_policy`` -- the repo's own merge policy, through the shared
   ``pr_contract.classify_state`` classifier: no hold label, not a draft or WIP
   title, no provider-level change request, and an approval on the head where the
-  policy requires one. Without a supplied policy it is ``unknown``.
+  policy requires one. For a self-merge repo whose configured reviewer is Copilot,
+  a provider-verified Maintainer bypass of the unmet required review plus
+  Copilot's review on the head counts as that approval. Without a supplied
+  policy it is ``unknown``.
 
 Each clause is ``met`` | ``pending`` (waiting on someone else) | ``failed`` (the
 author has something to do) | ``unknown`` (it couldn't be read). The rules that
@@ -297,10 +300,31 @@ def _policy(snap: Snapshot, policy: dict | None) -> Clause:
             return Clause("merge_policy", "pending", "this actor needs a person's approval on "
                           f"{_short(snap.head)} (a reviewer app's doesn't count)")
     if policy.get("approval_required", True) and state.verdict != "APPROVED":
+        basis = _bypass_review_basis(snap, policy)
+        if basis:
+            return Clause("merge_policy", "met", f"no hold, not a draft or WIP, {basis}")
         return Clause("merge_policy", "pending", f"the repo's policy requires an approval on "
                       f"{_short(snap.head)} (verdict: {state.verdict or 'none'})")
     required = "approved" if policy.get("approval_required", True) else "no approval required"
     return Clause("merge_policy", "met", f"no hold, not a draft or WIP, {required}")
+
+
+def _bypass_review_basis(snap: Snapshot, policy: dict) -> str:
+    """The self-merge approval basis: the provider affirmed this actor may bypass
+    the unmet required review, the repo's configured reviewer is Copilot, and
+    Copilot's latest review is on the head. Never for a demoted actor."""
+    from .pr_bypass_note import BYPASS_APPROVAL_LABEL, is_copilot_login
+    if policy.get("review_bypass") is not True or policy.get("human_approval_required"):
+        return ""
+    reviewer = policy.get("bypass_reviewer") or ""
+    if not is_copilot_login(reviewer):
+        return ""
+    latest = _latest_by(snap, COPILOT_REVIEWER)
+    if latest is None or latest.get("commit") != snap.head:
+        return ""
+    if latest.get("state") not in ("APPROVED", "COMMENTED"):
+        return ""
+    return f"{BYPASS_APPROVAL_LABEL} ({_short(snap.head)})"
 
 
 def evaluate(snap: Snapshot, *, reviewer: str = COPILOT_REVIEWER, now: str = "",

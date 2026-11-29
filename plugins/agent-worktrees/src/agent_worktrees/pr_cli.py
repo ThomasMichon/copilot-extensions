@@ -432,6 +432,20 @@ def _pr_watch_review_blocking(
     return pr_config.actor_review_blocking(actor_flow)
 
 
+def _print_bypass_approval(merge: dict[str, Any], pr: Any) -> None:
+    """Name the bypass approval basis and, when clear, the direct-merge step."""
+    if not merge.get("approved_via_review_bypass"):
+        return
+    basis = merge.get("approval_basis") or "approved via review bypass"
+    if merge.get("ready_for_direct_merge"):
+        print(
+            f"pr-watch: NEXT -> agent-worktrees pr-merge {pr} --now ({basis})",
+            file=sys.stderr,
+        )
+    else:
+        print(f"pr-watch: approval: {basis}", file=sys.stderr)
+
+
 @scoped_read_dispatch
 def cmd_pr_watch_dispatch(argv: list[str]) -> int:
     """Route `pr-watch` verbs (wait / cursor) -- the provider-generic watcher.
@@ -637,6 +651,12 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             return 0
 
         baseline = pc.Baseline.from_cursor(args.since) if args.since else None
+        last_snap: list[pc.PRSnapshot] = []
+
+        def watch_fetch() -> pc.PRSnapshot:  # remember the snapshot the wait ended on
+            snap = fetch()
+            last_snap[:] = [snap]
+            return snap
         tracked_head_sha, head_observed_at = _tracked_pr_head_evidence(
             config,
             args.repo,
@@ -656,7 +676,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             pr=args.pr,
             until=until,
             baseline=baseline,
-            fetch=fetch,
+            fetch=watch_fetch,
             timeout=args.timeout,
             interval=args.interval,
             automerge_label=getattr(prcfg, "automerge_label", "") or "",
@@ -727,6 +747,14 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                     self_merge_note = None
                 if self_merge_note:
                     result.payload["self_merge_note"] = self_merge_note
+                    from .pr_bypass_note import apply_bypass_approval, bypass_review_approval
+
+                    final = last_snap[0] if last_snap else None
+                    if final is not None and final.head_sha == result.payload.get("head_sha"):
+                        apply_bypass_approval(
+                            result.payload,
+                            bypass_review_approval(actor_flow.flow, final, self_merge_note),
+                        )
         if not result.matched:
             # #3486: a timeout still carries the current-state snapshot (verdict
             # / merge state / consent / labels) when a poll succeeded, so a
@@ -758,6 +786,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                 self_merge_note = payload.get("self_merge_note")
                 if self_merge_note:
                     print(f"pr-watch: {self_merge_note}", file=sys.stderr)
+                _print_bypass_approval(merge, args.pr)
             return 124
         print(_json.dumps(result.payload))
         if not args.json:
@@ -789,6 +818,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             self_merge_note = result.payload.get("self_merge_note")
             if self_merge_note:
                 print(f"pr-watch: {self_merge_note}", file=sys.stderr)
+            _print_bypass_approval(merge, args.pr)
         return 0
     except ProviderError as exc:
         output.err(f"pr-watch: {exc}")

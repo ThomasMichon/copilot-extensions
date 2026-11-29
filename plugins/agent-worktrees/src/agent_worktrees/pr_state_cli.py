@@ -452,6 +452,10 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
         state = pc.PR_STATE_APPROVED
     elif verdict in ("CHANGES_REQUESTED", "CHANGE_REQUESTED", "REQUEST_CHANGES"):
         state = pc.PR_STATE_CHANGES_REQUESTED
+    elif live.get("approved_via_review_bypass"):
+        # Self-merge: verified Maintainer bypass of the unmet required review
+        # plus the configured Copilot review on the head (pr_bypass_note).
+        state = pc.PR_STATE_APPROVED
     elif verdict in ("COMMENT", "COMMENTED"):
         state = pc.PR_STATE_COMMENTED
     elif result.get("has_pr"):
@@ -516,6 +520,8 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
         print("  live:")
         print_check_failures(live, stream=sys.stdout, prefix="    ")
         print(f"    verdict:     {verdict}")
+        if live.get("approval_basis"):
+            print(f"    approval:    {live['approval_basis']}")
         print(f"    merge state: {live.get('merge_state')}")
         if live.get("conflict"):
             print("    conflict:    yes (needs rebase)")

@@ -221,6 +221,101 @@ class TestSelfMergeBypassNote:
         assert note is None
 
 
+class TestBypassReviewApproval:
+    """Self-merge + Copilot reviewer: a verified bypass note plus Copilot's
+    review on the head reads as approved for merge; every veto still holds."""
+
+    HEAD = "h" * 40
+
+    def _flow(self, *, reviewer="copilot", merge_actor="submitter-direct"):
+        from agent_worktrees import pr_contract as pc
+        return pc.classify_pr_flow(
+            enabled=True, required=True, provider="github", reviewer=reviewer,
+            merge_actor=merge_actor,
+        )
+
+    def _snap(self, *, commit=None, state="COMMENTED", user="copilot-pull-request-reviewer[bot]",
+              extra=(), **kw):
+        from agent_worktrees import pr_contract as pc
+        reviews = (pc.Review(id=1, state=state, user=user, submitted_at="2026-10-06T10:00:00Z",
+                             commit_id=self.HEAD if commit is None else commit),) + tuple(extra)
+        fields = dict(pr_state="open", head_sha=self.HEAD, reviews=reviews, author="me",
+                      mergeable=True, checks_state="success")
+        fields.update(kw)
+        return pc.PRSnapshot(**fields)
+
+    def _approval(self, flow=None, snap=None, note="bypass verified"):
+        from agent_worktrees.pr_bypass_note import bypass_review_approval
+        return bypass_review_approval(flow or self._flow(), snap or self._snap(), note)
+
+    def test_copilot_review_on_head_with_bypass_is_approved(self):
+        from agent_worktrees.pr_bypass_note import BYPASS_APPROVAL_LABEL
+        assert self._approval() == BYPASS_APPROVAL_LABEL
+        assert self._approval(snap=self._snap(state="APPROVED")) == BYPASS_APPROVAL_LABEL
+
+    @pytest.mark.parametrize("case", [
+        "no-note", "not-self-merge", "human-reviewer", "stale-head", "changes-requested",
+        "other-reviewer-asks", "draft", "conflict", "closed", "no-copilot-review",
+    ])
+    def test_vetoes(self, case):
+        from agent_worktrees import pr_contract as pc
+        flow, snap, note = self._flow(), self._snap(), "bypass verified"
+        if case == "no-note":
+            note = None
+        elif case == "not-self-merge":
+            flow = self._flow(merge_actor="")
+        elif case == "human-reviewer":
+            flow = self._flow(reviewer="some-human")
+        elif case == "stale-head":
+            snap = self._snap(commit="o" * 40)
+        elif case == "changes-requested":
+            snap = self._snap(state="CHANGES_REQUESTED")
+        elif case == "other-reviewer-asks":
+            snap = self._snap(extra=(pc.Review(
+                id=2, state="CHANGES_REQUESTED", user="human",
+                submitted_at="2026-10-06T09:00:00Z", commit_id=self.HEAD),))
+        elif case == "draft":
+            snap = self._snap(draft=True)
+        elif case == "conflict":
+            snap = self._snap(mergeable=False)
+        elif case == "closed":
+            snap = self._snap(pr_state="closed")
+        elif case == "no-copilot-review":
+            snap = self._snap(user="human")
+        assert self._approval(flow=flow, snap=snap, note=note) is None
+
+    def _payload(self, checks_state="success", **merge):
+        block = dict(operation="direct", verdict="COMMENTED", merge_state="open", mergeable=True,
+                     conflict=False, held=[], wip=False, eligible=False,
+                     ready_for_direct_merge=False, review_assessment_required=True)
+        block.update(merge)
+        return {"checks_state": checks_state, "checks_complete": True, "merge": block}
+
+    def test_apply_marks_ready_only_with_green_ci_and_mergeable(self):
+        from agent_worktrees.pr_bypass_note import BYPASS_APPROVAL_LABEL, apply_bypass_approval
+        merge = apply_bypass_approval(self._payload(), BYPASS_APPROVAL_LABEL)["merge"]
+        assert merge["approved_via_review_bypass"] and merge["ready_for_direct_merge"]
+        assert merge["occupancy"] == "needs-merge"
+        for payload in (self._payload("pending"), self._payload("failure"),
+                        self._payload(mergeable=None)):
+            merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL)["merge"]
+            assert merge["approved_via_review_bypass"] and not merge["ready_for_direct_merge"]
+
+    @pytest.mark.parametrize("merge", [
+        {"held": ["do-not-merge"]}, {"wip": True}, {"conflict": True},
+        {"verdict": "CHANGES_REQUESTED"}, {"merge_state": "merged"},
+    ])
+    def test_apply_never_overrides_a_veto(self, merge):
+        from agent_worktrees.pr_bypass_note import BYPASS_APPROVAL_LABEL, apply_bypass_approval
+        out = apply_bypass_approval(self._payload(**merge), BYPASS_APPROVAL_LABEL)["merge"]
+        assert "approved_via_review_bypass" not in out and not out["ready_for_direct_merge"]
+
+    def test_apply_without_approval_is_a_no_op(self):
+        from agent_worktrees.pr_bypass_note import apply_bypass_approval
+        payload = self._payload()
+        assert apply_bypass_approval(payload, None) == self._payload()
+
+
 class TestPRStatusLive:
     def _config_with_binding(self, base_config, **pr_kwargs):
         """Clone the fixture config with a merge-consent binding on its repo."""
