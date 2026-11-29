@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Reviewed #6409 title clarified; whole original, sole explanation and owner conditions independently preserved](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md#independently-verified-open-title-clarification)
+
 - [2026-11-29 - Policy-compatible payload-CWD title proposal and four whole retained consumer/keeper contracts](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
 
 - [2026-11-29 - New native-readiness failure and four whole retained program/phase contracts](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)

@@ -9,16 +9,20 @@ work queue, source-admission exception or closure oracle.
 
 The [policy-compatible coverage and retained-consumer comparison](journal/2026/11.29-policy-compatible-coverage-and-retained-consumers.md)
 separates #6409's delivered source consolidation from later unit-only policy
-and remaining coverage/budget evidence. A conditional title-only clarification
-preserves its whole original, sole explanation and owner conditions.
+and remaining coverage/budget evidence. After reviewed #15020, a single
+title-only clarification sets OPEN #6409 to
+`Qualify policy-compatible payload-CWD coverage and CI budgets`.
+Fresh complete qualification and independent entire original/discussion and
+native rename-history audits preserve its exact incumbent and owner conditions.
 The actual #6542 description retains #6471's independent native/adopter gate;
 complete unchanged #6443/#6464 studies and whole current #6470 retain their
 distinct keeper, real-consumer and supplier/execution obligations.
-All five remain OPEN; no tracker effect or new census occurs.
+All five remain OPEN; this title outcome creates no closure or new census.
 At retained 570 identities there are 280 pending, 231 current-retained,
 36 retained-prior, eleven retained-new, six spent-open, five excluded and one
-coordination record. Only five outcome/gap pairs change; historical fields,
-other nodes and every actual source/copy/resource restriction remain.
+coordination record. The five research judgments remain; only #6409's gap
+description changes for this factual outcome. Historical fields, other nodes
+and every actual source/copy/resource restriction remain.
 
 The [native-readiness and whole-program comparison](journal/2026/11.29-native-readiness-and-whole-program-boundaries.md)
 qualifies #15003's actual controlled report origin and complete original:
