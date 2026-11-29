@@ -760,7 +760,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                 self_merge_note = payload.get("self_merge_note")
                 if self_merge_note:
                     print(f"pr-watch: {self_merge_note}", file=sys.stderr)
-                pr_bypass_note.print_bypass_approval(merge, args.pr)
+                pr_bypass_note.print_bypass_approval(merge, args.repo, args.pr)
             return 124
         print(_json.dumps(result.payload))
         if not args.json:
@@ -792,7 +792,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
             self_merge_note = result.payload.get("self_merge_note")
             if self_merge_note:
                 print(f"pr-watch: {self_merge_note}", file=sys.stderr)
-            pr_bypass_note.print_bypass_approval(merge, args.pr)
+            pr_bypass_note.print_bypass_approval(merge, args.repo, args.pr)
         return 0
     except ProviderError as exc:
         output.err(f"pr-watch: {exc}")

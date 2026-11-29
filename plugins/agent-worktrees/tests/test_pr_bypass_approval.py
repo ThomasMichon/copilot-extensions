@@ -17,7 +17,9 @@ from agent_worktrees.pr_bypass_note import (
     BYPASS_APPROVAL_LABEL,
     apply_bypass_approval,
     bypass_review_approval,
+    print_bypass_approval,
 )
+from agent_worktrees.pr_occupancy import occupancy_from_readiness
 
 HEAD = "h" * 40
 OLD = "o" * 40
@@ -85,13 +87,39 @@ def _payload(checks_state: str = "success", **merge: Any) -> dict[str, Any]:
     return {"checks_state": checks_state, "checks_complete": True, "merge": block}
 
 
-def test_pr_watch_is_ready_to_merge_only_with_green_ci_and_mergeable() -> None:
-    merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL)["merge"]
+def test_copilot_approval_is_ready_to_merge_only_with_green_ci_and_mergeable() -> None:
+    merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
     assert merge["approved_via_review_bypass"] and merge["ready_for_direct_merge"]
     assert merge["occupancy"] == "needs-merge"
     for payload in (_payload("pending"), _payload("failure"), _payload(mergeable=None)):
-        merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL)["merge"]
+        merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
         assert merge["approved_via_review_bypass"] and not merge["ready_for_direct_merge"]
+
+
+def test_a_commented_copilot_review_keeps_the_findings_assessment_gate() -> None:
+    merge = apply_bypass_approval(_payload(), BYPASS_APPROVAL_LABEL, "COMMENTED")["merge"]
+    assert merge["approved_via_review_bypass"] and not merge["ready_for_direct_merge"]
+    assert merge["review_assessment_required"] and not merge["clear_to_merge"]
+    assert merge["occupancy"] == "needs-review-assessment"
+
+
+def test_a_stale_older_approval_does_not_mask_the_bypass_approval() -> None:
+    payload = _payload(approval_stale=True, approval_stale_authorized=False)
+    plain = occupancy_from_readiness(dict(payload["merge"]))
+    merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
+    assert merge["approval_stale"] and merge["occupancy"] == "needs-merge"
+    assert plain["occupancy"] == "needs-review"
+
+
+@pytest.mark.parametrize("merge, expected", [
+    ({"ready_for_direct_merge": True}, "NEXT -> agent-worktrees pr-merge owner/repo 7 --now"),
+    ({"review_assessment_required": True}, "agent-worktrees pr bar owner/repo 7), then "
+                                           "agent-worktrees pr-merge owner/repo 7 --now"),
+])
+def test_the_next_step_names_the_repository(merge: dict[str, Any], expected: str,
+                                            capsys: pytest.CaptureFixture[str]) -> None:
+    print_bypass_approval({"approved_via_review_bypass": True, **merge}, "owner/repo", 7)
+    assert expected in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("merge", [

@@ -63,14 +63,21 @@ def _review_login(review: object) -> str:
 
 
 def bypass_review_approval(flow: Any, snap: Any, bypass_note: str | None) -> str | None:
-    """Return :data:`BYPASS_APPROVAL_LABEL` when a self-merge PR is approved.
+    """Return :data:`BYPASS_APPROVAL_LABEL` when a self-merge PR is approved."""
+    return BYPASS_APPROVAL_LABEL if bypass_review_state(flow, snap, bypass_note) else None
+
+
+def bypass_review_state(flow: Any, snap: Any, bypass_note: str | None) -> str:
+    """Copilot's on-head review state (``APPROVED``/``COMMENTED``) backing a bypass
+    approval, or ``""`` when the PR is not approved via the review bypass.
 
     ``bypass_note`` must come from :func:`self_merge_bypass_note` for the same
     head: it carries the provider-verified evidence that every unmet review
     rule is Maintainer-bypassable and that the PR is open, ready, unheld and
     free of change requests. On top of that, this requires the configured
     reviewer to be Copilot and Copilot's latest review to be on the current
-    head without a change request. CI and other merge gates stay separate.
+    head without a change request. CI and other merge gates stay separate; a
+    ``COMMENTED`` review still needs its findings assessed before a direct merge.
     """
     from . import pr_contract as pc
     from .pr_review_policy import (
@@ -78,31 +85,31 @@ def bypass_review_approval(flow: Any, snap: Any, bypass_note: str | None) -> str
     )
 
     if not bypass_note or snap is None:
-        return None
+        return ""
     if getattr(flow, "profile", "") != pc.PROFILE_PR_SELF_MERGE:
-        return None
+        return ""
     if not is_copilot_login(getattr(flow, "reviewer", "")):
-        return None
+        return ""
     head = getattr(snap, "head_sha", "") or ""
     if not head:
-        return None
+        return ""
     if getattr(snap, "merged", False) or getattr(snap, "draft", False):
-        return None
+        return ""
     if str(getattr(snap, "pr_state", "open") or "open").lower() != "open":
-        return None
+        return ""
     if getattr(snap, "mergeable", None) is False:
-        return None
+        return ""
     if getattr(snap, "reviews_complete", None) is False:
-        return None
+        return ""
     reviews = list(getattr(snap, "reviews", ()) or ())
     if outstanding_change_requests(reviews, getattr(snap, "author", "") or ""):
-        return None
+        return ""
     copilot = [
         (index, review) for index, review in enumerate(reviews, 1)
         if is_copilot_login(_review_login(review))
     ]
     if not copilot:
-        return None
+        return ""
     evidence = review_evidence([review for _, review in copilot])
     latest = None
     for item in evidence:
@@ -111,18 +118,21 @@ def bypass_review_approval(flow: Any, snap: Any, bypass_note: str | None) -> str
         if latest is None or _later(item, latest):
             latest = item
     if latest is None or latest.commit_id != head:
-        return None
-    if normalize_review_state(latest.state) not in ("APPROVED", "COMMENTED"):
-        return None
-    return BYPASS_APPROVAL_LABEL
+        return ""
+    state = normalize_review_state(latest.state)
+    return state if state in ("APPROVED", "COMMENTED") else ""
 
 
-def apply_bypass_approval(payload: dict[str, Any], approval: str | None) -> dict[str, Any]:
+def apply_bypass_approval(
+    payload: dict[str, Any], approval: str | None, review_state: str = "COMMENTED",
+) -> dict[str, Any]:
     """Mark a pr-watch payload's ``merge`` block approved via review bypass.
 
     Ready for a direct merge only when nothing else blocks: no conflict, hold,
-    WIP or terminal state, mergeability confirmed and observed CI green. A
-    pending or failing build keeps the PR approved but not ready.
+    WIP or terminal state, mergeability confirmed and observed CI green, and
+    Copilot's on-head review is ``APPROVED``. A ``COMMENTED`` review keeps the
+    findings-assessment gate (``needs-review-assessment``). A pending or
+    failing build keeps the PR approved but not ready.
     """
     merge = payload.get("merge")
     if not approval or not isinstance(merge, dict):
@@ -141,10 +151,17 @@ def apply_bypass_approval(payload: dict[str, Any], approval: str | None) -> dict
         and merge.get("mergeable") is True
         and native_ok
     ):
-        merge.update(
-            eligible=True, ready_for_direct_merge=True, clear_to_merge=True,
-            review_assessment_required=False, reason=approval,
-        )
+        if review_state == "APPROVED":
+            merge.update(
+                eligible=True, ready_for_direct_merge=True, clear_to_merge=True,
+                review_assessment_required=False, reason=approval,
+            )
+        else:
+            merge.update(
+                eligible=False, ready_for_direct_merge=False, clear_to_merge=False,
+                review_assessment_required=True,
+                reason=f"{approval}; assess Copilot's commented findings before direct merge",
+            )
     from .pr_occupancy import occupancy_from_readiness
 
     payload["merge"] = occupancy_from_readiness(merge)
@@ -166,16 +183,21 @@ class SnapshotRecorder:
         """Apply the bypass approval when the recorded snapshot is the payload's head."""
         final = self.last
         if final is not None and final.head_sha and final.head_sha == payload.get("head_sha"):
-            apply_bypass_approval(payload, bypass_review_approval(flow, final, bypass_note))
+            state = bypass_review_state(flow, final, bypass_note)
+            apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL if state else None, state)
 
 
-def print_bypass_approval(merge: dict[str, Any], pr: Any) -> None:
-    """Name the bypass approval basis and, when clear, the direct-merge step."""
+def print_bypass_approval(merge: dict[str, Any], repo: str, pr: Any) -> None:
+    """Name the bypass approval basis and, when clear, the next step."""
     if not merge.get("approved_via_review_bypass"):
         return
     basis = merge.get("approval_basis") or "approved via review bypass"
+    merge_cmd = f"agent-worktrees pr-merge {repo} {pr} --now"
     if merge.get("ready_for_direct_merge"):
-        print(f"pr-watch: NEXT -> agent-worktrees pr-merge {pr} --now ({basis})", file=sys.stderr)
+        print(f"pr-watch: NEXT -> {merge_cmd} ({basis})", file=sys.stderr)
+    elif merge.get("review_assessment_required"):
+        print(f"pr-watch: approval: {basis}; NEXT -> assess Copilot's findings "
+              f"(agent-worktrees pr bar {repo} {pr}), then {merge_cmd}", file=sys.stderr)
     else:
         print(f"pr-watch: approval: {basis}", file=sys.stderr)
 
@@ -185,6 +207,7 @@ __all__ = [
     "SnapshotRecorder",
     "apply_bypass_approval",
     "bypass_review_approval",
+    "bypass_review_state",
     "is_copilot_login",
     "print_bypass_approval",
     "self_merge_bypass_note",
