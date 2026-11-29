@@ -77,26 +77,11 @@ def _workspace_key(target: dict[str, Any]) -> tuple[str, str, str, str] | None:
 def _inventory_observation(
     raw: str, *, read_started: float | None = None,
 ) -> tuple[dict[str, Any], float | None]:
-    from .routes.worktree_refresh import DiscoveryReadError, inventory_window
+    from .routes.worktree_refresh import passive_inventory_window
 
-    document = json.loads(raw)
-    if isinstance(document, dict):
-        if (
-            type(document.get("version", 1)) is not int or document.get("version", 1) != 1
-            or type(document.get("contract_version", 1)) is not int
-            or document.get("contract_version", 1) != 1
-        ):
-            raise ValueError("incompatible_worktree_inventory")
-        # A render may retain unavailable rows, but never malformed row identities.
-        inventory_window(json.dumps(document.get("worktrees")))
-    else:
-        inventory_window(raw)
-    try:
-        _observed, valid_until = inventory_window(raw, read_started=read_started)
-    except DiscoveryReadError as error:
-        if str(error) not in {"source-stale", "source-degraded", "source-incomplete"}:
-            raise
-        return {"availability": "unavailable", "reason": str(error), "observation_valid": False}, None
+    _observed, valid_until, diagnostic = passive_inventory_window(raw, read_started=read_started)
+    if diagnostic is not None:
+        return {"availability": "unavailable", "reason": diagnostic, "observation_valid": False}, None
     return {
         "availability": "available",
         "observation_valid": valid_until is None or time.monotonic() < valid_until,
@@ -111,7 +96,7 @@ def complete_catalog(client: Any, catalog: dict[str, Any]) -> dict[str, Any]:
     from .agent_registry_topology import local_inventory_sources
     from .provider_process import run_captured
     from .routes.worktree_refresh import DiscoveryReadError
-    from .routes.worktrees import _parse_worktree_list
+    from .routes.worktree_entry import parse_worktree_list
     from .session_host.registered_inventory import registered_hosts
     from .target_inventory import same_host_observation
     from .session_lifecycle_cli import (
@@ -156,7 +141,7 @@ def complete_catalog(client: Any, catalog: dict[str, Any]) -> dict[str, Any]:
                     raise ValueError("passive_inventory_unavailable")
                 observation, valid_until = _inventory_observation(result.stdout, read_started=read_started)
                 windows[project] = observation, valid_until
-                rows = _parse_worktree_list(result.stdout, source)
+                rows = parse_worktree_list(result.stdout, source)
                 for row in rows:
                     target: dict[str, Any] = {
                         "kind": "worktree", "handle": row.id, "sources": ["local-worktree-owner"],

@@ -55,6 +55,16 @@ An observed workspace supplies its owning project, even when the native
 registration names a member repository. Explicitly conflicting owners remain
 separate. Missing liveness, hosting and transport evidence remains unknown.
 
+On a cold cache, passive workspace reads can retain compatible row identities
+from a stale or incomplete source. They do not replace a previously good
+snapshot, renew its observation window or make discovery complete. Until a
+good snapshot exists, later nonempty degraded reads can update the retained
+identities. An exact
+cached `last_session_id` can join a native registration with missing project
+or machine metadata; conflicting scope remains separate. Live registration
+proves its own liveness. Stale workspace hints do not prove current liveness,
+control or permission to resume.
+
 Select remote Bridge hosts explicitly with repeatable `--host`:
 
 ```text

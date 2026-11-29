@@ -255,6 +255,31 @@ or authority for installation, service changes or queue replay.
   after successful promotion `45826076819`. All nine released content files
   match, with the complete 11,204-node census, order, owned source bindings
   and 300-second budget preserved. No installed adoption is claimed.
+  Reader-first stored-stop support merges in #14767 as
+  `7684e5b1d789542e0a5ba5b0046a83d5bf7d36eb` after exact-head approval,
+  resolved threads, required source CI and both native OS jobs. All 25
+  published blobs match the confirmed merge; both commit trailers also survive.
+  Production exact-stop writes remain disabled. Natural Dev CI
+  `46237087560` and normal promotion `46237725105` pass. All 20 released
+  content paths match Main `d2040f8cfee801f9e061eac463a120676a49d77f`,
+  Bridge `0.9.588-dev1`, after #15006. The projected admission keeps all
+  11,269 nodes in order, 196 Bridge controls and the 300-second budget.
+  One retained installer owner now reports canonical reader adoption with
+  protected consumers and unrelated selections preserved. Older-reader
+  retirement remains unconfirmed, so writer activation stays closed.
+  A real project-scoped exact lookup still returns incomplete inventory while
+  all-project lookup finds the same native CLI without project/worktree/machine
+  metadata. The passive-owner counterexample now has a source correction and
+  contained HTTP qualification. Compatible stale identity rows can seed a cold
+  cache without refresh credit, and an exact owner native ID joins an
+  unqualified registration. Consecutive degraded reads can update retained
+  identities until a good snapshot exists. The first source CI passes units
+  and both native jobs; its strict check identifies a parser re-export error,
+  now corrected through the defining module. Fresh exact-source CI, review
+  and release remain open. Local strict checking stops while constructing its
+  temporary installer view, before MyPy; no local type verdict is claimed.
+  Preserve the separate registration/Driver owners and continue the remaining
+  root plan and owner-coordinated rollout.
 - **Return:** finish the remaining selector, guarded lifecycle, qualification
   and release gates below, then return the driving worktree to its retained
   earlier objectives. Do not equate this source slice with receiving recovery.
@@ -563,6 +588,9 @@ Installed fleet adoption is not claimed.
   explicit unavailable-source evidence.
 - [x] Prove the source CLI against a mixed isolated consumer fixture before
   promoting this slice through its required checks and source PR.
+- [ ] Qualify and release the passive cold-cache identity correction and exact
+  native-head join, retaining degraded source evidence and all liveness,
+  conflicting-scope and effect-owner boundaries.
 
 ### Phase 3 - Align selectors and separate potential targets
 
@@ -672,8 +700,12 @@ Installed fleet adoption is not claimed.
   refusal. Do not select result-owner IDs from a different host's merged row.
   Legacy history, event-cursor, attention and workspace
   following remain unchanged until their replacement contracts are ready.
-- [ ] Release reader-first stored exact-stop support with production writers
+- [x] Release reader-first stored exact-stop support with production writers
   disabled, and qualify its serialized record and explicit-resume behavior.
+  #14767's 25 published blobs match its merge. All 20 released content paths
+  match Main `d2040f8cfee8`, Bridge `0.9.588-dev1`, after successful normal
+  promotion `46237725105` and #15006. Serialized readers and real public/managed
+  recovery controls pass. Writer activation and installed adoption are not claimed.
 - [ ] Qualify and release the provider-first exact local managed stop operation
   after the reviewed rollback-support transition.
   Bind the persisted, in-memory and live-client native identities under the
@@ -783,6 +815,7 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-11-29](journal/2026/11.29-passive-scoped-inventory.md) - Passive cold-cache counterexample and exact native identity correction.
 - [2026-11-26](journal/2026/11.26-identity-pinned-resume.md) - Exact-resume merge, qualification and source-release return.
 - [2026-11-26](journal/2026/11.26-exact-managed-stop.md) - Exact managed-stop qualification and unknown teardown boundaries.
 - [2026-11-25](journal/2026/11.25-default-selection-review.md) - Default-selector review corrections and consumer qualification.
