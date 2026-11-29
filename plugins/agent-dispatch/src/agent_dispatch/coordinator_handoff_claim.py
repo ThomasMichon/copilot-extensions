@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict
 
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .events import EventBus
 from .handoff_claim_release import reconcile_claim
 from .queue import TaskQueue
@@ -21,7 +21,7 @@ class HandoffClaimBody(BaseModel):
     owner_ref: str | None = None
 
 
-def register_routes(app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: str | None) -> None:
+def register_routes(app: FastAPI, queue: TaskQueue, bus: EventBus, *, control_token: ControlTokenLike) -> None:
     """Keep control authorization independent of the recorded selector."""
     control = _make_control_auth(
         control_token, lambda kind, detail: bus.publish({"type": kind, **detail}),

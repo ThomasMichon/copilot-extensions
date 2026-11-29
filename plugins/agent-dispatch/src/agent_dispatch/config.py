@@ -68,8 +68,13 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .install_paths import install_dir
+
+if TYPE_CHECKING:
+    from . import rendezvous
+    from .control_authority import ControlAuthority
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9847
@@ -189,7 +194,9 @@ class Config:
     port: int = DEFAULT_PORT
     db_path: str = ""
     token: str | None = None
-    control_token: str | None = None
+    #: A raw value, or a :class:`~agent_dispatch.control_authority.ControlAuthority`
+    #: that resolves on demand (the serve path never fetches at startup).
+    control_token: str | ControlAuthority | None = None
     sweep_interval: float = DEFAULT_SWEEP_INTERVAL
     orphan_grace: float = DEFAULT_ORPHAN_GRACE
     handoff_fallback_enabled: bool = False
@@ -221,8 +228,7 @@ def resolve_control_token(
 
     Deliberately **not** called from :func:`load_config` -- a command fetch
     can shell out (and even prompt interactively), so it must run only where
-    the token is actually needed (:func:`client_control_token`, and the
-    coordinator's own serve startup), never as a side effect of resolving
+    the token is actually needed (:func:`client_control_token`), never as a side effect of resolving
     unrelated config (host/port/db) a caller like ``client_url()`` only
     wants for addressing, which would otherwise run the fetch command
     redundantly on every default-path CLI invocation.
@@ -240,10 +246,10 @@ def load_config() -> Config:
     """Resolve the coordinator config from the environment.
 
     ``control_token`` here is the raw env value only (no command fetch) --
-    see :func:`resolve_control_token`'s docstring for why. Call sites that
-    actually need the token (coordinator serve startup) must resolve it
-    explicitly via :func:`resolve_control_token` rather than reading
-    ``Config.control_token``.
+    see :func:`resolve_control_token`'s docstring for why. The coordinator's
+    serve path wraps it in a
+    :class:`~agent_dispatch.control_authority.ControlAuthority`, which fetches
+    on demand per request and recovers once the fetch starts succeeding.
     """
     return Config(
         host=os.environ.get("AGENT_DISPATCH_HOST", DEFAULT_HOST),
@@ -318,10 +324,10 @@ def _discovered_wsl_port(default_port: int) -> int:
         except ValueError:
             pass
     for d in _windows_run_dirs():
-        ep = rendezvous.read_endpoint(d)
-        if ep is not None and ep.transport == "tcp":
+        found = rendezvous.read_endpoint(d)
+        if found is not None and found.transport == "tcp":
             try:
-                return ep.tcp_host_port[1]
+                return found.tcp_host_port[1]
             except ValueError:
                 continue
     return default_port
@@ -345,7 +351,7 @@ def _routing_url() -> str | None:
     return ep.base_url if ep is not None else None
 
 
-def _discover_local_endpoint():
+def _discover_local_endpoint() -> rendezvous.Endpoint | None:
     """The coordinator endpoint from the local discovery ladder, or ``None``.
 
     ``AGENT_DISPATCH_ENDPOINT`` override -> the local rendezvous file (this host's
@@ -420,7 +426,7 @@ def _health_responsive(base_url: str, *, timeout: float = 3.0, token: str | None
         request.add_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:  # noqa: S310 -- fixed loopback host from our own routing table
-            return 200 <= resp.status < 300
+            return bool(200 <= resp.status < 300)
     except urllib.error.HTTPError:
         # Any HTTP status (401/403/...) proves a live process answered --
         # only connection-level failures below mean nothing is there.
@@ -430,7 +436,7 @@ def _health_responsive(base_url: str, *, timeout: float = 3.0, token: str | None
 
 
 def _discovered_endpoint_health_responsive(
-    endpoint, *, timeout: float = 3.0, token: str | None = None,
+    endpoint: rendezvous.Endpoint, *, timeout: float = 3.0, token: str | None = None,
 ) -> bool:
     """True if a discovered ``rendezvous.Endpoint`` answers ``/health``.
 
@@ -658,25 +664,39 @@ def run_token_command(command: str) -> str | None:
     missing/broken fetcher never crashes the CLI; the request then proceeds
     tokenless and fails loudly at the coordinator if a token was required.
     """
+    return run_token_command_detailed(command)[0]
+
+
+def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
+    """Like :func:`run_token_command`, plus a secret-free failure reason.
+
+    Returns ``(token, None)`` on success or ``(None, reason)`` where ``reason``
+    names only the failure class (exit code, timeout, empty output) -- never
+    the command's output, which may carry token material.
+    """
     import shlex
     import subprocess
 
     try:
         argv = shlex.split(command)
     except ValueError:
-        return None
+        return None, "unparseable command"
     if not argv:
-        return None
+        return None, "empty command"
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv (shlex.split), no shell
             argv, check=False, capture_output=True, text=True, timeout=30
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except subprocess.TimeoutExpired:
+        return None, "timed out"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"could not run ({type(exc).__name__})"
     if proc.returncode != 0:
-        return None
+        return None, f"exited {proc.returncode}"
     token = (proc.stdout or "").strip()
-    return token or None
+    if not token:
+        return None, "produced no output"
+    return token, None
 
 
 # -- federation (relay-rendezvous directory + fenced-epoch lease) -------------

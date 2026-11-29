@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from . import telemetry
 from . import emission_trace
 from .assignment_workspace import AssignmentWorkspace
-from .coordinator_auth import _make_control_auth
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_categories import CategorySelection, register_category_routes
 from .coordinator_loops import DrainGate, DrainRequest
 from .coordinator_pool_decline import enrich_task
@@ -112,7 +112,7 @@ def register_task_routes(
     queue: TaskQueue,
     bus: EventBus,
     *,
-    control_token: str | None,
+    control_token: ControlTokenLike,
     resolve_owner_session_id: Callable[[str | None], str | None],
     fencing_guard: FencingGuard | None = None,
 ) -> None:

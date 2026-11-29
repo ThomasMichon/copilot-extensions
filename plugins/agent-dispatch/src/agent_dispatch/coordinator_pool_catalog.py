@@ -7,7 +7,8 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
-from .coordinator_auth import _make_control_auth
+from .control_authority import as_control_authority
+from .coordinator_auth import ControlTokenLike, _make_control_auth
 from .coordinator_pool_source import CoordinatorPoolSource
 from .events import EventBus
 from .pool_instances import POOL_DEFINITION_VERSION, PoolDefinitionError, PoolInstanceDefinition
@@ -21,7 +22,7 @@ POOL_CATALOG_PROTOCOL = "pool_catalog_transport/v1"
 
 
 def pool_catalog_contract(
-    control_token: str | None, *, source_owned: bool = False,
+    control_token: ControlTokenLike, *, source_owned: bool = False,
 ) -> dict[str, object]:
     """Describe these running routes separately from package or execution support."""
     return {
@@ -29,7 +30,7 @@ def pool_catalog_contract(
         "supported_versions": [POOL_CATALOG_VERSION],
         "definition_versions": [POOL_DEFINITION_VERSION],
         "registration_definition_versions": [POOL_DEFINITION_VERSION],
-        "control_authority_configured": bool(control_token),
+        "control_authority_configured": as_control_authority(control_token).configured,
         "metadata_only": True,
         "lock_holder_verification": False,
         "configured_scope_membership": False,
@@ -155,7 +156,7 @@ def _catalog_payload(snapshot: PoolCatalogSnapshot) -> dict[str, object]:
 
 
 def register_pool_catalog_routes(
-    app: FastAPI, queue: TaskQueue, *, control_token: str | None,
+    app: FastAPI, queue: TaskQueue, *, control_token: ControlTokenLike,
     cohort_source: CoordinatorPoolSource | None = None,
 ) -> None:
     """Expand provider routes without enrolling a publisher or migrating a caller."""

@@ -9,22 +9,26 @@ fencing-epoch check belongs here).
 
 from __future__ import annotations
 
+from typing import Any
+
 import time
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 
-from .coordinator_auth import _make_control_auth
+from .control_authority import as_control_authority
+from .coordinator_auth import ControlTokenLike, _make_control_auth, current_control_or_503
 from .coordinator_task_models import StartBody, TaskGrantBody
 from .events import EventBus
 from .lease import FencingGuard
-from .queue import Status, TaskQueue
+from .queue import TaskQueue
+from .queue_records import Status
 from .task_scope import DEFAULT_TTL_SECONDS, mint_task_scope_token
 
 
 def register_task_grant_route(
     app: FastAPI,
     queue: TaskQueue,
-    control_token: str | None,
+    control_token: ControlTokenLike,
     fencing_guard: FencingGuard | None,
     bus: EventBus,
 ) -> None:
@@ -37,7 +41,7 @@ def register_task_grant_route(
     )
 
     @app.post("/tasks/{task_id}/task-grant", dependencies=[Depends(control_auth)])
-    def task_grant(task_id: str, body: TaskGrantBody, response: Response) -> dict:
+    def task_grant(task_id: str, body: TaskGrantBody, response: Response) -> dict[str, Any]:
         task = queue.get(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="no such task")
@@ -59,10 +63,11 @@ def register_task_grant_route(
         epoch = fencing_guard.current_epoch() if fencing_guard is not None else 0
         if epoch != body.expected_epoch:
             raise HTTPException(status_code=409, detail="task grant coordinator epoch changed")
-        assert control_token is not None
+        control = current_control_or_503(control_token)
+        assert control is not None  # enforced by control_auth
         now = time.time()
         token = mint_task_scope_token(
-            control_token, task_id=task_id, worker_id=body.worker_id,
+            control, task_id=task_id, worker_id=body.worker_id,
             owner_session_id=body.owner_session_id, generation=task.generation,
             epoch=epoch, now=now,
         )
@@ -135,7 +140,7 @@ def resolve_task_authority(
 
 
 def mint_task_token(
-    control_token: str | None,
+    control_token: ControlTokenLike,
     fencing_guard: FencingGuard | None,
     task_id: str,
     worker_id: str,
@@ -146,11 +151,17 @@ def mint_task_token(
     ``None`` when no ``control_token`` is configured (task-scoped tokens are
     keyed off it, mirroring ``coordinator_auth.scoped_control_token``) or the
     task has no ``owner_session_id`` yet to bind."""
-    if control_token is None or owner_session_id is None:
+    if owner_session_id is None:
+        return None
+    # Resolved on demand; while configured authority is temporarily
+    # unavailable the start succeeds without a token (the worker can request
+    # a task grant later) rather than failing ownership.
+    control = as_control_authority(control_token).current()
+    if control is None:
         return None
     epoch = fencing_guard.current_epoch() if fencing_guard is not None else 0
     return mint_task_scope_token(
-        control_token,
+        control,
         task_id=task_id,
         worker_id=worker_id,
         owner_session_id=owner_session_id,

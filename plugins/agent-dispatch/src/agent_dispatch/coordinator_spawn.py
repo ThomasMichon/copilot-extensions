@@ -12,6 +12,7 @@ from typing import Any, Literal, cast
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, FiniteFloat, Field
 
+from .control_authority import ControlTokenLike
 from .events import EventBus
 from .queue import TaskQueue
 from .queue_placement_audit import record_placement_decision as _record_placement
@@ -239,7 +240,7 @@ def register_spawn_routes(
     app: FastAPI,
     queue: TaskQueue,
     bus: EventBus,
-    control_token: str | None = None,
+    control_token: ControlTokenLike = None,
     *,
     restricted_ingress_authenticated: bool = False,
 ) -> None:

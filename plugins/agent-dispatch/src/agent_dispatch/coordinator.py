@@ -29,6 +29,7 @@ from . import __version__
 from .consumer_telemetry import LEGACY, attach, owning_lifespan
 from . import coordinator_loops as _coordinator_loops
 from .config import DEFAULT_HANDOFF_FALLBACK_GRACE, DEFAULT_ORPHAN_GRACE
+from .control_authority import ControlAuthority, as_control_authority
 from .coordinator_auth import _make_auth, install_scope_boundary
 from .coordinator_directory import register_directory_routes
 from .coordinator_loops import (
@@ -145,7 +146,7 @@ def create_app(
     queue: TaskQueue,
     *,
     token: str | None = None,
-    control_token: str | None = None,
+    control_token: str | ControlAuthority | None = None,
     sweep_interval: float = 0.0,
     orphan_grace: float = DEFAULT_ORPHAN_GRACE,
     handoff_fallback_enabled: bool = False,
@@ -193,25 +194,23 @@ def create_app(
     if cohort_sources is not None and not callable(wake_is_active):
         raise ValueError("configured cohort source requires active-owner authority")
     from .periodic_relevance import validate_periodic_relevance
+    # Validate from *configured* authority; the secret resolves per request.
+    control_token = as_control_authority(control_token)
     validate_periodic_relevance(
         periodic_relevance_interval, cohort_sources, wake_is_active, control_token,
     )
     if pool_publication_enabled and (
-        cohort_sources is None or not control_token
+        cohort_sources is None or not control_token.configured
         or not math.isfinite(sweep_interval) or sweep_interval <= 0
     ):
         raise ValueError(
             "pool publication requires the coordinator registrar, configured control authority "
             "and enabled GC cadence"
         )
-    if (
-        token is not None
-        and control_token is not None
-        and secrets.compare_digest(token, control_token)
-    ):
-        raise ValueError(
-            "AGENT_DISPATCH_CONTROL_TOKEN must differ from AGENT_DISPATCH_TOKEN"
-        )
+    direct = control_token.direct_value
+    if token is not None and direct is not None and secrets.compare_digest(token, direct):
+        raise ValueError("AGENT_DISPATCH_CONTROL_TOKEN must differ from AGENT_DISPATCH_TOKEN")
+    control_token.reject_value(token)
     from .client_authority import validate_server_authority
 
     validate_server_authority()
