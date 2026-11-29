@@ -145,7 +145,10 @@ count their error payloads as acquired bodies. No configured queries means no
 participating parser observation, not an observed empty source.
 
 `http: null` means this transport was not observed in the round, **not zero
-provider traffic**. External providers and other transports remain unmeasured.
+provider traffic**. Qualified
+[external-provider observations](external-provider-work.md) are reported
+separately in `external_by_source`, never silently mixed into these direct
+counters. Missing/rolled-back support and other transports remain unmeasured.
 An empty purpose mapping likewise means no classified shared-session boundary
 was observed, not that every source performed zero work.
 Unlisted work is likewise unavailable, not implicitly zero. Do not use this

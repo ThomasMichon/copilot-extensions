@@ -248,7 +248,7 @@ After the reviewed proposal, the operator admitted execution:
   The [source contract](../../../plugins/agent-index/docs/external-provider-hints.md)
   documents the bounded bridge and its independent release/adoption gates;
   no live source migrates from this source change.
-- [ ] Review and qualify the additive
+- [x] Review and qualify the additive
   [external-provider work-observation proposal](external-provider-work-observations.md)
   under [#14979](https://github.com/ThomasMichon/copilot-extensions/issues/14979).
   Preserve invocation-local counters and unavailable-versus-zero semantics
@@ -378,82 +378,9 @@ source-owner coordination rather than one large rewrite.
 
 ## Journal
 
-### 2026-11-28 - Proposed external work observations
-
-Issue #14979 claims the remaining process-boundary measurement gap recorded
-by the work-count contract. The proposal keeps optional child observations
-separate from in-process totals and acquisition correctness, with actual
-runtime scope, bounded payloads and truthful unavailable outcomes.
-Implementation follows review; no provider, caller or service is migrated.
-
-### 2026-11-28 - External hint review and required-check correction
-
-Review of #14968 found that a flat hinted response could discard an
-acquisition continuation. The bridge now refuses every non-null flat cursor
-before entry parsing. Actor-free controls and four actual-collector cases
-cover refusal without accepting a claim, changing indexed paths or advancing
-the polling checkpoint.
-
-The required whole-file strict ratchet exposed untyped touched fixtures and
-the optional subprocess-input mapping. Their explicit types now pass all nine
-selected files for both modeled platforms. The final hint-process file passes
-20 cases; 136 unchanged baseline/native cases passed in the preceding packet,
-and the four actor-free controls pass separately. These are not native Windows
-or live-provider qualification. The test-guide addition was removed because
-the existing file is one byte below its size cap; detailed qualification stays
-in the provider-owned contract. Required hosted CI and a new passing review
-remain delivery gates.
-
-PR #14968 merged as `a85380e6122ff276e91658b7d7d154accff0fe18` after
-the current-head review resolved the high-severity continuation finding and
-left no Medium/High findings. The remaining Low performance-assessment
-finding was addressed in the PR description without a new source push.
-Required CI passed again after that metadata change. The managed merge
-used only the repository-authorized additional-CODEOWNER exception;
-all 15 authored file blobs match the squash merge and guarded source
-reconciliation retained its recovery ref. The eight remaining Plan/Validation
-items stay open, including separate consumer provenance and native/scale
-acceptance. The next consumer step can adopt the exact merged hint bridge;
-no provider or service was activated by this source delivery.
-
-### 2026-11-28 - Implemented external provider hint bridge
-
-The shared connector now negotiates exact v1 hint intent and independently
-hinted acquisition pages. It sends the complete existing typed claim on
-bounded UTF-8 stdin and checks the executing scope, semantic echo and unchanged
-polling base before returning entries. Ordinary source/recovery identities,
-the four baseline verbs and the existing journal remain unchanged.
-
-Four small declaration/codec/response controls are enrolled in required units.
-The opt-in strict-parser and native-engine controls cover flat/page selection,
-old/new compatibility, rollback without ordinary retry, caller-required pages
-and interrupted hinted acquisition across fresh processes. A retained unit
-is not reacquired; partial acquisition does not embed, mutate the projection
-or advance the polling checkpoint. Native Windows and live-provider
-qualification are not claimed. Source delivery closes only this bounded
-Plan item; scale, authoritative full repair, separate consumer acceptance
-and all existing correctness/service owners remain open.
-
-### 2026-11-28 - Proposed external provider change-hints bridge
-
-Issue #14961 claims the bounded [wire proposal](external-provider-hints.md).
-The current external bridge cannot carry the existing in-process v1 hinted
-contract; advertising ordinary deltas/pages is not equivalent to preserving
-required event intent. The proposal reuses executing-provider negotiation,
-the existing typed codec and journal, with bounded stdin rather than
-platform-limited argv payloads. Runtime implementation follows review.
-Point v2, polling-refresh transport, cross-process HTTP accounting and live
-provider migration remain separate; existing correctness/service owners and
-the rest of this Plan/Validation Plan retain their gates.
-
-PR #14963 merged as `3547ec19eda1f490394c023a104899e0126f5aa9` after
-current-head Copilot approval with no active or inline findings and successful
-required checks. The managed Maintainer path waived only the separately
-authorized additional CODEOWNER vote. All three authored documents match the
-merge, and guarded source synchronization retained its recovery ref.
-The nine remaining Plan/Validation items stay open. Implementation of the
-reviewed hint bridge begins without claiming provider migration or runtime
-support from the proposal merge.
+- [2026-11-28 external provider boundaries](journal/2026/11.28%20external-provider-boundaries.md):
+  reviewed hint bridge, optional work observations and retained source,
+  consumer and live-adoption gates.
 
 ### 2026-11-25 - Compatibility and retained-regression acceptance
 

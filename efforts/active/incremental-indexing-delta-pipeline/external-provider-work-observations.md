@@ -3,7 +3,7 @@
 Parent: [Incremental Indexing Delta Pipeline](README.md).
 Claim: [#14979](https://github.com/ThomasMichon/copilot-extensions/issues/14979).
 
-**Agent-recommended proposal, not implemented.** The existing
+**Reviewed proposal with a bounded source realization.** The existing
 [work-count contract](../../../plugins/agent-index/docs/work-counts.md)
 correctly leaves external-provider acquisition unmeasured. An external
 connector executes HTTP and parser work in another process; its existing
@@ -128,18 +128,18 @@ Existing providers and readers remain supported; removing the capability or
 rolling a provider back restores explicit unavailable observations without an
 ordinary/full acquisition fallback.
 
-- [ ] Qualify the exact declaration/reply codec, byte and numeric bounds,
+- [x] Qualify the exact declaration/reply codec, byte and numeric bounds,
       actual scope, unavailable/zero distinction and atomic aggregate behavior.
-- [ ] Keep small actor-free schema/composition/work-count controls in required
+- [x] Keep small actor-free schema/composition/work-count controls in required
       CI; no new process matrix belongs in that packet.
-- [ ] In an explicit process lane, compare actual child HTTP/parser records
+- [x] In an explicit process lane, compare actual child HTTP/parser records
       with returned observations for metadata, ordinary and hinted acquisition.
-- [ ] Exercise multiple units, metadata caching before/inside measurement,
+- [x] Exercise multiple units, metadata caching before/inside measurement,
       retained-unit reuse, retry, malformed output, nonzero exit, timeout and
       nested measurement isolation without diagnostic replay.
-- [ ] Preserve old/new pairs, unsupported future support and rollback, strict
+- [x] Preserve old/new pairs, unsupported future support and rollback, strict
       CLI parsing, source/recovery hashes and correctness-bearing refusal.
-- [ ] Keep provider-specific adoption, native cold/warm latency, scale,
+- [x] Keep provider-specific adoption, native cold/warm latency, scale,
       HTTP/body completeness and live migration under their existing owners.
 
 Performance assessment must include synchronous codec/validation/aggregation
@@ -151,7 +151,21 @@ per-event helper process.
 
 The public source and work-count documentation establish the missing boundary;
 no private consumer protocol or source patch is needed to demonstrate it.
-Implementation follows this proposal's review. Existing matrix, source-lock,
+PR #14981 reviewed this proposal and merged as
+`644aaff1c5f0cafd9060a125e6b5ce637fc379f2` after current-head approval and
+successful required CI. Both authored document blobs match the squash merge;
+guarded source reconciliation retained its recovery ref.
+
+The source realization is documented by the
+[provider-owned contract](../../../plugins/agent-index/docs/external-provider-work.md).
+Five small cases are enrolled without a process matrix; the explicit
+process/native packet covers accepted observations, unavailable failures,
+retry bytes, scope, cancellation and fresh resume. Version-1 fields/purposes
+are frozen independently of additive in-process counter changes.
+Full required CI and a new source review remain delivery gates. A local
+five-case promotion receipt was refused because that release packet requires
+the complete helper qualification; it is not misreported as a partial pass
+or used to weaken the complete required packet. Existing matrix, source-lock,
 checkpoint, reader and missing-vector requirements remain open.
 
 ## See also
