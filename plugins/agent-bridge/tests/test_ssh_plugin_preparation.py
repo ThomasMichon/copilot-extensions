@@ -194,6 +194,30 @@ async def test_streamed_receiver_preserves_native_authority_and_global_preferenc
 
 
 @pytest.mark.asyncio
+async def test_ssh_preparation_requests_reference_mode_and_still_copies_when_nothing_is_installed(
+    receiver: ReceiverFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, manager, controller, _child, _home = receiver
+    plans: list[dict[str, Any]] = []
+    build = ssh_plugin_preparation.build_prepare_python
+
+    def recording(plan: dict[str, Any], repo: str, **kwargs: Any) -> str:
+        plans.append(plan)
+        return build(plan, repo, **kwargs)
+
+    monkeypatch.setattr(ssh_plugin_preparation, "build_prepare_python", recording)
+    result = await ssh_plugin_preparation.prepare_ssh_plugins(target, manager, environment=target.env)
+    # Reference mode lets the receiver reuse plugins already installed for its user instead of
+    # re-installing them per worktree. The fixture home has none, so the existing fallback
+    # (the controller payload copied into the receiver) must still produce the plugin.
+    assert [plan["local_mode"] for plan in plans] == ["reference"]
+    payload = Path(_prepared(target)["logical_payloads"]["sample@local"])
+    assert result == ["--plugin-dir", str(payload)]
+    assert payload != controller / ".ai" / "sample"
+    assert (payload / "marker").read_text() == "controller"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("matching", [False, True])
 async def test_ssh_planner_verifies_session_qualified_controller_owner(
     receiver: ReceiverFixture, monkeypatch: pytest.MonkeyPatch, matching: bool,

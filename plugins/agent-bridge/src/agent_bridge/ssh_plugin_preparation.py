@@ -163,7 +163,14 @@ async def prepare_ssh_plugins(target, manager, *, environment: dict[str, str]) -
     repository_root = proof.get("repository_root")
     if not isinstance(repository_root, str) or not repository_root.strip():
         raise ValueError("SSH plugin preparation returned no verified repository root")
-    plan = await venue_plugin_plan({"repo": target.project}, caller=target)
+    # Same mode as prepare_local_plugins: the receiver checkout and the user home whose
+    # installed plugins the receiver may reference are on one machine, so an already
+    # installed identical plugin is reused instead of re-installed per worktree. Absent or
+    # mismatched inventory still falls back to the receiver's install path.
+    plan = {
+        **await venue_plugin_plan({"repo": target.project}, caller=target),
+        "local_mode": "reference",
+    }
     output = await _run_python(
         manager, target,
         prefix + build_prepare_python(plan, target.cwd, include_prepared_context=True),
