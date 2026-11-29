@@ -1002,10 +1002,8 @@ function Invoke-Dev {
     [void](Start-RuntimeConstruction -Python $py -Helper $vr -Root $InstallDir `
         -Version $devVersion -PayloadHash $payloadHash -LinkName '.venv' -DevOwner $owner)
     try {
-    $result = Invoke-UvVenvResilient -VenvDir $devDir `
-        -Arguments @('--python', '3.11', '--allow-existing') -UvCommand $UvCommand
-    if ($result.ExitCode -ne 0 -or -not (Test-PythonVenv -Dir $devDir -Python $devPython)) {
-        Write-ServiceErr "Development venv creation failed at ${devDir}: $($result.Output)"
+    if (-not (New-CodespacesApplicationVenv -Directory $devDir -Python $devPython)) {
+        Write-ServiceErr "Development venv creation failed at ${devDir}"
         return $false
     }
 
@@ -1063,6 +1061,36 @@ function Select-InstallRuntimeGeneration {
     $script:LinkPython = $VenvPython
 }
 
+function New-CodespacesApplicationVenv {
+    param([Parameter(Mandatory)][string]$Directory, [Parameter(Mandatory)][string]$Python)
+    $support = Get-CodespacesInstallerSupport
+    . (Join-Path $support 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return (New-SignedVenv -VenvDir $Directory -VenvPython $Python -UvCommand $UvCommand `
+            -PythonVersion '3.11' -MinimumSignedBaseVersion ([version]'3.11') -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
 function Deploy-Venv {
     Assert-SourceRuntime
     <# Create the Python venv via uv. Deps come from pyproject at package
@@ -1075,49 +1103,8 @@ function Deploy-Venv {
     [void](Invoke-VersionedSlotClean)
     if ($script:RuntimeConstructionReuse) { return $true }
     Assert-Uv
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    # Prefer a SAC-trusted signed base Python via `--copies` so the venv
-    # python.exe is itself signed (Smart App Control blocks the unsigned
-    # uv-managed python + console-script trampoline). Fall back to uv.
-    $signedBase = $null
-    if ($env:OS -eq 'Windows_NT' -and (Get-Command py -ErrorAction SilentlyContinue)) {
-        foreach ($v in '3.13', '3.12', '3.11') {
-            $cand = (& py "-$v" -c "import sys;print(sys.executable)" 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path $cand)) {
-                try { if ((Get-AuthenticodeSignature $cand).Status -eq 'Valid') { $signedBase = $cand; break } } catch {}
-            }
-        }
-    }
-    if ($signedBase -and -not (Test-Path $VenvPython)) {
-        & $signedBase -m venv --copies --without-pip $VenvDir 2>&1 | Out-Null
-        $signedRc = $LASTEXITCODE
-        if (Test-PythonVenv -Dir $VenvDir -Python $VenvPython) {
-            if ($signedRc -ne 0) {
-                Write-ServiceWarn "Signed Python venv creation exited $signedRc after producing a usable venv"
-            }
-        } else {
-            $ErrorActionPreference = $prevEAP
-            Write-ServiceErr "Signed Python venv creation failed validation (exit $signedRc); construction aborted"
-            return $false
-        }
-    }
-    if (-not (Test-Path $VenvPython)) {
-        $result = Invoke-UvVenvResilient -VenvDir $VenvDir `
-            -Arguments @('--python', '3.11', '--allow-existing') -UvCommand $UvCommand
-        if ($result.ExitCode -ne 0 -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-            $result = Invoke-UvVenvResilient -VenvDir $VenvDir `
-                -Arguments @('--allow-existing') -UvCommand $UvCommand
-            if ($result.ExitCode -ne 0 -or -not (Test-Path (Join-Path $VenvDir 'pyvenv.cfg'))) {
-                $ErrorActionPreference = $prevEAP
-                Write-ServiceErr "Venv creation failed (exit $($result.ExitCode)): $($result.Output)"
-                return $false
-            }
-        }
-    }
-    $ErrorActionPreference = $prevEAP
-
-    if (-not (Test-PythonVenv -Dir $VenvDir -Python $VenvPython)) {
+    if (-not (New-CodespacesApplicationVenv -Directory $VenvDir -Python $VenvPython) -or
+        -not (Test-PythonVenv -Dir $VenvDir -Python $VenvPython)) {
         Write-ServiceErr "Venv validation failed at $VenvDir"
         return $false
     }
