@@ -17,6 +17,7 @@ from agent_worktrees import pr_state_cli
 from agent_worktrees.pr_bypass_note import (
     BYPASS_APPROVAL_LABEL,
     apply_bypass_approval,
+    bypass_ready,
     bypass_review_approval,
     print_bypass_approval,
 )
@@ -223,3 +224,40 @@ def test_blocked_ci_never_reads_as_consent_or_merge(checks: str, consent_action:
     merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
     assert merge["occupancy"] == "needs-ci"
     assert not merge["ready_for_direct_merge"] and "green CI" in merge["reason"]
+
+
+@pytest.mark.parametrize("complete", [None, False])
+def test_unknown_check_completeness_is_never_ready(complete: bool | None) -> None:
+    payload = _payload()
+    payload["checks_complete"] = complete
+    merge = apply_bypass_approval(payload, BYPASS_APPROVAL_LABEL, "APPROVED")["merge"]
+    assert not merge["ready_for_direct_merge"] and merge["occupancy"] != "needs-merge"
+
+
+class _Obs:
+    def __init__(self, satisfied: bool) -> None:
+        self.satisfied = satisfied
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"all_required_satisfied": self.satisfied}
+
+
+class _Snap:
+    def __init__(self, *, complete: Any = True, obs: Any = None) -> None:
+        self.mergeable = True
+        self.checks_state = "success"
+        self.checks_complete = complete
+        self.observation = obs
+
+
+@pytest.mark.parametrize(
+    ("snap", "ready"),
+    [
+        (_Snap(), True),
+        (_Snap(obs=_Obs(True)), True),
+        (_Snap(complete=None), False),
+        (_Snap(obs=_Obs(False)), False),
+    ],
+)
+def test_bypass_ready_needs_complete_ci_and_native_gates(snap: Any, ready: bool) -> None:
+    assert bypass_ready(snap) is ready

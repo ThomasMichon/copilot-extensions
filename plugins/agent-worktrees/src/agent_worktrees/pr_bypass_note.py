@@ -123,6 +123,14 @@ def bypass_review_state(flow: Any, snap: Any, bypass_note: str | None) -> str:
     return state if state in ("APPROVED", "COMMENTED") else ""
 
 
+def bypass_ready(snap: Any) -> bool:
+    """Live snapshot proves a direct merge: mergeable, CI green and complete, gates met."""
+    native = snap.observation.to_dict() if snap.observation is not None else None
+    return (snap.mergeable is True and snap.checks_state == "success"
+            and snap.checks_complete is True
+            and (native is None or native["all_required_satisfied"] is True))
+
+
 def bypass_occupancy(assess: bool, ready: bool, current: str) -> str:
     """Next step for a bypass-approved PR; unmet CI never reads as consent or merge."""
     if assess:
@@ -163,7 +171,7 @@ def apply_bypass_approval(
         merge["reason"] = f"{approval}; assess Copilot's commented findings before direct merge"
     elif (
         payload.get("checks_state") == "success"
-        and payload.get("checks_complete") is not False
+        and payload.get("checks_complete") is True
         and merge.get("mergeable") is True
         and native_ok
     ):
