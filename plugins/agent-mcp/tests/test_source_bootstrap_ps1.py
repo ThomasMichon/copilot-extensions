@@ -1,4 +1,4 @@
-"""Exercise source selection with the real Windows launcher and GUI parent."""
+"""Exercise source selection with admitted helpers or the retained launcher."""
 from __future__ import annotations
 
 import json
@@ -31,8 +31,16 @@ def _ps(value: Path | str) -> str:
 
 def _harness(tmp_path: Path, plugin: str) -> tuple[Path, str]:
     launcher = shutil.which("py")
-    if not launcher:
+    if not launcher and plugin != "agent-mcp":
         pytest.skip("The supported Windows Python launcher is unavailable")
+    if plugin == "agent-mcp":
+        tools = tmp_path / "empty-path"
+        tools.mkdir()
+        admission = f"$WheelProfile=''\n$script:McpBootstrapPython={_ps(sys.executable)}\n"
+    else:
+        assert launcher
+        tools = Path(launcher).parent
+        admission = ""
     payload, selected = FIXTURE["_payload"](tmp_path, plugin)
     entry = "init" if plugin == "agent-mcp" else "install"
     installer = ROOT / "plugins" / plugin / "scripts" / f"{entry}.ps1"
@@ -50,11 +58,12 @@ $ScriptDir = Join-Path $PluginDir 'scripts'
 $InstallDir = {_ps(tmp_path / 'install')}
 $VenvDir = Join-Path $InstallDir 'missing'
 $LinkDir = $VenvDir
-$env:PATH = {_ps(Path(launcher).parent)}
+$env:PATH = {_ps(tools)}
 if (Get-Command python,python3 -ErrorAction SilentlyContinue) {{
-    throw 'Fixture must expose the real py launcher without python or python3'
+    throw 'Fixture must not expose ambient python or python3'
 }}
 . (Join-Path $ScriptDir 'versioned_runtime_native.ps1')
+{admission}
 {bootstrap}
 . (Join-Path $ScriptDir 'source-runtime.ps1')
 for ($cycle = 0; $cycle -lt 2; $cycle++) {{
@@ -73,7 +82,7 @@ for ($cycle = 0; $cycle -lt 2; $cycle++) {{
 
 @pytest.mark.parametrize("plugin", ["agent-mcp", "agent-codespaces"])
 @pytest.mark.parametrize("host", HOSTS)
-def test_source_selection_works_with_only_real_py_launcher(
+def test_source_selection_works_without_ambient_python(
     tmp_path: Path, plugin: str, host: str | None,
 ) -> None:
     if host is None:
@@ -82,7 +91,7 @@ def test_source_selection_works_with_only_real_py_launcher(
     result = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-File", str(harness)],
         capture_output=True, text=True, encoding="utf-8", timeout=40,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines() == [f"selected:{cycle}:{selected}" for cycle in range(2)]
@@ -145,7 +154,7 @@ def test_source_selection_stays_windowless_from_pythonw_for_two_cycles(
         try:
             result = subprocess.run(
                 [str(pythonw), "-I", str(parent), host, str(harness), str(output)],
-                capture_output=True, timeout=50, creationflags=subprocess.CREATE_NO_WINDOW,
+                capture_output=True, timeout=50, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         finally:
             stopped.set()

@@ -478,90 +478,10 @@ function Remove-ConsoleTrampolines {
 function Get-BootstrapPython {
     param([switch]$ExternalOnly)
     if ($WheelProfile) { return $WheelPython }
-    # Construction helpers share the native driver's 3.11 floor, not the
-    # package's 3.10 floor. External callers must run outside the slot.
-    $probe = @'
-import json,sys
-assert sys.version_info >= (3,11)
-print(json.dumps(sys._base_executable if sys.argv[1] == 'base' else sys.executable))
-'@
-    $mode = if ($ExternalOnly) { 'base' } else { 'executable' }
-    $resolve = {
-        param([string]$Candidate)
-        if (-not $Candidate -or $Candidate -match '[\\/]WindowsApps[\\/]') { return $null }
-        try {
-            $nativeError = ''
-            $output = Invoke-Hidden -FilePath $Candidate -ArgList @(
-                '-I', '-S', '-B', '-c', $probe, $mode
-            ) -ErrorOutput ([ref]$nativeError)
-            if ($LASTEXITCODE -eq 0) {
-                $selected = ($output | Out-String) | ConvertFrom-Json
-                if ($selected -and $selected -notmatch '[\\/]WindowsApps[\\/]' -and
-                    (Test-Path -LiteralPath $selected -PathType Leaf)) { return $selected }
-            }
-        } catch { }
-        return $null
-    }
-    foreach ($d in @($VenvDir, $LinkDir)) {
-        if ($ExternalOnly) { break }
-        if ($d) {
-            foreach ($rel in 'Scripts\python.exe', 'bin/python') {
-                $p = Join-Path $d $rel
-                if (Test-Path -LiteralPath $p -PathType Leaf) {
-                    $selected = & $resolve $p
-                    if ($selected) { return $selected }
-                }
-            }
-        }
-    }
     $preferred = Get-Variable McpBootstrapPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
-    $selected = & $resolve $preferred
-    if ($selected) { return $selected }
-    $candidates = @()
-    foreach ($name in 'python3', 'python') {
-        $candidates += @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' } |
-            ForEach-Object { $_.Source })
-    }
-    foreach ($launcher in @(Get-Command py -All -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '[\\/]WindowsApps[\\/]' })) {
-        try {
-            $nativeError = ''
-            $listed = Invoke-Hidden -FilePath $launcher.Source -ArgList @('-0p') -ErrorOutput ([ref]$nativeError)
-            $launcherMatches = @()
-            if ($LASTEXITCODE -eq 0) {
-                $launcherMatches = @([regex]::Matches("$listed", '(?m)((?:[A-Za-z]:[\\/]|\\\\).*python(?:[0-9.]*)?\.exe)"?\s*$'))
-            }
-            if ($launcherMatches.Count) {
-                foreach ($match in $launcherMatches) { $candidates += $match.Groups[1].Value }
-            } else {
-                foreach ($version in '3.13', '3.12', '3.11', '3') {
-                    $exe = Invoke-Hidden -FilePath $launcher.Source -ArgList @(
-                        "-$version", '-I', '-S', '-B', '-c', 'import json,sys; print(json.dumps(sys.executable))'
-                    ) -ErrorOutput ([ref]$nativeError)
-                    if ($LASTEXITCODE -eq 0 -and $exe) { $candidates += ($exe | Out-String) | ConvertFrom-Json }
-                }
-            }
-        } catch { }
-    }
-    if ($env:OS -eq 'Windows_NT') {
-        $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)})
-        if ($env:LOCALAPPDATA) { $roots += Join-Path $env:LOCALAPPDATA 'Programs\Python' }
-        foreach ($root in $roots) {
-            if (-not $root) { continue }
-            $candidates += @(Get-ChildItem -LiteralPath $root -Filter 'Python3*' -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName 'python.exe' })
-        }
-    }
-    foreach ($candidate in @($candidates | Select-Object -Unique)) {
-        $selected = & $resolve $candidate
-        if ($selected) {
-            $script:McpBootstrapPython = $selected
-            return $selected
-        }
-    }
-    return $null
+    if ($preferred) { return $preferred }
+    if (-not $script:McpInstallerSelection) { Initialize-McpBootstrap -Operation Inspect }
+    return $script:McpInstallerSelection.Python
 }
 
 function Get-PayloadHash {
@@ -781,6 +701,7 @@ function Invoke-Stamp {
         Get-ChildItem -LiteralPath $PluginDir -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $snapTmp $_.Name) -Recurse -Force
         }
+        Copy-McpBootstrapSupport -Snapshot $snapTmp
         if (Test-Path $snapDir) { Remove-Item $snapDir -Recurse -Force -ErrorAction SilentlyContinue }
         Move-Item -LiteralPath $snapTmp -Destination $snapDir -Force
     }
@@ -922,6 +843,7 @@ print(Path(sys.executable).resolve(strict=True))
 
 $ScriptDir = $PSScriptRoot
 . (Join-Path $ScriptDir 'source-runtime.ps1')
+$script:McpInstallerSelection = $null
 $UninstallPython = $null
 if ($Action -eq 'uninstall') {
     $UninstallPython = Get-FiniteUninstallPython -InstallRoot $InstallDir
@@ -934,6 +856,18 @@ if ($Action -eq 'uninstall') {
     if ($LASTEXITCODE -ne 0) { throw $nativeError }
     if ($status.Trim() -eq 'absent') { Write-Ok 'Legacy MCP runtime is already absent'; exit 0 }
 } else {
+    . (Join-Path $ScriptDir 'installer-bootstrap.ps1')
+    $driverPython = Get-Variable McpBootstrapPython -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if (-not $WheelProfile -and -not $driverPython) {
+        if ($Action -in @('install', 'init', 'provision')) {
+            Initialize-McpBootstrap -Operation Prepare
+        } elseif ($Action -eq 'stamp' -and (
+            (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+            (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+        )) {
+            Initialize-McpBootstrap -Operation Inspect
+        }
+    }
     Initialize-SourceRuntime
     if ($WheelProfile) {
         Initialize-NativeWheelRuntime -Python $WheelPython -Profile $WheelProfile `

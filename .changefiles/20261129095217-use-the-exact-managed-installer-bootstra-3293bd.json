@@ -1,0 +1,9 @@
+{
+  "comment": "Use the exact managed installer bootstrap for standalone MCP early helpers, preserving admitted drivers and snapshot support.",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    }
+  ]
+}

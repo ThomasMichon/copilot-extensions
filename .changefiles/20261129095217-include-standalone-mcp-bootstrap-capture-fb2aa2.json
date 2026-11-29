@@ -1,0 +1,9 @@
+{
+  "comment": "Include standalone MCP bootstrap capture support in materialized installer snapshots.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

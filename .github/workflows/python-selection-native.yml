@@ -1538,6 +1538,41 @@ jobs:
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
+      - name: Qualify MCP early managed installer helpers and snapshot closure
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_mcp_installer_bootstrap.py --allow-explicit-tiers
+          -k "${{ env.MCP_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/mcp-installer-bootstrap
+      - name: Require actual MCP helper controls and cached source-selection reports
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/mcp-installer-bootstrap').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          expected=18 if os.environ['RUNNER_OS']=='Windows' else 16;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='mcp_installer_seed'];
+          assert len(reports)==expected and {r['materialized'] for r in reports}=={False,True};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'mcp_installer_seed':reports},sort_keys=True))"
+      - name: Qualify cached MCP driver and closed-wheel helper selection
+        if: runner.os == 'Windows'
+        run: >-
+          python tools/run-plugin-tests.py agent-mcp
+          --test-file tests/test_installer_python_selection.py
+          -k "${{ env.MCP_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/mcp-installer-selection
+      - name: Require every cached-selection and retained constructor control
+        if: runner.os == 'Windows'
+        run: >-
+          python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
+          cases=[c for p in Path('qualification-evidence/mcp-installer-selection').rglob('*.xml')
+          for c in ET.parse(p).iter('testcase')];
+          assert len(cases)==6 and len({c.attrib['name'] for c in cases})==6;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Qualify native macOS support admission and owned-group cleanup
         if: runner.os == 'macOS'
         run: >-

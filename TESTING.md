@@ -72,6 +72,15 @@ Windows native capture or installed-host lifetime. An additional real UV
 lookup checks native store inference with no install-directory override,
 including Windows' different managed-interpreter directory depth.
 
+MCP's `payload-invocation` packet `tests/test_mcp_installer_bootstrap.py` executes
+raw and materialized early helpers with poisoned ambient Python and real prepared
+UV/CPython 3.11.18. It covers prepared-only refusal, inert cold-UV acquisition,
+source-action caching and repeated isolated helper work. Windows also executes
+real stamp copying and runs the snapshot's provision entry after the fixture
+checkout is unavailable. Native jobs require every applicable case/report
+without skips, plus admitted-driver and closed-wheel selection controls;
+application construction/feed and removal qualification remain separate.
+
 MCP's `tests/test_managed_command_gate.py` runs its actual foreground command
 gates with real prepared UV and an inert 3.10.20 application independent of the
 3.11.18 bootstrap. Raw and materialized layouts cover current/LKG/newest and
