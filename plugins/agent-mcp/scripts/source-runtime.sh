@@ -7,7 +7,7 @@ _initialize_source_runtime() {
     py="$(_bootstrap_python external)" || return 1
     SOURCE_RUNTIME_IDENTITY="$("$py" -I -B "$SCRIPT_DIR/versioned_runtime_source.py" \
         --payload "$PLUGIN_DIR" --package-version "$PACKAGE_VERSION" --plugin agent-mcp --format json)" || return 1
-    SRC_VERSION="$("$py" -I -c 'import json,sys; print(json.loads(sys.argv[1])["runtime_version"])' "$SOURCE_RUNTIME_IDENTITY")" || return 1
+    SRC_VERSION="$("$py" -I -B -c 'import json,sys; print(json.loads(sys.argv[1])["runtime_version"])' "$SOURCE_RUNTIME_IDENTITY")" || return 1
     SOURCE_RUNTIME_VERSION="$SRC_VERSION"
     VENV_DIR="$INSTALL_DIR/versions/$SRC_VERSION"
     VENV_PYTHON="$VENV_DIR/bin/python"

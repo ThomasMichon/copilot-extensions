@@ -386,20 +386,20 @@ async def list_live_sessions(
 
 @router.get("/resolve", response_model=LiveSessionInfo)
 async def resolve_live_session(handle: str, request: Request, qualified_peer: bool = False) -> LiveSessionInfo:
-    """Resolve a handle (session id OR **worktree handle**) -> its live session.
+    """Resolve exact IDs or fresh handles with passive canonical owner scope.
 
-    This is D3's addressing endpoint: an agent is a series of sessions in one
-    worktree, so a peer addresses it by worktree handle and the bridge resolves
-    that to whichever session is live *now* -- letting ``reply-to`` survive a
-    handoff. An exact ``session_id`` still resolves to itself. 404 when the
-    handle names neither a known session nor a currently-live worktree.
-
-    Declared before ``/{session_id}`` so the literal ``/resolve`` path wins over
-    the path-param route.
+    This literal route precedes ``/{session_id}``; no lifecycle effect is added.
     """
-    db = _db(request)
+    _db(request)
+    from ..bridge_inventory import BridgeSelectionError
+    from ..represented_scope import resolve_registration
+
     try:
-        row = db.resolve_live_session(handle, now=time.time(), qualified_peer=qualified_peer)
+        row = resolve_registration(
+            request.app.state, handle, now=time.time(), qualified_peer=qualified_peer,
+        )
+    except BridgeSelectionError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.reason) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if row is None:

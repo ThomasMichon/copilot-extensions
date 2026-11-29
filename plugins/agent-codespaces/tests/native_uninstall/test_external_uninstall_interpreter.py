@@ -581,11 +581,17 @@ def _prepared_payload(payload: Path, materialized: bool, shell: str) -> Path:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, target)
         if materialized:
-            changes = owner["materialize_ref_into"](
-                source_consumer_dir=SOURCE / "plugins" / payload.name,
-                dest_consumer_dir=payload, canonical_root=SOURCE,
-                dest_root=payload.parents[1],
-            )
+            if payload.name == "agent-mcp":
+                changes = owner["materialize_derived_files"](
+                    payload.parents[1], canonical_root=SOURCE,
+                    copied_consumer=(SOURCE / "plugins" / payload.name, payload),
+                )
+            else:
+                changes = owner["materialize_ref_into"](
+                    source_consumer_dir=SOURCE / "plugins" / payload.name,
+                    dest_consumer_dir=payload, canonical_root=SOURCE,
+                    dest_root=payload.parents[1],
+                )
             assert changes and not any(line.startswith("SKIP") for line in changes), changes
         if payload.name == "agent-ssh":
             invocation_owner = runpy.run_path(str(SOURCE / "tools/materialize_payload_invocation.py"))
