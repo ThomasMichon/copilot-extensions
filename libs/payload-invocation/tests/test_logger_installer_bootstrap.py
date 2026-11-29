@@ -129,7 +129,7 @@ def test_logger_installer_seed(
             text = text[:text.index(marker)] + "exit 0\n"
         elif mode == "plain-stamp":
             if shell == "bash":
-                marker = "# Mirror pip's configured index"
+                marker = "_ensure_uv_index() {"
                 assert text.count(marker) == 1
                 text = text[:text.index(marker)] + "exit 0\n"
             else:
@@ -304,6 +304,34 @@ def test_logger_published_snapshot_keeps_bootstrap_support(
     result = _run(published, shell, program)
     assert result.returncode == 0, result.stdout + result.stderr
     assert Path(json.loads(result.stdout)).resolve() == seed.python
+    for name in ("UV_CONFIG_FILE", "UV_NO_MANAGED_PYTHON", "UV_PYTHON"):
+        published.env.pop(name, None)
+    published.env["PIP_INDEX_URL"] = "https://snapshot.example.invalid/simple"
+    if shell == "bash":
+        feed_program = (
+            "set -euo pipefail\n"
+            f". {_quote(published.scripts / 'installer-bootstrap.sh', shell)}\n"
+            f"{support._bootstrap(snapshot, shell)}\n_initialize_logger_bootstrap Inspect\n"
+            "UV_CMD=\"$LOGGER_UV\"\nchg() { :; }\n"
+            "_fail() { printf '%s\\n' \"$1\" >&2; }\n"
+            + _function(published, shell, "_ensure_uv_index") + "\n"
+            + '_ensure_uv_index\nprintf "%s\\n" "$UV_DEFAULT_INDEX"\n'
+        )
+    else:
+        feed_program = (
+            "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
+            f". {_quote(published.scripts / 'versioned_runtime_native.ps1', shell)}\n"
+            f". {_quote(published.scripts / 'installer-engine.ps1', shell)}\n"
+            f". {_quote(published.scripts / 'installer-bootstrap.ps1', shell)}\n"
+            "$WheelProfile=''\n"
+            f"{support._bootstrap(snapshot, shell)}\nInitialize-LoggerBootstrap -Operation Inspect\n"
+            "function Write-Changed {}\n"
+            + _function(published, shell, "Ensure-UvIndex") + "\n"
+            + "Ensure-UvIndex -UvCommand $script:LoggerInstallerSelection.Uv\n$env:UV_DEFAULT_INDEX\n"
+        )
+    result = _run(published, shell, feed_program)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "https://snapshot.example.invalid/simple"
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     calls = seed.log.read_text().splitlines()
     assert not any("python install" in call or " pip " in call or " run " in call for call in calls)

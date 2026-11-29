@@ -214,11 +214,11 @@ ensure_uv() {{ printf '%s\\n' fixture-provider; }}
 _versioned_slot_clean() {{ _RUNTIME_CONSTRUCTION_REUSE=0; }}
 _versioned_activate() {{ :; }}
 invoke_uv_pip_install_resilient() {{ :; }}
-new_signed_venv() {{
-    command mkdir -p "$2/bin"
-    command printf '#!/bin/sh\\nexit 0\\n' > "$2/bin/python"
-    command chmod +x "$2/bin/python"
-    command printf 'home = fixture\\n' > "$2/pyvenv.cfg"
+_create_application_venv() {{
+    command mkdir -p "$VENV/bin"
+    command printf '#!/bin/sh\\nexit 0\\n' > "$VENV/bin/python"
+    command chmod +x "$VENV/bin/python"
+    command printf 'home = fixture\\n' > "$VENV/pyvenv.cfg"
 }}
 chg() {{ :; }}
 warn() {{ :; }}

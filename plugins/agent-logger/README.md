@@ -241,8 +241,16 @@ Package-only snapshots materialize the bootstrap provider, exact request and
 native capture closure before rewriting their installer includes, so they do
 not borrow support from the original checkout. Plain legacy stamping retains
 its Python-free manifest/version comparison when no helper is prepared.
-Application construction, feed discovery, scheduled sync and removal retain
-their separate contracts.
+Application construction uses the shared managed-only Python 3.11 constructor,
+independently of the exact installer request. Its construction-scoped bootstrap
+environment excludes inherited Python selectors and unrelated UV project/config
+selection; the caller's dependency-install environment and working directory
+remain intact. Signed-base selection and completed-slot reuse are unchanged.
+Feed discovery uses prepared installer Python and the canonical index reader,
+not ambient pip/Python or a second configuration parser. Explicit UV choices,
+caller-relative configuration and site prefixes retain canonical precedence.
+Snapshots include that reader's policy closure. Scheduled sync and removal
+retain their separate contracts.
 
 Both native installers accept a canonically prepared `runtime-source.json`
 payload. They pin its full identity before the installation lock and revalidate
