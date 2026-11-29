@@ -46,6 +46,15 @@ installers run its actual CLI in isolation with `--help`. A successful package
 import alone is not candidate health; a failed entry point leaves the prior
 selection and completion intact.
 
+Standalone legacy `install`, `update` and `provision` prepare UV and the
+shared exact managed installer Python before source-identity reads or Windows
+driver entry. The source helper does not borrow an application slot, ambient
+Python or the Windows launcher. Source-qualified `stamp` requires those
+prerequisites already prepared; `status` and `uninstall` do not acquire them.
+Closed-wheel inputs keep their explicitly admitted Python/UV binding.
+This helper preparation does not change application construction, removal
+policy or installation-cell admission.
+
 The Windows legacy `install`, `update`, and `provision` actions enter the finite
 native installation driver before staging, then adopt the finite launch broker
 after immutable-slot completion and before runtime selection. Construction

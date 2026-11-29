@@ -1,4 +1,4 @@
-"""Codespaces early setup uses managed Python without ambient interpreter fallback."""
+"""Standalone early setup uses managed Python without ambient interpreter fallback."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -50,11 +50,12 @@ def _quote(value: object, shell: str) -> str:
 def seed(
     tmp_path: Path, materialized: bool, shell: str,
     prepared_uninstall_python: tuple[Path, Path, Path],
+    request: pytest.FixtureRequest,
 ) -> Seed:
     support._host(shell)
     uv, python, store = prepared_uninstall_python
     payload, root, internal, _ = support._case(
-        tmp_path, "agent-codespaces", ".venv", provisioned=False,
+        tmp_path, getattr(request, "param", "agent-codespaces"), ".venv", provisioned=False,
     )
     root.chmod(0o700)
     scripts = payload / "scripts"
@@ -87,6 +88,9 @@ def seed(
         AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
         COPILOT_EXT_NO_FLOCK="1", COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
     )
+    if os.name == "nt" and payload.name == "agent-pull-requests":
+        # Governance has its own existing setup binding, before the helper under test.
+        env["COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"] = str(python)
     return Seed(scripts, root, helper_root, tools, tools / uv.name, python, env, log)
 
 
@@ -96,9 +100,15 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
         "'version':list(sys.version_info[:3]),'stdin':sys.stdin.read(),"
         "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
     )
-    (seed.scripts / "versioned_runtime.py").write_text(probe, encoding="utf-8")
+    pull_requests = seed.scripts.parent.name == "agent-pull-requests"
+    stem = "pull_requests" if pull_requests else "codespaces"
+    title = "PullRequests" if pull_requests else "Codespaces"
+    target = "versioned_runtime_source.py" if pull_requests else "versioned_runtime.py"
+    (seed.scripts / target).write_text(probe, encoding="utf-8")
     installer = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
     expression = (
+        r"^_source_runtime_identity\(\) \{.*?^\}" if pull_requests and shell == "bash" else
+        r"^function Get-SourceRuntimeIdentity \{.*?^\}" if pull_requests else
         r"^_run_versioned_runtime\(\) \{.*?^\}" if shell == "bash" else
         r"^function Invoke-VersionedRuntime \{.*?^\}"
     )
@@ -108,9 +118,10 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
         code = (
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
             f"SCRIPT_DIR={_quote(seed.scripts, shell)}\n"
+            f"PLUGIN_DIR={_quote(seed.scripts.parent, shell)}\nPACKAGE_VERSION=1.0.0\n"
             f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
-            f"_initialize_codespaces_bootstrap {operation} || exit $?\n"
-            "_run_versioned_runtime --fixture\n"
+            f"_initialize_{stem}_bootstrap {operation} || exit $?\n"
+            + ("_source_runtime_identity\n" if pull_requests else "_run_versioned_runtime --fixture\n")
         )
         command = [support._host(shell), "--noprofile", "--norc", "-c", code]
     else:
@@ -118,11 +129,13 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
             "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
             f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
-            "$WheelProfile=''\n$script:CodespacesInstallerSelection=$null\n"
+            f"$WheelProfile=''\n$script:{title}InstallerSelection=$null\n"
+            f"$PluginDir={_quote(seed.scripts.parent, shell)}\n$PackageVersion='1.0.0'\n"
             f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
-            f"Initialize-CodespacesBootstrap -Operation {operation}\n"
-            "$result=Invoke-VersionedRuntime -Arguments @('--fixture')\n"
-            "$result.Output\nexit $result.ExitCode\n"
+            f"Initialize-{title}Bootstrap -Operation {operation}\n"
+            + ("Get-SourceRuntimeIdentity\n" if pull_requests else
+               "$result=Invoke-VersionedRuntime -Arguments @('--fixture')\n"
+               "$result.Output\nexit $result.ExitCode\n")
         )
         harness = seed.scripts / "seed-probe.ps1"
         harness.write_text(code, encoding="utf-8")
@@ -135,6 +148,7 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
 
 @pytest.mark.parametrize("shell", support.HOSTS)
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests"), indirect=True)
 @pytest.mark.parametrize(
     "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
              "cold-uv", "source-install", "source-stamp", "status"),
@@ -197,11 +211,20 @@ def test_codespaces_installer_seed(
             entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
             text = entry.read_text()
             marker = (
+                "    _initialize_source_runtime || exit 1\n"
+                if shell == "bash" and seed.scripts.parent.name == "agent-pull-requests" else
+                "if ($Action -in @('install', 'update', 'stamp', 'provision')) { Initialize-SourceRuntime }\n"
+                if seed.scripts.parent.name == "agent-pull-requests" else
                 "        _initialize_source_runtime || exit 1\n" if shell == "bash" else
                 "        Initialize-SourceRuntime\n"
             )
             assert text.count(marker) == 1
-            entry.write_text(text.replace(marker, marker + "        exit 0\n"), encoding="utf-8")
+            replacement = (
+                marker.replace("Initialize-SourceRuntime }", "Initialize-SourceRuntime; exit 0 }")
+                if shell != "bash" and seed.scripts.parent.name == "agent-pull-requests" else
+                marker + "        exit 0\n"
+            )
+            entry.write_text(text.replace(marker, replacement), encoding="utf-8")
             command = (
                 [support._host(shell), str(entry), action, "--install-dir", str(seed.root)]
                 if shell == "bash" else
@@ -218,7 +241,8 @@ def test_codespaces_installer_seed(
         samples.append(time.monotonic() - started)
         success = mode not in ("missing-uv", "missing-request", "unprepared", "status")
         if mode == "status":
-            assert "Agent Codespaces Status" in result.stdout, result.stdout + result.stderr
+            expected = "agent-pull-requests status" if seed.scripts.parent.name == "agent-pull-requests" else "Agent Codespaces Status"
+            assert expected in result.stdout, result.stdout + result.stderr
         else:
             assert (result.returncode == 0) == success, result.stdout + result.stderr
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
@@ -248,6 +272,7 @@ def test_codespaces_installer_seed(
             in call for call in calls
         )
     record_property("codespaces_installer_seed", json.dumps({
+        "plugin": seed.scripts.parent.name,
         "shell": shell, "materialized": materialized, "mode": mode,
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": samples,
@@ -257,6 +282,7 @@ def test_codespaces_installer_seed(
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows installer-driver entry")
 @pytest.mark.parametrize("shell", ("powershell", "pwsh"))
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests"), indirect=True)
 def test_codespaces_native_installer_prepares_before_driver(
     seed: Seed, shell: str, materialized: bool,
     record_property: Callable[[str, object], None],
@@ -304,6 +330,7 @@ def test_codespaces_native_installer_prepares_before_driver(
     calls = seed.log.read_text().splitlines()
     assert any("python find" in call and "--managed-python" in call for call in calls)
     record_property("codespaces_installer_seed", json.dumps({
+        "plugin": seed.scripts.parent.name,
         "shell": shell, "materialized": materialized, "mode": "native-entry",
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
