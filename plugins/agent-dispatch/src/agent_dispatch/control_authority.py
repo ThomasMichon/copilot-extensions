@@ -24,6 +24,8 @@ DEFAULT_INITIAL_BACKOFF = 5.0
 DEFAULT_MAX_BACKOFF = 60.0
 
 DEFAULT_CLOSE_TIMEOUT = 2.0
+FETCH_TIMEOUT = 30.0
+MAX_FETCH_OUTPUT = 64 * 1024
 
 Fetch = Callable[[str], "tuple[str | None, str | None]"]
 
@@ -168,25 +170,57 @@ class ControlAuthority:
             self._closed = True
             child = self._child
         if child is not None:
-            _terminate_and_reap(child, timeout)
+            _settle_tree(child, timeout)
         self.wait_for_fetch(timeout)
 
     def _owned_fetch(self, command: str) -> tuple[str | None, str | None]:
-        from .config import run_token_command_detailed
+        """Run the fetch command in an owned, tree-killable process scope.
+
+        The command starts in its own session/process group (POSIX) or a
+        windowless tree (Windows) and its pipes are drained by bounded reader
+        threads, so neither a hung command nor a descendant that inherited its
+        stdout can hold this fetch past :data:`FETCH_TIMEOUT`: on timeout or
+        :meth:`close` the whole tree is settled, never just the wrapper.
+        """
+        import shlex
+
+        from .config import token_from_output
+        from .procutil import _process_tree_kwargs, _read_bounded
 
         try:
-            return run_token_command_detailed(command, on_spawn=self._adopt_child)
+            argv = shlex.split(command)
+        except ValueError:
+            return None, "unparseable command"
+        if not argv:
+            return None, "empty command"
+        try:
+            child = subprocess.Popen(  # noqa: S603 -- fixed argv (shlex.split), no shell
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, **_process_tree_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f"could not run ({type(exc).__name__})"
+        try:
+            if not self._adopt_child(child):
+                return None, "closed"
+            captured = _read_bounded(child, FETCH_TIMEOUT, MAX_FETCH_OUTPUT)
+            if not isinstance(captured, tuple):
+                _settle_tree(child, DEFAULT_CLOSE_TIMEOUT)
+                return None, "timed out" if captured is None else "produced too much output"
+            return token_from_output(child.returncode, captured[0])
         finally:
             with self._child_lock:
-                self._child = None
+                if self._child is child:
+                    self._child = None
 
-    def _adopt_child(self, child: subprocess.Popen[str]) -> None:
+    def _adopt_child(self, child: subprocess.Popen[str]) -> bool:
         with self._child_lock:
             closed = self._closed
             if not closed:
                 self._child = child
         if closed:
-            _terminate_and_reap(child, DEFAULT_CLOSE_TIMEOUT)
+            _settle_tree(child, DEFAULT_CLOSE_TIMEOUT)
+        return not closed
 
     def _resolve_locked(self) -> str | None:
         command = self._command
@@ -231,17 +265,11 @@ class ControlAuthority:
         return value
 
 
-def _terminate_and_reap(child: subprocess.Popen[str], timeout: float) -> None:
-    if child.poll() is not None:
-        return
-    try:
-        child.terminate()
-        child.wait(timeout)
-    except subprocess.TimeoutExpired:
-        child.kill()
-        child.wait()
-    except OSError:
-        child.poll()
+def _settle_tree(child: subprocess.Popen[str], grace: float) -> None:
+    """Terminate (then kill) the fetch child and every descendant, and reap it."""
+    from .procutil import terminate_process_tree
+
+    terminate_process_tree(child, grace=grace)
 
 
 UNCONFIGURED = ControlAuthority()

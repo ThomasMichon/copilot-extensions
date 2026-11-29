@@ -368,3 +368,69 @@ def test_owned_fetch_resolves_a_real_command() -> None:
     authority = ControlAuthority(command=command)
     assert _settled(authority) == "owned-token"
     assert authority._child is None
+
+
+def _descendant_command(pid_file: Path, *, wrapper_waits: bool) -> str:
+    """A wrapper that spawns a sleeping grandchild inheriting its stdout."""
+    script = (
+        "import subprocess, sys, time\n"
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(g.pid))\n"
+        + ("time.sleep(60)\n" if wrapper_waits else "")
+    )
+    return shlex.join([sys.executable, "-c", script])
+
+
+def _pid_gone(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] == "Z"  # reaped later by init
+
+
+def _grandchild_pid(pid_file: Path) -> int:
+    assert _wait_for(lambda: pid_file.exists() and pid_file.read_text() != "", timeout=10.0)
+    pid = int(pid_file.read_text())
+    assert not _pid_gone(pid)
+    return pid
+
+
+posix_proc_only = pytest.mark.skipif(
+    not Path("/proc/self/stat").exists(), reason="needs POSIX process groups and /proc",
+)
+
+
+@posix_proc_only
+def test_close_settles_a_pipe_inheriting_descendant(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    authority = ControlAuthority(command=_descendant_command(pid_file, wrapper_waits=True))
+    assert authority.current() is None
+    _wait_for_child(authority)
+    grandchild = _grandchild_pid(pid_file)
+    started = time.monotonic()
+    authority.close()
+    assert time.monotonic() - started < 8.0
+    assert authority.wait_for_fetch(0)
+    assert _wait_for(lambda: _pid_gone(grandchild), timeout=5.0)
+
+
+@posix_proc_only
+def test_fetch_timeout_settles_a_pipe_inheriting_descendant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import control_authority
+
+    monkeypatch.setattr(control_authority, "FETCH_TIMEOUT", 1.0)
+    pid_file = tmp_path / "grandchild.pid"
+    # The wrapper exits at once; only the grandchild keeps stdout open, which
+    # an unbounded communicate() would wait on forever.
+    authority = ControlAuthority(command=_descendant_command(pid_file, wrapper_waits=False))
+    started = time.monotonic()
+    assert authority.current() is None
+    grandchild = _grandchild_pid(pid_file)
+    assert authority.wait_for_fetch(10.0)
+    assert time.monotonic() - started < 10.0
+    assert authority.peek() is None and authority._failing
+    assert _wait_for(lambda: _pid_gone(grandchild), timeout=5.0)
+    assert authority._child is None
