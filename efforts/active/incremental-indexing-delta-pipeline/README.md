@@ -341,6 +341,10 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   #4222/#4220/#8733/#5302 owners and separate source, consumer, native, release
   and serving evidence.
 
+- [ ] Contribute [strict standalone provider-source admission](standalone-provider-sources.md)
+  under #15037, preserving #5768's service ownership; review the explicit
+  source form and selected-runtime contract before implementation.
+
 ## Validation Plan
 
 - [x] Resolve ALL GP1-GP3 retrieval Plan clauses AND the GPV1-GPV3 technical
@@ -367,6 +371,10 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   distinguishes source retention, required actor-free cases and native execution.
 - [ ] Require separate consumer evidence: shared-engine calls, exact vendored
   provenance, stable retrieval results and measured stage counts on real deltas.
+- [ ] Qualify the [standalone provider-source matrix](standalone-provider-sources.md#validation-matrix):
+  strict parsing, positive external selection, actual selected-core/worker
+  support and pre-effect refusal across upgrade/rollback; native composition
+  stays separate from small required pure controls.
 
 ## Proposal
 
