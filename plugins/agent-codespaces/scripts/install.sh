@@ -501,14 +501,7 @@ _assert_uv() {
 _install_package_into() (
     local py="$1"
     _assert_source_runtime || return 1
-    [[ "$py" == /* ]] || py="$PWD/$py"
-    if [[ -n "${PIP_CONFIG_FILE:-}" && "$PIP_CONFIG_FILE" != /* ]]; then
-        export PIP_CONFIG_FILE="$PWD/$PIP_CONFIG_FILE"
-    fi
-    if [[ -n "${UV_CONFIG_FILE:-}" && "$UV_CONFIG_FILE" != /* ]]; then
-        export UV_CONFIG_FILE="$PWD/$UV_CONFIG_FILE"
-    fi
-    cd -- "$PLUGIN_DIR" || return
+    export UV_PROJECT="${UV_PROJECT:-$PLUGIN_DIR}"
     if [[ ! -f "$SSH_MGR_DIR/pyproject.toml" ]]; then
         _fail "ssh-manager source not found at $SSH_MGR_DIR"
         return 1
@@ -608,13 +601,7 @@ _ensure_uv_index() {
     fi
     py="$(_bootstrap_python)" || return
     idx="$(
-        if [[ -n "${PIP_CONFIG_FILE:-}" && "$PIP_CONFIG_FILE" != /* ]]; then
-            export PIP_CONFIG_FILE="$PWD/$PIP_CONFIG_FILE"
-        fi
-        if [[ -n "${UV_CONFIG_FILE:-}" && "$UV_CONFIG_FILE" != /* ]]; then
-            export UV_CONFIG_FILE="$PWD/$UV_CONFIG_FILE"
-        fi
-        cd -- "$PLUGIN_DIR" || exit
+        export UV_PROJECT="${UV_PROJECT:-$PLUGIN_DIR}"
         "$py" -I -B -X utf8 "$support/installer_pip_index.py" \
             --uv "$UV_CMD" --site-prefix "$site_prefix" </dev/null
     )" || return

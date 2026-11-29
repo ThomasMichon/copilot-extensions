@@ -181,6 +181,7 @@ def test_codespaces_application_construction(
     "caller-default", "payload-default", "relative-site", "absolute-site",
     "relative-config", "absolute-config", "explicit-uv", "invalid-config",
     "relative-uv-config", "absolute-uv-config",
+    "relative-uv-working-dir", "absolute-uv-working-dir", "relative-constraint", "relative-tls",
 ))
 def test_codespaces_feed_discovery(
     seed: Seed, shell: str, materialized: bool, scenario: str,
@@ -195,12 +196,43 @@ def test_codespaces_feed_discovery(
             seed.env.pop(name)
     seed.env.pop("VIRTUAL_ENV", None)
     seed.env.pop("CONDA_PREFIX", None)
+    seed.env.pop("SSL_CERT_FILE", None)
+    seed.env.pop("SSL_CERT_DIR", None)
     for name in ("pip", "pip3"):
         poison = seed.tools / name
         poison.write_text('#!/bin/sh\nprintf called > "$AMBIENT_MARKER"\nexit 91\n')
         poison.chmod(0o700)
     expected = "https://pip.example.invalid/simple"
-    if scenario.endswith("uv-config"):
+    if scenario.endswith("uv-working-dir"):
+        expected = "__absent__"
+        context = caller / "uv-context"
+        context.mkdir()
+        (context / "selected.toml").write_text(
+            '[[index]]\nname="fixture"\nurl="https://selected-uv.example.invalid/simple"\ndefault=true\n',
+        )
+        (caller / "selected.toml").write_text(
+            '[[index]]\nname="wrong"\nurl="https://unintended.example.invalid/simple"\ndefault=true\n',
+        )
+        seed.env["UV_WORKING_DIR"] = (
+            "uv-context" if scenario == "relative-uv-working-dir" else str(context)
+        )
+        seed.env["UV_CONFIG_FILE"] = "selected.toml"
+    elif scenario in ("relative-constraint", "relative-tls"):
+        seed.env["PIP_INDEX_URL"] = expected
+        if scenario == "relative-constraint":
+            (caller / "constraints.txt").write_text("fixture-package==1.0\n")
+            seed.env["UV_CONSTRAINT"] = "constraints.txt"
+        else:
+            (caller / "certs").mkdir()
+            shutil.copyfile(
+                Path(__file__).resolve().parents[3] / "tools/fixtures/wheel-feed-localhost.pem",
+                caller / "certs/ca.pem",
+            )
+            for name in ("trust-one", "trust-two"):
+                (caller / name).mkdir()
+            seed.env["SSL_CERT_FILE"] = "certs/ca.pem"
+            seed.env["SSL_CERT_DIR"] = "trust-one:trust-two"
+    elif scenario.endswith("uv-config"):
         expected = "__absent__"
         explicit = caller / "explicit-uv.toml"
         explicit.write_text(
@@ -247,7 +279,9 @@ def test_codespaces_feed_discovery(
         (prefix / "pip.conf").write_text(f"[global]\nindex-url={expected}\n")
         seed.env["VIRTUAL_ENV"] = "site" if scenario == "relative-site" else str(prefix)
     install_proof = seed.root.parent / "install-settings.txt"
+    install_cwd = seed.root.parent / "install-cwd.txt"
     seed.env["FEED_INSTALL_PROOF"] = str(install_proof)
+    seed.env["FEED_INSTALL_CWD"] = str(install_cwd)
     libraries = "\n".join(
         f"{name}={_quote(seed.scripts.parent, shell)}" for name in (
             "SSH_MGR_DIR", "CRED_RELAY_DIR", "CFG_MIGRATE_DIR", "ZDD_DIR",
@@ -269,6 +303,15 @@ def test_codespaces_feed_discovery(
         # Keep the actual install caller/argv/context, but ask UV only for settings.
         + "invoke_uv_pip_install_resilient() {\n"
         ' local uv="$1" argument; shift; local arguments=()\n'
+        ' printf "%s\\n" "$PWD" >"$FEED_INSTALL_CWD"\n'
+        ' if [[ -n "${UV_CONSTRAINT:-}" ]]; then\n'
+        '  [[ "$(cat -- "$UV_CONSTRAINT")" == "fixture-package==1.0" ]] || return 92\n'
+        " fi\n"
+        ' if [[ -n "${SSL_CERT_FILE:-}" ]]; then\n'
+        '  [[ -f "$SSL_CERT_FILE" ]] || return 93\n'
+        '  local directory; local directories=(); IFS=: read -ra directories <<<"$SSL_CERT_DIR"\n'
+        '  for directory in "${directories[@]}"; do [[ -d "$directory" ]] || return 94; done\n'
+        " fi\n"
         ' for argument do [[ "$argument" == --quiet ]] || arguments+=("$argument"); done\n'
         ' "$uv" --show-settings pip install "${arguments[@]}" >"$FEED_INSTALL_PROOF" 2>&1\n'
         "}\n_ensure_uv_index\n"
@@ -286,8 +329,10 @@ def test_codespaces_feed_discovery(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip() == expected
+        assert Path(install_cwd.read_text().strip()) == caller
         installation = install_proof.read_text()
         selected_host = (
+            "selected-uv.example.invalid" if scenario.endswith("uv-working-dir") else
             "explicit-uv.example.invalid" if scenario.endswith("uv-config") else
             "uv.example.invalid" if scenario == "payload-default" else
             expected.split("/")[2]
