@@ -622,8 +622,11 @@ print(d["runtime_version"])' "$selection")" || return 1
 }
 
 source "$SCRIPT_DIR/source-runtime.sh"
+. "$SCRIPT_DIR/installer-bootstrap.sh"
 _uninstall_external_python() {
     local root="${1:?runtime root required}" candidate selected probe
+    _initialize_mcp_bootstrap Inspect || return
+    candidate="$MCP_BOOTSTRAP_PYTHON"
     probe='import sys
 from pathlib import Path
 assert sys.version_info >= (3, 10)
@@ -637,24 +640,16 @@ for value in paths:
     for actual in (path, path.resolve(strict=True)):
         assert all(not actual.is_relative_to(boundary) for boundary in roots)
 sys.stdout.write(str(Path(sys.executable).resolve(strict=True)))'
-    while IFS= read -r candidate; do
-        case "$candidate" in "$root"/*|*WindowsApps*) continue ;; esac
-        case "${OSTYPE:-}" in
-            msys*|cygwin*) [[ "$candidate" == *.exe || ! -f "$candidate.exe" ]] || candidate="$candidate.exe" ;;
-        esac
-        selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || continue
-        [[ -n "$selected" && -x "$selected" ]] || continue
-        printf '%s' "$selected"
-        return 0
-    done < <(type -aP python3 python 2>/dev/null)
-    printf '%s\n' 'Uninstall requires an existing external Python outside runtime and prefix closure' >&2
-    return 1
+    case "$candidate" in "$root"/*|*WindowsApps*) return 1 ;; esac
+    selected="$("$candidate" -I -B -c "$probe" "$root" "$candidate" 2>/dev/null)" || return 1
+    [[ -n "$selected" && -x "$selected" ]] || return 1
+    printf '%s' "$selected"
 }
 UNINSTALL_PYTHON=""
 if [[ "$ACTION" == uninstall ]]; then
-    UNINSTALL_PYTHON="$(_uninstall_external_python "$INSTALL_DIR")" || exit 1
-    if [[ -z "$UNINSTALL_PYTHON" ]]; then
-        _fail 'Uninstall requires an existing Python 3.10+ outside the runtime'
+    if ! UNINSTALL_PYTHON="$(_uninstall_external_python "$INSTALL_DIR")" ||
+        [[ -z "$UNINSTALL_PYTHON" ]]; then
+        _fail 'Uninstall requires the prepared uv-managed bootstrap Python outside runtime and prefix closure; nothing removed'
         exit 1
     fi
     uninstall_status="$("$UNINSTALL_PYTHON" -I -B "$SCRIPT_DIR/uninstall_runtime.py" check \
@@ -664,7 +659,6 @@ if [[ "$ACTION" == uninstall ]]; then
         exit 0
     fi
 else
-    . "$SCRIPT_DIR/installer-bootstrap.sh"
     if [[ -z "${WHEEL_PROFILE:-}" ]]; then
         case "$ACTION" in
             install|init|provision) _initialize_mcp_bootstrap Prepare || exit $? ;;

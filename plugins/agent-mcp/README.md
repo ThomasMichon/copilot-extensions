@@ -193,11 +193,13 @@ by itself prove that every old reactivation route has been retired.
 
 Run `scripts/init.ps1 uninstall [-InstallDir PATH]` on Windows or
 `bash scripts/init.sh uninstall [--install-dir PATH]` on Linux. Uninstall uses
-the same transaction lock as install/provision/stamp and requires an existing
-Python 3.10+ interpreter outside the installation. It does not provision a
-runtime, reconcile instances, terminate processes, or stop upstream services.
-Windows also supports a launcher-only `py.exe` installation; uninstall skips
-installed-runtime interpreter candidates. Bash accepts `--install-dir PATH`,
+the same transaction lock as install/provision/stamp and requires prepared UV
+with the declared managed CPython 3.11.18 helper outside the installation's
+executable and prefix closure. Selection is bounded and acquisition-free:
+uninstall never falls back to ambient Python, `py.exe` or the application
+interpreter. Prepare missing prerequisites through explicit setup before removal.
+It does not provision a runtime, reconcile instances, terminate processes, or
+stop upstream services. Bash accepts `--install-dir PATH`,
 not `--install-dir=PATH`; unsupported flags (including `--dry-run`), missing
 values, repeated root selections and conflicting actions are rejected before
 dispatch. Uninstall must be explicit, never inherited from the environment.
