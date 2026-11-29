@@ -37,6 +37,7 @@ on:
       - libs/payload-invocation/tests/test_mcp_installer_bootstrap.py
       - libs/payload-invocation/tests/test_mcp_installer_construction.py
       - libs/payload-invocation/tests/test_mcp_installer_feed.py
+      - libs/payload-invocation/tests/test_mcp_installer_removal.py
       - libs/payload-invocation/tests/test_vault_ready_source.py
       - libs/payload-invocation/tests/test_bridge_ready_source.py
       - libs/payload-invocation/tests/test_codespaces_ready_source.py
@@ -1633,6 +1634,34 @@ jobs:
           python tools/run-plugin-tests.py agent-procutil
           --test-file tests/test_darwin_caller_owned.py --allow-explicit-tiers
           --junit-dir qualification-evidence/darwin-caller-owned
+      - name: Qualify prepared MCP ingress and finite native removal
+        if: runner.os != 'macOS'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_mcp_installer_removal.py --allow-explicit-tiers
+          -k "${{ env.MCP_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/mcp-removal
+      - name: Require actual removal, preservation and prepared-only refusal controls
+        if: runner.os != 'macOS'
+        env:
+          QUALIFIED_SHELL: ${{ env.MCP_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/mcp-removal').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==14 and len({c.attrib['name'] for c in cases})==14;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib.get('name')=='mcp_prepared_removal'];
+          assert len(reports)==14 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert {r['mode'] for r in reports}=={'remove','missing-uv','missing-request','unprepared',
+          'internal-bootstrap','foreign','active'};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and r['process_inventory']=='fixture-root-and-inspector'
+          and len(r['samples_seconds'])==(2 if r['mode']=='remove' else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'mcp_prepared_removal':reports},sort_keys=True))"
       - name: Require actual macOS support, bounded execution and caller-death controls
         if: runner.os == 'macOS'
         run: >-
