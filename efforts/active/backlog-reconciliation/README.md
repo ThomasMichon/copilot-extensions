@@ -522,6 +522,15 @@ the non-public approval conversation.
 
 ## Plan
 
+The [bounded-source and retained-consumer comparison](journal/2026/11.29-bounded-source-milestone-and-retained-consumers.md)
+reads #8370's later source-milestone message and independently confirms
+#8826's reported merge/head. It retains broader producer/consumer, recovery,
+installed, lifetime and rollout acceptance; reported native/CI results are
+attributed, not repeated. Twenty-nine unchanged studies are reused with
+current metadata. Thirty research pairs become current-retained: at retained
+571 actual identities there are 190 pending and 323 current-retained.
+No issue, final-unit, whole-original credit, native or resource effect follows.
+
 The [transfer, native and update-boundary comparison](journal/2026/11.29-transfer-native-and-update-boundaries.md)
 reuses fourteen existing complete contract studies after current metadata
 qualification. Source/release credit remains distinct from native, installed,

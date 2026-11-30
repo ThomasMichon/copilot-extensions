@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Bounded #8826 source milestone credited; thirty finite consumer/qualification outcomes retained](journal/2026/11.29-bounded-source-milestone-and-retained-consumers.md)
+
 - [2026-11-29 - Fourteen transfer/native/update contracts retained; specific source questions and spent retries preserved](journal/2026/11.29-transfer-native-and-update-boundaries.md)
 
 - [2026-11-29 - Sixteen unchanged complete studies reused and a later keyed-continuation claim retained](journal/2026/11.29-existing-contracts-and-keyed-continuation.md)
