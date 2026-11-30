@@ -21,6 +21,30 @@ class InventoryClient(Protocol):
 class InventoryClientMixin:
     """Machine inventory and version-gated worktree rendering facades."""
 
+    def list_potential_targets(
+        self: InventoryClient, *, project: str | None = None, machine: str | None = None,
+        namespace: str | None = None, all_projects: bool = False,
+    ) -> dict[str, Any]:
+        """Read cached placement evidence; never fall back to an active discovery."""
+        from .client import BridgeClientError
+        from .client_protocol_floor import protocol_floored_request
+        from .potential_targets import CAPABILITY, VERSION, validate_report
+        from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
+
+        if not project and not all_projects:
+            raise ValueError("select a project or explicitly select all projects")
+        params = {key: value for key, value in {
+            "project": project, "machine": machine, "namespace": namespace,
+            "all_projects": "true" if all_projects else None,
+        }.items() if value is not None}
+        send = protocol_floored_request(
+            self, PLUGIN_READINESS_PROTOCOL_VERSION, capabilities={CAPABILITY: VERSION},
+        )
+        try:
+            return validate_report(send("GET", "/api/v1/potential-targets", params=params))
+        except ValueError as error:
+            raise BridgeClientError(502, "Potential placement inventory is unconfirmed") from error
+
     def resolve_bridge(
         self: InventoryClient, handle: str, *, project: str | None = None, machine: str | None = None,
         namespace: str | None = None, all_projects: bool = False,

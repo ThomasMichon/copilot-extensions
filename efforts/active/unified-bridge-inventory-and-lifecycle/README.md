@@ -60,7 +60,16 @@ expansion. This is source sequencing, not proof of installed reader adoption
 or authority for installation, service changes or queue replay.
 
 - **Kind:** completion
-- **Now:** the scoped and explicit-host inventory slice merged in #14034.
+- **Now:** independent potential-placement source work adds a negotiated
+  passive API, client and `potential-targets` command while the represented
+  consumer correction has owner-reported normal adoption and independently
+  observed serving-version evidence, but scoped consumer acceptance remains
+  blocked by unavailable workspace scope. Existing mixed `targets`
+  and creation semantics remain unchanged. Cached assignment is separate
+  from unknown live admission; no provider refresh, credential check or
+  lifecycle effect is selected. Local qualification and normal source
+  delivery remain in progress. This does not close the root.
+  The scoped and explicit-host inventory slice merged in #14034.
   The Phase 3 shared exact selector and read-only `show` consumer merged in
   #14206; its source release is verified. Explicit local read/wait adoption
   of exact identity and bounded result observations merged in #14227 after
@@ -345,6 +354,17 @@ or authority for installation, service changes or queue replay.
   pass afterward, including registration-only compatibility without a cached
   owner. Follow-up local review finds no significant issue. Fresh exact-source
   gates and installed acceptance still apply.
+  Source #15048 merges on November 29 at 19:15:03 UTC as
+  `96548e23ebb71d7c7a2e0daaf753968d8513ae7e` after current-head Copilot approval,
+  both required CI runs and both native platform jobs pass. Both threads are
+  resolved. All 18 published blobs and both trailers match the merge. Normal
+  Main release, retained-owner adoption and the real resolver, observer and
+  qualified-return evidence remain open.
+  Natural Dev CI passes. Promotion `46300564522` passes source units, Windows
+  Resume, installed Manager TTY and artifact attestation, then fails initializing
+  the pinned signer's Public Good verifier after its existing retry. #15056
+  records this occurrence; #12078 retains the unresolved cause. No release,
+  accepted flake, failed-workflow replay or local adoption is claimed.
   Preserve the separate registration/Driver owners and continue the remaining
   root plan and owner-coordinated rollout.
 - **Return:** finish the remaining selector, guarded lifecycle, qualification
@@ -701,6 +721,16 @@ Installed fleet adoption is not claimed.
   observation with the canonical owner identity when registration omits scope;
   preserve explicit conflicts, native identity and independent liveness, without
   enrollment or workspace/session lifecycle effects.
+  Source #15048 is merged and all 18 authored blobs are verified. Its 12
+  released content paths match Main `d4639662c7c1`, Bridge `0.9.592-dev1`,
+  after normal successor promotion `46305765153` and #15058. All original
+  admission nodes and the disabled production writer remain intact.
+  The earlier verifier-initialization failure (#15056/#12078) is not erased
+  or diagnosed by this later success. The retained owner reports preserved
+  normal adoption. Independent health confirms the released build, but the
+  scoped lookup remains incomplete while all-project native discovery has
+  missing workspace scope. Resolver, observer and qualified-reply acceptance
+  remain required.
 - [x] Qualify the common exact identity selector and read-only `show` consumer
   over the negotiated provider contract before migrating effectful operations.
 - [x] Qualify opt-in exact local read/wait observations over the existing bounded
@@ -823,6 +853,9 @@ Installed fleet adoption is not claimed.
 - [ ] Separate potential placements from bridges, including empty worktrees,
   eligible roots, containers, CodeSpaces, configured ACP hosts and external
   endpoints, with occupancy and allocation behavior visible.
+  The additive passive source candidate retains existing mixed inventory and
+  creation callers. Missing history never means free; cached declarations
+  require current owner admission. Source qualification and delivery remain open.
 - [ ] Keep dormant anchor history out of the default roster and provide explicit
   archive lookup through the existing retained-history owner.
 - [ ] Update CLI help, owning skill guidance and real consumers so namespace

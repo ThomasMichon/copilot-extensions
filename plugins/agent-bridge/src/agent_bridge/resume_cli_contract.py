@@ -51,6 +51,9 @@ def cli_contracts() -> dict[str, Any]:
         "schema": "agent-bridge.cli-contracts",
         "version": 1,
         "contracts": {
+            "agent-bridge.potential-targets": {
+                "version": 1, "capabilities": ["passive-placement-inventory"],
+            },
             "agent-bridge.send": {
                 "version": 1, "capabilities": ["native-send-settlement"],
             },

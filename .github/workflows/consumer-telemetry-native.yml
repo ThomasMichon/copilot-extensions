@@ -39,6 +39,7 @@ on:
       - "plugins/agent-bridge/tests/test_worktree_inventory_posix.py"
       - "plugins/agent-bridge/tests/test_inventory_runtime_continuity.py"
       - "plugins/agent-bridge/tests/test_represented_scope.py"
+      - "plugins/agent-bridge/tests/test_potential_targets.py"
       - "tools/performance/consumer_telemetry_probe.py"
       - "plugins/agent-dispatch/src/agent_dispatch/**"
       - "plugins/agent-dispatch/pyproject.toml"
@@ -110,6 +111,11 @@ jobs:
             -k "cold_passive_owner or passive_degraded_rows" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run-plugin-tests.py agent-bridge `
+            --test-file tests/test_potential_targets.py `
+            --allow-explicit-tiers --timeout 120 --plugin-timeout 600 --test-timeout 30 `
+            --junit-dir "$env:RUNNER_TEMP/bridge-potential-target-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_represented_scope.py `
@@ -224,6 +230,11 @@ jobs:
             -k "cold_passive_owner or passive_degraded_rows" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run-plugin-tests.py agent-bridge `
+            --test-file tests/test_potential_targets.py `
+            --allow-explicit-tiers --timeout 120 --plugin-timeout 600 --test-timeout 30 `
+            --junit-dir "$env:RUNNER_TEMP/bridge-potential-target-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_represented_scope.py `

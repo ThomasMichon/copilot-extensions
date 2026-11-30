@@ -85,7 +85,39 @@ def show(args: argparse.Namespace) -> None:
         )
 
 
+def potential_targets(args: argparse.Namespace) -> None:
+    """Potential placements are not conversation handles or allocation permission."""
+    from . import __main__ as core
+
+    scope = _scope(args)
+    result = core._get_client(ensure=False).list_potential_targets(**scope)
+    if args.json:
+        core._json_out(result)
+        return
+    for row in result["targets"]:
+        allocation = row["allocation"]
+        print(
+            f"{row.get('machine') or 'unknown-host'}/{row['handle']} [{row['kind']}] "
+            f"assignment={row['assignment']['status']} "
+            f"allocation={allocation['behavior']} admission={allocation['admission']}"
+        )
+    if not result["complete"]:
+        print(
+            "[WARN] Potential placement inventory is incomplete; inspect JSON source evidence.",
+            file=sys.stderr,
+        )
+
+
 def register(sub: argparse._SubParsersAction[Any]) -> None:
+    placements = sub.add_parser(
+        "potential-targets", help="List cached potential placements, without discovery or allocation",
+        allow_abbrev=False,
+    )
+    placements.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    placements.add_argument("--all-projects", action="store_true")
+    placements.add_argument("--machine")
+    placements.add_argument("--namespace")
+    placements.set_defaults(func=potential_targets)
     parser = sub.add_parser(
         "list", help="List project bridges, including dormant workspace conversations"
     )
