@@ -1,0 +1,163 @@
+"""Opt-in hosted reads through the actual native store and query engine."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from agent_index.chunking.base import Chunk
+from agent_index.engine.client import EngineClient
+from agent_index.index_config import IndexConfig, ModelProfile
+from agent_index.query_surface import hit_to_dict
+from agent_index.search.engine import SearchEngine
+from agent_index.server import build_app
+from agent_index.store.multi_model_store import MultiModelStore
+from agent_index.store.source_layout import LAYOUT, initialize_source_store
+
+pytestmark = [pytest.mark.portfolio_tier("T3"), pytest.mark.effect("filesystem")]
+
+SOURCE = "github:owner/repo:issues"
+METADATA = {
+    "labels": ["triage,ready", "owner's-note"],
+    "camera": ["north", "south"],
+    "voice": ["narrator", "editor"],
+    "state": "open",
+}
+
+
+def _chunk(
+    name: str,
+    *,
+    source: str = SOURCE,
+    language: str = "markdown",
+    path: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> Chunk:
+    return Chunk(
+        f"searchable fixture {name}",
+        path or f"docs/guide'{name}.md",
+        "text",
+        language,
+        1,
+        1,
+        source,
+        metadata=METADATA.copy() if metadata is None else metadata,
+    )
+
+
+@pytest.mark.parametrize("source_aware", [False, True], ids=["legacy", "source-aware"])
+def test_hosted_native_selectors_and_metadata_match_direct_core(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_aware: bool,
+) -> None:
+    from agent_index.search import engine as search_engine
+
+    monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT if source_aware else "")
+    monkeypatch.setenv("AGENT_INDEX_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AGENT_INDEX_DATA_DIR", str(tmp_path / "data"))
+    profiles = {
+        model: ModelProfile(model, "fixture", table_name=f"vectors_{model}", dim=2)
+        for model in ("first", "second")
+    }
+    config = IndexConfig(data_dir=tmp_path / "data", model_profiles=profiles)
+    if source_aware:
+        store = initialize_source_store(config)
+    else:
+        store = MultiModelStore(config.lance_dir)
+        for profile in profiles.values():
+            store.register_model(profile)
+    seed = _chunk("seed", path="seed/start.md")
+    selected = _chunk("selected")
+    chunks = [
+        seed,
+        selected,
+        _chunk("source", source="github:owner/repo:commits"),
+        _chunk("repo", source="github:other/repo:issues"),
+        _chunk("language", language="python"),
+        _chunk("path", path="src/elsewhere.md"),
+        _chunk("labels", metadata={**METADATA, "labels": ["triage", "ready"]}),
+        _chunk("camera", metadata={**METADATA, "camera": "east"}),
+        _chunk("voice", metadata={**METADATA, "voice": ["spectator"]}),
+    ]
+    vectors = np.array([[1.0, 0.0], *([[0.8, 0.6]] * (len(chunks) - 1))], dtype=np.float32)
+    store.upsert("first", chunks, vectors)
+    other_model = _chunk("other-model")
+    store.upsert("second", [other_model], np.array([[1.0, 0.0]], dtype=np.float32))
+    assert store.ensure_fts_index()
+    embeddings: list[str] = []
+
+    def embed_query(self: EngineClient, query: str) -> np.ndarray[Any, Any]:
+        embeddings.append(query)
+        return np.array([1.0, 0.0], dtype=np.float32)
+
+    monkeypatch.setattr(EngineClient, "embed_query", embed_query)
+    engine = SearchEngine(
+        {
+            model: EngineClient(base_url="http://fixture.invalid", model_id=model)
+            for model in profiles
+        },
+        store,
+    )
+    monkeypatch.setattr(search_engine, "create_search_engine", lambda: engine)
+    http = TestClient(build_app())  # No lifespan, runner, service or model provisioning.
+    database = store.content_store.db
+    versions = {name: database.open_table(name).version for name in database.list_tables().tables}
+    domain = store._source_domain
+    receipt = domain.receipt() if domain is not None else None
+    filters: dict[str, Any] = {
+        "limit": 1,
+        "source": SOURCE,
+        "language": "markdown",
+        "repo": "owner/repo",
+        "file_path_glob": "docs/guide'*.md",
+        "labels": ["missing", "triage,ready"],
+        "camera": ["missing", "north"],
+        "voice": ["missing", "editor"],
+    }
+
+    for operation in ("search", "similar"):
+        term = "searchable" if operation == "search" else seed.chunk_id
+        selectors: dict[str, Any] = dict(filters)
+        selectors["model" if operation == "search" else "min_score"] = (
+            "first" if operation == "search" else 0.5
+        )
+        direct = engine.search if operation == "search" else engine.find_similar
+        expected = direct(term, **selectors)
+        assert [hit.chunk_id for hit in expected] == [selected.chunk_id]
+        body = {
+            "query_contract_version": 1,
+            "include_metadata": True,
+            "query" if operation == "search" else "chunk_id": term,
+            **selectors,
+        }
+        before = len(embeddings)
+        response = http.post(f"/{operation}", json=body)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["available"] is True and payload["query_contract_version"] == 1
+        assert payload["hits"] == [hit_to_dict(hit, include_metadata=True) for hit in expected]
+        assert payload["hits"][0]["metadata"] == METADATA
+        assert len(embeddings) - before == int(operation == "search")
+        for field, absent in (
+            ("source", "github:absent/repo"),
+            ("repo", "owner/absent"),
+            ("language", "absent"),
+            ("file_path_glob", "absent/*.md"),
+            ("labels", ["absent"]),
+            ("camera", ["absent"]),
+            ("voice", ["absent"]),
+            *((("model", "absent"),) if operation == "search" else (("min_score", 2.0),)),
+        ):
+            refused = http.post(f"/{operation}", json={**body, field: absent}).json()
+            assert refused["available"] is True and refused["hits"] == [], (operation, field)
+
+    assert {
+        name: database.open_table(name).version for name in database.list_tables().tables
+    } == versions
+    if domain is not None:
+        assert domain.receipt() == receipt

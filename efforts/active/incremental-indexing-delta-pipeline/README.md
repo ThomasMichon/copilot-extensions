@@ -391,6 +391,11 @@ source-owner coordination rather than one large rewrite.
 
 ## Journal
 
+### 2026-11-30 - Hosted query transport source qualification
+
+[Source qualification](journal/2026/11.30%20hosted-query-transport.md) covers the
+reviewed read contract. Release, consumption and parent completion remain open.
+
 ### 2026-11-29 - Hosted query selector proposal
 
 [The finite proposal](hosted-query-selectors.md) preserves existing matching

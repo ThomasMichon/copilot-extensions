@@ -1041,10 +1041,11 @@ The service binds `AGENT_INDEX_HOST` (default `127.0.0.1`) and
 
 | Endpoint | Meaning |
 |----------|---------|
-| `GET /health` | `{status: "passive"|"ok"|"draining"}` plus installation, PID, and instance token |
+| `GET /health` | `{status: "passive"|"ok"|"draining"}` plus installation, PID, instance token and optional-operation contracts |
 | `GET /status` | plugin/version, drain state, index counts/sources, indexing runner state |
 | `GET /search` | semantic + lexical search; degraded JSON if unavailable |
 | `GET /similar` | nearest neighbours for an indexed chunk |
+| `POST /search`, `POST /similar` | strict versioned read forms for existing-core selectors and optional stored metadata |
 | `GET /clusters` | near-duplicate cluster artifact |
 | `POST /reindex` | enqueue background indexing unless draining/deps missing |
 | `POST /reindex/hints` | strictly validate and durably union v1 acquisition hints or parked v2 point claims |
@@ -1055,6 +1056,9 @@ The service binds `AGENT_INDEX_HOST` (default `127.0.0.1`) and
 
 Endpoint discovery is local: zdd `active.json` first, then legacy rendezvous.
 See `../../../docs/patterns/local-endpoint-discovery.md`.
+
+The [hosted query contract](hosted-query-reads.md) owns richer selectors,
+selected-peer negotiation, baseline GET compatibility and rollback refusal.
 
 ## CLI surface
 

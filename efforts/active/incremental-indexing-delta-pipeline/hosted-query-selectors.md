@@ -2,7 +2,8 @@
 
 Back to the [canonical effort](README.md).
 
-**Agent-recommended proposal; no runtime implementation or caller migration.**
+**Receiver/client source implemented and locally qualified; publication and
+consumed-receiver qualification remain open. No ordinary caller migration.**
 [Issue #15091](https://github.com/ThomasMichon/copilot-extensions/issues/15091)
 owns this finite query-transport slice. The existing
 [standalone-service effort](../agent-index-standalone-service/README.md)
@@ -115,32 +116,32 @@ particular model's quality or complete dual-model host configuration.
 
 ## Plan
 
-- [ ] Review this contract before runtime implementation.
-- [ ] Expand the existing receiver and shared serializer without changing
+- [x] Review this contract before runtime implementation.
+- [x] Expand the existing receiver and shared serializer without changing
       baseline GET/output or query/filter/lifecycle owners.
-- [ ] Add conditional Python-client use and truthful unsupported-peer and
+- [x] Add conditional Python-client use and truthful unsupported-peer and
       rollback behavior; leave ordinary CLI/MCP/Gateway callers unchanged.
 - [ ] Publish and qualify the consumed receiver separately from source merge.
 
 ## Validation Plan
 
-- [ ] Real HTTP/ASGI transport controls preserve every scalar/list selector
+- [x] Real HTTP/ASGI transport controls preserve every scalar/list selector
       through decoding into the actual engine callable and optional metadata
       through response serialization. Include quoted/path-glob and multi-value
       cases; do not mock past the construction being qualified.
-- [ ] An old client reaches the new receiver with unchanged GET meaning and
+- [x] An old client reaches the new receiver with unchanged GET meaning and
       default hit/text output. A new baseline client reaches a legacy peer
       without requiring new metadata.
-- [ ] A new required query refuses missing/malformed support, an unsupported
+- [x] A new required query refuses missing/malformed support, an unsupported
       receiver and rollback without issuing an unfiltered query. An old
       receiver's actual method rejection must precede engine/query work.
-- [ ] Unknown fields, boolean/noninteger or unsupported versions and malformed
+- [x] Unknown fields, boolean/noninteger or unsupported versions and malformed
       replies refuse truthfully. Contract failures cannot become successful
       empty searches.
-- [ ] Existing authenticated reads, identity/drain admission, point-domain
+- [x] Existing authenticated reads, identity/drain admission, point-domain
       refusal and source isolation still apply; only the named read operations
       pass the client's read-only restriction.
-- [ ] A bounded opt-in native packet compares filtered search/similarity and
+- [x] A bounded opt-in native packet compares filtered search/similarity and
       metadata against the existing direct-core path. Keep small wire
       contracts in required CI and native composition in its existing lane.
 
@@ -150,5 +151,13 @@ This finite contract does not complete the count-based matrix, source/data
 correctness-owner acceptance or real-workload consumer evidence. Complete
 model/query-mode configuration, status/task/SSE UX, provider packaging,
 existing-data migration and operational rollback remain separate.
-No service, credential, corpus, model, route or deployment operation follows
-from reviewing this proposal.
+This source contract does not authorize service, credential, corpus, model,
+route or deployment operations.
+
+## Source qualification
+
+The [source contract](../../../plugins/agent-index/docs/hosted-query-reads.md)
+records the implemented request/response and mixed-version behavior.
+The [implementation journal](journal/2026/11.30%20hosted-query-transport.md)
+records isolated transport/native and actor-free qualification. Publication,
+installed receiver support and eventual consumer migration remain separate.
