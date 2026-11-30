@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Four qualified inflow reports, one conditional recovered-merge completion and three retained failures](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md)
+
 - [2026-11-29 - One audited recovered-incident completion, two retained receivers and complete 572-open observation](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md#actual-recovered-incident-disposition)
 
 - [2026-11-29 - Whole Resume recurrence histories and distinct attestation errors retained after controlled-origin qualification](journal/2026/11.29-resume-recurrences-and-attestation-errors.md)
