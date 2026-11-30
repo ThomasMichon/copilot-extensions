@@ -1343,7 +1343,7 @@ def test_hung_driver_does_not_stall_a_healthy_member(
     fleet.reconcile_up(config, "example")
     member_id = _route("example-1").driver.list_members()[0].container_id
 
-    # A fresh runtime-proxy process (agent-bridge allows it 90s and passes the
+    # A fresh runtime-proxy process (agent-bridge allows it 70s and passes the
     # venue's fleet) asks only the member's own driver.
     runtime_drivers.clear_bindings()
     started = time.monotonic()

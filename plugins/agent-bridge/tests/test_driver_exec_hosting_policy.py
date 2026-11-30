@@ -82,7 +82,7 @@ async def test_venue_declaration_runs_portable_check_without_guest_worktrees(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required_seconds", [45, 95])
+@pytest.mark.parametrize("required_seconds", [65, 75])
 async def test_slow_driver_policy_resolution_keeps_a_finite_deadline(
     monkeypatch: pytest.MonkeyPatch, required_seconds: int,
 ) -> None:
@@ -109,7 +109,7 @@ async def test_slow_driver_policy_resolution_keeps_a_finite_deadline(
         return 0, json.dumps(result).encode(), b""
 
     monkeypatch.setattr("agent_bridge.session_host.container_transport._run_provider", run)
-    if required_seconds == 95:
+    if required_seconds == 75:
         with pytest.raises(AgentHostingError, match="provider command timed out"):
             await query_provider_policy(target, operation="launch")
         assert calls == ["inspect"]
