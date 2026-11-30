@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md)
+replaces #11819's partial-discussion characterization with all 52 current
+qualified whole messages. The 39 Manager-first refusals and 13 distinct
+post-Manager validation refusals do not share a proved initiating cause.
+Actual metadata preserves Resume, source-unit preparation/execution and
+artifact-attestation boundaries; the existing cross-validation record remains
+OPEN with all original/source/native and ownership conditions intact.
+At the retained actual 573 identities there are 35 pending,
+476 current-retained, 36 retained-prior, fourteen retained-new, six spent-open,
+five excluded and one coordination record. There is no new census,
+issue effect, reduction, final unit or source/native/resource authority.
+
 The [late TTY recurrence and audited outcome](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md#actual-whole-receiving-and-independent-tracking-retirement)
 verifies complete lossless receiving of both #12670 execution cases in OPEN
 #11966, then independent NOT_PLANNED retirement of the redundant report token.
