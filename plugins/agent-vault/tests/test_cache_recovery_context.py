@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 from collections.abc import Callable
 from importlib import import_module
@@ -264,3 +265,60 @@ def test_real_pinned_inspector_still_validates_explicit_roots(
     ):
         with pytest.raises(CacheProtectionError, match="helper failed"):
             pinned_cache.prepare()
+
+
+@pytest.mark.parametrize("selection", ["invocation", "resident"])
+def test_pinned_default_policy_is_read_only_inside_real_helper(
+    pinned_cache: PersistentCache,
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: str,
+) -> None:
+    project = isolated.parent / "selected-project"
+    project.mkdir()
+    (project / ".agent-vault.json").write_text('{"enabled":true}', encoding="utf-8")
+    native = isolated.parent / "native.json"
+    native.write_text(json.dumps({"default_configuration_root": str(project)}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    if selection == "resident":
+        monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", str(project))
+        monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", True)
+
+    def no_parent_policy_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("native policy was read outside the helper budget")
+
+    monkeypatch.setattr(config, "configuration_selection", no_parent_policy_read)
+    with (
+        use_configuration_root(str(project), native_default=True)
+        if selection == "invocation"
+        else contextlib.nullcontext()
+    ):
+        assert pinned_cache.prepare() == {"state": "ready"}
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+@pytest.mark.parametrize("selection", ["invocation", "resident"])
+def test_real_pinned_default_fifo_stays_inside_helper_budget(
+    pinned_cache: PersistentCache,
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: str,
+) -> None:
+    project = isolated.parent / "selected-project"
+    project.mkdir()
+    (project / ".agent-vault.json").write_text('{"enabled":true}', encoding="utf-8")
+    native = isolated.parent / "native.fifo"
+    getattr(os, "mkfifo")(native)
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    if selection == "resident":
+        monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", str(project))
+        monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", True)
+    before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+    with (
+        use_configuration_root(str(project), native_default=True)
+        if selection == "invocation"
+        else contextlib.nullcontext()
+    ):
+        report = cache_recovery._inspect_bounded(isolated, None, None)
+    assert report["original"]["reason"] == "legacy-read-timeout"
+    assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
