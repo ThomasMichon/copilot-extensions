@@ -53,7 +53,7 @@ def _fake_provider(
 ) -> None:
     async def run(argv: list[str], **kwargs: Any) -> tuple[int, bytes, bytes]:
         if argv[1:2] == ["namespace-resolve"]:
-            assert argv == [*PROVIDER, "namespace-resolve", "example-1"]
+            assert argv == [*PROVIDER, "namespace-resolve", "example-1", "--driver-exec-only"]
             return refresh
         calls.append((argv, kwargs))
         assert argv[:4] == [*PROVIDER, "runtime-proxy", "--fleet", "example"]
@@ -189,7 +189,7 @@ def _refreshing_provider(
 
     async def run(argv: list[str], *, timeout: float, **kwargs: Any) -> tuple[int, bytes, bytes]:
         calls.append((argv, timeout))
-        if argv == [*PROVIDER, "namespace-resolve", "example-1"]:
+        if argv == [*PROVIDER, "namespace-resolve", "example-1", "--driver-exec-only"]:
             if refresh_seconds > timeout:
                 raise RuntimeError(f"provider command timed out after {timeout:.0f}s")
             return 0, refresh, b""
@@ -245,6 +245,62 @@ async def test_legacy_driver_venue_refresh_fails_closed(
         )
     # Neither the stale bare ID nor the mismatched binding reaches inspect or exec.
     assert [argv[1] for argv, _ in calls] == ["namespace-resolve"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["ssh", None], ids=["ssh", "legacy-unspecified"])
+async def test_legacy_ssh_venue_does_not_resolve_or_prepare_ssh(
+    monkeypatch: pytest.MonkeyPatch, transport: str | None,
+) -> None:
+    from agent_bridge.session_host import container_transport
+
+    calls: list[Call] = []
+    _fake_provider(monkeypatch, calls, (0, json.dumps(ALLOWED).encode(), b""))
+    legacy_run = container_transport._run_provider
+
+    async def run(argv: list[str], **kwargs: Any) -> tuple[int, bytes, bytes]:
+        assert "namespace-resolve" not in argv, "policy query must not prepare SSH"
+        return await legacy_run(argv, **kwargs)
+
+    monkeypatch.setattr(container_transport, "_run_provider", run)
+    target = _target(transport=transport)
+    target.container = {
+        "name": "example-1", "instance_id": INSTANCE, "provider_command": PROVIDER,
+        "workspace_folder": "/workspaces/example", "portable_receiving_policy": {"version": 1},
+    }
+
+    assert (await query_provider_policy(target, operation="launch"))["allowed"]
+    assert [argv[4] for argv, _ in calls] == ["inspect", "exec"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_provider_parser_rejects_refresh_flag_before_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host import container_transport
+
+    real_run = container_transport._run_provider
+    calls: list[Call] = []
+    _fake_provider(monkeypatch, calls, (0, json.dumps(ALLOWED).encode(), b""))
+    legacy_run = container_transport._run_provider
+    parser = (
+        "import argparse; p=argparse.ArgumentParser(); "
+        "s=p.add_subparsers(dest='command'); n=s.add_parser('namespace-resolve'); "
+        "n.add_argument('name'); p.parse_args()"
+    )
+
+    async def run(argv: list[str], **kwargs: Any) -> tuple[int, bytes, bytes]:
+        if argv[1:2] == ["namespace-resolve"]:
+            result = await real_run([sys.executable, "-c", parser, *argv[1:]], **kwargs)
+            assert result[0] == 2 and b"--driver-exec-only" in result[2]
+            return result
+        return await legacy_run(argv, **kwargs)
+
+    monkeypatch.setattr(container_transport, "_run_provider", run)
+    assert (await query_provider_policy(
+        _target(portable_receiving_policy={"version": 1}), operation="launch",
+    ))["allowed"]
+    assert [argv[4] for argv, _ in calls] == ["inspect", "exec"]
 
 
 @pytest.mark.asyncio

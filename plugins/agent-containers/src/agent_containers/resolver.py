@@ -679,7 +679,9 @@ class ContainerResolver:
             return None
         return (getattr(info, "repo", None) or getattr(fleet, "repo", None)) or None
 
-    async def resolve_spec(self, name: str) -> dict[str, Any]:
+    async def resolve_spec(
+        self, name: str, *, driver_exec_only: bool = False,
+    ) -> dict[str, Any]:
         """Resolve a container name to a **plain-dict** spawn spec.
 
         The agent_bridge-free core of :meth:`resolve` -- returns
@@ -695,6 +697,8 @@ class ContainerResolver:
         from .dispatch_target import parse, resolve
 
         if parse(name) is not None:
+            if driver_exec_only:
+                raise RuntimeError("Driver-exec-only resolution does not accept prepared dispatch targets")
             return await asyncio.to_thread(resolve, name)
         config = load_config()
         scoped, info = await asyncio.to_thread(
@@ -833,6 +837,8 @@ class ContainerResolver:
                 # no agent-worktrees inside the member (#13366).
                 spec["venue"]["portable_receiving_policy"] = {"version": 1}
                 spec["venue"]["provider_command"] = payload_command_argv()
+        if driver_exec_only and (plan is None or plan.ssh):
+            raise RuntimeError("Namespace resolution requires a driver-exec member; SSH was not prepared")
         if not restricted and (plan is None or plan.ssh):
             from .hosting_policy import guarded_launch
 

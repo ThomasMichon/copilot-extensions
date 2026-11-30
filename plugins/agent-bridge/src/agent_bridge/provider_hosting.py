@@ -176,7 +176,7 @@ def _provider_command(metadata: dict[str, Any]) -> list[str] | None:
 async def _refresh_runtime_binding(
     venue: dict[str, Any], metadata: dict[str, Any], name: Any, expected: Any,
 ) -> dict[str, Any] | None:
-    """Re-resolve a stored driver venue that predates ``runtime_proxy``.
+    """Re-resolve a stored driver-exec venue that predates ``runtime_proxy``.
 
     A bare instance ID makes the provider list the whole fleet, which a slow
     multi-member driver cannot answer in time. Named resolution inspects only
@@ -188,7 +188,8 @@ async def _refresh_runtime_binding(
 
     fleet = venue.get("fleet")
     if (
-        not isinstance(fleet, str) or not fleet
+        venue.get("transport") != "driver-exec"
+        or not isinstance(fleet, str) or not fleet
         or not isinstance(name, str) or not name
         or venue.get("target_id") != f"container:{name}"
         or not isinstance(expected, str) or not expected
@@ -199,7 +200,9 @@ async def _refresh_runtime_binding(
     if provider is None:
         return None
     # External drivers get the same provider allowance as the other driver calls.
-    rc, output, _error = await _run_provider([*provider, "namespace-resolve", name], timeout=90)
+    rc, output, _error = await _run_provider(
+        [*provider, "namespace-resolve", name, "--driver-exec-only"], timeout=90,
+    )
     if rc:
         return None
     try:

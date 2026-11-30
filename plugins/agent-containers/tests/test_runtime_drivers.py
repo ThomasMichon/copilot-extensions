@@ -800,6 +800,43 @@ def test_resolver_keeps_session_host_ssh_for_ssh_capable_driver(
         runtime_drivers.owner_of(instance)
 
 
+@pytest.mark.parametrize("ssh_capable", [False, True], ids=["driver-exec", "changed-to-ssh"])
+def test_driver_exec_only_namespace_resolution_never_prepares_ssh(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], ssh_capable: bool,
+) -> None:
+    monkeypatch.setenv("FAKE_DRIVER_CAPS", json.dumps({"ssh_transport": ssh_capable}))
+    config = _write_config(tmp_path, monkeypatch, relay_enabled=False)
+    fleet.reconcile_up(config, "example")
+    runtime_drivers.clear_bindings()
+    monkeypatch.setattr(resolver, "prepare_ssh_config", lambda *args: pytest.fail(
+        "a policy-only resolution must not prepare SSH"))
+    before = len(fake.state()["calls"])
+
+    rc = cli.main(["namespace-resolve", "example-1", "--driver-exec-only"])
+
+    captured = capsys.readouterr()
+    if ssh_capable:
+        assert rc == 1 and not captured.out
+        assert "requires a driver-exec member; SSH was not prepared" in captured.err
+    else:
+        assert rc == 0
+        assert json.loads(captured.out)["venue"]["transport"] == "driver-exec"
+    assert [call["verb"] for call in fake.state()["calls"][before:]] == ["inspect", "capabilities"]
+
+
+def test_driver_exec_only_resolution_does_not_resolve_prepared_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_containers import dispatch_target
+
+    name = dispatch_target.reference("example-1", "a" * 64, "b" * 32)
+    monkeypatch.setattr(dispatch_target, "resolve", lambda *args: pytest.fail(
+        "a policy-only resolution must not enter prepared dispatch"))
+    with pytest.raises(RuntimeError, match="does not accept prepared dispatch"):
+        asyncio.run(resolver.ContainerResolver().resolve_spec(name, driver_exec_only=True))
+
+
 def test_resolver_fails_closed_on_missing_relay_capability(
     fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
