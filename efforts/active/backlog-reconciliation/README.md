@@ -522,6 +522,14 @@ the non-public approval conversation.
 
 ## Plan
 
+The [whole Resume and attestation report comparison](journal/2026/11.29-resume-recurrences-and-attestation-errors.md)
+qualifies three originals and every automation update before reading all
+39 discussions. #10945/#10946 retain distinct later native failures and their
+existing repair owners; #10990 retains three different attestation errors.
+Earlier bounded repairs and successful successor runs do not establish complete
+fulfillment. Three research pairs become current-retained, without a tracker
+effect, final unit, new census, native operation or source/custody waiver.
+
 The [controlled report-origin and Resume comparison](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
 qualifies #7378/#7872's actual original reporting steps and creation-only
 bot revision, with all later receiver/discussion edits by current members.
