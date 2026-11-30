@@ -14,7 +14,7 @@ tools/run-tests payload-invocation --test-file tests/test_bridge_installer_paths
 Select `powershell` or `pwsh` on native Windows. The path-gated workflow keeps
 these controls in their own eight-minute job packet, without adding them to
 the retained command-readiness budget. It requires all **24 helper controls
-per POSIX host**, **26 per Windows host**, and **13 POSIX path controls** without
+per POSIX host**, **26 per Windows host**, and **17 POSIX path controls** without
 skips. Windows additionally proves both real checkout-stamp layouts after
 making their fixture sources unavailable, and both closed-wheel/native-driver
 bindings with UV absent and no replacement selection.
@@ -33,7 +33,8 @@ Source-identity operations reuse one selected helper within the entry.
 POSIX normalization runs the actual native function with poisoned PATH Python.
 It preserves relative/parent components, double-root spelling, home/user
 expansion, spaces/quotes, literal backslashes and newline-containing paths
-without requiring a Python prerequisite.
+without requiring a Python prerequisite. The actual entry assignment also
+preserves trailing newlines in the working directory or selected root.
 
 Native skips are not passes. These are isolated source fixtures, not a
 production install, service/startup migration, network acquisition or installed

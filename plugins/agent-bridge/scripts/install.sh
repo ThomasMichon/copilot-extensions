@@ -229,7 +229,7 @@ _scoped_identity_suffix() {
 
 _normalize_install_dir() {
     # Root identity is needed before Python or its UV prerequisite can be prepared.
-    local raw="$1" user entry name password uid gid gecos home shell part rest prefix="/" normalized index
+    local raw="$1" user entry name password uid gid gecos home shell part rest prefix="/" normalized index working
     if [[ "$raw" == "~" ]]; then
         raw="$HOME"
     elif [[ "$raw" == "~/"* ]]; then
@@ -250,7 +250,10 @@ _normalize_install_dir() {
     fi
     case "$raw" in
         /*) ;;
-        *) raw="$(pwd -P)/$raw" ;;
+        *)
+            working="$(builtin pwd -P && builtin printf .)" || return
+            raw="${working%$'\n.'}/$raw"
+            ;;
     esac
     [[ "$raw" != //* || "$raw" == ///* ]] || prefix="//"
     local -a parts=("")
@@ -376,7 +379,8 @@ fi
 . "$SCRIPT_DIR/installer-bootstrap.sh"
 BRIDGE_BOOTSTRAP_PYTHON=""
 BRIDGE_INSTALLER_UV=""
-INSTALL_DIR="$(_normalize_install_dir "$INSTALL_DIR")"
+INSTALL_DIR="$(_normalize_install_dir "$INSTALL_DIR" && builtin printf .)" || exit $?
+INSTALL_DIR="${INSTALL_DIR%$'\n.'}"
 
 PUBLISH_GLOBAL_BINSTUBS=true
 SERVICE_SUFFIX=""
