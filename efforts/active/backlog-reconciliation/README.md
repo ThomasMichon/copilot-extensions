@@ -522,6 +522,17 @@ the non-public approval conversation.
 
 ## Plan
 
+The [registration, messaging and owned-delivery comparison](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md)
+qualifies forty-four pending identities, reuses their stronger prior studies
+and reads four actual later registration/lookup/messaging messages.
+Forty pairs become current-retained while four particular source, automation
+discussion and historical-correspondence gaps remain pending. Existing owners,
+admission-only supersession and all finite acceptance distinctions remain;
+four known source candidates are independently still unmerged.
+At retained 572 actual identities there are 86 pending and 427 current-retained.
+No original credit, issue effect, final unit, native or source/copy/resource
+waiver follows.
+
 The [native, owner and consumer comparison](journal/2026/11.29-native-owner-and-consumer-retentions.md)
 reuses thirty-four complete studies after current metadata qualification.
 The known Darwin repair candidates remain unmerged; actual finite source,
