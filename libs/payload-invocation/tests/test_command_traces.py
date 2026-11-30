@@ -5,10 +5,13 @@ import json
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
 from test_command_evidence import _recent, _run
 from test_command_evidence import payload as command_payload
 
 payload = command_payload
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def _produce(payload: tuple[Path, dict[str, str]], tmp_path: Path, source: str) -> None:
@@ -125,3 +128,50 @@ def test_trace_rejects_unshaped_fields_before_creating_storage(
         "assert not recorder.directory.exists()\n"
     ))
     assert _traces(payload)["exists"] is False
+
+
+@pytest.mark.parametrize("outcome", ["done", "failed", "incomplete"])
+def test_shell_setup_producer_is_discoverable_after_its_temporary_output_is_gone(
+    payload: tuple[Path, dict[str, str]], tmp_path: Path, outcome: str,
+) -> None:
+    _produce(payload, tmp_path, (
+        "import os\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0,{str(ROOT / 'libs' / 'update-telemetry' / 'src')!r})\n"
+        "from update_telemetry.shell import main\n"
+        "import _command_evidence.process_telemetry.command_errors as provider\n"
+        "sys.modules['process_telemetry.command_errors']=provider\n"
+        "os.environ['WORKTREE_LAUNCH_ID']='launch-fixture'\n"
+        "events=Path(__file__).with_suffix('.events')\n"
+        "ready=Path(__file__).with_suffix('.ready')\n"
+        "log=Path(__file__).with_suffix('.log')\n"
+        "records=[('begin','private-number-canary','maintenance'),"
+        "('log','INFO','private-output-canary')]\n"
+        + (
+            f"records += [('end',{outcome!r},'private-result-canary'),('finish','','')]\n"
+            if outcome != "incomplete" else
+            "records += [('finish','','')]\n"
+        )
+        + "events.write_bytes(b''.join(field.encode()+b'\\0' for row in records for field in row))\n"
+        "sys.argv=['shell','--events',str(events),'--ready',str(ready),'--log',str(log),"
+        "'--parent',str(os.getppid()),'--interactive','0']\n"
+        f"assert main()=={1 if outcome == 'incomplete' else 0}\n"
+        "for path in (events,ready,log): path.unlink(missing_ok=True)\n"
+    ))
+    evidence = _traces(payload, "--launch-id", "launch-fixture")
+    assert evidence["unavailable"] == []
+    records = sorted(evidence["records"], key=lambda record: record["sequence"])
+    assert records[0]["code"] == "setup-started"
+    assert records[1]["code"] == "maintenance-started"
+    assert "private-" not in json.dumps(records)
+    assert all(record["command"] == "worktree-launch" for record in records)
+    assert all(record["source"] == "shell-setup" for record in records)
+    if outcome == "incomplete":
+        assert [record["event"] for record in records] == ["start", "stage", "unknown"]
+        assert records[-1]["code"] == "setup-incomplete"
+        assert records[-1]["completeness"] == "incomplete"
+    else:
+        assert [record["event"] for record in records] == ["start", "stage", "stage", "finish"]
+        assert records[2]["code"] == "maintenance-" + outcome
+        assert records[2]["elapsed_ms"] >= 0
+    assert all(record["exit_code"] is None for record in records)

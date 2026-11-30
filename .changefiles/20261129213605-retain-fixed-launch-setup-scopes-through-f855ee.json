@@ -1,0 +1,13 @@
+{
+  "comment": "Retain fixed launch setup scopes through the existing shell formatter with explicit optional-provider degradation.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

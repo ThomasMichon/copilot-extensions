@@ -5,8 +5,8 @@ Shared, stdlib-only telemetry for update runs (`agent-worktrees update`,
 `update-status.json`, and a stable exit-code table. Distribution
 `agent-update-telemetry`; import module `update_telemetry`.
 
-The eight canonical source modules are admitted to strict MyPy on Linux and
-Windows analysis targets. From the repository root, prepare once with
+The canonical source modules and local trace unit tests are admitted to strict
+MyPy on Linux and Windows analysis targets. From the repository root, prepare once with
 `python tools/typecheck.py lib-update-telemetry --prepare`, then run
 `python tools/typecheck.py lib-update-telemetry` before publication.
 Serialized events/status remain explicit dynamic boundaries. Contract tests
@@ -164,6 +164,35 @@ descendants. A known warning/failure prevents a misleading clean phase summary.
 The final ready-file receipt follows closed output and clock-thread shutdown;
 the launcher can distinguish successful completion from failure even after
 Bash reaps the completed job.
+
+For an admitted Worktrees launch, the existing formatter also uses the selected
+`process_telemetry.command_errors.CommandErrorRecorder` when its retained-trace
+method is available. `update-telemetry` remains stdlib-only: a missing, older or
+unusable SDK reports unavailable coverage to stderr and does not change setup,
+launch continuation or the formatter's result. No new helper, worker, spool,
+CLI argument or launch authority is added.
+
+This producer retains `command-trace.v1` metadata for the **formatter's setup
+scope**: start, fixed action-stage outcomes and finish or observed incomplete
+completion, linked by the existing launch ID. Only the exact `maintenance`
+action gets that name; other labels are generic numbered setup actions. Human
+messages, arbitrary labels, child output, command arguments, exception text,
+prompts and environment contents are not copied into retained storage.
+Action timing uses the existing independently sampled completion clock.
+Writes use the existing private command-evidence writer on the renderer's
+main writer path, never its boundary-clock thread. Record count is bounded by
+action boundaries, not output volume.
+
+Inspect these records with the packaged command-evidence `traces --launch-id
+<id>` reader or SDK `recent_traces(launch_id=...)`; command is `worktree-launch`
+and source is `shell-setup`. Existing diagnostic retention survives deletion
+of the temporary setup output. A setup finish is not a native process exit,
+backend acceptance, successful maintenance installation or healthy agent.
+Missing terminal evidence remains unknown. This integration does not cover
+pre-admission refusal, the entire launch/resume flow, PowerShell's native setup
+writer or installed qualification; those remain in
+[`discoverable-command-errors`](../../efforts/active/discoverable-command-errors/README.md).
+
 The CLI's parent monitor starts before its first output write and remains
 active during action admission and final output drain. Parent loss records
 `parent-exited` in `ready.failure` and exits only this dedicated renderer

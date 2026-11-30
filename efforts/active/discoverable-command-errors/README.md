@@ -188,6 +188,9 @@ current-head review and required checks; its containing release and installed
 proof remain separate.
 The expanded all-command trace contract and launch/resume-first validation plan
 landed in #15079. Implementation of that expanded contract remains open.
+Explicit retained trace scopes and bounded SDK/archive discovery landed in
+#15085. That provider support is not automatic command-entry or launch/setup
+adoption, and its containing release and installed proof remain separate.
 POSIX automatic activation is
 an explicitly open slice: its native fork/signal/cancellation prototype remains
 owned by this effort, not abandoned or treated as deployed. The standalone Node error-path

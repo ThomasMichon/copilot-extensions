@@ -61,6 +61,14 @@ without one of these reports retain separate adoption/qualification work.
 
 ## Existing implementation seams
 
+The Bash launcher's existing `update_telemetry.shell` formatter now opts into
+retained fixed setup scopes when the selected SDK supports `record_trace`.
+It uses the inherited launch ID and existing private command-evidence owner,
+without copying the temporary human log or starting another helper. Missing
+support is explicit. This is setup-phase producer adoption only, not the full
+launch/resume or PowerShell integration, pre-admission coverage, a release or
+installed proof.
+
 - `process_telemetry.diagnostic_logs.DiagnosticLog` already supplies retained,
   attributed diagnostic persistence under an explicit owner directory/custody.
   It does not discover a command's root or intercept its failures.
