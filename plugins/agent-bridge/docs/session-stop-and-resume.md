@@ -1,0 +1,54 @@
+# Stop and resume a retained Bridge conversation
+
+Stopping execution preserves the durable conversation. Conclude a session
+only as part of worktree finalization or explicit successor handoff. A stopped
+Bridge row, disconnected client or absent process does not establish completion.
+These rules apply to standalone Bridge installations as well as managed
+worktrees; Worktrees is not required for an anchor or arbitrary working directory.
+
+## Preserve, stop, verify
+
+1. Retain the native conversation ID, hosting mode, model assignment, pending
+   messages, unfinished work and unresolved effects. Inspect the existing
+   owner's state before acting on an uncertain process or accepted launch.
+2. With stop authority, use graceful CLI `/exit` or the ACP (Agent Client
+   Protocol) host's supported graceful stop/shutdown. Bridge's state-preserving
+   stop forms are in the [command reference](../skills/agent-bridge/references/cli-commands.md#session-management).
+   Some hosting paths detach a retained process: verify actual process exit
+   separately from Bridge status.
+3. If graceful operations fail, use an authorized force-stop on the exact
+   confirmed Copilot process through its owner. Recheck identity before
+   termination; never kill by executable name or stop unrelated hosts,
+   mux servers or shared services.
+4. Preserve catalog and transcript records. Do not use Bridge `end`, session
+   conclusion, catalog edits or fabricated lock files as process cleanup.
+   Recover a stale lock only through its owner after its holder is confirmed gone.
+
+## Resume the same native conversation
+
+For a managed worktree, use its authoritative head through the Worktrees owner
+when available; if that authority cannot be resolved, preserve the identity and
+report the gap. For an anchor or arbitrary working directory, use the
+last-known current conversation for that directory through its existing owner.
+Do not select a newer test session or treat an unavailable catalog as empty.
+
+After confirming no conflicting process or launch remains, use the selected
+host's supported resume path and retain the same native ID and hosting mode.
+Bridge's [exact workspace resume](target-inventory.md#exact-workspace-resume)
+has explicit runtime capability requirements; unavailable support is a recovery
+gap, not permission to create a replacement. Verify the returned native ID and
+actual continuation rather than just a successful launcher response.
+
+Diagnose a failed resume before replacement. Use supported same-owner context
+continuity when available, not routine `end` plus `create` at a fixed context
+percentage. A new conversation is a last resort when the retained one cannot
+be recovered, or an explicit successor transfer is intended. Preserve the old
+records, objective and unresolved effects and use the owning lifecycle's
+handoff procedure. Handoff alone does not authorize deleting Bridge history.
+Use [troubleshooting](../skills/agent-bridge-troubleshooting/SKILL.md) for the
+separately authorized destructive-replacement case.
+
+For Worktrees registry repair, when that plugin is installed, its
+[stop-and-resume guide](../../agent-worktrees/docs/session-stop-and-resume.md)
+and repairing-worktrees skill add the worktree-specific procedure. They are
+not prerequisites for Bridge-only conversation recovery.
