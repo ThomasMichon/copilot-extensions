@@ -522,15 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
-The [late TTY recurrence and bounded receiving proposal](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md)
-qualifies #12670's sole automation discussion and preserves both distinct
-unresolved executions. A lossless 438-character addition fits the complete
-existing #11966 register without truncation. Only after reviewed intent,
-whole accepted receiving and current custody/recurrence-routing audits may the
-separate report token conditionally retire NOT_PLANNED; no technical fix,
-native result or resource transfer is claimed. At the retained 573-identity
-basis, there are 36 pending, 475 current-retained and one candidate, with
-every other category unchanged. No issue effect or new census occurs here.
+The [late TTY recurrence and audited outcome](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md#actual-whole-receiving-and-independent-tracking-retirement)
+preserves both #12670 executions in the complete OPEN #11966 register.
+After reviewed #15141, exact whole receiving and current custody/routing audits,
+the separate report token is independently CLOSED/NOT_PLANNED with its original,
+old recurrence and disclosed acknowledgment intact. All 130 technical keys and
+original/unregistered acceptance remain OPEN; this is one tracking reduction,
+not a fix. A complete paired observation remains 573 OPEN because new useful
+#15138 offsets that sole departure. At those actual identities, there are
+36 pending, 475 current-retained and fourteen retained-new studies, with
+every other OPEN category unchanged. No native or resource result is claimed.
 
 The [four-report origin and finite ratchet comparison](journal/2026/11.30-four-report-origins-and-finite-ratchet-correction.md)
 qualifies whole #9868/#9871/#13268/#13269 independently of their bot labels.
