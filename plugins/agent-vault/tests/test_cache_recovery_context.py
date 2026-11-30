@@ -313,7 +313,23 @@ def test_real_default_fifo_stays_inside_helper_budget(
     project.mkdir()
     (project / ".agent-vault.json").write_text('{"enabled":true}', encoding="utf-8")
     native = isolated.parent / "native.fifo"
-    getattr(os, "mkfifo")(native)
+    if selection == "native-default":
+        from agent_procutil import owned_process
+
+        native.write_text(
+            json.dumps({"default_configuration_root": str(project)}), encoding="utf-8"
+        )
+        run = owned_process.run_caller_owned
+
+        def replace_before_real_child() -> None:
+            native.unlink()
+            getattr(os, "mkfifo")(native)
+
+        monkeypatch.setattr(
+            owned_process, "run_caller_owned", _before(run, replace_before_real_child)
+        )
+    else:
+        getattr(os, "mkfifo")(native)
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
     if selection == "native-default":
         monkeypatch.delenv(config.PINNED_CONTEXT_ENV)
@@ -326,6 +342,58 @@ def test_real_default_fifo_stays_inside_helper_budget(
         if selection == "invocation"
         else contextlib.nullcontext()
     ):
-        report = cache_recovery._inspect_bounded(isolated, None, None)
-    assert report["original"]["reason"] == "legacy-read-timeout"
+        with pytest.raises(CacheProtectionError, match="policy.*timed out"):
+            pinned_cache.prepare()
+    assert cache_recovery.selected_cache(isolated) == (isolated, None)
+    assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+
+
+@pytest.mark.parametrize("selection", ["invocation", "resident", "native-default"])
+def test_blocked_policy_never_selects_empty_recovery(
+    pinned_cache: PersistentCache,
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: str,
+) -> None:
+    project = isolated.parent / "selected-project"
+    project.mkdir()
+    (project / ".agent-vault.json").write_text('{"enabled":true}', encoding="utf-8")
+    native = isolated.parent / "native.json"
+    native.write_text(json.dumps({"default_configuration_root": str(project)}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    if selection == "native-default":
+        monkeypatch.delenv(config.PINNED_CONTEXT_ENV)
+    if selection == "resident":
+        monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", str(project))
+        monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", True)
+    entered = isolated.parent / "policy-entered"
+    (isolated.parent / "blocked_policy.py").write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "from agent_vault import config\n"
+        "def blocked(*args, **kwargs):\n"
+        "    Path(__file__).with_name('policy-entered').write_text('entered')\n"
+        "    time.sleep(60)\n"
+        "config.configuration_selection = blocked\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cache_recovery,
+        "_HELPER_BOOTSTRAP",
+        f"import sys;sys.path.insert(0,{str(isolated.parent)!r});"
+        + cache_recovery._HELPER_BOOTSTRAP.replace(
+            "import runpy;", "import blocked_policy;import runpy;"
+        ),
+    )
+    before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+    with (
+        use_configuration_root(str(project), native_default=True)
+        if selection == "invocation"
+        else contextlib.nullcontext()
+    ):
+        with pytest.raises(CacheProtectionError, match="policy.*timed out"):
+            pinned_cache.prepare()
+        assert pinned_cache.get("Example/value", readonly=True) == "fixture"
+    assert entered.exists()
+    assert cache_recovery.selected_cache(isolated) == (isolated, None)
     assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}

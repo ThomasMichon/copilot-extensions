@@ -32,6 +32,7 @@ ADOPTION_SECONDS = 10.0
 MAX_CACHE_BYTES = 16 * 1024 * 1024
 FILES = ("credential-cache.enc", "credential-cache.key")
 COORDINATED = b'{"version":1}'
+_INSPECTION_READY = "agent-vault-cache-inspection-ready-v1\n"
 _HELPER_BOOTSTRAP = (
     "import sys;sys.path.insert(0,sys.argv.pop(1));"
     "import runpy;runpy.run_module('agent_vault.cache_recovery',run_name='__main__',alter_sys=True)"
@@ -261,6 +262,7 @@ def _import_pending(store: JSON, current: Path) -> None:
 
 def _inspect_original(
     base: Path, source: str | None, snapshot: str | None, *, coordinate: bool = False,
+    _policy_ready: Callable[[], None] | None = None,
 ) -> JSON:
     from .cache import PersistentCache
 
@@ -270,6 +272,8 @@ def _inspect_original(
 
     if source is not None and source_key(base) != source:
         raise CacheProtectionError("selected Vault changed during cache recovery")
+    if _policy_ready is not None:
+        _policy_ready()
     _ordinary(base, directory=True)
     windows = _windows()
     if source is not None:
@@ -343,8 +347,18 @@ def _inspect_bounded(
             timeout=ADOPTION_SECONDS, max_stdout_bytes=4096, max_stderr_bytes=4096,
             budget=OwnedExecutionBudget.from_timeout(ADOPTION_SECONDS + 2.0, cleanup_reserve=2.0),
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         # The process owner confirms cleanup before returning this exception.
+        output = exc.stdout
+        ready = (
+            output.replace(b"\r\n", b"\n").startswith(_INSPECTION_READY.encode())
+            if isinstance(output, bytes)
+            else isinstance(output, str) and output.replace("\r\n", "\n").startswith(_INSPECTION_READY)
+        )
+        if not ready:
+            raise CacheProtectionError(
+                "protected cache policy inspection timed out; originals retained"
+            ) from exc
         if coordinate:
             return {"state": "waiting"}
         return {
@@ -354,8 +368,10 @@ def _inspect_bounded(
         }
     if result.returncode:
         raise CacheProtectionError("protected cache adoption helper failed; originals retained")
+    if not result.stdout.startswith(_INSPECTION_READY):
+        raise CacheProtectionError("invalid protected cache adoption response")
     try:
-        report = _json(result.stdout)
+        report = _json(result.stdout[len(_INSPECTION_READY):])
     except (ValueError, UnicodeError) as exc:
         raise CacheProtectionError("invalid protected cache adoption response") from exc
     if coordinate:
@@ -576,6 +592,7 @@ def _main() -> int:
             result = _inspect_original(
                 Path(request["base"]), request["source"], request["snapshot"],
                 coordinate=request["coordinate"],
+                _policy_ready=lambda: print(_INSPECTION_READY, end="", flush=True),
             )
         print(json.dumps(result, sort_keys=True))
         return 0
