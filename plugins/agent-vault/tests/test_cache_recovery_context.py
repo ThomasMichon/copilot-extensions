@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
+import sys
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ParamSpec, TypeVar
 
 import pytest
 
-from agent_vault import cache_recovery, configuration_scope
+from agent_vault import cache_recovery, config, configuration_scope, extensions
 from agent_vault.cache import PersistentCache
 from agent_vault.cache_dpapi import CacheProtectionError
 from agent_vault.invocation import use_configuration_root
@@ -112,3 +115,60 @@ def test_real_inspector_revalidates_native_default_provenance(
     with pytest.raises(CacheProtectionError, match="helper failed"):
         cache_recovery._inspect_bounded(isolated, source, "0" * 32)
     assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+
+
+def test_real_inspector_preserves_unscoped_extension_selection(
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller = isolated.parent
+    (caller / "recovery_provider.py").write_text(
+        "from pathlib import Path\n"
+        "def contribute(root):\n"
+        "    name = 'example' if root is None else 'decoy'\n"
+        "    return {'kpdb': str(Path(__file__).with_name(name + '.kdbx')), 'group': name}\n"
+        "def register(registry):\n"
+        "    registry.register_config_source(contribute)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("KPDB")
+    monkeypatch.delenv("AGENT_CONFIGURATION_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.syspath_prepend(str(caller))
+    monkeypatch.setenv("AGENT_VAULT_EXTENSIONS", "recovery_provider")
+    monkeypatch.setattr(extensions, "_REGISTRY", None)
+    monkeypatch.setattr(
+        cache_recovery,
+        "_HELPER_BOOTSTRAP",
+        f"import sys;sys.path.insert(0,{str(caller)!r});" + cache_recovery._HELPER_BOOTSTRAP,
+    )
+    assert config.configuration_selection(strict=True) == (None, False)
+    assert config.resolve_context(strict=True).group == "example"
+    cache = PersistentCache(isolated)
+    assert cache.put("Example/value", "password", "fixture")
+    before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+    assert cache.prepare() == {"state": "ready"}
+    assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+    assert Path.cwd() == caller
+
+
+def test_helper_refuses_native_default_without_a_selected_root(
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = {
+        "base": str(isolated),
+        "source": None,
+        "snapshot": None,
+        "coordinate": False,
+        "configuration_root": None,
+        "native_default": True,
+    }
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode())),
+    )
+    assert cache_recovery._main() == 1

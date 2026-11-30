@@ -73,6 +73,8 @@ cache-source identity. It revalidates native-default restrictions rather than
 turning a default into an unrestricted explicit root. Caller cwd and relative
 native configuration selectors remain unchanged; recovery never selects a
 different Vault merely because inspection runs in another process.
+When no root was selected, the extension-provider hint remains absent rather
+than becoming cwd. Native-default provenance always requires a selected root.
 
 A malformed, missing or unsafe selected default refuses rather than selecting
 another database; an unrelated default cannot veto an explicit owner.

@@ -328,7 +328,7 @@ def _inspect_bounded(
             input_text=json.dumps({
                 "base": str(base), "source": source, "snapshot": snapshot,
                 "coordinate": coordinate,
-                "configuration_root": root or os.getcwd(),
+                "configuration_root": root,
                 "native_default": native_default,
             }),
             cwd=os.getcwd(),
@@ -540,9 +540,12 @@ def _main() -> int:
             }
             or type(request["coordinate"]) is not bool
             or type(request["native_default"]) is not bool
-            or not isinstance(request["configuration_root"], str)
-            or not Path(request["configuration_root"]).is_absolute()
-            or not Path(request["configuration_root"]).is_dir()
+            or not (
+                request["configuration_root"] is None and not request["native_default"]
+                or isinstance(request["configuration_root"], str)
+                and Path(request["configuration_root"]).is_absolute()
+                and Path(request["configuration_root"]).is_dir()
+            )
             or not isinstance(request["base"], str) or not Path(request["base"]).is_absolute()
             or not (
                 request["source"] is None and request["snapshot"] is None
