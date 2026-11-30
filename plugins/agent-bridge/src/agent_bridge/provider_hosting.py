@@ -199,9 +199,9 @@ async def _refresh_runtime_binding(
     provider = _provider_command(metadata)
     if provider is None:
         return None
-    # External drivers get the same provider allowance as the other driver calls.
+    # Allow the 60-second driver deadline plus provider overhead.
     rc, output, _error = await _run_provider(
-        [*provider, "namespace-resolve", name, "--driver-exec-only"], timeout=90,
+        [*provider, "namespace-resolve", name, "--driver-exec-only"], timeout=70,
     )
     if rc:
         return None

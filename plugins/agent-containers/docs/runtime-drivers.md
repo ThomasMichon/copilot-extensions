@@ -332,8 +332,6 @@ For deterministic `<prefix>-<n>` names, namespace resolution, exec and target-re
 
 For driver members, Bridge sends the Docker-shaped hosting checks through `agent-containers runtime-proxy`. When exactly one configured driver fleet owns the name, the provider advertises `venue.runtime_proxy` version 1. Bridge passes `--fleet`, `--member`, `--expected-runtime`, and the full instance ID. The proxy rechecks ownership, driver registration, and Docker name collisions without listing fleet members. Bridge runs the responding provider with its declared installation and config settings, including unset overrides, and removes `PYTHONPATH` and `PYTHONHOME` as the runtime gate does.
 
-For a stored driver-exec venue without a binding, Bridge resolves the named member again with `namespace-resolve --driver-exec-only`. This mode rejects SSH-backed members and prepared dispatch targets before preparing SSH or entering dispatch. It uses a returned binding only when the target, fleet, driver and instance match the stored venue, without saving it. An older provider that rejects the option, or a failed or unbound response, keeps the bare-ID path; a mismatched or invalid binding, or a resolution timeout, refuses hosting. SSH-backed venues keep their existing hosting path without this refresh.
-
 A stale or ambiguous binding fails without retrying as a bare ID. Older Bridge or Containers versions without binding support retain the inventory-based proxy path; `--fleet` limits that inventory to the selected fleet. Bridge versions without proxy support fail the hosting check rather than skipping it.
 
 Driver-exec members (no `ssh_transport`) publish no `container` block, since
