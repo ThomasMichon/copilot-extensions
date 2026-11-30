@@ -207,9 +207,16 @@ A refused preflight or missing replacement agent leaves the incumbent intact.
 
 > **There is no `send --new`.** It was removed because it silently reused a
 > pre-existing (often stopped, stale) session instead of creating a fresh one.
-> To force a brand-new session, use the payload-local `create` operation below.
+> A stopped conversation is normally the one to resume, not a reason to create
+> another. Use `create` for a new assignment with no incumbent, an explicit
+> successor handoff, or last-resort replacement after supported recovery fails.
 
 ### Create a Fresh Session
+
+Before replacing a retained conversation, follow
+[stop and resume](../../../../agent-worktrees/docs/session-stop-and-resume.md).
+The command's ability to create a session does not authorize replacing an
+existing head or deleting its history.
 
 ```bash
 # Force a brand-new session for an agent (no reuse)
@@ -434,7 +441,9 @@ be discarded (or the cancel signature *persists* across sends). See the
 # unsupported (no request is sent).
 <agent-bridge catalog argv[0]> --json attention <session|worktree> [<session|worktree> ...]
 
-# Stop a session (preserves state for resume)
+# Stop a session activation (preserves the conversation for resume).
+# Verify process exit separately: some hosting paths detach a retained host.
+# This does not conclude the durable session or finalize its worktree.
 <agent-bridge catalog argv[0]> stop <session-id>
 
 # Cooperative stop: queue a wind-down notice (never interrupting a running

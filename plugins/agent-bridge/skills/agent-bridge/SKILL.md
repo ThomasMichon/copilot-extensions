@@ -513,71 +513,32 @@ turn count, and a visual bar.
 
 The REST API equivalent is `GET /api/v1/sessions/{id}/usage`.
 
-### Context-Aware Handoff (Long-Running Sessions)
+### Process stop, resume and context continuity
 
-When managing a remote agent across many turns, the host agent should
-monitor context usage and **proactively cycle the session** before the
-remote agent exhausts its context window. This is the host's
-responsibility -- the remote agent does not manage its own context
-lifecycle.
+Before stopping or recovering a session, read
+[stop and resume](../../../agent-worktrees/docs/session-stop-and-resume.md).
+"End the session" means stop the Copilot process, not delete the Bridge row or
+conclude its durable conversation. Use graceful CLI/ACP exit first; force-stop
+the exact process only when graceful operations fail and authority covers it.
+Verify process exit separately from client disconnection or Bridge status.
 
-**When to bail: ~70% context usage.** This leaves room for the handoff
-prompt itself (which consumes context) and a safety margin before the
-75%/90% warning thresholds fire.
+Resume the same worktree head, or the last-known current conversation for an
+anchor or arbitrary working directory. Retain the native ID and hosting mode.
+Use [exact workspace resume](../../docs/target-inventory.md#exact-workspace-resume)
+when supported; an unknown outcome is not permission to create a replacement.
+Bridge `end` deletes retained Bridge state and is not the ordinary stop path.
 
-**The handoff cycle:**
+For context pressure, first use the session's supported same-owner context
+continuity. Let the remote owner checkpoint its objective, progress, approvals,
+holds and live obligations. Do not prescribe a fixed percentage at which to
+delete or replace its session.
 
-```bash
-# 1. Check usage (do this every 2-3 turns on long-running sessions)
-<agent-bridge catalog argv[0]> session-usage <session-id>
-
-# 2. If context_pct >= 70, request a handoff from the remote agent
-<agent-bridge catalog argv[0]> send <session-id> \
-  "Your context window is filling up. Generate a continuation prompt
-   for a fresh session to resume this work. Include:
-   - Original objective
-   - Progress so far (with file paths)
-   - Remaining work
-   - Key decisions and their rationale
-   - Gotchas or failed approaches
-   Keep it under 250 words. The new session will have full tool access."
-
-# 3. Capture the response -- that IS the handoff payload
-
-# 4. End the old session (its handoff payload is captured). Ending it also
-#    frees a one-session-per-CodeSpace agent so a fresh one can be created.
-<agent-bridge catalog argv[0]> end <session-id>
-
-# 5. Create a fresh session with the handoff as the first prompt. Use
-#    `create` (not `send`) -- `send` would resume the old session instead
-#    of giving the new context window a clean start.
-<agent-bridge catalog argv[0]> create <agent-name> "Resume: <captured handoff payload>"
-```
-
-**Key points:**
-
-- **No hooks or extensions required.** The host checks usage, makes the
-  decision, sends the handoff request, and manages the session roll.
-  The remote agent just answers a prompt.
-- **The remote agent doesn't need to know** about context limits. It
-  receives a normal prompt asking for a summary and responds normally.
-- **Session roll preserves the worktree.** When starting the new session
-  with the same agent name (and optionally the same `worktree_id` via
-  the API), the new session lands in the same checkout with all prior
-  commits available.
-- **70% is the bail point, not 75%.** The 75% `context_warning` and
-  90% `context_critical` SSE events are safety nets. If those fire,
-  the handoff should already be in progress.
-
-**Threshold reference:**
-
-| Context % | Signal | Host action |
-|-----------|--------|-------------|
-| 0-50% | Normal | Continue sending work |
-| 50-70% | Elevated | Monitor more frequently |
-| 70% | **Bail point** | Request handoff, stop sending new work |
-| 75% | `context_warning` SSE | Handoff should be in progress |
-| 90% | `context_critical` SSE | Emergency -- do not send more prompts |
+Use the `context-handoff` skill for an explicit successor transfer or when
+same-owner continuity is unavailable. Preserve the predecessor and continuation
+until the lifecycle owner records the accepted successor and two-way lineage.
+Do not use `end` plus `create` as a handoff shortcut. A new conversation is a
+last resort, not routine context management; conclusion belongs to explicit
+handoff or worktree finalization.
 
 **Assess progress against the assignment:** identify the remaining acceptance
 criterion, latest meaningful result and next expected evidence. A failed

@@ -1,0 +1,13 @@
+{
+  "comment": "Preserve durable sessions across process stops; resume retained conversations and reserve conclusion for finalization or explicit handoff.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

@@ -66,6 +66,13 @@ This system uses **git worktrees** to isolate concurrent Copilot CLI
 sessions. Each session creates or resumes a worktree — a lightweight copy
 of the repo with its own branch, working directory, and index.
 
+For a request to stop, end, restart or recover Copilot, read
+[stop and resume](../../docs/session-stop-and-resume.md) before acting.
+Stop the process and retain the conversation; do not conclude its durable
+session except during finalization or explicit successor handoff. Resume the
+worktree head, or the last-known current session for an anchor or arbitrary
+working directory. Creating a new conversation is a last resort.
+
 ## The Worktree Owns the Objective; Sessions Are Relay Legs
 
 A worktree's active objective can span many Copilot sessions, context windows,

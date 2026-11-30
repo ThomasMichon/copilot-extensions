@@ -71,6 +71,13 @@ republish) is tracked in **#580**.
 
 ## Authority boundary -- read-only first
 
+Before an authorized stop or recovery, read
+[stop and resume](../../../agent-worktrees/docs/session-stop-and-resume.md).
+An ended process remains a resumable conversation. Keep the worktree head, or
+the last-known current session for an anchor or arbitrary working directory.
+Conclude only during finalization or explicit successor handoff; do not clear
+catalog entries to make a restart possible.
+
 ### Expected disconnect -- peek, then resume the same session
 
 A one-off disconnect caused by a network disruption or by the daemon restarting
@@ -113,7 +120,7 @@ use only after explicit authorization; they are not the default next step.
 
 ## Is this the resume-hang? -- the signature
 
-All of these together mean it's the race, **not** a broken CodeSpace or bad plugins:
+Investigate these symptoms without assuming a particular race or cause:
 
 - `send`/`resume` of a **stopped, multi-turn** session goes `[starting]` and
   **does not reach `[idle]` within the normal client/startup window**. Any
@@ -123,20 +130,34 @@ All of these together mean it's the race, **not** a broken CodeSpace or bad plug
 - The **CodeSpace is healthy** -- a direct `agent-codespaces ssh <name>` works <!-- marketplace-isolation: allow provider-management -->
   throughout (the diagnostic SSH path skips plugin injection, which is *why* SSH
   succeeds while the `copilot --acp` launch hangs).
-- A **fresh `create`** on the same target reaches `[idle]` fine; only *resume*
-  hangs. It is intermittent (a generation race).
+- Existing evidence may show that a **fresh `create`** on the same target
+  reaches `[idle]` while resume hangs. Do not create a replacement merely to
+  run this diagnostic control.
 
-If SSH itself fails, or a *fresh create* also hangs, it is **not** this -- treat
-it as a CodeSpace/transport problem (see the `agent-codespaces:codespaces-lifecycle` skill).
+If SSH itself fails, investigate the CodeSpace/transport boundary (see the
+`agent-codespaces:codespaces-lifecycle` skill). An existing failed fresh-create
+attempt is additional launch evidence, not a reason to create another session.
 
-## Operator-authorized remediation -- end + create
+## Operator-authorized remediation -- preserve, stop, resume
 
-Only when the operator explicitly authorizes dropping prior-turn context, a
-wedged/stopped ACP session can be ended and recreated:
+Diagnose the retained session first. If process recovery is authorized, request
+the ACP host's graceful stop/shutdown, verify its outcome, then resume the same
+native conversation. Force-stop the exact Copilot process only after graceful
+operations fail and within the applicable authority. Preserve the catalog,
+transcript, pending messages and unknown effects; a stopped Bridge row does not
+alone prove its retained process exited.
+
+### Last resort -- explicit replacement
+
+Only when the retained conversation cannot be recovered and the operator
+explicitly authorizes dropping prior-turn context may a replacement be created.
+Preserve the continuing objective and unresolved effects, reconcile the
+worktree head and successor through the lifecycle owner, and capture any
+required Bridge history before using the destructive `end` operation:
 
 ```bash
 <agent-bridge catalog argv[0]> end <session>            # tears down the wedged session (bridge-side)
-<agent-bridge catalog argv[0]> create <target> ...      # fresh session-host -> reliably reaches [idle]
+<agent-bridge catalog argv[0]> create <target> ...      # explicit replacement, not a recovery guarantee
 ```
 
 This trades prior-turn context for a new start; it is not a harmless diagnostic.
@@ -156,10 +177,10 @@ lifecycle/health, the recent message tail, a tool-call summary, and usage.
 <agent-bridge catalog argv[0]> peek <session> --json     # machine-ingestible
 ```
 
-A **`risky -- resumed without clean shutdown`** verdict is the resume-stall
-signature (a `session.resume` with no clean `session.shutdown`). Use `peek` to
-classify and report the session. If the operator authorizes remediation, that
-verdict informs the resume-vs-fresh decision.
+A **`risky -- resumed without clean shutdown`** verdict records a
+`session.resume` with no clean `session.shutdown`. It is evidence to diagnose,
+not proof that the conversation is unrecoverable or permission to replace it.
+Use `peek` to classify and report the session before supported recovery.
 
 **What is it doing right now?** `<agent-bridge catalog argv[0]> presence <session|agent> [--json]`
 reads the same transcript and answers `busy` (mid-turn), `awaiting_input` (an
