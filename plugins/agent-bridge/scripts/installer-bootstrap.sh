@@ -17,8 +17,14 @@ _bridge_uv_install_dir() {
 }
 
 _bridge_find_uv() {
-    local candidate version
-    while IFS= read -r candidate; do
+    local candidate version remaining="${PATH}:"
+    local -a candidates=()
+    while [[ "$remaining" == *:* ]]; do
+        [[ "$remaining" == :* ]] || candidates+=("${remaining%%:*}/uv")
+        remaining="${remaining#*:}"
+    done
+    candidates+=("$(_bridge_uv_install_dir)/uv")
+    for candidate in "${candidates[@]}"; do
         [[ "$candidate" == /* && -x "$candidate" ]] || continue
         version="$(invoke_uv_bootstrap_environment "$candidate" --version)" || continue
         if [[ "$version" =~ ^uv[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)($|[[:space:]\(+]) ]] &&
@@ -26,7 +32,7 @@ _bridge_find_uv() {
             printf '%s\n' "$candidate"
             return 0
         fi
-    done < <(type -ap uv; printf '%s/uv\n' "$(_bridge_uv_install_dir)")
+    done
     return 1
 }
 
@@ -78,8 +84,8 @@ _initialize_bridge_bootstrap() {
         fi
     )" || return
     [[ "$selection" == *$'\n'* ]] || return 1
-    BRIDGE_INSTALLER_UV="${selection%%$'\n'*}"
-    BRIDGE_BOOTSTRAP_PYTHON="${selection#*$'\n'}"
+    BRIDGE_INSTALLER_UV="${selection%$'\n'*}"
+    BRIDGE_BOOTSTRAP_PYTHON="${selection##*$'\n'}"
     [[ "$BRIDGE_INSTALLER_UV" == /* && "$BRIDGE_INSTALLER_UV" != *$'\r'* && -x "$BRIDGE_INSTALLER_UV" &&
         "$BRIDGE_BOOTSTRAP_PYTHON" == /* && "$BRIDGE_BOOTSTRAP_PYTHON" != *$'\n'* &&
         "$BRIDGE_BOOTSTRAP_PYTHON" != *$'\r'* && -x "$BRIDGE_BOOTSTRAP_PYTHON" ]] || return 1

@@ -369,22 +369,27 @@ def test_bridge_source_status_reuses_bootstrap(
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
 @pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
 @pytest.mark.parametrize("action", ("stamp", "status"))
+@pytest.mark.parametrize("root_name", ("custom bridge root", "custom\nbridge root", "custom bridge root\n"))
+@pytest.mark.parametrize("uv_location", ("cache", "path"))
 def test_bridge_cached_uv_follows_explicit_root(
-    seed: Seed, shell: str, materialized: bool, action: str,
+    seed: Seed, shell: str, materialized: bool, action: str, root_name: str, uv_location: str,
     record_property: Callable[[str, object], None],
 ) -> None:
-    root = seed.root.with_name("custom bridge root")
+    root = seed.root.with_name(root_name)
     seed.root.rename(root)
     cached = root / "tool" / seed.uv.name
     cached.parent.mkdir()
     seed.uv.rename(cached)
     environment = {key: value for key, value in seed.env.items() if key != "INSTALL_DIR"}
+    if uv_location == "path":
+        environment["PATH"] = str(cached.parent) + os.pathsep + environment["PATH"]
     test_codespaces_installer_seed(
         replace(seed, root=root, uv=cached, env=environment), shell, materialized,
         "source-" + action, record_property,
     )
     record_property("bridge_cached_uv_root", json.dumps({
         "shell": shell, "materialized": materialized, "action": action,
+        "root_name": root_name, "uv_location": uv_location,
         "network": "disabled", "acquisitions": 0, "ambient_calls": 0,
     }))
 

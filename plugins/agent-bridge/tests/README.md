@@ -13,13 +13,14 @@ tools/run-tests payload-invocation --test-file tests/test_bridge_installer_paths
 
 Select `powershell` or `pwsh` on native Windows. The path-gated workflow keeps
 these controls in their own eight-minute job packet, without adding them to
-the retained command-readiness budget. It requires all **24 helper controls
+the retained command-readiness budget. It requires all **44 helper controls
 per POSIX host**, **26 per Windows host**, and **17 POSIX path controls** without
 skips. Windows additionally proves both real checkout-stamp layouts after
 making their fixture sources unavailable, and both closed-wheel/native-driver
 bindings with UV absent and no replacement selection.
-The Bash cases additionally retain cached UV at a non-default root, absent
-from PATH, across both source-qualified stamp/status entries and layouts.
+The Bash cases additionally retain UV at a non-default root, both cached and
+on PATH, across source-qualified stamp/status entries and layouts. Embedded
+and trailing newlines retain candidate and selected-executable boundaries.
 
 The fixture uses actual offline UV and prepared CPython 3.11.18, poisoned
 ambient selectors and the canonical raw/materialized support. It measures
