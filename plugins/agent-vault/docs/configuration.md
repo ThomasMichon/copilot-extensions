@@ -77,6 +77,8 @@ When no root was selected, the extension-provider hint remains absent rather
 than becoming cwd. Native-default provenance always requires a selected root.
 Pinned calls without an invocation or resident root do not consult unrelated
 native defaults during recovery. Explicit roots retain directory validation.
+When native-default provenance is present, the child revalidates that policy
+even for pinned or source-less inspection.
 
 A malformed, missing or unsafe selected default refuses rather than selecting
 another database; an unrelated default cannot veto an explicit owner.

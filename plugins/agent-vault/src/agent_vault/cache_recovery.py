@@ -567,6 +567,8 @@ def _main() -> int:
         with use_configuration_root(
             request["configuration_root"], native_default=request["native_default"],
         ):
+            if request["native_default"]:
+                config.configuration_selection(strict=True)
             result = _inspect_original(
                 Path(request["base"]), request["source"], request["snapshot"],
                 coordinate=request["coordinate"],

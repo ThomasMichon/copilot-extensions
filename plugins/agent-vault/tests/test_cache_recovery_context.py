@@ -84,9 +84,13 @@ def test_real_inspector_retains_selected_root_and_relative_native_file(
     assert not (project / "native.json").exists()
 
 
+@pytest.mark.parametrize("inspection", ["selected", "source-less", "pinned"])
+@pytest.mark.parametrize("replacement", ["protected-field", "removed"])
 def test_real_inspector_revalidates_native_default_provenance(
     isolated: Path,
     monkeypatch: pytest.MonkeyPatch,
+    inspection: str,
+    replacement: str,
 ) -> None:
     from agent_procutil import owned_process
 
@@ -95,25 +99,53 @@ def test_real_inspector_revalidates_native_default_provenance(
     native = json.loads((caller / "native.json").read_text(encoding="utf-8"))
     native["default_configuration_root"] = str(project)
     (caller / "native.json").write_text(json.dumps(native), encoding="utf-8")
-    cache = PersistentCache(isolated)
-    assert cache.put("Example/value", "password", "fixture")
-    before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
-    source = cache_recovery.source_key(isolated)
-    parent, compartment, _marker = cache_recovery._paths(isolated, source)
-    windows = cache_recovery._windows()
-    cache_recovery._private_directory(parent, windows)
-    cache_recovery._private_directory(compartment, windows)
-    run = owned_process.run_caller_owned
+    if inspection == "pinned":
+        monkeypatch.setenv(
+            config.PINNED_CONTEXT_ENV,
+            json.dumps(
+                {
+                    "version": 1,
+                    "kpdb": str(isolated.parent / "selected.kdbx"),
+                    "group": "Selected",
+                    "vault_name": "selected",
+                    "port": 19999,
+                }
+            ),
+        )
+    with (
+        use_configuration_root(str(project), native_default=True)
+        if inspection == "pinned"
+        else contextlib.nullcontext()
+    ):
+        cache = PersistentCache(isolated)
+        assert cache.put("Example/value", "password", "fixture")
+        before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+        source = cache_recovery.source_key(isolated)
+        parent, compartment, _marker = cache_recovery._paths(isolated, source)
+        windows = cache_recovery._windows()
+        cache_recovery._private_directory(parent, windows)
+        cache_recovery._private_directory(compartment, windows)
+        run = owned_process.run_caller_owned
 
-    def replace_before_real_child() -> None:
-        # Equal port keeps source identity unchanged, but is forbidden in a default.
-        document = json.loads((project / ".agent-vault.json").read_text(encoding="utf-8"))
-        document["port"] = 19999
-        (project / ".agent-vault.json").write_text(json.dumps(document), encoding="utf-8")
+        def replace_before_real_child() -> None:
+            path = project / ".agent-vault.json"
+            if replacement == "removed":
+                path.unlink()
+            else:
+                # Equal port keeps source identity unchanged, but is forbidden in a default.
+                document = json.loads(path.read_text(encoding="utf-8"))
+                document["port"] = 19999
+                path.write_text(json.dumps(document), encoding="utf-8")
 
-    monkeypatch.setattr(owned_process, "run_caller_owned", _before(run, replace_before_real_child))
-    with pytest.raises(CacheProtectionError, match="helper failed"):
-        cache_recovery._inspect_bounded(isolated, source, "0" * 32)
+        monkeypatch.setattr(
+            owned_process, "run_caller_owned", _before(run, replace_before_real_child)
+        )
+        with pytest.raises(CacheProtectionError, match="helper failed"):
+            cache_recovery._inspect_bounded(
+                isolated,
+                None if inspection == "source-less" else source,
+                None if inspection == "source-less" else "0" * 32,
+            )
     assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
 
 
