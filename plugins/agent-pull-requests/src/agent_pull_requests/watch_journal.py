@@ -263,6 +263,7 @@ def _validate_document(
         or any(char not in "0123456789abcdef" for char in authorization)
     ):
         raise ValueError("watch owner transaction authorization is invalid")
+    target: WatchRuntime | StandaloneWatchTarget
     predecessor = None
     terminal_app = isinstance(installation, StandaloneInstallation) and document["phase"] in {"complete", "rolled-back"}
     if terminal_app and document["phase"] == "rolled-back":
