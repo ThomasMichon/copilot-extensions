@@ -522,7 +522,10 @@
     [15034, "inflow", "automation", null, false, null, "completed-incident", "separately-audited-exact-generation-merge-recovered-not-permanent-timeout-repair-other-input-or-rollout"],
     [15054, "inflow", "automation", null, false, null, "retained-current", "original-publication-failure-unresolved-later-success-publishes-different-dev-source"],
     [15056, "inflow", "automation", null, false, null, "retained-current", "recorded-sigstore-verifier-initialization-failure-no-exact-source-recovery-proved"],
-    [15091, "inflow", "member", null, false, null, "retained-new", "proposal-first-negotiated-hosted-selectors-optional-metadata-and-no-unfiltered-fallback"]
+    [15091, "inflow", "member", null, false, null, "retained-new", "proposal-first-negotiated-hosted-selectors-optional-metadata-and-no-unfiltered-fallback"],
+    [15112, "inflow", "automation", null, false, null, "retained-new", "controlled-exact-installed-tty-case-proposed-receiving-not-technical-completion"],
+    [15122, "inflow", "member", null, false, null, "retained-new", "bootstrap-deadline-and-persistent-appdomain-cleanup-fence-two-distinct-clauses"],
+    [15124, "inflow", "member", null, false, null, "retained-new", "claimed-managed-bootstrap-native-profile-prerequisites-and-bounded-phase-attribution"]
   ],
   "nodes": [
     [54, "original", "member", 7, true, "semantic-snapshot", "retained-current", "native-preference-and-Bridge-policy-acceptance"],
@@ -3473,6 +3476,48 @@
     "all_prior_frames_and_counting_fields_preserved": true,
     "new_paired_counting_observation_or_reduction_credit": false,
     "issue_effects_or_final_completion_units": 0,
+    "new_product_native_execution_archive_read_or_resource_transfer": false,
+    "all_source_copy_and_resource_holds_preserved": true
+  },
+  "later_three_arrivals_and_exact_tty_receiving_proposal": {
+    "narrative": "../journal/2026/11.30-three-arrivals-and-one-tty-receiving.md",
+    "counting_observed_local": "2026-11-30T12:08:38.298597-08:00",
+    "whole_open": 575,
+    "original_cohort_open": 270,
+    "inflow_open": 305,
+    "current_member_creators_metadata_only": 483,
+    "other_creators_metadata_only": 92,
+    "complete_equal_issue_only_passes": 2,
+    "pages_per_complete_pass": [6, 6],
+    "complete_equal_roster_members": 15,
+    "arrivals": [15112, 15122, 15124],
+    "actual_departures": [],
+    "new_whole_originals_qualified_and_read": [15112, 15122, 15124],
+    "new_discussion_reads": 0,
+    "11966_current_body_all10_human_comments_and_known_later_report_reused": true,
+    "15112_and11966_later_report_actual_repository_watchdog_intervals_qualified": true,
+    "15112_complete_additive_receiving": "PROPOSED_NOT_YET_PUBLISHED_TO_11966",
+    "15112_technical_case_remains_open_and_cause_unproved": true,
+    "15122_and15124_remain_distinct_unfinished_requests": true,
+    "129_registered_cases_plus_original_unregistered_acceptance_preserved_by_proposal": true,
+    "current_open_numbers_basis": {
+      "previous_actual_numbers": "later_hosted_query_inflow_and_assignment_refinement.current_open_numbers_basis",
+      "add_actual_paired_arrivals": [15112, 15122, 15124],
+      "remove_actual_departures": []
+    },
+    "outcomes_at_observed_actual575_identities": {
+      "pending": 41,
+      "retained-current": 472,
+      "retained-prior": 36,
+      "retained-new": 14,
+      "spent-open": 6,
+      "excluded": 5,
+      "coordination": 1
+    },
+    "all_prior_nodes_and_historical_fields_preserved": true,
+    "all_prior_frames_and_counting_fields_preserved": true,
+    "issue_effects_or_final_completion_units": 0,
+    "new_reduction_or_closure_credit": 0,
     "new_product_native_execution_archive_read_or_resource_transfer": false,
     "all_source_copy_and_resource_holds_preserved": true
   }
