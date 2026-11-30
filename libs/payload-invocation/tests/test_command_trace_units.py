@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import io
 import json
 from pathlib import Path
 from types import ModuleType
@@ -120,3 +121,60 @@ def test_filtered_trace_discovery_bounds_mixed_history_without_maintenance(
     assert evidence["missing_completion"] == "unknown"
     assert trace_owner.recent_errors(tmp_path)["records"] == [events[-1]]
     assert trace_owner.recent_traces(tmp_path, command="absent-command")["records"] == []
+
+
+def test_nonblocking_trace_custody_has_no_retry_under_contention(
+    trace_owner: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    attempts: list[str] = []
+
+    class Contended:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def acquire(self) -> None:
+            attempts.append("acquire")
+            raise trace_owner.OperationLockedError("synthetic contention")
+
+    monkeypatch.setattr(trace_owner, "OperationLock", Contended)
+    monkeypatch.setattr(trace_owner.permissions, "check", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        trace_owner.time, "sleep", lambda *_a: pytest.fail("nonblocking writer slept"),
+    )
+    owner = trace_owner.CommandErrorRecorder(
+        "fixture-command", "fixture-source", directory=tmp_path, lock_wait_seconds=0,
+    )
+    with pytest.raises(trace_owner.OperationLockedError):
+        with owner._writer()._custody(create_parent=False):
+            pytest.fail("contended writer entered storage")
+    assert attempts == ["acquire"]
+
+
+def test_warning_sink_covers_recorder_and_storage_failures(
+    trace_owner: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    diagnostics = io.StringIO()
+    owner = trace_owner.CommandErrorRecorder(
+        "fixture-command", "fixture-source", directory=tmp_path,
+        diagnostic_stream=diagnostics,
+    )
+    assert not owner.record_trace(
+        "stage", "invalid-outcome", "Safe detail", phase="application", exit_code=0,
+    )
+    owner._writer()._degraded(OSError("private-error-canary"))
+    assert "command evidence unavailable" in diagnostics.getvalue()
+    assert "diagnostics degraded" in diagnostics.getvalue()
+    assert "private-error-canary" not in diagnostics.getvalue()
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("wait", [-1, 2.1, float("nan"), float("inf"), True, "private-wait"])
+def test_invalid_lock_wait_never_initializes_storage(
+    trace_owner: ModuleType, tmp_path: Path, wait: object,
+) -> None:
+    directory = tmp_path / "evidence"
+    with pytest.raises(ValueError):
+        trace_owner.CommandErrorRecorder(
+            "fixture-command", "fixture-source", directory=directory, lock_wait_seconds=wait,
+        )
+    assert not directory.exists()

@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from .append import (
     STRICT_RECORD_BYTES, append_bytes, append_bytes_strict, strict_write_capability,
@@ -104,6 +104,7 @@ class DiagnosticLog(logging.Handler):
         discovery_hint: str | None = None,
         file_mode: int = 0o666,
         file_opener: Callable[[Path, int, int], int] | None = None,
+        diagnostic_stream: TextIO | None = None,
     ) -> None:
         super().__init__()
         if not re.fullmatch(r"[a-z][a-z0-9_-]*", component):
@@ -118,6 +119,7 @@ class DiagnosticLog(logging.Handler):
         self.max_bytes = max_bytes
         self.file_mode = file_mode
         self.file_opener = file_opener
+        self.diagnostic_stream = diagnostic_stream
         self.last_error: str | None = None
         self._warned = False
         self._last_maintenance: datetime | None = None
@@ -150,7 +152,9 @@ class DiagnosticLog(logging.Handler):
                 print(
                     f"{self.service}: {self.component} diagnostics degraded "
                     f"({self.last_error}); {self.discovery_hint}",
-                    file=sys.stderr,
+                    file=(
+                        sys.stderr if self.diagnostic_stream is None else self.diagnostic_stream
+                    ),
                 )
             except Exception:
                 pass

@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TextIO, cast
 
 from agent_procutil import python_cache_permissions as permissions
 from agent_procutil._daemon_instance_owner import open_private
@@ -66,10 +66,10 @@ def _prepare(directory: Path) -> None:
 
 
 @contextmanager
-def _custody(path: Path) -> Iterator[None]:
+def _custody(path: Path, *, wait_seconds: float = 2.0) -> Iterator[None]:
     permissions.check(path.parent, private=True)
     lock = OperationLock(path)
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + wait_seconds
     while True:
         try:
             lock.acquire()
@@ -102,11 +102,19 @@ class CommandErrorRecorder:
     def __init__(
         self, command: str, source: str, *, directory: Path | None = None,
         correlation_id: str | None = None,
+        lock_wait_seconds: float = 2.0, diagnostic_stream: TextIO | None = None,
     ) -> None:
+        if (
+            type(lock_wait_seconds) not in (int, float)
+            or not math.isfinite(lock_wait_seconds) or not 0 <= lock_wait_seconds <= 2.0
+        ):
+            raise ValueError("command evidence lock wait must be within its two-second bound")
         self.command = _identifier(command)
         self.source = _identifier(source)
         self.directory = (directory if directory is not None else default_directory()).absolute()
         self.correlation_id = _identifier(correlation_id or uuid.uuid4().hex)
+        self.lock_wait_seconds = float(lock_wait_seconds)
+        self.diagnostic_stream = diagnostic_stream
         parent = current_recorder()
         self.parent_id = parent.correlation_id if parent else None
         self.last_error: str | None = None
@@ -123,7 +131,9 @@ class CommandErrorRecorder:
                 print(
                     f"{self.command}: command evidence unavailable ({self.last_error}); "
                     "inspect command-error discovery",
-                    file=sys.stderr,
+                    file=(
+                        sys.stderr if self.diagnostic_stream is None else self.diagnostic_stream
+                    ),
                 )
             except Exception:
                 pass
@@ -131,10 +141,12 @@ class CommandErrorRecorder:
     def _writer(self) -> DiagnosticLog:
         if self._store is None:
             self._store = DiagnosticLog(
-                "command-errors", self.directory, service=self.command, custody=_custody,
+                "command-errors", self.directory, service=self.command,
+                custody=lambda path: _custody(path, wait_seconds=self.lock_wait_seconds),
                 initial_maintenance=False, create_parent=False, file_mode=0o600,
                 file_opener=open_private,
                 discovery_hint="inspect command-error discovery",
+                diagnostic_stream=self.diagnostic_stream,
             )
         return self._store
 
@@ -288,7 +300,9 @@ class CommandErrorRecorder:
 
             if not force and not due():
                 return
-            with _custody(self.directory / ".command-errors.lock"):
+            with _custody(
+                self.directory / ".command-errors.lock", wait_seconds=self.lock_wait_seconds,
+            ):
                 if not force and not due():
                     return
                 if marker.exists():
