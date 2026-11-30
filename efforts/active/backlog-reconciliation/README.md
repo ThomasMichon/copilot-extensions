@@ -524,13 +524,14 @@ the non-public approval conversation.
 
 The [four-report origin and finite ratchet comparison](journal/2026/11.30-four-report-origins-and-finite-ratchet-correction.md)
 qualifies whole #9868/#9871/#13268/#13269 independently of their bot labels.
-Three distinct verifier/native outcomes remain OPEN. Exact merged #13272
-and current finite source correspondence support only a conditional source-test
-completion for #13269 after reviewed intent and its separate final unit;
-no release, workflow recovery, native or custody completion is claimed.
-At the retained 574-identity basis, the partition becomes 37 pending,
-475 current-retained and one candidate, with every other category unchanged.
-This is not a new whole-queue census or an issue effect.
+Three distinct verifier/native outcomes remain OPEN. After reviewed #15132
+and its separate final unit, #13269 is independently CLOSED/COMPLETED with
+#13272 linked and its whole original, acknowledgment and custody preserved.
+Only the finite source-test defect is complete; no release, original-run
+recovery, native or resource completion is claimed. The complete paired
+post-completion observation is 573 OPEN, with no arrivals and only that
+departure: 37 pending and 475 current-retained studies, with every other
+OPEN category unchanged. Historical proposal/counting frames remain intact.
 
 The [three-arrival comparison and audited outcome](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md#actual-independent-not_planned-disposition)
 preserve qualified whole #15122/#15124 as distinct useful native/bootstrap
