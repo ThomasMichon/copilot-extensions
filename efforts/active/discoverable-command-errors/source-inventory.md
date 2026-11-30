@@ -61,6 +61,13 @@ without one of these reports retain separate adoption/qualification work.
 
 ## Existing implementation seams
 
+The Windows same-interpreter archive entry can reuse its qualified automatic
+report writer for application start, observed return and unknown outcomes,
+including successful commands. This adds no actor and does not qualify every
+producer that could package the archive. Reader capability, actual entry use
+and containing release remain separate. The unqualified POSIX automatic worker
+must remain disabled; its explicit/error entry paths are not rewritten.
+
 The Bash launcher's existing `update_telemetry.shell` formatter now opts into
 retained fixed setup scopes when the selected SDK supports `record_trace`
 and its nonblocking-lock/log-owned-warning options.

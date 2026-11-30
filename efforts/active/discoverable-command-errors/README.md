@@ -197,8 +197,11 @@ formatter's setup phase, not full launch/resume, PowerShell native coverage or
 installed proof. Its containing release remains a separate gate.
 Admitted PowerShell launch/setup observations landed in #15113 through the
 existing native writer, with selected-runtime support metadata and qualified
-producer/mixed-version controls. Complete native handoff/mux terminal coverage,
-containing release, full launch/resume coverage and installed proof remain open.
+producer/mixed-version controls. Admitted mux/direct handoff and terminal
+observations landed in
+#15116. These are metadata-only producer scopes; full cause diagnostics,
+composed launch/resume qualification, containing release and installed proof
+remain open.
 POSIX automatic activation is
 an explicitly open slice: its native fork/signal/cancellation prototype remains
 owned by this effort, not abandoned or treated as deployed. The standalone Node error-path
@@ -216,6 +219,7 @@ Neither universal error coverage nor installation or live adoption is claimed.
 
 ## Journal
 
+- [2026-11-30 - Same-interpreter application-entry trace adoption](journal/2026/11.30%20application-entry-traces.md)
 - [2026-11-29 - All-command trace refinement and source reconciliation](journal/2026/11.29%20all-command-traces.md)
 - [2026-11-24 - Native publication and standalone error-boundary review](journal/2026/11.24%20native-publication.md)
 - [2026-11-24 - Provider delivery, release and caller adoption](journal/2026/11.24%20provider-delivery.md)

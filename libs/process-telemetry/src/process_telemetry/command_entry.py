@@ -5,6 +5,7 @@ import atexit
 import contextvars
 import json
 import os
+import re
 import runpy
 import sys
 import threading
@@ -63,12 +64,28 @@ from .command_errors import (  # noqa: E402
 class _ReportOwner:
     def __init__(self, recorder: CommandErrorRecorder) -> None:
         self.recorder = recorder
+        self.trace_recorder: CommandErrorRecorder | None = None
         self.pid = os.getpid()
         self.writer = BufferedSink(self._write).start()
 
     def _write(self, event: dict[str, Any]) -> None:
         token = _REPORTING.set(os.getpid())
         try:
+            if "trace_event" in event:
+                if self.trace_recorder is None:
+                    self.trace_recorder = CommandErrorRecorder(
+                        event["command"], event["source"], directory=Path(event["directory"]),
+                        correlation_id=event["correlation_id"],
+                    )
+                    self.trace_recorder.parent_id = event["parent_id"]
+                if not self.trace_recorder.record_trace(
+                    event["trace_event"], event["code"], event["message"],
+                    phase=event["phase"], exit_code=event["exit_code"],
+                    elapsed_ms=event["elapsed_ms"], links=event["links"],
+                    observed_at=event["observed_at"], completeness=event["completeness"],
+                ):
+                    raise OSError("Application entry trace was not persisted")
+                return
             recorder = CommandErrorRecorder(
                 event["command"], event["source"], directory=Path(event["directory"]),
                 correlation_id=event["correlation_id"],
@@ -233,10 +250,7 @@ def _run(action: Callable[[], object], recorder: CommandErrorRecorder | None) ->
         try:
             action()
         except SystemExit as error:
-            code = (
-                int.__int__(error.code) if isinstance(error.code, int)
-                else 0 if error.code is None else 1
-            )
+            code = _system_exit_code(error.code)
             if code and recorder is not None:
                 recorder.record(
                     "nonzero-exit", "Application reported a nonzero result",
@@ -259,6 +273,65 @@ def _run(action: Callable[[], object], recorder: CommandErrorRecorder | None) ->
             raise
 
 
+def _system_exit_code(code: object) -> int:
+    return int.__int__(code) if isinstance(code, int) else 0 if code is None else 1
+
+
+def _trace_entry(action: Callable[[], object], recorder: CommandErrorRecorder | None) -> None:
+    """Offer entry observations to the already-qualified report writer."""
+    owner = _REPORT_OWNER
+    if recorder is None or owner is None or owner.pid != os.getpid() or owner.recorder is not recorder:
+        action()
+        return
+    started = time.monotonic()
+    identity = {
+        "command": recorder.command, "source": recorder.source,
+        "correlation_id": recorder.correlation_id, "parent_id": recorder.parent_id,
+        "directory": str(recorder.directory),
+    }
+    links: dict[str, str] = {}
+    launch_id = os.environ.get("WORKTREE_LAUNCH_ID", "")
+    if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", launch_id):
+        links["launch_id"] = launch_id
+
+    def observe(event: str, code: str, result: int | None = None) -> None:
+        global _REPORT_LOSS_PID
+        try:
+            message = {
+                "application-start": "Same-interpreter application dispatch started",
+                "application-returned": "Application entry returned; native exit and shutdown are separate",
+                "application-system-exit": "Application entry raised SystemExit; native exit and shutdown are separate",
+                "application-interrupted": "Application entry was interrupted; final native result is unknown",
+                "application-exception": "Application entry raised an uncaught exception; final native result is unknown",
+            }[code]
+            admission = owner.writer.offer({
+                **identity, "trace_event": event, "code": code, "message": message,
+                "phase": "entry" if event == "start" else "completion",
+                "exit_code": result, "elapsed_ms": (time.monotonic() - started) * 1000,
+                "links": links, "observed_at": time.time(),
+                "completeness": "incomplete" if event == "unknown" else "metadata-only",
+            })
+            if admission != "accepted":
+                _REPORT_LOSS_PID = os.getpid()
+        except Exception:
+            _REPORT_LOSS_PID = os.getpid()
+
+    observe("start", "application-start")
+    try:
+        action()
+    except SystemExit as error:
+        observe("finish", "application-system-exit", _system_exit_code(error.code))
+        raise
+    except KeyboardInterrupt:
+        observe("unknown", "application-interrupted")
+        raise
+    except BaseException:
+        observe("unknown", "application-exception")
+        raise
+    else:
+        observe("finish", "application-returned", 0)
+
+
 def main() -> None:
     """Dispatch only the packaged entry protocol; application argv stays intact."""
     if sys.argv[1:2] in (["recent"], ["traces"]):
@@ -275,6 +348,10 @@ def main() -> None:
         discovery = recent_traces(**vars(args)) if tracing else recent_errors(limit=args.limit)
         discovery["automatic_reports"] = {
             "supported": _AUTOMATIC_REPORTS_SUPPORTED, "scope": "reader-platform",
+        }
+        discovery["automatic_traces"] = {
+            "supported": _AUTOMATIC_REPORTS_SUPPORTED, "scope": "reader-platform",
+            "coverage": "same-interpreter-application-entry",
         }
         print(json.dumps(discovery, ensure_ascii=True))
         return
@@ -321,7 +398,7 @@ def main() -> None:
                 _report("report-adapter-unavailable", "Automatic stdlib error reports are unavailable", phase="entry")
             else:
                 _warn_report_owner()
-    if mode == "run":
-        run_module(target, recorder)
-    else:
-        run_script(target, recorder)
+    _trace_entry(
+        lambda: run_module(target, recorder) if mode == "run" else run_script(target, recorder),
+        recorder,
+    )
