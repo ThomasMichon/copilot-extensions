@@ -34,6 +34,28 @@ def _read_evidence(
     return cast(dict[str, Any], json.loads(result.stdout))
 
 
+def _evidence_failure(
+    python: Path, payload: Path, environment: dict[str, str],
+    evidence: dict[str, Any], stderr: str,
+) -> str:
+    code = (
+        "import sys;sys.path.insert(0,sys.argv[1]);"
+        "from process_telemetry.command_errors import _prepare,default_directory;"
+        "print('fixture evidence preparation',flush=True);"
+        "_prepare(default_directory());print('fixture evidence preparation passed')"
+    )
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-B", "-c", code, str(payload / "scripts/command-errors.pyz")],
+            env=environment, capture_output=True, text=True, encoding="utf-8",
+            timeout=5, creationflags=HEADLESS,
+        )
+        diagnostic = result.stdout + result.stderr
+    except subprocess.TimeoutExpired:
+        diagnostic = "fixture evidence preparation diagnostic timed out"
+    return json.dumps(evidence) + "\n" + stderr + "\n" + diagnostic
+
+
 @pytest.mark.parametrize("host", ["bash", "pwsh", "powershell"])
 @pytest.mark.parametrize("scenario", [
     "module", "lkg", "newest", "namespaced", "installer-readiness", "invocation-contract",
@@ -288,7 +310,7 @@ def test_ready_command_admits_exact_prepared_application(
                 assert any(
                     record["source"] == "agent-worktrees-runtime-gate" and record["exit_code"] == 126
                     for record in evidence["records"]
-                ), evidence
+                ), _evidence_failure(python, reader_payload, env, evidence, result.stderr)
             else:
                 assert "command evidence unavailable" in result.stderr
             continue
@@ -310,7 +332,7 @@ def test_ready_command_admits_exact_prepared_application(
                 assert any(
                     record["source"] == "agent-worktrees-runtime" and record["code"] == "nonzero-exit"
                     and record["exit_code"] == 37 for record in evidence["records"]
-                ), evidence
+                ), _evidence_failure(python, reader_payload, env, evidence, result.stderr)
             assert all(
                 private not in json.dumps(evidence["records"])
                 for private in ("foreground input", "space value", "application stderr")

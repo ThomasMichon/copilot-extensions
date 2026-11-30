@@ -259,7 +259,7 @@ def test_ready_command_admits_exact_prepared_application(
                 os.name == "nt" or kind == "recent" and env["APPLICATION_RESULT"] != "0"
             )
             if retained:
-                assert records
+                assert records, {"discovery": json.loads(fresh.stdout), "stderr": result.stderr}
                 assert all(row["command"] == "agent-containers" for row in records)
                 if kind == "traces":
                     assert {row["code"] for row in records} == {"application-start", "application-system-exit"}

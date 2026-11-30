@@ -81,7 +81,11 @@ def test_native_refusal_has_private_fresh_reader_evidence(
     discovery = json.loads(reader.stdout)
     assert not discovery["unavailable"], reader.stdout
     records = discovery["records"]
-    if assets == "unavailable":
+    native_supported = (
+        host == "bash" and sys.platform == "linux"
+        or host != "bash" and os.name == "nt"
+    )
+    if assets == "unavailable" or not native_supported:
         assert not records and "evidence unavailable" in result.stderr
     else:
         assert len(records) == 1, reader.stdout + result.stderr

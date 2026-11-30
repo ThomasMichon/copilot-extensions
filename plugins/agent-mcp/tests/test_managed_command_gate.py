@@ -284,18 +284,25 @@ def test_ready_command_admits_exact_prepared_application(
             assert "private-evidence-canary" not in readback.stdout
             assert "foreground input" not in readback.stdout and 'quote\\"value' not in readback.stdout
             records = cast(list[dict[str, object]], json.loads(readback.stdout)["records"])
+            diagnostic = result.stdout + result.stderr + readback.stdout + readback.stderr
+            native_supported = (
+                host == "bash" and sys.platform == "linux"
+                or host != "bash" and os.name == "nt"
+            )
             if evidence_case == "unsupported-emitter":
                 assert json.loads(readback.stdout)["automatic_reports"]["supported"] is False
-            if evidence_case == "missing-native":
-                assert not records and "evidence unavailable" in result.stderr
+            if evidence_case == "missing-native" or refused and not native_supported:
+                assert not records and "evidence unavailable" in result.stderr, diagnostic
             elif evidence_case == "success":
-                assert not records
+                assert not records, diagnostic
             else:
                 code = "python-unavailable" if refused else (
                     "error-log-record" if evidence_case == "report" else
                     "uncaught-exception" if evidence_case == "exception" else "nonzero-exit"
                 )
-                assert any(row["code"] == code and row["command"] == "agent-mcp" for row in records)
+                assert any(
+                    row["code"] == code and row["command"] == "agent-mcp" for row in records
+                ), diagnostic
             if os.name == "nt" and not refused:
                 traceback = subprocess.run(
                     [str(bootstrap), "-I", "-B", str(archive), "traces", "--command", "agent-mcp"],
@@ -304,10 +311,11 @@ def test_ready_command_admits_exact_prepared_application(
                 assert traceback.returncode == 0, traceback.stderr
                 assert "private-evidence-canary" not in traceback.stdout
                 traces = cast(list[dict[str, object]], json.loads(traceback.stdout)["records"])
-                assert any(row["code"] == "application-start" for row in traces)
+                trace_diagnostic = diagnostic + traceback.stdout + traceback.stderr
+                assert any(row["code"] == "application-start" for row in traces), trace_diagnostic
                 assert any(row["code"] in {
                     "application-returned", "application-system-exit", "application-exception",
-                } for row in traces)
+                } for row in traces), trace_diagnostic
         if refused:
             assert result.returncode == 126 and not result.stdout, result.stdout + result.stderr
             assert not proof.exists()
@@ -355,10 +363,10 @@ def test_windows_command_evidence_controls(
 
 
 @pytest.mark.parametrize("plugin", ["agent-mcp", "agent-vault", "agent-index"])
-def test_native_early_refusal_has_fresh_reader_evidence(tmp_path: Path, plugin: str) -> None:
-    if os.name != "nt" and sys.platform != "linux":
-        pytest.skip("Native evidence is qualified on Windows and Linux")
-    host = "powershell" if os.name == "nt" else "bash"
+def test_native_early_refusal_has_fresh_reader_evidence(
+    tmp_path: Path, plugin: str, host: str | None = None,
+) -> None:
+    host = host or ("powershell" if os.name == "nt" else "bash")
     shell = shutil.which(host)
     if not shell:
         pytest.skip(f"{host} unavailable")
@@ -367,7 +375,7 @@ def test_native_early_refusal_has_fresh_reader_evidence(tmp_path: Path, plugin: 
     scripts.mkdir(parents=True)
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    suffix = "ps1" if os.name == "nt" else "sh"
+    suffix = "sh" if host == "bash" else "ps1"
     gate = scripts / f"runtime-gate.{suffix}"
     shutil.copy2(REPO / "plugins" / plugin / "scripts" / gate.name, gate)
     (payload / "pyproject.toml").write_text('version = "1.2.3"\n', encoding="utf-8")
@@ -401,6 +409,14 @@ def test_native_early_refusal_has_fresh_reader_evidence(tmp_path: Path, plugin: 
     assert readback.returncode == 0, readback.stderr
     assert "private-evidence-canary" not in readback.stdout
     records = cast(list[dict[str, object]], json.loads(readback.stdout)["records"])
+    native_supported = (
+        host == "bash" and sys.platform == "linux"
+        or host != "bash" and os.name == "nt"
+    )
+    if not native_supported:
+        assert not records, readback.stdout
+        assert "command evidence unavailable" in result.stderr, result.stderr
+        return
     assert len(records) == 1
     assert records[0]["command"] == plugin
     assert records[0]["source"] == plugin + "-runtime-gate"
@@ -408,6 +424,13 @@ def test_native_early_refusal_has_fresh_reader_evidence(tmp_path: Path, plugin: 
         "explicit-error" if host == "bash" and plugin == "agent-index" else "entrypoint-unavailable"
     )
     assert records[0]["exit_code"] == result.returncode
+
+
+@pytest.mark.parametrize("plugin", ["agent-mcp", "agent-vault", "agent-index"])
+def test_posix_powershell_native_evidence_is_unavailable(tmp_path: Path, plugin: str) -> None:
+    if os.name == "nt":
+        pytest.skip("This control addresses the unsupported POSIX PowerShell emitter")
+    test_native_early_refusal_has_fresh_reader_evidence(tmp_path, plugin, host="pwsh")
 
 
 @pytest.mark.parametrize("evidence_case", ["missing-archive", "missing-native", "unsupported-emitter"])

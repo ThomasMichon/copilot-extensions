@@ -42,7 +42,7 @@ jobs:
     timeout-minutes: 8
     env:
       GATE_SELECTOR: bash
-      EXPECTED_CASES: "14"
+      EXPECTED_CASES: "18"
       EXPECTED_CONSTRUCTION_CASES: "8"
       EXPECTED_DEPENDENCY_CASES: "8"
     steps: &command-gate-steps
@@ -171,7 +171,7 @@ jobs:
     timeout-minutes: 8
     env:
       GATE_SELECTOR: bash
-      EXPECTED_CASES: "14"
+      EXPECTED_CASES: "18"
       EXPECTED_CONSTRUCTION_CASES: "8"
       EXPECTED_DEPENDENCY_CASES: "8"
     steps: *command-gate-steps
@@ -180,7 +180,7 @@ jobs:
     timeout-minutes: 8
     env:
       GATE_SELECTOR: not bash
-      EXPECTED_CASES: "28"
+      EXPECTED_CASES: "36"
       EXPECTED_CONSTRUCTION_CASES: "16"
       EXPECTED_DEPENDENCY_CASES: "16"
     steps: *command-gate-steps

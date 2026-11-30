@@ -233,14 +233,22 @@ def test_ready_command_admits_before_application_and_pin_validation(
             assert readback.returncode == 0, readback.stderr
             assert "foreground input" not in readback.stdout and 'quote\\"value' not in readback.stdout
             records = cast(list[dict[str, object]], json.loads(readback.stdout)["records"])
-            if not missing and not rejected or os.name == "nt" or sys.platform == "linux":
+            diagnostic = result.stdout + result.stderr + readback.stdout + readback.stderr
+            native_supported = (
+                host == "bash" and sys.platform == "linux"
+                or host != "bash" and os.name == "nt"
+            )
+            if not missing and not rejected or native_supported:
                 expected_cause = "python-unavailable" if missing else (
                     "runtime-selection-failed" if rejected else "nonzero-exit"
                 )
                 assert any(
                     row["command"] == "agent-vault" and row["code"] == expected_cause
                     for row in records
-                )
+                ), diagnostic
+            else:
+                assert not records, diagnostic
+                assert "command evidence unavailable" in result.stderr, diagnostic
         if missing or rejected:
             assert not result.stdout and not proof.exists(), result.stdout + result.stderr
             continue

@@ -75,7 +75,11 @@ def test_native_refusal_retains_fixed_evidence(
     assert fresh.returncode == 0, fresh.stderr
     discovery = json.loads(fresh.stdout)
     records = discovery["records"]
-    if evidence == "retained":
+    supported = (
+        host == "bash" and sys.platform == "linux"
+        or host != "bash" and os.name == "nt"
+    )
+    if evidence == "retained" and supported:
         assert len(records) == 1, discovery
         assert records[0]["command"] == plugin
         assert records[0]["source"] == plugin + "-runtime-gate"
