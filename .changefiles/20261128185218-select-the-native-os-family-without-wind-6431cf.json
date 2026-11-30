@@ -1,0 +1,9 @@
+{
+  "comment": "Select the native OS family without Windows version discovery or an unnecessary shell child.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
