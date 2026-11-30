@@ -811,7 +811,7 @@ if ($Operation -eq 'snapshot') {
     )
     result = subprocess.run(
         [
-            pwsh, "-NoProfile", "-NonInteractive", "-File", str(runner),
+            pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(runner),
             str(_INSTALL_PS1), str(_PLUGIN_ROOT.parents[1] / "libs" / "installer-engine" / "installer-engine.ps1"),
             str(payload), str(destination), operation,
         ],
