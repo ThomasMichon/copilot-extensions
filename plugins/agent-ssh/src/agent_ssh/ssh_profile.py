@@ -507,12 +507,13 @@ def write_fragment(
                     raise ValueError("Targeted publication expected a different predecessor")
             else:
                 meta = current.metadata
-                if meta is None or previous_registry is None or Path(meta.registry) != previous_registry:
+                if meta is None or previous_registry is None or Path(meta.registry) != previous_registry.resolve(strict=True):
                     raise ValueError("Targeted publication predecessor changed")
-                prior = load_file(previous_registry)
+                stamped_registry = Path(meta.registry)
+                prior = load_file(stamped_registry)
                 prior_module = load_file(Path(meta.module))
                 if not current.matches_document(render_fragment(
-                    prior, prior_module, registry_path=previous_registry, module_path=Path(meta.module),
+                    prior, prior_module, registry_path=stamped_registry, module_path=Path(meta.module),
                 )):
                     raise ValueError("Targeted publication predecessor changed after inspection")
                 if prior.get("topology", "per-machine") != "per-machine":

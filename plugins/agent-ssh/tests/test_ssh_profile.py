@@ -136,7 +136,10 @@ def test_targeted_write_rejects_source_changed_since_inspection(
     assert frag.read_bytes() == original
 
 
-def test_compatibility_emitter_guards_first_and_replacement_writes(tmp_path: Path) -> None:
+def test_compatibility_emitter_guards_first_and_replacement_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
     first, second, recipe = (tmp_path / name for name in ("first.json", "second.json", "module.json"))
     recipe.write_text(json.dumps(_load_example("direct")), encoding="utf-8")
     first.write_text('{"transport":"direct","machines":[{"name":"alpha"}]}', encoding="utf-8")
@@ -150,7 +153,9 @@ def test_compatibility_emitter_guards_first_and_replacement_writes(tmp_path: Pat
     before = frag.read_bytes()
     assert ssh_profile.main([str(second), *args, "--target", "beta"]) == 2
     assert frag.read_bytes() == before
-    assert ssh_profile.main([str(second), *args, "--target", "beta", "--previous-registry", str(first)]) == 0
+    assert ssh_profile.main([str(second), *args, "--target", "beta", "--previous-registry", second.name]) == 2
+    assert frag.read_bytes() == before
+    assert ssh_profile.main([str(second), *args, "--target", "beta", "--previous-registry", first.name]) == 0
     assert b"Host beta" in frag.read_bytes()
 
 
