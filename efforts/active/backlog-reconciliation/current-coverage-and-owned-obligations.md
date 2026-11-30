@@ -7,6 +7,17 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [native, owner and consumer comparison](journal/2026/11.29-native-owner-and-consumer-retentions.md)
+reuses thirty-four already complete contract studies after current metadata
+qualification. Actual finite exits, existing claims, source/native/installed
+distinctions and literal alternatives remain; the two known Darwin candidates
+are independently confirmed unmerged. #11175/#11534 retain specific unavailable
+original-edit gaps rather than a whole-union claim or repeated text read.
+At retained 572 actual identities there are 126 pending, 387 current-retained,
+36 retained-prior, eleven retained-new, six spent-open, five excluded and one
+coordination record. No new body credit, census, issue effect, final unit,
+native execution or source/copy/resource waiver occurs.
+
 The [controller, configuration and handover comparison](journal/2026/11.29-controller-configuration-and-handover-refinements.md)
 reads four actual later member messages across #10377/#10397/#10486 and
 reuses nine unchanged complete studies after current metadata qualification.

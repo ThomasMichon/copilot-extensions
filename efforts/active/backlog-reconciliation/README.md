@@ -522,6 +522,15 @@ the non-public approval conversation.
 
 ## Plan
 
+The [native, owner and consumer comparison](journal/2026/11.29-native-owner-and-consumer-retentions.md)
+reuses thirty-four complete studies after current metadata qualification.
+The known Darwin repair candidates remain unmerged; actual finite source,
+native, installed and owner exits remain distinct. #11175/#11534 retain
+their unavailable original-edit gaps, without body repetition or recovery.
+Thirty-four pairs become current-retained: at retained 572 actual identities
+there are 126 pending and 387 current-retained. No issue, final-unit,
+whole-original, native or source/copy/resource effect follows.
+
 The [controller, configuration and handover comparison](journal/2026/11.29-controller-configuration-and-handover-refinements.md)
 resolves four actual later discussion gaps across #10377/#10397/#10486 and
 reuses nine unchanged complete studies. Bounded source/fixture claims remain
