@@ -1,9 +1,9 @@
 {
-  "bundle": "bf169080e9a2f5982c9e2b51c4f51afd55463a769c4d0afff0a27363295aaa9d",
+  "bundle": "edf6460acee415dbd138e8556d4c37cbf584d375b50c9c452e60a472af835842",
   "consumer": "agent-remote-driver",
   "files": {
     "command-causes.tsv": "c3b13cc324c75342da9487c963e98755f2e97ceae5cd7ee473094bf63af98cb3",
-    "command-errors.ps1": "1ac2b9e3134445f1bd9514725de5e4ee977ca76a4a93ceaf9fbf1a822c3dda0f",
+    "command-errors.ps1": "f0d1408ff15a04ea0054a0641be6d75d0fe1c5d405042f9cdc95aebeba77c5b8",
     "command-errors.sh": "6795cb3a786238139bf63030f49efc8a34dec4d1170bf0395dd3408f3ed11ae0",
     "private-paths.ps1": "3b76f10f84eea6e88b4c1dc2e37cb55b3bcfe677e8eb31748cf84b1b6e767c3d",
     "private-paths.sh": "0fd11ac897dd140e223f05c22c81f564b164afdcaeb579a6cee1261b67db0494"

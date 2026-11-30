@@ -126,12 +126,42 @@ function Write-CommandTraceEvidence {
             'setup-start' { @('start', 'child', 'Automatic setup submission started.') }
             'setup-returned' { @('finish', 'child', 'Automatic setup submission returned.') }
             'setup-spawn-failed' { @('finish', 'child', 'Automatic setup process could not start.') }
+            'handoff-ready' { @('stage', 'application', 'Launcher prepared the native handoff.') }
+            'mux-session-ready' { @('stage', 'child', 'Mux session available; backend acceptance is not established.') }
+            'mux-create-start' { @('stage', 'child', 'Mux creation attempt started, including handoff preparation.') }
+            'mux-create-returned' { @('stage', 'child', 'Mux creation attempt returned.') }
+            'mux-create-unconfirmed' { @('stage', 'child', 'Mux creation outcome is unconfirmed; handoffs remain owned.') }
+            'mux-attach-start' { @('stage', 'child', 'Mux attachment started.') }
+            'mux-attach-returned' { @('stage', 'child', 'Mux attachment returned; backend outcome is separate.') }
+            'mux-detached' { @('stage', 'child', 'Launcher returned from mux attachment.') }
+            'mux-not-found' { @('stage', 'child', 'Mux executable was not found.') }
+            'mux-probe-failed' { @('stage', 'child', 'Mux executable probe failed.') }
+            'mux-create-failed' { @('stage', 'child', 'Mux creation attempt failed.') }
+            'mux-attach-failed' { @('stage', 'child', 'Mux attachment failed.') }
+            'pane-args-consumed' { @('stage', 'child', 'Pane consumer acknowledged the argument handoff, not backend acceptance.') }
+            'pane-args-failed' { @('stage', 'child', 'Pane argument handoff was not acknowledged as consumed.') }
+            'pane-token-failed' { @('stage', 'child', 'Protected pane token handoff was not consumed.') }
+            'mux-failed' { @('stage', 'child', 'Native mux handoff failed.') }
+            'direct-start' { @('stage', 'child', 'Direct command handoff started.') }
+            'direct-returned' { @('stage', 'child', 'Direct command handoff returned.') }
+            'cold-resume-refused' { @('stage', 'application', 'Cold resume precondition was not confirmed.') }
+            'runtime-unavailable' { @('stage', 'application', 'Selected launch runtime is unavailable.') }
+            'execution-leg-failed' { @('stage', 'application', 'Execution leg lookup failed or returned unusable metadata.') }
+            'pane-assets-failed' { @('stage', 'child', 'Pane launch assets are unavailable.') }
+            'pane-token-prepare-failed' { @('stage', 'child', 'Protected pane token handoff preparation failed.') }
+            'refresh-start' { @('stage', 'child', 'Updated launcher handoff started.') }
+            'refresh-returned' { @('stage', 'child', 'Updated launcher handoff returned.') }
             'launcher-unknown' { @('unknown', 'completion', 'Native launcher outcome is unconfirmed.') }
             'launcher-returned' { @('finish', 'completion', 'Native launcher returned.') }
             default { throw 'Unknown native trace code.' }
         }
         if ($null -ne $ExitCode -and $Code -cnotin @(
-            'launcher-returned', 'launcher-unknown', 'setup-returned', 'setup-spawn-failed'
+            'launcher-returned', 'launcher-unknown', 'setup-returned', 'setup-spawn-failed',
+            'mux-create-returned', 'mux-create-unconfirmed', 'mux-attach-returned',
+            'mux-not-found', 'mux-probe-failed', 'mux-create-failed', 'mux-attach-failed',
+            'pane-args-failed', 'pane-token-failed', 'mux-failed', 'direct-returned',
+            'cold-resume-refused', 'runtime-unavailable', 'execution-leg-failed',
+            'pane-assets-failed', 'pane-token-prepare-failed', 'refresh-returned'
         )) { throw 'Unobserved trace result.' }
         $record = [ordered]@{
             schema='command-trace.v1'
@@ -142,7 +172,9 @@ function Write-CommandTraceEvidence {
             completeness='metadata-only'
         }
         if ($ParentId) { $record.parent_id = $ParentId }
-        if ($Code -ceq 'launcher-unknown') { $record.completeness = 'incomplete' }
+        if ($Code -cin @('launcher-unknown', 'mux-create-unconfirmed')) {
+            $record.completeness = 'incomplete'
+        }
         foreach ($key in $Links.Keys) { $record[$key] = $Links[$key] }
         if (-not $PermissionsPath) {
             $support = [IO.Path]::GetDirectoryName($MyInvocation.MyCommand.ScriptBlock.File)

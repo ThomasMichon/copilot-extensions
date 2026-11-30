@@ -403,7 +403,16 @@ Boolean without writing either terminal stream. Callers route unavailable
 coverage through their already-owned log and preserve the primary result.
 Observed child setup results use separate child scopes; they do not finish the
 enclosing launcher or establish backend acceptance. Missing completion remains
-unknown. The Bash error-only helper is unchanged: its native subprocess costs
+unknown. Manager's admitted PowerShell launcher also records fixed mux
+creation/attachment, pane-consumption and direct-handoff stages, with one
+launcher terminal observation. Creation retries retain their separate ordered
+submissions; a failed published submission or lost reply remains incomplete, without
+replay. A pane receipt means argument consumption, and a successful attach or
+launcher return does not establish backend acceptance or session completion.
+Native storage degradation remains optional, not a reason to change those
+outcomes. These are metadata-only producer scopes, not full diagnostic coverage
+of pre-admission, recovery or every command family.
+The Bash error-only helper is unchanged: its native subprocess costs
 make it unsuitable for per-stage success tracing; the existing Bash formatter
 owns that integration instead.
 
