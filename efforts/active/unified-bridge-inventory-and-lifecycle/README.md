@@ -105,6 +105,13 @@ or authority for installation, service changes or queue replay.
   existing ACP candidate. Other hosts and complete acceptance stay under
   their owners' gates. See the
   [registry-read delivery record](journal/2026/11.30-registry-read-stall.md).
+  Dedicated ACP validation then reaches native idle but fails its required
+  ten-second registration. No first turn is confirmed. Deadline cleanup ends
+  the new native and finalizes its workspace, with physical storage retained
+  under its producer-disposition guard. Its original journal is not replayed.
+  The resulting retained-ACP hosting counterexample now has a focused source
+  correction and current-inbox compatibility controls under qualification; see the
+  [ACP hosting record](journal/2026/11.30-acp-hosting-and-admission.md).
   A separate native consumer also reports `Bootstrap host retirement is unconfirmed`
   at runtime admission. Preserve that blocker and its original Host through the
   retained runtime owner; the registry-read correction does not clear it or
@@ -1077,6 +1084,7 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-11-30](journal/2026/11.30-acp-hosting-and-admission.md) - Failed dedicated ACP run, deadline disposition and retained-hosting/admission correction.
 - [2026-11-30](journal/2026/11.30-registry-read-stall.md) - Registry-read stall correction, source merge and pending owner-led revalidation.
 - [2026-11-29](journal/2026/11.29-passive-scoped-inventory.md) - Passive cold-cache counterexample and exact native identity correction.
 - [2026-11-26](journal/2026/11.26-identity-pinned-resume.md) - Exact-resume merge, qualification and source-release return.
