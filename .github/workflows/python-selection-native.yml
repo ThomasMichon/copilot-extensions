@@ -2360,13 +2360,13 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-registry').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==26 and len({c.attrib['name'] for c in cases})==26;
+          assert len(cases)==28 and len({c.attrib['name'] for c in cases})==28;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='ssh_installer_registry'];
-          assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert len(reports)==28 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['materialized'] for r in reports}=={False,True};
-          assert {r['scenario'] for r in reports}=={'path','srcroot','home','missing-library',
+          assert {r['scenario'] for r in reports}=={'path','plain-path','srcroot','home','missing-library',
           'invalid','unprepared','missing-uv','missing-reader','partial-reader','vendored',
           'checkout','source-qualified','no-registry'};
           assert all(r['network']=='disabled' and r['helper_python']=='3.11.18'

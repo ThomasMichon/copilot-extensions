@@ -1,10 +1,71 @@
 """Dependency-free YAML tokens for the configuration bootstrap reader."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import json
 import re
 from typing import cast
+
+
+def unquoted(
+    text: str, error_type: type[ValueError], *, flow: bool = False,
+) -> Iterator[tuple[int, str]]:
+    quote = ""
+    escaped = False
+    scalar_start = True
+    depth = int(flow)
+    for index, character in enumerate(text):
+        if quote:
+            if escaped:
+                escaped = False
+            elif quote == '"' and character == "\\":
+                escaped = True
+            elif character == quote:
+                if quote == "'" and text[index + 1:index + 2] == "'":
+                    escaped = True
+                else:
+                    quote = ""
+            continue
+        if character in {"'", '"'} and scalar_start:
+            quote = character
+            scalar_start = False
+            continue
+        yield index, character
+        if character == "#" and (index == 0 or text[index - 1].isspace()):
+            return
+        if character.isspace():
+            continue
+        following = text[index + 1:index + 2]
+        if character in "[{":
+            depth += 1
+            scalar_start = True
+        elif character in "]}":
+            depth -= 1
+            scalar_start = False
+        elif (character == ":" and (depth > 0 or not following or following.isspace())) or (
+            character == "," and depth > 0
+        ) or (character == "-" and scalar_start and following.isspace()):
+            scalar_start = True
+        else:
+            scalar_start = False
+    if quote:
+        raise error_type("unterminated quoted scalar")
+
+
+def split_flow(text: str, error_type: type[ValueError]) -> list[str]:
+    depth = 0
+    start = 0
+    parts: list[str] = []
+    for index, character in unquoted(text, error_type, flow=True):
+        if character in "[{":
+            depth += 1
+        elif character in "]}":
+            depth -= 1
+        elif character == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
 
 
 def double_quoted(text: str) -> str:

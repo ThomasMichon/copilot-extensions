@@ -22,7 +22,7 @@ pytestmark = [
 ]
 READER_FILES = ("resolve_effective_config.py", "config_schema.py", "config_yaml.py")
 SCENARIOS = (
-    "path", "srcroot", "home", "missing-library", "invalid", "unprepared",
+    "path", "plain-path", "srcroot", "home", "missing-library", "invalid", "unprepared",
     "missing-uv", "missing-reader", "partial-reader", "vendored", "checkout",
     "source-qualified", "no-registry",
 )
@@ -91,7 +91,7 @@ def test_registry_fallback(
     repositories = (
         "repos:\n  other.repo: {}\n  .hidden: {}\n  owner/repo: {}\n"
         "  2026-notes: {}\n  other repo: {}\n  nan: {}\n  inf: {}\n"
-        "  true: {}\n  null: {}\n  'owner''s repo': {}\n"
+        "  true: {}\n  null: {}\n  owner's repo: {}\n"
         "  \"other: repo\": {}\n  \"copilot-extensions\":\n"
     )
     path = "~/" + checkout.relative_to(home).as_posix() if scenario == "home" else str(checkout)
@@ -99,6 +99,8 @@ def test_registry_fallback(
         "srcroot: " + json.dumps(str(checkout.parent)) + "\n" + repositories + "    class: worktree\n"
         if scenario == "srcroot" else repositories + "    path: " + json.dumps(path) + "\n"
     )
+    if scenario == "plain-path":
+        content = repositories + "    path: " + path + " # ignored 'quote\n"
     if scenario == "invalid":
         content = "repos: [invalid\n"
     content = content.replace(r"\u00e9", r"\xE9").replace(r"\ud83d\ude80", r"\U0001F680")
