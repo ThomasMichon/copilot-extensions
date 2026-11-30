@@ -2,7 +2,7 @@
 
 Back to the [canonical effort](README.md).
 
-**Receiver/client source implemented and locally qualified; publication and
+**Receiver/client source merged and qualified; published-release and
 consumed-receiver qualification remain open. No ordinary caller migration.**
 [Issue #15091](https://github.com/ThomasMichon/copilot-extensions/issues/15091)
 owns this finite query-transport slice. The existing
