@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [legacy-lifecycle and finite-acceptance comparison](journal/2026/11.29-legacy-lifecycles-and-finite-acceptance.md)
+reads two later #6389 owner messages and reuses eight complete unchanged
+studies with current actor/edit metadata. Bounded recovery claims and a
+separate repair intention do not discharge whole replacement convergence;
+the other eight issues retain their distinct identity, reclamation, cue,
+manual-resume, publication, latency, causal and intended-file acceptance.
+Nine pairs become current-retained: at retained 571 actual identities there
+are 251 pending and 262 current-retained. No issue, final-unit, native,
+source/copy or resource effect follows.
+
 The [changed-acceptance and retained-lifecycle comparison](journal/2026/11.29-changed-acceptance-and-retained-lifecycles.md)
 records #14336's expanded all-command tracing contract, later bounded owner
 claims and a controlled #11966 TTY recurrence. Eleven research pairs become

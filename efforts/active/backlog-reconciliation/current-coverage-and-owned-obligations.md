@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [legacy-lifecycle and finite-acceptance comparison](journal/2026/11.29-legacy-lifecycles-and-finite-acceptance.md)
+separates #6389's attributed bounded legacy recovery and disabled-autostart
+repair intention from its whole replacement-convergence acceptance.
+Eight complete unchanged studies are reused after current qualification,
+preserving their actual finite alternatives and custodians.
+Nine outcome/gap pairs become current-retained. At retained 571 actual
+identities there are 251 pending, 262 current-retained, 36 retained-prior,
+ten retained-new, six spent-open, five excluded and one coordination record.
+The post-review complete metadata frontier has the same identity set but
+is not a new paired census. No issue, native, source/copy or resource effect
+occurs; historical observations below remain unchanged.
+
 The [changed-acceptance and retained-lifecycle comparison](journal/2026/11.29-changed-acceptance-and-retained-lifecycles.md)
 qualifies current metadata before reading changed generations. #14336 now
 requires all successful and failed command traces; #14304/#13386 retain
