@@ -602,11 +602,10 @@ def has_docker_fleets(config: ContainersConfig) -> bool:
     return not config.fleets or any(not f.driver for f in config.fleets.values())
 
 
-# Inventory waits at most one listing timeout overall. Targeted discovery
-# fits inside agent-bridge's 30s provider inspect and queries only the fleet
-# that can own the addressed member when that is known.
+# Each inventory or targeted discovery uses one overall driver deadline.
+# Bridge allows additional time for provider startup and identity checks.
 INVENTORY_TIMEOUT = 60.0
-DISCOVERY_TIMEOUT = 20.0
+DISCOVERY_TIMEOUT = 60.0
 
 
 def _owns(fleet_name: str, fleet: FleetConfig, member: str) -> bool:

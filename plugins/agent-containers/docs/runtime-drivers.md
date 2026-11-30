@@ -350,8 +350,9 @@ guest check.
 Standalone entry points without a provider binding (`session-host-state`, `session-host-cleanup`, and bare-ID `runtime-proxy`) use inventory to establish routing. A recreated member's previous instance ID is reported as missing.
 
 Driver fleets are listed concurrently under one overall deadline (60s for
-inventory, 20s for targeted discovery, which fits agent-bridge's 30s provider
-inspect). Every protocol call runs as an owned process tree: on timeout the
+inventory and targeted discovery). Bridge allows 90s for external-driver
+provider inspection and context resolution, including startup and identity
+checks. Every protocol call runs as an owned process tree: on timeout the
 driver and all of its descendants are retired and output draining is bounded,
 so a hung driver delays nothing beyond the deadline and leaves nothing
 running. A fleet whose driver fails or misses the deadline is skipped and
@@ -380,7 +381,7 @@ than one runtime is refused as ambiguous.
 
 Addressing a member by name (exec dispatch, namespace resolution, Session Host
 preparation) first asks only the driver fleet whose deterministic namespace
-(`<prefix>-<n>`) owns that name, within the 20s discovery budget. That answer
+(`<prefix>-<n>`) owns that name, within the 60s discovery budget. That answer
 is final: an unavailable or slow driver fails the request instead of falling
 back to the full inventory, and one bounded `docker inspect` of the name
 refuses it as ambiguous when a distinct Docker container shares it (a

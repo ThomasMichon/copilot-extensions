@@ -1,0 +1,13 @@
+{
+  "comment": "Allow slow external container discovery to finish within a 60-second driver budget and align Bridge provider deadlines.",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

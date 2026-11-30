@@ -1343,7 +1343,7 @@ def test_hung_driver_does_not_stall_a_healthy_member(
     fleet.reconcile_up(config, "example")
     member_id = _route("example-1").driver.list_members()[0].container_id
 
-    # A fresh runtime-proxy process (agent-bridge allows it 30s and passes the
+    # A fresh runtime-proxy process (agent-bridge allows it 90s and passes the
     # venue's fleet) asks only the member's own driver.
     runtime_drivers.clear_bindings()
     started = time.monotonic()
@@ -1772,6 +1772,31 @@ def test_fresh_scoped_lookup_refuses_a_docker_name_collision(
     docker_answers["id"] = driver_id
     target = resolver.resolve_live_exec_target("example-1", config=load_config(strict=True))
     assert target.container_id == f"example-1.{driver_id}"
+
+
+@pytest.mark.parametrize("lookup", ["scoped", "discovery"])
+def test_targeted_lookup_allows_slow_driver_within_deadline(
+    fake: SimpleNamespace, no_docker: None, monkeypatch: pytest.MonkeyPatch, lookup: str,
+) -> None:
+    config = driver_config()
+    fleet.reconcile_up(config, "example")
+    call = ExternalDriver.call
+
+    def slow_list(
+        self: ExternalDriver, verb: str, **kwargs: Any,
+    ) -> dict[str, Any]:
+        if verb == "list" and kwargs.get("timeout", 0) < 45:
+            raise DriverError(self.name, verb, "timeout", "listing needs 45s")
+        return call(self, verb, **kwargs)
+
+    monkeypatch.setattr(ExternalDriver, "call", slow_list)
+    runtime_drivers.clear_bindings()
+    if lookup == "scoped":
+        handled, member = runtime_drivers.scoped_member(config, "example-1")
+        assert handled and member is not None and member.name == "example-1"
+    else:
+        runtime_drivers.discover(config, member="example-1")
+    assert _route("example-1").driver.name == "example-driver"
 
 
 def test_hung_selected_driver_fails_within_the_targeted_budget(

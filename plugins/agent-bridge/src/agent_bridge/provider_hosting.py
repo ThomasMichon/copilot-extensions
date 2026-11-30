@@ -245,7 +245,11 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
     elif bound:
         raise AgentHostingError("Bound container runtime proxy requires an external driver")
     options: _ProviderEnvironment = {"environment": environment} if bound else {}
-    rc, output, error = await _run_provider([*runtime, "inspect", identity], timeout=30, **options)
+    # External discovery has a 60s budget, plus provider startup and identity checks.
+    provider_timeout = 90 if driver else 30
+    rc, output, error = await _run_provider(
+        [*runtime, "inspect", identity], timeout=provider_timeout, **options,
+    )
     if rc:
         raise AgentHostingError(f"Container hosting inspection failed: {error.decode(errors='replace')}")
     try:
@@ -280,7 +284,9 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
         resolver = bound_provider if bound else _provider_command(metadata)
         if resolver is None or not isinstance(name, str) or not name:
             raise AgentHostingError("Container receiver lacks an attributed context resolver")
-        rc, output, error = await _run_provider([*resolver, "namespace-resolve", name], timeout=30, **options)
+        rc, output, error = await _run_provider(
+            [*resolver, "namespace-resolve", name], timeout=provider_timeout, **options,
+        )
         try:
             spec = json.loads(output)
             refreshed_venue = spec.get("venue") if isinstance(spec, dict) else None
@@ -309,7 +315,7 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
             "agent-worktrees resolve --json --dry-run --no-fast-forward --defer-projections "
             f"--worktree-id {shlex.quote(target.worktree_id)}"
         )
-        rc, output, error = await _run_provider([*prefix, command], timeout=30, **options)
+        rc, output, error = await _run_provider([*prefix, command], timeout=provider_timeout, **options)
         if rc:
             raise AgentHostingError(f"Container execution checkout unavailable: {error.decode(errors='replace')}")
         workspace = parse_execution_checkout(output.decode())
