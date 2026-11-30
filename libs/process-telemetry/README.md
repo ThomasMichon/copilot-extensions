@@ -327,9 +327,19 @@ There is no second worker, main-thread storage call or process wrapper.
 propagation. Traces and errors share the entry correlation and original parent;
 the existing `WORKTREE_LAUNCH_ID`, when identifier-shaped, links a native launch.
 Arguments, script paths, environments and exception values are not copied.
-One writer-owned SDK recorder preserves trace ordering using the existing
-private store and custody. Admission loss, failed writes and unsettled drain
+Routing identity is frozen once on the existing owner; queued entry frames
+contain only the fixed code, reserved sequence, result and observation times.
+Messages and routing fields are expanded on the writer, keeping even large
+valid identities/directories within the unchanged snapshot bound.
+Automatic and explicit scopes reserve from the exposed recorder's same
+process-local sequence counter without taking its persistence lock; rejected
+offers leave sequence gaps. The public `record_trace` API is unchanged.
+One writer-owned SDK recorder publishes those reserved observations through the
+existing private store and custody. Admission loss, failed writes and unsettled completion
 retain the original report owner's bounded shutdown and incomplete warning.
+Final joined delivery is assessed after the same 250-ms drain and 250-ms join;
+a preliminary drain timeout alone does not label fully joined, delivered records
+incomplete. Loss and an unsettled worker still do.
 
 An application return or `SystemExit` observation is not the final OS exit,
 successful interpreter shutdown or backend acceptance. Interruptions and

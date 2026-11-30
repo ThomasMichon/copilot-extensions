@@ -81,12 +81,14 @@ def test_nonpropagating_error_log_at_exit_zero_is_retained_without_message_conte
     "logging.warning('ordinary warning')",
     "logger=logging.getLogger('filtered');logger.addFilter(lambda record:False);logger.error('excluded')",
 ])
-def test_nonerror_or_filtered_logs_do_not_create_error_storage(
+def test_nonerror_or_filtered_logs_remain_nonerrors_in_shared_storage(
     payload: tuple[Path, dict[str, str]], tmp_path: Path, report: str,
 ) -> None:
     _script(payload, tmp_path, "import logging\n" + report + "\n")
     evidence = _recent(payload)
-    assert evidence["records"] == [] and evidence["exists"] is False
+    assert evidence["records"] == [] and evidence["exists"] is True
+    traces = json.loads(_run(payload, "traces").stdout)["records"]
+    assert {record["code"] for record in traces} == {"application-start", "application-returned"}
 
 
 def test_error_report_in_shutdown_hook_keeps_the_containing_command(
@@ -241,6 +243,15 @@ def _owner_script(
         "from _command_evidence.process_telemetry.command_errors import CommandErrorRecorder,recent_errors\n"
         "owner=entry._REPORT_OWNER\n"
         "assert owner is not None\n"
+        "initial_accepted=owner.writer.stats()['accepted']\n"
+        "deadline=time.monotonic()+5\n"
+        "while time.monotonic()<deadline:\n"
+        "    initial_counts=owner.writer.stats()\n"
+        "    if initial_counts['delivered']+initial_counts['sink_failed']>=initial_accepted: break\n"
+        "    time.sleep(.005)\n"
+        "assert initial_counts['delivered']+initial_counts['sink_failed']>=initial_accepted\n"
+        "active=owner.recorder.directory/'command-errors.jsonl'\n"
+        "initial_data=active.read_bytes() if active.exists() else b''\n"
         + source,
         encoding="utf-8",
     )
@@ -265,7 +276,7 @@ def test_slow_writer_does_not_run_on_callback_and_keeps_observed_identity_and_ti
         "try:\n"
         "    with nested.activate():\n"
         "        logging.error('private-buffered-canary')\n"
-        "    assert owner.writer.stats()['accepted']==1\n"
+        "    assert owner.writer.stats()['accepted']-initial_counts['accepted']==1\n"
         "    assert not directory.exists()\n"
         "    assert time.time()-before<.2\n"
         "    time.sleep(.05)\n"
@@ -283,7 +294,7 @@ def test_slow_writer_does_not_run_on_callback_and_keeps_observed_identity_and_ti
         "assert 'directory' not in record\n",
     )
     assert result.returncode == 0, result.stderr
-    assert _recent(payload)["exists"] is False
+    assert _recent(payload)["records"] == []
 
 
 def test_full_and_contended_queues_report_incomplete_without_callback_storage(
@@ -304,8 +315,9 @@ def test_full_and_contended_queues_report_incomplete_without_callback_storage(
         "    for _ in range(129):\n"
         "        entry._report('synthetic-error','Synthetic failure',phase='application')\n"
         "    counts=owner.writer.stats()\n"
-        "    assert counts['accepted']==128 and counts['full']==1 and counts['contended']==1\n"
-        "    assert not owner.recorder.directory.exists()\n"
+        "    assert counts['accepted']-initial_counts['accepted']==128\n"
+        "    assert counts['full']-initial_counts['full']==1 and counts['contended']-initial_counts['contended']==1\n"
+        "    assert (active.read_bytes() if active.exists() else b'')==initial_data\n"
         "finally: release.set()\n"
         "owner.close()\n"
         "assert owner.writer.join(.25)\n",
@@ -333,13 +345,15 @@ def test_failed_writer_is_not_counted_as_persisted_or_replaced(
         "finally: release.set()\n"
         "owner.close()\n"
         "counts=owner.writer.stats()\n"
-        "assert counts['accepted']==1 and counts['delivered']==0 and counts['sink_failed']==1\n"
+        "assert counts['accepted']-initial_counts['accepted']==1\n"
+        "assert counts['delivered']==initial_counts['delivered']\n"
+        "assert counts['sink_failed']-initial_counts['sink_failed']==1\n"
         "assert owner.writer._thread is worker\n",
     )
     assert result.returncode == 0, result.stderr
     assert b"Automatic command evidence incomplete" in result.stderr
     assert b"private-writer-canary" not in result.stderr
-    assert _recent(payload)["exists"] is False
+    assert _recent(payload)["records"] == []
 
 
 def test_shutdown_abandons_a_blocked_owner_within_its_existing_bounds(
@@ -359,28 +373,29 @@ def test_shutdown_abandons_a_blocked_owner_within_its_existing_bounds(
         "    started=time.monotonic()\n"
         "    owner.close()\n"
         "    assert time.monotonic()-started<.75\n"
-        "    assert owner.writer.stats()['delivered']==0\n"
+        "    assert owner.writer.stats()['delivered']==initial_counts['delivered']\n"
         "    assert not owner.writer.join(0)\n"
         "finally: release.set()\n"
         "assert owner.writer.join(.25)\n"
-        "assert owner.writer.stats()['abandoned']==1\n",
+        "assert owner.writer.stats()['abandoned']-initial_counts['abandoned']==1\n",
     )
     assert result.returncode == 0, result.stderr
     assert b"Automatic command evidence incomplete" in result.stderr
-    assert _recent(payload)["exists"] is False
+    assert _recent(payload)["records"] == []
 
 
 def test_unavailable_automatic_storage_keeps_primary_error_and_explicit_degradation(
     payload: tuple[Path, dict[str, str]], tmp_path: Path,
 ) -> None:
+    (Path(payload[1]["HOME"]) / ".copilot-extensions").write_text("fixture storage obstacle")
     result = _owner_script(
         payload, tmp_path,
-        "owner.recorder.directory.parent.mkdir(mode=0o700,parents=True,exist_ok=True)\n"
-        "owner.recorder.directory.write_text('fixture storage obstacle')\n"
         "logging.error('private-unavailable-canary')\n"
         "owner.close()\n"
         "counts=owner.writer.stats()\n"
-        "assert counts['accepted']==1 and counts['delivered']==0 and counts['sink_failed']==1\n",
+        "assert counts['accepted']-initial_counts['accepted']==1\n"
+        "assert counts['delivered']==initial_counts['delivered']==0\n"
+        "assert counts['sink_failed']-initial_counts['sink_failed']==1\n",
     )
     assert result.returncode == 0, result.stderr
     assert b"ERROR:root:private-unavailable-canary" in result.stderr

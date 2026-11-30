@@ -20,5 +20,8 @@ _SELECTED = (
     "test_entry_offers_frozen_metadata_without_persistence_or_another_actor",
     "test_failed_offer_keeps_original_exception_and_does_not_replay",
     "test_unqualified_or_foreign_writer_never_starts_an_owner",
+    "test_automatic_and_explicit_traces_share_reserved_sequence",
+    "test_real_snapshot_admits_entry_outcomes_with_large_routing_context",
+    "test_late_writer_settlement_uses_final_counts_without_raising_shutdown_bounds",
 )
 globals().update({name: getattr(_original, name) for name in _SELECTED})

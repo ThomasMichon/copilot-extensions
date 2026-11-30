@@ -103,3 +103,34 @@ def test_original_entry_is_discoverable_after_twelve_later_commands(
         result = _run(payload, *command)
         assert result.returncode == 0 and not result.stdout and not result.stderr
     assert _traces(payload) == original
+
+
+def test_automatic_entry_and_concurrent_explicit_scopes_have_one_sequence(
+    payload: tuple[Path, dict[str, str]],
+) -> None:
+    payload[1]["WORKTREE_LAUNCH_ID"] = "fixture-launch"
+    script = Path(payload[1]["HOME"]) / "concurrent-scopes.py"
+    script.write_text(
+        "import threading\n"
+        "from _command_evidence.process_telemetry.command_errors import current_recorder\n"
+        "recorder=current_recorder()\n"
+        "def produce(worker):\n"
+        "    for index in range(10):\n"
+        "        assert recorder.record_trace('stage',f'explicit-stage-{worker}-{index}',"
+        "'Explicit producer detail',phase='application',links={'launch_id':'fixture-launch'})\n"
+        "workers=[threading.Thread(target=produce,args=(index,)) for index in range(2)]\n"
+        "for worker in workers: worker.start()\n"
+        "for worker in workers:\n"
+        "    worker.join(5)\n"
+        "    assert not worker.is_alive()\n",
+        encoding="utf-8",
+    )
+    result = _run(
+        payload, "run-script", "fixture-command", "fixture-source", str(script), "--",
+    )
+    assert result.returncode == 0 and not result.stdout and not result.stderr, result.stderr
+    records = sorted(_traces(payload), key=lambda record: record["sequence"])
+    assert [record["sequence"] for record in records] == list(range(22))
+    assert records[0]["code"] == "application-start"
+    assert records[-1]["code"] == "application-returned"
+    assert len({record["correlation_id"] for record in records}) == 1
