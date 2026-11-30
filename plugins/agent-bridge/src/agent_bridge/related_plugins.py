@@ -7,17 +7,24 @@ related repo (the ``plugins:`` block of the entry in
 them into the dispatched agent's launch. This is distinct from a CodeSpace's
 own ``codespacePlugins`` (owned by agent-codespaces).
 
-Kept **dependency-free of agent-worktrees** (which is not installed in the
-bridge daemon venv): a minimal, guarded YAML read of the same committed files.
-Every function fails safe -- any error yields an empty result, never an
-exception into the dispatch path.
+agent-worktrees is not importable from the bridge daemon venv. The legacy
+lane is a minimal, guarded YAML read of the committed files. The layered lane
+(:func:`declared_related_plugins`, used by container and local Dev Box
+preparation) first asks the agent-worktrees CLI for its grafted
+``related list --json`` view, so plugin-contributed, canonical and
+machine/knowledge layers are honored with agent-worktrees' own precedence.
+Unavailable or unreadable sources fail safe to an empty result. A declared
+``allow_missing`` that is not a boolean raises ``ValueError`` so a malformed
+selection is refused rather than silently dropped.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -39,7 +46,7 @@ def _platform_keys() -> tuple[str, ...]:
     return ("linux", "wsl")
 
 
-def _load_yaml(path: Path) -> dict | None:
+def _load_yaml(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
@@ -108,7 +115,7 @@ def control_plane_anchors() -> list[Path]:
     return anchors
 
 
-def _entry_repos(entry: dict) -> list[str]:
+def _entry_repos(entry: dict[str, Any]) -> list[str]:
     """The venue repos an entry maps to (locus.codespace/container ``repo``)."""
     locus = entry.get("locus")
     if not isinstance(locus, dict):
@@ -226,23 +233,112 @@ def related_plugins_for_repo(
     project = _registered_project(repo.strip()) if match_registered_remote else None
     targets = {target, *([project.lower()] if project else [])}
     for anchor in (anchors if anchors is not None else control_plane_anchors()):
-        data = _load_yaml(anchor / _RELATED_REL)
-        if not data:
-            continue
-        related = data.get("related")
-        if not isinstance(related, dict):
-            continue
-        for key, entry in related.items():
-            if not isinstance(entry, dict):
-                continue
-            # YAML may deserialize an unquoted key as a non-string (int,
-            # bool, etc.) -- a real registry key is always a string, so
-            # skip a non-string key entirely rather than coercing it (which
-            # could create an unintended match, e.g. a repo literally named
-            # "42" matching an int key 42) while still avoiding the .lower()
-            # crash that would otherwise drop every later entry's plugins.
-            if isinstance(key, str) and key.lower() in targets:
-                return _parse_plugin_items(entry.get("plugins"))
-            if any(r.lower() == target for r in _entry_repos(entry)):
-                return _parse_plugin_items(entry.get("plugins"))
+        refs = _legacy_anchor_plugins(anchor, targets, target)
+        if refs is not None:
+            return refs
     return []
+
+
+def _legacy_anchor_plugins(anchor: Path, targets: set[str], target: str) -> list[PluginRef] | None:
+    """The first matching entry's plugins in ``anchor``'s file; ``None`` without a match."""
+    data = _load_yaml(anchor / _RELATED_REL)
+    related = data.get("related") if data else None
+    if not isinstance(related, dict):
+        return None
+    for key, entry in related.items():
+        if not isinstance(entry, dict):
+            continue
+        # YAML may deserialize an unquoted key as a non-string (int,
+        # bool, etc.) -- a real registry key is always a string, so
+        # skip a non-string key entirely rather than coercing it (which
+        # could create an unintended match, e.g. a repo literally named
+        # "42" matching an int key 42) while still avoiding the .lower()
+        # crash that would otherwise drop every later entry's plugins.
+        if isinstance(key, str) and key.lower() in targets:
+            return _parse_plugin_items(entry.get("plugins"))
+        if any(r.lower() == target for r in _entry_repos(entry)):
+            return _parse_plugin_items(entry.get("plugins"))
+    return None
+
+
+_LAYERED_TIMEOUT_SECONDS = 60
+
+
+def _read_layered_related(anchor: Path) -> list[dict[str, Any]] | None:
+    """Grafted related entries for ``anchor`` from ``agent-worktrees related list``.
+
+    ``None`` when the owner CLI is unavailable, refuses, times out, or returns
+    no entry list. The owner's whole command tree is bounded, so a child that
+    keeps the output pipes open cannot outlive the timeout.
+    """
+    try:
+        from .provider_process import run_captured
+        from .session_lifecycle_cli import _agent_worktrees_environment, _agent_worktrees_launch_prefix
+
+        prefix = _agent_worktrees_launch_prefix()
+        if not prefix:
+            return None
+        proc = run_captured(
+            [*prefix, "related", "list", "--json", "--repo", str(anchor)],
+            _LAYERED_TIMEOUT_SECONDS, errors="replace", env=_agent_worktrees_environment(),
+        )
+        if proc.returncode:
+            log.warning("Layered related view unavailable (exit %s)", proc.returncode)
+            return None
+        rows = json.loads(proc.stdout).get("related")
+    except Exception as exc:
+        log.warning("Layered related view unavailable: %s", type(exc).__name__)
+        return None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
+
+
+def _layered_entry(rows: list[dict[str, Any]], target: str) -> dict[str, Any] | None:
+    """The entry named ``target``, else the first whose venue repo is ``target``."""
+    for row in rows:
+        name = row.get("name")
+        if isinstance(name, str) and name.lower() == target:
+            return row
+    return next((row for row in rows if any(r.lower() == target for r in _entry_repos(row))), None)
+
+
+def _supported_view(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    """``rows`` when the owner's view publishes ``plugins`` for every entry."""
+    return rows if rows and all("plugins" in row for row in rows) else None
+
+
+def declared_related_plugins(repo: str | None, anchors: list[Path]) -> list[PluginRef]:
+    """Related-repo plugins for ``repo`` from each anchor's layered view, in order.
+
+    A view that publishes ``plugins`` is authoritative for its anchor: the
+    matching entry's selection is returned even when empty, and a view with no
+    matching entry moves on to the next anchor. An anchor whose owner is
+    unavailable or predates the ``plugins`` field uses its committed
+    ``related.yaml``; when no layered view decides the selection this is exactly
+    :func:`related_plugins_for_repo`. ``[]`` when nothing matches.
+    """
+    selection = layered_related_selection(repo, anchors)
+    return selection if selection is not None else related_plugins_for_repo(repo, anchors=anchors)
+
+
+def layered_related_selection(repo: str | None, anchors: list[Path]) -> list[PluginRef] | None:
+    """The selection a layered view decides for ``repo``; ``None`` leaves it to the committed lane.
+
+    Anchors are read one at a time, and later anchors are not queried once one
+    decides the selection.
+    """
+    if not repo:
+        return None
+    target = repo.strip().lower()
+    layered = False
+    for anchor in anchors:
+        rows = _supported_view(_read_layered_related(anchor))
+        if rows is None:
+            refs = _legacy_anchor_plugins(anchor, {target}, target)
+            if refs is not None:
+                return refs if layered else None
+            continue
+        layered = True
+        entry = _layered_entry(rows, target)
+        if entry is not None:
+            return _parse_plugin_items(entry["plugins"])
+    return [] if layered else None

@@ -201,6 +201,9 @@ related owners [--json]                  List wholly-owned targets (ownership=ow
 related --conduct                        Emit merged session-start guidance
 ```
 
+`list --json` and `show --json` describe the grafted entry, including its
+normalized `plugins` selections (`source`, `enable`, optional `allow_missing`).
+
 `related --conduct` is the dynamic source used by the `session-conduct` hook.
 It combines all configured repos from the normal config loader (committed
 in-repo settings, machine-side overrides, and `config.d/` injections) with the
