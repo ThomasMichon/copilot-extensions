@@ -1,0 +1,9 @@
+{
+  "comment": "Use prepared managed Python and bundled YAML support for optional standalone library registry lookup; retain registry readers and configuration dependencies in detached snapshots.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}

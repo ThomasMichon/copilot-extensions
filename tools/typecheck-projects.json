@@ -547,6 +547,7 @@
       "include": [
         "plugins/agent-ssh"
       ],
+      "import_roots": ["tools"],
       "exclude": [],
       "level": "pending",
       "requirements": "tools/typecheck-runner-requirements.txt"

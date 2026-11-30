@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve literal quotes in plain YAML registry paths and keys using shared scalar lexing.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "comment": "Declare the existing SSH snapshot fixture tool imports in the packaged typecheck catalogue.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
