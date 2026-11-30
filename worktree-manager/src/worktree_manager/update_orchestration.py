@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from .update_events import UpdateRun
 
 if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
+
+
+class _EngineOptions(TypedDict, total=False):
+    environment: dict[str, str]
+    engine_command: list[str]
 
 
 def preflight_runtime_source(run: UpdateRun | None = None, *, suite: bool = False) -> bool:
@@ -119,13 +124,11 @@ def run_update_steps(
             if fresh_manager else self_update(dry_run=False)
         )
         cutover = su.cutover if isinstance(su.cutover, dict) else None
+        result = cutover.get("result") if cutover else None
         cutover_failed = bool(
             cutover and (
                 cutover.get("action") == "error"
-                or (
-                    isinstance(cutover.get("result"), dict)
-                    and cutover["result"].get("ok") is False
-                )
+                or (isinstance(result, dict) and result.get("ok") is False)
             )
         )
         if su.action == "updated":
@@ -144,11 +147,15 @@ def run_update_steps(
 
     manager_update_check.invalidate()
     run.say("Updating harness plugins + runtimes via agent-worktrees")
+    options: _EngineOptions = {}
+    if environment is not None:
+        options["environment"] = environment
+    if prepared.engine_command is not None:
+        options["engine_command"] = prepared.engine_command
     try:
         rc = ec.run_engine_passthrough(
             project, ["update", "--no-manager", *prepared.arguments],
-            **({"environment": environment} if environment is not None else {}),
-            **({"engine_command": prepared.engine_command} if prepared.engine_command is not None else {}),
+            **options,
         )
     except ec.EngineError as error:
         run.say(str(error), state="failed")

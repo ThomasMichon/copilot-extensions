@@ -2970,7 +2970,9 @@ started, Manager overlays its run ID, event path and owner for the engine child;
 the original environment and unrelated selection/authentication values remain
 unchanged. The engine participates in that run rather than creating a second
 owner.
-A failed cutover fails the run (`command_failed`, exit 1); the engine's exit
+If the Manager self-update or cutover fails, the plugin update still runs. If the engine succeeds, the command reports the Manager failure (`command_failed`, exit 1), with or without telemetry. A skipped Manager update is not a failure.
+
+The engine's exit
 code is mapped through the shared update exit-code table (0 success, 1
 `command_failed`, 2 usage error, 3 configuration, 4 auth, 5 blocked by a lock,
 6 timeout (never reported as success), 130 interrupted; see the

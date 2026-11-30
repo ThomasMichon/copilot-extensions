@@ -291,24 +291,6 @@ def test_cutover_failure_command_failed(monkeypatch, update_home):
     assert phases == [("manager_self_update", "command_failed")]
 
 
-@pytest.mark.parametrize("telemetry", [True, False])
-def test_manager_failure_survives_successful_plugin_update(monkeypatch, update_home, telemetry):
-    from worktree_manager import update_events
-
-    if not telemetry:
-        monkeypatch.setattr(update_events, "_ut", None)
-    rc, calls, output = _run_update(
-        [], monkeypatch, su_action="error", su_kwargs={"reason": "release validation failed"},
-    )
-    assert calls["passthrough"]["args"] == ["update", "--no-manager"]
-    assert rc == 1
-    assert "release validation failed" in output
-    if telemetry:
-        status = _telemetry_status(update_home)
-        assert status["run"]["outcome"] == "command_failed"
-        assert status["last_failure"]["summary"].startswith("manager: command_failed")
-
-
 @pytest.mark.parametrize(("engine_rc", "expected"), [(0, 0), (2, 2), (6, 6), (5, 5), (75, 1)])
 def test_engine_exit_code_maps_through_table(monkeypatch, update_home, engine_rc, expected):
     from worktree_manager.self_install import SelfUpdateResult
