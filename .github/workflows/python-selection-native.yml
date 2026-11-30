@@ -3056,12 +3056,12 @@ jobs:
           roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-seed').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
           windows=os.environ['QUALIFIED_SHELL']!='bash';
-          expected=26 if windows else 20;
+          expected=26 if windows else 24;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_installer_seed'];
-          assert len(reports)==(22 if windows else 20)
+          assert len(reports)==(22 if windows else 24)
           and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['plugin'] for r in reports}=={'agent-bridge'};
           modes={'Prepare','Inspect','missing-uv','missing-request','unprepared','cold-uv',
@@ -3078,7 +3078,15 @@ jobs:
           {(m,b) for m in (False,True) for b in ('wheel','driver')};
           assert all(r['shell']==os.environ['QUALIFIED_SHELL'] and r['network']=='disabled'
           and r['ambient_calls']==r['uv_calls']==0 for r in bound);
-          print(json.dumps({'bridge_installer_seed':reports,'bridge_bound_bootstrap':bound},sort_keys=True))"
+          cached=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_cached_uv_root'];
+          assert len(cached)==(0 if windows else 4);
+          assert windows or {(r['materialized'],r['action']) for r in cached}==
+          {(m,a) for m in (False,True) for a in ('stamp','status')};
+          assert all(r['shell']=='bash' and r['network']=='disabled'
+          and r['ambient_calls']==r['acquisitions']==0 for r in cached);
+          print(json.dumps({'bridge_installer_seed':reports,'bridge_bound_bootstrap':bound,
+          'bridge_cached_uv_root':cached},sort_keys=True))"
       - name: Qualify interpreter-free POSIX Bridge root normalization
         if: runner.os != 'Windows'
         run: >-

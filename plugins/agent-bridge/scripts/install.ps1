@@ -697,9 +697,8 @@ function Initialize-SourceRuntime {
     } catch [System.IO.DirectoryNotFoundException] {
         if (-not (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN)) { return }
     }
-    if (-not $WheelProfile -and -not $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON) {
-        $seedPython = Resolve-NativeBootstrapPython -Action $Action -Root $InstallDir
-        if ($seedPython) { $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $seedPython }
+    if (-not $WheelProfile -and -not $script:driverPython -and -not $script:BridgeInstallerSelection) {
+        Initialize-BridgeBootstrap -Operation Inspect
     }
     $script:SourceRuntimeIdentity = Get-SourceRuntimeIdentity
     $script:SrcVersion = ($SourceRuntimeIdentity | ConvertFrom-Json).runtime_version

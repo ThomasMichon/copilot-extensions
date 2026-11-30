@@ -65,6 +65,7 @@ _initialize_bridge_bootstrap() {
     ((maximum_seconds >= timeout)) || timeout="$maximum_seconds"
     selection="$(
         unset BASH_ENV ENV
+        export INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-bridge}"
         trap - EXIT
         exec 5>&- 6>&- 7>&- 8>&- 9>&-
         if capture_native_process "$timeout" "$BASH" --noprofile --norc -c '

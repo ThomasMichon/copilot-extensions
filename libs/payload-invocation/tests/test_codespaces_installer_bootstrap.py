@@ -107,9 +107,10 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
         "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode,"
         "'runtime_version':'1.0.0'}))"
     )
-    pull_requests = seed.scripts.parent.name == "agent-pull-requests"
-    ssh = seed.scripts.parent.name == "agent-ssh"
-    bridge = seed.scripts.parent.name == "agent-bridge"
+    plugin = json.loads((seed.scripts.parent / "plugin.json").read_text())["name"]
+    pull_requests = plugin == "agent-pull-requests"
+    ssh = plugin == "agent-ssh"
+    bridge = plugin == "agent-bridge"
     source_identity = pull_requests or ssh or bridge
     stem = "pull_requests" if pull_requests else "ssh" if ssh else "bridge" if bridge else "codespaces"
     title = "PullRequests" if pull_requests else "Ssh" if ssh else "Bridge" if bridge else "Codespaces"
@@ -149,7 +150,8 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
             f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
             f"$WheelProfile=''\n$Action='install'\n$script:{title}InstallerSelection=$null\n"
-            + (f"$driverPython=$null\n$InstallDir={_quote(seed.root, shell)}\n" if bridge else "")
+            + (f"$driverPython=$null\n$InstallDir={_quote(seed.root, shell)}\n"
+               f"$ScriptDir={_quote(seed.scripts, shell)}\n" if bridge else "")
             +
             f"$PluginDir={_quote(seed.scripts.parent, shell)}\n$PackageVersion='1.0.0'\n"
             f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
@@ -363,6 +365,30 @@ def test_bridge_source_status_reuses_bootstrap(
     test_codespaces_installer_seed(seed, shell, materialized, "source-status", record_property)
 
 
+@pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] == "bash"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+@pytest.mark.parametrize("action", ("stamp", "status"))
+def test_bridge_cached_uv_follows_explicit_root(
+    seed: Seed, shell: str, materialized: bool, action: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    root = seed.root.with_name("custom bridge root")
+    seed.root.rename(root)
+    cached = root / "tool" / seed.uv.name
+    cached.parent.mkdir()
+    seed.uv.rename(cached)
+    environment = {key: value for key, value in seed.env.items() if key != "INSTALL_DIR"}
+    test_codespaces_installer_seed(
+        replace(seed, root=root, uv=cached, env=environment), shell, materialized,
+        "source-" + action, record_property,
+    )
+    record_property("bridge_cached_uv_root", json.dumps({
+        "shell": shell, "materialized": materialized, "action": action,
+        "network": "disabled", "acquisitions": 0, "ambient_calls": 0,
+    }))
+
+
 @pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] != "bash"))
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
 @pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
@@ -384,7 +410,8 @@ def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
         )
     entry = seed.scripts / "install.ps1"
     text, count = re.subn(
-        r"^function Write-Binstubs \{.*?^\}", "function Write-Binstubs {}",
+        r"^function Write-Binstubs \{.*?(?=^function Resolve-SnapshotInstallerEngineSource \{)",
+        "function Write-Binstubs {}\n\n",
         entry.read_text(), flags=re.M | re.S,
     )
     assert count == 1

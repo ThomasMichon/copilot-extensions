@@ -13,11 +13,13 @@ tools/run-tests payload-invocation --test-file tests/test_bridge_installer_paths
 
 Select `powershell` or `pwsh` on native Windows. The path-gated workflow keeps
 these controls in their own eight-minute job packet, without adding them to
-the retained command-readiness budget. It requires all **20 helper controls
+the retained command-readiness budget. It requires all **24 helper controls
 per POSIX host**, **26 per Windows host**, and **13 POSIX path controls** without
 skips. Windows additionally proves both real checkout-stamp layouts after
 making their fixture sources unavailable, and both closed-wheel/native-driver
 bindings with UV absent and no replacement selection.
+The Bash cases additionally retain cached UV at a non-default root, absent
+from PATH, across both source-qualified stamp/status entries and layouts.
 
 The fixture uses actual offline UV and prepared CPython 3.11.18, poisoned
 ambient selectors and the canonical raw/materialized support. It measures
@@ -37,3 +39,8 @@ Native skips are not passes. These are isolated source fixtures, not a
 production install, service/startup migration, network acquisition or installed
 adoption. Remaining constructor/feed, removal and registry producers retain
 their separate work and owners.
+
+When PowerShell Core is already available on POSIX,
+`test_bridge_bootstrap_pwsh_posix.py` reuses six inspection/source/snapshot
+fixtures to catch parser and fixture-handoff errors locally. It does not
+emulate Windows or replace either native Windows packet.
