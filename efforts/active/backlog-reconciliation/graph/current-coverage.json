@@ -841,7 +841,7 @@
     [8660, "inflow", "automation", 8, false, "metadata-only", "retained-prior", "three-frozen-source-base-binding-refusals-without-case-specific-correction"],
     [8669, "inflow", "member", 92, true, "semantic-snapshot", "pending", "qualified-change-evidence"],
     [8679, "inflow", "member", 3, true, "semantic-snapshot", "retained-current", "canonical-shell-parser-and-actual-installer-history-consumer-proof"],
-    [8715, "inflow", "member", 5, true, "semantic-snapshot", "retained-current", "allocation-source-credit-not-nonexpiring-native-installed-readiness"],
+    [8715, "inflow", "member", 5, true, "semantic-snapshot", "retained-current", "release-and-authorized-activation-credit-with-headed-native-journal-residual"],
     [8729, "inflow", "member", 20, true, "semantic-snapshot", "retained-current", "bounded-relay-source-not-whole-vault-transaction-ui-program"],
     [8736, "inflow", "member", 8, true, "metadata-only", "pending", "qualified-change-evidence"],
     [8796, "inflow", "member", 11, true, "semantic-snapshot", "pending", "qualified-change-evidence"],
@@ -3262,6 +3262,7 @@
     "8370_later_member_message_read_whole": true,
     "8826_reported_merge_and_final_head_independently_confirmed_metadata_only": true,
     "8370_validation_attributed_not_reexecuted_and_whole_parent_retained_open": true,
+    "8715_prior_completed_release_and_authorized_healthy_activation_credit_preserved": true,
     "already_current_not_reselected": [7950, 8645, 9281, 9357],
     "outcomes_at_retained_identity_observation": {
       "pending": 190,
