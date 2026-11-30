@@ -523,7 +523,7 @@
     [15054, "inflow", "automation", null, false, null, "retained-current", "original-publication-failure-unresolved-later-success-publishes-different-dev-source"],
     [15056, "inflow", "automation", null, false, null, "retained-current", "recorded-sigstore-verifier-initialization-failure-no-exact-source-recovery-proved"],
     [15091, "inflow", "member", null, false, null, "retained-new", "proposal-first-negotiated-hosted-selectors-optional-metadata-and-no-unfiltered-fallback"],
-    [15112, "inflow", "automation", null, false, null, "tracking-superseded-not-planned", "actual129th-open-case-in11966-with-ack-original-and-receiver-first-routing"],
+    [15112, "inflow", "automation", null, false, null, "retired-generated-report", "actual129th-open-case-in11966-with-ack-original-and-receiver-first-routing"],
     [15122, "inflow", "member", null, false, null, "retained-new", "bootstrap-deadline-and-persistent-appdomain-cleanup-fence-two-distinct-clauses"],
     [15124, "inflow", "member", null, false, null, "retained-new", "claimed-managed-bootstrap-native-profile-prerequisites-and-bounded-phase-attribution"]
   ],
