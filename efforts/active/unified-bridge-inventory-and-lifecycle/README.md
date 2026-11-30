@@ -82,9 +82,29 @@ or authority for installation, service changes or queue replay.
   update, with selected/installed source and protected-consumer preservation
   verified. The real scoped consumer still fails. A concurrent health and native
   stack control attributes one failure to a synchronous standalone Host registry
-  read on Bridge's event loop. Qualify a bounded, single-flight off-loop read
-  before the next source release and owner-led adoption. Other hosts and complete
-  consumer acceptance remain pending under their owners' gates.
+  read on Bridge's event loop. The bounded, shared off-loop correction merges
+  in #15092 as `cd58a1d49e5b` after current-head approval, required source CI,
+  both native OS jobs and zero unresolved threads. All ten authored blobs and
+  both commit trailers match the merge. Normal successor promotion
+  `46357601868` succeeds and Main #15098 merges as `7bd23e26ae8f`, Bridge
+  `0.9.595-dev1`. Its admitted Dev `fd26b95b6bee` contains the correction.
+  All six released content paths match; the logical admission template,
+  11,415-node order, 594 coverage targets, source bindings, 300-second budget
+  and disabled stop writer remain intact. The retained installer then completes
+  component adoption with exit 0 and confirms selected/serving identity,
+  exact installed source and protected-consumer preservation. Its first scoped
+  consumer still returns incomplete inventory. A later source snapshot joins
+  both original CLI conversations to their workspace scope; native-ID and
+  handle inspection and a bounded read pass. A new keyed common-selector
+  request reaches a new model turn in the unchanged native conversation.
+  Its original receipt reaches consumption, and a correlated qualified reply
+  reaches the initiating model. Global discovery stays incomplete. This does
+  not erase the earlier cold-cache failure, prove a busy-to-idle transition,
+  supply actual ACP evidence or complete the root. Local managed-session
+  discovery returns an empty list; another observed host has no eligible
+  existing ACP candidate. Other hosts and complete acceptance stay under
+  their owners' gates. See the
+  [registry-read delivery record](journal/2026/11.30-registry-read-stall.md).
   A separate native consumer also reports `Bootstrap host retirement is unconfirmed`
   at runtime admission. Preserve that blocker and its original Host through the
   retained runtime owner; the registry-read correction does not clear it or
@@ -717,6 +737,28 @@ conversation replacement, queued-message replay, access changes or any other
 excluded effect. The private control record preserves the original wording
 and intake reference.
 
+### Dedicated real-consumer validation
+
+Source: the authenticated operator's `bridge_validation_scope` chooser.
+The tool supplied no exact response timestamp. The original question and
+response remain in the driving owner's private approval record because the
+question names private deployment locations.
+
+Response: **`dedicated-validation`**, selecting **Authorize dedicated CLI/ACP
+validation and lifecycle follow-through (recommended)** over **Keep live
+validation to existing eligible conversations; continue authorized source work**.
+
+This authorizes dedicated disposable CLI and ACP conversations and managed
+workspaces through the retained owners for this Bridge goal. It includes
+create, list, send, read, stop, resume and end, retries after reviewed fixes,
+and cleanup of resources created for validation. Each run has a 30-minute
+limit, with at most one running validation conversation per hosting mode to
+limit host load. This is a validation class, not a revision-pinned attempt.
+Protected conversations, Bootstrap-retirement and installer-custody holds,
+the disabled stop writer, credentials, required review and CI remain unchanged.
+It does not authorize lifecycle operations on retained conversations, unrelated
+source repair, unknown-message replay or cleanup of another owner's resources.
+
 ## Plan
 
 ### Phase 1 - Review the contract and capture the inception
@@ -795,6 +837,9 @@ Installed fleet adoption is not claimed.
   A local existing-conversation request/reply preserves the native identity.
   Cross-host inventory remains unavailable for selected sources; complete
   qualified-return and fleet acceptance remain required.
+  The separately captured HTTP event-loop stall has a reviewed correction in
+  #15092, verified in normal Main #15098. Owner-led adoption and real consumer
+  revalidation remain required.
 - [x] Qualify the common exact identity selector and read-only `show` consumer
   over the negotiated provider contract before migrating effectful operations.
 - [x] Qualify opt-in exact local read/wait observations over the existing bounded
@@ -1032,6 +1077,7 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-11-30](journal/2026/11.30-registry-read-stall.md) - Registry-read stall correction, source merge and pending owner-led revalidation.
 - [2026-11-29](journal/2026/11.29-passive-scoped-inventory.md) - Passive cold-cache counterexample and exact native identity correction.
 - [2026-11-26](journal/2026/11.26-identity-pinned-resume.md) - Exact-resume merge, qualification and source-release return.
 - [2026-11-26](journal/2026/11.26-exact-managed-stop.md) - Exact managed-stop qualification and unknown teardown boundaries.
