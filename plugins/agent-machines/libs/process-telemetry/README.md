@@ -327,7 +327,7 @@ unknown (`null`); only an observing process owner can supply that final result.
 Native pre-interpreter errors, actual producer-shaped parser/logging causes and
 cross-process context remain separate integration work.
 
-### Native error-only support
+### Native evidence support
 
 The optional `agent-process-telemetry[command-errors]` provider exposes the
 build-time locator `process_telemetry.command_errors_assets.native_support_files()`.
@@ -392,6 +392,30 @@ fsync/power-loss promise or hard-kill completion inference.
 Native source integration is separate from availability of these assets.
 Existing generated dispatchers and adopter commands are not automatically
 adopted by this provider API.
+
+The same PowerShell asset additionally exposes `Write-CommandTraceEvidence`.
+It accepts a closed launch/setup code vocabulary, observed UTC time/duration,
+sequence, diagnostic correlation/parent IDs and the SDK's allowlisted metadata
+links. It accepts no free-form message, command arguments, output or prompt.
+The existing private append/rotation owner handles `command-trace.v1` beside
+error records; optional traces use zero-wait lock acquisition and return a
+Boolean without writing either terminal stream. Callers route unavailable
+coverage through their already-owned log and preserve the primary result.
+Observed child setup results use separate child scopes; they do not finish the
+enclosing launcher or establish backend acceptance. Missing completion remains
+unknown. The Bash error-only helper is unchanged: its native subprocess costs
+make it unsuitable for per-stage success tracing; the existing Bash formatter
+owns that integration instead.
+
+`native_powershell_support()` in `command_errors_assets` describes the script
+and permissions helper in the **already selected interpreter's** filesystem
+packages. It creates no bundle, process or runtime. Zip-only or incomplete
+resources report `available: false`. An independently updated launch planner
+may include this optional versioned metadata; old callers ignore it and old
+providers leave native trace coverage unavailable. Callers must also check the
+actual function surface. `PermissionsPath` selects the qualified
+`agent_procutil/private_paths.ps1`; existing materialized bundles retain their
+adjacent `private-paths.ps1` default.
 
 
 `process_telemetry.diagnostic_logs` is an optional stdlib-only implementation of

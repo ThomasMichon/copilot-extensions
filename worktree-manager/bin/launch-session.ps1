@@ -39,6 +39,86 @@ $script:PendingLaunchEvents = [Collections.Generic.List[string]]::new()
 $script:LaunchId = ([guid]::NewGuid().ToString('N').Substring(0, 12))
 $env:WORKTREE_LAUNCH_ID = $script:LaunchId
 $script:LaunchTimer = [Diagnostics.Stopwatch]::StartNew()
+$script:RetainedTraceEvents = [Collections.Generic.List[hashtable]]::new()
+$script:RetainedTraceSequence = 0L
+$script:RetainedTraceLinks = @{ launch_id = $script:LaunchId }
+$script:RetainedTraceWriter = $null
+$script:RetainedTracePermissions = $null
+$script:RetainedTraceWarned = $false
+
+function Write-RetainedLaunchTrace {
+    param(
+        [string]$Code, [Nullable[long]]$ExitCode = $null,
+        [string]$CorrelationId = $script:LaunchId, [string]$ParentId,
+        [long]$Sequence = -1, [double]$ElapsedMs = $script:LaunchTimer.Elapsed.TotalMilliseconds
+    )
+    $savedResult = $global:LASTEXITCODE
+    try {
+        if ($Sequence -lt 0) {
+            $Sequence = $script:RetainedTraceSequence
+            $script:RetainedTraceSequence++
+        }
+        $eventRecord = @{
+            Command = 'worktree-launch'; Source = 'worktree-manager'
+            CorrelationId = $CorrelationId; ParentId = $ParentId; Sequence = $Sequence
+            Code = $Code; ExitCode = $ExitCode; ElapsedMs = $ElapsedMs
+            ObservedAt = [DateTime]::UtcNow
+        }
+        if (-not $script:LaunchAdmitted) {
+            if ($script:RetainedTraceEvents.Count -lt 128) { $script:RetainedTraceEvents.Add($eventRecord) }
+            return
+        }
+        if (-not $script:RetainedTraceWriter) { return }
+        $eventRecord.Links = $script:RetainedTraceLinks
+        $eventRecord.PermissionsPath = $script:RetainedTracePermissions
+        if (-not (& $script:RetainedTraceWriter @eventRecord) -and -not $script:RetainedTraceWarned) {
+            $script:RetainedTraceWarned = $true
+            Write-SetupLog 'Retained command trace unavailable; inspect command-error discovery' 'WARN'
+        }
+    } catch {
+        if ($script:LaunchAdmitted -and -not $script:RetainedTraceWarned) {
+            $script:RetainedTraceWarned = $true
+            Write-SetupLog 'Retained command trace unavailable; inspect command-error discovery' 'WARN'
+        }
+    } finally { $global:LASTEXITCODE = $savedResult }
+}
+
+function Initialize-RetainedLaunchTrace {
+    param([object]$Support)
+    $savedResult = $global:LASTEXITCODE
+    try {
+        if (-not $script:LaunchAdmitted) { return }
+        if (-not $Support -or $Support.version -ne 1 -or $Support.available -ne $true) {
+            throw 'Selected runtime does not expose native support.'
+        }
+        foreach ($path in @($Support.powershell, $Support.permissions)) {
+            if (-not [IO.Path]::IsPathRooted($path) -or -not [IO.File]::Exists($path)) {
+                throw 'Selected native support unavailable.'
+            }
+        }
+        . ([string]$Support.powershell)
+        Set-Item Function:script:Write-CECommandEvidenceRecord `
+            -Value (Get-Command Write-CECommandEvidenceRecord -CommandType Function -ErrorAction Stop).ScriptBlock
+        $writer = Get-Command Write-CommandTraceEvidence -CommandType Function -ErrorAction Stop
+        foreach ($parameter in @('ParentId', 'Links', 'Sequence', 'ObservedAt', 'PermissionsPath')) {
+            if (-not $writer.Parameters.ContainsKey($parameter)) { throw 'Unsupported native evidence provider.' }
+        }
+        $script:RetainedTraceWriter = $writer
+        $script:RetainedTracePermissions = [string]$Support.permissions
+        foreach ($eventRecord in $script:RetainedTraceEvents) {
+            $eventRecord.Links = $script:RetainedTraceLinks
+            $eventRecord.PermissionsPath = $script:RetainedTracePermissions
+            if (-not (& $writer @eventRecord)) { throw 'Native evidence unavailable.' }
+        }
+    } catch {
+        $script:RetainedTraceWriter = $null
+        $script:RetainedTraceWarned = $true
+        Write-SetupLog 'Retained command trace unavailable from selected runtime; inspect command-error discovery' 'WARN'
+    } finally {
+        $script:RetainedTraceEvents.Clear()
+        $global:LASTEXITCODE = $savedResult
+    }
+}
 
 function Format-SetupLine {
     param(
@@ -153,6 +233,7 @@ function Write-PlanDiagnostics {
 }
 
 function Initialize-LaunchDiagnostics {
+    param([object]$TraceSupport)
     if ($script:LaunchAdmitted) { return }
     $script:LaunchAdmitted = $true
     $env:WORKTREE_SETUP_LOG = $script:SetupLog
@@ -175,6 +256,8 @@ function Initialize-LaunchDiagnostics {
     $script:PendingSetupLogs.Clear()
     foreach ($eventName in $script:PendingLaunchEvents) { Write-LaunchTrace $eventName }
     $script:PendingLaunchEvents.Clear()
+    Initialize-RetainedLaunchTrace $TraceSupport
+    Write-RetainedLaunchTrace 'target-admitted'
 }
 
 function Assert-LaunchTarget {
@@ -235,6 +318,7 @@ function Assert-RefreshTarget {
 # ---------------------------------------------------------------------------
 $script:LaunchWorktreeId = $null
 trap {
+    Write-RetainedLaunchTrace 'launcher-unknown' -ExitCode 70
     $errorMessage = $_.Exception.Message
     $errorLine = if ($_.InvocationInfo) {
         " at $($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber)"
@@ -320,6 +404,7 @@ while ($index -lt $CopilotArgs.Count) {
 $CopilotArgs = $FilteredArgs
 Write-SetupLog 'launch-session.ps1 starting'
 Write-LaunchTrace 'launcher_start'
+Write-RetainedLaunchTrace 'launcher-start'
 if ($CopilotPassthrough.Count -gt 0) {
     Write-SetupLog "Copilot passthrough: $($CopilotPassthrough.Count) argument(s)"
 }
@@ -663,6 +748,9 @@ function Invoke-SetupCommand {
     $actionTimer = [Diagnostics.Stopwatch]::StartNew()
     $actionExitCode = $null
     $actionSpawnError = $null
+    $setupTraceId = [Guid]::NewGuid().ToString('N')
+    Write-RetainedLaunchTrace 'setup-start' -CorrelationId $setupTraceId `
+        -ParentId $script:LaunchId -Sequence 0 -ElapsedMs 0
     Write-SetupStatus "$Label starting" -Seconds 0 -Scope $Scope -State starting
     $actionErrorPreference = $ErrorActionPreference
     $actionNativeErrorPreference = $PSNativeCommandUseErrorActionPreference
@@ -685,6 +773,8 @@ function Invoke-SetupCommand {
     }
     $duration = $actionTimer.Elapsed.TotalSeconds
     if ($actionSpawnError) {
+        Write-RetainedLaunchTrace 'setup-spawn-failed' -ExitCode 1 -CorrelationId $setupTraceId `
+            -ParentId $script:LaunchId -Sequence 1 -ElapsedMs $actionTimer.Elapsed.TotalMilliseconds
         Write-SetupStatus "$Label spawn failed; continuing" 'WARN' -Seconds $duration -Scope $Scope -State failed -Completed
         Write-SetupLog "$Label error: $actionSpawnError" 'WARN'
         return 1
@@ -693,6 +783,8 @@ function Invoke-SetupCommand {
     } else {
         Write-SetupStatus "$Label done (exit 0)" -Seconds $duration -Scope $Scope -State done -Completed
     }
+    Write-RetainedLaunchTrace 'setup-returned' -ExitCode $actionExitCode -CorrelationId $setupTraceId `
+        -ParentId $script:LaunchId -Sequence 1 -ElapsedMs $actionTimer.Elapsed.TotalMilliseconds
     return $actionExitCode
 }
 
@@ -772,6 +864,7 @@ if ($script:LaunchProject) {
 $resolveArgs += @('resolve') + $CopilotArgs
 Write-SetupLog "Calling agent_worktrees resolve"
 Write-LaunchTrace 'resolve_start'
+Write-RetainedLaunchTrace 'resolve-start'
 
 $savedStartupFinalize = $env:AGENT_WORKTREES_FINALIZE_STARTUP_MANIFEST
 try {
@@ -795,6 +888,7 @@ if (-not $jsonOutput) {
 # ── Parse the JSON plan ──────────────────────────────────────────────────
 
 $plan = ($jsonOutput -join "`n") | ConvertFrom-Json -ErrorAction Stop
+Write-RetainedLaunchTrace 'resolve-returned'
 
 # Non-interactive resolves (`resolve --json --worktree-id` / `--json --new`,
 # used by agent-bridge ACP launches) emit the bridge's nested plan shape:
@@ -840,7 +934,16 @@ if ($plan.action -eq 'exec') {
     if ($plan.project) { $script:LaunchProject = [string]$plan.project }
     $policyPath = if ($plan.status_path) { [string]$plan.status_path } else { [string]$plan.work_dir }
     Assert-LaunchTarget -Path $policyPath
-    Initialize-LaunchDiagnostics
+    foreach ($pair in @(
+        @('worktree_id', $plan.worktree_id),
+        @('attempt_id', $plan.launch_attempt_id),
+        @('resolution_id', $plan.launch_attempt_receipt.operation_id)
+    )) {
+        if ($pair[1] -and [string]$pair[1] -cmatch '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\z') {
+            $script:RetainedTraceLinks[$pair[0]] = [string]$pair[1]
+        }
+    }
+    Initialize-LaunchDiagnostics -TraceSupport $plan.command_trace_support
 }
 
 # Feed the crash-detector trap a stable, cheap worktree-id reference so it
@@ -907,7 +1010,7 @@ if ($plan.action -eq 'remote') {
 # picker on the new version.
 if ($plan.action -eq 'refresh') {
     Assert-RefreshTarget
-    Initialize-LaunchDiagnostics
+    Initialize-LaunchDiagnostics -TraceSupport $plan.command_trace_support
     $script:StageJob = Start-UpdateStage
     Write-SetupLog 'Picker refresh -- running full update and relaunching'
     # The explicit "Update available" -> enter gesture runs the SAME
@@ -2605,4 +2708,5 @@ try {
     }
 }
 
+Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $copilotExit
 exit $copilotExit

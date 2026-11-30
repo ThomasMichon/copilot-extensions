@@ -2,6 +2,25 @@
 from __future__ import annotations
 
 from importlib.resources import files
+from pathlib import Path
+
+
+def native_powershell_support() -> dict[str, object]:
+    """Describe usable files in this selected runtime without staging assets.
+
+    Zip resources and incomplete providers are unavailable; callers must retain
+    their existing behavior rather than provisioning a replacement runtime.
+    """
+    native = files("process_telemetry").joinpath("native").joinpath("command-errors.ps1")
+    permissions = files("agent_procutil").joinpath("private_paths.ps1")
+    if not isinstance(native, Path) or not isinstance(permissions, Path):
+        return {"version": 1, "available": False}
+    if not native.is_file() or not permissions.is_file():
+        return {"version": 1, "available": False}
+    return {
+        "version": 1, "available": True,
+        "powershell": str(native.resolve()), "permissions": str(permissions.resolve()),
+    }
 
 
 def native_support_files() -> dict[str, bytes]:
