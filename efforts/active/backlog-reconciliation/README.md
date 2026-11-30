@@ -522,15 +522,15 @@ the non-public approval conversation.
 
 ## Plan
 
-The [three-arrival comparison](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md)
-records a complete paired 575-open observation with three arrivals and no
-departures. Qualified whole #15122/#15124 remain distinct useful native/
-bootstrap requests. One complete #15112 installed-TTY case is proposed for
-additive receiving in OPEN #11966, preserving its unknown primary cause,
-original source/run and all incumbent acceptance/custody/routing gates.
-No issue effect or reduction is claimed before separate actual receiving and
-disposition audits. At the actual 575 identities there are 41 pending,
-472 current-retained and fourteen retained-new studies. The
+The [three-arrival comparison and audited outcome](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md#actual-independent-not_planned-disposition)
+preserve qualified whole #15122/#15124 as distinct useful native/bootstrap
+requests. Exact whole #15112 case receiving in OPEN #11966 precedes its
+independently verified NOT_PLANNED redundant-token retirement.
+All 129 technical cases, incumbent discussions/custody and receiver-first
+recurrence routing remain; this is one tracking reduction, not a fix.
+The complete paired post-disposition observation is 574 OPEN with no arrivals
+and only that audited departure: 41 pending, 472 current-retained and thirteen
+retained-new studies. The historical 575 observation and the
 [preceding complete pending-gap comparison](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
 and every source/copy/native/resource boundary remain in the journal.
 
