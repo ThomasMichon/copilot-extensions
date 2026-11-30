@@ -28,6 +28,7 @@ import pytest
 from agent_machines import managed_python_tool as T
 from agent_machines import package_source
 from agent_machines import resources as R
+from agent_machines.managed_python_tool_assets import LAUNCHER_PY
 from agent_machines.manifest import ManifestError, load_package
 from agent_machines.resources import ResourceContext, apply_resources
 
@@ -1063,7 +1064,7 @@ def test_launcher_directories_are_collected_only_once_no_launcher_of_ours_runs_t
     legacy = rig.root / T.LEGACY_LAUNCHER_DIR  # the unversioned layout an earlier build wrote
     legacy.mkdir()
     (legacy / "launcher.py").write_text("raise SystemExit(1)\n")
-    launcher = T.LAUNCHER_PY
+    launcher = LAUNCHER_PY
     monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 2\n")
     rig.set_version("0.2.0")
     assert rig.reconcile().action == "update"
@@ -1093,7 +1094,7 @@ def test_a_launcher_left_in_a_former_bin_dir_keeps_its_launcher_directory(
     assert rig.reconcile().action == "install"
     old_shim, old_dir = rig.shim(), _launcher_dir(rig)
     old_shims = [rig.shim(entry) for entry in ("demo-a", "demo-b")]
-    launcher = T.LAUNCHER_PY
+    launcher = LAUNCHER_PY
     monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 2\n")
     rig.bin = tmp_path / "bin2"
     rig.set_version("0.2.0")
@@ -1122,7 +1123,7 @@ def test_launcher_directories_are_kept_when_a_recorded_launcher_cannot_be_checke
     _fake_uv_on_path(tmp_path, monkeypatch)
     assert rig.reconcile().action == "install"
     old_shim, old_dir = rig.shim(), _launcher_dir(rig)
-    monkeypatch.setattr(T, "LAUNCHER_PY", T.LAUNCHER_PY + "\n# generation 2\n")
+    monkeypatch.setattr(T, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 2\n")
     rig.bin = tmp_path / "bin2"
     rig.set_version("0.2.0")
     assert rig.reconcile().action == "update"
@@ -1134,7 +1135,7 @@ def test_launcher_directories_are_kept_when_a_recorded_launcher_cannot_be_checke
         return real(path)
 
     monkeypatch.setattr(T, "_launcher_text", unreadable)
-    monkeypatch.setattr(T, "LAUNCHER_PY", T.LAUNCHER_PY + "\n# generation 3\n")
+    monkeypatch.setattr(T, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 3\n")
     rig.set_version("0.3.0")
     assert rig.reconcile().action == "update"
     assert old_dir.is_dir()  # what the unchecked launcher runs is unknown: nothing is collected
@@ -1155,7 +1156,7 @@ def test_an_ownership_record_from_before_launchers_were_recorded_pins_their_dire
     (rig.root / T.OWNER_FILE).write_text(
         json.dumps({"schema": 1, "manager": T.MANAGER, "id": "demo-tool"}), encoding="utf-8",
     )
-    launcher = T.LAUNCHER_PY
+    launcher = LAUNCHER_PY
     rig.bin = tmp_path / "bin2"
     for generation, version in ((2, "0.2.0"), (3, "0.3.0")):
         monkeypatch.setattr(T, "LAUNCHER_PY", launcher + f"\n# generation {generation}\n")
@@ -1190,7 +1191,7 @@ def test_launchers_published_through_a_relative_bin_dir_are_recorded_by_absolute
     record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
     assert str(old_shim) in record["launchers"] and all(Path(p).is_absolute() for p in record["launchers"])
     monkeypatch.chdir(second)  # the same relative value now names another directory
-    monkeypatch.setattr(T, "LAUNCHER_PY", T.LAUNCHER_PY + "\n# generation 2\n")
+    monkeypatch.setattr(T, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 2\n")
     rig.set_version("0.2.0")
     assert rig.reconcile().action == "update"
     assert (second / "rel-bin" / old_shim.name).is_file()
@@ -1332,6 +1333,8 @@ def test_without_the_prepared_python_a_launch_fails_with_an_action_and_downloads
 def test_a_real_uv_launch_without_a_matching_managed_python_does_not_download_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert UV is not None
+    uv = UV
     rig = Rig(tmp_path, monkeypatch, real_venv=True)
     request = "{}.{}".format(*sys.version_info[:2])  # a released version, matched by the host interpreter
     rig.overrides["python"] = request
@@ -1346,7 +1349,7 @@ def test_a_real_uv_launch_without_a_matching_managed_python_does_not_download_on
     env["PATH"] = str(Path(HOST_PYTHON).parent) + os.pathsep + env.get("PATH", "")  # and first on PATH
     probe_env = {key: value for key, value in env.items() if key not in HOSTILE_SELECTION}
     found = subprocess.run(  # uv itself would accept it when system interpreters are allowed
-        [UV, "python", "find", "--no-project", "--no-python-downloads", request],
+        [uv, "python", "find", "--no-project", "--no-python-downloads", request],
         capture_output=True, text=True, timeout=60, env=probe_env,
     )
     if found.returncode != 0:
@@ -1770,7 +1773,12 @@ def test_build_slot_admission_and_launchers_all_use_the_one_exact_patch(
     rig.overrides["python"] = "3.11"  # the X.Y request RedirectionGuard refuses (os error 448)
     rig.exact = lambda request: "3.11.18" if rig.prepared else None  # nothing prepared until restore
     asked: list[str] = []
-    monkeypatch.setattr(T, "_find_managed", lambda uv, request: asked.append(request) or rig.found)
+
+    def find_managed(uv: str, request: str) -> Path | None:
+        asked.append(request)
+        return rig.found
+
+    monkeypatch.setattr(T, "_find_managed", find_managed)
     assert rig.reconcile().action == "install"
     assert rig.prepared == ["3.11"]
     argv = {step: args for step, _cwd, args in rig.uv.invocations}
