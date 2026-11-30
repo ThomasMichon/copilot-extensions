@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable, Iterator
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import Any, cast
 
 from . import config
 from .cache import _path_exists
@@ -30,6 +32,8 @@ _HELPER_BOOTSTRAP = (
     "import sys;sys.path.insert(0,sys.argv.pop(1));"
     "import runpy;runpy.run_module('agent_vault.cache_recovery',run_name='__main__',alter_sys=True)"
 )
+JSON = dict[str, Any]
+FileStamp = tuple[int, ...]
 
 
 class CacheSelectionRequired(CacheProtectionError):
@@ -40,9 +44,9 @@ class CacheSelectionRequired(CacheProtectionError):
         self.missing_compartment = missing_compartment
 
 
-def _json(raw):
-    def unique(pairs):
-        result = {}
+def _json(raw: str | bytes) -> Any:
+    def unique(pairs: list[tuple[str, Any]]) -> JSON:
+        result: JSON = {}
         for key, value in pairs:
             if key in result:
                 raise ValueError("duplicate recovery field")
@@ -52,8 +56,9 @@ def _json(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
-def _windows():
-    return WindowsSecurity() if os.name == "nt" else None
+def _windows() -> WindowsSecurity | None:
+    factory = cast(Callable[[], WindowsSecurity], WindowsSecurity)
+    return factory() if os.name == "nt" else None
 
 
 def source_key(base: Path) -> str:
@@ -74,7 +79,7 @@ def source_key(base: Path) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def _private_directory(path: Path, windows) -> None:
+def _private_directory(path: Path, windows: WindowsSecurity | None) -> None:
     if windows:
         windows.create(path, directory=True)
     else:
@@ -82,7 +87,7 @@ def _private_directory(path: Path, windows) -> None:
     _require(path, windows, directory=True)
 
 
-def _current_directory(path: Path, windows) -> None:
+def _current_directory(path: Path, windows: WindowsSecurity | None) -> None:
     _require(path, windows, directory=True)
     if _path_exists(path / DIRECTORY):
         raise CacheProtectionError("nested protected cache recovery selection")
@@ -98,7 +103,7 @@ def _paths(base: Path, source: str) -> tuple[Path, Path, Path]:
     return parent, compartment, compartment / "recovery.json"
 
 
-def _validate_record(record, source: str) -> dict:
+def _validate_record(record: Any, source: str | None) -> JSON:
     if (
         not isinstance(record, dict)
         or set(record) != {"version", "source", "created_at", "original"}
@@ -134,7 +139,7 @@ def _validate_record(record, source: str) -> dict:
     return record
 
 
-def selected_cache(base: Path) -> tuple[Path, dict | None]:
+def selected_cache(base: Path) -> tuple[Path, JSON | None]:
     parent = base / DIRECTORY
     if not _path_exists(parent):
         return base, None
@@ -162,12 +167,12 @@ def selected_cache(base: Path) -> tuple[Path, dict | None]:
     return current, record
 
 
-def require_source(base: Path, record: dict | None) -> None:
+def require_source(base: Path, record: JSON | None) -> None:
     if record is None or record["source"] != source_key(base):
         raise CacheProtectionError("selected Vault changed during cache recovery")
 
 
-def _bytes(path: Path, limit: int) -> tuple[bytes, tuple]:
+def _bytes(path: Path, limit: int) -> tuple[bytes, FileStamp]:
     before = _ordinary(path, directory=False)
     if before.st_size > limit:
         raise OSError("legacy protected cache exceeds the adoption byte limit")
@@ -184,9 +189,11 @@ def _bytes(path: Path, limit: int) -> tuple[bytes, tuple]:
     return value, stamp
 
 
-def _copy_originals(base: Path, compartment: Path, snapshot: str, windows) -> dict:
-    values = {}
-    stamps = {}
+def _copy_originals(
+    base: Path, compartment: Path, snapshot: str, windows: WindowsSecurity | None,
+) -> JSON:
+    values: dict[str, bytes | None] = {}
+    stamps: dict[str, FileStamp | None] = {}
     for name in FILES:
         path = base / name
         if _path_exists(path):
@@ -216,7 +223,7 @@ def _copy_originals(base: Path, compartment: Path, snapshot: str, windows) -> di
     }
 
 
-def require_coordinated(base: Path, record: dict | None) -> None:
+def require_coordinated(base: Path, record: JSON | None) -> None:
     if record is None:
         return
     require_source(base, record)
@@ -226,7 +233,7 @@ def require_coordinated(base: Path, record: dict | None) -> None:
         raise CacheProtectionError("legacy credential replacement coordination is pending")
 
 
-def _import_pending(store: dict, current: Path) -> None:
+def _import_pending(store: JSON, current: Path) -> None:
     from .cache import PersistentCache
 
     cache = PersistentCache(current)
@@ -250,11 +257,11 @@ def _import_pending(store: dict, current: Path) -> None:
 
 def _inspect_original(
     base: Path, source: str | None, snapshot: str | None, *, coordinate: bool = False,
-) -> dict:
+) -> JSON:
     from .cache import PersistentCache
 
     class OriginalCache(PersistentCache):
-        def _refresh_selection(self):
+        def _refresh_selection(self) -> None:
             pass  # The bounded helper reads originals, never the active selection.
 
     if source is not None and source_key(base) != source:
@@ -277,7 +284,7 @@ def _inspect_original(
                 store = cache._read_store(readonly=True, strict=True)
             except (OSError, RuntimeError, ValueError, ImportError) as exc:
                 unavailable = False
-                cause = exc
+                cause: BaseException | None = exc
                 while cause is not None:
                     unavailable |= isinstance(cause, (OSError, ImportError))
                     cause = cause.__cause__
@@ -286,7 +293,7 @@ def _inspect_original(
                 if source is None:
                     return {"state": "unreadable"}
                 try:
-                    original = _copy_originals(base, compartment, snapshot, windows)
+                    original = _copy_originals(base, compartment, cast(str, snapshot), windows)
                 except OSError:
                     original = {"state": "preserved-in-place", "reason": "legacy-io"}
                 return {
@@ -309,10 +316,11 @@ def _inspect_original(
 
 def _inspect_bounded(
     base: Path, source: str | None, snapshot: str | None, *, coordinate: bool = False,
-) -> dict:
+) -> JSON:
     from agent_procutil.owned_budget import OwnedExecutionBudget
     from agent_procutil.owned_process import run_caller_owned
 
+    root, native_default = config.configuration_selection(strict=True)
     try:
         result = run_caller_owned(
             [sys.executable, "-I", "-c", _HELPER_BOOTSTRAP,
@@ -320,7 +328,10 @@ def _inspect_bounded(
             input_text=json.dumps({
                 "base": str(base), "source": source, "snapshot": snapshot,
                 "coordinate": coordinate,
+                "configuration_root": root or os.getcwd(),
+                "native_default": native_default,
             }),
+            cwd=os.getcwd(),
             timeout=ADOPTION_SECONDS, max_stdout_bytes=4096, max_stderr_bytes=4096,
             budget=OwnedExecutionBudget.from_timeout(ADOPTION_SECONDS + 2.0, cleanup_reserve=2.0),
         )
@@ -342,11 +353,11 @@ def _inspect_bounded(
     if coordinate:
         if report not in ({"state": "coordinated"}, {"state": "waiting"}):
             raise CacheProtectionError("invalid protected cache coordination response")
-        return report
+        return cast(JSON, report)
     if report == {"state": "compatible"}:
-        return report
+        return cast(JSON, report)
     if source is None and report == {"state": "unreadable"}:
-        return report
+        return cast(JSON, report)
     if (
         not isinstance(report, dict) or set(report) != {"state", "original", "coordinated"}
         or type(report["coordinated"]) is not bool
@@ -361,7 +372,7 @@ def _inspect_bounded(
 
 
 @contextlib.contextmanager
-def _replacement_guard(base: Path):
+def _replacement_guard(base: Path) -> Iterator[bool]:
     from .cache import PersistentCache
 
     with contextlib.ExitStack() as stack:
@@ -373,7 +384,7 @@ def _replacement_guard(base: Path):
             yield True
 
 
-def _coordinate_selected(base: Path, record: dict, *, publication_locked: bool = False) -> dict:
+def _coordinate_selected(base: Path, record: JSON, *, publication_locked: bool = False) -> JSON:
     result = {"state": "recovering", "original": record["original"]}
     windows = _windows()
     _, compartment, _ = _paths(base, record["source"])
@@ -400,7 +411,7 @@ def _coordinate_selected(base: Path, record: dict, *, publication_locked: bool =
     return result
 
 
-def prepare_cache(base: Path) -> dict:
+def prepare_cache(base: Path) -> JSON:
     from .cache import PersistentCache
 
     base = base.absolute()
@@ -491,7 +502,7 @@ def prepare_cache(base: Path) -> dict:
             return {"state": "recovering", "original": record["original"]}
 
 
-def status_command(args) -> int:
+def status_command(args: object) -> int:
     from .cache import get_cache
 
     status = get_cache().status()
@@ -517,12 +528,21 @@ def status_command(args) -> int:
 
 
 def _main() -> int:
+    from .invocation import use_configuration_root
+
     try:
         request = _json(sys.stdin.buffer.read(16385))
         if (
             not isinstance(request, dict)
-            or set(request) != {"base", "source", "snapshot", "coordinate"}
+            or set(request) != {
+                "base", "source", "snapshot", "coordinate",
+                "configuration_root", "native_default",
+            }
             or type(request["coordinate"]) is not bool
+            or type(request["native_default"]) is not bool
+            or not isinstance(request["configuration_root"], str)
+            or not Path(request["configuration_root"]).is_absolute()
+            or not Path(request["configuration_root"]).is_dir()
             or not isinstance(request["base"], str) or not Path(request["base"]).is_absolute()
             or not (
                 request["source"] is None and request["snapshot"] is None
@@ -533,10 +553,13 @@ def _main() -> int:
             )
         ):
             return 1
-        result = _inspect_original(
-            Path(request["base"]), request["source"], request["snapshot"],
-            coordinate=request["coordinate"],
-        )
+        with use_configuration_root(
+            request["configuration_root"], native_default=request["native_default"],
+        ):
+            result = _inspect_original(
+                Path(request["base"]), request["source"], request["snapshot"],
+                coordinate=request["coordinate"],
+            )
         print(json.dumps(result, sort_keys=True))
         return 0
     except (OSError, RuntimeError, ValueError, ImportError):

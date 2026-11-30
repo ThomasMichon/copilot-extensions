@@ -66,6 +66,14 @@ Queued cache warming retains that provenance alongside its root and revalidates
 it in the worker. Removal or protected-field replacement refuses the work;
 an explicitly selected root keeps its existing non-default semantics.
 
+The isolated cache-recovery inspector retains the parent's selected invocation
+or resident root and native-default provenance through its private request.
+The child validates that directory and rebinds the selection before checking
+cache-source identity. It revalidates native-default restrictions rather than
+turning a default into an unrestricted explicit root. Caller cwd and relative
+native configuration selectors remain unchanged; recovery never selects a
+different Vault merely because inspection runs in another process.
+
 A malformed, missing or unsafe selected default refuses rather than selecting
 another database; an unrelated default cannot veto an explicit owner.
 Without this setting, existing repository and optional-peer
