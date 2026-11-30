@@ -153,7 +153,8 @@ def acquire(
         "--credential-command", json.dumps(binding.credential_command),
         "--max-credential-requests", "64", "--seconds", str(remaining), "--json",
     ], timeout=remaining, checkpoint=checkpoint, qualified=True,
-        budget=budget, on_admitted=lambda: on_admitted(budget.execution_deadline))
+        budget=budget,
+        on_admitted=lambda: on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS))
     if result.returncode:
         raise RepositoryNativeUnavailable(qualified=True)
     return decode(result.stdout, binding, numbers)

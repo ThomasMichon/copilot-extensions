@@ -524,8 +524,10 @@ def test_native_inventory_web_origin_reaches_batch_projection_without_rekeying(
     assert calls == [(1, 2)]
 
 
+# The second case leaves a positive budget that is still below the launch floor.
+@pytest.mark.parametrize("advance", [1, -10])
 def test_native_cutoff_is_rechecked_after_actual_replay_lock_contention(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, advance: int,
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from agent_pull_requests import snapshot_batch_state
@@ -550,7 +552,7 @@ def test_native_cutoff_is_rechecked_after_actual_replay_lock_contention(
                 expires_at=int(time.time()) + 60, checkpoint=None, deadline=deadline,
             )
             assert attempted.wait(5)
-            native_clock[0] = deadline + 1
+            native_clock[0] = deadline + advance
         assert future.result(5) == [(target, None)]
     assert not calls
     assert json.loads(store.path.read_bytes())["github_snapshot_batches"]["scopes"] == []
