@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
 
 PREFIX_REFUSAL_PROTOCOL = "agent-worktrees.pr-snapshot-batch-refusal/v1"
+# A query admitted with less time than this cannot settle, leaving an unresolved fence.
+MINIMUM_QUERY_SECONDS = 10
 
 
 def qualify(value: object) -> None:
@@ -137,7 +139,7 @@ def acquire(
 ) -> tuple[dict[int, PRSnapshot | None], Document | None, bool]:
     budget = OwnedExecutionBudget(deadline - 1, 2)
     remaining = min(60, math.floor(budget.execution_deadline - time.monotonic()))
-    if remaining < 1:
+    if remaining < MINIMUM_QUERY_SECONDS:
         raise RepositoryNativeUnavailable(qualified=True)
     if binding.snapshot_batch != PROTOCOL or not 1 <= len(numbers) <= 10 or (
         len(set(numbers)) != len(numbers)
@@ -151,7 +153,8 @@ def acquire(
         "--credential-command", json.dumps(binding.credential_command),
         "--max-credential-requests", "64", "--seconds", str(remaining), "--json",
     ], timeout=remaining, checkpoint=checkpoint, qualified=True,
-        budget=budget, on_admitted=lambda: on_admitted(budget.execution_deadline))
+        budget=budget,
+        on_admitted=lambda: on_admitted(budget.execution_deadline - MINIMUM_QUERY_SECONDS))
     if result.returncode:
         raise RepositoryNativeUnavailable(qualified=True)
     return decode(result.stdout, binding, numbers)
