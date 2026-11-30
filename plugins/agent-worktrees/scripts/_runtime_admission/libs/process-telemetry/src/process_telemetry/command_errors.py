@@ -24,8 +24,10 @@ from single_instance_lease.operation import OperationLock, OperationLockedError
 from .diagnostic_logs import MAINTENANCE_SECONDS, MAX_BYTES, DiagnosticLog
 
 SCHEMA = "command-error.v1"
+TRACE_SCHEMA = "command-trace.v1"
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z")
 _PHASES = {"entry", "parser", "application", "child", "completion"}
+_TRACE_LINKS = {"attempt_id", "resolution_id", "operation_id", "launch_id", "worktree_id"}
 _CURRENT: contextvars.ContextVar[CommandErrorRecorder | None] = contextvars.ContextVar(
     "command_error_recorder", default=None,
 )
@@ -111,6 +113,7 @@ class CommandErrorRecorder:
         self._store: DiagnosticLog | None = None
         self._warned = False
         self._locks = {os.getpid(): threading.RLock()}
+        self._trace_sequences: dict[int, int] = {}
 
     def _degraded(self, error: Exception) -> None:
         self.last_error = type(error).__name__
@@ -174,9 +177,6 @@ class CommandErrorRecorder:
                 datetime.now(timezone.utc) if observed_at is None
                 else datetime.fromtimestamp(observed_at, timezone.utc)
             ).isoformat()
-            if self._store is None:
-                _prepare(self.directory)
-            store = self._writer()
             event: dict[str, Any] = {
                 "schema": SCHEMA, "ts": timestamp,
                 "command": self.command, "source": self.source, "phase": phase,
@@ -186,13 +186,79 @@ class CommandErrorRecorder:
             }
             if self.parent_id:
                 event["parent_id"] = self.parent_id
-            store.last_error = None
-            store.write_event(event)
-            self.last_error = store.last_error
-            return self.last_error is None
+            return self._persist(event)
         except Exception as error:
             self._degraded(error)
             return False
+
+    def _persist(self, event: dict[str, Any]) -> bool:
+        if self._store is None:
+            _prepare(self.directory)
+        store = self._writer()
+        store.last_error = None
+        store.write_event(event)
+        self.last_error = store.last_error
+        return self.last_error is None
+
+    def record_trace(
+        self, event: str, code: str, message: str, *, phase: str,
+        exit_code: int | None = None, elapsed_ms: float | None = None,
+        links: dict[str, str] | None = None, observed_at: float | None = None,
+        completeness: str = "producer-shaped",
+    ) -> bool:
+        """Retain an explicit producer scope, not process or backend acceptance.
+
+        Call from an existing off-callback writer. No worker starts here; the
+        same private custody and elapsed retention own errors and traces.
+        Messages and links must exclude arguments, prompts and request content.
+        """
+        with self._process_lock():
+            try:
+                _identifier(code)
+                if event not in {"start", "stage", "finish", "unknown"} or phase not in _PHASES:
+                    raise ValueError("invalid command trace boundary")
+                if type(exit_code) not in (int, type(None)):
+                    raise ValueError("invalid command trace result")
+                if event not in {"finish", "unknown"} and exit_code is not None:
+                    raise ValueError("command trace result requires an observed outcome")
+                if elapsed_ms is not None and (
+                    type(elapsed_ms) not in (int, float)
+                    or not math.isfinite(elapsed_ms) or elapsed_ms < 0
+                ):
+                    raise ValueError("invalid command trace duration")
+                if observed_at is not None and (
+                    type(observed_at) not in (int, float) or not math.isfinite(observed_at)
+                ):
+                    raise ValueError("invalid command trace time")
+                if completeness not in {"producer-shaped", "metadata-only", "incomplete"}:
+                    raise ValueError("invalid command trace completeness")
+                if links is not None and (
+                    type(links) is not dict or set(links) - _TRACE_LINKS
+                ):
+                    raise ValueError("invalid command trace links")
+                safe_links = {key: _identifier(value) for key, value in (links or {}).items()}
+                pid = os.getpid()
+                sequence = self._trace_sequences.get(pid, 0)
+                self._trace_sequences[pid] = sequence + 1
+                timestamp = (
+                    datetime.now(timezone.utc) if observed_at is None
+                    else datetime.fromtimestamp(observed_at, timezone.utc)
+                ).isoformat()
+                record: dict[str, Any] = {
+                    "schema": TRACE_SCHEMA, "ts": timestamp,
+                    "command": self.command, "source": self.source,
+                    "correlation_id": self.correlation_id, "pid": pid,
+                    "sequence": sequence, "event": event, "phase": phase,
+                    "code": code, "message": safe_diagnostic_text(message, 1600),
+                    "exit_code": exit_code, "elapsed_ms": elapsed_ms,
+                    "completeness": completeness, **safe_links,
+                }
+                if self.parent_id:
+                    record["parent_id"] = self.parent_id
+                return self._persist(record)
+            except Exception as error:
+                self._degraded(error)
+                return False
 
     def maintain(self, *, force: bool = False) -> None:
         """Bound startup maintenance; explicit force requests the full history.
@@ -284,14 +350,47 @@ def recent_errors(
     max_files: int = 16,
 ) -> dict[str, Any]:
     """Read bounded tails and inventory without creating storage or taking locks."""
+    return _recent(directory, limit=limit, max_bytes=max_bytes, max_files=max_files)
+
+
+def recent_traces(
+    directory: Path | None = None, *, limit: int = 20, max_bytes: int = 262144,
+    max_files: int = 16, command: str | None = None, correlation_id: str | None = None,
+    attempt_id: str | None = None, launch_id: str | None = None,
+) -> dict[str, Any]:
+    """Inspect opted-in traces; missing terminal evidence never implies success."""
+    filters = {
+        key: _identifier(value) for key, value in (
+            ("command", command), ("correlation_id", correlation_id),
+            ("attempt_id", attempt_id), ("launch_id", launch_id),
+        ) if value is not None
+    }
+    return _recent(
+        directory, limit=limit, max_bytes=max_bytes, max_files=max_files,
+        trace_filters=filters,
+    )
+
+
+def _recent(
+    directory: Path | None, *, limit: int, max_bytes: int, max_files: int,
+    trace_filters: dict[str, str] | None = None,
+) -> dict[str, Any]:
     if not 1 <= limit <= 1000 or not 1 <= max_files <= 128 or not 1 <= max_bytes <= 4194304:
         raise ValueError("command discovery bounds exceeded")
+    tracing = trace_filters is not None
+    schema = TRACE_SCHEMA if tracing else SCHEMA
     directory = (directory if directory is not None else default_directory()).absolute()
     result: dict[str, Any] = {
-        "schema": "command-error-discovery.v1", "directory": str(directory),
+        "schema": "command-trace-discovery.v1" if tracing else "command-error-discovery.v1",
+        "directory": str(directory),
         "exists": False, "records": [], "truncated": False, "unavailable": [],
         "write_health": "unknown-from-discovery",
     }
+    if tracing:
+        result.update(
+            trace_schema=TRACE_SCHEMA, coverage="explicit-producer-scopes",
+            missing_completion="unknown", filters=trace_filters,
+        )
     if not os.path.lexists(directory):
         return result
     try:
@@ -339,7 +438,9 @@ def recent_errors(
                         break
                     try:
                         event = json.loads(line)
-                        if event.get("schema") == SCHEMA:
+                        if event.get("schema") == schema and all(
+                            event.get(key) == value for key, value in (trace_filters or {}).items()
+                        ):
                             records.append(event)
                     except (ValueError, AttributeError):
                         result["unavailable"].append({"file": path.name, "reason": "invalid-record"})

@@ -55,7 +55,9 @@ def _close_reports() -> None:
 # The SDK imports logging, whose shutdown hook must run before our final drain.
 # Registration is inert until main explicitly starts an invocation owner.
 atexit.register(_close_reports)
-from .command_errors import CommandErrorRecorder, current_recorder, recent_errors  # noqa: E402
+from .command_errors import (  # noqa: E402
+    CommandErrorRecorder, current_recorder, recent_errors, recent_traces,
+)
 
 
 class _ReportOwner:
@@ -259,14 +261,18 @@ def _run(action: Callable[[], object], recorder: CommandErrorRecorder | None) ->
 
 def main() -> None:
     """Dispatch only the packaged entry protocol; application argv stays intact."""
-    if sys.argv[1:2] == ["recent"]:
+    if sys.argv[1:2] in (["recent"], ["traces"]):
         # This reader's parser never receives application arguments.
         import argparse
 
-        parser = argparse.ArgumentParser(description="Read recent local command errors")
+        tracing = sys.argv[1] == "traces"
+        parser = argparse.ArgumentParser(description="Read bounded local command evidence")
         parser.add_argument("--limit", type=int, default=20)
+        if tracing:
+            for name in ("command", "correlation-id", "attempt-id", "launch-id"):
+                parser.add_argument("--" + name)
         args = parser.parse_args(sys.argv[2:])
-        discovery = recent_errors(limit=args.limit)
+        discovery = recent_traces(**vars(args)) if tracing else recent_errors(limit=args.limit)
         discovery["automatic_reports"] = {
             "supported": _AUTOMATIC_REPORTS_SUPPORTED, "scope": "reader-platform",
         }

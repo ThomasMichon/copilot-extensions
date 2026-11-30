@@ -1,0 +1,127 @@
+"""Explicit trace scopes share private storage; readers never run a launch."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, cast
+
+from test_command_evidence import _recent, _run
+from test_command_evidence import payload as command_payload
+
+payload = command_payload
+
+
+def _produce(payload: tuple[Path, dict[str, str]], tmp_path: Path, source: str) -> None:
+    script = tmp_path / "trace-producer.py"
+    script.write_text(
+        "import sys\n"
+        "from _command_evidence.process_telemetry.command_errors import "
+        "CommandErrorRecorder,current_recorder,recent_traces\n"
+        "recorder=current_recorder()\n"
+        + source,
+        encoding="utf-8",
+    )
+    result = _run(payload, "run-script", "fixture-command", "fixture-source", str(script), "--")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b""
+
+
+def _traces(payload: tuple[Path, dict[str, str]], *selectors: str) -> dict[str, Any]:
+    result = _run(payload, "traces", *selectors)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    return cast(dict[str, Any], json.loads(result.stdout))
+
+
+def test_fresh_trace_reader_keeps_missing_storage_missing(payload: tuple[Path, dict[str, str]]) -> None:
+    evidence = _traces(payload)
+    assert evidence["trace_schema"] == "command-trace.v1"
+    assert evidence["records"] == [] and evidence["exists"] is False
+    assert evidence["missing_completion"] == "unknown"
+    assert not (Path(payload[1]["HOME"]) / ".copilot-extensions").exists()
+
+
+def test_trace_survives_temporary_log_removal_and_later_attempts_with_fresh_filtered_reader(
+    payload: tuple[Path, dict[str, str]], tmp_path: Path,
+) -> None:
+    _produce(payload, tmp_path, (
+        "from pathlib import Path\n"
+        "links={'attempt_id':'a'*32,'launch_id':'b'*12}\n"
+        "temporary=Path(__file__).with_suffix('.log')\n"
+        "temporary.write_text('private-temporary-canary')\n"
+        "assert recorder.record_trace('start','launch-started','Launch started',phase='entry',links=links)\n"
+        "assert recorder.record_trace('stage','setup-ready','Safe setup detail',phase='application',links=links)\n"
+        "assert recorder.record_trace('finish','wrapper-returned','Wrapper returned',"
+        "phase='completion',exit_code=0,elapsed_ms=12.5,links=links)\n"
+        "temporary.unlink()\n"
+        "for index in range(12):\n"
+        "    later=CommandErrorRecorder('fixture-command','fixture-source')\n"
+        "    assert later.record_trace('start','launch-started','Later launch',phase='entry')\n"
+    ))
+    evidence = _traces(payload, "--attempt-id", "a" * 32)
+    assert evidence["unavailable"] == []
+    records = sorted(evidence["records"], key=lambda record: record["sequence"])
+    assert [record["event"] for record in records] == ["start", "stage", "finish"]
+    assert [record["sequence"] for record in records] == [0, 1, 2]
+    assert len({record["correlation_id"] for record in records}) == 1
+    assert all(record["launch_id"] == "b" * 12 for record in records)
+    assert records[-1]["exit_code"] == 0 and records[-1]["elapsed_ms"] == 12.5
+    assert "private-temporary-canary" not in json.dumps(evidence)
+    assert _recent(payload)["records"] == []
+    assert _traces(payload, "--launch-id", "b" * 12)["records"] == evidence["records"]
+    assert _traces(payload, "--correlation-id", records[0]["correlation_id"])["records"] == evidence["records"]
+    assert _traces(payload, "--command", "absent-command")["records"] == []
+
+
+def test_trace_links_parent_error_cause_and_incomplete_scope_without_claiming_success(
+    payload: tuple[Path, dict[str, str]], tmp_path: Path,
+) -> None:
+    _produce(payload, tmp_path, (
+        "assert recorder.record_trace('start','launch-started','Launch started',phase='entry')\n"
+        "with CommandErrorRecorder('nested-command','fixture-source').activate() as nested:\n"
+        "    assert nested.record_trace('start','setup-started','Setup started',phase='application')\n"
+        "    assert nested.record('setup-failed','Setup failed: password=private-secret-canary')\n"
+        "    assert nested.record_trace('unknown','observation-lost','Setup outcome unavailable',"
+        "phase='completion',completeness='incomplete')\n"
+    ))
+    records = _traces(payload)["records"]
+    parent, = [record for record in records if record["command"] == "fixture-command"]
+    children = [record for record in records if record["command"] == "nested-command"]
+    assert len(children) == 2 and all(record["parent_id"] == parent["correlation_id"] for record in children)
+    assert all(record["exit_code"] is None for record in records)
+    assert not any(record["event"] == "finish" for record in records)
+    cause, = _recent(payload)["records"]
+    assert cause["correlation_id"] == children[0]["correlation_id"]
+    assert "Setup failed:" in cause["message"]
+    assert "private-secret-canary" not in json.dumps(cause)
+
+
+def test_failed_trace_append_keeps_sequence_gap_and_primary_command_result(
+    payload: tuple[Path, dict[str, str]], tmp_path: Path,
+) -> None:
+    _produce(payload, tmp_path, (
+        "from unittest.mock import patch\n"
+        "assert recorder.record_trace('start','launch-started','Launch started',phase='entry')\n"
+        "with patch.object(recorder._store,'write_event',side_effect=OSError('private-storage-canary')):\n"
+        "    assert not recorder.record_trace('stage','setup-started','Setup started',phase='application')\n"
+        "assert recorder.record_trace('unknown','observation-lost','Evidence incomplete',"
+        "phase='completion',completeness='incomplete')\n"
+    ))
+    records = sorted(_traces(payload)["records"], key=lambda record: record["sequence"])
+    assert [record["sequence"] for record in records] == [0, 2]
+    assert records[-1]["event"] == "unknown"
+    assert "private-storage-canary" not in json.dumps(records)
+
+
+def test_trace_rejects_unshaped_fields_before_creating_storage(
+    payload: tuple[Path, dict[str, str]], tmp_path: Path,
+) -> None:
+    _produce(payload, tmp_path, (
+        "invalid=[{'links':{'prompt':'private-prompt-canary'}},"
+        "{'elapsed_ms':float('nan')},{'elapsed_ms':-1},{'exit_code':0},"
+        "{'links':{'attempt_id':'private argument canary'}}]\n"
+        "for options in invalid:\n"
+        "    assert not recorder.record_trace('stage','setup-started','Setup started',phase='application',**options)\n"
+        "assert not recorder.directory.exists()\n"
+    ))
+    assert _traces(payload)["exists"] is False
