@@ -49,8 +49,12 @@ Call = tuple[list[str], dict[str, Any]]
 
 def _fake_provider(
     monkeypatch: pytest.MonkeyPatch, calls: list[Call], exec_result: tuple[int, bytes, bytes],
+    refresh: tuple[int, bytes, bytes] = (1, b"", b"no binding"),
 ) -> None:
     async def run(argv: list[str], **kwargs: Any) -> tuple[int, bytes, bytes]:
+        if argv[1:2] == ["namespace-resolve"]:
+            assert argv == [*PROVIDER, "namespace-resolve", "example-1"]
+            return refresh
         calls.append((argv, kwargs))
         assert argv[:4] == [*PROVIDER, "runtime-proxy", "--fleet", "example"]
         if argv[4] == "inspect":
@@ -132,6 +136,117 @@ async def test_undeclared_driver_venue_keeps_legacy_guest_check(
     assert "agent-policy check" in argv[-1] and "input_bytes" not in kwargs
 
 
+def _refreshed_spec(*, bound: bool = True, **venue: Any) -> bytes:
+    refreshed: dict[str, Any] = {
+        "target_id": "container:example-1", "fleet": "example", "driver": "example-driver",
+        "instance_id": INSTANCE,
+    }
+    if bound:
+        refreshed["runtime_proxy"] = {
+            "version": 1, "execution_runtime": "driver:example-driver/example@fixture",
+            "provider_environment": dict.fromkeys(INSTALLATION_ENV),
+            "provider_command": [sys.executable, "-m", "agent_containers"],
+        }
+    refreshed.update(venue)
+    return json.dumps({"user": "vscode", "workspace_folder": "/workspaces/example",
+                       "venue": refreshed}).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", [
+    (1, b"", b"unavailable"),
+    (0, b"not json", b""),
+    (0, _refreshed_spec(bound=False), b""),
+    (0, _refreshed_spec(bound=False, instance_id=INSTANCE + "0"), b""),
+], ids=["failed", "malformed", "unbound", "unbound-other-instance"])
+async def test_legacy_driver_venue_keeps_bare_id_path_without_a_binding(
+    monkeypatch: pytest.MonkeyPatch, refresh: tuple[int, bytes, bytes],
+) -> None:
+    calls: list[Call] = []
+    _fake_provider(monkeypatch, calls, (0, json.dumps(ALLOWED).encode(), b""), refresh)
+
+    result = await query_provider_policy(
+        _target(portable_receiving_policy={"version": 1}), operation="launch",
+    )
+
+    assert result["allowed"] is True
+    assert [argv[1:5] for argv, _ in calls] == [
+        ["runtime-proxy", "--fleet", "example", "inspect"],
+        ["runtime-proxy", "--fleet", "example", "exec"],
+    ]
+
+
+LABELS = {"agent-containers.fleet": "example", "agent-containers.driver": "example-driver"}
+
+
+def _refreshing_provider(
+    monkeypatch: pytest.MonkeyPatch, refresh: bytes, refresh_seconds: float = 0,
+) -> list[tuple[list[str], float]]:
+    """Answer named resolution after ``refresh_seconds`` and the bound proxy at once."""
+    from agent_bridge.session_host import container_transport
+
+    calls: list[tuple[list[str], float]] = []
+
+    async def run(argv: list[str], *, timeout: float, **kwargs: Any) -> tuple[int, bytes, bytes]:
+        calls.append((argv, timeout))
+        if argv == [*PROVIDER, "namespace-resolve", "example-1"]:
+            if refresh_seconds > timeout:
+                raise RuntimeError(f"provider command timed out after {timeout:.0f}s")
+            return 0, refresh, b""
+        assert argv[:9] == [
+            sys.executable, "-m", "agent_containers", "runtime-proxy", "--fleet", "example",
+            "--member", "example-1", "--expected-runtime",
+        ]
+        if argv[10] == "inspect":
+            return 0, json.dumps([{
+                "Id": INSTANCE, "Name": "/example-1", "State": {"Running": True},
+                "Config": {"Labels": LABELS},
+            }]).encode(), b""
+        return 0, json.dumps(ALLOWED).encode(), b""
+
+    monkeypatch.setattr(container_transport, "_run_provider", run)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_seconds", [0, 45], ids=["prompt", "slower-than-30s"])
+async def test_legacy_driver_venue_uses_refreshed_binding_for_named_member(
+    monkeypatch: pytest.MonkeyPatch, refresh_seconds: float,
+) -> None:
+    calls = _refreshing_provider(monkeypatch, _refreshed_spec(), refresh_seconds)
+    target = _target(portable_receiving_policy={"version": 1})
+
+    assert (await query_provider_policy(target, operation="launch"))["allowed"] is True
+    assert [argv[10] if len(argv) > 10 else argv[1] for argv, _ in calls] == [
+        "namespace-resolve", "inspect", "exec",
+    ]
+    assert calls[0][1] == 90  # the external-driver provider allowance
+    assert calls[1][0][-1] == INSTANCE
+    assert target.venue is not None and "runtime_proxy" not in target.venue  # not persisted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("refresh", "refresh_seconds", "error"), [
+    (_refreshed_spec(), 95, "timed out after 90s"),
+    (_refreshed_spec(instance_id=INSTANCE + "0"), 0, "no longer matches"),
+    (_refreshed_spec(fleet="other"), 0, "no longer matches"),
+    (_refreshed_spec(driver="other-driver"), 0, "no longer matches"),
+    (_refreshed_spec(target_id="container:example-2"), 0, "no longer matches"),
+    (_refreshed_spec(runtime_proxy={"version": 2}), 0, "Invalid or unsupported bound"),
+], ids=["timeout", "instance", "fleet", "driver", "target", "invalid-binding"])
+async def test_legacy_driver_venue_refresh_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, refresh: bytes, refresh_seconds: float, error: str,
+) -> None:
+    calls = _refreshing_provider(monkeypatch, refresh, refresh_seconds)
+
+    with pytest.raises((AgentHostingError, RuntimeError), match=error):
+        await query_provider_policy(
+            _target(portable_receiving_policy={"version": 1}), operation="launch",
+        )
+    # Neither the stale bare ID nor the mismatched binding reaches inspect or exec.
+    assert [argv[1] for argv, _ in calls] == ["namespace-resolve"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("override", [True, False], ids=["explicit-selectors", "default-selectors"])
 async def test_bound_hosting_reaches_real_proxy_without_inventory(
@@ -177,7 +292,8 @@ async def test_bound_hosting_reaches_real_proxy_without_inventory(
     state_path = runtime / "state.json"
     slow = tmp_path / "slow"
     for driver, options in [
-        ("example-driver", ["--root", str(runtime)]),
+        # A slow inventory, as on a multi-member fleet: named hosting must never list.
+        ("example-driver", ["--root", str(runtime), "--delay", "list", "60"]),
         ("slow-driver", ["--root", str(slow), "--delay", "list", "60"]),
     ]:
         (drivers / f"{driver}.json").write_text(json.dumps({
@@ -206,11 +322,14 @@ async def test_bound_hosting_reaches_real_proxy_without_inventory(
     binding = venue["runtime_proxy"]
     target = _target(**venue)
     assert target.venue is not None
-    target.venue.pop("runtime_proxy")  # old caller/provider: genuinely bare ID
+    target.venue.pop("runtime_proxy")  # a venue stored before the binding existed
     before = len(json.loads(state_path.read_text())["calls"])
     assert (await query_provider_policy(target, operation="launch"))["allowed"]
     state = json.loads(state_path.read_text())
-    assert [call["verb"] for call in state["calls"][before:]] == ["list", "inspect", "list", "exec"]
+    # Named re-resolution, then the bound proxy: no fleet inventory.
+    assert [call["verb"] for call in state["calls"][before:]] == [
+        "inspect", "capabilities", "inspect", "exec"]
+    assert "runtime_proxy" not in target.venue
 
     target.venue["runtime_proxy"] = binding
     assert binding["provider_environment"] == {key: os.environ.get(key) for key in INSTALLATION_ENV}

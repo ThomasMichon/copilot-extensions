@@ -637,7 +637,9 @@ def _lookup(
 def _member(
     config: ContainersConfig, name: str, inventory: Callable[[ContainersConfig, str], Any],
 ) -> Any:
-    return _lookup(config, name, inventory)[1]
+    # One named member: inspect it in its owning fleet rather than listing
+    # (and deep-describing) every sibling, which can exceed the driver budget.
+    return _lookup(config, name, inventory, inspect_exact=True)[1]
 
 
 class ContainerResolver:

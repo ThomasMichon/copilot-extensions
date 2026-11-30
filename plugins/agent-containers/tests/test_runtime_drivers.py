@@ -1822,6 +1822,43 @@ def test_hung_selected_driver_fails_within_the_targeted_budget(
     assert "Runtime driver for 'example-1' is unavailable" in capsys.readouterr().err
 
 
+def test_named_exec_target_inspects_only_its_member_on_a_slow_fleet(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _write_config(tmp_path, monkeypatch, size=3)
+    fleet.reconcile_up(config, "example")
+    members = fake.state()["members"]
+    assert isinstance(members, dict) and len(members) == 3
+    # Listing (and describing) every sibling is slower than the lookup budget.
+    (fake.drivers / "example-driver.json").write_text(json.dumps({
+        "schema_version": 1, "name": "example-driver",
+        "command": [sys.executable, str(FAKE), "--delay", "list", "60"],
+    }))
+    defaults = runtime_drivers.scoped_member.__kwdefaults__
+    assert defaults is not None
+    monkeypatch.setitem(defaults, "timeout", 5.0)
+    monkeypatch.setattr(lifecycle, "list_containers", lambda *a, **k: pytest.fail("full inventory"))
+    before = len(fake.state()["calls"])
+    runtime_drivers.clear_bindings()  # a fresh `exec --stdio` process
+
+    target = resolver.resolve_live_exec_target("example-2", config=load_config(strict=True))
+
+    member_id = members["example-2"]["id"]
+    assert target.container_id == f"example-2.{member_id}"
+    assert asyncio.run(resolver.ContainerResolver().target_repo("example-2")) == "example-repo"
+    calls = fake.state()["calls"][before:]
+    assert calls and all(call["verb"] == "inspect" for call in calls)
+    assert {call["request"]["name"] for call in calls} == {"example-2"}
+    assert runtime_drivers.owner_of("example-1") is None
+
+    with pytest.raises(RuntimeError, match="not a discovered fleet member"):
+        resolver.resolve_live_exec_target("example-9", config=load_config(strict=True))
+    monkeypatch.setenv("FAKE_DRIVER_FAIL", "inspect:unavailable")
+    runtime_drivers.clear_bindings()
+    with pytest.raises(RuntimeError, match="Runtime driver for 'example-2' is unavailable"):
+        resolver.resolve_live_exec_target("example-2", config=load_config(strict=True))
+
+
 # -- plugin-shipped fleet fragments ------------------------------------------
 
 SHIPPED_DRIVER_FRAGMENT = """\
