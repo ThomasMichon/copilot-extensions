@@ -542,7 +542,6 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
         if state.use_json:
             return _resolve_json_mode(state)
 
-        # --base forces --no-mux and emits an exec plan, so it needs no TTY.
         if not state.use_new and not state.use_base and not sys.stdin.isatty():
             output.err("No TTY detected and no worktree specified.")
             output.err("To create a worktree programmatically (no launch, no tmux/psmux session):")
@@ -600,8 +599,6 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
                 output.err("Requested machine is unavailable.")
                 return 1
 
-        # Interactive --base (launch-session's anchor leg) must return the
-        # anchor plan, never fall through to the Picker below.
         if state.use_base:
             config = state.load_config()
             return _resolve_base_repo(config, args, profile=_resolve_profile(config, args))
