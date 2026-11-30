@@ -1,0 +1,9 @@
+{
+  "comment": "Guard targeted SSH profile publication against stale sources and changes to sibling routes.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}

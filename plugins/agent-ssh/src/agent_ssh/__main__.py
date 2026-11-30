@@ -51,6 +51,9 @@ def _cmd_driver(args: argparse.Namespace) -> int:
 
 
 def _cmd_emit_profile(args: argparse.Namespace) -> int:
+    if args.previous_registry is not None and not args.target or args.print and args.target:
+        print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
+        return 2
     cfg = ssh_profile.load_file(args.config)
     module = ssh_profile.load_file(args.module)
     if not isinstance(cfg, dict) or not isinstance(module, dict):
@@ -86,6 +89,8 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
             module_path=args.module.resolve(strict=True),
+            target=args.target,
+            previous_registry=args.previous_registry,
         )
     except (OSError, KeyError, TypeError, ValueError) as exc:
         print(f"[FAIL] cannot render managed SSH fragment: {exc}", file=sys.stderr)
@@ -313,6 +318,8 @@ def build_parser() -> argparse.ArgumentParser:
     emit.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     emit.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     emit.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
+    emit.add_argument("--target", help="Publish one alias, requiring unchanged sibling routes")
+    emit.add_argument("--previous-registry", type=Path, help="Expected managed source for --target")
     emit.set_defaults(func=_cmd_emit_profile)
 
     fleet = sub.add_parser(

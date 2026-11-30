@@ -39,7 +39,9 @@ from .file_lock import exclusive_file_lock
 
 for _s in (sys.stdout, sys.stderr):
     try:
-        _s.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        reconfigure = getattr(_s, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
     except Exception:
         pass
 
@@ -76,9 +78,12 @@ def load_file(path: Path) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     try:
         import yaml
-        return yaml.safe_load(text)
+        value = yaml.safe_load(text)
     except ModuleNotFoundError:
-        return json.loads(text)
+        value = json.loads(text)
+    if not isinstance(value, dict):
+        raise ValueError("Expected a mapping in profile inputs")
+    return value
 
 
 def is_valid_transport(value: str) -> bool:
@@ -472,7 +477,11 @@ def write_fragment(
     ssh_config: Path | None = None,
     registry_path: Path | None = None,
     module_path: Path | None = None,
+    target: str | None = None,
+    previous_registry: Path | None = None,
 ) -> Path:
+    if previous_registry is not None and target is None:
+        raise ValueError("A predecessor registry requires a targeted publication")
     validate_profile_inputs(cfg, module, require_transport_match=True)
     config_d = config_d or (_ssh_dir() / "config.d")
     config_d.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -482,6 +491,38 @@ def write_fragment(
     target_frag = canonical_config_d / frag.name
     lock_path = config_d.parent / _LOCK_DIR_NAME / f"{frag.name}.lock"
     with exclusive_file_lock(lock_path):
+        if target is not None:
+            from .fragment_registry import scan_fragment_registry
+
+            if registry_path is None or module_path is None or cfg.get("topology") != "per-machine":
+                raise ValueError("Targeted publication requires attributable per-machine inputs")
+            report = scan_fragment_registry(canonical_config_d)
+            if report.findings or report.unscoped_blocking:
+                raise ValueError("Targeted publication requires complete managed route ownership")
+            entries = list(report.entries.values())
+            if any(target.casefold() in {a.casefold() for a in e.aliases}
+                   for e in entries if e.transport != module["module"]):
+                raise ValueError("Target belongs to another transport")
+            current = next((e for e in entries if e.transport == module["module"]), None)
+            machines = cfg["machines"]
+            if sum(row["name"].casefold() == target.casefold() for row in machines) != 1:
+                raise ValueError("Target must occur exactly once in publication inputs")
+            if current is None:
+                if previous_registry is not None or len(machines) != 1 or os.path.lexists(target_frag):
+                    raise ValueError("Targeted publication expected a different predecessor")
+            else:
+                meta = current.metadata
+                if meta is None or previous_registry is None or Path(meta.registry) != previous_registry:
+                    raise ValueError("Targeted publication predecessor changed")
+                prior = load_file(previous_registry)
+                prior_module = load_file(Path(meta.module))
+                if prior.get("topology") != "per-machine":
+                    raise ValueError("Targeted publication cannot replace another topology")
+                def siblings(reg: dict[str, Any], recipe: dict[str, Any]) -> list[str]:
+                    return [render_host_block(row, recipe, reg) for row in reg["machines"]
+                            if row["name"].casefold() != target.casefold()]
+                if siblings(prior, prior_module) != siblings(cfg, module):
+                    raise ValueError("Targeted publication would change sibling routes")
         fd, temporary = tempfile.mkstemp(
             dir=str(canonical_config_d.parent),
             prefix=".agent-ssh-fragment-",  # marketplace-isolation: allow shared-config-lock

@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
@@ -23,9 +25,41 @@ def _reset_scratch() -> Path:
     return SCRATCH
 
 
-def _load_example(name: str) -> dict:
+def _load_example(name: str) -> dict[str, Any]:
     with (ROOT / "contract" / "examples" / f"{name}.module.yaml").open(encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        value = yaml.safe_load(f)
+        assert isinstance(value, dict)
+        return value
+
+
+def test_targeted_write_preserves_sibling_and_requires_current_source(tmp_path: Path) -> None:
+    import json
+
+    module = _load_example("direct")
+    recipe = tmp_path / "module.json"
+    recipe.write_text(json.dumps(module), encoding="utf-8")
+    alpha = {"name": "alpha", "hostname": "alpha.example.com", "user": "agent"}
+    beta = {"name": "beta", "hostname": "beta.example.com", "user": "agent"}
+
+    def publish(name: str, rows: list[dict[str, str]], previous: Path | None = None) -> Path:
+        source = tmp_path / (name + ".json")
+        cfg = {"transport": "direct", "topology": "per-machine", "machines": rows}
+        source.write_text(json.dumps(cfg), encoding="utf-8")
+        return ssh_profile.write_fragment(
+            cfg, module, tmp_path / "config.d", tmp_path / "config", source, recipe,
+            target=rows[-1]["name"], previous_registry=previous,
+        )
+
+    first = tmp_path / "first.json"
+    frag = publish("first", [alpha])
+    publish("second", [alpha, beta], first)
+    before = frag.read_bytes()
+    assert b"Host alpha" in before and b"Host beta" in before
+    with pytest.raises(ValueError, match="predecessor"):
+        publish("stale", [alpha, beta], first)
+    with pytest.raises(ValueError, match="sibling"):
+        publish("dropped", [beta], tmp_path / "second.json")
+    assert frag.read_bytes() == before
 
 
 def test_cloudflare_recipe_direct_recipe_and_coexistence() -> None:
@@ -95,9 +129,11 @@ def test_chmod_windows_removes_owner_rights() -> None:
     assert user and user in acl  # only the current user is granted
 
 
-def _load_transport(name: str) -> dict:
+def _load_transport(name: str) -> dict[str, Any]:
     with (ROOT / "transports" / name / "module.yaml").open(encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        value = yaml.safe_load(f)
+        assert isinstance(value, dict)
+        return value
 
 
 def test_wsl_transport_interop_proxycommand() -> None:
@@ -164,17 +200,17 @@ def test_provider_exec_recipe_uses_no_network_endpoint_or_key() -> None:
     assert "PasswordAuthentication no" in fragment
 
 
-def written_name(module: dict) -> str:
+def written_name(module: dict[str, Any]) -> str:
     return ssh_profile.fragment_name(module["module"])
 
 
-def _load_wsl_emit_registry():
+def _load_wsl_emit_registry() -> ModuleType:
     import importlib.util
 
     path = ROOT / "transports" / "wsl" / "deploy" / "emit-registry.py"
     spec = importlib.util.spec_from_file_location("wsl_emit_registry", path)
-    mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
@@ -222,7 +258,7 @@ def test_wsl_emit_registry_from_machines_yaml() -> None:
 
 
 @pytest.mark.parametrize("selector", ["guest-custom", "guest-profile", "desktop", "os-host"])
-def test_wsl_emit_registry_independent_logical_profile(tmp_path, selector, capsys):
+def test_wsl_emit_registry_independent_logical_profile(tmp_path: Path, selector: str, capsys: pytest.CaptureFixture[str]) -> None:
     from machine_transport import find_machine_entry, resolve_ssh_target
 
     mod = _load_wsl_emit_registry()
@@ -245,6 +281,7 @@ def test_wsl_emit_registry_independent_logical_profile(tmp_path, selector, capsy
     entries = mod._load_machines(topology)
     native = find_machine_entry(entries, "native-profile")
     guest = find_machine_entry(entries, registry["machines"][0]["name"])
+    assert native is not None and guest is not None
     assert native.key == "desktop"
     assert guest.key == "guest-custom"
     assert native.physical_host == guest.physical_host == "desktop"
@@ -260,7 +297,7 @@ def test_wsl_emit_registry_independent_logical_profile(tmp_path, selector, capsy
     [{"name": "wsl", "alias": "one"}, {"name": "wsl", "alias": "two"}],
     [{"name": "windows", "alias": "same"}, {"name": "wsl", "alias": "same"}],
 ])
-def test_wsl_emit_registry_refuses_ambiguous_profiles(tmp_path, capsys, environments):
+def test_wsl_emit_registry_refuses_ambiguous_profiles(tmp_path: Path, capsys: pytest.CaptureFixture[str], environments: list[dict[str, str]]) -> None:
     mod = _load_wsl_emit_registry()
     topology = tmp_path / "machines.yaml"
     topology.write_text(yaml.safe_dump({"machines": {
@@ -273,7 +310,7 @@ def test_wsl_emit_registry_refuses_ambiguous_profiles(tmp_path, capsys, environm
     assert "ambiguous" in capsys.readouterr().err
 
 
-def test_wsl_emit_registry_does_not_guess_hostname_prefix(tmp_path, monkeypatch, capsys):
+def test_wsl_emit_registry_does_not_guess_hostname_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     mod = _load_wsl_emit_registry()
     topology = tmp_path / "machines.yaml"
     topology.write_text(yaml.safe_dump({"machines": {
@@ -286,7 +323,7 @@ def test_wsl_emit_registry_does_not_guess_hostname_prefix(tmp_path, monkeypatch,
     assert "Could not resolve" in capsys.readouterr().err
 
 
-def test_wsl_emit_registry_cli_round_trip(tmp_path):
+def test_wsl_emit_registry_cli_round_trip(tmp_path: Path) -> None:
     """Fresh input exercises the actual script import/CLI contract without SSH."""
     from machine_transport import find_machine_entry, normalize_machine_entries, parse_machines_yaml
 
@@ -305,12 +342,13 @@ def test_wsl_emit_registry_cli_round_trip(tmp_path):
             "--identity-file", "~/.ssh/id_fixture",
         ],
         capture_output=True, text=True, timeout=20,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert proc.returncode == 0, proc.stderr
     registry = yaml.safe_load(proc.stdout)
     entries = normalize_machine_entries(parse_machines_yaml(topology))
-    assert find_machine_entry(entries, registry["machines"][0]["name"]).key == "desktop-wsl"
+    guest = find_machine_entry(entries, registry["machines"][0]["name"])
+    assert guest is not None and guest.key == "desktop-wsl"
     fragment = ssh_profile.render_fragment(registry, _load_transport("wsl"))
     assert "Host guest-profile" in fragment
     assert "IdentityFile ~/.ssh/id_fixture" in fragment
