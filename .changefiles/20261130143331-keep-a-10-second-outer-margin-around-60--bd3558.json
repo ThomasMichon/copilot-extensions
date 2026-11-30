@@ -4,6 +4,10 @@
     {
       "plugin": "agent-bridge",
       "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
     }
   ]
 }
