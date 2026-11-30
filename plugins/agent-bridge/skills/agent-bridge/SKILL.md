@@ -516,7 +516,7 @@ The REST API equivalent is `GET /api/v1/sessions/{id}/usage`.
 ### Process stop, resume and context continuity
 
 Before stopping or recovering a session, read
-[stop and resume](../../../agent-worktrees/docs/session-stop-and-resume.md).
+[stop and resume](../../docs/session-stop-and-resume.md).
 "End the session" means stop the Copilot process, not delete the Bridge row or
 conclude its durable conversation. Use graceful CLI/ACP exit first; force-stop
 the exact process only when graceful operations fail and authority covers it.

@@ -214,7 +214,7 @@ A refused preflight or missing replacement agent leaves the incumbent intact.
 ### Create a Fresh Session
 
 Before replacing a retained conversation, follow
-[stop and resume](../../../../agent-worktrees/docs/session-stop-and-resume.md).
+[stop and resume](../../../docs/session-stop-and-resume.md).
 The command's ability to create a session does not authorize replacing an
 existing head or deleting its history.
 
@@ -577,7 +577,8 @@ exact native conversation without a fresh fallback; CLI mode is unsupported.
 # Retire the current session and continue in a fresh successor in place.
 <agent-bridge catalog argv[0]> handoff <session-id|worktree-handle|repo-or-agent>
 
-# End a session (full cleanup)
+# Destructively delete the retained Bridge session and events; not a process stop.
+# Use only the separately authorized last-resort replacement procedure.
 <agent-bridge catalog argv[0]> end <session-id>
 
 # Garbage-collect aged terminal/disconnected sessions + compact the DB.

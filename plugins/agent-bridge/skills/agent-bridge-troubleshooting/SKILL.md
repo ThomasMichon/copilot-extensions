@@ -72,7 +72,7 @@ republish) is tracked in **#580**.
 ## Authority boundary -- read-only first
 
 Before an authorized stop or recovery, read
-[stop and resume](../../../agent-worktrees/docs/session-stop-and-resume.md).
+[stop and resume](../../docs/session-stop-and-resume.md).
 An ended process remains a resumable conversation. Keep the worktree head, or
 the last-known current session for an anchor or arbitrary working directory.
 Conclude only during finalization or explicit successor handoff; do not clear
