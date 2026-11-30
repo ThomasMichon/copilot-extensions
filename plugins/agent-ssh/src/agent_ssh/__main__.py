@@ -54,10 +54,11 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
     if args.previous_registry is not None and not args.target or args.print and args.target:
         print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
         return 2
-    cfg = ssh_profile.load_file(args.config)
-    module = ssh_profile.load_file(args.module)
-    if not isinstance(cfg, dict) or not isinstance(module, dict):
-        print("[FAIL] registry and module roots must be mappings", file=sys.stderr)
+    try:
+        cfg = ssh_profile.load_file(args.config)
+        module = ssh_profile.load_file(args.module)
+    except (OSError, ValueError) as exc:
+        print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
         return 2
     module_name = module.get("module")
     if not isinstance(module_name, str) or not ssh_profile.is_valid_transport(module_name):

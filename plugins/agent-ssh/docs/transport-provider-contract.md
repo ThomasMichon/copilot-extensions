@@ -49,8 +49,10 @@ For `per-machine` registries, `emit-profile --target <alias>` takes a
 complete proposed registry, not a fragment to append. Without
 `--previous-registry` it expects no existing transport fragment and exactly
 one proposed alias. To update an existing fragment, pass its stamped
-registry path as `--previous-registry`. Under the fragment lock, the writer
-checks the predecessor and rejects removal, reordering or changes to the
+registry path as `--previous-registry`. All updated writers take a shared
+publication lock before their transport lock, check for foreign alias ownership
+and hold both through replacement. Older writers do not take the shared lock.
+The targeted writer also checks the predecessor and rejects removal, reordering or changes to the
 rendered blocks of other machines. A provider must not retry a refusal as
 an unconditional write. Publication does not verify connectivity.
 

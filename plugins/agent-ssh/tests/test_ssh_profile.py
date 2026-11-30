@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -33,8 +36,6 @@ def _load_example(name: str) -> dict[str, Any]:
 
 
 def test_targeted_write_preserves_sibling_and_requires_current_source(tmp_path: Path) -> None:
-    import json
-
     module = _load_example("direct")
     recipe = tmp_path / "module.json"
     recipe.write_text(json.dumps(module), encoding="utf-8")
@@ -43,7 +44,9 @@ def test_targeted_write_preserves_sibling_and_requires_current_source(tmp_path: 
 
     def publish(name: str, rows: list[dict[str, str]], previous: Path | None = None) -> Path:
         source = tmp_path / (name + ".json")
-        cfg = {"transport": "direct", "topology": "per-machine", "machines": rows}
+        cfg: dict[str, Any] = {"transport": "direct", "machines": rows}
+        if previous is not None:
+            cfg["topology"] = "per-machine"
         source.write_text(json.dumps(cfg), encoding="utf-8")
         return ssh_profile.write_fragment(
             cfg, module, tmp_path / "config.d", tmp_path / "config", source, recipe,
@@ -60,6 +63,63 @@ def test_targeted_write_preserves_sibling_and_requires_current_source(tmp_path: 
     with pytest.raises(ValueError, match="sibling"):
         publish("dropped", [beta], tmp_path / "second.json")
     assert frag.read_bytes() == before
+
+
+@pytest.mark.parametrize("second_targeted", [True, False])
+def test_concurrent_transports_cannot_both_claim_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_targeted: bool,
+) -> None:
+    config_d = tmp_path / "config.d"
+    started, release, contender = threading.Event(), threading.Event(), threading.Event()
+    original = ssh_profile.openssh_syntax_error
+
+    def pause_first(path: Path, aliases: tuple[str, ...]) -> str | None:
+        if threading.current_thread().name == "first" and not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return original(path, aliases)
+
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", pause_first)
+
+    def publish(name: str, targeted: bool) -> Path:
+        threading.current_thread().name = name
+        cfg = {"transport": name, "machines": [{"name": "alpha", "hostname": "example.com"}]}
+        module = {**_load_example("direct"), "module": name}
+        source, recipe = tmp_path / (name + ".json"), tmp_path / (name + "-module.json")
+        source.write_text(json.dumps(cfg), encoding="utf-8")
+        recipe.write_text(json.dumps(module), encoding="utf-8")
+        if name == "second":
+            contender.set()
+        return ssh_profile.write_fragment(cfg, module, config_d, tmp_path / "config",
+                                          source, recipe, target="alpha" if targeted else None)
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(publish, "first", True)
+        try:
+            assert started.wait(5)
+            second = pool.submit(publish, "second", second_targeted)
+            assert contender.wait(5)
+        finally:
+            release.set()
+        assert first.result().is_file()
+        with pytest.raises(ValueError, match="another transport"):
+            second.result()
+    assert not (config_d / ssh_profile.fragment_name("second")).exists()
+
+
+@pytest.mark.parametrize("bad", ["registry", "module"])
+def test_both_entrypoints_reject_non_mapping_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad: str,
+) -> None:
+    from agent_ssh.__main__ import main
+
+    registry, module = tmp_path / "registry.json", tmp_path / "module.json"
+    registry.write_text("[]" if bad == "registry" else '{"transport":"direct","machines":[]}', encoding="utf-8")
+    module.write_text("[]" if bad == "module" else json.dumps(_load_example("direct")), encoding="utf-8")
+    args = [str(registry), "--module", str(module), "--print"]
+    for entry, argv in ((main, ["emit-profile", *args]), (ssh_profile.main, args)):
+        assert entry(argv) == 2
+        assert "[FAIL]" in capsys.readouterr().err
 
 
 def test_cloudflare_recipe_direct_recipe_and_coexistence() -> None:
