@@ -14,6 +14,43 @@ from installer_wheel_inputs import WheelDeadlineError, WheelError, _ordinary
 from installer_wheel_snapshot import WheelInstallInputs, WheelReuseInputs, _digest, _open, _unchanged
 
 
+_ORDERED_WHEEL_MEMBER_CHECK = """
+def _verify_wheel_members(rows, check):
+    from collections import deque
+    from concurrent.futures import Future, ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        pending = deque()
+        iterator = iter(rows)
+        def append():
+            try:
+                row = next(iterator)
+            except StopIteration:
+                return False
+            except BaseException as error:
+                failed = Future()
+                failed.set_exception(error)
+                pending.append(failed)
+                return False
+            try:
+                pending.append(executor.submit(check, row))
+            except BaseException as error:
+                failed = Future()
+                failed.set_exception(error)
+                pending.append(failed)
+                return False
+            return True
+        more = True
+        for _ in range(4):
+            more = append()
+            if not more:
+                break
+        while pending:
+            pending.popleft().result()
+            if more:
+                more = append()
+"""
+
+
 _SOURCE_WHEEL_CONTENT_CHECK = """
 for name, wheel in (source_wheels or {}).items():
     distribution = importlib.metadata.distribution(name)
@@ -236,9 +273,10 @@ for name, expected in expected_origins.items():
                 data_directory = records[0].removesuffix(".dist-info/RECORD") + ".data"
                 data = bundle.read(records[0])
                 assert len(data) <= 4 << 20, f"{name} wheel RECORD exceeds its bound"
-                for member, recorded_hash, recorded_size in csv.reader(io.StringIO(data.decode("utf-8"))):
+                def check_member(row):
+                    member, recorded_hash, recorded_size = row
                     if member == records[0]:
-                        continue
+                        return
                     relative = pathlib.PurePosixPath(member)
                     assert not relative.is_absolute() and ".." not in relative.parts and \
                         not pathlib.PureWindowsPath(member).drive and chr(92) not in member, \
@@ -262,6 +300,7 @@ for name, expected in expected_origins.items():
                             digest.update(chunk)
                     assert base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode() == encoded, \
                         f"{name} installed content differs from its wheel: {member}"
+                _verify_wheel_members(csv.reader(io.StringIO(data.decode("utf-8"))), check_member)
     elif sys.argv[5] == "fresh":
         assert origin.get("url") == expected, f"{name} was not installed from frozen input"
     elif recorded_origins is not None:
@@ -278,6 +317,7 @@ for name in excluded_packages:
         continue
     raise AssertionError(f"excluded local package is installed: {name}")
 """
+    probe = _ORDERED_WHEEL_MEMBER_CHECK + probe
     if confirm_source_contents:
         probe += _SOURCE_WHEEL_CONTENT_CHECK
     probe = "import sys\ntry:\n" + "".join(

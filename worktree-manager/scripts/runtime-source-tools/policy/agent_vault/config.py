@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import platform
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -68,7 +68,7 @@ def configuration_source(cwd: str | None = None, *, strict: bool = False) -> str
 def configuration_root(cwd: str | None = None, *, strict: bool = False) -> str:
     return configuration_source(cwd, strict=strict) or os.getcwd()
 
-IS_WINDOWS = platform.system() == "Windows"
+IS_WINDOWS = sys.platform == "win32"
 DEFAULT_TCP_PORT = 19999
 HOME_ENV = "AGENT_VAULT_HOME"
 INSTALLATION_ID_ENV = "AGENT_VAULT_INSTALLATION_ID"
