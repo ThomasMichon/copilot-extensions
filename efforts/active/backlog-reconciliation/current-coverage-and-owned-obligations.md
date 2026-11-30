@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [registration, messaging and owned-delivery comparison](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md)
+qualifies forty-four actual pending identities, reuses stronger prior studies
+and reads four later registration/lookup/messaging messages. Forty issue-level
+pairs become current-retained; #12116/#12670/#12817/#12942 keep distinct source,
+automation-discussion and historical-correspondence gaps. Four known source
+candidates remain independently OPEN and unmerged. Claims and the admission-only
+messaging amendment are not delivery or custody transfer.
+At retained 572 actual identities there are 86 pending, 427 current-retained,
+36 retained-prior, eleven retained-new, six spent-open, five excluded and one
+coordination record. No new census, original credit, issue effect, final unit,
+native execution or source/copy/resource waiver occurs.
+
 The [native, owner and consumer comparison](journal/2026/11.29-native-owner-and-consumer-retentions.md)
 reuses thirty-four already complete contract studies after current metadata
 qualification. Actual finite exits, existing claims, source/native/installed
