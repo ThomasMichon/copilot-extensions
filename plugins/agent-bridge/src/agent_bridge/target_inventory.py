@@ -70,9 +70,9 @@ async def inventory(
         targets.append(item)
     sources["managed"] = {"availability": "available"}
 
-    from .session_host.registered_inventory import registered_hosts
+    from .session_host.registered_inventory import observe_registered_hosts
 
-    standalone, sources["standalone_session_host"] = registered_hosts()
+    standalone, sources["standalone_session_host"] = await observe_registered_hosts(request.app.state)
     observed_scopes: dict[tuple[int, str], set[str]] = {}
     for item in standalone:
         key = host_observation_key(item["registration"])

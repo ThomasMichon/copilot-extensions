@@ -29,6 +29,17 @@ sessions and explicit unreachable-source coverage. Exercise the real consumer
 path; schemas, service health and Host counts alone do not prove this outcome.
 A completed stop/send child pull request does not complete this root.
 
+**Latest delivery priority, operator wording:**
+
+> Makesuretheagentfixingbridgeisabletogetitsworkthroughanddeployed.
+
+Drive the complete delivery outcome rather than remaining in passive observation.
+Prove that normal Main promotion contains the merged source, then coordinate
+rollout through each retained host owner and its gates, and prove a real CLI/ACP
+consumer exchange. An owner-held prerequisite requires its proof or an explicit
+bounded operator exception; source merge or healthy status does not lift it.
+Preserve review, required CI, original queued messages and all other holds.
+
 **Corrected operator rule:**
 
 > "resuming worktrees routes to the previous session in that worktree". Creating a new worktree should create a new session within it.
@@ -60,15 +71,33 @@ expansion. This is source sequencing, not proof of installed reader adoption
 or authority for installation, service changes or queue replay.
 
 - **Kind:** completion
-- **Now:** independent potential-placement source work adds a negotiated
-  passive API, client and `potential-targets` command while the represented
-  consumer correction has owner-reported normal adoption and independently
-  observed serving-version evidence, but scoped consumer acceptance remains
-  blocked by unavailable workspace scope. Existing mixed `targets`
-  and creation semantics remain unchanged. Cached assignment is separate
-  from unknown live admission; no provider refresh, credential check or
-  lifecycle effect is selected. Local qualification and normal source
-  delivery remain in progress. This does not close the root.
+- **Now:** the passive potential-placement API, client and command merge in
+  #15060 as `1aec8de5cb0c` after current-head approval, resolved threads,
+  required source CI and both native OS jobs. All 23 authored blobs match
+  the confirmed merge. Normal Main promotion `46332762222` succeeds and
+  releases Bridge `0.9.593-dev1` at `0c4713e773ba`. All 19 released content
+  files match, the admitted Dev template and complete admission order remain
+  intact, and the production stop writer remains disabled. The retained target
+  installer reconciles its existing bounded approval and completes the native
+  update, with selected/installed source and protected-consumer preservation
+  verified. The real scoped consumer still fails. A concurrent health and native
+  stack control attributes one failure to a synchronous standalone Host registry
+  read on Bridge's event loop. Qualify a bounded, single-flight off-loop read
+  before the next source release and owner-led adoption. Other hosts and complete
+  consumer acceptance remain pending under their owners' gates.
+  A separate native consumer also reports `Bootstrap host retirement is unconfirmed`
+  at runtime admission. Preserve that blocker and its original Host through the
+  retained runtime owner; the registry-read correction does not clear it or
+  authorize cleanup.
+  The represented consumer now supports a real scoped native-identity lookup
+  and bounded read. A new local existing-conversation probe reaches original
+  keyed admission, SDK acceptance and model-facing consumption; a reply
+  confirms a fresh turn in that same native conversation. Selected remote
+  hosts retain explicit unavailable-source evidence, not empty rosters.
+  Existing mixed `targets` and creation semantics remain unchanged. Cached
+  assignment stays separate from current admission. The next steps are
+  owner-gate reconciliation, coordinated adoption and the remaining fleet, lifecycle
+  and complete-flow gates. This does not close the root or earlier receiving.
   The scoped and explicit-host inventory slice merged in #14034.
   The Phase 3 shared exact selector and read-only `show` consumer merged in
   #14206; its source release is verified. Explicit local read/wait adoption
@@ -655,6 +684,39 @@ receivers or services. Preserve prior source-freeze and resource holds outside
 the newly assigned Bridge rollout. Public artifacts remain generic and contain
 no private control-plane references or private topology.
 
+The later delivery steer reaffirms this root and prioritizes actual delivery.
+It reports a retained target owner's Bridge repair hold until a separately
+owned runtime correction is proved or the operator grants a bounded exception.
+Do not bypass that prerequisite, take its owner's custody, or infer clearance
+from a merge, service replacement or health response. Route the observed
+failure to its owner. Establish the exact blocked action and required proof;
+if needed, prepare a resource-bounded exception request that preserves the
+other owners, consumers and safety limits. The steer is not that exception.
+The private control record retains the concrete target, owners and original
+intake wording without publishing those private identifiers here.
+
+The target owner also reports an existing operator-approved bounded rollout and
+recovery class. Preserve that original grant and its accepted resource limit;
+do not treat it as spent or implicitly revoked by a later delivery priority.
+Reconcile the reported prerequisite with the existing class before asking for
+generic release permission. An applicable earlier grant does not authorize an
+unreviewed repair procedure or waive an independent owner or native safety gate.
+The owner's held stance remains until that applicability is reconciled.
+The retained owner subsequently confirms that its original approval applies,
+withdraws the peer-added restriction and starts the supported native update.
+This is reuse of the existing class, not a new grant or a waiver of independent
+holds. Require its terminal result and preservation checks before adoption
+verification; other host owners retain their own gates.
+
+The operator then explicitly confirms the retained installer's authority to
+install released Bridge updates for this goal, including restarts and retries
+after fixes, until fleet proof is complete. For supported Main adoption, this
+removes the reported dependency on separate runtime-repair proof. It does not
+transfer installer custody or authorize unrelated repairs, receiver enrollment,
+conversation replacement, queued-message replay, access changes or any other
+excluded effect. The private control record preserves the original wording
+and intake reference.
+
 ## Plan
 
 ### Phase 1 - Review the contract and capture the inception
@@ -727,10 +789,12 @@ Installed fleet adoption is not claimed.
   admission nodes and the disabled production writer remain intact.
   The earlier verifier-initialization failure (#15056/#12078) is not erased
   or diagnosed by this later success. The retained owner reports preserved
-  normal adoption. Independent health confirms the released build, but the
-  scoped lookup remains incomplete while all-project native discovery has
-  missing workspace scope. Resolver, observer and qualified-reply acceptance
-  remain required.
+  normal adoption. Subsequent consumer checks join the original native
+  conversation to its workspace, project and machine, and a scoped exact
+  lookup and bounded read succeed with explicit reduced observation fidelity.
+  A local existing-conversation request/reply preserves the native identity.
+  Cross-host inventory remains unavailable for selected sources; complete
+  qualified-return and fleet acceptance remain required.
 - [x] Qualify the common exact identity selector and read-only `show` consumer
   over the negotiated provider contract before migrating effectful operations.
 - [x] Qualify opt-in exact local read/wait observations over the existing bounded
@@ -853,9 +917,14 @@ Installed fleet adoption is not claimed.
 - [ ] Separate potential placements from bridges, including empty worktrees,
   eligible roots, containers, CodeSpaces, configured ACP hosts and external
   endpoints, with occupancy and allocation behavior visible.
-  The additive passive source candidate retains existing mixed inventory and
+  The additive passive source merges in #15060 after current-head approval,
+  resolved threads, required source CI and both native OS jobs. All 23 authored
+  blobs match merge `1aec8de5cb0c`. It retains existing mixed inventory and
   creation callers. Missing history never means free; cached declarations
-  require current owner admission. Source qualification and delivery remain open.
+  require current owner admission. Main `0c4713e773ba`, Bridge `0.9.593-dev1`,
+  matches all 19 released content paths after normal promotion `46332762222`;
+  admission data and the disabled production writer remain intact. Installed
+  adoption and complete placement coverage remain open.
 - [ ] Keep dormant anchor history out of the default roster and provide explicit
   archive lookup through the existing retained-history owner.
 - [ ] Update CLI help, owning skill guidance and real consumers so namespace
@@ -912,11 +981,16 @@ Installed fleet adoption is not claimed.
 
 ## Validation Plan
 
-- [ ] A real sender and target prove queue admission, target idle observation,
+- [x] A real sender and target prove queue admission, target idle observation,
   exact submission and eventual model-facing consumption without fresh-key replay.
-- [ ] All configured five hosts contribute their independently observed registry,
+  The [bounded local consumer](journal/2026/11.29-passive-scoped-inventory.md#bounded-local-idle-delivery-consumer)
+  retains the original keyed message and native conversation. This does not
+  prove older receiving messages, remote exchange or a specific patch's cause.
+- [x] All configured five hosts contribute their independently observed registry,
   managed and standalone-host sources or an explicit source failure; remote routes
   name the owning host and never masquerade as local handles.
+  The selected-host read retains explicit unavailable coverage. It does not
+  replace the remaining rollout and actual fleet-conversation acceptance gate.
 - [ ] Mixed owner evidence produces one bridge per workspace conversation,
   including running headed hosts with missing registration, dormant worktrees,
   live anchors, independent ACP/HTTP/WebSocket endpoints and unavailable sources.
