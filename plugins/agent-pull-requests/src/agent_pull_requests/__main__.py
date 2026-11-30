@@ -982,25 +982,13 @@ def main(
     if args.command == "report":
         from .report_cli import run
         return cast(Callable[..., int], run)(args, report_host)
-    from .watch_application import standalone_root
-    from .watch_invocation import StandaloneInvocation, WatchInvocation
+    from .watch_invocation import capture_command
     previous = _WATCH_INVOCATION
-    if args.command in {"__source-start", "serve", "watch", "restart", "stop"} and standalone_root() is not None:
-        _WATCH_INVOCATION = StandaloneInvocation.capture()
-    else:
-        if args.command == "__source-start":
-            raise PermissionError("watch installation callback requires the selected standalone application")
-        _WATCH_INVOCATION = WatchInvocation.capture(
-            require_selected=not (args.command == "serve" and args.passive_instance),
-        )
+    _WATCH_INVOCATION = capture_command(args.command, passive=args.command == "serve" and bool(args.passive_instance))
     try:
         if args.command == "__source-start":
-            from .watch_entry import ensure
-
-            if not isinstance(_WATCH_INVOCATION, StandaloneInvocation):
-                raise PermissionError("watch installation callback lacks a standalone invocation")
-            ensure(_WATCH_INVOCATION, keep_cold=True)
-            return 0
+            from .watch_entry import source_start
+            return source_start(_WATCH_INVOCATION)
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
     finally:
         _WATCH_INVOCATION = previous

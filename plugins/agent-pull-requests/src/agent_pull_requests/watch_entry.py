@@ -232,6 +232,13 @@ def ensure(
         return owner is not None
 
 
+def source_start(invocation: WatchInvocation | StandaloneInvocation | None) -> int:
+    if not isinstance(invocation, StandaloneInvocation):
+        raise PermissionError("watch installation callback lacks a standalone invocation")
+    ensure(invocation, keep_cold=True)
+    return 0
+
+
 def stop(invocation: WatchInvocation | StandaloneInvocation, *, timeout: float = 120.0) -> bool:
     """Stop only the attributable installation owner; never enter legacy shutdown."""
     from .watch_withdrawal import finish

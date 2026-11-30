@@ -291,3 +291,13 @@ class StandaloneInvocation:
 
     def snapshot_peer_prefix(self) -> list[str]:
         raise PermissionError("standalone watch has no installed authentication provider binding")
+
+
+def capture_command(command: str, *, passive: bool) -> WatchInvocation | StandaloneInvocation | None:
+    from .watch_application import standalone_root
+
+    if command in {"__source-start", "serve", "watch", "restart", "stop"} and standalone_root() is not None:
+        return StandaloneInvocation.capture()
+    if command == "__source-start":
+        raise PermissionError("watch installation callback requires the selected standalone application")
+    return WatchInvocation.capture(require_selected=not passive)
