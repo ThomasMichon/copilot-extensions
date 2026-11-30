@@ -3228,6 +3228,10 @@ jobs:
             'raw' = 'raw and (bootstrap_readers or cell)'
             'packaged' = 'packaged and (bootstrap_readers or cell)'
             'driver' = '(actual_entry and driver) or explicit_closed'
+            'registry-raw-paths' = 'vendored_registry and raw and (registry-path or registry-srcroot or registry-home or registry-missing or invalid-registry or unprepared)'
+            'registry-raw-fallbacks' = 'vendored_registry and raw and not (registry-path or registry-srcroot or registry-home or registry-missing or invalid-registry or unprepared)'
+            'registry-packaged-paths' = 'vendored_registry and packaged and (registry-path or registry-srcroot or registry-home or registry-missing or invalid-registry or unprepared)'
+            'registry-packaged-fallbacks' = 'vendored_registry and packaged and not (registry-path or registry-srcroot or registry-home or registry-missing or invalid-registry or unprepared)'
           }
           foreach ($packet in $packets.GetEnumerator()) {
             python tools/run-plugin-tests.py payload-invocation `
@@ -3236,7 +3240,7 @@ jobs:
               --junit-dir "qualification-evidence/index-windows-bootstrap/$($env:INDEX_BOOTSTRAP_HOST)/$($packet.Key)"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Require all nineteen Index controls and both repeated reader reports
+      - name: Require all forty-three Index controls and repeated reader reports
         env:
           INDEX_BOOTSTRAP_HOST: pwsh
         run: &index-windows-bootstrap-verifier >-
@@ -3244,7 +3248,7 @@ jobs:
           roots=[ET.parse(p) for p in Path('qualification-evidence/index-windows-bootstrap',
           os.environ['INDEX_BOOTSTRAP_HOST']).rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==19 and len({c.attrib['name'] for c in cases})==19;
+          assert len(cases)==43 and len({c.attrib['name'] for c in cases})==43;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='index_windows_bootstrap_performance'];
@@ -3252,13 +3256,20 @@ jobs:
           assert all(r['host']==os.environ['INDEX_BOOTSTRAP_HOST'] and r['status']=='measured'
           and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled'
           and r['helper_python']=='3.11.18' and r['uv_calls_per_reader']==2 for r in reports);
-          print(json.dumps({'index_windows_bootstrap_performance':reports},sort_keys=True))"
+          registry=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='index_windows_registry_performance'];
+          assert len(registry)==2 and {r['layout'] for r in registry}=={'raw','packaged'};
+          assert all(r['host']==os.environ['INDEX_BOOTSTRAP_HOST'] and r['status']=='measured'
+          and r['completed']==len(r['samples_seconds'])==2 and r['network']=='disabled'
+          and r['helper_python']=='3.11.18' and r['uv_calls_per_reader']==2 for r in registry);
+          print(json.dumps({'index_windows_bootstrap_performance':reports,
+          'index_windows_registry_performance':registry},sort_keys=True))"
       - name: Qualify Index Windows PowerShell readers and actual ingress
         shell: pwsh
         env:
           INDEX_BOOTSTRAP_HOST: powershell.exe
         run: *index-windows-bootstrap-controls
-      - name: Require all nineteen Index controls and both repeated reader reports
+      - name: Require all forty-three Index controls and repeated reader reports
         env:
           INDEX_BOOTSTRAP_HOST: powershell.exe
         run: *index-windows-bootstrap-verifier

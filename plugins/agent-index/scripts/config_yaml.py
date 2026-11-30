@@ -4,13 +4,50 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 import re
+from typing import cast
+
+
+def double_quoted(text: str) -> str:
+    escapes = {
+        "0": "\0", "a": "\a", "v": "\v", "e": "\x1b", " ": " ",
+        "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        token = match[1]
+        if token in escapes:
+            return json.dumps(escapes[token])[1:-1]
+        if token.startswith(("x", "U")) and len(token) in {3, 9}:
+            return json.dumps(chr(int(token[1:], 16)))[1:-1]
+        return match[0]
+
+    normalized = re.sub(r"\\(x[0-9a-fA-F]{2}|U[0-9a-fA-F]{8}|.)", replace, text)
+    return cast(str, json.loads(normalized))
+
+
+def mapping_key(
+    text: str, decode_quoted: Callable[[str], object], error_type: type[ValueError],
+) -> str:
+    key_text = text.strip()
+    if not key_text:
+        raise error_type("unsupported mapping key")
+    if key_text.startswith(("'", '"')):
+        key = decode_quoted(key_text)
+    else:
+        if key_text.startswith(("&", "*", "!")) or any(char in key_text for char in "[]{}"):
+            raise error_type("unsupported mapping key")
+        # Names such as nan, inf and true must not undergo value coercion.
+        key = key_text
+    if not isinstance(key, str) or not key:
+        raise error_type("unsupported mapping key")
+    return key
 
 
 def tokenize(
     text: str, strip_comment: Callable[[str], str], error_type: type[ValueError],
 ) -> list[tuple[int, str]]:
     tokens: list[tuple[int, str]] = []
-    lines = text.splitlines()
+    lines = text.removeprefix("\ufeff").splitlines()
     line_index = 0
     while line_index < len(lines):
         raw = lines[line_index]
