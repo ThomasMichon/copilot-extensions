@@ -525,13 +525,16 @@ the non-public approval conversation.
 The [four-inflow report comparison](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md)
 qualifies and reads the four previously metadata-only originals. #15034's
 exact promotion #15033 and source release establish same-run attempt-two
-recovery; propose its finite `COMPLETED` disposition only after reviewed
-intent and separate final verification. #15025, #15054 and #15056 retain
+recovery. After reviewed #15077, a separate final unit, disclosed acknowledgment
+and independent whole-preservation/provider audits verify its finite
+`COMPLETED` disposition. #15025, #15054 and #15056 retain
 different unresolved outcomes; the later success compared for #15054 uses
 a different Dev source. #11819's latest qualified recurrence retains the
 installed-qualification refusal; its fifty other discussions remain unread.
-No issue is closed, no final unit is spent and the retained 572 identities
-are unchanged. Existing source/copy, native and custody limits remain.
+Two new complete observations measure 571 whole OPEN, with #15034 as the
+sole departure from the preceding 572 identities and no arrival or unrelated
+departure. No permanent repair, spent-unit reset, native operation or
+source/custody waiver follows.
 
 The [frozen-generation recovery and retained-receiver comparison](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
 establishes #11560's exact source/candidate delivery correspondence. After

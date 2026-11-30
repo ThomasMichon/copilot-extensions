@@ -9,17 +9,20 @@ work queue, source-admission exception or closure oracle.
 
 The [four-inflow report comparison](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md)
 qualifies the four previously metadata-only arrivals and reads their whole
-originals. #15034 becomes a conditional finite incident candidate, with
-same-run attempt-two merge and exact source/candidate/release correspondence.
+originals. After reviewed #15077, a separate final unit, disclosed
+acknowledgment and independent entire original/discussion/provider audits
+verify #15034 CLOSED / COMPLETED, with same-run attempt-two merge and exact
+source/candidate/release correspondence.
 #15025, #15054 and #15056 become current-retained, not completed by passing
 test totals, a different-source successor or a verifier failure.
-At the retained 572-identity observation the partition becomes 271 pending,
+At the new paired complete 571-identity observation there are 271 pending,
 242 current-retained, 36 retained-prior, ten retained-new, six spent-open,
-five excluded, one coordination record and one candidate. This is a research
-update, not a new census or closure. #11819's one newly qualified recurrence
+five excluded and one coordination record. #15034 is the sole departure
+from the preceding 572 identities, with no arrival or unrelated departure.
+#11819's one newly qualified recurrence
 does not admit its fifty other unread discussions or change its pending pair.
-Final verification, acknowledgment and proper-reason disposition remain
-separate gates; all source/copy and resource holds remain.
+The finite local gates resolve, not the parent campaign or a permanent repair;
+all source/copy and resource holds remain.
 
 The [frozen-generation recovery and retained-receiver comparison](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
 binds #11560's same-run recovery to its exact reported source, merged frozen
