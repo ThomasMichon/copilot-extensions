@@ -9,16 +9,18 @@ work queue, source-admission exception or closure oracle.
 
 The [frozen-generation recovery and retained-receiver comparison](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
 binds #11560's same-run recovery to its exact reported source, merged frozen
-candidate and published release metadata. Only that finite incident is a
-conditional completion candidate; #11164's three technical cases and
-#11559's independent follow-ups remain OPEN. At the fresh paired complete
-573-identity observation there are 275 pending, 239 current-retained,
-36 retained-prior, ten retained-new, one candidate, six spent-open,
-five excluded and one coordination record. Four new automation-creator
-identities remain metadata-only; unrelated #14983 is provider-closed without
-campaign fulfillment credit. Historical observations remain unchanged.
-No tracker effect, final verification unit, native execution or source/copy
-waiver occurs.
+candidate and published release metadata. After reviewed #15073, a separate
+final verification unit, disclosed acknowledgment and independent entire
+original/discussion/provider audits verify that incident CLOSED / COMPLETED.
+#11164's three technical cases and #11559's independent follow-ups remain OPEN.
+At the new paired complete 572-identity observation there are 275 pending,
+239 current-retained, 36 retained-prior, ten retained-new, six spent-open,
+five excluded and one coordination record. #11560 is the sole departure
+from the preceding 573 identities, with no new arrival or unrelated departure.
+The four preceding automation-creator arrivals remain metadata-only;
+unrelated #14983 retains no campaign fulfillment credit. Historical
+observations remain unchanged. No permanent repair, source/copy waiver,
+new native execution or resource transfer is claimed.
 
 The [whole Resume and attestation report comparison](journal/2026/11.29-resume-recurrences-and-attestation-errors.md)
 qualifies three originals and all twenty-four automation discussion
