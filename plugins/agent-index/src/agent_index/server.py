@@ -18,15 +18,17 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from threading import Condition, Lock
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
 from . import __version__
 from .indexing.change_hints_contract import intake_contract
 from .config import Config, data_dir, install_dir, load_config, routing_dir, run_dir
-from .query_surface import format_error, hit_to_dict, stored_cluster_to_dict
+from .hosted_query_contract import hosted_query_contract
+from .query_routes import register_query_routes
+from .query_surface import format_error, stored_cluster_to_dict
 from .rendezvous import clear_endpoint, write_endpoint
 from .runtime_version import current_runtime_version
 
@@ -426,6 +428,10 @@ def build_app(
             cached_search_engine = None
 
     app.state.get_search_engine = get_search_engine
+    register_query_routes(
+        app, get_engine=get_search_engine, invalidate_engine=mark_search_engine_failed,
+        track_read=track_read,
+    )
 
     @app.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -450,6 +456,7 @@ def build_app(
                 passive=request.app.state.passive, draining=gate.draining,
             ),
             "source_credentials_contract": source_credentials_contract(),
+            "query_contract": hosted_query_contract(),
             **service_identity(request),
         }
 
@@ -502,50 +509,6 @@ def build_app(
             except (ValueError, UnicodeError, TypeError, RecursionError):
                 raise HTTPException(status_code=400, detail="source request invalid") from None
             return {**result, "installationId": identity}
-
-    @app.get("/search")
-    def search(
-        request: Request,
-        q: str,
-        source: str | None = None,
-        language: str | None = None,
-        repo: str | None = None,
-        limit: int = 10,
-    ) -> dict[str, Any]:
-        with track_read(request):
-            try:
-                engine = get_search_engine()
-                hits = engine.search(q, limit=limit, source=source, language=language, repo=repo)
-                return {
-                    "query": q,
-                    "available": True,
-                    "hits": [hit_to_dict(hit) for hit in hits],
-                }
-            except Exception as exc:
-                mark_search_engine_failed()
-                log.debug("Search unavailable", exc_info=True)
-                return {"query": q, "available": False, "error": format_error(exc), "hits": []}
-
-    @app.get("/similar")
-    def similar(
-        request: Request,
-        chunk_id: Annotated[str, Query(alias="id")],
-        limit: int = 10,
-        source: str | None = None,
-    ) -> dict[str, Any]:
-        with track_read(request):
-            try:
-                engine = get_search_engine()
-                hits = engine.find_similar(chunk_id, limit=limit, source=source)
-                return {
-                    "id": chunk_id,
-                    "available": True,
-                    "hits": [hit_to_dict(hit) for hit in hits],
-                }
-            except Exception as exc:
-                mark_search_engine_failed()
-                log.debug("Find-similar unavailable", exc_info=True)
-                return {"id": chunk_id, "available": False, "error": format_error(exc), "hits": []}
 
     @app.get("/clusters")
     def clusters(
