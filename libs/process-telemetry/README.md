@@ -185,7 +185,8 @@ installation, OTLP support or delivery evidence.
 
 The optional `command-errors` extra supplies
 `process_telemetry.command_errors.CommandErrorRecorder(command, source, *,
-directory=None, correlation_id=None)`. Its `record(code, message, *, phase,
+directory=None, correlation_id=None, lock_wait_seconds=2.0,
+diagnostic_stream=None)`. Its `record(code, message, *, phase,
 exit_code, completeness, observed_at=None)` method accepts a **producer-shaped safe cause**, not
 raw stderr, argv, stdin, prompts, arbitrary request bodies or exception values.
 It returns a write observation; failure never replaces the command's result.
@@ -216,6 +217,16 @@ with no owner process; this adapter introduces no idle worker. Work bounds do
 not guarantee wall-clock storage latency; existing custody has a two-second
 acquisition budget per operation. The reader emits ASCII-escaped JSON so Unicode
 causes remain readable on redirected non-UTF-8 consoles.
+An off-callback owner can shorten `lock_wait_seconds` within the existing
+zero-to-two-second bound; zero makes a contended acquisition fail without a
+retry or sleep. It does not impose a deadline on filesystem operations.
+`diagnostic_stream` routes both recorder and storage-degradation warnings to an
+already-owned text sink without changing process-global stderr. Omission retains
+the existing stderr behavior. The shell setup formatter selects zero wait and
+its regular setup log so optional diagnostics cannot add repeated lock waits or
+block on an unread terminal pipe. An older SDK that lacks those named options
+is unavailable to that optional integration rather than silently using slower
+or unsafe defaults.
 Calls sharing one recorder serialize writer state and result inspection so a
 following successful append cannot hide an earlier failed call. Synchronization
 is process-scoped: forked children do not wait on another parent thread's lock.
