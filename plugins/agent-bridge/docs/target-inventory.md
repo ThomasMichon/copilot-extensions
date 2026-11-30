@@ -33,6 +33,88 @@ This lets the first `create <project>` proceed when the other sources are also
 complete and no target matches. If the directory already exists, startup does
 not replace a missing or invalid index. Listing targets never repairs it.
 
+## Potential placements
+
+The optional `potential_targets: 1` health capability adds
+`GET /api/v1/potential-targets`, `BridgeClient.list_potential_targets(...)`
+and `agent-bridge potential-targets`. This separate version-1 response contains
+`targets`, `sources`, `complete` and `admission_checked: false`. The existing
+mixed `/targets` response and its creation consumers remain unchanged.
+
+```text
+agent-bridge --project example potential-targets --json
+agent-bridge potential-targets --all-projects --namespace container --json
+```
+
+The read uses the caller's project or explicit `--all-projects`; `--machine`
+and `--namespace` filter those cached observations. It includes configured
+agent profiles and worktree-capable roots, cached workspaces and provider
+venues, and configured or contributed remote ACP declarations. Global
+declarations remain visible in a project-scoped read. A loaded same-owner
+project binding narrows a contributed declaration only when that project is
+within its declared scope, or the declaration is global. An out-of-scope
+binding does not move the declaration to another project. This reads no
+credentials or binding files. Unknown machine identity
+does not match an explicit machine filter. Remote workspaces appear only when
+their existing discovery owner has cached them; this command does not query
+other Bridge hosts.
+
+This is a strictly passive read. It does not initialize or warm a cache, run
+provider discovery, inspect credentials or project binding files, scan
+transcripts, hydrate metadata, ensure a daemon or start/resume a conversation.
+Missing, replaced, uninitialized or stale cache owners retain explicit
+incomplete evidence. Retained namespace rows keep their original freshness.
+Live caches and restored frozen caches retain their supported passive owner
+interfaces and observation ages. The read never calls the frozen roster's
+general agent-list facade. An unsupported cache shape is explicitly incomplete,
+not an HTTP success with complete empty evidence. Unavailable repository
+inventory also makes the configured and worktree sources incomplete, even
+when observations from surviving repositories are fresh.
+Configured-source evidence stays incomplete until topology is ready and
+reports retained load errors by count, without exposing their content.
+Snapshot capture and restoration preserve source and provider bindings;
+changed bindings, including the resolved SSH environment, endpoint or login, cannot
+relabel predecessor observations. Workspace freshness
+uses the cache owner's window while retaining explicit source deadlines.
+Remote declarations have unknown discovery freshness and unverified admission,
+even when the endpoint is configured. A declaration is not a connection test.
+
+Each placement shows cached `assignment` separately from `allocation`.
+Positive workspace history and stopped or failed managed records retain
+assignment. Missing history, including a zero default from an older workspace
+record, means `unknown`, never free. Conflicting observed native assignments
+require inspection. Assignment is scoped to the workspace or configured target;
+it is not a claim that an entire multi-workspace venue is full.
+Retained managed records join only when owner, project, exact directory and
+transport agree with the placement. Workspace IDs or friendly agent names
+alone cannot establish assignment. Current profile configuration does not
+reconstruct a retained session's original transport or machine identity.
+The internal comparison also retains the SSH login; an unknown or conflicting
+retained login is not filled from current configuration. Login values are not
+included in the projected placement response.
+Configured local and SSH profiles can retain assignments without a project
+declaration, and an unavailable route does not erase retained assignment.
+This passive profile projection does not change the existing workspace
+resolver's separate eligibility or route-readiness rules.
+
+An assigned workspace reports `explicit-resume`; a conflict reports
+`inspect-conflict`. Other allocation behavior remains `owner-defined`, with
+the declared worktree capability when known. All rows require current
+`admission` from the existing creation or resume owner before effects.
+This read does not implement new allocation semantics or release an assignment.
+Use `list`/`show` to inspect conversations; a potential-placement handle is
+not a fabricated conversation ID. The existing `targets` command retains its
+mixed inventory and cold-discovery behavior.
+
+The client negotiates `potential_targets: 1` from the executing daemon before
+the read. An older daemon refuses without a fallback to `/targets`, provider
+activation or refresh. Existing conversation and creation commands remain
+available during rollback. Independently updated skills can check the selected
+CLI's existing `version --contracts-json` descriptor for
+`agent-bridge.potential-targets` version 1 and `passive-placement-inventory`
+before using the new command. Missing CLI support means the passive read is
+unavailable, not permission to substitute active discovery.
+
 ## Conversation inventory
 
 The optional `bridge_inventory: 1` health capability adds

@@ -177,6 +177,22 @@ def worktree_sources(resolver: AgentResolver | None) -> dict[str, AgentConfig]:
     return {**resolver.agents, **(getattr(resolver, "inventory_sources", None) or {})}
 
 
+def worktree_source_token(resolver: AgentResolver | None) -> tuple[Any, ...]:
+    """The configured identity of a worktree snapshot, without reconciling it."""
+    if resolver is None:
+        return id(resolver), ()
+    from ..workspace_transport_identity import configured_binding
+
+    return (id(resolver), tuple(
+        (
+            name, cfg.project, cfg.host, cfg.ssh_user, cfg.provider, cfg.ssh_environment,
+            cfg.cwd, configured_binding(resolver, cfg),
+        )
+        for name, cfg in worktree_sources(resolver).items()
+        if cfg.project and cfg.worktree_discovery
+    ))
+
+
 class WorktreeRefreshOwner:
     """One retained holder, independent of request and shutdown observation."""
 
@@ -208,10 +224,7 @@ class WorktreeRefreshOwner:
             (name, cfg) for name, cfg in worktree_sources(resolver).items()
             if cfg.project and cfg.worktree_discovery
         ]
-        token = (id(resolver), tuple(
-            (name, cfg.project, cfg.host, cfg.ssh_user, cfg.provider, cfg.ssh_environment, cfg.cwd)
-            for name, cfg in eligible
-        ))
+        token = worktree_source_token(resolver)
         kept = set()
         if self.token is not None and self.token[0] == token[0]:
             previous = {source[0]: source for source in self.token[1]}

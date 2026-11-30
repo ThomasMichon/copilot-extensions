@@ -17,7 +17,7 @@ from .loop_governance import LoopGovernance
 from .resolver_runtime import _encode
 from .routes.worktree_entry import WorktreeEntry as _WorktreeEntry
 from .routes.worktrees import WorktreeDiscoveryCache, _fresh_start_locks
-from .routes.worktree_refresh import worktree_sources
+from .routes.worktree_refresh import worktree_source_token, worktree_sources
 from .worktree_refresh_runtime import FrozenRefresh, capture_refresh
 
 _MAX_AGENTS = 128
@@ -83,6 +83,7 @@ def capture_worktrees(
             type(cache) is not WorktreeDiscoveryCache
             or type(governance) is not LoopGovernance
             or cache._resolver is not resolver or cache._governance is not governance
+            or cache._refresh.token != worktree_source_token(resolver)
             or cache._owner_thread is not threading.current_thread()
             or cache._owner_loop is not asyncio.get_running_loop()
             or cache._refresh.pending
@@ -129,6 +130,7 @@ class FrozenWorktrees(WorktreeDiscoveryCache):
         super().__init__(snapshot.interval)
         self._wire = _encode(payload)
         self._snapshot_resolver = resolver
+        self._snapshot_source_token = worktree_source_token(resolver)
         self._cache = snapshot.entries
         self._classify_unsupported = set(snapshot.classify_unsupported)
         self._fresh_unsupported = set(snapshot.fresh_unsupported)
@@ -152,6 +154,7 @@ class FrozenWorktrees(WorktreeDiscoveryCache):
             or type(self._refresh) is not FrozenRefresh or self._backfill_tasks
             or self._archive_probe_inflight or self._live_probe_inflight
             or self._owner_thread is not None or self._owner_loop is not None
+            or self._snapshot_source_token != worktree_source_token(self._snapshot_resolver)
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
         self._refresh.verify()

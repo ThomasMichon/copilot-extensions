@@ -1,0 +1,9 @@
+{
+  "comment": "Add passive potential-placement discovery with cached assignment and incomplete-source evidence",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
