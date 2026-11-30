@@ -2336,7 +2336,10 @@ def test_standalone_watch_writer_handoff(
 ) -> None:
     root, slot, caller, environment = application
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "libs" / "agent-procutil" / "src"))
-    from agent_procutil.daemon_instances import InstanceCleanupResult, daemon_test_lifecycle
+    from agent_procutil.daemon_instances import (
+        DaemonInstanceReceipt, InstanceCleanupResult, cleanup_instance,
+        daemon_test_lifecycle, inspect_instances,
+    )
 
     incoming = slot.with_name(slot.name + ".repair." + "d" * 32)
     shutil.copytree(slot, incoming)
@@ -2391,6 +2394,27 @@ def test_standalone_watch_writer_handoff(
         assert returned["successor"]["generation"] == slot.name
         command = slot / command.name
         assert receipts(command) == expected
+        retired, = (row for row in inspect_instances(caller / "instances")
+                    if Path(row["runtime_root"]).samefile(incoming / ".venv"))
+        assert retired["state"] == "finished"
+        disposition = cleanup_instance(
+            DaemonInstanceReceipt(retired["instance_id"], caller / "instances"),
+            terminate=False, runtime_root=retired["runtime_root"],
+        )
+        assert disposition.status == "settled", disposition
+        selected_python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        collected = subprocess.run(
+            [str(selected_python), "-I", "-B", str(slot / "runtime" / "versioned_runtime.py"),
+             "--root", str(root), "--json", "gc", "--protect-pids", "--min-age-days", "0"],
+            executable=engine._native_retained_path(selected_python), cwd=caller, env=environment,
+            capture_output=True, text=True, timeout=30,
+            creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+        )
+        assert collected.returncode == 0, collected.stderr
+        assert json.loads(collected.stdout) == {"removed": [incoming.name]}
+        assert not incoming.exists() and receipts(command) == expected
+        run(slot / ("install" + suffix), [])
+        assert json.loads(journal.read_bytes())["successor"] == returned["successor"]
         run(command, ["stop"])
     assert cleanup and all(row.status == "settled" for row in cleanup), cleanup
 

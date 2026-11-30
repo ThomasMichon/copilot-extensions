@@ -297,6 +297,18 @@ class WatchInstance:
             raise ValueError("watch instance requires a native PID, birth token and instance UUID")
         return cls(runtime, pid, birth, instance_id)
 
+    @classmethod
+    def from_exited_application(cls, value: object) -> WatchInstance:
+        if not isinstance(value, dict):
+            raise ValueError("watch exited instance evidence must be an object")
+        runtime = StandaloneWatchTarget.journal_identity({
+            k: v for k, v in value.items() if k not in {"pid", "startTime", "instanceId"}
+        })
+        instance = cls.from_process_fields(runtime, value)
+        if instance.evidence() != value or not process_exit.observe_original_exit(instance.pid, instance.start_time):
+            raise PermissionError("historical watch evidence does not establish original exit")
+        return instance
+
     def require_live(
         self, installation: WatchInstallation | StandaloneInstallation, *,
         read_health: Callable[[], Mapping[str, object]],

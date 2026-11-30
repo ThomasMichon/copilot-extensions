@@ -264,7 +264,10 @@ def _validate_document(
     ):
         raise ValueError("watch owner transaction authorization is invalid")
     predecessor = None
-    if concurrent_runtimes:
+    terminal_app = isinstance(installation, StandaloneInstallation) and document["phase"] in {"complete", "rolled-back"}
+    if terminal_app and document["phase"] == "rolled-back":
+        target = StandaloneWatchTarget.journal_identity(document["target"])
+    elif concurrent_runtimes and not terminal_app:
         target, predecessor = capture_completed_pair(
             document["target"], document["predecessor"], installation, environment=environment,
         )
@@ -281,7 +284,13 @@ def _validate_document(
                 key: item for key, item in value.items()
                 if key not in {"pid", "startTime", "instanceId"}
             } == target.evidence()
-            if role == "successor" or same_runtime:
+            if terminal_app and role in (document["exited"] or []) and (
+                (document["phase"], role) in {("complete", "predecessor"), ("rolled-back", "successor")}
+            ):
+                instance = WatchInstance.from_exited_application(value)
+                if role == "successor" and not same_runtime:
+                    raise PermissionError("watch exited successor differs from the journal target")
+            elif role == "successor" or same_runtime:
                 value = document[role]
                 if not isinstance(value, dict):
                     raise ValueError("watch successor evidence must be an object")

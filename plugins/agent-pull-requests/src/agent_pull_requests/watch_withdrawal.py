@@ -80,9 +80,11 @@ def _validate(installation: WatchInstallation | StandaloneInstallation, document
         or any(char not in "0123456789abcdef" for char in document["authorization"])
     ):
         raise ValueError("watch withdrawal capability or phase is invalid")
-    instance = WatchInstance.from_identity_evidence(
+    instance = (WatchInstance.from_exited_application(document["instance"]) if
+                isinstance(installation, StandaloneInstallation) and document["phase"] == "complete" else
+                WatchInstance.from_identity_evidence(
         document["instance"], installation, environment={},
-    )
+    ))
     endpoint = endpoint_tuple(document["endpoint"])
     raw = _private_bytes(
         installation.run_root / "watch-owner-history" / f'{document["originId"]}.json',
@@ -259,9 +261,9 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
             raise PermissionError("pending watch withdrawal requires its original installation receipt")
         document.update(controller=_controller(), authorization=secrets.token_hex(32))
         persist_current(document)
-    instance = WatchInstance.from_evidence(document["instance"], installation, environment={})
     expected_route = _withdrawn(document["prior"])
     if document["phase"] != "complete":
+        instance = WatchInstance.from_evidence(document["instance"], installation, environment={})
         if observe_original_exit(instance.pid, instance.start_time) is not True:
             _require_selection(installation, document)
             client = WatchControlClient(

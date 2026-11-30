@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import importlib.util
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import time
@@ -126,7 +127,8 @@ class StandaloneWatchTarget:
         }
 
     @classmethod
-    def retained(cls, evidence: object, *, deadline: float) -> StandaloneWatchTarget:
+    def journal_identity(cls, evidence: object) -> StandaloneWatchTarget:
+        """Decode a historical build name. This is not qualification for a live operation."""
         root = standalone_root()
         if (
             root is None or not isinstance(evidence, dict)
@@ -134,17 +136,27 @@ class StandaloneWatchTarget:
             or not all(isinstance(value, str) for value in evidence.values())
             or evidence["kind"] != "standalone-application" or evidence["component"] != _NAME
             or Path(evidence["applicationRoot"]) != root
+            or not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", evidence["generation"])
+            or not re.fullmatch(r"[0-9a-f]{40}", evidence["sourceCommit"])
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", evidence["profileLockId"])
         ):
             raise PermissionError("watch journal does not name this standalone installation")
+        slot = root / "versions" / evidence["generation"]
+        python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return cls(root, slot, python, evidence["sourceCommit"], evidence["profileLockId"])
+
+    @classmethod
+    def retained(cls, evidence: object, *, deadline: float) -> StandaloneWatchTarget:
+        expected = cls.journal_identity(evidence)
         with cls._reader() as reader:
             source = reader.qualify_retained_application(
-                evidence["generation"], component=_NAME, command=_NAME, entry_point=_ENTRY,
-                source_commit=evidence["sourceCommit"], profile_lock_id=evidence["profileLockId"],
+                expected.slot.name, component=_NAME, command=_NAME, entry_point=_ENTRY,
+                source_commit=expected.source_commit, profile_lock_id=expected.profile_lock_id,
                 deadline=deadline,
             )
-            if not root.samefile(source.root):
+            if not expected.root.samefile(source.root):
                 raise PermissionError("retained watch root differs from the executing application")
-            target = cls(root, source.slot, source.python, source.identity.source_commit,
+            target = cls(expected.root, source.slot, source.python, source.identity.source_commit,
                          source.profile_lock_id)
         if target.evidence() != evidence:
             raise PermissionError("retained watch target differs from its journal")
