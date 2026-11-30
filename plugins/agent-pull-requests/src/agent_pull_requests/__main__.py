@@ -28,9 +28,6 @@ from .watch_contract import PRSnapshot
 if TYPE_CHECKING:
     from .watch_invocation import WatchInvocation
 
-    daemon_entrypoint = cast(
-        Callable[..., Callable[[Callable[..., int]], Callable[..., int]]], daemon_entrypoint,
-    )
 _render_status = cast(Callable[[dict[str, Any]], str], _untyped_render_status)
 
 _WAIT_TERMINAL_STATES = frozenset({"MERGED", "CLOSED"})
@@ -974,6 +971,9 @@ def main(
     attention_host: Any = None, report_host: Any = None,
 ) -> int:
     global _WATCH_INVOCATION
+    # Older Manager footprints invoke this callback even for the on-demand CLI.
+    if (sys.argv[1:] if argv is None else argv) == ["__source-start"]:
+        return 0
     args = build_parser().parse_args(argv)
     if args.command == "workspace":
         from .workspace_cli import run

@@ -1,0 +1,9 @@
+{
+  "comment": "Install the on-demand PR CLI without starting a watch service, including when an older Manager requests its startup callback.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

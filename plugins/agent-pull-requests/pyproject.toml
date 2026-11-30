@@ -52,6 +52,10 @@ dev = [
 [project.scripts]
 agent-pull-requests = "agent_pull_requests.__main__:main"
 
+[tool.copilot-extensions.application]
+setup = []
+start = []
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

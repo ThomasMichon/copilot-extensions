@@ -2107,10 +2107,15 @@ def application(
         pytest.skip("a real uv executable is required")
     long_repair = getattr(request, "param", None) == "long-repair"
     standalone = getattr(request, "param", None) == "standalone-service"
+    watch = getattr(request, "param", None) == "standalone-watch"
     distribution = "agent-ssh-service" if standalone else "fixture-app"
     component = "ssh-service" if standalone else "fixture-app"
+    if watch:
+        component = distribution = "agent-pull-requests"
     wheel_prefix = distribution.replace("-", "_") + "-1.0.0"
     root = tmp_path / "runtime root"
+    if watch:
+        root = tmp_path / "apps" / component
     artifact = tmp_path / "artifacts"
     artifact.mkdir()
     wheel = artifact / (wheel_prefix + "-py3-none-any.whl")
@@ -2146,6 +2151,15 @@ def application(
         files["fixture_app.py"] = files["fixture_app.py"].replace(
             b"FIXTURE_APP_HOME", b"AGENT_SSH_SERVICE_HOME",
         )
+    if watch:
+        repo = Path(__file__).resolve().parents[1]
+        for project in [repo / "plugins" / component, *(repo / "libs" / name for name in (
+            "zdd", "single-instance-lease", "work-coalescing-singleton", "agent-procutil",
+            "pr-filters", "update-driver",
+        ))]:
+            package = project / "src"
+            for path in package.rglob("*.py"):
+                files[path.relative_to(package).as_posix()] = path.read_bytes()
     public_removal = getattr(request, "param", None) == "public-removal"
     if public_removal:
         files["fixture_removal.py"] = (
@@ -2213,7 +2227,7 @@ def application(
     output = io.StringIO()
     csv.writer(output, lineterminator="\n").writerows([*rows, (record, "", "")])
     files[record] = output.getvalue().encode()
-    with zipfile.ZipFile(wheel, "w") as archive:
+    with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED if watch else zipfile.ZIP_STORED) as archive:
         for name, raw in files.items():
             archive.writestr(name, raw)
     source = tmp_path / "actual source"
@@ -2221,9 +2235,10 @@ def application(
     (source / "fixture_app.py").write_bytes(files["fixture_app.py"])
     if public_removal:
         (source / "fixture_removal.py").write_bytes(files["fixture_removal.py"])
+    entry = "agent_pull_requests.__main__:main" if watch else "fixture_app:cli"
     (source / "pyproject.toml").write_text(
         f'[project]\nname="{distribution}"\nversion="1.0.0"\n'
-        f'[project.scripts]\n{distribution}="fixture_app:cli"\n', encoding="utf-8",
+        f'[project.scripts]\n{distribution}="{entry}"\n', encoding="utf-8",
     )
     source_hash = engine.runtime_source.assembly_hash(source)
     identity = engine.runtime_source.SourceIdentity(
@@ -2268,9 +2283,9 @@ def application(
     emit(
         slot, distribution=distribution, version="1.0.0",
         requires_python=f">={sys.version_info.major}.{sys.version_info.minor}",
-        commands={distribution: "fixture_app:cli", "fixture-alias": "fixture_app:cli"},
+        commands={distribution: entry} if watch else {distribution: entry, "fixture-alias": entry},
         wheels={distribution: wheel},
-        setup=["--setup"], start=["--start"],
+        setup=[] if watch else ["--setup"], start=["__source-start"] if watch else ["--start"],
         construction=construction, runtime_source=identity.document(),
         remove="fixture_removal:main" if public_removal else None,
     )
@@ -2281,6 +2296,9 @@ def application(
     environment["UV_CACHE_DIR"] = str(root / "cache" / "uv")
     environment["UV_PYTHON_INSTALL_DIR"] = str(application_python)
     environment["UV_PYTHON_DOWNLOADS"] = "never"
+    if watch:
+        environment.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+        environment["AGENT_PULL_REQUESTS_HOME"] = str(root)
     home = tmp_path / "home"
     home.mkdir()
     environment.update(HOME=str(home), USERPROFILE=str(home))
@@ -2299,6 +2317,19 @@ def application(
     (caller / "fixture_app.py").write_text("raise RuntimeError('caller hijack')", encoding="utf-8")
     monkeypatch.setenv("UV_PYTHON", sys.executable)
     return root, slot, caller, environment
+
+
+@pytest.mark.parametrize("application", ["standalone-watch"], indirect=True)
+def test_standalone_watch_install_stays_cold(application: tuple[Path, Path, Path, dict[str, str]]) -> None:
+    root, slot, caller, environment = application
+    result = invoke(slot / ("install.ps1" if os.name == "nt" else "install.sh"), [], caller, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / "current-version").read_text().strip() == slot.name
+    assert json.loads((slot / "install-success.json").read_bytes()) == {"state": "installed", "version": slot.name}
+    for directory in (Path(environment["AGENT_PULL_REQUESTS_HOME"]), root / "state", root / "run"):
+        assert not list(directory.glob("watch-*"))
+        assert not (directory / "agent-pull-requests-watch.lock").exists()
+        assert not (directory / "active.json").exists()
 
 
 def invoke(path: Path, arguments: list[str], caller: Path, environment: dict[str, str], *, host: str | None=None) -> subprocess.CompletedProcess[str]:

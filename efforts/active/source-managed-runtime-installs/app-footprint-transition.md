@@ -11,6 +11,25 @@ using only the new flow before broad app refactoring. Extend the existing
 promotion and installer machinery; do not build a parallel dependency resolver,
 queue or lifecycle engine.
 
+Finite tools select the current build at entry and retain it until exit.
+No live handoff is needed when the call has a guaranteed end time and holds
+CWD only in the calling worktree, the user's home root, or its own version
+slot. Verify that bound and CWD before classifying a call as finite; an
+unbounded mode is not covered merely because its entry point is a CLI.
+Selection redirects new calls, not existing ones. Reclamation waits for exit.
+Verify PR tool installation without starting a service. Live cutover belongs
+to long-running services expected not to terminate, including the separately
+installed `agent-pull-requests-service`.
+
+| Worktrees entry | Update behavior |
+|---|---|
+| `list`, `create` | Let the invocation finish on A. Select B for subsequent calls; B does not terminate A's call. |
+| `embody` | The finite launcher exits after creating the mux session. Updating the launcher must not terminate or recreate that session. |
+| `copilot` | Prefer a thin `.sh`, `.cmd` or `.ps1` front door that hands the terminal to `tmux attach -t <session>` or `psmux attach -t <session>`. No application daemon cutover is needed for an attachment. |
+
+Reclaiming an unused slot is distinct from B retiring a predecessor daemon.
+Neither switching the selector nor a call's expected deadline proves exit.
+
 For an independently admitted standalone Manager release, the footprint
 producer checks the release manifest against the pristine source payload
 before adding deployment metadata. It passes the verified root wheel and
