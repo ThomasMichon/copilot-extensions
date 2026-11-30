@@ -2,7 +2,7 @@
 
 ## Goal
 
-> We need to ensure that every time there is an error from any binstub command, we capture and log it. I shouldn't have to scrape console output and paste it into another agent to ask it to diagnose; it should be easy for a subsequent agent to identify and find.
+> Ah right, the goal is to ensure that all command executions, especially worktree launch and resume attempts, get full trace logging so agents can see them later when the operator reports bugs.
 
 - **Slug:** `discoverable-command-errors`
 - **Repo:** copilot-extensions
@@ -14,11 +14,12 @@
 
 ## Guiding Intent
 
-Errors must survive the terminal that displayed them. Every supported binstub
-entry must retain discoverable, machine-local diagnostic evidence, including
-failures before the application parser or runtime starts. A subsequent agent
-must be able to find the failed command and its actual error without asking
-the operator to reproduce or paste console output.
+Command execution traces must survive the terminal that displayed them.
+Coverage includes successful and failed invocations, especially worktree launch
+and resume attempts, including failures before the application parser or runtime
+starts. A subsequent agent must be able to reconstruct the relevant attempt
+and its diagnostics when the operator reports a bug, without requiring console
+output to be reproduced or pasted.
 
 The implementation must preserve existing command behavior and privacy.
 Diagnostic evidence never authorizes replay, service repair or resource
@@ -55,8 +56,10 @@ presentation. #8375 owns launch-attempt intent and outcome correlation.
 This effort closes the command-entry gap without replacing those authorities
 or claiming their unrelated acceptance gates.
 
-The [command evidence contract](command-contract.md) specifies proposed failure
-coverage, privacy, compatibility, bounded work and subsequent-session discovery.
+The [command evidence contract](command-contract.md) specifies the error-capture
+baseline, privacy, compatibility, bounded work and subsequent-session discovery.
+The all-command tracing refinement below requires an updated reviewed contract;
+the delivered error-only adapters do not establish that expanded coverage.
 The [source inventory](source-inventory.md) identifies current portable producers,
 existing adapters, adopter integration and remaining declaration checks.
 
@@ -67,15 +70,29 @@ permission to retry any retained operation.
 
 ## Request
 
-The current operator request is preserved verbatim in Goal. It assigns automatic
-capture and subsequent-agent discovery, not another console-scraping procedure
-or a repair of each error observed in the preceding audit.
+The 2026-11-29 refinement is preserved verbatim in Goal and broadens the
+completion gate from errors alone to all command executions, prioritizing
+worktree launch and resume attempts.
+
+The original 2026-11-23 request remains part of the intent history:
+
+> We need to ensure that every time there is an error from any binstub command, we capture and log it. I shouldn't have to scrape console output and paste it into another agent to ask it to diagnose; it should be easy for a subsequent agent to identify and find.
+
+**Agent interpretation, subject to contract review:** trace each supported suite
+invocation's start, correlated stages and outcome, including success,
+interruption and unknown completion, with sufficient privacy-safe diagnostics
+for later investigation. Full tracing does not authorize credential, private
+prompt or stdin collection, command replay, or unrelated service repair.
+Existing authority limits remain in effect.
 
 ## Scope Approvals
 
 - The 2026-11-23 operator request above assigns durable binstub error capture
   and discoverability, including the required shared implementation and adopter
   integrations through their existing repository review gates.
+- The 2026-11-29 refinement adds all-command execution tracing, especially
+  worktree launch and resume attempts. It does not waive existing privacy,
+  review, deployment or destructive-action gates.
 - This is not permission to stop/restart shared services, change system-wide
   settings, collect credentials/private prompts, or replay failed operations.
   Running acceptance and rollout retain their existing effect gates.
@@ -96,6 +113,8 @@ The realization below is **agent-recommended**. The plan gate cleared in
   error coverage; retain incomplete/unknown outcomes explicitly.
 - [x] Review the finite inventory, privacy/stream/lifetime contract and
   validation matrix before implementing.
+- [ ] Review the all-command trace contract and validation delta, prioritizing
+  successful and failed worktree launch/resume attempts and later-agent discovery.
 
 ### Phase 2 - Extend existing evidence and entry owners
 
@@ -117,6 +136,8 @@ The realization below is **agent-recommended**. The plan gate cleared in
   from another session and makes missing/degraded evidence explicit.
 - [ ] Compose existing diagnostic retention and protected/incomplete-attempt
   custody; do not expire operational records through a log policy.
+- [ ] Extend the existing attempt/evidence owners to trace every supported
+  command execution, with worktree launch and resume coverage first.
 
 ### Phase 3 - Qualify, publish and integrate
 
@@ -148,6 +169,9 @@ The realization below is **agent-recommended**. The plan gate cleared in
   disposition for every source rather than a sample-only success claim.
 - [ ] Required unit/contract checks, relevant native qualification, reviewed
   source, actual release and separately authorized installed readback.
+- [ ] Successful, failed, interrupted and incomplete worktree launch/resume
+  attempts retain correlated trace stages and privacy-safe diagnostics that a
+  fresh agent can discover after the originating console/session is gone.
 
 ## Proposal
 
@@ -159,7 +183,9 @@ and bounded archive owner (#14416) are also available on protected `main`,
 verified against their effective file changes at `4fc6c993b63f`.
 The Windows automatic Python caller landed in #14476 after current-head review,
 required checks and native qualification. Its containing release and installed
-proof remain separate. The qualified Node caller is the next source slice.
+proof remain separate. The standalone Node caller landed in #14500 with
+current-head review and required checks; its containing release and installed
+proof remain separate.
 POSIX automatic activation is
 an explicitly open slice: its native fork/signal/cancellation prototype remains
 owned by this effort, not abandoned or treated as deployed. The standalone Node error-path
@@ -177,6 +203,7 @@ Neither universal error coverage nor installation or live adoption is claimed.
 
 ## Journal
 
+- [2026-11-29 - All-command trace refinement and source reconciliation](journal/2026/11.29%20all-command-traces.md)
 - [2026-11-24 - Native publication and standalone error-boundary review](journal/2026/11.24%20native-publication.md)
 - [2026-11-24 - Provider delivery, release and caller adoption](journal/2026/11.24%20provider-delivery.md)
 - [2026-11-23 - Goal capture, reviewed plan and source qualification](journal/2026/11.23%20goal-and-plan.md)

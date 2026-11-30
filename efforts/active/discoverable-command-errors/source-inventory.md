@@ -1,13 +1,14 @@
 # Command entry coverage inventory
 
 Parent: [Discoverable Command Errors](README.md). Tracking: #14336.
-This maps implementation owners; it is not evidence that error capture is
+This maps implementation owners; it is not evidence that full tracing is
 already implemented or installed.
 
 ## Portable source owners
 
 | Family | Canonical producer or entry owner | Required integration |
 |----------|-------------------------------|----------------------|
+| Worktree launch and resume, first expanded slice | Manager launch confirmation/attempt journal, `bin/launch-session.*`, Worktrees `launch_attempt`, `launch_execution`, native observations and existing activity/diagnostic owners | Retain correlated stages and privacy-safe causal detail beyond temporary setup-log cleanup; cover early refusal, successful launch and unknown terminal outcomes without copying protected prompts or taking over launch authority. |
 | Published payload shims | `libs/payload-invocation/generate.py` and its POSIX, PowerShell and CMD templates; plugin `payload-invocation.json` declarations | Extend the producer and materialization closure, not individual generated copies. The initial inventory has 13 manifests and 18 commands. |
 | Required-context dispatch | The twelve context-aware manifests' plugin-owned `runtime-gate.*` or `invoke-payload-runtime.*` dispatchers | Native errors before Python require an entry adapter; a payload-template-only change is incomplete. |
 | Project shortcuts | `plugins/agent-worktrees/src/agent_worktrees/project_command_templates.py`, selected by `installer.py` | Cover current project shortcuts without rewriting historical recognition-only templates or changing the receiving command grammar. |
