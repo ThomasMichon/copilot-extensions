@@ -221,6 +221,12 @@ def test_ready_command_admits_exact_prepared_application(
         *prefix, "space value", 'quote"value', "", "end\\", "\u03bb",
         "2026-01-02T03:04:05Z", "1234", "True",
     ]
+    object_pipeline = scenario == "pipeline" and host != "bash"
+    native_input = "" if object_pipeline else "foreground input\n"
+    expected_input = (
+        "object-pipeline-canary-1\nobject-pipeline-canary-2\n"
+        if object_pipeline else native_input
+    )
     command = [shell, (payload / "bin/agent-machines").as_posix(), *arguments]
     descriptors = tmp_path / "inherited-fds"
     if host == "bash":
@@ -243,13 +249,18 @@ def test_ready_command_admits_exact_prepared_application(
             ]
     else:
         harness = tmp_path / "invoke.ps1"
+        entry = payload / "bin/agent-machines.ps1"
+        if object_pipeline:
+            declaration = json.loads((payload / "payload-invocation.json").read_text(encoding="utf-8"))
+            entry = payload / declaration["payloadDispatcher"]["windows"]
+            env["AGENT_MACHINES_PAYLOAD_ROOT"] = str(payload)
         quoted = ",".join("'" + value.replace("'", "''") + "'" for value in arguments[:-2])
         harness.write_text(
-            ("$PSNativeCommandArgumentPassing='Standard'\n" if scenario == "zero-report"
+            ("$PSNativeCommandArgumentPassing='Standard'\n" if scenario == "zero-report" or object_pipeline
              else "$PSNativeCommandArgumentPassing='Legacy'\n")
             + f"$port=1234\n$enabled=$true\n$forward=@({quoted}) + @($port,$enabled)\n"
-            + ('"foreground input" | ' if scenario == "pipeline" else "")
-            + f"& '{str(payload / 'bin/agent-machines.ps1').replace(chr(39), chr(39)*2)}' @forward\n"
+            + ("@('object-pipeline-canary-1','object-pipeline-canary-2') | " if object_pipeline else "")
+            + f"& '{str(entry).replace(chr(39), chr(39)*2)}' @forward\n"
             "exit $LASTEXITCODE\n", encoding="utf-8-sig",
         )
         command = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)]
@@ -277,7 +288,7 @@ def test_ready_command_admits_exact_prepared_application(
     for cycle in range(1 if missing else 2):
         started = time.monotonic()
         result = subprocess.run(
-            command, env=env, cwd=tmp_path, input="foreground input\n",
+            command, env=env, cwd=tmp_path, input=native_input,
             capture_output=True, text=True, encoding="utf-8", timeout=35, creationflags=HEADLESS,
         )
         samples.append(time.monotonic() - started)
@@ -301,7 +312,7 @@ def test_ready_command_admits_exact_prepared_application(
             assert Path(env["APPLICATION_PID_PROOF"]).read_text() == Path(env["GATE_PID_PROOF"]).read_text()
         assert json.loads(proof.read_text(encoding="utf-8")) == {
             "python": str(python), "prefix": str(slot), "version": [3, 10, 20],
-            "argv": arguments, "stdin": "foreground input\n", "cwd": str(tmp_path),
+            "argv": arguments, "stdin": expected_input, "cwd": str(tmp_path),
             "context": str(context) if context else None, "selector": "unrelated-python",
             "isolated": int(isolated), "no_bytecode": not isolated or probe,
             "utf8": int(not isolated or probe),
@@ -328,7 +339,7 @@ def test_ready_command_admits_exact_prepared_application(
             else:
                 assert not records
             assert not any(value in json.dumps(records) for value in (
-                "foreground input", "quote", "space value", "private-", str(tmp_path),
+                "foreground input", "object-pipeline-canary", "quote", "space value", "private-", str(tmp_path),
             ))
         if host == "bash" and os.name != "nt" and scenario == "module":
             assert descriptors.read_text(encoding="utf-8").splitlines() == (
