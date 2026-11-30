@@ -194,7 +194,9 @@ writer or installed qualification; those remain in
 [`discoverable-command-errors`](../../efforts/active/discoverable-command-errors/README.md).
 
 The CLI's parent monitor starts before its first output write and remains
-active during action admission and final output drain. Parent loss records
+active during optional trace-provider selection, action admission and final
+output drain. Even an unavailable-provider warning to a full stderr pipe
+cannot precede monitor startup. Parent loss records
 `parent-exited` in `ready.failure` and exits only this dedicated renderer
 process nonzero, without waiting for a blocked terminal writer or its locks.
 Embedded `render()` callers retain their normal exception/lifetime ownership.

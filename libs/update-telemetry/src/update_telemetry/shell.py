@@ -246,6 +246,8 @@ def render(
     sampler = threading.Thread(target=sample, name="launch-action-clock")
     sampler.start()
     try:
+        if trace is None:
+            progress.trace = _launch_recorder(launch_id)
         progress.trace_event("start", "setup-started", phase="entry")
         with progress.root:
             try:
@@ -360,7 +362,6 @@ def main() -> int:
                 args.events, args.ready, log, sys.stderr,
                 parent=args.parent, interactive=args.interactive == "1",
                 _parent_loss=parent_loss,
-                trace=_launch_recorder(os.environ.get("WORKTREE_LAUNCH_ID")),
                 launch_id=os.environ.get("WORKTREE_LAUNCH_ID"),
             )
         args.ready.write_text("finished\n", encoding="ascii")

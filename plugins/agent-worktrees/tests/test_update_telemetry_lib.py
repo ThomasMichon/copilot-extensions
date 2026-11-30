@@ -298,7 +298,7 @@ def test_shell_action_clock_excludes_queued_output_drain(tmp_path, monkeypatch):
 @pytest.mark.skipif(
     not hasattr(os, "pidfd_open"), reason="Linux identity-bound grandchild cleanup",
 )
-@pytest.mark.parametrize("blocked", ["begin", "status"])
+@pytest.mark.parametrize("blocked", ["begin", "status", "provider"])
 def test_shell_parent_loss_exits_while_terminal_pipe_is_blocked(tmp_path, blocked):
     import select
     import signal
@@ -306,13 +306,39 @@ def test_shell_parent_loss_exits_while_terminal_pipe_is_blocked(tmp_path, blocke
 
     events, ready = tmp_path / "events", tmp_path / "ready"
     log, pid_file, exit_gate = tmp_path / "setup.log", tmp_path / "pid", tmp_path / "parent-exit"
+    provider_entered = tmp_path / "provider-entered"
     events.write_bytes(b"")
+    arguments = [
+        "-m", "update_telemetry.shell", "--events", str(events), "--ready", str(ready),
+        "--log", str(log), "--parent", "PARENT", "--interactive", "1",
+    ]
+    if blocked == "provider":
+        entry = (
+            "import sys\nfrom pathlib import Path\nfrom update_telemetry import shell\n"
+            "def unavailable(name):\n"
+            f"    Path({str(provider_entered)!r}).write_text('entered')\n"
+            "    raise ModuleNotFoundError('synthetic unavailable provider')\n"
+            "shell.importlib.import_module=unavailable\n"
+            "sys.exit(shell.main())\n"
+        )
+        arguments = ["-c", entry, *arguments[2:]]
     controller = tmp_path / "controller.py"
     controller.write_text(
         "import os,subprocess,sys,time\nfrom pathlib import Path\n"
-        f"child=subprocess.Popen([sys.executable,'-m','update_telemetry.shell',"
-        f"'--events',{str(events)!r},'--ready',{str(ready)!r},'--log',{str(log)!r},"
-        "'--parent',str(os.getpid()),'--interactive','1'],"
+        + (
+            "os.set_blocking(2,False)\n"
+            "try:\n"
+            "    for size in (4096,1):\n"
+            "        try:\n"
+            "            while True: os.write(2,b'x'*size)\n"
+            "        except BlockingIOError: pass\n"
+            "finally: os.set_blocking(2,True)\n"
+            "os.environ['WORKTREE_LAUNCH_ID']='launch-fixture'\n"
+            if blocked == "provider" else ""
+        )
+        + f"arguments={arguments!r}\n"
+        "arguments[arguments.index('PARENT')]=str(os.getpid())\n"
+        "child=subprocess.Popen([sys.executable,*arguments],"
         "stdout=subprocess.DEVNULL,stderr=sys.stderr)\n"
         f"Path({str(pid_file)!r}).write_text(str(child.pid))\n"
         "deadline=time.monotonic()+15\n"
@@ -328,20 +354,24 @@ def test_shell_parent_loss_exits_while_terminal_pipe_is_blocked(tmp_path, blocke
     identity = None
     try:
         deadline = time.monotonic() + 5
-        while (not pid_file.exists() or not ready.exists()) and time.monotonic() < deadline:
+        started = provider_entered if blocked == "provider" else ready
+        while (not pid_file.exists() or not started.exists()) and time.monotonic() < deadline:
             time.sleep(.01)
-        assert pid_file.exists() and ready.exists(), "renderer did not start"
+        assert pid_file.exists() and started.exists(), "renderer did not start"
         identity = os.pidfd_open(int(pid_file.read_text()))
-        message = "blocked-output-" + "x" * (1024 * 1024)
-        record = ("begin", "1", message) if blocked == "begin" else ("status", "INFO", message)
-        with events.open("ab") as target:
-            target.write(b"".join(field.encode() + b"\0" for field in record))
-            if blocked == "status":
-                target.write(b"finish\0\0\0")
-        deadline = time.monotonic() + 5
-        while log.stat().st_size < len(message) and time.monotonic() < deadline:
-            time.sleep(.01)
-        assert log.stat().st_size >= len(message), "renderer did not enter its terminal write"
+        if blocked == "provider":
+            assert not ready.exists(), "unavailable-provider warning did not block before readiness"
+        else:
+            message = "blocked-output-" + "x" * (1024 * 1024)
+            record = ("begin", "1", message) if blocked == "begin" else ("status", "INFO", message)
+            with events.open("ab") as target:
+                target.write(b"".join(field.encode() + b"\0" for field in record))
+                if blocked == "status":
+                    target.write(b"finish\0\0\0")
+            deadline = time.monotonic() + 5
+            while log.stat().st_size < len(message) and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert log.stat().st_size >= len(message), "renderer did not enter its terminal write"
         assert not select.select([identity], [], [], 0)[0]
         exit_gate.write_text("exit")
         assert parent.wait(timeout=5) == 0
