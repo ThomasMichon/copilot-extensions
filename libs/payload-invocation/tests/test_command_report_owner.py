@@ -1,7 +1,8 @@
-"""The archive carries the existing bounded writer, without enrolling a caller."""
+"""The archive preserves the existing bounded writer and entry owners."""
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 from test_command_evidence import _recent, _run
 from test_command_evidence import payload as command_payload
@@ -41,4 +42,6 @@ def test_archive_executes_the_existing_bounded_writer_and_settles_its_thread(
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == result.stderr == b""
-    assert _recent(payload)["exists"] is False
+    evidence = _recent(payload)
+    assert evidence["records"] == []
+    assert evidence["exists"] is (sys.platform == "win32")

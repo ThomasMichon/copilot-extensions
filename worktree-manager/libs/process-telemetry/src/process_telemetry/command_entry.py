@@ -5,12 +5,14 @@ import atexit
 import contextvars
 import json
 import os
+import re
 import runpy
 import sys
 import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import dataclass
 from importlib.machinery import SourceFileLoader
 from importlib.util import find_spec
 from pathlib import Path
@@ -24,6 +26,23 @@ _REPORT_LOSS_PID: int | None = None
 _REPORT_WARNED_PID: int | None = None
 _LOGGING_PRELOADED = "logging" in sys.modules
 _AUTOMATIC_REPORTS_SUPPORTED = sys.platform == "win32"
+_ENTRY_TRACE_CODES = {
+    "application-start": ("start", "entry", "Same-interpreter application dispatch started", "metadata-only"),
+    "application-returned": ("finish", "completion", "Application entry returned; native exit and shutdown are separate", "metadata-only"),
+    "application-system-exit": ("finish", "completion", "Application entry raised SystemExit; native exit and shutdown are separate", "metadata-only"),
+    "application-interrupted": ("unknown", "completion", "Application entry was interrupted; final native result is unknown", "incomplete"),
+    "application-exception": ("unknown", "completion", "Application entry raised an uncaught exception; final native result is unknown", "incomplete"),
+}
+
+
+@dataclass(frozen=True)
+class _EntryTraceContext:
+    command: str
+    source: str
+    directory: Path
+    correlation_id: str
+    parent_id: str | None
+    links: tuple[tuple[str, str], ...]
 
 
 def _warn_incomplete_reports() -> None:
@@ -63,12 +82,34 @@ from .command_errors import (  # noqa: E402
 class _ReportOwner:
     def __init__(self, recorder: CommandErrorRecorder) -> None:
         self.recorder = recorder
+        self.trace_recorder: CommandErrorRecorder | None = None
+        self.trace_context: _EntryTraceContext | None = None
         self.pid = os.getpid()
         self.writer = BufferedSink(self._write).start()
 
     def _write(self, event: dict[str, Any]) -> None:
         token = _REPORTING.set(os.getpid())
         try:
+            if "entry_trace" in event:
+                context = self.trace_context
+                if context is None:
+                    raise ValueError("Application entry trace context is unavailable")
+                if self.trace_recorder is None:
+                    self.trace_recorder = CommandErrorRecorder(
+                        context.command, context.source, directory=context.directory,
+                        correlation_id=context.correlation_id,
+                    )
+                    self.trace_recorder.parent_id = context.parent_id
+                kind, phase, message, completeness = _ENTRY_TRACE_CODES[event["entry_trace"]]
+                if not self.trace_recorder._record_trace(
+                    kind, event["entry_trace"], message,
+                    phase=phase, exit_code=event["exit_code"],
+                    elapsed_ms=event["elapsed_ms"], links=dict(context.links),
+                    observed_at=event["observed_at"], completeness=completeness,
+                    sequence=event["sequence"],
+                ):
+                    raise OSError("Application entry trace was not persisted")
+                return
             recorder = CommandErrorRecorder(
                 event["command"], event["source"], directory=Path(event["directory"]),
                 correlation_id=event["correlation_id"],
@@ -85,12 +126,12 @@ class _ReportOwner:
     def close(self) -> None:
         if self.pid != os.getpid() or self.writer.closed:
             return
-        drained = self.writer.drain(.25)
+        self.writer.drain(.25)
         self.writer.close()
         joined = self.writer.join(.25)
         counts = self.writer.stats()
         if (
-            not drained or not joined or counts["accepted"] != counts["delivered"]
+            not joined or counts["accepted"] != counts["delivered"]
             or any(counts[key] for key in ("invalid", "full", "contended", "inactive"))
         ):
             _warn_incomplete_reports()
@@ -233,10 +274,7 @@ def _run(action: Callable[[], object], recorder: CommandErrorRecorder | None) ->
         try:
             action()
         except SystemExit as error:
-            code = (
-                int.__int__(error.code) if isinstance(error.code, int)
-                else 0 if error.code is None else 1
-            )
+            code = _system_exit_code(error.code)
             if code and recorder is not None:
                 recorder.record(
                     "nonzero-exit", "Application reported a nonzero result",
@@ -259,6 +297,58 @@ def _run(action: Callable[[], object], recorder: CommandErrorRecorder | None) ->
             raise
 
 
+def _system_exit_code(code: object) -> int:
+    return int.__int__(code) if isinstance(code, int) else 0 if code is None else 1
+
+
+def _trace_entry(action: Callable[[], object], recorder: CommandErrorRecorder | None) -> None:
+    """Offer entry observations to the already-qualified report writer."""
+    owner = _REPORT_OWNER
+    if (
+        recorder is None or owner is None or owner.pid != os.getpid()
+        or owner.recorder is not recorder or owner.trace_context is not None
+    ):
+        action()
+        return
+    started = time.monotonic()
+    links: dict[str, str] = {}
+    launch_id = os.environ.get("WORKTREE_LAUNCH_ID", "")
+    if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", launch_id):
+        links["launch_id"] = launch_id
+    owner.trace_context = _EntryTraceContext(
+        recorder.command, recorder.source, recorder.directory, recorder.correlation_id,
+        recorder.parent_id, tuple(links.items()),
+    )
+
+    def observe(code: str, result: int | None = None) -> None:
+        global _REPORT_LOSS_PID
+        try:
+            admission = owner.writer.offer({
+                "entry_trace": code, "sequence": recorder._reserve_trace_sequence(),
+                "exit_code": result, "elapsed_ms": (time.monotonic() - started) * 1000,
+                "observed_at": time.time(),
+            })
+            if admission != "accepted":
+                _REPORT_LOSS_PID = os.getpid()
+        except Exception:
+            _REPORT_LOSS_PID = os.getpid()
+
+    observe("application-start")
+    try:
+        action()
+    except SystemExit as error:
+        observe("application-system-exit", _system_exit_code(error.code))
+        raise
+    except KeyboardInterrupt:
+        observe("application-interrupted")
+        raise
+    except BaseException:
+        observe("application-exception")
+        raise
+    else:
+        observe("application-returned", 0)
+
+
 def main() -> None:
     """Dispatch only the packaged entry protocol; application argv stays intact."""
     if sys.argv[1:2] in (["recent"], ["traces"]):
@@ -275,6 +365,10 @@ def main() -> None:
         discovery = recent_traces(**vars(args)) if tracing else recent_errors(limit=args.limit)
         discovery["automatic_reports"] = {
             "supported": _AUTOMATIC_REPORTS_SUPPORTED, "scope": "reader-platform",
+        }
+        discovery["automatic_traces"] = {
+            "supported": _AUTOMATIC_REPORTS_SUPPORTED, "scope": "reader-platform",
+            "coverage": "same-interpreter-application-entry",
         }
         print(json.dumps(discovery, ensure_ascii=True))
         return
@@ -321,7 +415,7 @@ def main() -> None:
                 _report("report-adapter-unavailable", "Automatic stdlib error reports are unavailable", phase="entry")
             else:
                 _warn_report_owner()
-    if mode == "run":
-        run_module(target, recorder)
-    else:
-        run_script(target, recorder)
+    _trace_entry(
+        lambda: run_module(target, recorder) if mode == "run" else run_script(target, recorder),
+        recorder,
+    )

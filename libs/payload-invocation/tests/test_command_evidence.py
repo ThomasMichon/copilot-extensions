@@ -422,7 +422,11 @@ def test_due_maintenance_visits_one_segment_per_tick_and_wraps(
                "ts": (datetime.now(UTC) - timedelta(days=31)).isoformat()}
     for index in range(2):
         segment = directory / f"command-errors.20200101T000000000000Z-{index:032x}.jsonl"
-        segment.write_text(json.dumps(expired) + "\n", encoding="utf-8")
+        with open(
+            segment, "w", encoding="utf-8",
+            opener=lambda path, flags: os.open(path, flags, 0o600),
+        ) as stream:
+            stream.write(json.dumps(expired) + "\n")
     marker = directory / ".command-errors-maintenance"
     for remaining in (1, 0):
         if marker.exists():
@@ -453,11 +457,16 @@ def test_startup_maintenance_bounds_preserve_evidence_and_success(
     else:
         for index in range(260):
             (directory / f"unrelated-{index}").write_bytes(b"")
-    size = active.stat().st_size
+    retained = active.read_bytes()
     result = _run(payload, *command, "no-error")
     assert result.returncode == 0
     assert b"OverflowError" in result.stderr
-    assert active.stat().st_size == size
+    # Successful entries now append traces and may rotate the oversized active
+    # file. The maintenance refusal must still preserve every original byte.
+    assert any(
+        candidate.read_bytes().startswith(retained)
+        for candidate in directory.glob("command-errors*.jsonl")
+    )
 
 
 def test_reader_unicode_json_survives_ascii_stdout(

@@ -320,6 +320,39 @@ activation, complete coverage or write health. Missing metadata from an older
 reader means unknown support; existing discovery fields and the library's
 `recent_errors()` API are unchanged.
 
+On Windows, that same archive entry also offers application start and observed
+return/unknown scopes to the **already running** automatic-report writer.
+There is no second worker, main-thread storage call or process wrapper.
+`run` and `run-script` retain their original streams, namespace and exception
+propagation. Traces and errors share the entry correlation and original parent;
+the existing `WORKTREE_LAUNCH_ID`, when identifier-shaped, links a native launch.
+Arguments, script paths, environments and exception values are not copied.
+Routing identity is frozen once on the existing owner; queued entry frames
+contain only the fixed code, reserved sequence, result and observation times.
+Messages and routing fields are expanded on the writer, keeping even large
+valid identities/directories within the unchanged snapshot bound.
+Automatic and explicit scopes reserve from the exposed recorder's same
+process-local sequence counter without taking its persistence lock; rejected
+offers leave sequence gaps. The public `record_trace` API is unchanged.
+One writer-owned SDK recorder publishes those reserved observations through the
+existing private store and custody. Admission loss, failed writes and unsettled completion
+retain the original report owner's bounded shutdown and incomplete warning.
+Final joined delivery is assessed after the same 250-ms drain and 250-ms join;
+a preliminary drain timeout alone does not label fully joined, delivered records
+incomplete. Loss and an unsettled worker still do.
+
+An application return or `SystemExit` observation is not the final OS exit,
+successful interpreter shutdown or backend acceptance. Interruptions and
+uncaught exceptions retain unknown native results. Abrupt termination can lose
+even an accepted start; absent terminal evidence remains unknown.
+The read-only archive response adds
+`automatic_traces: {"supported": <boolean>, "scope": "reader-platform",
+"coverage": "same-interpreter-application-entry"}`. This describes the reader's
+platform capability, not another process's activation or persisted coverage.
+Older readers lack this declaration. POSIX automatic archive-entry traces remain
+disabled with the unqualified report worker; explicit SDK/native scopes and
+ordinary POSIX error evidence are unchanged.
+
 Automatic unshaped exceptions and nonzero exits retain metadata only, explicitly
 not a full cause: the actual producer must supply a safe report for causal
 coverage. Uncaught exceptions and interruptions leave the final exit code
