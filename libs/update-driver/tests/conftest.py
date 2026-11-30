@@ -1,10 +1,13 @@
 """Keep mutable fixtures out of source retained by concurrent installer checks."""
 
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 import json
 import os
 from pathlib import Path
 import shutil
 import time
+from typing import Any, cast
 
 import pytest
 
@@ -12,14 +15,17 @@ from update_driver.foundation_inputs import PACKAGES, SUPPORT
 from update_driver import first_use as provision
 
 
+Owning = tuple[Path, Path, Path]
+
+
 @pytest.fixture
-def area(tmp_path_factory):
+def area(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return tmp_path_factory.mktemp("ud")
 
 
 @pytest.fixture
-def rename_source():
-    def rename(source, destination):
+def rename_source() -> Callable[[Path, Path], Path]:
+    def rename(source: Path, destination: Path) -> Path:
         for attempt in range(5):
             try:
                 return source.rename(destination)
@@ -27,25 +33,27 @@ def rename_source():
                 if os.name != "nt" or getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 4:
                     raise
                 time.sleep(.05 * (attempt + 1))
+        raise AssertionError("unreachable: the last attempt returns or raises")
 
     return rename
 
 
 @pytest.fixture
-def native_window_observation():
+def native_window_observation() -> Iterator[None]:
     if os.name != "nt":
         yield
         return
     from test_foundation_genesis_process import window_observer
 
-    with window_observer(Path(__file__).resolve().parents[2]) as observation:
+    observer = cast(Callable[[Path], AbstractContextManager[Any]], window_observer)
+    with observer(Path(__file__).resolve().parents[2]) as observation:
         yield
         assert observation.surfaced == {}
         assert observation.focus_changes == {}
 
 
 @pytest.fixture
-def native_source(area):
+def native_source(area: Path) -> Path:
     common = area / "source"
     for directory, (name, dependencies) in PACKAGES.items():
         package = common / directory
@@ -74,7 +82,7 @@ def native_source(area):
 
 
 @pytest.fixture
-def owning_context(area, monkeypatch):
+def owning_context(area: Path, monkeypatch: pytest.MonkeyPatch) -> Owning:
     profile = area / "profile"
     profile.mkdir()
     project = area / "project"
@@ -117,7 +125,7 @@ def owning_context(area, monkeypatch):
 
 
 @pytest.fixture
-def owning_payload(owning_context):
+def owning_payload(owning_context: Owning) -> Owning:
     library = Path(__file__).resolve().parents[2]
     payload, installation, project = owning_context
     scripts = payload / "scripts"
@@ -145,9 +153,10 @@ def owning_payload(owning_context):
         "param([string]$Action,[string]$InstallDir,[switch]$NoService)\n"
         "if ($Action -cnotin @('provision', 'stamp')) { exit 90 }\n"
         "$plugin = (Get-Content -Raw (Join-Path $PSScriptRoot '..\\plugin.json') | ConvertFrom-Json).name\n"
-        "if ($plugin -eq 'agent-vault' -and $Action -eq 'provision') {\n"
+        "if (($plugin -eq 'agent-vault' -and $Action -eq 'provision') -or "
+        "($plugin -eq 'agent-bridge' -and $Action -cin @('provision', 'install'))) {\n"
         "if ($env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE -or -not $env:UPDATE_DRIVER_WITNESS -or "
-        "$env:COPILOT_EXTENSIONS_NATIVE_INSTALLER -cne 'agent-vault') { exit 91 }\n"
+        "$env:COPILOT_EXTENSIONS_NATIVE_INSTALLER -cne $plugin) { exit 91 }\n"
         "} else {\n"
         "if ($env:UPDATE_DRIVER_WITNESS -or $env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE) { exit 91 }\n"
         "}\n"
@@ -178,7 +187,7 @@ def owning_payload(owning_context):
 
 
 @pytest.fixture
-def owning_pull_requests(owning_payload):
+def owning_pull_requests(owning_payload: Owning) -> Owning:
     payload, installation, project = owning_payload
     # Keep fixture inputs until framework cleanup; no directory-rename custody is needed.
     payload = Path(shutil.copytree(payload, payload.with_name("agent-pull-requests")))
@@ -219,7 +228,7 @@ def owning_pull_requests(owning_payload):
 
 
 @pytest.fixture
-def owning_ssh(owning_pull_requests):
+def owning_ssh(owning_pull_requests: Owning) -> Owning:
     payload, installation, project = owning_pull_requests
     payload = Path(shutil.copytree(payload, payload.with_name("agent-ssh")))
     for name in ("plugin.json", "payload-invocation.json", "pyproject.toml"):
@@ -251,7 +260,7 @@ def owning_ssh(owning_pull_requests):
 
 
 @pytest.fixture
-def owning_codespaces(owning_ssh):
+def owning_codespaces(owning_ssh: Owning) -> Owning:
     payload, installation, project = owning_ssh
     payload = Path(shutil.copytree(payload, payload.with_name("agent-codespaces")))
     for name in ("plugin.json", "payload-invocation.json", "pyproject.toml",
@@ -267,7 +276,7 @@ def owning_codespaces(owning_ssh):
 
 
 @pytest.fixture
-def owning_bridge(owning_codespaces):
+def owning_bridge(owning_codespaces: Owning) -> Owning:
     payload, installation, project = owning_codespaces
     payload = Path(shutil.copytree(payload, payload.with_name("agent-bridge")))
     for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
@@ -303,7 +312,7 @@ def owning_bridge(owning_codespaces):
 
 
 @pytest.fixture
-def owning_logger(owning_codespaces):
+def owning_logger(owning_codespaces: Owning) -> Owning:
     payload, installation, project = owning_codespaces
     payload = Path(shutil.copytree(payload, payload.with_name("agent-logger")))
     for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
@@ -338,11 +347,11 @@ def owning_logger(owning_codespaces):
 
 
 @pytest.fixture
-def selected_logger_snapshot(owning_logger):
+def selected_logger_snapshot(owning_logger: Owning) -> Owning:
     from test_first_use import primitive
 
     payload, installation, project = owning_logger
-    captured = primitive(payload).resolve_context(
+    captured = cast(Callable[[Path], Any], primitive)(payload).resolve_context(
         payload_root=payload, plugin_id="agent-logger", project_root=project,
     )
     snapshot = installation / "snapshots/1.0.0-retained"
