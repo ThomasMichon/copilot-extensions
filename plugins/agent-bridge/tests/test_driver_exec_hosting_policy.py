@@ -82,6 +82,44 @@ async def test_venue_declaration_runs_portable_check_without_guest_worktrees(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("required_seconds", [45, 95])
+async def test_slow_driver_policy_resolution_keeps_a_finite_deadline(
+    monkeypatch: pytest.MonkeyPatch, required_seconds: int,
+) -> None:
+    calls: list[str] = []
+    target = _target(portable_receiving_policy={"version": 1})
+    target.user = None
+
+    async def run(argv: list[str], *, timeout: float, **kwargs: Any) -> tuple[int, bytes, bytes]:
+        operation = "inspect" if "inspect" in argv else (
+            "namespace-resolve" if "namespace-resolve" in argv else "exec"
+        )
+        calls.append(operation)
+        if required_seconds > timeout:
+            raise RuntimeError(f"provider command timed out after {timeout:.0f}s")
+        if operation == "inspect":
+            result: Any = [{"Id": INSTANCE, "State": {"Running": True}}]
+        elif operation == "namespace-resolve":
+            result = {
+                "venue": {"instance_id": INSTANCE},
+                "user": "vscode", "workspace_folder": "/workspaces/example",
+            }
+        else:
+            result = ALLOWED
+        return 0, json.dumps(result).encode(), b""
+
+    monkeypatch.setattr("agent_bridge.session_host.container_transport._run_provider", run)
+    if required_seconds == 95:
+        with pytest.raises(AgentHostingError, match="provider command timed out"):
+            await query_provider_policy(target, operation="launch")
+        assert calls == ["inspect"]
+    else:
+        result = await query_provider_policy(target, operation="launch")
+        assert result["allowed"] is True
+        assert calls == ["inspect", "namespace-resolve", "exec"]
+
+
+@pytest.mark.asyncio
 async def test_undeclared_driver_venue_keeps_legacy_guest_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1,5 +1,6 @@
 """Bridge's literal legacy recipes retain native service and construction owners."""
 
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 import json
 import os
@@ -11,21 +12,23 @@ import signal
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from packaging.version import Version
 
 from agent_procutil import no_window_kwargs
-from update_driver import ParticipantError, drain, status
+from single_instance_lease.operation import OperationLock, OperationLockedError
+from update_driver import FoundationOperation, ParticipantError, drain, status
 from update_driver import foundation_status
 from update_driver import first_use as provision
 from update_driver.foundation_inputs import GENERATED, PACKAGES
 
-from test_first_use import primitive
-from test_first_use_native import native_command
-from test_first_use_genesis import observe
-from test_first_use_logger import registration_effects
-from test_first_use_vault import cold_environment, native_genesis
+from test_first_use import primitive as _untyped_primitive
+from test_first_use_native import native_command as _untyped_native_command
+from test_first_use_genesis import observe as _untyped_observe
+from test_first_use_logger import registration_effects as _untyped_registration_effects
+from test_first_use_vault import cold_environment as _untyped_cold_environment, native_genesis
 
 
 pytestmark = pytest.mark.skipif(
@@ -33,9 +36,15 @@ pytestmark = pytest.mark.skipif(
     reason="native Bridge recipes are qualified only on Windows and Linux",
 )
 REPOSITORY = Path(__file__).resolve().parents[3]
+Owning = tuple[Path, Path, Path]
+primitive = cast(Callable[[Path], Any], _untyped_primitive)
+native_command = cast(Callable[..., list[str]], _untyped_native_command)
+observe = cast(Callable[..., object], _untyped_observe)
+registration_effects = cast(Callable[[Path], list[dict[str, Any]]], _untyped_registration_effects)
+cold_environment = cast(Callable[[Path, Path, Path], dict[str, str]], _untyped_cold_environment)
 
 
-def set_payload_version(payload, version):
+def set_payload_version(payload: Path, version: str) -> None:
     project = payload / "pyproject.toml"
     project.write_text(
         re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{version}"', project.read_text()),
@@ -49,8 +58,8 @@ def set_payload_version(payload, version):
 
 @pytest.mark.parametrize("action", ["stamp", "provision", "install"])
 def test_bridge_fixed_action_retains_context_staging_and_native_result(
-    owning_bridge, area, monkeypatch, action,
-):
+    owning_bridge: Owning, area: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
     payload, installation, project = owning_bridge
     root = area / "queue"
     request = provision.enqueue(payload, installation, project, root=root, installer_action=action)
@@ -86,8 +95,9 @@ def test_bridge_fixed_action_retains_context_staging_and_native_result(
     "nested", "cell", "missing-helper", "missing-native-ps1", "missing-native-sh",
 ])
 def test_bridge_refusal_precedes_acquisition_queue_and_plugin_writes(
-    owning_bridge, area, monkeypatch, native, action, reason,
-):
+    owning_bridge: Owning, area: Path, monkeypatch: pytest.MonkeyPatch,
+    native: bool, action: str, reason: str,
+) -> None:
     payload, installation, project = owning_bridge
     if reason in {"copy", "snapshot"}:
         copied = installation / "snapshots/retained" if reason == "snapshot" else area / "copy/agent-bridge"
@@ -149,7 +159,9 @@ def test_bridge_refusal_precedes_acquisition_queue_and_plugin_writes(
 
 
 @pytest.mark.parametrize("action", ["stamp", "provision", "install"])
-def test_bridge_native_admits_exact_recipe_before_source_comparison(owning_bridge, area, action):
+def test_bridge_native_admits_exact_recipe_before_source_comparison(
+    owning_bridge: Owning, area: Path, action: str,
+) -> None:
     payload, installation, project = owning_bridge
     root = area / "cold"
     command = native_command(root, payload, installation, project)
@@ -165,7 +177,9 @@ def test_bridge_native_admits_exact_recipe_before_source_comparison(owning_bridg
     assert not root.exists() and not installation.exists()
 
 
-def test_bridge_install_action_is_distinct_and_native_support_is_declared(owning_bridge, area):
+def test_bridge_install_action_is_distinct_and_native_support_is_declared(
+    owning_bridge: Owning, area: Path,
+) -> None:
     payload, installation, project = owning_bridge
     root = area / "queue"
     actions = ("stamp", "provision", "install")
@@ -182,8 +196,30 @@ def test_bridge_install_action_is_distinct_and_native_support_is_declared(owning
     assert not installation.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the native installer driver runs only on Windows")
+@pytest.mark.parametrize("action", ["provision", "install"])
+def test_bridge_native_installer_borrows_first_use_custody(
+    owning_bridge: Owning, owning_codespaces: Owning, area: Path, action: str,
+) -> None:
+    # The fixture installer exits 91 unless Bridge holds the live witness and its own
+    # native marker, and unless every other recipe runs without a witness.
+    root = area / "queue"
+    for (payload, installation, project), installer_action in (
+        (owning_bridge, action), (owning_codespaces, "provision"),
+    ):
+        request = provision.enqueue(
+            payload, installation, project, root=root, installer_action=installer_action,
+        )
+        drain(root=root)
+        result = status(request.id, root=root)
+        assert result.state == "completed" and result.exit_code == 7, result.log_path.read_text()
+        assert (installation / "executed").read_text() == installer_action
+
+
 @pytest.mark.parametrize("change", ["substituted", "unavailable"])
-def test_bridge_never_substitutes_accepted_source(owning_bridge, area, change):
+def test_bridge_never_substitutes_accepted_source(
+    owning_bridge: Owning, area: Path, change: str,
+) -> None:
     payload, installation, project = owning_bridge
     root = area / "queue"
     request = provision.enqueue(payload, installation, project, root=root)
@@ -201,8 +237,8 @@ def test_bridge_never_substitutes_accepted_source(owning_bridge, area, change):
 @pytest.mark.skipif(sys.platform != "linux", reason="native GNU installer tool admission")
 @pytest.mark.parametrize("native", [False, True])
 def test_bridge_missing_fingerprint_tool_refuses_before_acquisition(
-    owning_bridge, area, monkeypatch, native,
-):
+    owning_bridge: Owning, area: Path, monkeypatch: pytest.MonkeyPatch, native: bool,
+) -> None:
     payload, installation, project = owning_bridge
     root = area / "cold"
     env = cold_environment(installation, project, area)
@@ -219,10 +255,12 @@ def test_bridge_missing_fingerprint_tool_refuses_before_acquisition(
     assert not root.exists() and not installation.exists()
 
 
-def build_bridge_native_test_assets(payload, procutil):
+def build_bridge_native_test_assets(payload: Path, procutil: Path) -> None:
     if sys.platform != "linux":
         return
-    from daemon_lifecycle_assets import ARCHIVE_NAME, lifecycle_archive
+    from daemon_lifecycle_assets import (  # type: ignore[import-not-found]
+        ARCHIVE_NAME, lifecycle_archive,
+    )
 
     destination = payload / "scripts" / ARCHIVE_NAME
     destination.write_bytes(lifecycle_archive(procutil.parents[1]))
@@ -230,7 +268,7 @@ def build_bridge_native_test_assets(payload, procutil):
 
 
 @pytest.fixture
-def materialized_bridge(owning_bridge, area):
+def materialized_bridge(owning_bridge: Owning, area: Path) -> Owning:
     payload, installation, project = owning_bridge
     candidate = area / "materialized/plugins/agent-bridge"
     shutil.copytree(REPOSITORY / "plugins/agent-bridge", candidate, ignore=shutil.ignore_patterns(
@@ -249,7 +287,9 @@ def materialized_bridge(owning_bridge, area):
     return payload, installation, project
 
 
-def test_actual_bridge_stamp_retains_deferred_commands_without_service_effects(materialized_bridge, area):
+def test_actual_bridge_stamp_retains_deferred_commands_without_service_effects(
+    materialized_bridge: Owning, area: Path,
+) -> None:
     payload, installation, project = materialized_bridge
     before = {path: path.read_bytes() for path in payload.rglob("*") if path.is_file()}
     root = area / "queue"
@@ -268,7 +308,7 @@ def test_actual_bridge_stamp_retains_deferred_commands_without_service_effects(m
     assert {path: path.read_bytes() for path in payload.rglob("*") if path.is_file()} == before
 
 
-def bridge_service_adapter(env):
+def bridge_service_adapter(env: dict[str, str]) -> Path:
     """Only native service effects are synthetic; construction/CLI remain real."""
     if os.name == "nt":
         adapter = Path(env["PSModulePath"]) / "ScheduledTasks"
@@ -325,7 +365,7 @@ def bridge_service_adapter(env):
     return adapter
 
 
-def assert_bridge_registration(installation, adapter, *, unattended=False):
+def assert_bridge_registration(installation: Path, adapter: Path, *, unattended: bool = False) -> None:
     effects = registration_effects(adapter)
     if os.name == "nt":
         task = json.loads((adapter / "task.json").read_text(encoding="utf-8-sig"))
@@ -351,22 +391,27 @@ def assert_bridge_registration(installation, adapter, *, unattended=False):
 
 
 @pytest.fixture
-def native_recipe_runner(area):
-    calls, owners, descriptors, roots = [], [], [], {}
-    caller_jobs = {}
+def native_recipe_runner(area: Path) -> Iterator[SimpleNamespace]:
+    calls: list[tuple[subprocess.Popen[Any], Any, Path]] = []
+    owners: list[Any] = []
+    descriptors: list[int] = []
+    roots: dict[Path, Callable[[], str]] = {}
+    caller_jobs: dict[subprocess.Popen[Any], Any] = {}
 
     def start(
-        command, *, env, cwd, root, diagnostic, contain_caller=False,
-        stdin=subprocess.DEVNULL, stdout=None,
-        acknowledgement_prefix="[installation-driver] launch acknowledgement: ",
-    ):
+        command: list[str], *, env: dict[str, str], cwd: Path, root: Path,
+        diagnostic: Callable[[], str], contain_caller: bool = False,
+        stdin: Any = subprocess.DEVNULL, stdout: Any = None,
+        acknowledgement_prefix: str = "[installation-driver] launch acknowledgement: ",
+    ) -> tuple[subprocess.Popen[Any], Path]:
         path = area / f"native-recipe-{len(calls)}.log"
         output = path.open("wb")
-        arguments = dict(
+        arguments: dict[str, Any] = dict(
             env=env, cwd=cwd, stdin=stdin,
             stdout=output if stdout is None else stdout,
             stderr=subprocess.STDOUT if stdout is None else output, **no_window_kwargs(),
         )
+        process: subprocess.Popen[Any]
         if contain_caller and os.name == "nt":
             from agent_procutil import spawn_sync_in_kill_on_close_job
             process, job = spawn_sync_in_kill_on_close_job(
@@ -381,7 +426,7 @@ def native_recipe_runner(area):
         roots[root] = diagnostic
         prefix = acknowledgement_prefix
 
-        def acknowledgement():
+        def acknowledgement() -> str | None:
             return next((line.partition(prefix)[2]
                          for line in path.read_text(errors="replace").splitlines(keepends=True)
                          if line.startswith(prefix) and line.endswith("\n")), None)
@@ -391,27 +436,28 @@ def native_recipe_runner(area):
         assert frame is not None, path.read_text(errors="replace") + diagnostic()
         if os.name == "nt":
             from test_foundation_genesis_process import pinned_worker
-            owners.append(pinned_worker(json.loads(frame)))
+            worker: Callable[[Any], Any] = pinned_worker
+            owners.append(worker(json.loads(frame)))
         else:
             from agent_procutil._linux_pidfd import open_pidfd
             descriptors.append(open_pidfd(int(frame.split()[0].partition(":")[2])))
         return process, path
 
-    def run(command, **kwargs):
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         process, path = start(command, **kwargs)
         code = process.wait(timeout=900)
         return subprocess.CompletedProcess(command, code, path.read_text(errors="replace"), "")
 
-    def lose_caller(process):
+    def lose_caller(process: subprocess.Popen[Any]) -> None:
         assert process in caller_jobs and process.poll() is None
         job = caller_jobs.pop(process)
         if os.name == "nt":
             job.close()
         else:
-            os.killpg(process.pid, signal.SIGKILL)
+            getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
         process.wait(timeout=30)
 
-    def owners_finished():
+    def owners_finished() -> bool:
         if os.name == "nt":
             return bool(owners) and all(owner.poll() is not None for owner in owners)
         from agent_procutil._caller_owned import _pidfd_exited
@@ -440,21 +486,22 @@ def native_recipe_runner(area):
                 if job is not None:
                     job.close()
                 elif process.poll() is None:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
             for process, _output, _path in calls:
                 if process.poll() is None:
                     process.kill()
                 process.wait(timeout=30)
             for root, diagnostic in roots.items():
                 observe(lambda: foundation_status(root=root) is None or
-                        foundation_status(root=root).state != "running", 900, diagnostic)
+                        cast(FoundationOperation, foundation_status(root=root)).state != "running",
+                        900, diagnostic)
                 observe(lambda: all(item.state not in {"pending", "running"}
                                     for item in status(root=root)), 900, diagnostic)
-                def custody_released():
-                    lock = provision.core.OperationLock(root / "execution.lock")
+                def custody_released() -> bool:
+                    lock = OperationLock(root / "execution.lock")
                     try:
                         lock.acquire()
-                    except provision.core.OperationLockedError:
+                    except OperationLockedError:
                         return False
                     lock.release()
                     return True
@@ -465,8 +512,9 @@ def native_recipe_runner(area):
 @native_genesis
 @pytest.mark.parametrize("cold_action", ["provision", "install"])
 def test_actual_bridge_native_caller_loss_concurrent_cold_actions_and_immutable_reuse(
-    materialized_bridge, area, native_window_observation, native_recipe_runner, cold_action,
-):
+    materialized_bridge: Owning, area: Path, native_window_observation: None,
+    native_recipe_runner: SimpleNamespace, cold_action: str,
+) -> None:
     import agent_procutil
 
     payload, installation, project = materialized_bridge
@@ -482,26 +530,30 @@ def test_actual_bridge_native_caller_loss_concurrent_cold_actions_and_immutable_
     env.pop("AGENT_VAULT_HOME")
     adapter = bridge_service_adapter(env)
     log = area / "caller.log"
-    caller = job = owner = descriptor = follower = None
+    caller: Any = None
+    job: Any = None
+    owner: Any = None
+    descriptor: Any = None
+    follower: Any = None
 
-    def diagnostic():
+    def diagnostic() -> str:
         return "\n".join(f"{path.name}:\n{path.read_text(errors='replace')[-16000:]}"
                          for path in (log, *root.rglob("*.log")) if path.is_file())
 
-    def command(action):
+    def command(action: str) -> list[str]:
         return native_command(root, payload, installation, project, source=source) + (
             ["-Wait", "-InstallerAction", action] if os.name == "nt" else
             ["--wait", "--installer-action", action]
         )
 
-    def acknowledgement():
+    def acknowledgement() -> str | None:
         prefix = "[installation-driver] launch acknowledgement: "
         return next((line.partition(prefix)[2] for line in log.read_text(errors="replace").splitlines(keepends=True)
                      if line.startswith(prefix) and line.endswith("\n")), None)
 
     with log.open("w", encoding="utf-8") as output:
         try:
-            kwargs = dict(env=env, cwd=project, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+            kwargs: dict[str, Any] = dict(env=env, cwd=project, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                           **no_window_kwargs())
             if os.name == "nt":
                 caller, job = agent_procutil.spawn_sync_in_kill_on_close_job(
@@ -518,7 +570,8 @@ def test_actual_bridge_native_caller_loss_concurrent_cold_actions_and_immutable_
             assert frame is not None, diagnostic()
             if os.name == "nt":
                 from test_foundation_genesis_process import pinned_worker
-                owner = pinned_worker(json.loads(frame))
+                worker: Callable[[Any], Any] = pinned_worker
+                owner = worker(json.loads(frame))
                 assert owner.poll() is None, diagnostic()
             else:
                 from agent_procutil._caller_owned import _pidfd_exited
@@ -533,14 +586,14 @@ def test_actual_bridge_native_caller_loss_concurrent_cold_actions_and_immutable_
                 job.close()
                 job = None
             else:
-                os.killpg(caller.pid, signal.SIGKILL)
+                getattr(os, "killpg")(caller.pid, getattr(signal, "SIGKILL"))
             caller.wait(timeout=10)
             assert follower.wait(timeout=900) == 0, diagnostic()
             observe(lambda: bool(status(root=root)) and all(
                 item.state not in {"pending", "running"} for item in status(root=root)
             ), 900, diagnostic)
             assert all(item.state == "completed" and item.exit_code == 0 for item in status(root=root)), diagnostic()
-            assert foundation_status(root=root).state == "completed"
+            assert cast(FoundationOperation, foundation_status(root=root)).state == "completed"
             if cold_action == "provision":
                 assert not registration_effects(adapter)
                 assert not (installation / "current-version").exists()
@@ -558,7 +611,10 @@ def test_actual_bridge_native_caller_loss_concurrent_cold_actions_and_immutable_
                     process.kill()
                     process.wait(timeout=10)
             if root.exists() and foundation_status(root=root) is not None:
-                observe(lambda: foundation_status(root=root).state != "running", 900, diagnostic)
+                observe(
+                    lambda: cast(FoundationOperation, foundation_status(root=root)).state != "running",
+                    900, diagnostic,
+                )
             if owner is not None:
                 try:
                     owner.wait(timeout=900)
