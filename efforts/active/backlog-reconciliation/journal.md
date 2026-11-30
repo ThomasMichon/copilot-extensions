@@ -3,7 +3,7 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
-- [2026-11-30 - Complete 575-open census, two useful native/bootstrap requests and one exact TTY receiving proposal](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md)
+- [2026-11-30 - One audited TTY tracking retirement, two useful native/bootstrap requests and complete 574-open observation](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md#actual-independent-not_planned-disposition)
 - [2026-11-29 - At-least-once idle submission, forty-five current retentions and forty-one specific pending research gaps](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
 - [2026-11-29 - Four later registration/lookup/messaging messages, forty current issue-level retentions and four particular research gaps](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md)
 - [2026-11-29 - Thirty-four retained native/owner/consumer contracts and two actual historical-original gaps](journal/2026/11.29-native-owner-and-consumer-retentions.md)
