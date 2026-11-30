@@ -374,7 +374,7 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   distinguishes source retention, required actor-free cases and native execution.
 - [ ] Require separate consumer evidence: shared-engine calls, exact vendored
   provenance, stable retrieval results and measured stage counts on real deltas.
-- [ ] Qualify [hosted query transport and mixed-version refusal](hosted-query-selectors.md#validation-plan)
+- [x] Qualify [hosted query transport and mixed-version refusal](hosted-query-selectors.md#validation-plan)
   without silently dropping selectors or changing ordinary callers.
 - [x] Qualify the [standalone provider-source matrix](standalone-provider-sources.md#validation-matrix):
   strict parsing, positive external selection, actual selected-core/worker
