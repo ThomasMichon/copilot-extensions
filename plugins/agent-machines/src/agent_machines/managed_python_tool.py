@@ -5,7 +5,7 @@ slots, the same layout the plugin's own runtime uses (``versioned_runtime``):
 
     <install_root>/versions/<generation>/    private venv holding the built wheel
     <install_root>/current-version           atomic selector (plain text)
-    <install_root>/launcher/                 stdlib launcher + the runtime helpers
+    <install_root>/launchers/<content-id>/   stdlib launcher + the runtime helpers (immutable)
     <bin_dir>/<entry>[.cmd]                  shared-directory launcher per entry point
 
 A reconcile takes one kernel lease (``versioned_runtime``'s ``_kernel_lease``,
@@ -27,8 +27,14 @@ verifies the version and every declared entry point, marks the slot complete and
 only then switches ``current-version``. What may be reused is decided by the
 source fingerprint *and* the declaration (interpreter, entry points), and a reused
 generation is verified like a fresh one. All launchers are published before the
-selector moves; if anything fails the old selection stays and the launchers this
-run created are removed. A failed build, install or verification leaves the
+selector moves; if anything fails the old selection stays, the launchers this
+run created are removed and the ones it replaced are restored. The stdlib
+launcher directory is content-addressed: each launcher names its own
+``launchers/<content-id>`` and a new one is written beside the old, never over
+it, so a restored launcher still runs the stdlib launcher it was written for. A
+launcher directory is removed only after a successful switch and only when no
+launcher of this install references it (the one the replaced launchers used is
+kept for starts already in flight). A failed build, install or verification leaves the
 previous selection untouched. If a child's process tree
 cannot be confirmed stopped (a timeout or stop-API error), nothing is switched
 and the unconfirmed candidate (and its staging) is kept: its construction lease
@@ -119,6 +125,10 @@ PLATFORMS = frozenset({"windows", "linux", "wsl"})
 PAYLOAD_ROOT_ENV = "AGENT_MACHINES_PAYLOAD_ROOT"
 OWNER_FILE = ".agent-machines-tool.json"
 STAGING_DIR = "staging"
+#: Content-addressed stdlib launcher directories; ``launcher`` is the single directory of earlier builds.
+LAUNCHERS_DIR = "launchers"
+LEGACY_LAUNCHER_DIR = "launcher"
+_LAUNCHER_REF = re.compile(r"[\\/](launchers[\\/][0-9a-f]{16}|launcher)[\\/]launcher\.py")
 #: What the vendored kernel leases leave behind in an otherwise empty root (never deleted).
 _LEASE_DIR = re.compile(r"\.[a-z]+-leases")
 
@@ -748,6 +758,7 @@ def _shim_text(spec: ToolSpec, entry: str) -> str:
     ``EXIT_NO_UV``; without a prepared interpreter, ``EXIT_UNAVAILABLE``.
     """
     root = str(spec.root)
+    launcher = _launcher_id(spec)
     request = cast(str, spec.python)
     if _windows():
         clear = "".join(f'set "{name}="\r\n' for name in sorted(_SELECTION_ENV))
@@ -791,7 +802,7 @@ def _shim_text(spec: ToolSpec, entry: str) -> str:
             'if not defined AM_ATTR goto am_missing\r\n'
             'if /i "%AM_ATTR:~0,1%"=="d" goto am_missing\r\n'
             f'set "{TOOL_UV_ENV}=%AM_UV%"\r\n'
-            f'"%AM_PY%" -I -B "{root}\\launcher\\launcher.py" "{root}" "%AM_V%" "{entry}" %*\r\n'
+            f'"%AM_PY%" -I -B "{root}\\{LAUNCHERS_DIR}\\{launcher}\\launcher.py" "{root}" "%AM_V%" "{entry}" %*\r\n'
             "exit /b %ERRORLEVEL%\r\n"
             ":am_missing\r\n"
             f"echo {_cmd_echo(_unavailable_message(spec))} 1>&2\r\n"
@@ -831,7 +842,8 @@ def _shim_text(spec: ToolSpec, entry: str) -> str:
         f'[ -n "$py" ] && [ -f "$py" ] && [ -x "$py" ] || '
         f"{{ echo {shlex.quote(_unavailable_message(spec))} >&2; exit {EXIT_UNAVAILABLE}; }}\n"
         f'{TOOL_UV_ENV}=$am_uv; export {TOOL_UV_ENV}\n'
-        f'exec "$py" -I -B {quoted}/launcher/launcher.py {quoted} "$v" {shlex.quote(entry)} "$@"\n'
+        f'exec "$py" -I -B {shlex.quote(f"{root}/{LAUNCHERS_DIR}/{launcher}/launcher.py")} {quoted} "$v" '
+        f'{shlex.quote(entry)} "$@"\n'
     )
 
 
@@ -855,15 +867,74 @@ def _shim_state(spec: ToolSpec, entry: str) -> tuple[str, Path]:
     return ("current" if text == _shim_text(spec, entry) else "stale"), path
 
 
-def _assets(spec: ToolSpec) -> dict[Path, bytes]:
-    """The launcher directory: the stdlib launcher and its runtime helpers (no interpreter record)."""
+def _asset_contents(spec: ToolSpec) -> dict[str, bytes]:
+    """The stdlib launcher and its runtime helpers (no interpreter record), by file name."""
     scripts = spec.scripts or _scripts_dir()
-    directory = spec.root / "launcher"
-    assets = {directory / name: (scripts / name).read_bytes() for name in RUNTIME_FILES}
-    assets[directory / "launcher.py"] = LAUNCHER_PY.replace(
+    contents = {name: (scripts / name).read_bytes() for name in RUNTIME_FILES}
+    contents["launcher.py"] = LAUNCHER_PY.replace(
         "__SELECTION_ENV__", json.dumps(sorted(_SELECTION_ENV)),
     ).replace("__TOOL_UV_ENV__", TOOL_UV_ENV).encode("utf-8")
-    return assets
+    return contents
+
+
+def _launcher_id(spec: ToolSpec, contents: dict[str, bytes] | None = None) -> str:
+    """The content id of the launcher directory: a launcher generation names exactly its own."""
+    contents = _asset_contents(spec) if contents is None else contents
+    digest = hashlib.sha256()
+    for name in sorted(contents):
+        digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(contents[name]).digest())
+    return digest.hexdigest()[:16]
+
+
+def _assets(spec: ToolSpec) -> dict[Path, bytes]:
+    """The launcher directory this build's launchers name, and what it holds."""
+    contents = _asset_contents(spec)
+    directory = spec.root / LAUNCHERS_DIR / _launcher_id(spec, contents)
+    return {directory / name: data for name, data in contents.items()}
+
+
+def _launcher_ref(text: bytes | str) -> str | None:
+    """The launcher directory (relative to the install root) that a launcher's text runs."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    found = _LAUNCHER_REF.search(text)
+    return found.group(1).replace("\\", "/") if found else None
+
+
+def _launcher_refs(spec: ToolSpec) -> set[str]:
+    """Every launcher directory a launcher of this install in the shared directory still runs.
+
+    Any file there carrying this install's marker counts, including one for an entry point no
+    longer declared, so no launcher of ours is left pointing at a removed directory.
+    """
+    prefix = f"{OWNER_PREFIX}: id={spec.name} root={spec.root} entry="
+    refs: set[str] = set()
+    try:
+        candidates = list(spec.bin_dir.iterdir())
+    except OSError:
+        return refs
+    for path in candidates:
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+                continue
+            text = path.read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if prefix in text and (ref := _launcher_ref(text)):
+            refs.add(ref)
+    return refs
+
+
+def _collect_launchers(spec: ToolSpec, keep: set[str]) -> None:
+    """Remove launcher directories that no launcher of this install references (under the lease)."""
+    launchers = spec.root / LAUNCHERS_DIR
+    candidates = [spec.root / LEGACY_LAUNCHER_DIR]
+    if launchers.is_dir():
+        candidates += sorted(launchers.iterdir())
+    for path in candidates:
+        if path.relative_to(spec.root).as_posix() in keep or path.is_symlink() or not path.is_dir():
+            continue
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _assets_current(spec: ToolSpec) -> bool:
@@ -889,10 +960,24 @@ def _atomic_write(path: Path, data: bytes, *, executable: bool = False) -> None:
         raise
 
 
-def _write_assets(spec: ToolSpec) -> None:
-    for path, data in _assets(spec).items():
-        if not (path.is_file() and path.read_bytes() == data):
-            _atomic_write(path, data)
+def _write_assets(spec: ToolSpec) -> Path | None:
+    """Write this build's launcher directory beside any other; the directory if this call created it.
+
+    An existing directory of the same content id is completed in place (same content, so a launcher
+    already using it sees no change); one this call created is removed again if writing it fails.
+    """
+    assets = _assets(spec)
+    directory = next(iter(assets)).parent
+    fresh = not os.path.lexists(directory)
+    try:
+        for path, data in assets.items():
+            if not (path.is_file() and path.read_bytes() == data):
+                _atomic_write(path, data)
+    except BaseException:
+        if fresh:
+            shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return directory if fresh else None
 
 
 def _create_exclusive(path: Path, data: bytes, *, executable: bool = False) -> None:
@@ -1100,10 +1185,14 @@ def reconcile(
                 "prepared Python with it. Install uv or add it to PATH, then rerun agent-machines restore"
             )
         # On Windows an X.Y request becomes the exact managed patch once, for build, slot, admission
-        # and the launchers alike (RedirectionGuard refuses the X.Y junction path).
-        spec = replace(spec, python=_selection(spec, uv, cast(str, spec.python), prepare=not dry_run))
+        # and the launchers alike (RedirectionGuard refuses the X.Y junction path). This is only a
+        # read-only probe: nothing is prepared before the declaration, the install root and the
+        # launcher names are validated and the install lock is held.
+        requested = cast(str, spec.python)
+        spec = replace(spec, python=_selection(spec, uv, requested, prepare=False))
         runtime = _load_runtime(scripts)
-        payload_hash = _identity(_fingerprint(runtime, spec.source), spec)
+        fingerprint = _fingerprint(runtime, spec.source)
+        payload_hash = _identity(fingerprint, spec)
         plan = _plan(runtime, spec, payload_hash, uv)
         if plan.action == "none":
             return Outcome("none", detail=f"present@{version} (generation {plan.current})")
@@ -1122,9 +1211,15 @@ def reconcile(
         except TimeoutError as exc:
             raise Blocked(f"another reconcile holds the install lock for {spec.root}: {exc}") from exc
         with stack:
-            if not _check_owner(spec):  # re-checked under the lease: another tool may have claimed it
+            owned = _check_owner(spec)  # re-checked under the lease: another tool may have claimed it
+            plan = _plan(runtime, spec, payload_hash, uv)  # re-checks the launcher names under the lease
+            if _unpinned(requested, cast(str, spec.python)):
+                # Only now may the managed Python be prepared (restore's bootstrap form), then pinned.
+                spec = replace(spec, python=_selection(spec, uv, requested, prepare=True))
+                payload_hash = _identity(fingerprint, spec)
+                plan = _plan(runtime, spec, payload_hash, uv)
+            if not owned:
                 _claim_owner(spec)
-            plan = _plan(runtime, spec, payload_hash, uv)  # re-check under the lease
             if plan.action == "none":
                 return Outcome("none", detail=f"present@{version} (applied by a concurrent reconcile)")
             return _apply(runtime, spec, uv, dist, version, payload_hash, plan)
@@ -1186,7 +1281,8 @@ def _install_generation(
     """Make ``generation`` complete and verified, publish every launcher, then switch the selector.
 
     The selector moves last. If a launcher cannot be published (or the switch itself fails) the old
-    selection stays and the launchers this call created or replaced are put back.
+    selection stays, the launchers this call created or replaced are put back and a launcher
+    directory this call created is removed; the old launchers' own directory was never touched.
     """
     with runtime.construction_lease(spec.root, generation, timeout=CONSTRUCTION_TIMEOUT_S) as descriptor:
         custody = Custody(runtime, spec.root, generation, descriptor)
@@ -1200,13 +1296,28 @@ def _install_generation(
         else:
             _construct(runtime, spec, uv, dist, version, generation, payload_hash, custody)
         with runtime.retention_lease(spec.root, generation):
-            _write_assets(spec)
-            published = _write_shims(spec)  # every entry exists before the selector can move
+            fresh = _write_assets(spec)  # beside the launcher directory the current launchers run
             try:
-                runtime.activate(spec.root, generation, link_free=True)  # the atomic switch
+                published = _write_shims(spec)  # every entry exists before the selector can move
+                try:
+                    runtime.activate(spec.root, generation, link_free=True)  # the atomic switch
+                except BaseException:
+                    _undo_shims(spec, published)
+                    raise
             except BaseException:
-                _undo_shims(spec, published)
+                if fresh is not None:  # nothing references it once the old launchers are back
+                    shutil.rmtree(fresh, ignore_errors=True)
                 raise
+            # Kept: whatever a launcher of ours still runs, and what the replaced ones ran (a start
+            # that read the old launcher just before it was replaced may still be on its way there).
+            keep = _launcher_refs(spec) | {
+                ref for _entry, old in published.replaced.values() if (ref := _launcher_ref(old))
+            }
+            keep.add(f"{LAUNCHERS_DIR}/{_launcher_id(spec)}")
+            try:
+                _collect_launchers(spec, keep)
+            except OSError:
+                pass  # the switch succeeded; an unreferenced directory is collected next time
 
 
 def _verify_installed(
@@ -1412,10 +1523,17 @@ def _prepare_python(uv: str, request: str) -> None:
         )
 
 
+def _unpinned(requested: str, selected: str) -> bool:
+    """Whether the read-only probe left a Windows ``X.Y`` request unpinned (nothing prepared yet)."""
+    minor = requested.removeprefix("cpython@")
+    return _windows() and bool(_MINOR_REQUEST.fullmatch(minor)) and selected == requested
+
+
 def _selection(spec: ToolSpec, uv: str, request: str, *, prepare: bool) -> str:
     """The one managed selection used end to end: on Windows an ``X.Y`` request is pinned to the
     engine's exact patch (preparing it first, as restore does, when none is prepared yet);
-    otherwise the request itself. A dry run never prepares and keeps the request."""
+    otherwise the request itself. Without ``prepare`` it is a read-only probe that keeps the
+    request when nothing is prepared; reconcile prepares only under the install lock."""
     minor = request.removeprefix("cpython@")
     if not _windows() or not _MINOR_REQUEST.fullmatch(minor):
         return request

@@ -317,8 +317,9 @@ def test_first_install_builds_a_slot_publishes_launchers_and_switches(rig: Rig) 
     for entry in ENTRIES:
         text = rig.shim(entry).read_text(encoding="utf-8")
         assert f"{T.OWNER_PREFIX}: id=demo-tool root={rig.root.resolve()} entry={entry}" in text
-    assert (rig.root / "launcher" / "launcher.py").is_file()
-    assert (rig.root / "launcher" / "versioned_runtime.py").read_bytes() == (
+    launchers = _launcher_dir(rig)
+    assert launchers.parent == rig.root / T.LAUNCHERS_DIR and (launchers / "launcher.py").is_file()
+    assert (launchers / "versioned_runtime.py").read_bytes() == (
         SCRIPTS / "versioned_runtime.py"
     ).read_bytes()
 
@@ -817,7 +818,7 @@ def test_a_real_uv_install_works_from_the_installed_layout(tmp_path: Path) -> No
     cfg = (root / "versions" / "0.1.0" / "pyvenv.cfg").read_text(encoding="utf-8")
     home = next(line.split("=", 1)[1].strip() for line in cfg.splitlines() if line.startswith("home"))
     assert Path(home).resolve().is_relative_to(managed.resolve()), cfg  # the slot's base is uv-managed
-    assert not (root / "launcher" / "base-python").exists()  # and no interpreter was recorded
+    assert not list(root.glob("launcher*/**/base-python"))  # and no interpreter was recorded
     shim = bin_dir / ("demo-a.cmd" if WIN else "demo-a")
     ran = subprocess.run([str(shim)], capture_output=True, text=True, timeout=120, env={**os.environ, **hostile})
     assert ran.returncode == 0 and ran.stdout.strip() == "demo-tool 0.1.0", ran.stderr
@@ -1015,6 +1016,70 @@ def test_a_failed_switch_undoes_the_launchers_the_run_created(
     assert rig.current() == first and not rig.shim("demo-b").exists()
 
 
+def _run_shim(rig: Rig, *args: str, entry: str = "demo-a") -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(rig.shim(entry)), *args], capture_output=True, text=True, timeout=60)
+
+
+def test_a_failed_switch_to_a_new_launcher_generation_leaves_the_old_command_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    _fake_uv_on_path(tmp_path, monkeypatch)
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    assert rig.reconcile().action == "install"
+    old_shim, old_dir = rig.shim().read_bytes(), _launcher_dir(rig)
+    old_launcher = {p.name: p.read_bytes() for p in old_dir.iterdir()}
+    # The next generation's launcher cannot run anything an old launcher hands it.
+    monkeypatch.setattr(T, "LAUNCHER_PY", "import sys\nsys.exit(97)\n")
+    rig.set_version("0.2.0")
+
+    def boom(root: Path, generation: str, **kwargs: object) -> None:
+        raise OSError("selector write failed")
+
+    monkeypatch.setattr(rig.runtime, "activate", boom)
+    out = rig.reconcile()
+    assert out.action == "error" and "selector write failed" in out.detail
+    assert rig.current() == "0.1.0" and rig.shim().read_bytes() == old_shim
+    assert {p.name: p.read_bytes() for p in old_dir.iterdir()} == old_launcher  # never touched
+    assert [p.name for p in (rig.root / T.LAUNCHERS_DIR).iterdir()] == [old_dir.name]  # the new one is gone
+    done = _run_shim(rig, str(probe))  # the old command, actually run
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert Path(done.stdout.strip()).name == "0.1.0"
+
+
+def test_launcher_directories_are_collected_only_once_no_launcher_of_ours_runs_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    _fake_uv_on_path(tmp_path, monkeypatch)
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    assert rig.reconcile().action == "install"
+    first = _launcher_dir(rig)
+    legacy = rig.root / T.LEGACY_LAUNCHER_DIR  # the unversioned layout an earlier build wrote
+    legacy.mkdir()
+    (legacy / "launcher.py").write_text("raise SystemExit(1)\n")
+    launcher = T.LAUNCHER_PY
+    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 2\n")
+    rig.set_version("0.2.0")
+    assert rig.reconcile().action == "update"
+    second = _launcher_dir(rig)
+    assert second != first and first.is_dir()  # kept: a start may have read the replaced launcher
+    assert not legacy.exists()  # no launcher of ours runs it
+    # A launcher of ours outside the declaration still names its directory, so that one stays.
+    rig.overrides["entry_points"] = ["demo-a"]
+    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 3\n")
+    rig.set_version("0.3.0")
+    assert rig.reconcile().action == "update"
+    third = _launcher_dir(rig)
+    assert rig.shim("demo-b").is_file() and _launcher_dir(rig, "demo-b") == second
+    assert sorted(p.name for p in (rig.root / T.LAUNCHERS_DIR).iterdir()) == sorted([second.name, third.name])
+    done = _run_shim(rig, str(probe))
+    assert done.returncode == 0 and Path(done.stdout.strip()).name == "0.3.0", (done.stdout, done.stderr)
+    assert rig.reconcile().action == "none"
+
+
 def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_managed_interpreter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1025,7 +1090,7 @@ def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_man
         rig.set_version(version)
         assert rig.reconcile().action in {"install", "update"}
     assert "0.1.0" not in rig.slots()  # collected: neither current nor the rollback generation
-    assert not (rig.root / "launcher" / "base-python").exists()  # no recorded interpreter to fall back on
+    assert not list(rig.root.glob("launcher*/**/base-python"))  # no recorded interpreter to fall back on
     lookup = _fake_uv_on_path(tmp_path, monkeypatch)
     done = _launch(rig, "0.1.0", str(probe))  # what a shim that read "0.1.0" before the collection would run
     assert done.returncode == 0, done.stderr  # re-resolved before anything of the tool started
@@ -1106,7 +1171,7 @@ def test_both_shim_forms_find_the_projects_managed_python_and_record_no_interpre
     rig: Rig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert rig.reconcile().action == "install"
-    assert not (rig.root / "launcher" / "base-python").exists()
+    assert not list(rig.root.glob("launcher*/**/base-python"))
     spec = T.ToolSpec(name="demo-tool", source=rig.src, entry_points=ENTRIES, root=rig.root.resolve(),
                       bin_dir=rig.bin, python=">=3.9")
     for windows in (True, False):
@@ -1182,6 +1247,13 @@ def test_a_launch_whose_slot_lost_its_managed_base_fails_with_an_action(
     assert rig.reconcile().action == "none"
 
 
+def _launcher_dir(rig: Rig, entry: str = "demo-a") -> Path:
+    """The launcher directory the installed launcher for ``entry`` runs."""
+    ref = T._launcher_ref(rig.shim(entry).read_bytes())
+    assert ref and ref.startswith(f"{T.LAUNCHERS_DIR}/"), ref
+    return rig.root / ref
+
+
 def _launch(rig: Rig, version: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     """Run the stdlib launcher as a shim would, under an interpreter that is not agent-machines' own.
 
@@ -1193,7 +1265,7 @@ def _launch(rig: Rig, version: str, *args: str, env: dict[str, str] | None = Non
         if uv:
             env[T.TOOL_UV_ENV] = uv
     return subprocess.run(
-        [HOST_PYTHON, "-I", "-B", str(rig.root / "launcher" / "launcher.py"), str(rig.root.resolve()), version,
+        [HOST_PYTHON, "-I", "-B", str(_launcher_dir(rig) / "launcher.py"), str(rig.root.resolve()), version,
          "demo-a", *args],
         capture_output=True, text=True, timeout=60, env=env,
     )
@@ -1560,6 +1632,45 @@ def test_build_slot_admission_and_launchers_all_use_the_one_exact_patch(
         text = rig.shim(entry).read_text(encoding="utf-8")
         assert '"3.11.18"' in text and '"3.11"' not in text  # and the launchers' own lookup
     assert rig.reconcile().action == "none"
+
+
+@pytest.mark.skipif(not WIN, reason="the exact-patch preparation is Windows-only")
+@pytest.mark.parametrize("conflict", ["launcher", "owner"])
+def test_a_refused_install_never_prepares_a_managed_python(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, conflict: str,
+) -> None:
+    monkeypatch.setattr(T, "_windows", lambda: True)
+    rig.overrides["python"] = "3.11"
+    rig.exact = lambda request: "3.11.18" if rig.prepared else None  # nothing prepared yet
+    if conflict == "launcher":
+        rig.bin.mkdir()
+        rig.shim("demo-a").write_text("echo not ours", encoding="utf-8")
+    else:
+        rig.root.mkdir()
+        (rig.root / "something.txt").write_text("not ours", encoding="utf-8")
+    out = rig.reconcile()
+    assert out.action == "blocked", out.detail
+    assert rig.prepared == [] and rig.uv.calls == []  # `uv python install` never ran
+
+
+@pytest.mark.skipif(not WIN, reason="the exact-patch preparation is Windows-only")
+def test_a_launcher_name_taken_after_the_probe_is_refused_before_anything_is_prepared(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(T, "_windows", lambda: True)
+    rig.overrides["python"] = "3.11"
+    rig.exact = lambda request: "3.11.18" if rig.prepared else None
+    real = rig.runtime._kernel_lease
+
+    def lease(*args: Any, **kwargs: Any) -> Any:  # another install takes the name while we wait
+        rig.bin.mkdir(exist_ok=True)
+        rig.shim("demo-a").write_text("echo not ours", encoding="utf-8")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rig.runtime, "_kernel_lease", lease)
+    out = rig.reconcile()
+    assert out.action == "blocked" and "not owned by this install" in out.detail
+    assert rig.prepared == [] and rig.uv.calls == []
 
 
 def test_a_slot_missing_one_declared_entry_point_is_rebuilt_not_selected(rig: Rig) -> None:

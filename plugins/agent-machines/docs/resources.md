@@ -358,7 +358,7 @@ resources:
 The install root holds immutable generations (`versions/<generation>`), a
 plain-text `current-version` selector, an ownership record
 (`.agent-machines-tool.json`), a `staging/` directory for in-progress builds and
-a `launcher/` directory; each entry point gets a launcher in the shared
+a `launchers/<content-id>/` directory per launcher generation; each entry point gets a launcher in the shared
 `bin_dir`. The runtime helpers are the plugin's shipped `versioned_runtime`
 family, and children run through `installer_engine_process.run_owned`.
 
@@ -380,7 +380,12 @@ family, and children run through `installer_engine_process.run_owned`.
   nothing is built or published (the run reports an error; rerun it). Only then is the generation marked complete. All launchers
   are published **before** `current-version` is switched atomically; if a launcher
   cannot be published or the switch fails, the previous selection stays and the
-  launchers this run created or replaced are put back. A failed build, install or
+  launchers this run created or replaced are put back. Each launcher names the
+  immutable, content-addressed `launchers/<content-id>/` directory of its own
+  generation; a new one is written beside the old one, never over it, and is removed
+  again if the switch fails, so a restored launcher still runs. After a successful
+  switch a launcher directory is collected only when no launcher of this install
+  (declared or not) names it and it is not the one the replaced launchers named. A failed build, install or
   verification leaves the previous selection untouched and discards the candidate
   together with its stage.
 - **What counts as the same install.** A generation is reused only if the source
@@ -410,7 +415,9 @@ family, and children run through `installer_engine_process.run_owned`.
   steer them to a system interpreter. On Windows an `X.Y` request is first pinned
   to the exact managed patch the installer engine's `Resolve-UvManagedPatchVersion`
   reports (restore prepares it with `uv python install --no-bin --no-registry X.Y`,
-  the bootstrap's form, when none is prepared yet), and that one selection is used
+  the bootstrap's form, when none is prepared yet; only after the declaration, the
+  install root's owner and the launcher names are validated and the install lock is
+  held, so a refused or `--dry-run` reconcile never downloads a Python), and that one selection is used
   for the build, slot identity, admission and both launchers, so RedirectionGuard's
   refusal of the `X.Y` path (`os error 448`) cannot affect any step. The
   environment is then built by the engine's `New-SignedVenv` (a signed uv-managed
