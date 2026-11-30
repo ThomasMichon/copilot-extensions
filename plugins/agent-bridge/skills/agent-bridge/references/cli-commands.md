@@ -253,8 +253,9 @@ For agents
 that allow only **one session at a time** — CodeSpaces share a single
 checkout — `create` **refuses** if a session already exists rather than
 silently latching onto it. Continue the existing session instead of replacing
-it: if it is stopped, `resume` it explicitly and verify the retained native ID
-before you `send`. Ending it to free the CodeSpace
+it: if it is stopped, `resume` it explicitly (`resume <session-id>
+--legacy-selector --strict`, since a CodeSpace conversation has no workspace
+owner for plain `resume`) and verify the retained native ID before you `send`. Ending it to free the CodeSpace
 deletes its retained Bridge history; do that only under the separately
 authorized last-resort replacement procedure in
 [stop and resume](../../../docs/session-stop-and-resume.md).
@@ -375,7 +376,9 @@ session and whether that session's state is relevant to the work**:
 
 - **Relevant** (same effort or owner) → continue it. A running, idle session
   continues with `send`. `send` refuses a stopped conversation: first `resume`
-  it through the supported resume path below, verify the returned native ID
+  it through the supported resume path below (plain `resume` for a
+  workspace-owned conversation; `--legacy-selector --strict` for one without a
+  workspace owner), verify the returned native ID
   matches the retained one, then `send`. A session that was stopped
   *mid-turn* can return `Operation cancelled by user` + an empty `end_turn` on
   the **first** reattached turn (a stale host cancel draining, not a broken

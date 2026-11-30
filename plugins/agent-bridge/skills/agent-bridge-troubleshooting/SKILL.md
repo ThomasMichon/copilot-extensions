@@ -292,13 +292,16 @@ explicitly (`send` refuses a stopped conversation):
 
 ```bash
 <agent-bridge catalog argv[0]> stop <session>              # preserves the conversation
-<agent-bridge catalog argv[0]> --json resume <session>     # explicit supported resume
+<agent-bridge catalog argv[0]> --json resume <session> --legacy-selector --strict   # same session; refuses instead of replacing
 <agent-bridge catalog argv[0]> send <session> "<low-context task>"   # only after the native ID is verified
 ```
 
 Verify the native ID in the `resume` result matches the retained one before
 sending; a mismatch or refusal is a recovery gap, not permission to create a
-replacement. Good low-context
+replacement. A CodeSpace conversation usually has no Worktrees workspace owner,
+so plain `resume` (the exact workspace selector) refuses it; `--legacy-selector`
+selects the original session contract and `--strict` keeps it from starting a
+fresh conversation. Good low-context
 validation prompts (they exercise the exact remote-auth path):
 **"rebase on latest main"** or **"try pushing your work again"**. Tell the agent
 to **STOP and report the exact error if git auth fails** rather than retry-loop.
