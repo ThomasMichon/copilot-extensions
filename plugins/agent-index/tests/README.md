@@ -15,6 +15,8 @@ Unicode/spaces/apostrophes, missing libraries, malformed registry input and
 missing preparation, including unrelated dotted and quoted repository keys.
 Plain names such as `nan`, `inf`, `true` and `null` remain strings rather
 than undergoing value coercion; decoded duplicate keys still refuse.
+The pure YAML controls retain literal quotes inside plain paths and keys,
+quoted comment/comma/escape semantics, and rejection of unterminated quotes.
 The native fixtures retain UTF-8-BOM registry bytes; a document-leading BOM
 is ignored without stripping a literal BOM from a quoted key.
 Quoted registry paths retain YAML hexadecimal and eight-digit Unicode escapes

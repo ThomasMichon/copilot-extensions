@@ -124,49 +124,17 @@ def _safe_file(path: Path, root: Path) -> tuple[str, Path | None]:
 
 
 def _strip_comment(raw: str) -> str:
-    quote = ""
-    escaped = False
-    for index, character in enumerate(raw):
-        if escaped:
-            escaped = False
-            continue
-        if quote == '"' and character == "\\":
-            escaped = True
-            continue
-        if character in {"'", '"'}:
-            if not quote:
-                quote = character
-            elif quote == character:
-                quote = ""
-            continue
-        if character == "#" and not quote and (
+    for index, character in _yaml_tokenizer().unquoted(raw, ConfigError):
+        if character == "#" and (
             index == 0 or raw[index - 1].isspace()
         ):
             return raw[:index]
-    if quote:
-        raise ConfigError("unterminated quoted scalar")
     return raw
 
 
 def _split_mapping(text: str) -> tuple[str, str]:
-    quote = ""
     depth = 0
-    escaped = False
-    for index, character in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if quote == '"' and character == "\\":
-            escaped = True
-            continue
-        if character in {"'", '"'}:
-            if not quote:
-                quote = character
-            elif quote == character:
-                quote = ""
-            continue
-        if quote:
-            continue
+    for index, character in _yaml_tokenizer().unquoted(text, ConfigError):
         if character == "{":
             depth += 1
         elif character == "}":
@@ -205,22 +173,7 @@ def _parse_scalar(text: str) -> Any:
         if not inner:
             return {}
         result: dict[str, Any] = {}
-        quote = ""
-        start = 0
-        parts: list[str] = []
-        for index, character in enumerate(inner):
-            if character in {"'", '"'}:
-                if not quote:
-                    quote = character
-                elif quote == character:
-                    quote = ""
-            elif character == "," and not quote:
-                parts.append(inner[start:index])
-                start = index + 1
-        if quote:
-            raise ConfigError("unterminated flow mapping quote")
-        parts.append(inner[start:])
-        for part in parts:
+        for part in _yaml_tokenizer().split_flow(inner, ConfigError):
             key, value = _split_mapping(part.strip())
             if key in result:
                 raise ConfigError(f"duplicate key: {key}")
@@ -232,7 +185,7 @@ def _parse_scalar(text: str) -> Any:
         inner = text[1:-1].strip()
         if not inner:
             return []
-        return [_parse_scalar(item.strip()) for item in inner.split(",")]
+        return [_parse_scalar(item.strip()) for item in _yaml_tokenizer().split_flow(inner, ConfigError)]
     if any(character in text for character in "[]{}") or text in {"|", ">"}:
         raise ConfigError("unsupported YAML scalar")
     try:

@@ -137,6 +137,38 @@ def test_fallback_preserves_legacy_registry_string_keys(
 
 
 @pytest.mark.parametrize("flow", [False, True])
+@pytest.mark.parametrize("text", ["owner's repo", 'owner"s repo', 'owner \'and" repo'])
+def test_fallback_keeps_quotes_inside_plain_keys_and_values(text: str, flow: bool) -> None:
+    body = f"entry: {{{text}: /opt/{text}/checkout}} # ignored 'quote\n" if flow else (
+        f"entry:\n  {text}: /opt/{text}/checkout # ignored 'quote\n"
+    )
+    assert _module()._parse_simple_yaml(body) == {"entry": {text: f"/opt/{text}/checkout"}}
+
+
+def test_fallback_keeps_plain_quotes_in_sequences_and_comment_boundaries() -> None:
+    assert _module()._parse_simple_yaml(
+        "items:\n  - owner's # ignored \"quote\n"
+        "  - path: /opt/owner's/#checkout # ignored 'quote\n"
+        "flow: [owner's, \"quoted, # value\", 'owner''s # value'] # ignored '\n"
+        'mapping: {"quoted: key": "escaped \\"# quote", plain: owner\'s} # ignored "\n',
+    ) == {
+        "items": ["owner's", {"path": "/opt/owner's/#checkout"}],
+        "flow": ["owner's", "quoted, # value", "owner's # value"],
+        "mapping": {"quoted: key": 'escaped "# quote', "plain": "owner's"},
+    }
+
+
+@pytest.mark.parametrize("body", [
+    "path: 'unterminated\n", 'path: "unterminated\n',
+    "items:\n  - 'unterminated\n", 'entry: {path: "unterminated}\n',
+])
+def test_fallback_still_rejects_unterminated_quoted_scalars(body: str) -> None:
+    module = _module()
+    with pytest.raises(module.ConfigError, match="unterminated"):
+        module._parse_simple_yaml(body)
+
+
+@pytest.mark.parametrize("flow", [False, True])
 @pytest.mark.parametrize("name", ["other.repo", "nan", "null"])
 def test_fallback_rejects_duplicate_keys_after_quote_decoding(flow: bool, name: str) -> None:
     module = _module()
