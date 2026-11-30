@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [four-report origin and finite ratchet comparison](journal/2026/11.30-four-report-origins-and-finite-ratchet-correction.md)
+resolves actual producer/original-purpose gaps for #9868/#9871/#13268/#13269.
+The first three retain distinct unresolved verifier/native outcomes.
+#13272 and current finite source correspondence support a conditional
+COMPLETED disposition for #13269's source-test fixture defect, not Main/release,
+original-run recovery, installed or native completion. Reviewed intent and
+the separate final verification unit still precede any issue effect.
+At the retained actual 574-identity basis, there are 37 pending,
+475 current-retained, one candidate, 36 retained-prior, thirteen retained-new,
+six spent-open, five excluded and one coordination record. This is not a fresh
+census, a new closure or a transfer of the two assigned reports.
+
 The [three-arrival comparison and audited outcome](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md#actual-independent-not_planned-disposition)
 retain whole qualified #15122/#15124 as separate useful bootstrap/native
 requests. #15112's exact independently unresolved TTY case now has accepted
