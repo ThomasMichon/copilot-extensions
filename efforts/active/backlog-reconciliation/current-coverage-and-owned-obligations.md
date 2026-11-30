@@ -7,6 +7,20 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [four-inflow report comparison](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md)
+qualifies the four previously metadata-only arrivals and reads their whole
+originals. #15034 becomes a conditional finite incident candidate, with
+same-run attempt-two merge and exact source/candidate/release correspondence.
+#15025, #15054 and #15056 become current-retained, not completed by passing
+test totals, a different-source successor or a verifier failure.
+At the retained 572-identity observation the partition becomes 271 pending,
+242 current-retained, 36 retained-prior, ten retained-new, six spent-open,
+five excluded, one coordination record and one candidate. This is a research
+update, not a new census or closure. #11819's one newly qualified recurrence
+does not admit its fifty other unread discussions or change its pending pair.
+Final verification, acknowledgment and proper-reason disposition remain
+separate gates; all source/copy and resource holds remain.
+
 The [frozen-generation recovery and retained-receiver comparison](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
 binds #11560's same-run recovery to its exact reported source, merged frozen
 candidate and published release metadata. After reviewed #15073, a separate
@@ -17,7 +31,7 @@ At the new paired complete 572-identity observation there are 275 pending,
 239 current-retained, 36 retained-prior, ten retained-new, six spent-open,
 five excluded and one coordination record. #11560 is the sole departure
 from the preceding 573 identities, with no new arrival or unrelated departure.
-The four preceding automation-creator arrivals remain metadata-only;
+At that earlier research frame the four automation-creator arrivals remained metadata-only;
 unrelated #14983 retains no campaign fulfillment credit. Historical
 observations remain unchanged. No permanent repair, source/copy waiver,
 new native execution or resource transfer is claimed.

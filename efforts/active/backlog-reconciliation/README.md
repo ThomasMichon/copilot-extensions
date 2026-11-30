@@ -522,6 +522,17 @@ the non-public approval conversation.
 
 ## Plan
 
+The [four-inflow report comparison](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md)
+qualifies and reads the four previously metadata-only originals. #15034's
+exact promotion #15033 and source release establish same-run attempt-two
+recovery; propose its finite `COMPLETED` disposition only after reviewed
+intent and separate final verification. #15025, #15054 and #15056 retain
+different unresolved outcomes; the later success compared for #15054 uses
+a different Dev source. #11819's latest qualified recurrence retains the
+installed-qualification refusal; its fifty other discussions remain unread.
+No issue is closed, no final unit is spent and the retained 572 identities
+are unchanged. Existing source/copy, native and custody limits remain.
+
 The [frozen-generation recovery and retained-receiver comparison](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
 establishes #11560's exact source/candidate delivery correspondence. After
 reviewed #15073, a separate final unit, disclosed acknowledgment and independent
