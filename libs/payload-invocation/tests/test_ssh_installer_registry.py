@@ -30,6 +30,12 @@ SCENARIOS = (
 
 def _program(seed: Seed, shell: str, library: str) -> str:
     if shell == "bash":
+        descriptors = "".join(
+            f"exec {fd}>{_quote(seed.root.parent / ('registry-fd-' + str(fd)), shell)}\n"
+            for fd in range(5, 10)
+        )
+        writes = "".join(f"printf retained >&{fd}\n" for fd in range(5, 10))
+        marker = _quote(seed.root.parent / "registry-parent-exit", shell)
         return (
             "set -euo pipefail\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
@@ -39,10 +45,15 @@ def _program(seed: Seed, shell: str, library: str) -> str:
             + "\n".join(_function(seed, shell, name) for name in (
                 "_bootstrap_python", "_resolve_vendored_lib",
             )) + "\n"
+            + descriptors
+            + f"_registry_parent_exit() {{ printf parent > {marker}; }}\n"
+            + "trap _registry_parent_exit EXIT\n"
             "before=$(export -p)\n"
             f"value=$(_resolve_vendored_lib {_quote(library, shell)}) || :\n"
             '[[ "$(export -p)" == "$before" ]] || exit 8\n'
-            'printf "%s" "$value"\n'
+            + f"[[ ! -e {marker} ]] || exit 9\n"
+            + writes
+            + 'printf "%s" "$value"\n'
         )
     return (
         "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
@@ -54,10 +65,10 @@ def _program(seed: Seed, shell: str, library: str) -> str:
         + "\n".join(_function(seed, shell, name) for name in (
             "Get-BootstrapPython", "Resolve-VendoredLib",
         )) + "\n"
-        "$before=Get-ChildItem Env: | Sort-Object Name | ConvertTo-Json -Compress\n"
+        "$before=Get-ChildItem Env: | Sort-Object Name | Select-Object Name,Value | ConvertTo-Json -Compress\n"
         f"try {{ $value=Resolve-VendoredLib -LibName {_quote(library, shell)} }}\n"
         "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 7 }\n"
-        "$after=Get-ChildItem Env: | Sort-Object Name | ConvertTo-Json -Compress\n"
+        "$after=Get-ChildItem Env: | Sort-Object Name | Select-Object Name,Value | ConvertTo-Json -Compress\n"
         "if ($before -cne $after) { throw 'Registry lookup changed caller environment' }\n$value\n"
     )
 
@@ -160,6 +171,12 @@ def test_registry_fallback(
     if scenario in {"vendored", "checkout", "source-qualified", "missing-reader", "partial-reader", "no-registry"}:
         assert not calls, calls
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    if shell == "bash":
+        assert (seed.root.parent / "registry-parent-exit").read_text() == "parent"
+        assert all(
+            (seed.root.parent / f"registry-fd-{fd}").read_text() == "retained"
+            for fd in range(5, 10)
+        )
     assert (registry.read_bytes() if registry.exists() else None) == before_registry
     assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before_runtime
     assert not list(home.rglob("__pycache__"))

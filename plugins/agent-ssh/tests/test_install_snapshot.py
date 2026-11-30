@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 
@@ -59,11 +59,11 @@ def _stage_payload(tmp_path: Path) -> Path:
     payload.parent.mkdir(parents=True, exist_ok=True)
     staged_libs = tmp_path / "libs"
     staged_libs.mkdir(parents=True, exist_ok=True)
-    pending = []
+    pending: list[Future[str]] = []
     with ThreadPoolExecutor(max_workers=16) as copies:
-        def queue_copy(source, destination):
-            pending.append(copies.submit(shutil.copy2, source, destination))
-            return destination
+        def queue_copy(source: str | Path, destination: str | Path) -> str:
+            pending.append(copies.submit(shutil.copy2, source, str(destination)))
+            return str(destination)
 
         shutil.copytree(
             _PLUGIN_ROOT, payload, copy_function=queue_copy,
@@ -125,13 +125,15 @@ def test_stage_payload_preserves_input_bytes(tmp_path: Path, inputs: str) -> Non
 
 
 @pytest.mark.guard
-def test_stage_payload_propagates_copy_failure(tmp_path: Path, monkeypatch) -> None:
+def test_stage_payload_propagates_copy_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     copy = shutil.copy2
 
-    def fail_copy(source, destination):
+    def fail_copy(source: str | Path, destination: str | Path) -> str:
         if Path(source).name == "plugin.json":
             raise OSError("injected fixture copy failure")
-        return copy(source, destination)
+        return copy(source, str(destination))
 
     monkeypatch.setattr(shutil, "copy2", fail_copy)
     with pytest.raises(OSError, match="injected fixture copy failure"):
@@ -167,6 +169,7 @@ def _assert_snapshot_dependency_sources(snapshot: Path) -> None:
 
     helper = snapshot / "scripts" / "installer_dependency_policy.py"
     spec = importlib.util.spec_from_file_location("snapshot_dependency_policy", helper)
+    assert spec is not None and spec.loader is not None
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
     assert policy._anchor_roots() == (snapshot.resolve(),)
@@ -184,8 +187,9 @@ def test_checkout_stamp_retains_complete_driver_graph_without_source(tmp_path: P
     home = tmp_path / "home"
     env = _isolated_install_env(home)
     installation = home / ".agent-ssh"
+    shell: str | None
     if os.name == "nt":
-        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        shell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
         command = [
             str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(payload / "scripts" / "install.ps1"), "stamp",
@@ -201,7 +205,7 @@ def test_checkout_stamp_retains_complete_driver_graph_without_source(tmp_path: P
         ]
     result = subprocess.run(
         command, env=env, capture_output=True, text=True, timeout=90, check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     snapshot = Path((installation / "payload-dir").read_text(encoding="utf-8-sig").strip())
@@ -1002,7 +1006,9 @@ def test_stamp_publication_lock_no_flock_fails_closed_without_owner_file(
 @pytest.mark.effect("network")
 @pytest.mark.effect("filesystem")
 @pytest.mark.effect("process")
-def test_stamp_supports_first_use_provision_from_snapshot_only_ps1(tmp_path: Path, capfd) -> None:
+def test_stamp_supports_first_use_provision_from_snapshot_only_ps1(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     from plugin_test_containment import Limits, run_contained
 
     started = time.monotonic()

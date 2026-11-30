@@ -126,6 +126,8 @@ precedence and source-qualified refusal precede selection. Missing registry,
 library, prepared interpreter, UV or reader closure and malformed input
 retain optional common-checkout fallback without acquisition or ambient
 Python. Caller environment, registry and runtime bytes remain unchanged.
+Every Bash control retains caller descriptors 5-9 and EXIT-trap custody while
+the registry worker runs without those inherited transaction descriptors.
 Reports measure the finite lookup rather than full installation latency.
 The existing real checkout-stamp control additionally removes the fixture's
 source trees and verifies all three reader assets in the detached snapshot.

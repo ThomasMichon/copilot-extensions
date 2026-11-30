@@ -52,6 +52,9 @@ _resolve_vendored_lib() {
         capture="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
     if [[ -f "$HOME/.git-repos" ]]; then
         candidate="$(
+            # Only the installer parent owns these transaction locks and settlement.
+            trap - EXIT
+            exec 5>&- 6>&- 7>&- 8>&- 9>&-
             [[ -f "$reader_dir/resolve_effective_config.py" &&
                 -f "$reader_dir/config_schema.py" && -f "$reader_dir/config_yaml.py" &&
                 -f "$capture" ]] || exit 1
