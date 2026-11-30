@@ -1,31 +1,52 @@
 from __future__ import annotations
 
+from typing import Any
+
+import httpx
+import pytest
+
 from agent_index import client
 
 
-def test_clusters_omits_unspecified_filters(monkeypatch):
-    captured = {}
+def test_clusters_omits_unspecified_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
 
     class FakeResponse:
         content = b"{}"
 
-        def raise_for_status(self):
+        def raise_for_status(self) -> None:
             return None
 
-        def json(self):
+        def json(self) -> dict[str, Any]:
             return {}
 
     class FakeHttpClient:
-        def __init__(self, *, timeout):
+        def __init__(
+            self,
+            *,
+            timeout: float,
+            trust_env: bool,
+            follow_redirects: bool,
+        ) -> None:
             captured["timeout"] = timeout
+            captured["trust_env"] = trust_env
+            captured["follow_redirects"] = follow_redirects
 
-        def __enter__(self):
+        def __enter__(self) -> FakeHttpClient:
             return self
 
-        def __exit__(self, *_args):
+        def __exit__(self, *_args: object) -> None:
             return None
 
-        def request(self, method, url, *, json, params, headers):
+        def request(
+            self,
+            method: str,
+            url: str,
+            *,
+            json: dict[str, Any] | None,
+            params: dict[str, Any] | None,
+            headers: dict[str, str],
+        ) -> FakeResponse:
             captured.update(
                 method=method,
                 url=url,
@@ -35,7 +56,7 @@ def test_clusters_omits_unspecified_filters(monkeypatch):
             )
             return FakeResponse()
 
-    monkeypatch.setattr(client.httpx, "Client", FakeHttpClient)
+    monkeypatch.setattr(httpx, "Client", FakeHttpClient)
 
     api = client.AgentIndexClient(
         "http://indexer",
@@ -54,6 +75,8 @@ def test_clusters_omits_unspecified_filters(monkeypatch):
         "exact_dupes_only": False,
         "limit": 50,
     }
+    assert captured["trust_env"] is True
+    assert captured["follow_redirects"] is False
     assert captured["headers"]["X-Agent-Index-Installation-Id"] == ""
     assert captured["headers"]["X-Agent-Index-Instance-Token"] == "instance"
     assert captured["headers"]["X-Agent-Index-Transaction-Token"] == "transaction"

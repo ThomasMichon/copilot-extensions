@@ -130,6 +130,7 @@ def point_client(
     setattr(transport, "HTTPError", OSError)
     monkeypatch.setitem(sys.modules, "httpx", transport)
     api.load("indexing.change_hints_contract")
+    api.load("hosted_query_contract")
     client = api.load("client").AgentIndexClient(
         "http://fixture",
         installation_id="",

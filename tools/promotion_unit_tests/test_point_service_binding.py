@@ -371,6 +371,7 @@ def test_health_route_serializes_current_selection_without_factory_or_version_in
     namespace: dict[str, Any] = {
         "__package__": "agent_index", "Request": object, "Any": Any,
         "intake_contract": legacy.intake_contract,
+        "hosted_query_contract": api.load("hosted_query_contract").hosted_query_contract,
         "service_identity": lambda request: {
             "instanceToken": request.app.state.instance_token, "installationId": "fixture",
         },
@@ -404,6 +405,9 @@ def test_health_route_serializes_current_selection_without_factory_or_version_in
     assert declaration["read_boundary"] == "in-process-only"
     assert observed["indexing_contract"] == legacy.intake_contract()
     assert observed["indexing_contract"]["execution_versions"] == [1]
+    assert observed["query_contract"] == {
+        "schema": "agent-index.hosted-query", "versions": [1],
+    }
     assert observed["instanceToken"] == "first"
     assert api.events == before
     state.passive = True
