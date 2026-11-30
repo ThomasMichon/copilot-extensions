@@ -48,6 +48,8 @@ def _program(seed: Seed, shell: str, library: str) -> str:
             + descriptors
             + f"_registry_parent_exit() {{ printf parent > {marker}; }}\n"
             + "trap _registry_parent_exit EXIT\n"
+            + f"export BASH_ENV={_quote(seed.root.parent / 'registry-startup.sh', shell)}\n"
+            + 'export ENV="$BASH_ENV"\n'
             "before=$(export -p)\n"
             f"value=$(_resolve_vendored_lib {_quote(library, shell)}) || :\n"
             '[[ "$(export -p)" == "$before" ]] || exit 8\n'
@@ -147,6 +149,12 @@ def test_registry_fallback(
         (seed.scripts.parent / "runtime-source.json").write_text("{}", encoding="utf-8")
     before_registry = registry.read_bytes() if registry.exists() else None
     before_runtime = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    if shell == "bash":
+        (seed.root.parent / "registry-startup.sh").write_text(
+            "printf 'startup noise\\n'\n"
+            f"printf ran > {_quote(seed.root.parent / 'registry-startup-ran', shell)}\n",
+            encoding="utf-8",
+        )
     code = _program(seed, shell, library_name)
     if shell == "bash":
         command = [support._host(shell), "--noprofile", "--norc", "-c", code]
@@ -174,6 +182,7 @@ def test_registry_fallback(
         assert not calls, calls
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     if shell == "bash":
+        assert not (seed.root.parent / "registry-startup-ran").exists()
         assert (seed.root.parent / "registry-parent-exit").read_text() == "parent"
         assert all(
             (seed.root.parent / f"registry-fd-{fd}").read_text() == "retained"

@@ -55,6 +55,7 @@ _resolve_vendored_lib() {
             # Only the installer parent owns these transaction locks and settlement.
             trap - EXIT
             exec 5>&- 6>&- 7>&- 8>&- 9>&-
+            unset BASH_ENV ENV
             [[ -f "$reader_dir/resolve_effective_config.py" &&
                 -f "$reader_dir/config_schema.py" && -f "$reader_dir/config_yaml.py" &&
                 -f "$capture" ]] || exit 1
