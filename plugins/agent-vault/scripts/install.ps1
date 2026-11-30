@@ -914,7 +914,7 @@ function Materialize-SnapshotLibs {
             continue
         }
         Remove-Item -LiteralPath $destination -Recurse -Force -ErrorAction SilentlyContinue
-        Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
+        Copy-InstallerStageDirectory -Source $source -Destination $destination
     }
 }
 
@@ -949,7 +949,11 @@ function Copy-VaultSnapshotInputs {
     [void][IO.Directory]::CreateDirectory($Destination)
     $exclude = @('.git', '__pycache__', '.venv', 'node_modules', 'build', 'dist', '.pytest_cache', '.mypy_cache', 'tests', 'snapshot-provenance.json')
     Get-ChildItem -LiteralPath $PluginDir -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Destination $_.Name) -Recurse -Force
+        if ($_.PSIsContainer) {
+            Copy-InstallerStageDirectory -Source $_.FullName -Destination (Join-Path $Destination $_.Name)
+        } else {
+            Copy-InstallSnapshotItem -Source $_.FullName -Destination (Join-Path $Destination $_.Name)
+        }
     }
     Materialize-SnapshotLibs -SnapshotDir $Destination
     Materialize-SnapshotInstallerEngine -SnapshotDir $Destination

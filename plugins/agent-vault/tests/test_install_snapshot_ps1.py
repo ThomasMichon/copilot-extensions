@@ -737,6 +737,107 @@ def stamped_snapshot(tmp_path_factory: pytest.TempPathFactory) -> _SnapshotState
     )
 
 
+@pytest.mark.parametrize("operation", ["snapshot", "libraries"])
+def test_snapshot_copy_avoids_provider_recursion_for_ordinary_directories(
+    tmp_path: Path, operation: str,
+) -> None:
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        pytest.skip("PowerShell is unavailable")
+    repository = tmp_path / "repository"
+    payload = repository / "plugins" / "agent-vault"
+    source_files = {
+        "README.txt": b"payload",
+        "src/example.py": b"VALUE = 1\n",
+        "assets/space name.bin": b"\x00\x01source-data",
+        "libs/configuration-layers/pyproject.toml": b'[project]\nname="example"\nversion="1.0"\n',
+        "libs/configuration-layers/src/configuration.py": b"CONFIGURATION = True\n",
+        "libs/extra-data/resource.bin": b"additional vendored data",
+        "tests/excluded.py": b"not published",
+        ".venv/excluded.py": b"not a source input",
+    }
+    for relative, content in source_files.items():
+        path = payload / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    (payload / "assets" / "empty").mkdir()
+    fallback = repository / "libs" / "zdd"
+    (fallback / "src").mkdir(parents=True)
+    (fallback / "pyproject.toml").write_text('[project]\nname="fallback"\nversion="1.0"\n')
+    (fallback / "src" / "fallback.py").write_bytes(b"FALLBACK = True\n")
+    destination = tmp_path / "snapshot"
+    stale = destination / "libs" / "configuration-layers" / "stale.bin"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"superseded library")
+    unrelated = destination / "unrelated.bin"
+    unrelated.write_bytes(b"preserved")
+    runner = tmp_path / "copy.ps1"
+    runner.write_text(
+        r"""
+param($Installer, $Engine, $Payload, $Destination, $Operation)
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+. $Engine
+$parseErrors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw 'Installer parse failed' }
+$names = @('Copy-InstallerStageDirectory', 'Copy-VaultSnapshotInputs', 'Materialize-SnapshotLibs')
+foreach ($name in $names) {
+    $nodes = @($ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true))
+    if ($nodes.Count -ne 1) { throw "Required copy owner unavailable: $name" }
+    . ([scriptblock]::Create($nodes[0].Extent.Text))
+}
+function Copy-Item {
+    param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)
+    $entry = Get-Item -LiteralPath $LiteralPath -Force
+    if ($Recurse -and $entry.PSIsContainer -and
+        -not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Ordinary directory copy entered the recursive provider'
+    }
+    Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
+}
+function Materialize-SnapshotInstallerEngine { param($SnapshotDir) }
+$PluginDir = $Payload
+if ($Operation -eq 'snapshot') {
+    Copy-VaultSnapshotInputs -Destination $Destination
+} else {
+    Materialize-SnapshotLibs -SnapshotDir $Destination
+}
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            pwsh, "-NoProfile", "-NonInteractive", "-File", str(runner),
+            str(_INSTALL_PS1), str(_PLUGIN_ROOT.parents[1] / "libs" / "installer-engine" / "installer-engine.ps1"),
+            str(payload), str(destination), operation,
+        ],
+        capture_output=True, text=True, timeout=_HARNESS_TIMEOUT_SECONDS,
+        **agent_procutil.no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unrelated.read_bytes() == b"preserved"
+    assert not stale.exists()
+    for relative in (
+        "libs/configuration-layers/pyproject.toml",
+        "libs/configuration-layers/src/configuration.py",
+    ):
+        assert (destination / relative).read_bytes() == source_files[relative]
+    assert (destination / "libs" / "zdd" / "src" / "fallback.py").read_bytes() == b"FALLBACK = True\n"
+    if operation == "snapshot":
+        for relative in ("README.txt", "src/example.py", "assets/space name.bin", "libs/extra-data/resource.bin"):
+            assert (destination / relative).read_bytes() == source_files[relative]
+        assert (destination / "assets" / "empty").is_dir()
+        assert not (destination / "tests").exists()
+        assert not (destination / ".venv").exists()
+    else:
+        assert not (destination / "README.txt").exists()
+        assert not (destination / "libs" / "extra-data").exists()
+
+
 def _no_service_provision_command(
     home: Path, installer: Path, pwsh: str, *, action: str = "provision",
     wheel_inputs: tuple[Path, Path, Path, Path] | None = None,

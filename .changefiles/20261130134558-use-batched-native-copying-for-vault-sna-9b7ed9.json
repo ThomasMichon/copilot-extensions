@@ -1,0 +1,9 @@
+{
+  "comment": "Use batched native copying for Vault snapshot inputs.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
