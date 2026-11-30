@@ -1,0 +1,9 @@
+{
+  "comment": "Keep a 10-second outer margin around 60-second external-container discovery.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

@@ -245,8 +245,8 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
     elif bound:
         raise AgentHostingError("Bound container runtime proxy requires an external driver")
     options: _ProviderEnvironment = {"environment": environment} if bound else {}
-    # External discovery has a 60s budget, plus provider startup and identity checks.
-    provider_timeout = 90 if driver else 30
+    # Keep the existing 10s margin around the 60s external discovery budget.
+    provider_timeout = 70 if driver else 30
     rc, output, error = await _run_provider(
         [*runtime, "inspect", identity], timeout=provider_timeout, **options,
     )

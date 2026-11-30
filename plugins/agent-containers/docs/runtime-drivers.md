@@ -350,7 +350,7 @@ guest check.
 Standalone entry points without a provider binding (`session-host-state`, `session-host-cleanup`, and bare-ID `runtime-proxy`) use inventory to establish routing. A recreated member's previous instance ID is reported as missing.
 
 Driver fleets are listed concurrently under one overall deadline (60s for
-inventory and targeted discovery). Bridge allows 90s for external-driver
+inventory and targeted discovery). Bridge allows 70s for external-driver
 provider inspection and context resolution, including startup and identity
 checks. Every protocol call runs as an owned process tree: on timeout the
 driver and all of its descendants are retired and output draining is bounded,
