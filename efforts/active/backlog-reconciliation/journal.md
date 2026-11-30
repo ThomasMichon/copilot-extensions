@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Sixteen unchanged complete studies reused and a later keyed-continuation claim retained](journal/2026/11.29-existing-contracts-and-keyed-continuation.md)
+
 - [2026-11-29 - Two later replacement-owner messages and eight unchanged finite-acceptance studies retained](journal/2026/11.29-legacy-lifecycles-and-finite-acceptance.md)
 
 - [2026-11-29 - Expanded tracing, changed owner evidence, controlled TTY recurrence and complete-study keeper reuse](journal/2026/11.29-changed-acceptance-and-retained-lifecycles.md)

@@ -522,6 +522,15 @@ the non-public approval conversation.
 
 ## Plan
 
+The [existing-contract and keyed-continuation comparison](journal/2026/11.29-existing-contracts-and-keyed-continuation.md)
+reuses sixteen unchanged complete studies with current actor/edit metadata
+and reads #7116's later narrow continuation claim. Existing finite runner,
+input, provider, installed and ownership acceptance remains; the claim is not
+nine-case delivery or replacement-conversation authority. Seventeen research
+pairs become current-retained: at retained 571 actual identities there are
+234 pending and 279 current-retained. No issue disposition, new whole-original
+credit, final unit, native/source-copy waiver or resource effect follows.
+
 The [legacy-lifecycle and finite-acceptance comparison](journal/2026/11.29-legacy-lifecycles-and-finite-acceptance.md)
 reads two later #6389 owner messages and reuses eight complete unchanged
 studies with current actor/edit metadata. Bounded recovery claims and a

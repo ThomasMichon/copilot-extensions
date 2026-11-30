@@ -7,6 +7,17 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [existing-contract and keyed-continuation comparison](journal/2026/11.29-existing-contracts-and-keyed-continuation.md)
+reuses sixteen unchanged complete studies after current metadata qualification.
+#7116's later member claim preserves original keyed/retained continuation
+despite unrelated fresh-discovery failure; it is not delivered nine-case
+acceptance or replacement-conversation authority. Seventeen research pairs
+become current-retained. At retained 571 actual identities there are
+234 pending, 279 current-retained, 36 retained-prior, ten retained-new,
+six spent-open, five excluded and one coordination record.
+No new census, whole-original credit, final unit, issue effect, native
+execution or source/copy/resource waiver follows.
+
 The [legacy-lifecycle and finite-acceptance comparison](journal/2026/11.29-legacy-lifecycles-and-finite-acceptance.md)
 separates #6389's attributed bounded legacy recovery and disabled-autostart
 repair intention from its whole replacement-convergence acceptance.
