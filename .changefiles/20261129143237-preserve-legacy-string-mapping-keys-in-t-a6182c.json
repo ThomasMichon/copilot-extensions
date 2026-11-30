@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve legacy string mapping keys in the packaged Index configuration reader.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

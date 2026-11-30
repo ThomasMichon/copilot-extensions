@@ -1,0 +1,9 @@
+{
+  "comment": "Use the prepared stdlib-capable helper for the Windows installer dependency registry lookup.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}

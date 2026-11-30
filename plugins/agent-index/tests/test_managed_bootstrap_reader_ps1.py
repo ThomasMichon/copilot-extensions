@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ import sys
 import pytest
 from agent_procutil import no_window_kwargs
 
-from test_install_engine_adoption import environment, function, stage_index_installer
+from test_install_engine_adoption import PLUGIN, environment, function, stage_index_installer
 from test_managed_bootstrap_reader_sh import prepared_helper as prepared_helper
 
 
@@ -168,6 +169,167 @@ if ((Get-BootstrapPython) -cne $WheelPython -or
     )
     result = run(executable, harness, environment(tmp_path))
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])
+@pytest.mark.parametrize("layout", ["raw", "packaged"])
+@pytest.mark.parametrize("scenario", [
+    "registry-path", "registry-srcroot", "registry-home", "registry-missing",
+    "invalid-registry", "unprepared", "missing-uv", "missing-provider",
+    "missing-request", "vendored", "checkout", "source-qualified",
+])
+def test_vendored_registry_uses_prepared_stdlib_reader(
+    tmp_path: Path, host: str, layout: str, scenario: str,
+    prepared_helper: tuple[Path, Path, Path],
+    record_testsuite_property: Callable[[str, object], None],
+) -> None:
+    executable = shell(host)
+    payload = stage_index_installer(
+        tmp_path / "repository/plugins/agent-index", materialized=layout == "packaged",
+    )
+    scripts = payload / "scripts"
+    for name in ("resolve_effective_config.py", "config_schema.py", "config_yaml.py"):
+        shutil.copy2(PLUGIN / "scripts" / name, scripts / name)
+    support = scripts if layout == "packaged" else payload.parents[1] / "libs/installer-engine"
+    if scenario in {"missing-provider", "missing-request"}:
+        name = "bootstrap-uv.ps1" if scenario == "missing-provider" else "installer-instance-python-version.txt"
+        (support / name).rename(support / (name + ".unavailable"))
+    env = reader_environment(tmp_path, prepared_helper, scenario)
+    library_name = "fixture'lib"
+    home = Path(env["USERPROFILE" if os.name == "nt" else "HOME"])
+    checkout = home / "registry source Ren\u00e9 \u03bb \U0001f680's" / "copilot-extensions"
+    library = checkout / "libs" / library_name
+    library.mkdir(parents=True)
+    if scenario != "registry-missing":
+        (library / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    registry = Path(env["USERPROFILE"]) / ".git-repos"
+    repositories = (
+        "repos:\n  other.repo: {}\n  .hidden: {}\n"
+        "  owner/repo: {}\n  2026-notes: {}\n  other repo: {}\n"
+        "  nan: {}\n  NaN: {}\n  inf: {}\n  Infinity: {}\n  true: {}\n  null: {}\n"
+        "  'owner''s repo': {}\n  \"other: repo\": {}\n  \"copilot-extensions\":\n"
+    )
+    if scenario == "registry-srcroot":
+        content = (
+            "srcroot: " + json.dumps(str(checkout.parent)) +
+            "\n" + repositories + "    class: worktree\n"
+        )
+    else:
+        path = "~/" + checkout.relative_to(home).as_posix() if scenario == "registry-home" else str(checkout)
+        content = repositories + "    path: " + json.dumps(path) + "\n"
+    if scenario == "invalid-registry":
+        content = "repos: [invalid\n"
+    content = content.replace(r"\u00e9", r"\xE9").replace(r"\ud83d\ude80", r"\U0001F680")
+    registry_bytes = (content.replace("\n", "\r\n") if layout == "packaged" else content).encode("utf-8-sig")
+    registry.write_bytes(registry_bytes)
+    fallback = Path(env["USERPROFILE"]) / "src/copilot-extensions/libs" / library_name
+    if scenario in {"invalid-registry", "unprepared", "missing-uv", "missing-provider", "missing-request"}:
+        fallback.mkdir(parents=True)
+        (fallback / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    expected: Path | None = library
+    if scenario == "registry-missing" or scenario == "source-qualified":
+        expected = None
+    elif fallback.exists():
+        expected = fallback
+    elif scenario in {"vendored", "checkout"}:
+        expected = (payload / "libs" if scenario == "vendored" else payload.parents[1] / "libs") / library_name
+        expected.mkdir(parents=True)
+        (expected / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    harness = scripts / "registry-reader.ps1"
+    harness.write_text(
+        f"""
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+Set-StrictMode -Version 2
+. {quote(support / 'installer-engine.ps1')}
+. {quote(scripts / 'versioned_runtime_native.ps1')}
+Rename-Item Function:\\Invoke-Hidden Invoke-RealHidden
+$calls=New-Object 'System.Collections.Generic.List[string]'
+$probes=New-Object 'System.Collections.Generic.List[object]'
+function Invoke-Hidden {{
+    param($FilePath,$ArgList,[hashtable]$Environment,[ref]$ErrorOutput,
+        [Text.Encoding]$CaptureEncoding,[int]$TimeoutMilliseconds=0,[int]$CleanupMilliseconds=3000)
+    if ($FilePath -eq {quote(prepared_helper[0])}) {{ $calls.Add(($ArgList -join ' ')) }}
+    if (($ArgList -join ' ') -match '_load_yaml_mapping') {{
+        $probes.Add(@{{python=$FilePath;flags=@($ArgList[0..4]);
+            timeout=$TimeoutMilliseconds;cleanup=$CleanupMilliseconds}})
+    }}
+    return Invoke-RealHidden @PSBoundParameters
+}}
+{function('Get-BootstrapPython', 'ps1')}
+{function('Resolve-VendoredLib', 'ps1')}
+$PluginDir={quote(payload)}
+$WheelProfile=$null
+$Action='inspect'
+$InstallDir={quote(tmp_path / 'runtime')}
+$script:SourceRuntimeIdentity={quote('qualified') if scenario == 'source-qualified' else '$null'}
+function Get-Command {{
+    param($Name,$CommandType,$ErrorAction)
+    if ($Name -ne 'uv') {{ throw "ambient Python discovery: $Name" }}
+    if ({quote(scenario)} -ne 'missing-uv') {{
+        [pscustomobject]@{{Source={quote(prepared_helper[0])};CommandType='Application'}}
+    }}
+}}
+function python3 {{ throw 'ambient Python invocation' }}
+function python {{ throw 'ambient Python invocation' }}
+function py {{ throw 'ambient Python invocation' }}
+$before=$env:PATH
+$selected=@()
+$failures=@()
+$samples=@()
+foreach ($cycle in 1..2) {{
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $value=$null
+    try {{ $value=Resolve-VendoredLib -LibName {quote(library_name)} }}
+    catch {{ $failures+=$_.Exception.Message }}
+    $clock.Stop()
+    $selected+=$value
+    $samples+=$clock.Elapsed.TotalSeconds
+}}
+@{{selected=$selected;failures=$failures;calls=@($calls.ToArray());probes=@($probes.ToArray());
+    samples_seconds=$samples;unchanged=($env:PATH -ceq $before -and
+        $env:UV_PYTHON -ceq 'unrelated' -and $env:UV_CONFIG_FILE -ceq 'missing-relative.toml' -and
+        $env:UV_NO_CONFIG -ceq 'false' -and $env:UV_NO_MANAGED_PYTHON -ceq '1' -and
+        $env:PYTHON_MANAGER_AUTOMATIC_INSTALL -ceq 'true')}} | ConvertTo-Json -Compress -Depth 5
+""",
+        encoding="utf-8",
+    )
+    result = run(executable, harness, env, encoding="utf-8")
+    assert result.returncode == 0, result.stdout + result.stderr
+    details = json.loads(result.stdout)
+    assert details["unchanged"], details
+    assert details["failures"] == (
+        [f"Source-qualified payload is missing a required vendored dependency: {library_name}"] * 2
+        if scenario == "source-qualified" else []
+    ), details
+    if expected is None:
+        assert details["selected"] == [None, None], details
+    else:
+        assert len(details["selected"]) == 2 and all(
+            isinstance(value, str) and Path(value).samefile(expected)
+            for value in details["selected"]
+        ), details
+    probed = scenario in {"registry-path", "registry-srcroot", "registry-home", "registry-missing", "invalid-registry"}
+    assert details["probes"] == ([{
+        "python": str(prepared_helper[1]), "flags": ["-I", "-S", "-B", "-X", "utf8"],
+        "timeout": 30000, "cleanup": 3000,
+    }] * 2 if probed else []), details
+    selects = probed or scenario == "unprepared"
+    assert details["calls"] == ([
+        "--version",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+    ] * 2 if selects else []), details
+    assert registry.read_bytes() == registry_bytes
+    assert not list((tmp_path / "unprepared-python").iterdir())
+    assert not (tmp_path / "runtime").exists()
+    if scenario == "registry-path":
+        record_testsuite_property("index_windows_registry_performance", json.dumps({
+            "host": host, "layout": layout, "status": "measured", "completed": 2,
+            "samples_seconds": details["samples_seconds"], "network": "disabled",
+            "helper_python": "3.11.18", "uv_calls_per_reader": len(details["calls"]) // 2,
+            "cache": "fresh private UV cache then retained cache; preinstalled interpreter",
+            "unavailable": ["full install latency", "child CPU", "desktop observation"],
+        }))
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell.exe"])

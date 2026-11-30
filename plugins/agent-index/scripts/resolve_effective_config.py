@@ -174,13 +174,7 @@ def _split_mapping(text: str) -> tuple[str, str]:
             if depth < 0:
                 raise ConfigError("unbalanced flow mapping")
         elif character == ":" and depth == 0:
-            key = text[:index].strip()
-            if (
-                not key
-                or not (key[0].isalpha() or key[0] == "_")
-                or not all(char.isalnum() or char in "_-" for char in key)
-            ):
-                raise ConfigError("unsupported mapping key")
+            key = cast(str, _yaml_tokenizer().mapping_key(text[:index], _parse_scalar, ConfigError))
             return key, text[index + 1 :].strip()
     raise ConfigError("expected a mapping entry")
 
@@ -193,7 +187,7 @@ def _parse_scalar(text: str) -> Any:
             raise ConfigError("unterminated quoted scalar")
         if text[0] == '"':
             try:
-                return json.loads(text)
+                return _yaml_tokenizer().double_quoted(text)
             except ValueError as exc:
                 raise ConfigError("invalid quoted scalar") from exc
         return text[1:-1].replace("''", "'")
