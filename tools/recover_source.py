@@ -62,12 +62,16 @@ def read_request(path: Path) -> Document:
     if (
         not isinstance(value, dict)
         or value.get("schema") != REQUEST_SCHEMA or type(value.get("version")) is not int
-        or value["version"] not in (1, 2)
+        or value["version"] not in (1, 2, 3)
     ):
         raise ValueError("Unsupported recovery request")
     fields = {"schema", "version", "operation", "selection", "manager_root", "project"}
     if value["version"] == 2:
         fields.add("repository_root")
+    elif value["version"] == 3:
+        fields.add("target")
+        if value.get("target") != "worktree-manager":
+            raise ValueError("Manager recovery requires target worktree-manager")
     if set(value) != fields or value["operation"] not in ("preview", "install"):
         raise ValueError("Unsupported recovery request")
     modes: tuple[str, ...] = ("main", "commit", "configured-main-pin")
@@ -547,11 +551,6 @@ def apply(
     rows: dict[str, Document], report: Document,
 ) -> int:
     """Compose the native participant, repair, inventory and execution APIs."""
-    from agent_worktrees.update_runtime_source import PreparedRuntimeSource
-    from worktree_manager import update_bootstrap
-    from worktree_manager.runtime_source_repair import qualify_engine, fresh_engine_plan
-    from worktree_manager.runtime_source_update import _targets
-
     report["stage"] = "native-preparation"
     if "COPILOT_EXTENSIONS_CONTEXT" in os.environ:
         raise ValueError("Prepared-source recovery requires the native legacy installation scope")
@@ -561,7 +560,8 @@ def apply(
     manager_root = Path(report["manager_root"])
     os.environ["WORKTREE_MANAGER_ROOT"] = str(manager_root)
     records = {}
-    initial = ["worktree-manager", "agent-worktrees"]
+    manager_only = request.get("target") == "worktree-manager"
+    initial = ["worktree-manager"] if manager_only else ["worktree-manager", "agent-worktrees"]
     new = [
         name for name in initial
         if entry(source / ("worktree-manager" if name == "worktree-manager" else "plugins/" + name))
@@ -574,6 +574,15 @@ def apply(
     for name in initial:
         if name not in new:
             records[name] = prepare_legacy(resolved, workspace, name)
+    if manager_only:
+        report["targets"] = {"worktree-manager": report["manager_flow"]}
+        return apply_manager(records["worktree-manager"], manager_root, report)
+
+    from agent_worktrees.update_runtime_source import PreparedRuntimeSource
+    from worktree_manager import update_bootstrap
+    from worktree_manager.runtime_source_repair import qualify_engine, fresh_engine_plan
+    from worktree_manager.runtime_source_update import _targets
+
     engine_record = records["agent-worktrees"]
     qualify_engine(
         Path(engine_record["payload"]),
@@ -590,9 +599,7 @@ def apply(
     if code:
         return code
     fresh = fresh_engine_plan(REPOSITORY, engine)
-    report["stage"] = "manager-installation"
-    rc = install_manager(records["worktree-manager"], manager_root)
-    report["effects"].append({"stage": report["stage"], "exit_code": rc})
+    rc = apply_manager(records["worktree-manager"], manager_root, report)
     if rc:
         return rc
     if fresh is None:
@@ -639,6 +646,13 @@ def apply(
     report["targets"] = {name: rows[name]["flow"] for name in names}
     report["stage"] = "suite-execution"
     rc = native_suite(request["project"], packet)
+    report["effects"].append({"stage": report["stage"], "exit_code": rc})
+    return rc
+
+
+def apply_manager(record: Document, manager_root: Path, report: Document) -> int:
+    report["stage"] = "manager-installation"
+    rc = install_manager(record, manager_root)
     report["effects"].append({"stage": report["stage"], "exit_code": rc})
     return rc
 
@@ -806,12 +820,16 @@ def recover(request: Document, workspace: Path, report: Document) -> int:
         }
         source = output / "source"
         report["stage"] = "native-handoff-inspection"
-        rows = portfolio(source)
+        manager_only = request.get("target") == "worktree-manager"
+        rows = {} if manager_only else portfolio(source)
         manager_entry = entry(source / "worktree-manager")
         report["manager_flow"] = "prepared-install-source" if manager_entry else "legacy-install-flow"
         report["manager_handoff"] = manager_handoff(source / "worktree-manager")
-        report["available_targets"] = {name: row["flow"] for name, row in rows.items()}
-        report["footprint"] = footprint_preview(request["project"])
+        if manager_only:
+            report["available_targets"] = {"worktree-manager": report["manager_flow"]}
+        else:
+            report["available_targets"] = {name: row["flow"] for name, row in rows.items()}
+            report["footprint"] = footprint_preview(request["project"])
         report["stage"] = "preview"
         if request["operation"] == "preview":
             return 0
@@ -841,6 +859,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Native plan digest requires its participant entry")
         request = read_request(args.request)
         report["operation"] = request["operation"]
+        if "target" in request:
+            report["target"] = request["target"]
         report["stage"] = "toolkit"
         source_modules(REPOSITORY)
         from prepare_runtime_source import _git

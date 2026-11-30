@@ -143,9 +143,15 @@ The downloaded toolkit is retained for install operations too; its checkout is
 reported separately from the target source. This preserves code and evidence
 needed by native custody after an uncertain or interrupted outcome.
 
+## Recover Worktree Manager without updating the suite
+
+Check that discovery lists request version `3` and the `manager-only` capability. Use a schema-1 selection (`main`, `commit`, or `configured-main-pin`), change `version` to `3`, and add `"target": "worktree-manager"`. Use `preview` to inspect the selected Manager installer without inspecting the suite. Use `install` to run that installer with its native readiness checks and wait for its result. Neither operation acquires suite payloads, repairs the engine, or updates other runtimes.
+
+Version 1 still requests the suite. Do not retry a Manager-only request as version 1 if discovery or installation fails.
+
 ## Repository-declaration integration contract
 
-The entry also advertises `request_versions: [1, 2]` and
+The entry advertises `request_versions: [1, 2, 3]` and
 `repository-preview` through `--describe-recovery-source`. After discovering
 those capabilities, callers may use this distinct schema-2 request:
 

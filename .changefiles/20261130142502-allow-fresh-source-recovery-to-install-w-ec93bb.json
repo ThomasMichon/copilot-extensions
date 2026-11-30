@@ -1,0 +1,9 @@
+{
+  "comment": "Allow fresh-source recovery to install Worktree Manager without updating the suite",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    }
+  ]
+}

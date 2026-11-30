@@ -108,6 +108,10 @@ def declared_upstream(upstream: tuple[Path, str, str], tmp_path: Path, monkeypat
 
 @pytest.mark.parametrize("changes", [
     {"version": True}, {"operation": "cleanup"}, {"unexpected": True},
+    {"version": 3}, {"version": 3, "target": "all"}, {"target": "worktree-manager"},
+    {"version": 3, "target": "worktree-manager", "repository_root": None},
+    {"version": 3, "target": "worktree-manager",
+     "selection": {"mode": "repository", "commit": None, "checkout": None}},
     {"manager_root": "relative"}, {"project": False},
     {"selection": {"mode": "main", "commit": "a" * 40, "checkout": None}},
     {"selection": {"mode": "commit", "commit": "abc", "checkout": None}},
@@ -138,7 +142,8 @@ def test_fresh_toolkit_refuses_preloaded_installed_installer(tmp_path: Path, mon
 
 
 @pytest.mark.parametrize("mode", ["main", "commit", "configured-main-pin"])
-def test_real_selection_preview_never_calls_installed_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: tuple[Path, str, str], mode: str) -> None:
+@pytest.mark.parametrize("manager_only", [False, True])
+def test_real_selection_preview_never_calls_installed_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: tuple[Path, str, str], mode: str, manager_only: bool) -> None:
     from worktree_manager import engine_client, runtime_source_config
 
     root, older, current = upstream
@@ -161,15 +166,25 @@ def test_real_selection_preview_never_calls_installed_dispatch(tmp_path: Path, m
             "mode": mode, "commit": older if mode == "commit" else None, "checkout": str(local),
         },
     )
+    if manager_only:
+        value.update(version=3, target="worktree-manager")
+        for name in ("footprint_preview", "portfolio"):
+            monkeypatch.setattr(recovery, name, lambda *_: pytest.fail("unexpected suite inspection"))
+        path = tmp_path / "request.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        value = recovery.read_request(path)
     report: dict[str, Any] = {}
     assert recovery.recover(value, tmp_path / "work", report) == 0
     assert report["selection"]["source_commit"] == (current if mode == "main" else older)
     assert report["selection"]["source_tree"] == git(
         root, "rev-parse", (current if mode == "main" else older) + "^{tree}",
     )
-    assert report["available_targets"]["future-app"] == (
-        "prepared-install-source" if mode == "main" else "legacy-install-flow"
-    )
+    if manager_only:
+        assert report["available_targets"] == {"worktree-manager": "legacy-install-flow"}
+    else:
+        assert report["available_targets"]["future-app"] == (
+            "prepared-install-source" if mode == "main" else "legacy-install-flow"
+        )
     assert git(local, "status", "--porcelain") == local_before
     assert (local / ".git/config").read_bytes() == config_before
     assert git(local, "rev-parse", "HEAD") == current
@@ -732,7 +747,8 @@ def test_bootstrap_discovery_is_pure_even_with_broken_transport(tmp_path: Path) 
     capability = json.loads(result.stdout)
     assert capability["schema"] == "copilot-extensions.recovery-source-capability"
     assert "prepared-install-source" in capability["capabilities"]
-    assert capability["request_versions"] == [1, 2]
+    assert capability["request_versions"] == [1, 2, 3]
+    assert "manager-only" in capability["capabilities"]
     assert "repository-preview" in capability["capabilities"]
     assert not (tmp_path / "untouched").exists()
     assert (REPOSITORY / "worktree-manager/bootstrap.ps1").read_text(
@@ -957,6 +973,31 @@ def test_native_stages_preserve_exits_and_never_report_manager_as_suite(
          "engine": "engine-repair", "suite": "suite-execution"}[stage]
         for stage in calls
     ]
+
+
+@pytest.mark.parametrize("prepared,exit_code", [(False, 0), (True, 27)])
+def test_manager_only_installs_selected_record_without_engine_or_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prepared: bool, exit_code: int,
+) -> None:
+    selected, root = object(), tmp_path / "manager"
+    record = {"payload": str(tmp_path / "selected-manager")}
+    flow = "prepared-install-source" if prepared else "legacy-install-flow"
+    calls: list[Any] = []
+    monkeypatch.setattr(recovery.shutil, "which", lambda *_: "uv")
+    monkeypatch.setattr(recovery, "entry", lambda path: {"prepared": True} if prepared else None)
+    monkeypatch.setattr(recovery, "prepare_new", lambda source, work, names, uv, repository:
+                        _record_result(calls, (source, names), {"worktree-manager": record}))
+    monkeypatch.setattr(recovery, "prepare_legacy", lambda source, work, name:
+                        _record_result(calls, (source, name), record))
+    monkeypatch.setattr(recovery, "install_manager", lambda rec, path: _record_result(calls, (rec, path), exit_code))
+    monkeypatch.setattr(recovery, "native_engine", lambda *_: pytest.fail("unexpected engine invocation"))
+    report = {"manager_root": str(root), "effects": [], "repository": recovery.UPSTREAM, "manager_flow": flow}
+    code = recovery.apply(request(operation="install", version=3, target="worktree-manager"),
+                          selected, tmp_path, tmp_path, {}, report)
+    assert code == exit_code
+    assert calls == [(selected, ["worktree-manager"] if prepared else "worktree-manager"), (record, root)]
+    assert report["effects"] == [{"stage": "manager-installation", "exit_code": exit_code}]
+    assert report["targets"] == {"worktree-manager": flow}
 
 
 @pytest.mark.parametrize("native_source", [{"source_install": True}], indirect=True)
