@@ -70,11 +70,11 @@ class UpdateRun:
             print(message)
 
     def record_self_update(self, action: str, cutover_failed: bool, detail: str | None) -> None:
-        """A failed cutover fails the run; a skipped/failed self-update is advisory."""
+        """A failed update or cutover is required; a skipped update is advisory."""
         state = (
-            "failed" if cutover_failed else "done" if action == "updated"
+            "failed" if cutover_failed or action == "error" else "done" if action == "updated"
             else "current" if action == "already-current"
-            else "warning" if action == "error" else "skipped"
+            else "skipped"
         )
         if self._self_update_human is not None:
             self._self_update_human.complete(state, detail or "")
@@ -83,13 +83,15 @@ class UpdateRun:
         required, error = True, None
         if cutover_failed:
             outcome, error = _ut.COMMAND_FAILED, {"code": "cutover_failed", "message": detail or ""}
+        elif action == "error":
+            outcome, error = _ut.COMMAND_FAILED, {"code": "self_update_failed", "message": detail or ""}
         elif action == "auth_required":
             outcome, error = _ut.AUTH_REQUIRED, {"code": "auth_required", "message": detail or ""}
         elif action in ("updated", "already-current"):
             outcome = _ut.VERIFIED_CURRENT
         else:
             required = False
-            outcome = _ut.COMMAND_FAILED if action == "error" else _ut.SKIPPED
+            outcome = _ut.SKIPPED
         self._run.target("manager_self_update", "manager", outcome, required=required,
                          changed=action == "updated", detail=detail, error=error)
 

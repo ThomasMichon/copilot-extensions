@@ -161,4 +161,4 @@ def run_update_steps(
         return 1
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4
-    return (1 if cutover_failed else 0) if rc == 0 else rc
+    return rc or int(cutover_failed or su.action == "error")
