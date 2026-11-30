@@ -280,6 +280,15 @@ class VectorTable:
         """Remove vectors for specific chunk IDs."""
         if not chunk_ids:
             return
+        if self._table is None:
+            page_token = None
+            while True:
+                listing = self._db.list_tables(page_token=page_token)
+                if self._table_name in listing.tables:
+                    break
+                page_token = listing.page_token
+                if not page_token:
+                    return
         table = self._get_or_create_table()
         id_list = ", ".join(f"'{cid}'" for cid in chunk_ids)
         predicate = f"chunk_id IN ({id_list})"
