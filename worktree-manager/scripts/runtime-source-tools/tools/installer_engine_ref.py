@@ -94,7 +94,10 @@ NATIVE_SUPPORT_FILES = {
         "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
         "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
     ),
-    "plugins/agent-ssh": ("native_capture.sh", "installer_pip_index.py"),
+    "plugins/agent-ssh": (
+        "native_capture.sh", "installer_pip_index.py",
+        "resolve_effective_config.py", "config_schema.py", "config_yaml.py",
+    ),
     "plugins/agent-logger": (
         "bootstrap-uv.sh", "native_owned.sh", "native_capture.sh",
         "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
@@ -126,6 +129,8 @@ def native_source(canonical_dir: Path, name: str) -> Path:
     """Resolve native support from its existing canonical implementation owner."""
     if name in {"native_owned.sh", "native_capture.sh"}:
         return canonical_dir.parent / "agent-procutil/src/agent_procutil" / name
+    if name in {"resolve_effective_config.py", "config_schema.py", "config_yaml.py"}:
+        return canonical_dir.parent.parent / "plugins/agent-index/scripts" / name
     return canonical_dir / name
 
 

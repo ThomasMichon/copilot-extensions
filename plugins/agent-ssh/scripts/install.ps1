@@ -422,31 +422,50 @@ function Resolve-VendoredLib {
         return (Resolve-Path $candidate).Path
     }
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
     $gitRepos = Join-Path $env:USERPROFILE '.git-repos'
     if (Test-Path $gitRepos) {
+        $registryCallerPath = $env:PATH
         try {
-            $result = & python3 -c @"
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+            $readerDir = $PSScriptRoot
+            if (-not [IO.File]::Exists((Join-Path $readerDir 'resolve_effective_config.py'))) {
+                $readerDir = Join-Path $PSScriptRoot '../../agent-index/scripts'
+            }
+            foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+                if (-not [IO.File]::Exists((Join-Path $readerDir $name))) {
+                    throw 'Optional registry reader support is unavailable.'
+                }
+            }
+            $python = Get-BootstrapPython
+            if (-not $python) { throw 'Prepared registry interpreter is unavailable.' }
+            . (Join-Path (Get-SshInstallerSupport) 'bootstrap-uv.ps1')
+            $probe = @'
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
 repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
 if repo:
     p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$LibName')
+    lib = os.path.join(p, 'libs', sys.argv[3])
     if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-"@ 2>$null
+'@
+            $nativeError = ''
+            $result = Invoke-Hidden -FilePath $python -ArgList @(
+                '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $readerDir, $gitRepos, $LibName
+            ) -Environment (Get-UvBootstrapEnvironment) -InputText '' -ErrorOutput ([ref]$nativeError) `
+                -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000 `
+                -CaptureEncoding ([Text.UTF8Encoding]::new($false))
             if ($LASTEXITCODE -eq 0 -and $result) {
                 return $result.Trim()
             }
-        } catch { }
+        } catch { } finally { $env:PATH = $registryCallerPath }
     }
 
     # 4. Common checkout path (repo exists but registry absent/stale)
@@ -856,7 +875,7 @@ function Materialize-SnapshotLibs {
     param([Parameter(Mandatory)][string]$SnapshotDir)
     $libsDir = Join-Path $SnapshotDir 'libs'
     if (-not (Test-Path $libsDir)) { New-Item -ItemType Directory -Path $libsDir -Force | Out-Null }
-    foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease')) {
+    foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers')) {
         $source = Resolve-VendoredLib -LibName $lib
         if (-not $source) { throw "Cannot locate required snapshot library: $lib" }
         $destination = Join-Path $libsDir $lib
@@ -876,7 +895,7 @@ function Materialize-SnapshotLibs {
         $text = [regex]::Replace($text, '(?ms)(^\[tool\.uv\.sources\][ \t]*\r?\n)(.*?)(?=^\[|\z)', {
             param($table)
             $body = $table.Groups[2].Value
-            foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease')) {
+            foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers')) {
                 $pattern = '(?m)^(?![ \t]*#)([^\r\n]*?)path\s*=\s*"\.\./\.\./libs/' + [regex]::Escape($lib) + '"([^\r\n]*)(\r?)$'
                 $body = [regex]::Replace($body, $pattern, {
                     param($entry)
@@ -908,6 +927,7 @@ function Materialize-SnapshotInstallerEngine {
     $support = Get-SshInstallerSupport
     foreach ($name in @(
         'installer_pip_index.py', 'installer_dependency_policy.py', 'installer_dependency_config.py',
+        'resolve_effective_config.py', 'config_schema.py', 'config_yaml.py',
         'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
         'native_owned.sh', 'native_capture.sh', 'bootstrap-capture.ps1', 'bootstrap-capture.exe'
     )) {
@@ -915,6 +935,8 @@ function Materialize-SnapshotInstallerEngine {
         if (-not [IO.File]::Exists($source)) {
             $source = if ($name -in @('native_owned.sh', 'native_capture.sh')) {
                 Join-Path $PSScriptRoot "../../../libs/agent-procutil/src/agent_procutil/$name"
+            } elseif ($name -in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+                Join-Path $PSScriptRoot "../../agent-index/scripts/$name"
             } else { Join-Path $support $name }
         }
         if (-not [IO.File]::Exists($source) -and $name -like 'bootstrap-capture.*') {

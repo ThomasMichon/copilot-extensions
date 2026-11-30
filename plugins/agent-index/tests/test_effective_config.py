@@ -645,7 +645,6 @@ def test_external_state_root_suppresses_console_for_resolved_command(
         module, "_worktrees_command", lambda: r"C:\bin\agent-worktrees.CMD"
     )
     module._probe_support()  # Resolve native files before emulating the Windows launch branch.
-    monkeypatch.setattr(module.os, "name", "nt")
     captured: dict[str, dict[str, object] | list[str]] = {}
 
     def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -653,7 +652,11 @@ def test_external_state_root_suppresses_console_for_resolved_command(
         return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
-    state, path = module._external_state_root(tmp_path)
+    with monkeypatch.context() as native:
+        native.setattr(module.os, "name", "nt")
+        # Keep filesystem paths native while emulating the Windows launch branch.
+        native.setattr(module, "Path", type(tmp_path))
+        state, path = module._external_state_root(tmp_path)
 
     assert state == "invalid"  # {} has neither stateless nor requires_external key
     assert path is None

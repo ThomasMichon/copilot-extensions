@@ -56,7 +56,7 @@
     {
       "name": "agent-ssh",
       "description": "SSH connectivity layer for the agent fabric: emit and verify machine-name SSH profiles from a normalized registry, and define the public transport-provider contract for pluggable direct or tunnel transports.",
-      "version": "0.1.412-dev1",
+      "version": "0.1.413-dev1",
       "source": "plugins/agent-ssh"
     },
     {
@@ -123,7 +123,7 @@
     {
       "name": "agent-index",
       "description": "Portable indexing and semantic-search engine for a harness repo and its immediate ecosystem, with good-citizen ingestion.",
-      "version": "0.10.458-dev1",
+      "version": "0.10.459-dev1",
       "source": "plugins/agent-index"
     },
     {
