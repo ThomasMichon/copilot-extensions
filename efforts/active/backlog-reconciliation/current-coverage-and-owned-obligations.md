@@ -7,20 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [idle-submission and specific-gap comparison](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
-accounts for the preceding eighty-six pending identities. Nine later messages
-and six historical discussion revisions distinguish the actual at-least-once
-idle-consumer requirement, separate producer/source/consumer work and owner-only
-routing. Forty-five pairs become current-retained while forty-one particular
-research gaps remain; #12942's actual six discussion snapshots resolve its
-historical correspondence, not its unfinished routing/qualification.
-The #11118 three-case merged patch is finite source credit, not a current
-whole-installer or installed result. The preceding comparison and receipt stay
-in the [journal](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md).
-At retained 572 actual identities there are 41 pending, 472 current-retained,
-36 retained-prior, eleven retained-new, six spent-open, five excluded and one
-coordination record. No new census, original credit, issue effect, final unit,
-native execution or source/copy/resource waiver occurs.
+The [three-arrival comparison](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md)
+has a complete paired 575-open observation: three arrivals, no departures and
+no reduction credit. All three complete originals are qualified and read.
+#15122/#15124 retain separate useful bootstrap/native-qualification outcomes;
+#15112's exact independently unresolved TTY case has a complete additive
+receiving proposal in OPEN #11966, not accepted transfer or a technical fix.
+All incumbent cases, selector/cooldown and source-specific receiving/
+disposition/routing gates remain. At actual 575 identities there are 41 pending,
+472 current-retained, 36 retained-prior, fourteen retained-new, six spent-open,
+five excluded and one coordination record. The
+[preceding specific-gap comparison](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
+remains historical evidence; no original hold, final unit, native operation
+or custody transfer is renewed.
 
 The [native, owner and consumer comparison](journal/2026/11.29-native-owner-and-consumer-retentions.md)
 reuses thirty-four already complete contract studies after current metadata

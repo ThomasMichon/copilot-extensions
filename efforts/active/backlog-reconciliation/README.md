@@ -522,18 +522,17 @@ the non-public approval conversation.
 
 ## Plan
 
-The [idle-submission and specific-gap comparison](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
-accounts for the preceding eighty-six pending identities. Nine later messages
-and six historical discussion revisions retain the actual at-least-once
-consumer requirement, separate producer/consumer claims, finite source/release
-credit and owner-only routing work. Forty-five studies become current-retained;
-forty-one actual source/copy/provenance/history/partial-discussion gaps remain.
-The #11118 merged StrictMode patch receives finite credit, not unproved current
-whole-installer completion. At retained 572 actual identities there are
-41 pending and 472 current-retained. No issue, final-unit, original-credit,
-native, source/copy or resource effect follows. The preceding
-[forty-four-identity comparison](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md)
-and its factual publication remain in the journal.
+The [three-arrival comparison](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md)
+records a complete paired 575-open observation with three arrivals and no
+departures. Qualified whole #15122/#15124 remain distinct useful native/
+bootstrap requests. One complete #15112 installed-TTY case is proposed for
+additive receiving in OPEN #11966, preserving its unknown primary cause,
+original source/run and all incumbent acceptance/custody/routing gates.
+No issue effect or reduction is claimed before separate actual receiving and
+disposition audits. At the actual 575 identities there are 41 pending,
+472 current-retained and fourteen retained-new studies. The
+[preceding complete pending-gap comparison](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
+and every source/copy/native/resource boundary remain in the journal.
 
 The [native, owner and consumer comparison](journal/2026/11.29-native-owner-and-consumer-retentions.md)
 reuses thirty-four complete studies after current metadata qualification.
