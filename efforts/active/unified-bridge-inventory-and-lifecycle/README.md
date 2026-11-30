@@ -29,6 +29,28 @@ sessions and explicit unreachable-source coverage. Exercise the real consumer
 path; schemas, service health and Host counts alone do not prove this outcome.
 A completed stop/send child pull request does not complete this root.
 
+**Latest operator consolidation amendment, verbatim:**
+
+> I want "live-sessions" deprecated, in favor of a bridge simply having an "active" status, that can be filtered `agent-bridge list --active --fleet --json`
+
+> It's a bug if agent-bridge lists a session is active simply because an extension process got left dangling
+
+This is part of the same inventory and lifecycle root, not a competing effort.
+An active bridge must correspond to the Copilot process currently serving that
+native conversation. A surviving extension process alone does not establish
+activity. Keep hosting mode, durable identity and lifecycle evidence distinct.
+The common list must support active filtering and declared-fleet discovery;
+unknown and unreachable sources cannot become false empty results. Preserve
+configured exclusions and use each venue's owning provider, including CDEs,
+rather than assuming every declared venue is a plain SSH alias.
+
+The precise inactive-reason schema and compatibility representation are
+implementation proposals to reconcile with the existing contract, not additional
+operator wording. Deprecate the legacy listing through a supported transition
+that preserves compatible callers. The already released hosting correction's
+owner-coordinated adoption remains separate and can continue under its existing
+authority while this consolidation clears normal source review and CI.
+
 **Latest delivery priority, operator wording:**
 
 > Makesuretheagentfixingbridgeisabletogetitsworkthroughanddeployed.
@@ -71,7 +93,11 @@ expansion. This is source sequencing, not proof of installed reader adoption
 or authority for installation, service changes or queue replay.
 
 - **Kind:** completion
-- **Now:** the passive potential-placement API, client and command merge in
+- **Now:** review the active-fleet consolidation amendment above, then implement
+  and qualify its shared listing and truthful native activity. The released
+  hosting correction's retained-owner adoption and dedicated consumer return
+  continue independently under their existing limits. The passive
+  potential-placement API, client and command merge in
   #15060 as `1aec8de5cb0c` after current-head approval, resolved threads,
   required source CI and both native OS jobs. All 23 authored blobs match
   the confirmed merge. Normal Main promotion `46332762222` succeeds and
@@ -109,8 +135,16 @@ or authority for installation, service changes or queue replay.
   ten-second registration. No first turn is confirmed. Deadline cleanup ends
   the new native and finalizes its workspace, with physical storage retained
   under its producer-disposition guard. Its original journal is not replayed.
-  The resulting retained-ACP hosting counterexample now has a focused source
-  correction and current-inbox compatibility controls under qualification; see the
+  The resulting retained-ACP hosting correction merges in #15135 as
+  `0a7fd2b0dfb2` after current-head approval, resolved feedback, all required CI
+  and both native OS jobs. All 11,494 admitted units and strict whole-file
+  checks for the four changed Python files pass. All ten authored blobs and
+  both commit trailers match the merge. Normal promotion `46531083518` succeeds
+  and Main #15151 merges as `1e2df1df5678`, Bridge `0.9.602-dev1`, pinning
+  Dev `a32cf8d20f95`. All six released authored content paths match. The
+  admitted template, all 11,494 nodes and 601 coverage targets in order,
+  source bindings, 300-second budget and disabled production writer remain
+  intact. Retained-owner adoption and the real ACP consumer remain next; see the
   [ACP hosting record](journal/2026/11.30-acp-hosting-and-admission.md).
   A separate native consumer also reports `Bootstrap host retirement is unconfirmed`
   at runtime admission. Preserve that blocker and its original Host through the
@@ -498,6 +532,10 @@ The [public-safe inception](inception-transcript.md) retains the original
 request, the explicit new/resume correction and the instruction to reconcile
 the driving worktree's charter. Its one example project name is generalized.
 The current contract is the approved proposal with that correction applied.
+The later consolidation amendment and its active-process correctness rule are
+preserved verbatim in Goal. They extend this same root to the common
+`list --active --fleet --json` surface and deprecation of the separate listing;
+they do not authorize a new competing implementation or unrelated runtime repair.
 
 ## Scope Approvals
 
@@ -517,8 +555,11 @@ The later ordered assignment permits a bounded real sender/target reproduction
 of queued delivery. It does not authorize replay of previously uncertain
 messages, receiver enrollment, conversation replacement or deployment.
 Copilot Driver core code remains with its existing owner and must not be edited
-by this effort. Keep test packets bounded on a busy host. The fleet scope uses
-the configured five-host selection, not committed personal machine names.
+by this effort. Keep test packets bounded on a busy host. The initial fleet
+scope used a configured five-host selection, not committed personal machine
+names. The later consolidation amendment uses the declared fleet and its venue
+owners while preserving configured exclusions, current custody and independent
+rollout authority.
 
 For the initial inventory slice only, the operator approved one local
 backup-preserving history normalization before publication: soft-reset to the
@@ -798,6 +839,17 @@ source repair, unknown-message replay or cleanup of another owner's resources.
 Source implementation and contained consumer qualification landed in #14034.
 Installed fleet adoption is not claimed.
 
+- [ ] Consolidate ordinary discovery on `list --active --fleet --json`, with one
+  conversation representation across CLI, ACP and venue-backed hosts; deprecate
+  `live-sessions` through a documented, compatible alias transition.
+- [ ] Derive active status from the Copilot process currently serving the exact
+  native conversation. Refuse activity credit from an orphaned extension,
+  replaced session or stale managed frontend, and retain unknown evidence.
+- [ ] Expand declared-fleet listing through the existing venue/provider owners,
+  including CDEs, with independent freshness, explicit unavailable coverage and
+  configured exclusions; do not treat unreachable hosts as zero conversations.
+- [ ] Reconcile status and inactive reasons with the existing lifecycle and JSON
+  contracts, then prove current and prior consumers before migrating the default.
 - [x] Implement the canonical bridge projection over existing owner records:
   one current or last-assigned conversation per worktree, including dormant
   session-backed worktrees and live anchors, without requiring registration.
@@ -847,6 +899,11 @@ Installed fleet adoption is not claimed.
   The separately captured HTTP event-loop stall has a reviewed correction in
   #15092, verified in normal Main #15098. Owner-led adoption and real consumer
   revalidation remain required.
+  The retained-native hosting correction and independent current-inbox controls
+  merge in #15135 with exact-source review, CI and both native jobs passing.
+  All six released content paths and the complete admission match normal
+  Main #15151, Bridge `0.9.602-dev1`. Retained-owner adoption, actual ACP contact
+  and full fleet acceptance remain separate.
 - [x] Qualify the common exact identity selector and read-only `show` consumer
   over the negotiated provider contract before migrating effectful operations.
 - [x] Qualify opt-in exact local read/wait observations over the existing bounded
@@ -1033,6 +1090,15 @@ Installed fleet adoption is not claimed.
 
 ## Validation Plan
 
+- [ ] Realistic source/process fixtures show no active phantom after a Copilot
+  process changes native sessions while its extension survives. Stopped, failed,
+  replaced and exited conversations retain truthful non-active or unknown evidence.
+- [ ] The actual `list --active --fleet --json` parser/process/API flow joins CLI,
+  ACP and venue-backed conversations without duplicates, preserves configured
+  exclusions and reports CDE/provider failures and null/malformed source rows
+  explicitly rather than claiming empty complete coverage.
+- [ ] The deprecated `live-sessions` alias and existing list/inspection consumers
+  retain their documented compatibility during the reviewed transition.
 - [x] A real sender and target prove queue admission, target idle observation,
   exact submission and eventual model-facing consumption without fresh-key replay.
   The [bounded local consumer](journal/2026/11.29-passive-scoped-inventory.md#bounded-local-idle-delivery-consumer)

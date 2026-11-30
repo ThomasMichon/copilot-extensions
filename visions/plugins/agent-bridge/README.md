@@ -6,7 +6,7 @@
   machines, and venue providers.
 - **Scope:** leaf (a per-plugin vision under the [agent-fabric](../../agent-fabric/README.md) branch)
 - **Status:** Draft
-- **Last revised:** 2026-11-25
+- **Last revised:** 2026-11-30
 - **Reality docs:** [`plugins/agent-bridge/README.md`](../../../plugins/agent-bridge/README.md) ·
   [`plugins/agent-bridge/docs/architecture.md`](../../../plugins/agent-bridge/docs/architecture.md)
 
@@ -115,6 +115,14 @@ vocabulary. Hosting kind, transport, namespace and location are independent
 attributes; callers do not choose separate managed-session and live-session
 catalogs to find the same conversation. Existing owner records supply this
 composed view rather than a competing registry.
+
+A bridge has one public activity classification across CLI, ACP and venue-backed
+hosting. Active means that a Copilot process currently serves the selected native
+conversation, not merely that a connector or extension process remains alive.
+A process that now serves another session cannot keep its previous session
+active. Dormant, stopped, failed or replaced conversations remain discoverable
+with their lifecycle and reason; unavailable evidence remains explicitly unknown.
+Registration, activity and safe-contact capability are independent facts.
 
 ### compatibility-first ordinary messaging
 
@@ -730,6 +738,19 @@ controller legible, with title, disposition and activity when already available.
 Lifecycle, observed process liveness and control availability remain distinct.
 A known running conversation with failed registration remains visible as
 unavailable for control rather than disappearing or being advertised usable.
+
+`agent-bridge list --active --fleet --json` is the common way to discover active
+conversations across the declared fleet. Active filtering applies to the same
+row model as ordinary listing, not a second live-session catalog. The
+`live-sessions` listing is deprecated through a supported alias transition;
+callers do not need to know a conversation's hosting mode to choose an inventory.
+
+Fleet discovery composes declared machine and venue owners, including CDEs,
+instead of assuming every venue is a plain SSH alias. Each source retains its
+own observation time, freshness, completeness and failure. Unreachable or unknown
+hosts never imply zero conversations; malformed source rows never prove absence.
+Configured exclusions remain visible without probing the excluded resources.
+Listing does not create, resume or repair a conversation or its provider.
 
 ### potential-target-discovery
 
