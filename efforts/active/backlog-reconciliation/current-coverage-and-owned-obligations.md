@@ -7,6 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [hosted-query and assignment-refinement comparison](journal/2026/11.29-hosted-query-inflow-and-assignment-refinement.md)
+adds qualified new #15091, reads the three actual later #9709/#9807 discussion
+gaps and reuses sixteen unchanged studies. Matching-pool assignment and
+running capacity are distinct in the current proposed design; typing
+milestones retain full-project/portfolio gaps. #9535/#9579 remain pending
+under their particular actual source conditions, not fresh metadata admission.
+The complete paired 572-identity observation has one arrival and no departure,
+with 270 original and 302 inflow identities. The updated partition is
+172 pending, 341 current-retained, 36 retained-prior, eleven retained-new,
+six spent-open, five excluded and one coordination record.
+One new whole original and three later discussions are credited; no issue
+reduction, final unit, native execution or source/copy/resource waiver occurs.
+
 The [bounded-source and retained-consumer comparison](journal/2026/11.29-bounded-source-milestone-and-retained-consumers.md)
 credits #8370's reported first #8826 source milestone after independent
 merge/head metadata confirmation, not whole producer/consumer or installed

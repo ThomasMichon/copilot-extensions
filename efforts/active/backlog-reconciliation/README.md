@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [hosted-query and assignment-refinement comparison](journal/2026/11.29-hosted-query-inflow-and-assignment-refinement.md)
+qualifies and reads new #15091, plus three specifically unstudied #9709/#9807
+refinements. Assignment admission no longer consumes running capacity in the
+current proposed design; annotation/manifest milestones are not whole strict
+admission. Sixteen unchanged studies are reused and #9535/#9579 source gaps
+remain pending. A new complete paired 572-issue observation has one arrival
+and no departure: after eighteen retained updates there are 172 pending,
+341 current-retained and eleven retained-new. No issue reduction, final unit,
+native, source/copy or resource effect follows.
+
 The [bounded-source and retained-consumer comparison](journal/2026/11.29-bounded-source-milestone-and-retained-consumers.md)
 reads #8370's later source-milestone message and independently confirms
 #8826's reported merge/head. It retains broader producer/consumer, recovery,
