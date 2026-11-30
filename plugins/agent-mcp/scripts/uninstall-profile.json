@@ -158,8 +158,8 @@
     }
   },
   "producers": {
-    "scripts": "d0bb7e02780f8ed9448f7aeac4f0d4d7a3a4bb6772372458c45c0cf80aaf1f27",
-    "src": "6601fc27c8bde129375257d8f97c7dea4d4637d81549b3217864d43d66ebab28"
+    "scripts": "ba27458b69257bd70e506bc65d19a434aa24c67a6fba1f52e30f8fe587dd0805",
+    "src": "685f65ccf267e8625447a06a2b1969bb3742cb4e62aa4eb1507c9f044deff1db"
   },
   "change": null
 }

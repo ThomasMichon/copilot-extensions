@@ -228,6 +228,43 @@ def test_base_resolvers_block_tool_roster_but_not_optional_copy_failure(
         assert plan["action"] == "exec"
 
 
+@pytest.mark.parametrize("tty", [True, False])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_interactive_base_resolve_emits_anchor_plan_not_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tty: bool, dry_run: bool,
+) -> None:
+    """launch-session.sh's anchor leg calls ``resolve --base`` without --json
+    while capturing stdout; it must get the anchor plan, never the Picker."""
+    from agent_worktrees import resolve_launch_cli as rlc
+
+    config = _create_config(tmp_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    _tool_preparation_result(monkeypatch, blocked=False)
+    monkeypatch.setattr(git_ops, "get_dirty_files", lambda *a: [])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty, raising=False)
+    plans: list[dict[str, Any]] = []
+    monkeypatch.setattr(m, "_emit_plan", plans.append)
+    monkeypatch.setattr(rlc, "_emit_plan", plans.append)
+
+    def picker(*_a: Any, **_k: Any) -> int:
+        raise AssertionError("interactive --base must not open the Picker")
+
+    monkeypatch.setattr(m, "_run_new_picker", picker)
+    monkeypatch.setattr(m, "run_legacy_picker", picker, raising=False)
+    monkeypatch.setattr(resolve_cli, "run_legacy_picker", picker)
+    args = _args(json=False, base=True, worktree_id=None, dry_run=dry_run,
+                 profile=None, defer_projections=False)
+
+    assert resolve_cli.cmd_resolve(args) == 0
+    if dry_run:
+        assert plans[-1] == {"action": "none", "exit_code": 0}
+    else:
+        assert plans[-1]["action"] == "exec"
+        assert plans[-1]["work_dir"] == config.default_repo.anchor
+        assert plans[-1]["worktree_id"] is None
+        assert plans[-1]["no_mux"] is True
+
+
 @pytest.mark.parametrize("surface", ["json", "interactive"])
 @pytest.mark.parametrize("defer", [False, True])
 @pytest.mark.parametrize("blocked", [False, True])
