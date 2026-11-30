@@ -1648,7 +1648,28 @@ longer invokes them.
 The native maintenance sinks share one physical-line envelope with the
 Python updater: `[HH:mm:ss.fffZ] scope state message [elapsed Ns]` or a
 completed action's `[duration Ns]`. Canonical nested envelopes are retained,
-not wrapped in another timestamp. The Bash renderer reads a private temporary
+not wrapped in another timestamp.
+
+For admitted PowerShell launches, the selected engine's optional
+`command_trace_support` plan field locates the native evidence provider.
+The launcher buffers fixed start/resolution observations in memory before
+admission, then retains them with their original times, the existing launch
+ID and available attempt/resolution/worktree metadata. Setup submission
+start/results have separate diagnostic child scopes. Persistence runs outside
+streaming callbacks, in-process, through the existing private command-evidence
+store; contention does not wait. Missing/older providers or storage failures
+report unavailable coverage in the setup log, not protocol stdout or optional
+stderr. No raw setup log, label, arguments, prompt or exception is copied.
+This covers admitted resolution/setup observations and direct-launch return or
+observed trap failure, not every mux exit, early admission refusal, pre-runtime
+failure or recovery fast path. Missing terminal records remain unknown; setup
+completion is not backend acceptance. Use the existing command-evidence
+`traces --launch-id` inspection from another session for retained records.
+The recovery fast path does not run the planner and explicitly logs unavailable
+selected-provider coverage. No extra interpreter probe or process is added to
+that path.
+
+The Bash renderer reads a private temporary
 spool using shell-built-in record writes; it has no update, service or process
 retirement authority. Normal completion drains and waits for it, then removes
 the spool before Copilot starts. Startup and shutdown waits are bounded;

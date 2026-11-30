@@ -168,7 +168,7 @@ def _emit_parent_context_hint(
 
 
 def _emit_plan(plan: dict[str, object]) -> None:
-    _core_helper("_emit_plan", _emit_plan)(plan)
+    _core_helper("_emit_plan", _emit_plan)(output.with_launch_trace_support(plan))
 
 
 def _launch_preflight_error(preflight: LaunchPreflight, *, json_output: bool = False) -> int:

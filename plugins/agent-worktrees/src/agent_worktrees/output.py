@@ -110,13 +110,29 @@ def json_output_text(data: dict[str, Any]) -> str:
     return json.dumps(envelope, indent=2) + "\n"
 
 
+def with_launch_trace_support(data: dict[str, Any]) -> dict[str, Any]:
+    """Attach optional native support from the already selected interpreter."""
+    nested = data.get("launch")
+    launch = nested if isinstance(nested, dict) else data
+    if launch.get("action") not in {"exec", "refresh"}:
+        return data
+    try:
+        from process_telemetry.command_errors_assets import native_powershell_support
+
+        support = native_powershell_support()
+    except Exception:
+        support = {"version": 1, "available": False}
+    decorated = {**launch, "command_trace_support": support}
+    return {**data, "launch": decorated} if isinstance(nested, dict) else decorated
+
+
 def _json_output(data: dict[str, Any]) -> None:
     """Write a versioned JSON envelope to the real stdout.
 
     Always writes to ``sys.__stdout__`` so it works inside
     :func:`stdout_to_stderr` blocks.
     """
-    write_real_stdout(json_output_text(data))
+    write_real_stdout(json_output_text(with_launch_trace_support(data)))
 
 
 def _json_error(message: str, exit_code: int = 1) -> int:

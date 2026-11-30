@@ -191,6 +191,14 @@ landed in #15079. Implementation of that expanded contract remains open.
 Explicit retained trace scopes and bounded SDK/archive discovery landed in
 #15085. That provider support is not automatic command-entry or launch/setup
 adoption, and its containing release and installed proof remain separate.
+The existing shell setup formatter adopted retained fixed scopes in #15102,
+with nonblocking custody and log-owned optional degradation. That is the
+formatter's setup phase, not full launch/resume, PowerShell native coverage or
+installed proof. Its containing release remains a separate gate.
+The next source slice adds admitted PowerShell launch/setup observations
+through the existing native writer, with selected-runtime support metadata.
+Its native producer and mixed-version unit controls pass; review, merge,
+containing release, full launch/resume coverage and installed proof remain open.
 POSIX automatic activation is
 an explicitly open slice: its native fork/signal/cancellation prototype remains
 owned by this effort, not abandoned or treated as deployed. The standalone Node error-path
