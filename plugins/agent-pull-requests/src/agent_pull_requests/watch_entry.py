@@ -17,6 +17,7 @@ from agent_procutil import spawn_daemon
 from work_coalescing_singleton.client import DaemonUnavailable, request
 from zdd.cutover import CutoverResult
 from zdd.cutover_lock import CutoverLock
+from zdd.process_exit import observe_original_exit
 
 from .watch_control import WatchControlClient, WatchControlOwner, WatchControlServer
 from .watch_custody import endpoint_tuple
@@ -74,6 +75,10 @@ def dial(invocation: WatchInvocation | StandaloneInvocation) -> tuple[str, int, 
 
         require_rollback_selection(installation, document)
     client = _client(invocation, document, role)
+    if isinstance(installation, StandaloneInstallation) and observe_original_exit(
+        client.instance.pid, client.instance.start_time,
+    ):
+        return None
     health = client.health()
     if not all(health.get(key) is True for key in (
         "writerHeld", "readReady", "effectsEnabled",
@@ -152,6 +157,14 @@ def incumbent(
     if document[role] is None:
         return None
     client = _client(invocation, document, role)
+    if isinstance(installation, StandaloneInstallation) and observe_original_exit(
+        client.instance.pid, client.instance.start_time,
+    ):
+        from .watch_custody import require_absent
+
+        require_absent(installation)
+        finish(invocation, guard, document, client=client, timeout=timeout, exited_owner=True)
+        return None
     health = client.health()
     if not all(health.get(key) is True for key in (
         "writerHeld", "readReady", "effectsEnabled",
@@ -212,7 +225,17 @@ def ensure(
         read_watch_state(installation.state_root)
         owner = incumbent(invocation, guard, timeout=timeout)
         if keep_cold and owner is None:
-            return False
+            if not read_watch_state(installation.state_root):
+                return False
+            from .watch_withdrawal import read
+
+            try:
+                previous = read_known_owner(installation, environment={})
+            except FileNotFoundError:
+                return False
+            withdrawal = read(installation, previous)
+            if not withdrawal or withdrawal.get("cause") != "original-exit":
+                return False
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
             return True
         manifest = (

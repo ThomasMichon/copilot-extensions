@@ -2395,6 +2395,58 @@ def test_standalone_watch_writer_handoff(
     assert cleanup and all(row.status == "settled" for row in cleanup), cleanup
 
 
+@pytest.mark.skipif(os.environ.get("PR_WATCH_NATIVE_HANDOFF") != "1", reason="leased native writer case")
+@pytest.mark.parametrize("application", ["standalone-watch"], indirect=True)
+def test_standalone_watch_install_recovers_exited_writer(
+    application: tuple[Path, Path, Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, slot, caller, environment = application
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "libs" / "agent-procutil" / "src"))
+    from agent_procutil.daemon_instances import InstanceCleanupResult, daemon_test_lifecycle
+
+    incoming = slot.with_name(slot.name + ".repair." + "e" * 32)
+    shutil.copytree(slot, incoming)
+    suffix = ".ps1" if os.name == "nt" else ".sh"
+    command = "agent-pull-requests" + suffix
+    journal = root / "state" / "watch-owner-transaction.json"
+
+    def run(path: Path, *args: str) -> str:
+        result = invoke(path, list(args), caller, environment, timeout=215)
+        assert result.returncode == 0, result.stderr[-3500:]
+        return result.stdout
+
+    first: list[InstanceCleanupResult] = []
+    with daemon_test_lifecycle(owner="watch-crash-fixture", registry_root=caller / "first",
+                               deadline=time.monotonic() + 400, cleanup_results=first) as lease:
+        environment.update(lease)
+        run(slot / ("install" + suffix))
+        callback = caller / "ack.py"
+        callback.write_text("import sys\nsys.stdin.buffer.read()\n", encoding="ascii")
+        response = json.loads(run(slot / command, "watch", "subscribe", "--repo", "fixture/sample",
+                                  "--number", "1", "--subscriber-id", "survivor", "--json",
+                                  "--acknowledged-notifications", "--notify-argv", sys.executable, str(callback)))
+        assert response["registered"] is True and response["registration_id"]
+        previous = json.loads(journal.read_bytes())["successor"]
+    # The fixture owner reclaimed the process without a watch stop or journal withdrawal.
+    assert first and all(row.status == "settled" for row in first), first
+    assert json.loads(journal.read_bytes())["successor"] == previous
+    assert not (root / "state" / "watch-owner-withdrawal.json").exists()
+    second: list[InstanceCleanupResult] = []
+    with daemon_test_lifecycle(owner="watch-recovery-fixture", registry_root=caller / "second",
+                               deadline=time.monotonic() + 400, cleanup_results=second) as lease:
+        environment.update(lease)
+        run(incoming / ("install" + suffix))
+        current = json.loads(journal.read_bytes())
+        assert current["phase"] == "complete" and current["successor"]["generation"] == incoming.name
+        assert current["successor"]["instanceId"] != previous["instanceId"]
+        registrations = json.loads(run(incoming / command, "watch", "status", "--json"))["registrations"]
+        assert [(row["subscriber_id"], row["registration_id"]) for row in registrations] == [
+            ("survivor", response["registration_id"])
+        ]
+        run(incoming / command, "stop")
+    assert second and all(row.status == "settled" for row in second), second
+
+
 def invoke(path: Path, arguments: list[str], caller: Path, environment: dict[str, str], *, host: str | None=None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     if path.suffix == ".ps1":
         host = host or shutil.which("powershell.exe") or shutil.which("pwsh")

@@ -59,7 +59,12 @@ def _archive_path(installation: WatchInstallation | StandaloneInstallation, rout
 
 def _validate(installation: WatchInstallation | StandaloneInstallation, document: Document) -> Document:
     installation.require_current(environment={})
-    if set(document) != {
+    fields = set(document)
+    if "cause" in fields:
+        if not isinstance(installation, StandaloneInstallation) or document["cause"] != "original-exit":
+            raise ValueError("watch withdrawal has an unknown cause")
+        fields.remove("cause")
+    if fields != {
         "schema", "transactionId", "authorization", "installation", "controller",
         "originId", "originDigest", "instance", "endpoint", "prior", "phase",
     } or document["schema"] != 1 or type(document["schema"]) is not int:
@@ -196,7 +201,7 @@ def authorize_withdrawal(installation: WatchInstallation | StandaloneInstallatio
 
 
 def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLock, origin: Document, *,
-           client: WatchControlClient | None = None, timeout: float) -> None:
+           client: WatchControlClient | None = None, timeout: float, exited_owner: bool = False) -> None:
     """Reconcile an ambiguous stop, retaining custody until original exit and CAS."""
     from .watch_control import WatchControlClient
     from .watch_notification import positive_seconds
@@ -240,6 +245,13 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
                 "successor" if origin["phase"] == "complete" else "predecessor"
             ], "prior": _selection(installation), "phase": "requested",
         }
+        if exited_owner:
+            if not isinstance(installation, StandaloneInstallation) or observe_original_exit(
+                client.instance.pid, client.instance.start_time,
+            ) is not True:
+                raise PermissionError("watch crash recovery requires the original process to have exited")
+            require_absent(installation)
+            document["cause"] = "original-exit"
         _validate(installation, document)
         persist_current(document)
     elif document["phase"] == "requested":
