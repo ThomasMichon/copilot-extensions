@@ -81,14 +81,15 @@ def test_trace_failure_preserves_formatter_result(
                 raise OSError("private-error-canary")
             return False
 
-    flow = shell.ShellProgress(io.StringIO(), io.StringIO(), trace=Broken())
+    log = io.StringIO()
+    flow = shell.ShellProgress(log, io.StringIO(), trace=Broken())
     with flow.root:
         flow.trace_event("start", "setup-started", phase="entry")
         assert not flow.record("finish", "", "")
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.count("Launch setup trace incomplete") == 1
-    assert "private-error-canary" not in captured.err
+    assert captured == ("", "")
+    assert log.getvalue().count("Launch setup trace incomplete") == 1
+    assert "private-error-canary" not in log.getvalue()
 
 
 def test_recovered_writer_keeps_prior_loss_visible(
@@ -105,29 +106,37 @@ def test_recovered_writer_keeps_prior_loss_visible(
     assert recorder.records[-1]["completeness"] == "incomplete"
 
 
-@pytest.mark.parametrize("provider", ["missing", "old", "new", "broken"])
+@pytest.mark.parametrize("provider", ["missing", "old", "new", "broken", "no-trace"])
 def test_optional_provider_support_is_visible_without_changing_primary_behavior(
     shell: ModuleType, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], provider: str,
 ) -> None:
     recorder = Recorder()
+    diagnostics = io.StringIO()
 
     def load(_name: str) -> SimpleNamespace:
         if provider == "missing":
             raise ModuleNotFoundError("private-import-canary")
         if provider == "broken":
             raise RuntimeError("private-import-canary")
-        return SimpleNamespace(CommandErrorRecorder=lambda *_args: (
-            recorder if provider == "new" else object()
-        ))
+        if provider == "old":
+            return SimpleNamespace(CommandErrorRecorder=lambda *_args: recorder)
+
+        def construct(*_args: Any, **kwargs: Any) -> object:
+            assert kwargs["lock_wait_seconds"] == 0
+            assert kwargs["diagnostic_stream"] is diagnostics
+            return recorder if provider == "new" else object()
+
+        return SimpleNamespace(CommandErrorRecorder=construct)
 
     monkeypatch.setattr(shell.importlib, "import_module", load)
-    assert shell._launch_recorder("launch-fixture") is (
+    assert shell._launch_recorder("launch-fixture", diagnostics) is (
         recorder if provider == "new" else None
     )
     captured = capsys.readouterr()
-    assert bool(captured.err) == (provider != "new")
-    assert "private-import-canary" not in captured.err
+    assert captured == ("", "")
+    assert bool(diagnostics.getvalue()) == (provider != "new")
+    assert "private-import-canary" not in diagnostics.getvalue()
 
 
 def test_no_launch_context_does_not_import_or_start_trace(
@@ -137,7 +146,7 @@ def test_no_launch_context_does_not_import_or_start_trace(
         pytest.fail("unscoped renderer imported a trace provider")
 
     monkeypatch.setattr(shell.importlib, "import_module", forbidden)
-    assert shell._launch_recorder(None) is None
+    assert shell._launch_recorder(None, io.StringIO()) is None
     assert capsys.readouterr() == ("", "")
 
 
@@ -148,5 +157,8 @@ def test_invalid_launch_identity_is_not_imported_or_echoed(
         shell.importlib, "import_module",
         lambda *_args: pytest.fail("invalid link reached provider"),
     )
-    assert shell._launch_recorder("private launch canary") is None
-    assert "private launch canary" not in capsys.readouterr().err
+    diagnostics = io.StringIO()
+    assert shell._launch_recorder("private launch canary", diagnostics) is None
+    assert diagnostics.getvalue()
+    assert "private launch canary" not in diagnostics.getvalue()
+    assert capsys.readouterr() == ("", "")

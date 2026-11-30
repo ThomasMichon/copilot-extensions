@@ -167,8 +167,9 @@ Bash reaps the completed job.
 
 For an admitted Worktrees launch, the existing formatter also uses the selected
 `process_telemetry.command_errors.CommandErrorRecorder` when its retained-trace
-method is available. `update-telemetry` remains stdlib-only: a missing, older or
-unusable SDK reports unavailable coverage to stderr and does not change setup,
+method and bounded writer options are available. `update-telemetry` remains
+stdlib-only: a missing, older or unusable SDK reports unavailable coverage to
+the existing setup log and does not change setup,
 launch continuation or the formatter's result. No new helper, worker, spool,
 CLI argument or launch authority is added.
 
@@ -181,7 +182,12 @@ prompts and environment contents are not copied into retained storage.
 Action timing uses the existing independently sampled completion clock.
 Writes use the existing private command-evidence writer on the renderer's
 main writer path, never its boundary-clock thread. Record count is bounded by
-action boundaries, not output volume.
+action boundaries, not output volume. Storage-lock acquisition is nonblocking:
+contention loses evidence explicitly instead of adding a new wait at every
+boundary. Filesystem-operation latency itself is not bounded by that option.
+Both formatter warnings and the selected SDK's degradation handlers use the
+existing setup log, never an unconditional stderr write. This preserves
+noninteractive completion even when the parent stays alive with a full stderr pipe.
 
 Inspect these records with the packaged command-evidence `traces --launch-id
 <id>` reader or SDK `recent_traces(launch_id=...)`; command is `worktree-launch`

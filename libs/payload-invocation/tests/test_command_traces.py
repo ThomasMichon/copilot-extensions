@@ -175,3 +175,40 @@ def test_shell_setup_producer_is_discoverable_after_its_temporary_output_is_gone
         assert records[2]["code"] == "maintenance-" + outcome
         assert records[2]["elapsed_ms"] >= 0
     assert all(record["exit_code"] is None for record in records)
+
+
+def test_shell_setup_does_not_wait_or_write_stderr_when_evidence_is_contended(
+    payload: tuple[Path, dict[str, str]], tmp_path: Path,
+) -> None:
+    _produce(payload, tmp_path, (
+        "import contextlib,io,os\n"
+        "from pathlib import Path\n"
+        "from unittest.mock import patch\n"
+        "import _command_evidence.process_telemetry.command_errors as provider\n"
+        "from _command_evidence.single_instance_lease.operation import OperationLock\n"
+        f"sys.path.insert(0,{str(ROOT / 'libs' / 'update-telemetry' / 'src')!r})\n"
+        "from update_telemetry.shell import main\n"
+        "sys.modules['process_telemetry.command_errors']=provider\n"
+        "os.environ['WORKTREE_LAUNCH_ID']='launch-fixture'\n"
+        "assert recorder.record('seed-error','Synthetic storage setup')\n"
+        "events=Path(__file__).with_suffix('.events')\n"
+        "ready=Path(__file__).with_suffix('.ready')\n"
+        "log=Path(__file__).with_suffix('.log')\n"
+        "events.write_bytes(b'begin\\0' b'1\\0maintenance\\0end\\0done\\0exit 0\\0finish\\0\\0\\0')\n"
+        "sys.argv=['shell','--events',str(events),'--ready',str(ready),'--log',str(log),"
+        "'--parent',str(os.getppid()),'--interactive','0']\n"
+        "lock=OperationLock(recorder.directory/'.command-errors.lock')\n"
+        "lock.acquire()\n"
+        "diagnostics=io.StringIO()\n"
+        "try:\n"
+        "    with patch.object(provider.time,'sleep',side_effect=AssertionError('writer waited')) as sleeper,"
+        "contextlib.redirect_stderr(diagnostics):\n"
+        "        assert main()==0\n"
+        "finally: lock.release()\n"
+        "sleeper.assert_not_called()\n"
+        "assert diagnostics.getvalue()==''\n"
+        "assert ready.read_text()=='finished\\n'\n"
+        "assert 'diagnostics degraded' in log.read_text()\n"
+        "assert 'Launch setup trace incomplete' in log.read_text()\n"
+    ))
+    assert _traces(payload, "--launch-id", "launch-fixture")["records"] == []

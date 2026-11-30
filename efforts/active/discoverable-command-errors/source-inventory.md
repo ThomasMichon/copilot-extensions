@@ -62,7 +62,8 @@ without one of these reports retain separate adoption/qualification work.
 ## Existing implementation seams
 
 The Bash launcher's existing `update_telemetry.shell` formatter now opts into
-retained fixed setup scopes when the selected SDK supports `record_trace`.
+retained fixed setup scopes when the selected SDK supports `record_trace`
+and its nonblocking-lock/log-owned-warning options.
 It uses the inherited launch ID and existing private command-evidence owner,
 without copying the temporary human log or starting another helper. Missing
 support is explicit. This is setup-phase producer adoption only, not the full

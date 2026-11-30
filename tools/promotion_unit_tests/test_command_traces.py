@@ -21,5 +21,8 @@ _SELECTED = (
     "test_invalid_trace_never_reaches_persistence",
     "test_failed_trace_is_not_replayed_or_hidden_by_later_sequence",
     "test_filtered_trace_discovery_bounds_mixed_history_without_maintenance",
+    "test_nonblocking_trace_custody_has_no_retry_under_contention",
+    "test_warning_sink_covers_recorder_and_storage_failures",
+    "test_invalid_lock_wait_never_initializes_storage",
 )
 globals().update({name: getattr(_original, name) for name in _SELECTED})

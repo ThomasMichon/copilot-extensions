@@ -32,7 +32,7 @@ class _TraceRecorder(Protocol):
     ) -> bool: ...
 
 
-def _launch_recorder(launch_id: str | None) -> _TraceRecorder | None:
+def _launch_recorder(launch_id: str | None, diagnostics: TextIO) -> _TraceRecorder | None:
     if launch_id is None:
         return None
     try:
@@ -42,6 +42,7 @@ def _launch_recorder(launch_id: str | None) -> _TraceRecorder | None:
         provider = importlib.import_module("process_telemetry.command_errors")
         recorder = cast(_TraceRecorder, provider.CommandErrorRecorder(
             "worktree-launch", "shell-setup",
+            lock_wait_seconds=0.0, diagnostic_stream=diagnostics,
         ))
         if not callable(getattr(recorder, "record_trace", None)):
             raise ValueError("trace provider does not support retained scopes")
@@ -51,7 +52,7 @@ def _launch_recorder(launch_id: str | None) -> _TraceRecorder | None:
             print(
                 "Launch setup trace unavailable; inspect command-error discovery. "
                 "Temporary setup output is not retained trace coverage.",
-                file=sys.stderr,
+                file=diagnostics,
             )
         except Exception:
             pass
@@ -101,7 +102,7 @@ class ShellProgress:
             self.trace_warned = True
             try:
                 print("Launch setup trace incomplete; inspect command-error discovery.",
-                      file=sys.stderr)
+                      file=self.log)
             except Exception:
                 pass
 
@@ -247,7 +248,7 @@ def render(
     sampler.start()
     try:
         if trace is None:
-            progress.trace = _launch_recorder(launch_id)
+            progress.trace = _launch_recorder(launch_id, progress.log)
         progress.trace_event("start", "setup-started", phase="entry")
         with progress.root:
             try:
