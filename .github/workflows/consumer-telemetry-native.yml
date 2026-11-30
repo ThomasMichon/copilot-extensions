@@ -108,7 +108,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_target_inventory.py `
-            -k "cold_passive_owner or passive_degraded_rows" `
+            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -227,7 +227,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_target_inventory.py `
-            -k "cold_passive_owner or passive_degraded_rows" `
+            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -27,6 +27,15 @@ is retained verbatim. Missing or invalid Host inventory is explicitly unavailabl
 not an empty source. Local Host liveness is observed; remote liveness remains
 unverified until its owning transport qualifies it.
 
+Standalone Host filesystem observations run off the HTTP event loop. Each
+application keeps at most one read in flight; cancelling or timing out an
+observer does not start another read. A caller waits at most five seconds
+for this source. If the read is still pending, `standalone_session_host`
+reports `availability: unavailable` and `reason: host_observation_pending`.
+Other sources remain visible. A pending read is not an empty Host roster,
+freshness credit or permission to replace a conversation. Completed reads
+are not reused as a fresh cache for a later request.
+
 On first startup, the process that creates the Host directory writes an empty
 index under the Host index lock unless another writer has already created it.
 This lets the first `create <project>` proceed when the other sources are also
