@@ -159,6 +159,26 @@ def test_compatibility_emitter_guards_first_and_replacement_writes(
     assert b"Host beta" in frag.read_bytes()
 
 
+def test_selected_emitters_report_guarded_contract_without_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_ssh.__main__ import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ssh_profile, "load_file", lambda *_: pytest.fail("contract read profile sources"))
+    monkeypatch.setattr(ssh_profile, "write_fragment", lambda *_a, **_kw: pytest.fail("contract wrote a fragment"))
+    for entry, argv in ((main, ["emit-profile", "--describe-contract"]), (ssh_profile.main, ["--describe-contract"])):
+        assert entry(argv) == 0
+        declaration = json.loads(capsys.readouterr().out)
+        assert declaration["schema"] == "agent-ssh.emit-profile" and declaration["version"] == 1
+        assert "targeted-predecessor/v1" in declaration["capabilities"]
+        assert declaration["concurrency"] == "participating-writers-only"
+        with pytest.raises(SystemExit) as rejected:
+            entry([*argv, "registry.json", "--module", "module.json"])
+        assert rejected.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
 def test_ordinary_update_checks_candidate_not_disjoint_legacy_aliases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

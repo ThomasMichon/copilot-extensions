@@ -610,7 +610,17 @@ def _chmod(path: Path, mode: int) -> None:
         pass
 
 
+def describe_contract() -> int:
+    print(json.dumps({
+        "schema": "agent-ssh.emit-profile", "version": 1,
+        "capabilities": ["targeted-predecessor/v1"],
+        "concurrency": "participating-writers-only",
+    }))
+    return 0
+
+
 def add_guarded_write_options(parser: argparse.ArgumentParser) -> None:
+    parser.epilog = "Use emit-profile --describe-contract by itself to read the selected emitter's contract."
     parser.add_argument("--target", help="Publish one alias, requiring unchanged sibling routes")
     parser.add_argument("--previous-registry", type=Path, help="Expected managed source for --target")
 
@@ -620,6 +630,8 @@ def valid_write_mode(args: argparse.Namespace) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["--describe-contract"]:
+        return describe_contract()
     ap = argparse.ArgumentParser(
         prog="emit-profile",
         description="Emit an agent-ssh managed SSH fragment from a transport module + machine registry.",

@@ -56,6 +56,24 @@ The targeted writer also checks the predecessor and rejects removal, reordering 
 rendered blocks of other machines. A provider must not retry a refusal as
 an unconditional write. Publication does not verify connectivity.
 
+Discover this operation through the **selected runtime's**
+`agent-ssh emit-profile --describe-contract` (the compatibility emitter also
+accepts `--describe-contract`). This read needs no registry or credentials.
+Require schema `agent-ssh.emit-profile`, version `1`, capability
+`targeted-predecessor/v1` and concurrency `participating-writers-only`.
+Check once per selected runtime; invalidate the result on a selection change.
+Help text and package version are not evidence of this contract. A missing
+or incompatible declaration disables targeted publication, not existing
+whole-fragment operations. Never fall back to an unconditional write.
+
+Roll out the provider first. Before enabling targeted calls, the directory
+owner must ensure all concurrently eligible writers for that directory
+participate in the shared lock. One emitter's declaration cannot establish
+this for its peers. Keep targeted writes disabled while any legacy writer
+can publish there. Before rolling a writer back, stop admitting targeted
+operations and let admitted writes finish. A rollback does not revert
+registry data or remove existing fragments.
+
 ## The `proxy_command` template
 
 Placeholders filled by the core per host:

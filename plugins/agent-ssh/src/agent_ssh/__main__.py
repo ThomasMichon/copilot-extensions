@@ -535,6 +535,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["emit-profile", "--describe-contract"]:
+        return ssh_profile.describe_contract()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.version or args.command == "version":
