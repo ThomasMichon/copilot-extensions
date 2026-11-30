@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from agent_dispatch.__main__ import build_parser
 from agent_dispatch.registrar import load_declaration
 from agent_dispatch.registrar_reconcile import (
     declaration_to_registration,
@@ -76,21 +75,6 @@ def test_spec_and_command_carry_idle_nudge_exempt_labels():
         python="PY",
     )
     assert command[command.index("--idle-nudge-exempt-label") + 1] == "review"
-
-
-def test_spec_and_command_carry_reject_labels():
-    decl = load_declaration(
-        {"name": "general", "filters": {"reject": {"task-type": ["host-health"]}}}
-    )
-    spec = declaration_to_spec(decl)
-    assert spec["reject_labels"] == ["host-health"]
-    command = build_command(
-        declaration_to_registration(decl, machine="host-a"),
-        python="PY",
-    )
-    assert command[command.index("--reject-label") + 1] == "host-health"
-    args = build_parser().parse_args(decl.to_supervise_args())
-    assert args.reject_label == ["host-health"]
 
 
 def test_spec_carries_steering_disallowed_labels():

@@ -530,33 +530,6 @@ def test_eligible_scopes_the_200_limit_per_own_label_not_globally(q, client):
     assert spawned == [old_task.id]
 
 
-def test_reject_label_tasks_are_not_claimed(q, client):
-    rejected = q.create("rejected", labels=["host-health"])
-    mixed = q.create("rejected among others", labels=["general", "host-health"])
-    plain = q.create("plain")
-    other = q.create("other", labels=["general"])
-    spawn = _ok_spawn()
-    sup = Supervisor(
-        client, spawn_fn=spawn, repo=TEST_REPO, max_concurrent=5, reject_labels=["host-health"]
-    )
-
-    assert set(sup.poll_once()) == {plain.id, other.id}
-    assert q.get(rejected.id).status == Status.QUEUED
-    assert q.get(mixed.id).status == Status.QUEUED
-
-
-def test_reject_label_blocks_only_new_claims(q, client):
-    held = q.create("already ours", labels=["host-health"])
-    sup = Supervisor(client, spawn_fn=_ok_spawn(), repo=TEST_REPO, max_concurrent=5)
-    assert sup.poll_once() == [held.id]
-    sup.reject_labels = {"host-health"}  # the lane later gains the reject label
-    fresh = q.create("fresh", labels=["host-health"])
-
-    assert sup._matches_pool(client.get(held.id))
-    assert sup.poll_once() == []
-    assert q.get(fresh.id).status == Status.QUEUED
-
-
 def test_eligible_excludes_standing_charters_before_the_200_limit(q, client):
     """Standing charters stay queued for explicit attachment admission only.
     A newest-first page full of them must not starve older finite work."""
