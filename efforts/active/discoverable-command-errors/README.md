@@ -195,9 +195,9 @@ The existing shell setup formatter adopted retained fixed scopes in #15102,
 with nonblocking custody and log-owned optional degradation. That is the
 formatter's setup phase, not full launch/resume, PowerShell native coverage or
 installed proof. Its containing release remains a separate gate.
-The next source slice adds admitted PowerShell launch/setup observations
-through the existing native writer, with selected-runtime support metadata.
-Its native producer and mixed-version unit controls pass; review, merge,
+Admitted PowerShell launch/setup observations landed in #15113 through the
+existing native writer, with selected-runtime support metadata and qualified
+producer/mixed-version controls. Complete native handoff/mux terminal coverage,
 containing release, full launch/resume coverage and installed proof remain open.
 POSIX automatic activation is
 an explicitly open slice: its native fork/signal/cancellation prototype remains

@@ -1660,10 +1660,14 @@ streaming callbacks, in-process, through the existing private command-evidence
 store; contention does not wait. Missing/older providers or storage failures
 report unavailable coverage in the setup log, not protocol stdout or optional
 stderr. No raw setup log, label, arguments, prompt or exception is copied.
-This covers admitted resolution/setup observations and direct-launch return or
-observed trap failure, not every mux exit, early admission refusal, pre-runtime
-failure or recovery fast path. Missing terminal records remain unknown; setup
-completion is not backend acceptance. Use the existing command-evidence
+Admitted scopes include ordered mux creation attempts, attachment boundaries,
+pane argument-consumption receipts, direct handoffs and observed launcher
+terminal outcomes. A failed published creation or lost reply remains incomplete;
+tracing never retries it. These metadata-only scopes do not establish full cause
+diagnostics, pre-admission/pre-runtime coverage or recovery-fast-path support.
+Missing terminal records remain unknown. Setup completion, a consumed pane
+manifest and a successful attach are not backend acceptance or session completion.
+Use the existing command-evidence
 `traces --launch-id` inspection from another session for retained records.
 The recovery fast path does not run the planner and explicitly logs unavailable
 selected-provider coverage. No extra interpreter probe or process is added to

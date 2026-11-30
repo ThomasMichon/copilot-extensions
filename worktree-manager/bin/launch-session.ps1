@@ -45,6 +45,7 @@ $script:RetainedTraceLinks = @{ launch_id = $script:LaunchId }
 $script:RetainedTraceWriter = $null
 $script:RetainedTracePermissions = $null
 $script:RetainedTraceWarned = $false
+$script:RetainedTraceFinished = $false
 
 function Write-RetainedLaunchTrace {
     param(
@@ -54,6 +55,10 @@ function Write-RetainedLaunchTrace {
     )
     $savedResult = $global:LASTEXITCODE
     try {
+        if ($CorrelationId -ceq $script:LaunchId -and $Code -cin @('launcher-returned', 'launcher-unknown')) {
+            if ($script:RetainedTraceFinished) { return }
+            $script:RetainedTraceFinished = $true
+        }
         if ($Sequence -lt 0) {
             $Sequence = $script:RetainedTraceSequence
             $script:RetainedTraceSequence++
@@ -264,11 +269,13 @@ function Assert-LaunchTarget {
     param([string]$Path, [string]$Operation = 'launch')
     if (-not $Path -or -not [IO.Path]::IsPathRooted($Path)) {
         [Console]::Error.WriteLine('ERROR: Launch admission requires an absolute execution workspace.')
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     $answer = @(& $VenvPython -m agent_worktrees agent-policy check --path $Path --operation $Operation --json)
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine(($answer -join "`n"))
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     ($answer -join "`n") | & $VenvPython -c @'
@@ -285,6 +292,7 @@ except ValueError as exc:
 '@ $Path
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine('ERROR: Repository hosting owner returned unusable admission.')
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     $script:LaunchPolicyPath = $Path
@@ -620,6 +628,12 @@ function Write-ActivityLog {
         [string]$WorktreeId,
         [string[]]$Fields
     )
+    $traceCode = switch -CaseSensitive ($EventName) {
+        'launcher_started' { 'handoff-ready' }
+        'mux_attached' { 'mux-session-ready' }
+        'mux_detached' { 'mux-detached' }
+    }
+    if ($traceCode) { Write-RetainedLaunchTrace $traceCode }
     if (-not $script:LaunchAdmitted -or [string]::IsNullOrWhiteSpace($WorktreeId)) { return }
     # Re-resolve before use: this can fire long after the interactive Copilot
     # session ends (post psmux-attach), and the runtime may have been
@@ -1052,7 +1066,10 @@ if ($plan.action -eq 'refresh') {
     if ($CopilotPassthrough.Count -gt 0) {
         $relaunchArgs += @('--') + $CopilotPassthrough
     }
+    Write-RetainedLaunchTrace 'refresh-start'
     & $VenvPython @relaunchArgs
+    Write-RetainedLaunchTrace 'refresh-returned' -ExitCode $LASTEXITCODE
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $LASTEXITCODE
     exit $LASTEXITCODE
 }
 
@@ -1186,6 +1203,8 @@ function Assert-AwColdResume {
     }
     Write-SetupLog $message 'ERROR'
     [Console]::Error.WriteLine("ERROR: $message")
+    Write-RetainedLaunchTrace 'cold-resume-refused' -ExitCode 3
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
     exit 3
 }
 
@@ -1208,6 +1227,8 @@ if (-not $refreshedVenvPython) {
     )
     Write-SetupLog $runtimeMessage 'ERROR'
     [Console]::Error.WriteLine("ERROR: $runtimeMessage")
+    Write-RetainedLaunchTrace 'runtime-unavailable' -ExitCode 1
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 1
     exit 1
 }
 $VenvPython = $refreshedVenvPython
@@ -1333,6 +1354,8 @@ if (
         [Console]::Error.WriteLine(
             "ERROR: Execution-leg get failed: $backendStatusText"
         )
+        Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode $backendStatusExit
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $backendStatusExit
         exit $backendStatusExit
     }
     try {
@@ -1343,6 +1366,8 @@ if (
             "Execution-leg get returned invalid JSON: $backendStatusText"
         ) 'ERROR'
         [Console]::Error.WriteLine('ERROR: Execution-leg get returned invalid JSON.')
+        Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode 3
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     if (
@@ -1365,6 +1390,8 @@ if (
             )
             Write-SetupLog $message 'ERROR'
             [Console]::Error.WriteLine("ERROR: $message")
+            Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
         $token = & gh auth token --user $authAccount 2>$null
@@ -1372,6 +1399,8 @@ if (
             $message = "Could not mint the AHP client token for account ${authAccount}."
             Write-SetupLog $message 'ERROR'
             [Console]::Error.WriteLine("ERROR: $message")
+            Write-RetainedLaunchTrace 'execution-leg-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
         $features = @(
@@ -1473,6 +1502,16 @@ function Write-AwMuxFailure {
         [int]$ExitCode = 1,
         [string[]]$Fields = @()
     )
+    $traceCode = switch -CaseSensitive ($Reason) {
+        'not_found' { 'mux-not-found' }
+        'launch_probe_failed' { 'mux-probe-failed' }
+        'create_failed' { 'mux-create-failed' }
+        'attach_failed' { 'mux-attach-failed' }
+        'pane_args_handoff_failed' { 'pane-args-failed' }
+        'ahp_token_handoff_failed' { 'pane-token-failed' }
+        default { 'mux-failed' }
+    }
+    Write-RetainedLaunchTrace $traceCode -ExitCode $ExitCode
     Write-ActivityLog -Event 'mux_failed' -WorktreeId $plan.worktree_id -Fields (@(
         'mux=psmux',
         "reason=$Reason",
@@ -1609,6 +1648,7 @@ if (-not $noMux -and -not $psmuxCmd) {
     Write-SetupLog $message 'ERROR'
     Write-AwMuxFailure -Reason 'not_found'
     Write-Error $message -ErrorAction Continue
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 1
     exit 1
 }
 
@@ -1735,6 +1775,7 @@ if (-not $noMux) {
         Write-SetupLog $message 'ERROR'
         Write-AwMuxFailure -Reason 'launch_probe_failed' -ExitCode $probeExit
         Write-Error $message -ErrorAction Continue
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $probeExit
         exit $probeExit
     }
 }
@@ -2081,11 +2122,15 @@ function Join-AwExistingPsmuxSession {
     Set-AwPsmuxServerPrioritySafe $sessName
     Invoke-AwMuxCompanionBindSafe $sessName
     Invoke-ManagedMuxRegister $sessName $muxStatusPath
-    if ($nested) { exit 0 }
+    if ($nested) {
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
+        exit 0
+    }
     Reset-SshConptyViewport
     Set-PsmuxLastSession $sessName
     $attachExit = 1
     $attachError = ''
+    Write-RetainedLaunchTrace 'mux-attach-start'
     try {
         Invoke-AwPsmuxAttach $sessName
         $attachExit = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
@@ -2094,12 +2139,17 @@ function Join-AwExistingPsmuxSession {
     } catch {
         $attachError = $_.Exception.Message.Split([Environment]::NewLine)[0].Trim()
     }
-    if ($attachExit -eq 0) { exit 0 }
+    Write-RetainedLaunchTrace 'mux-attach-returned' -ExitCode $attachExit
+    if ($attachExit -eq 0) {
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
+        exit 0
+    }
     $detail = if ($attachError) { ": $attachError" } else { '' }
     $message = "Failed to attach to existing psmux session '$sessName' (exit code $attachExit)$detail."
     Write-SetupLog $message 'ERROR'
     Write-AwMuxFailure -Reason 'attach_failed' -ExitCode $attachExit
     Write-Error $message -ErrorAction Continue
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $attachExit
     exit $attachExit
 }
 if (-not $noMux) {
@@ -2215,6 +2265,8 @@ if (-not $noMux) {
         } catch {
             Write-SetupLog 'Could not prepare installation-independent pane assets.' 'ERROR'
             Write-Error $_ -ErrorAction Continue
+            Write-RetainedLaunchTrace 'pane-assets-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
     }
@@ -2223,6 +2275,8 @@ if (-not $noMux) {
         -not (Test-Path -LiteralPath $paneLaunch -PathType Leaf)
     ) {
         Write-Error 'File-based pane launcher is missing; update Worktree Manager.' -ErrorAction Continue
+        Write-RetainedLaunchTrace 'pane-assets-failed' -ExitCode 3
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
     $ahpTokenFile = $null
@@ -2231,6 +2285,8 @@ if (-not $noMux) {
             $message = 'AHP psmux launch requires the agent-worktrees pane wrapper.'
             Write-SetupLog $message 'ERROR'
             Write-Error $message -ErrorAction Continue
+            Write-RetainedLaunchTrace 'pane-assets-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
         $ahpTokenFile = Join-Path $env:TEMP (
@@ -2247,6 +2303,8 @@ if (-not $noMux) {
             Write-SetupLog 'Could not create the protected AHP token handoff.' 'ERROR'
             Write-Error 'Could not create the protected AHP token handoff.' `
                 -ErrorAction Continue
+            Write-RetainedLaunchTrace 'pane-token-prepare-failed' -ExitCode 3
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
             exit 3
         }
     }
@@ -2302,6 +2360,7 @@ if (-not $noMux) {
             $paneArgsFile = $null
             $paneReceiptFile = $null
             $startupArgsFile = $null
+            Write-RetainedLaunchTrace 'mux-create-start'
             try {
                 if (Test-Path -LiteralPath $paneWrapper) {
                     # Each retry owns a fresh handoff; the pane consumes it once.
@@ -2416,6 +2475,11 @@ if (-not $noMux) {
                 $newSessionError = $_.Exception.Message.Split([Environment]::NewLine)[0].Trim()
             }
             $creationUncertain = $newSessionExit -ne 0 -and $muxPublished
+            if ($creationUncertain) {
+                Write-RetainedLaunchTrace 'mux-create-unconfirmed' -ExitCode $newSessionExit
+            } else {
+                Write-RetainedLaunchTrace 'mux-create-returned' -ExitCode $newSessionExit
+            }
             if ($newSessionExit -eq 0) { break }
             if ($creationUncertain) { break }
 
@@ -2486,6 +2550,11 @@ if (-not $noMux) {
             "recoverable=$((-not $creationUncertain).ToString().ToLowerInvariant())"
         )
         Write-Error $message -ErrorAction Continue
+        if ($creationUncertain) {
+            Write-RetainedLaunchTrace 'launcher-unknown' -ExitCode $newSessionExit
+        } else {
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $newSessionExit
+        }
         exit $newSessionExit
     } else {
         if ($paneArgsFile) {
@@ -2523,8 +2592,10 @@ if (-not $noMux) {
                     }
                 }
                 Write-Error $message -ErrorAction Continue
+                Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
                 exit 3
             }
+            Write-RetainedLaunchTrace 'pane-args-consumed'
             Remove-AwPaneArgsFile $paneReceiptFile
         }
         if ($ahpTokenFile) {
@@ -2544,6 +2615,7 @@ if (-not $noMux) {
                 Write-Error (
                     'AHP client did not consume its protected token handoff.'
                 ) -ErrorAction Continue
+                Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
                 exit 3
             }
         }
@@ -2569,12 +2641,14 @@ if (-not $noMux) {
         }
         if ($nested) {
             Write-Host "Session created: $sessName (open a new terminal to join)"
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
             exit 0
         }
         Reset-SshConptyViewport
         Set-PsmuxLastSession $sessName
         $attachExit = 1
         $attachError = ''
+        Write-RetainedLaunchTrace 'mux-attach-start'
         try {
             Invoke-AwPsmuxAttach $sessName
             $attachExit = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
@@ -2587,12 +2661,14 @@ if (-not $noMux) {
         } catch {
             $attachError = $_.Exception.Message.Split([Environment]::NewLine)[0].Trim()
         }
+        Write-RetainedLaunchTrace 'mux-attach-returned' -ExitCode $attachExit
         if ($attachExit -ne 0) {
             $detail = if ($attachError) { ": $attachError" } else { '' }
             $message = "Failed to attach to new psmux session '$sessName' (exit code $attachExit)$detail."
             Write-SetupLog $message 'ERROR'
             Write-AwMuxFailure -Reason 'attach_failed' -ExitCode $attachExit
             Write-Error $message -ErrorAction Continue
+            Write-RetainedLaunchTrace 'launcher-returned' -ExitCode $attachExit
             exit $attachExit
         }
 
@@ -2631,6 +2707,7 @@ if (-not $noMux) {
             Write-SetupLog "psmux session still alive (detached)"
         }
 
+        Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 0
         exit 0
     }
 }
@@ -2644,6 +2721,7 @@ if (-not $noMux) {
     Write-SetupLog $message 'ERROR'
     Write-AwMuxFailure -Reason 'unexpected_fallthrough'
     Write-Error $message -ErrorAction Continue
+    Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 1
     exit 1
 }
 
@@ -2683,11 +2761,14 @@ try {
         . (Join-Path $PSScriptRoot 'pane-args.ps1')
         $directStartupManifest = $null
         $directCommand = New-AwPaneStartupCommand $cmd ([ref]$directStartupManifest) ([string]$plan.record_path)
+        Write-RetainedLaunchTrace 'direct-start'
         & $directCommand[0] $directCommand[1..($directCommand.Count - 1)]
         $copilotExit = $LASTEXITCODE
+        Write-RetainedLaunchTrace 'direct-returned' -ExitCode $copilotExit
     } catch [System.Management.Automation.PipelineStoppedException] {
         $copilotExit = 130  # 128 + SIGINT(2)
         Write-SetupLog "Session interrupted (Ctrl+C)"
+        Write-RetainedLaunchTrace 'direct-returned' -ExitCode $copilotExit
     }
 } finally {
     if ($directStartupManifest) { Remove-AwPaneArgsFile $directStartupManifest }
