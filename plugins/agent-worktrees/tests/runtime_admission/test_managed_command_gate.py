@@ -39,10 +39,15 @@ def _evidence_failure(
     evidence: dict[str, Any], stderr: str,
 ) -> str:
     code = (
-        "import sys;sys.path.insert(0,sys.argv[1]);"
-        "from process_telemetry.command_errors import _prepare,default_directory;"
-        "print('fixture evidence preparation',flush=True);"
-        "_prepare(default_directory());print('fixture evidence preparation passed')"
+        "import ctypes,sys;sys.path.insert(0,sys.argv[1]);"
+        "from _command_evidence.process_telemetry.command_errors import _prepare,default_directory;"
+        "print('fixture evidence preparation',flush=True)\n"
+        "try:\n"
+        " _prepare(default_directory())\n"
+        "except Exception:\n"
+        " print('fixture evidence preparation errno='+str(ctypes.get_errno()),flush=True)\n"
+        " raise\n"
+        "print('fixture evidence preparation passed')"
     )
     try:
         result = subprocess.run(
@@ -371,3 +376,28 @@ def test_missing_evidence_archive_keeps_original_runtime_forwarding(
         tmp_path, host, "evidence-unavailable", False, prepared_python,
         packaged_command, record_property,
     )
+
+
+def test_evidence_preparation_diagnostic_uses_archive_namespace(
+    tmp_path: Path, prepared_python: tuple[Path, Path, Path], packaged_command: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    environment = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    diagnostic = _evidence_failure(
+        prepared_python[1], packaged_command, environment, {"records": []}, "fixture stderr",
+    )
+    assert "fixture evidence preparation" in diagnostic, diagnostic
+    assert "ModuleNotFoundError" not in diagnostic, diagnostic
+    if sys.platform in ("linux", "win32"):
+        assert "fixture evidence preparation passed" in diagnostic, diagnostic
+    assert not list(home.rglob("command-errors*.jsonl"))
+    blocked = tmp_path / "home-file"
+    blocked.write_text("not a directory", encoding="utf-8")
+    environment.update(HOME=str(blocked), USERPROFILE=str(blocked))
+    refused = _evidence_failure(
+        prepared_python[1], packaged_command, environment, {"records": []}, "fixture stderr",
+    )
+    assert "fixture evidence preparation errno=" in refused, refused
+    assert "Traceback" in refused and "ModuleNotFoundError" not in refused, refused
+    assert "fixture evidence preparation passed" not in refused, refused

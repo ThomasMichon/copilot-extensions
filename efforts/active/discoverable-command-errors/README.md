@@ -155,6 +155,7 @@ The realization below is **agent-recommended**. The plan gate cleared in
 
 - [ ] Bootstrap/interpreter resolution, malformed arguments, caught and uncaught
   application failures, nonzero native exits and error-level/zero-exit reports.
+  Includes the open [Containers publication-fixture provenance qualification](journal/2026/11.30%20required-context-ingress.md#additional-fixture-provenance-qualification).
 - [ ] Exact command result, stderr/stdout streaming, JSON/IPC cleanliness,
   Unicode, large output, concurrent invocations and nested correlation.
 - [ ] Interactive TTY and stdin preservation; cancellation, retained descendants,
