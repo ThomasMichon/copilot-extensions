@@ -62,6 +62,16 @@ select once in the installer parent and reuse that selection across receipt
 checks. Raw stamp snapshots retain the bootstrap request, providers and native
 capture closure so later provisioning does not need the checkout.
 
+Standalone library discovery retains vendored, checkout, `~/.git-repos` and
+common-checkout precedence. The optional registry reader uses the prepared
+installer interpreter and source-bundled Index YAML support, not an installed
+Index runtime, ambient Python or PyYAML. It preserves quoted/escaped Unicode
+paths, `srcroot` and home expansion without changing the registry or caller
+environment. Missing preparation or reader support skips that optional lookup;
+it never acquires prerequisites. Source-qualified missing libraries still
+refuse before external discovery. Both marketplace materialization and raw
+checkout stamping retain the reader's complete local support closure.
+
 Standalone application construction uses the shared managed Python 3.11
 constructor independently of the exact installer-helper request. Inherited
 Python/UV selection and project configuration cannot redirect that construction;

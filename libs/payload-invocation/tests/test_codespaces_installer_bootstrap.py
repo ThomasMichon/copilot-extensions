@@ -332,7 +332,7 @@ def test_ssh_stamp_retains_bootstrap_after_checkout_removal(
     for name in (
         "agent-procutil", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
         "fleet-contracts", "machine-transport", "plugin-resolve", "update-driver",
-        "single-instance-lease",
+        "single-instance-lease", "configuration-layers",
     ):
         library = source / "libs" / name
         library.mkdir(parents=True, exist_ok=True)
@@ -376,6 +376,7 @@ def test_ssh_stamp_retains_bootstrap_after_checkout_removal(
     for name in (
         "bootstrap-uv.sh", "bootstrap-uv.ps1", "installer-instance-python-version.txt",
         "native_owned.sh", "native_capture.sh", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "resolve_effective_config.py", "config_schema.py", "config_yaml.py",
     ):
         assert (snapshot / "scripts" / name).is_file(), name
     assert all((seed.root / name).read_bytes() == value for name, value in before.items())

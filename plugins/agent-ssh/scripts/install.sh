@@ -23,7 +23,7 @@ PLUGIN_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # at all for any of them.
 _resolve_vendored_lib() {
     local lib_name="$1"
-    local candidate
+    local candidate python reader_dir capture
 
     # 1. Vendored inside agent-ssh (marketplace install layout)
     candidate="$PLUGIN_DIR/libs/$lib_name"
@@ -43,25 +43,42 @@ _resolve_vendored_lib() {
         return 0
     fi
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
+    reader_dir="$SCRIPT_DIR"
+    [[ -f "$reader_dir/resolve_effective_config.py" ]] ||
+        reader_dir="$SCRIPT_DIR/../../agent-index/scripts"
+    capture="$SCRIPT_DIR/native_capture.sh"
+    [[ -f "$capture" ]] ||
+        capture="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
     if [[ -f "$HOME/.git-repos" ]]; then
-        candidate="$(python3 -c "
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+        candidate="$(
+            [[ -f "$reader_dir/resolve_effective_config.py" &&
+                -f "$reader_dir/config_schema.py" && -f "$reader_dir/config_yaml.py" &&
+                -f "$capture" ]] || exit 1
+            python="$(_bootstrap_python)" || exit
+            . "$capture" || exit
+            if capture_native_process 30 "$python" -I -S -B -X utf8 -c '
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
-repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
+repo = (reg or {}).get("repos", {}).get("copilot-extensions", {})
 if repo:
-    p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
+    p = repo.get("path", os.path.join(reg.get("srcroot", ""), "copilot-extensions"))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$lib_name')
-    if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
+    lib = os.path.join(p, "libs", sys.argv[3])
+    if os.path.isfile(os.path.join(lib, "pyproject.toml")):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-" 2>/dev/null)" && {
+' "$reader_dir" "$HOME/.git-repos" "$lib_name"; then
+                printf '%s' "$__native_capture_output"
+            else
+                exit $?
+            fi
+        )" 2>/dev/null && {
             echo "$candidate"
             return 0
         }
@@ -621,7 +638,7 @@ _materialize_snapshot_vendored_libs() {
     local snapshot_dir="$1"
     mkdir -p "$snapshot_dir/libs"
     local lib source destination
-    for lib in agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease; do
+    for lib in agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers; do
         source="$(_resolve_vendored_lib "$lib")" || {
             _fail "Cannot locate required snapshot library: $lib"
             return 1
@@ -642,7 +659,7 @@ _materialize_snapshot_vendored_libs() {
     local manifest
     for manifest in "$snapshot_dir/pyproject.toml" "$snapshot_dir"/libs/*/pyproject.toml; do
         if ! awk '
-        BEGIN { split("agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease", libs, " ") }
+        BEGIN { split("agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers", libs, " ") }
         /^\[/ { sources = ($0 ~ /^\[tool\.uv\.sources\][[:space:]]*$/) }
         sources && $0 !~ /^[[:space:]]*#/ {
             for (i in libs) {
@@ -676,6 +693,7 @@ _materialize_snapshot_installer_engine() {
     local name support
     support="$(_ssh_installer_support)" || return 1
     for name in installer_pip_index.py installer_dependency_policy.py installer_dependency_config.py \
+        resolve_effective_config.py config_schema.py config_yaml.py \
         bootstrap-uv.sh bootstrap-uv.ps1 installer-instance-python-version.txt \
         native_owned.sh native_capture.sh bootstrap-capture.ps1 bootstrap-capture.exe; do
         source="$SCRIPT_DIR/$name"
@@ -683,6 +701,8 @@ _materialize_snapshot_installer_engine() {
             case "$name" in
                 native_owned.sh|native_capture.sh)
                     source="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/$name" ;;
+                resolve_effective_config.py|config_schema.py|config_yaml.py)
+                    source="$SCRIPT_DIR/../../agent-index/scripts/$name" ;;
                 *) source="$support/$name" ;;
             esac
         fi

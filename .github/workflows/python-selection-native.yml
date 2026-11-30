@@ -69,11 +69,14 @@ on:
       - libs/payload-invocation/tests/test_ssh_prepared_uninstall_source.py
       - libs/payload-invocation/tests/test_ssh_installer_construction.py
       - libs/payload-invocation/tests/test_ssh_installer_feed.py
+      - libs/payload-invocation/tests/test_ssh_installer_registry.py
+      - tools/installer_engine_ref.py
       - plugins/agent-ssh/scripts/installer-bootstrap.sh
       - plugins/agent-ssh/scripts/installer-bootstrap.ps1
       - plugins/agent-ssh/scripts/install.sh
       - plugins/agent-ssh/scripts/install.ps1
       - plugins/agent-ssh/tests/test_installer_bootstrap.py
+      - plugins/agent-ssh/tests/test_install_snapshot.py
       - plugins/agent-ssh/scripts/uninstall-runtime.sh
       - plugins/agent-ssh/scripts/uninstall-runtime.ps1
       - plugins/agent-ssh/tests/test_prepared_uninstall.py
@@ -2173,6 +2176,50 @@ jobs:
           and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
           and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'ssh_installer_seed':reports},sort_keys=True))"
+      - name: Qualify raw SSH prepared registry lookup
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers
+          -k "raw and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-registry/raw
+      - name: Qualify materialized SSH prepared registry lookup
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers
+          -k "materialized and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/ssh-registry/materialized
+      - name: Require every SSH registry control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-registry').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==26 and len({c.attrib['name'] for c in cases})==26;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='ssh_installer_registry'];
+          assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert {r['scenario'] for r in reports}=={'path','srcroot','home','missing-library',
+          'invalid','unprepared','missing-uv','missing-reader','partial-reader','vendored',
+          'checkout','source-qualified','no-registry'};
+          assert all(r['network']=='disabled' and r['helper_python']=='3.11.18'
+          and r['ambient_calls']==0 and r['seconds']>0 for r in reports);
+          print(json.dumps({'ssh_installer_registry':reports},sort_keys=True))"
+      - name: Qualify detached SSH snapshot support closure
+        run: >-
+          python tools/run-plugin-tests.py agent-ssh
+          --test-file tests/test_install_snapshot.py --allow-explicit-tiers
+          -k checkout_stamp_retains_complete_driver_graph_without_source
+          --junit-dir qualification-evidence/ssh-registry-snapshot
+      - name: Require actual detached SSH snapshot control without skips
+        run: >-
+          python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-registry-snapshot').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==1;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Qualify SSH managed application construction
         run: >-
           python tools/run-plugin-tests.py payload-invocation

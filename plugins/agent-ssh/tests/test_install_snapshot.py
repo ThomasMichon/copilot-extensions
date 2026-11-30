@@ -21,7 +21,7 @@ _HARNESS_TIMEOUT_SECONDS = 30
 _RUNTIME_LIBS = (
     "agent-procutil", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
     "fleet-contracts", "machine-transport", "plugin-resolve",
-    "update-driver", "single-instance-lease",
+    "update-driver", "single-instance-lease", "configuration-layers",
 )
 
 
@@ -74,6 +74,10 @@ def _stage_payload(tmp_path: Path) -> Path:
                 _PLUGIN_ROOT.parents[1] / "libs" / lib, staged_libs / lib,
                 copy_function=queue_copy, ignore=mm._ignore,
             )
+        reader = tmp_path / "plugins/agent-index/scripts"
+        reader.mkdir(parents=True)
+        for name in ("resolve_effective_config.py", "config_schema.py", "config_yaml.py"):
+            queue_copy(_PLUGIN_ROOT.parent / "agent-index/scripts" / name, reader / name)
         # Do not expose a partially copied payload or hide a worker's copy error.
         for future in pending:
             future.result()
@@ -203,7 +207,12 @@ def test_checkout_stamp_retains_complete_driver_graph_without_source(tmp_path: P
     snapshot = Path((installation / "payload-dir").read_text(encoding="utf-8-sig").strip())
     shutil.rmtree(payload)
     shutil.rmtree(tmp_path / "libs")
+    shutil.rmtree(tmp_path / "plugins/agent-index")
     _assert_snapshot_dependency_sources(snapshot)
+    for name in ("resolve_effective_config.py", "config_schema.py", "config_yaml.py"):
+        assert (snapshot / "scripts" / name).read_bytes() == (
+            _PLUGIN_ROOT.parent / "agent-index/scripts" / name
+        ).read_bytes()
     for lib in ("update-driver", "agent-procutil", "single-instance-lease"):
         assert (snapshot / "libs" / lib / "pyproject.toml").is_file()
     for suffix in ("ps1", "sh"):

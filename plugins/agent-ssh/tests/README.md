@@ -109,3 +109,24 @@ addressed shell without skips, plus two PowerShell environment-restoration
 controls on `pwsh`. Local missing interpreters or shell hosts remain unqualified,
 not passing. These offline controls do not perform production installation,
 SSH configuration changes or installed-host continuity qualification.
+
+## Prepared registry fallback
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers -k "bash and raw"
+tools/run-tests payload-invocation --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers -k "bash and materialized"
+```
+
+Select `powershell` or `pwsh` on native Windows. The path-gated workflow
+requires all 26 controls per native shell without skips. Actual offline UV
+and prepared CPython 3.11.18 read raw and materialized registries with BOM,
+LF/CRLF, quoted Unicode YAML escapes, legacy repository keys, `srcroot`,
+home expansion and an apostrophe in the library name. Vendored/checkout
+precedence and source-qualified refusal precede selection. Missing registry,
+library, prepared interpreter, UV or reader closure and malformed input
+retain optional common-checkout fallback without acquisition or ambient
+Python. Caller environment, registry and runtime bytes remain unchanged.
+Reports measure the finite lookup rather than full installation latency.
+The existing real checkout-stamp control additionally removes the fixture's
+source trees and verifies all three reader assets in the detached snapshot.
+These are source fixtures, not installed-host or SSH-continuity qualification.
