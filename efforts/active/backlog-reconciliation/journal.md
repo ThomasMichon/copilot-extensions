@@ -3,6 +3,7 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Controller/configuration and handover refinements, with nine unchanged finite contracts](journal/2026/11.29-controller-configuration-and-handover-refinements.md)
 - [2026-11-29 - New hosted query request, pool-assignment refinement, typing gaps and complete 572-open observation](journal/2026/11.29-hosted-query-inflow-and-assignment-refinement.md)
 
 - [2026-11-29 - Bounded #8826 source milestone credited; thirty finite consumer/qualification outcomes retained](journal/2026/11.29-bounded-source-milestone-and-retained-consumers.md)
