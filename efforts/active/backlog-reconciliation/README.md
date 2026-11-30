@@ -522,6 +522,15 @@ the non-public approval conversation.
 
 ## Plan
 
+The [controller, configuration and handover comparison](journal/2026/11.29-controller-configuration-and-handover-refinements.md)
+resolves four actual later discussion gaps across #10377/#10397/#10486 and
+reuses nine unchanged complete studies. Bounded source/fixture claims remain
+distinct from original incoming, reattachment, installed and operational
+acceptance; explicit qualification pauses and owners remain. Twelve pairs
+become current-retained: at the retained actual 572 identities there are
+160 pending and 353 current-retained. No new census, whole-original credit,
+issue effect, final unit, native or source/copy/resource waiver follows.
+
 The [hosted-query and assignment-refinement comparison](journal/2026/11.29-hosted-query-inflow-and-assignment-refinement.md)
 qualifies and reads new #15091, plus three specifically unstudied #9709/#9807
 refinements. Assignment admission no longer consumes running capacity in the

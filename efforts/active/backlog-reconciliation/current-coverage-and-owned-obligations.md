@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [controller, configuration and handover comparison](journal/2026/11.29-controller-configuration-and-handover-refinements.md)
+reads four actual later member messages across #10377/#10397/#10486 and
+reuses nine unchanged complete studies after current metadata qualification.
+Controller selection, configuration/default-hook release and incoming fixture
+claims retain their source/native/release/installed distinctions and existing
+owners; explicit pauses, finite alternatives and amended budgets remain.
+Twelve research pairs become current-retained: at retained 572 actual
+identities there are 160 pending, 353 current-retained, 36 retained-prior,
+eleven retained-new, six spent-open, five excluded and one coordination record.
+No new census, whole-original credit, issue effect, final unit, native run
+or source/copy/resource waiver follows.
+
 The [hosted-query and assignment-refinement comparison](journal/2026/11.29-hosted-query-inflow-and-assignment-refinement.md)
 adds qualified new #15091, reads the three actual later #9709/#9807 discussion
 gaps and reuses sixteen unchanged studies. Matching-pool assignment and
