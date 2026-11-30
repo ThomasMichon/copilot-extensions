@@ -716,6 +716,9 @@ def test_executing_cli_disclosure_matches_actual_parser(
     assert json.loads(capsys.readouterr().out) == {
         "schema": "agent-bridge.cli-contracts", "version": 1,
         "contracts": {
+            "agent-bridge.potential-targets": {
+                "version": 1, "capabilities": ["passive-placement-inventory"],
+            },
             "agent-bridge.send": {
                 "version": 1, "capabilities": ["native-send-settlement"],
             },
