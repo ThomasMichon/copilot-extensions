@@ -522,16 +522,18 @@ the non-public approval conversation.
 
 ## Plan
 
-The [registration, messaging and owned-delivery comparison](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md)
-qualifies forty-four pending identities, reuses their stronger prior studies
-and reads four actual later registration/lookup/messaging messages.
-Forty pairs become current-retained while four particular source, automation
-discussion and historical-correspondence gaps remain pending. Existing owners,
-admission-only supersession and all finite acceptance distinctions remain;
-four known source candidates are independently still unmerged.
-At retained 572 actual identities there are 86 pending and 427 current-retained.
-No original credit, issue effect, final unit, native or source/copy/resource
-waiver follows.
+The [idle-submission and specific-gap comparison](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
+accounts for the preceding eighty-six pending identities. Nine later messages
+and six historical discussion revisions retain the actual at-least-once
+consumer requirement, separate producer/consumer claims, finite source/release
+credit and owner-only routing work. Forty-five studies become current-retained;
+forty-one actual source/copy/provenance/history/partial-discussion gaps remain.
+The #11118 merged StrictMode patch receives finite credit, not unproved current
+whole-installer completion. At retained 572 actual identities there are
+41 pending and 472 current-retained. No issue, final-unit, original-credit,
+native, source/copy or resource effect follows. The preceding
+[forty-four-identity comparison](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md)
+and its factual publication remain in the journal.
 
 The [native, owner and consumer comparison](journal/2026/11.29-native-owner-and-consumer-retentions.md)
 reuses thirty-four complete studies after current metadata qualification.

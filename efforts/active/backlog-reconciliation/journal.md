@@ -3,6 +3,7 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - At-least-once idle submission, forty-five current retentions and forty-one specific pending research gaps](journal/2026/11.29-idle-submission-and-specific-research-gaps.md)
 - [2026-11-29 - Four later registration/lookup/messaging messages, forty current issue-level retentions and four particular research gaps](journal/2026/11.29-registration-messaging-and-owned-delivery-retentions.md)
 - [2026-11-29 - Thirty-four retained native/owner/consumer contracts and two actual historical-original gaps](journal/2026/11.29-native-owner-and-consumer-retentions.md)
 - [2026-11-29 - Controller/configuration and handover refinements, with nine unchanged finite contracts](journal/2026/11.29-controller-configuration-and-handover-refinements.md)
