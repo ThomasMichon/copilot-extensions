@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [changed-acceptance and retained-lifecycle comparison](journal/2026/11.29-changed-acceptance-and-retained-lifecycles.md)
+records #14336's expanded all-command tracing contract, later bounded owner
+claims and a controlled #11966 TTY recurrence. Eleven research pairs become
+current-retained through changed-message reads or unchanged complete-study
+reuse. #13775/#11819 remain partial-current-discussion gaps and #6237 retains
+its source restriction. At retained 571 actual identities there are
+260 pending and 253 current-retained; historical frames remain unchanged.
+No finite source slice, passing cleanup or intention establishes whole parent
+completion, installed acceptance or a new operation/resource grant.
+
 The [four-inflow report comparison](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md)
 qualifies and reads the four previously metadata-only originals. #15034's
 exact promotion #15033 and source release establish same-run attempt-two

@@ -7,6 +7,20 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [changed-acceptance and retained-lifecycle comparison](journal/2026/11.29-changed-acceptance-and-retained-lifecycles.md)
+qualifies current metadata before reading changed generations. #14336 now
+requires all successful and failed command traces; #14304/#13386 retain
+whole lifecycle and parent acceptance despite attributed finite source
+deliveries. A controlled new #11966 recurrence retains the failed installed
+TTY exercise independently of successful evidence cleanup. Complete unchanged
+keeper studies are reused without new whole-original credit.
+Eleven outcome/gap pairs become current-retained. At the retained actual
+571 identities there are 260 pending, 253 current-retained, 36 retained-prior,
+ten retained-new, six spent-open, five excluded and one coordination record.
+#13775/#11819 remain partial and #6237 remains restricted. There is no new
+census, issue effect, final verification unit, native execution or custody
+waiver; earlier partitions below remain historical.
+
 The [four-inflow report comparison](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md)
 qualifies the four previously metadata-only arrivals and reads their whole
 originals. After reviewed #15077, a separate final unit, disclosed
