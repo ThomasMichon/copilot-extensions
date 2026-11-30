@@ -389,8 +389,10 @@ core of the principles above; a reviewer checks a change against these.
   each flow stage that can fail emits symmetric **start + end** marks, and one
   launch flow is tied together by a **`launch_id`** stamped on every record so a
   trace is reconstructable across process boundaries rather than guessed by
-  timestamp. Verbose per-launch detail is quarantined to the ephemeral setup-log
-  tier. (Serves *Vision plugins/agent-worktrees* — owns the event log + lifecycle
+  timestamp. Verbose detail stays out of the coarse activity log; command traces
+  needed for later investigation use the existing diagnostic retention and
+  discovery owners rather than relying on ephemeral setup files.
+  (Serves *Vision plugins/agent-worktrees* — owns the event log + lifecycle
   hooks; see [`lifecycle-activity-logging.md`](lifecycle-activity-logging.md).)
 - **Session discovery never sweeps the state root.** Linking a worktree to its
   Copilot session(s) resolves subfolders of the session-state root by **exact
