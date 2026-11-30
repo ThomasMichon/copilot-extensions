@@ -7,6 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [frozen-generation recovery and retained-receiver comparison](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
+binds #11560's same-run recovery to its exact reported source, merged frozen
+candidate and published release metadata. Only that finite incident is a
+conditional completion candidate; #11164's three technical cases and
+#11559's independent follow-ups remain OPEN. At the fresh paired complete
+573-identity observation there are 275 pending, 239 current-retained,
+36 retained-prior, ten retained-new, one candidate, six spent-open,
+five excluded and one coordination record. Four new automation-creator
+identities remain metadata-only; unrelated #14983 is provider-closed without
+campaign fulfillment credit. Historical observations remain unchanged.
+No tracker effect, final verification unit, native execution or source/copy
+waiver occurs.
+
 The [whole Resume and attestation report comparison](journal/2026/11.29-resume-recurrences-and-attestation-errors.md)
 qualifies three originals and all twenty-four automation discussion
 generations before reading all 39 discussions. #10945/#10946 retain their

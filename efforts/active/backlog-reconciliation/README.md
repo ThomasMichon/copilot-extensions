@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [frozen-generation recovery and retained-receiver comparison](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
+establishes #11560's exact source/candidate delivery correspondence and proposes
+its finite `COMPLETED` disposition after separate review, final verification
+and audit.
+#11164's three technical cases and #11559's independent follow-ups remain OPEN.
+A fresh paired complete census measures 573 whole OPEN, with four metadata-only
+arrivals and one unrelated departure since the actual 570-identity observation.
+No tracker effect, spent-unit reset, native operation or source/custody waiver
+follows from this proposal.
+
 The [whole Resume and attestation report comparison](journal/2026/11.29-resume-recurrences-and-attestation-errors.md)
 qualifies three originals and every automation update before reading all
 39 discussions. #10945/#10946 retain distinct later native failures and their
