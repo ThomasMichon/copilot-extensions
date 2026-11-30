@@ -95,6 +95,9 @@ async def test_slow_driver_policy_resolution_keeps_a_finite_deadline(
     target.user = None
 
     async def run(argv: list[str], *, timeout: float, **kwargs: Any) -> tuple[int, bytes, bytes]:
+        if "--driver-exec-only" in argv:
+            calls.append("legacy-refresh")
+            return 2, b"", b"unrecognized argument"
         operation = "inspect" if "inspect" in argv else (
             "namespace-resolve" if "namespace-resolve" in argv else "exec"
         )
@@ -116,11 +119,11 @@ async def test_slow_driver_policy_resolution_keeps_a_finite_deadline(
     if required_seconds == 75:
         with pytest.raises(AgentHostingError, match="provider command timed out"):
             await query_provider_policy(target, operation="launch")
-        assert calls == ["inspect"]
+        assert calls == ["legacy-refresh", "inspect"]
     else:
         result = await query_provider_policy(target, operation="launch")
         assert result["allowed"] is True
-        assert calls == ["inspect", "namespace-resolve", "exec"]
+        assert calls == ["legacy-refresh", "inspect", "namespace-resolve", "exec"]
 
 
 @pytest.mark.asyncio
