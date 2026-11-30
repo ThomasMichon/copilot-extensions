@@ -7,6 +7,16 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [bounded-source and retained-consumer comparison](journal/2026/11.29-bounded-source-milestone-and-retained-consumers.md)
+credits #8370's reported first #8826 source milestone after independent
+merge/head metadata confirmation, not whole producer/consumer or installed
+completion. Twenty-nine unchanged contract studies are reused after current
+qualification. Thirty pairs become current-retained: at retained 571 actual
+identities there are 190 pending, 323 current-retained, 36 retained-prior,
+ten retained-new, six spent-open, five excluded and one coordination record.
+No new census, whole-original credit, issue effect, final unit, native run
+or source/copy/resource waiver follows.
+
 The [transfer, native and update-boundary comparison](journal/2026/11.29-transfer-native-and-update-boundaries.md)
 reuses fourteen existing contract studies after complete current metadata
 qualification, without repeated body reads or new implementation proof.
