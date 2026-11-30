@@ -325,6 +325,9 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
 - [x] Publish a consumer migration recipe and staged compatibility tests.
   Consumers re-sync the shared engine and remove duplicated orchestration;
   adapter-only patches are not a substitute for shared fixes.
+- [ ] Qualify the [hosted query selector and optional metadata contract](hosted-query-selectors.md)
+  under #15091 before richer Python-client calls; preserve existing query,
+  source-domain and standalone-service owners and baseline GET behavior.
 - [x] Qualify release, actual consumed source and a separately authorized
   rollout. Keep merged, released, consumed and serving evidence distinct.
 
@@ -371,6 +374,8 @@ separately budgeted reconciliation; this proposal authorizes no live operation.
   distinguishes source retention, required actor-free cases and native execution.
 - [ ] Require separate consumer evidence: shared-engine calls, exact vendored
   provenance, stable retrieval results and measured stage counts on real deltas.
+- [ ] Qualify [hosted query transport and mixed-version refusal](hosted-query-selectors.md#validation-plan)
+  without silently dropping selectors or changing ordinary callers.
 - [x] Qualify the [standalone provider-source matrix](standalone-provider-sources.md#validation-matrix):
   strict parsing, positive external selection, actual selected-core/worker
   support and pre-effect refusal across upgrade/rollback; native composition
@@ -385,6 +390,13 @@ Implementation should use dependency-ordered, reviewable PRs, with explicit
 source-owner coordination rather than one large rewrite.
 
 ## Journal
+
+### 2026-11-29 - Hosted query selector proposal
+
+[The finite proposal](hosted-query-selectors.md) preserves existing matching
+and serialization defaults while specifying required-selector negotiation,
+strict read requests and mixed-version/rollback tests under #15091.
+No runtime or live caller changes are claimed.
 
 ### 2026-11-29 - Absent vector deletion qualification
 
