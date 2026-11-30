@@ -113,7 +113,7 @@ The realization below is **agent-recommended**. The plan gate cleared in
   error coverage; retain incomplete/unknown outcomes explicitly.
 - [x] Review the finite inventory, privacy/stream/lifetime contract and
   validation matrix before implementing.
-- [ ] Review the all-command trace contract and validation delta, prioritizing
+- [x] Review the all-command trace contract and validation delta, prioritizing
   successful and failed worktree launch/resume attempts and later-agent discovery.
 
 ### Phase 2 - Extend existing evidence and entry owners
@@ -186,6 +186,8 @@ required checks and native qualification. Its containing release and installed
 proof remain separate. The standalone Node caller landed in #14500 with
 current-head review and required checks; its containing release and installed
 proof remain separate.
+The expanded all-command trace contract and launch/resume-first validation plan
+landed in #15079. Implementation of that expanded contract remains open.
 POSIX automatic activation is
 an explicitly open slice: its native fork/signal/cancellation prototype remains
 owned by this effort, not abandoned or treated as deployed. The standalone Node error-path
