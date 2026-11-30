@@ -1,0 +1,9 @@
+{
+  "comment": "Keep standalone Host inventory reads off the HTTP event loop and bound shared observer waits.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

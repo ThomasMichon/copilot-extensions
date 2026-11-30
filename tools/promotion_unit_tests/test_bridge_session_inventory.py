@@ -1670,6 +1670,46 @@ def test_host_observation_filters_service_and_exact_birth_without_controller_ado
     assert rows[0]["registration"]["controller"] == "original_owner"
     assert "private-control" not in json.dumps(rows)
 
+    loop = SimpleNamespace()
+    starts: list[None] = []
+
+    class Future:
+        value: Any = None
+
+        def done(self) -> bool:
+            return self.value is not None
+
+        def set_result(self, value: Any) -> None:
+            self.value = value
+
+        def get_loop(self) -> Any:
+            return loop
+
+    class Reader:
+        def __init__(self, *, target: Any, **_kwargs: Any) -> None:
+            self.target = target
+
+        def start(self) -> None:
+            starts.append(None)
+            self.target()
+
+    async def wait(future: Future, **_kwargs: Any) -> Any:
+        return future.value
+
+    loop.create_future = Future
+    loop.call_soon_threadsafe = lambda callback, value: callback(value)
+    monkeypatch.setattr(hosts, "threading", SimpleNamespace(Thread=Reader))
+    monkeypatch.setattr(hosts, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: loop, wait_for=wait, shield=lambda future: future,
+        TimeoutError=TimeoutError,
+    ))
+    app_state = SimpleNamespace()
+    for _ in range(2):
+        with pytest.raises(StopIteration) as completed:
+            hosts.observe_registered_hosts(app_state).send(None)
+        assert completed.value.value == (rows, evidence)
+    assert len(starts) == 2  # A completed observation is not fresh cache credit.
+
 
 def test_managed_listing_reader_preserves_arrays_and_isolates_qualified_catalog_rows(
     monkeypatch: pytest.MonkeyPatch,

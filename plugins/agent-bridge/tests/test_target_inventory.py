@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 import json
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -400,3 +402,115 @@ async def test_launch_produced_host_record_without_cwd_is_counted_once(
     assert len(hosts) == 1
     assert hosts[0]["kind"] == ("managed" if managed else "session_host")
     assert "session_host" in hosts[0]["sources"] and "daemon-instance" in hosts[0]["sources"]
+
+
+@pytest.mark.asyncio
+async def test_blocked_standalone_read_preserves_health_and_coalesces_cancelled_observers(
+    metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    import httpx
+
+    from agent_bridge.routes import health
+    from agent_bridge.session_host import registered_inventory
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    reads: list[None] = []
+    host = {
+        "kind": "session_host", "handle": "standalone-native", "sources": ["daemon-instance"],
+        "registration": {
+            "session_id": "standalone-native", "host_pid": 123,
+            "host_process_start_time": "birth-123", "boundary": "local",
+            "cwd": "/standalone", "liveness": "observed",
+        },
+    }
+
+    def blocked() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        reads.append(None)
+        entered.set()
+        try:
+            if not release.wait(10):
+                return [], {"availability": "unavailable", "reason": "fixture_deadline"}
+            return [host], {"availability": "available"}
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(registered_inventory, "_READ_WAIT_SECONDS", 20.0)
+    monkeypatch.setattr(health, "observe_worktree_writer", lambda: {})
+    bound = metadata_boundary
+    cache = worktrees.WorktreeDiscoveryCache()
+    cache._cache = {"example": [bound.entry]}
+    app = FastAPI()
+    app.state.session_manager = bound.manager
+    app.state.resolver = bound.request.app.state.resolver
+    app.state.worktree_discovery_cache = cache
+    app.include_router(worktree_native_resume.router)
+    app.include_router(health.router)
+    bound.db.register_live_session(
+        "extension-only", machine="fixture-machine", cwd=None, worktree_id=None,
+        repo="example-project", branch=None, pid=None, role=None, now=time.time(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://fixture",
+    ) as api:
+        monkeypatch.setattr(
+            registered_inventory, "registered_hosts", lambda: ([], {"availability": "available"}),
+        )
+        assert (await api.get("/api/v1/targets")).status_code == 200
+        assert (await api.get("/health")).status_code == 200
+        monkeypatch.setattr(registered_inventory, "registered_hosts", blocked)
+        original = asyncio.create_task(api.get("/api/v1/targets"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert (await api.get("/health")).status_code == 200
+            assert not finished.is_set(), "the registry read blocked HTTP handling"
+            original.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await original
+            monkeypatch.setattr(registered_inventory, "_READ_WAIT_SECONDS", .02)
+            responses = await asyncio.gather(
+                api.get("/api/v1/targets"), api.get("/api/v1/targets"),
+            )
+            for response in responses:
+                report = response.json()
+                assert report["sources"]["standalone_session_host"] == {
+                    "availability": "unavailable", "reason": "host_observation_pending",
+                }
+                assert any(item["handle"] == "extension-only" for item in report["targets"])
+            assert len(reads) == 1
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 5)
+            recovered = (await api.get("/api/v1/targets")).json()
+            assert recovered["sources"]["standalone_session_host"]["availability"] == "available"
+            assert any(item["handle"] == "standalone-native" for item in recovered["targets"])
+            assert not bound.calls
+            bound.manager.start_session.assert_not_called()
+            bound.manager.resume_session.assert_not_called()
+        finally:
+            release.set()
+            if not original.done():
+                original.cancel()
+            await asyncio.gather(original, return_exceptions=True)
+            assert await asyncio.to_thread(finished.wait, 5)
+
+
+@pytest.mark.asyncio
+async def test_standalone_observation_error_preserves_other_inventory_sources(
+    metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.session_host import registered_inventory
+
+    def unavailable() -> Any:
+        raise OSError("controlled registry read failure")
+
+    monkeypatch.setattr(registered_inventory, "registered_hosts", unavailable)
+    bound = metadata_boundary
+    cache = worktrees.WorktreeDiscoveryCache()
+    cache._cache = {"example": [bound.entry]}
+    bound.request.app.state.worktree_discovery_cache = cache
+    report = await worktree_native_resume.list_targets(bound.request)
+    assert report["sources"]["standalone_session_host"] == {
+        "availability": "unavailable", "reason": "OSError",
+    }
+    assert any(item["kind"] == "worktree" for item in report["targets"])
+    assert not bound.calls
