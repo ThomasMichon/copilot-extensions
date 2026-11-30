@@ -7,16 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [late TTY recurrence and bounded receiving proposal](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md)
-resolves #12670's sole-discussion producer gap and preserves two independently
-OPEN input/execution cases. Its exact lossless addition fits the complete
-existing #11966 body with all prior cases, discussions and custodians intact.
-Reviewed intent, actual whole receiving and current custody/routing audits
-still precede any conditional NOT_PLANNED generated-token retirement.
-At the retained actual 573 identities, there are 36 pending,
-475 current-retained, one candidate, 36 retained-prior, thirteen retained-new,
-six spent-open, five excluded and one coordination record. No new census,
-issue effect, technical/native completion or resource transfer follows.
+The [late TTY recurrence and audited outcome](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md#actual-whole-receiving-and-independent-tracking-retirement)
+verifies complete lossless receiving of both #12670 execution cases in OPEN
+#11966, then independent NOT_PLANNED retirement of the redundant report token.
+The original, old recurrence, disclosed acknowledgment, all 130 technical keys,
+incumbent discussions, original/unregistered acceptance and custody remain.
+Receiver-first recurrence routing passes before and after closure; this is
+one tracking reduction, not a technical fix. The complete paired count remains
+573 because qualified new #15138 offsets that sole departure. At those actual
+identities there are 36 pending, 475 current-retained, 36 retained-prior,
+fourteen retained-new, six spent-open, five excluded and one coordination record.
+The new live-only inventory/hosting/per-host status request remains OPEN without
+source/native/fleet proof or a new implementation assignment. No source/copy,
+native, resource or earlier qualification boundary is renewed.
 
 The [four-report origin and finite ratchet comparison](journal/2026/11.30-four-report-origins-and-finite-ratchet-correction.md)
 resolves actual producer/original-purpose gaps for #9868/#9871/#13268/#13269.
