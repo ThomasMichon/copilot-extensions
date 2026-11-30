@@ -110,3 +110,77 @@ def test_fallback_dedented_comment_ends_block_without_becoming_content() -> None
 ])
 def test_fallback_preserves_whitespace_content_and_folded_boundaries(body: str, expected: str) -> None:
     assert _module()._parse_simple_yaml(body) == {"description": expected}
+
+
+@pytest.mark.parametrize(("key", "expected"), [
+    ("other.repo", "other.repo"),
+    (".hidden", ".hidden"),
+    ("owner/repo", "owner/repo"),
+    ("2026-notes", "2026-notes"),
+    ("other repo", "other repo"),
+    ("nan", "nan"),
+    ("NaN", "NaN"),
+    ("inf", "inf"),
+    ("Infinity", "Infinity"),
+    ("true", "true"),
+    ("null", "null"),
+    ("'quoted.repo'", "quoted.repo"),
+    ('"quoted: repo"', "quoted: repo"),
+    ("'owner''s repo'", "owner's repo"),
+])
+@pytest.mark.parametrize("flow", [False, True])
+def test_fallback_preserves_legacy_registry_string_keys(
+    key: str, expected: str, flow: bool,
+) -> None:
+    body = "repos: {" + key + ": {}}\n" if flow else f"repos:\n  {key}: {{}}\n"
+    assert _module()._parse_simple_yaml(body) == {"repos": {expected: {}}}
+
+
+@pytest.mark.parametrize("flow", [False, True])
+@pytest.mark.parametrize("name", ["other.repo", "nan", "null"])
+def test_fallback_rejects_duplicate_keys_after_quote_decoding(flow: bool, name: str) -> None:
+    module = _module()
+    body = (
+        f'repos: {{{name}: {{}}, "{name}": {{}}}}\n'
+        if flow else f'repos:\n  {name}: {{}}\n  "{name}": {{}}\n'
+    )
+    with pytest.raises(module.ConfigError, match="duplicate key: " + name):
+        module._parse_simple_yaml(body)
+
+
+@pytest.mark.parametrize("key", ["&repo", "*repo", "!repo", "[repo]", "{repo: empty}"])
+def test_fallback_requires_quotes_for_non_scalar_key_syntax(key: str) -> None:
+    module = _module()
+    with pytest.raises(module.ConfigError):
+        module._parse_simple_yaml(f"repos:\n  {key}: {{}}\n")
+    assert module._parse_simple_yaml(f'repos:\n  "{key}": {{}}\n') == {"repos": {key: {}}}
+
+
+@pytest.mark.parametrize("header", ["", "# legacy registry\n"])
+def test_fallback_accepts_document_leading_bom(header: str) -> None:
+    assert _module()._parse_simple_yaml(
+        "\ufeff" + header + "repos:\n  copilot-extensions: {}\n",
+    ) == {"repos": {"copilot-extensions": {}}}
+
+
+def test_fallback_preserves_bom_inside_a_quoted_key() -> None:
+    assert _module()._parse_simple_yaml('repos:\n  "\ufeffname": {}\n') == {
+        "repos": {"\ufeffname": {}},
+    }
+
+
+@pytest.mark.parametrize(("encoded", "expected"), [
+    (r"C:/Users/Ren\xE9/\u03bb/\U0001F680", "C:/Users/Ren\u00e9/\u03bb/\U0001f680"),
+    (r"\0\a\b\t\n\v\f\r\e\ \N\_\L\P", "\0\a\b\t\n\v\f\r\x1b \x85\xa0\u2028\u2029"),
+    (r'quote\" slash\/ backslash\\xE9', 'quote" slash/ backslash\\xE9'),
+])
+def test_fallback_decodes_yaml_quoted_keys_and_values(encoded: str, expected: str) -> None:
+    quoted = '"' + encoded + '"'
+    assert _module()._parse_simple_yaml(quoted + ": " + quoted + "\n") == {expected: expected}
+
+
+@pytest.mark.parametrize("encoded", [r"\xE", r"\xGG", r"\U00110000", r"\U0001F68", r"\q"])
+def test_fallback_rejects_invalid_yaml_quoted_escapes(encoded: str) -> None:
+    module = _module()
+    with pytest.raises(module.ConfigError, match="invalid quoted scalar"):
+        module._parse_simple_yaml('path: "' + encoded + '"\n')

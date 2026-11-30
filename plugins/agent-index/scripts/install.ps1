@@ -1245,25 +1245,33 @@ function Resolve-VendoredLib {
     $gitRepos = Join-Path $env:USERPROFILE '.git-repos'
     if (Test-Path $gitRepos) {
         try {
-            $result = & python3 -c @"
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+            $python = Get-BootstrapPython
+            if ($python) {
+                $probe = @'
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
 repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
 if repo:
     p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$LibName')
+    lib = os.path.join(p, 'libs', sys.argv[3])
     if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-"@ 2>$null
-            if ($LASTEXITCODE -eq 0 -and $result) {
-                return $result.Trim()
+'@
+                $nativeError = ''
+                $result = Invoke-Hidden -FilePath $python -ArgList @(
+                    '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $PSScriptRoot, $gitRepos, $LibName
+                ) -ErrorOutput ([ref]$nativeError) -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000 `
+                    -CaptureEncoding ([Text.UTF8Encoding]::new($false))
+                if ($LASTEXITCODE -eq 0 -and $result) {
+                    return $result.Trim()
+                }
             }
         } catch { }
     }
