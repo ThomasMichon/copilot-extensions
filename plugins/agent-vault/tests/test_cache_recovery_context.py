@@ -172,3 +172,63 @@ def test_helper_refuses_native_default_without_a_selected_root(
         SimpleNamespace(buffer=io.BytesIO(json.dumps(request).encode())),
     )
     assert cache_recovery._main() == 1
+
+
+@pytest.fixture
+def pinned_cache(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> PersistentCache:
+    monkeypatch.delenv("AGENT_CONFIGURATION_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.setenv(
+        config.PINNED_CONTEXT_ENV,
+        json.dumps(
+            {
+                "version": 1,
+                "kpdb": str(isolated.parent / "example.kdbx"),
+                "group": "",
+                "vault_name": "",
+                "port": 19999,
+            }
+        ),
+    )
+    cache = PersistentCache(isolated)
+    assert cache.put("Example/value", "password", "fixture")
+    return cache
+
+
+@pytest.mark.parametrize("native", ["malformed", "removed-default"])
+def test_real_pinned_inspector_ignores_unrelated_native_defaults(
+    pinned_cache: PersistentCache,
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    native: str,
+) -> None:
+    path = isolated.parent / "unrelated.json"
+    path.write_text(
+        "{"
+        if native == "malformed"
+        else json.dumps({"default_configuration_root": str(isolated.parent / "removed")}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(path))
+    before = {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+    assert pinned_cache.prepare() == {"state": "ready"}
+    assert before == {name: (isolated / name).read_bytes() for name in cache_recovery.FILES}
+
+
+@pytest.mark.parametrize("selection", ["invocation", "resident"])
+def test_real_pinned_inspector_still_validates_explicit_roots(
+    pinned_cache: PersistentCache,
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selection: str,
+) -> None:
+    missing = str(isolated.parent / "removed-project")
+    if selection == "resident":
+        monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", missing)
+    with (
+        use_configuration_root(missing) if selection == "invocation" else contextlib.nullcontext()
+    ):
+        with pytest.raises(CacheProtectionError, match="helper failed"):
+            pinned_cache.prepare()

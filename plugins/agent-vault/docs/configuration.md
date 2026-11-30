@@ -75,6 +75,8 @@ native configuration selectors remain unchanged; recovery never selects a
 different Vault merely because inspection runs in another process.
 When no root was selected, the extension-provider hint remains absent rather
 than becoming cwd. Native-default provenance always requires a selected root.
+Pinned calls without an invocation or resident root do not consult unrelated
+native defaults during recovery. Explicit roots retain directory validation.
 
 A malformed, missing or unsafe selected default refuses rather than selecting
 another database; an unrelated default cannot veto an explicit owner.

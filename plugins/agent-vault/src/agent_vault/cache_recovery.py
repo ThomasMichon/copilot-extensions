@@ -18,7 +18,9 @@ from typing import Any, cast
 from . import config
 from .cache import _path_exists
 from .cache_dpapi import CacheProtectionError
+from .configuration_scope import configuration_source as resident_configuration_source
 from .identity_context import identity_cache_digest
+from .invocation import configuration_root as invocation_configuration_root
 from .ssh_key_files import (
     WindowsSecurity, _ordinary, _publication_lock, _read, _require, _sync, _write,
 )
@@ -320,7 +322,13 @@ def _inspect_bounded(
     from agent_procutil.owned_budget import OwnedExecutionBudget
     from agent_procutil.owned_process import run_caller_owned
 
-    root, native_default = config.configuration_selection(strict=True)
+    root, native_default = None, False
+    if (
+        config.PINNED_CONTEXT_ENV not in os.environ
+        or invocation_configuration_root() is not None
+        or resident_configuration_source() is not None
+    ):
+        root, native_default = config.configuration_selection(strict=True)
     try:
         result = run_caller_owned(
             [sys.executable, "-I", "-c", _HELPER_BOOTSTRAP,
