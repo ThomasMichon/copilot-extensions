@@ -34,6 +34,7 @@ class UpdateRun:
     def __init__(self) -> None:
         self._human = _human_operation("update/manager") if _human_operation is not None else None
         self._self_update_human: HumanOperation | None = None
+        self._suite_failure: tuple[str, str, bool] | None = None
         if self._human is not None:
             self._human.__enter__()
         try:
@@ -58,7 +59,7 @@ class UpdateRun:
 
     @contextlib.contextmanager
     def self_update_phase(self) -> Iterator[None]:
-        telemetry = (
+        phase = (
             self._run.phase("manager_self_update", action="self_update")
             if self._run is not None else contextlib.nullcontext()
         )
@@ -66,10 +67,14 @@ class UpdateRun:
             _human_operation("manager_self_update")
             if _human_operation is not None else contextlib.nullcontext()
         )
-        with scope as human, telemetry:
+        with scope as human, phase as result:
             self._self_update_human = human
             try:
                 yield
+                if result is not None and self._suite_failure is not None:
+                    code, detail, _ = self._suite_failure
+                    result.outcome = telemetry.COMMAND_FAILED
+                    result.error = {"code": code, "message": detail}
             finally:
                 self._self_update_human = None
 
@@ -80,8 +85,9 @@ class UpdateRun:
         else:
             print(message)
 
-    def record_self_update(self, action: str, cutover_failed: bool, detail: str | None) -> None:
-        """A failed update or cutover is required; a skipped update is advisory."""
+    def record_self_update(self, action: str, cutover_failed: bool, detail: str | None,
+                           *, engine_pending: bool = False) -> None:
+        """Report the phase now; a suite failure determines the exit only if the engine succeeds."""
         state = (
             "failed" if cutover_failed or action == "error" else "done" if action == "updated"
             else "current" if action == "already-current"
@@ -89,6 +95,10 @@ class UpdateRun:
         )
         if self._self_update_human is not None:
             self._self_update_human.complete(state, detail or "")
+        if engine_pending and (cutover_failed or action == "error"):
+            code = "cutover_failed" if cutover_failed else "self_update_failed"
+            self._suite_failure = (code, detail or "", action == "updated")
+            return
         if self._run is None:
             return
         required, error = True, None
@@ -105,6 +115,17 @@ class UpdateRun:
             outcome = telemetry.SKIPPED
         self._run.target("manager_self_update", "manager", outcome, required=required,
                          changed=action == "updated", detail=detail, error=error)
+
+    def _settle_suite_failure(self, rc: int) -> int:
+        if self._suite_failure is None:
+            return rc
+        code, detail, changed = self._suite_failure
+        self._suite_failure = None
+        if self._run is not None:
+            self._run.target("manager_self_update", "manager", telemetry.COMMAND_FAILED,
+                             required=rc == 0, changed=changed, detail=detail,
+                             error={"code": code, "message": detail})
+        return rc or 1
 
     def record_engine_error(self, message: str, *, missing: bool,
                             cause: BaseException | None = None) -> None:
@@ -132,6 +153,7 @@ class UpdateRun:
         but not to an independent Manager authentication failure.
         """
         try:
+            rc = self._settle_suite_failure(rc)
             if self._run is not None:
                 outcome: str | None
                 outcome, code = telemetry.outcome_for_exit_code(rc)
@@ -154,6 +176,7 @@ class UpdateRun:
 
     def abort(self, exc: BaseException) -> None:
         try:
+            self._settle_suite_failure(1)
             if self._run is not None:
                 outcome, error = telemetry.classify_exception(exc)
                 self._run.finish(outcome, error=error)

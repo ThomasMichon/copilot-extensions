@@ -142,6 +142,7 @@ def run_update_steps(
             run.say(f"mux-daemon cutover failed: {cutover}", state="failed")
         run.record_self_update(
             su.action, cutover_failed, str(cutover) if cutover_failed else su.reason,
+            engine_pending=True,
         )
     from . import manager_update_check
 
@@ -168,4 +169,4 @@ def run_update_steps(
         return 1
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4
-    return rc or int(cutover_failed or su.action == "error")
+    return rc
