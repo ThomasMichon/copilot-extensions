@@ -2326,8 +2326,10 @@ def test_standalone_watch_install_stays_cold(application: tuple[Path, Path, Path
     assert result.returncode == 0, result.stdout + result.stderr
     assert (root / "current-version").read_text().strip() == slot.name
     assert json.loads((slot / "install-success.json").read_bytes()) == {"state": "installed", "version": slot.name}
-    assert not (root / "state" / "watch-owner-transaction.json").exists()
-    assert not (root / "state" / "active.json").exists()
+    for directory in (Path(environment["AGENT_PULL_REQUESTS_HOME"]), root / "state", root / "run"):
+        assert not list(directory.glob("watch-*"))
+        assert not (directory / "agent-pull-requests-watch.lock").exists()
+        assert not (directory / "active.json").exists()
 
 
 def invoke(path: Path, arguments: list[str], caller: Path, environment: dict[str, str], *, host: str | None=None) -> subprocess.CompletedProcess[str]:
