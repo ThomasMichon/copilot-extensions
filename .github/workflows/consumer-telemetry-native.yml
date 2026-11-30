@@ -27,6 +27,7 @@ on:
       - "plugins/agent-bridge/tests/test_bridge_observation_cli.py"
       - "plugins/agent-bridge/tests/test_session_selection.py"
       - "plugins/agent-bridge/tests/test_target_inventory.py"
+      - "plugins/agent-bridge/tests/test_bridge_inventory.py"
       - "plugins/agent-bridge/tests/test_remote_native_prompt.py"
       - "plugins/agent-bridge/tests/test_remote_live_prompt.py"
       - "plugins/agent-bridge/tests/test_remote_live_prompt_http.py"
@@ -108,7 +109,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_target_inventory.py `
-            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error" `
+            --test-file tests/test_bridge_inventory.py `
+            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error or registered_retained_managed_native_keeps_its_hosting_mode" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -227,7 +229,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_target_inventory.py `
-            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error" `
+            --test-file tests/test_bridge_inventory.py `
+            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error or registered_retained_managed_native_keeps_its_hosting_mode" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -248,6 +248,39 @@ def test_caller_affinity_does_not_become_creator_provenance() -> None:
     assert row["creator_worktree"] is None
 
 
+@pytest.mark.parametrize("managed_status", ["stopped", "ended"])
+@pytest.mark.parametrize("warm_mux", [False, True])
+def test_registered_retained_managed_native_keeps_its_hosting_mode(
+    managed_status: str,
+    warm_mux: bool,
+) -> None:
+    item = workspace(live=True if warm_mux else None)
+    item["worktree"]["last_session_id"] = "native-a"
+    managed = {
+        "kind": "managed",
+        "handle": "control-a",
+        "session": {
+            "session_id": "control-a",
+            "acp_session_id": "native-a",
+            "worktree_id": "workspace-a",
+            "project": "demo",
+            "target_dir": item["worktree"]["path"],
+            "target_type": "local",
+            "status": managed_status,
+            "mode": "acp",
+        },
+    }
+    native = registration(item)
+    original = deepcopy([managed, native])
+    targets = [managed, native, *([item] if warm_mux else [])]
+    (row,) = project_bridges(targets, sources(), project="demo")["bridges"]
+    assert row["session_id"] == "native-a"
+    assert row["retained_managed_session_id"] == "control-a"
+    assert row["hosting"] == "acp"
+    assert row["transport"] == "local"
+    assert [managed, native] == original
+
+
 def test_only_live_anchor_conversations_appear_in_default_inventory() -> None:
     live = {
         "kind": "live",
