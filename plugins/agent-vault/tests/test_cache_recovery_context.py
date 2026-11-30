@@ -267,8 +267,8 @@ def test_real_pinned_inspector_still_validates_explicit_roots(
             pinned_cache.prepare()
 
 
-@pytest.mark.parametrize("selection", ["invocation", "resident"])
-def test_pinned_default_policy_is_read_only_inside_real_helper(
+@pytest.mark.parametrize("selection", ["invocation", "resident", "native-default"])
+def test_default_policy_is_read_only_inside_real_helper(
     pinned_cache: PersistentCache,
     isolated: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -280,6 +280,8 @@ def test_pinned_default_policy_is_read_only_inside_real_helper(
     native = isolated.parent / "native.json"
     native.write_text(json.dumps({"default_configuration_root": str(project)}), encoding="utf-8")
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    if selection == "native-default":
+        monkeypatch.delenv(config.PINNED_CONTEXT_ENV)
     if selection == "resident":
         monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", str(project))
         monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", True)
@@ -293,12 +295,15 @@ def test_pinned_default_policy_is_read_only_inside_real_helper(
         if selection == "invocation"
         else contextlib.nullcontext()
     ):
-        assert pinned_cache.prepare() == {"state": "ready"}
+        if selection == "native-default":
+            assert cache_recovery._inspect_bounded(isolated, None, None) == {"state": "compatible"}
+        else:
+            assert pinned_cache.prepare() == {"state": "ready"}
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
-@pytest.mark.parametrize("selection", ["invocation", "resident"])
-def test_real_pinned_default_fifo_stays_inside_helper_budget(
+@pytest.mark.parametrize("selection", ["invocation", "resident", "native-default"])
+def test_real_default_fifo_stays_inside_helper_budget(
     pinned_cache: PersistentCache,
     isolated: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -310,6 +315,8 @@ def test_real_pinned_default_fifo_stays_inside_helper_budget(
     native = isolated.parent / "native.fifo"
     getattr(os, "mkfifo")(native)
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    if selection == "native-default":
+        monkeypatch.delenv(config.PINNED_CONTEXT_ENV)
     if selection == "resident":
         monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", str(project))
         monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", True)

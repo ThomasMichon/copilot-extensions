@@ -81,7 +81,8 @@ When native-default provenance is present, the child revalidates that policy
 even for pinned or source-less inspection.
 An invocation or resident selection is copied from its bound state without
 rereading native policy in the parent; that inspection-time read stays within
-the helper's execution budget.
+the helper's execution budget. Unbound native-default discovery for inspection
+also runs inside that child budget.
 
 A malformed, missing or unsafe selected default refuses rather than selecting
 another database; an unrelated default cannot veto an explicit owner.

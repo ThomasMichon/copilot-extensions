@@ -329,8 +329,6 @@ def _inspect_bounded(
     if root is None:
         root = resident_configuration_source()
         native_default = resident_uses_native_default() if root is not None else False
-    if root is None and config.PINNED_CONTEXT_ENV not in os.environ:
-        root, native_default = config.configuration_selection(strict=True)
     try:
         result = run_caller_owned(
             [sys.executable, "-I", "-c", _HELPER_BOOTSTRAP,
@@ -566,11 +564,15 @@ def _main() -> int:
             )
         ):
             return 1
-        with use_configuration_root(
-            request["configuration_root"], native_default=request["native_default"],
-        ):
-            if request["native_default"]:
-                config.configuration_selection(strict=True)
+        with contextlib.ExitStack() as selection:
+            selection.enter_context(use_configuration_root(
+                request["configuration_root"], native_default=request["native_default"],
+            ))
+            if request["native_default"] or (
+                request["configuration_root"] is None and config.PINNED_CONTEXT_ENV not in os.environ
+            ):
+                root, native_default = config.configuration_selection(strict=True)
+                selection.enter_context(use_configuration_root(root, native_default=native_default))
             result = _inspect_original(
                 Path(request["base"]), request["source"], request["snapshot"],
                 coordinate=request["coordinate"],
