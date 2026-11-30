@@ -252,8 +252,9 @@ for pending, changed-facts and terminal refusal behavior.
 For agents
 that allow only **one session at a time** — CodeSpaces share a single
 checkout — `create` **refuses** if a session already exists rather than
-silently latching onto it. Continue the existing session with `send` (which
-resumes it if stopped) instead of replacing it. Ending it to free the CodeSpace
+silently latching onto it. Continue the existing session instead of replacing
+it: if it is stopped, `resume` it explicitly and verify the retained native ID
+before you `send`. Ending it to free the CodeSpace
 deletes its retained Bridge history; do that only under the separately
 authorized last-resort replacement procedure in
 [stop and resume](../../../docs/session-stop-and-resume.md).
@@ -372,9 +373,10 @@ session and whether that session's state is relevant to the work**:
 <agent-bridge catalog argv[0]> session-usage <session-id>   # how full is its context?
 ```
 
-- **Relevant** (same effort or owner) → `send` to continue it, including a
-  stopped session: `send` resumes the same conversation. Idle sessions continue
-  normally. A session that was stopped
+- **Relevant** (same effort or owner) → continue it. A running, idle session
+  continues with `send`. `send` refuses a stopped conversation: first `resume`
+  it through the supported resume path below, verify the returned native ID
+  matches the retained one, then `send`. A session that was stopped
   *mid-turn* can return `Operation cancelled by user` + an empty `end_turn` on
   the **first** reattached turn (a stale host cancel draining, not a broken
   resume) — just `send` again and it continues. Context pressure is handled by
@@ -386,8 +388,9 @@ session and whether that session's state is relevant to the work**:
   is a last resort after resume cannot recover the session, or an explicit
   successor handoff; never routine `end` plus `create`.
 
-`send` is the safe default; it reuses/resumes and drains a stale cancel after
-one turn. Reach for `create` only when no retained session exists for the work,
+Continuing the retained session is the safe default: `send` reuses a running
+session and drains a stale cancel after one turn, and an explicit `resume`
+reattaches a stopped one. Reach for `create` only when no retained session exists for the work,
 or after the last-resort conditions above. See the *Resume on drop* section of
 the skill for the cause.
 

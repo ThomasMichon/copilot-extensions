@@ -287,14 +287,18 @@ By default, preserve the session, capture the trace below, and file a bug. When
 the operator authorizes remediation, stop the activation and resume the **same**
 session; do not delete it. Follow
 [stop and resume](../../docs/session-stop-and-resume.md): retain the native
-conversation ID, stop gracefully, verify the process exited, then resume:
+conversation ID, stop gracefully, verify the process exited, then resume
+explicitly (`send` refuses a stopped conversation):
 
 ```bash
 <agent-bridge catalog argv[0]> stop <session>              # preserves the conversation
-<agent-bridge catalog argv[0]> send <session> "<low-context task>"   # resumes the same conversation
+<agent-bridge catalog argv[0]> --json resume <session>     # explicit supported resume
+<agent-bridge catalog argv[0]> send <session> "<low-context task>"   # only after the native ID is verified
 ```
 
-Verify the returned native ID matches the retained one. Good low-context
+Verify the native ID in the `resume` result matches the retained one before
+sending; a mismatch or refusal is a recovery gap, not permission to create a
+replacement. Good low-context
 validation prompts (they exercise the exact remote-auth path):
 **"rebase on latest main"** or **"try pushing your work again"**. Tell the agent
 to **STOP and report the exact error if git auth fails** rather than retry-loop.
