@@ -151,28 +151,13 @@ This finite contract does not complete the count-based matrix, source/data
 correctness-owner acceptance or real-workload consumer evidence. Complete
 model/query-mode configuration, status/task/SSE UX, provider packaging,
 existing-data migration and operational rollback remain separate.
-No service, credential, corpus, model, route or deployment operation follows
-from reviewing this proposal.
+This source contract does not authorize service, credential, corpus, model,
+route or deployment operations.
 
 ## Source qualification
 
 The [source contract](../../../plugins/agent-index/docs/hosted-query-reads.md)
 records the implemented request/response and mixed-version behavior.
 The [implementation journal](journal/2026/11.30%20hosted-query-transport.md)
-separates the 71-case actual transport/native/legacy packet, 16 focused
-actor-free query/point-client controls and required unit admission from
-publication, installed receiver support and eventual consumer migration.
-
-## Proposal delivery
-
-[PR #15094](https://github.com/ThomasMichon/copilot-extensions/pull/15094)
-merged as `802580d422dae3312fe3ba0f103b04678323da86` after current-head approval
-and required green CI. All three authored document blobs match the actual
-merge, and guarded source reconciliation retains the original attributed
-commit. The next finite slice implements the receiver and conditional client
-under this reviewed contract, not a live caller migration.
-
-The current parent Plan and Validation Plan were reread after merge; all ten
-items remain open, including the two new query qualification items. The
-original #9023 issue is a closed audit/planning intake, not the effort's
-implementation-completion gate; #15091 remains open for this bounded work.
+records isolated transport/native and actor-free qualification. Publication,
+installed receiver support and eventual consumer migration remain separate.
