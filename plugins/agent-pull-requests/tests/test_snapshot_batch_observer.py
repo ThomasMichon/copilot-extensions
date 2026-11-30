@@ -462,8 +462,9 @@ def test_unrepresentable_pr_does_not_poison_valid_siblings_or_reserve_unknown_wo
     assert BatchAdmission(store).allowed(scope(identity), query=True, expires_at=expires)
 
 
+@pytest.mark.parametrize("seconds", [1, 4, snapshot_batch_native.MINIMUM_QUERY_SECONDS + 2])
 def test_expired_local_budget_never_leaves_a_pending_query(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, seconds: int,
 ) -> None:
     from agent_pull_requests.snapshot_batch_observer import _read
     from agent_pull_requests.watch_replay import ObservationTarget
@@ -472,7 +473,7 @@ def test_expired_local_budget_never_leaves_a_pending_query(
     target = ObservationTarget(selected.account, selected.repo, 1, frozenset())
     assert _read(
         owner, (target,), selected, stopped=threading.Event(),
-        expires_at=int(time.time()) + 60, checkpoint=None, deadline=time.monotonic() + 1,
+        expires_at=int(time.time()) + 60, checkpoint=None, deadline=time.monotonic() + seconds,
     ) == [(target, None)]
     assert not calls and selected.repository_identity
     assert BatchAdmission(store).allowed(
