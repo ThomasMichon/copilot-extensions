@@ -186,7 +186,7 @@ class Rig:
         return {
             "type": "package", "id": "demo-tool", "manager": T.MANAGER,
             "source": {"path": str(self.src)}, "entry_points": list(ENTRIES),
-            "install_root": str(self.root), "bin_dir": str(self.bin), **self.overrides,
+            "install_root": str(self.root), **({"bin_dir": str(self.bin)} if self.bin else {}), **self.overrides,
         }
 
     def reconcile(self, *, dry_run: bool = False, lock_timeout: float = 5.0) -> T.Outcome:
@@ -1140,6 +1140,70 @@ def test_launcher_directories_are_kept_when_a_recorded_launcher_cannot_be_checke
     assert old_dir.is_dir()  # what the unchecked launcher runs is unknown: nothing is collected
     record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
     assert str(old_shim) in record["launchers"]  # still known for the next reconcile
+
+
+def test_an_ownership_record_from_before_launchers_were_recorded_pins_their_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    _fake_uv_on_path(tmp_path, monkeypatch)
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    assert rig.reconcile().action == "install"
+    old_shim, old_dir = rig.shim(), _launcher_dir(rig)
+    # The record an earlier build wrote: it never listed the launchers it published.
+    (rig.root / T.OWNER_FILE).write_text(
+        json.dumps({"schema": 1, "manager": T.MANAGER, "id": "demo-tool"}), encoding="utf-8",
+    )
+    launcher = T.LAUNCHER_PY
+    rig.bin = tmp_path / "bin2"
+    for generation, version in ((2, "0.2.0"), (3, "0.3.0")):
+        monkeypatch.setattr(T, "LAUNCHER_PY", launcher + f"\n# generation {generation}\n")
+        rig.set_version(version)
+        assert rig.reconcile().action == "update"
+        assert old_dir.is_dir()  # what the unrecorded launchers run is unknown: never collected
+        record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
+        assert f"{T.LAUNCHERS_DIR}/{old_dir.name}" in record["pinned_launchers"]
+        assert str(old_shim) not in record["launchers"]
+        done = subprocess.run([str(old_shim), str(probe)], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, (done.stdout, done.stderr)
+        assert Path(done.stdout.strip()).name == version  # the old command, actually run
+
+
+def test_launchers_published_through_a_relative_bin_dir_are_recorded_by_absolute_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    _fake_uv_on_path(tmp_path, monkeypatch)
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    rig.bin = None  # type: ignore[assignment]  # the bin_dir comes from UV_TOOL_BIN_DIR
+    monkeypatch.setenv("UV_TOOL_BIN_DIR", "rel-bin")
+    monkeypatch.delenv("XDG_BIN_HOME", raising=False)
+    first, second = tmp_path / "cwd1", tmp_path / "cwd2"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.chdir(first)
+    assert rig.reconcile().action == "install"
+    old_shim = first / "rel-bin" / ("demo-a.cmd" if WIN else "demo-a")
+    old_dir = rig.root / _launcher_ref_of(old_shim)
+    record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
+    assert str(old_shim) in record["launchers"] and all(Path(p).is_absolute() for p in record["launchers"])
+    monkeypatch.chdir(second)  # the same relative value now names another directory
+    monkeypatch.setattr(T, "LAUNCHER_PY", T.LAUNCHER_PY + "\n# generation 2\n")
+    rig.set_version("0.2.0")
+    assert rig.reconcile().action == "update"
+    assert (second / "rel-bin" / old_shim.name).is_file()
+    assert old_dir.is_dir()  # the launchers left in cwd1's rel-bin still run it
+    done = subprocess.run([str(old_shim), str(probe)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert Path(done.stdout.strip()).name == "0.2.0"  # the old command, actually run
+
+
+def _launcher_ref_of(shim: Path) -> str:
+    ref = T._launcher_ref(shim.read_bytes())
+    assert ref is not None
+    return ref
 
 
 def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_managed_interpreter(

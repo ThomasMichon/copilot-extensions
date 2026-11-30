@@ -35,9 +35,12 @@ it, so a restored launcher still runs the stdlib launcher it was written for. A
 launcher directory is removed only after a successful switch and only when no
 launcher of this install references it (the one the replaced launchers used is
 kept for starts already in flight). Every launcher path this install publishes is
-added to the ownership record before it is written, so launchers left in a former
-``bin_dir`` still count; if a recorded launcher cannot be checked, nothing is
-removed. A failed build, install or verification leaves the
+added (as an absolute path) to the ownership record before it is written, so
+launchers left in a former ``bin_dir`` still count; if a recorded launcher cannot
+be checked, nothing is removed. A record that cannot account for its launchers
+(written before they were recorded, or holding a relative path) pins every
+launcher directory present at that point: those are never removed automatically.
+A failed build, install or verification leaves the
 previous selection untouched. If a child's process tree
 cannot be confirmed stopped (a timeout or stop-API error), nothing is switched
 and the unconfirmed candidate (and its staging) is kept: its construction lease
@@ -609,9 +612,11 @@ def _spec(desired: dict[str, Any], home: Path, scripts: Path | None = None) -> T
     if bin_value:
         bin_dir = _anchor(str(bin_value), home)
     else:
-        bin_dir = Path(
+        # Absolute from here on: launchers are published and recorded by this path, and a relative
+        # UV_TOOL_BIN_DIR would name a different directory from another working directory.
+        bin_dir = Path(os.path.abspath(
             os.environ.get("UV_TOOL_BIN_DIR") or os.environ.get("XDG_BIN_HOME") or home / ".local" / "bin"
-        )
+        ))
     if _windows() and any(ch in str(root) for ch in '%"!&^'):
         raise ToolError(f"install_root must not contain any of % \" ! & ^ on Windows: {root}")
     # The normalized root keys the lease: its lock files live inside it, so aliases of one
@@ -921,22 +926,25 @@ def _launcher_text(path: Path) -> str | None:
         return None
 
 
-def _launcher_refs(spec: ToolSpec) -> tuple[set[str], set[str], bool]:
-    """``(refs, launchers, complete)`` over every launcher this install published.
+def _launcher_refs(spec: ToolSpec) -> tuple[set[str], set[str], set[str], bool]:
+    """``(refs, launchers, pinned, complete)`` over every launcher this install published.
 
     The candidates are this install's recorded launcher paths (in any ``bin_dir`` it has used)
     and the files in the current ``bin_dir``. ``refs`` are the launcher directories the ones
     carrying this install's marker still run, including launchers of entry points no longer
     declared; ``launchers`` are their paths, plus recorded ones that could not be checked.
-    ``complete`` is false when a recorded launcher (or the record itself) could not be checked,
-    so the caller cannot know what it still runs and must collect nothing.
+    ``pinned`` are the launcher directories an older record left unaccounted for (never
+    collected). ``complete`` is false when a recorded launcher (or the record itself) could not
+    be checked, so the caller cannot know what it still runs and must collect nothing.
     """
     prefix = f"{OWNER_PREFIX}: id={spec.name} root={spec.root} entry="
     refs: set[str] = set()
     launchers: set[str] = set()
+    pinned: set[str] = set()
     complete = True
     try:
-        recorded = [Path(value) for value in _recorded_launchers(spec)]
+        recorded_paths, pinned = _recorded_launchers(spec)
+        recorded = [Path(value) for value in sorted(recorded_paths)]
     except (OSError, ValueError):
         recorded, complete = [], False
     try:
@@ -964,7 +972,7 @@ def _launcher_refs(spec: ToolSpec) -> tuple[set[str], set[str], bool]:
             complete = False  # ours, but what it runs cannot be read
         else:
             refs.add(ref)
-    return refs, launchers, complete
+    return refs, launchers, pinned, complete
 
 
 def _collect_launchers(spec: ToolSpec, keep: set[str]) -> None:
@@ -1153,26 +1161,50 @@ def _check_owner(spec: ToolSpec) -> bool:
 
 
 def _claim_owner(spec: ToolSpec) -> None:
-    """Record this tool as the root's owner (under the reconcile lease, before any other write)."""
-    _atomic_write(spec.root / OWNER_FILE, _owner_record(spec))
+    """Record this tool as the root's owner (under the reconcile lease, before any other write).
+
+    A fresh root has published no launcher yet, so its (empty) launcher list is complete.
+    """
+    _record_launchers(spec, set(), set())
 
 
-def _recorded_launchers(spec: ToolSpec) -> list[str]:
-    """The launcher paths this install has published, in every ``bin_dir`` it has used.
+def _launcher_dirs(spec: ToolSpec) -> set[str]:
+    """The launcher directories now in the install root (relative to it)."""
+    found = {LEGACY_LAUNCHER_DIR} if (spec.root / LEGACY_LAUNCHER_DIR).is_dir() else set()
+    launchers = spec.root / LAUNCHERS_DIR
+    if launchers.is_dir():
+        found |= {f"{LAUNCHERS_DIR}/{path.name}" for path in launchers.iterdir() if path.is_dir()}
+    return found
 
+
+def _recorded_launchers(spec: ToolSpec) -> tuple[set[str], set[str]]:
+    """``(launchers, pinned)``: the absolute launcher paths this install has published, in every
+    ``bin_dir`` it has used, and the launcher directories that are never collected.
+
+    A record without a launcher list (written before launcher paths were recorded) or with a
+    relative path cannot say which launchers still run which directory: every launcher directory
+    present then is pinned, and only directories written after that are ever collected.
     ``OSError``/``ValueError`` when the record cannot be read: nothing is known then.
     """
     record = json.loads((spec.root / OWNER_FILE).read_bytes().decode("utf-8"))
-    value = record.get("launchers", []) if isinstance(record, dict) else None
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise ValueError(f"{spec.root / OWNER_FILE} has no valid launcher list")
-    return value
+    if not isinstance(record, dict):
+        raise ValueError(f"{spec.root / OWNER_FILE} is not an ownership record")
+    value, pinned = record.get("launchers"), record.get("pinned_launchers", [])
+    for entries in ([] if value is None else value, pinned):
+        if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
+            raise ValueError(f"{spec.root / OWNER_FILE} has no valid launcher list")
+    if value is None or not all(os.path.isabs(item) for item in value):  # references unknown
+        return {item for item in value or [] if os.path.isabs(item)}, set(pinned) | _launcher_dirs(spec)
+    return set(value), set(pinned)
 
 
-def _record_launchers(spec: ToolSpec, launchers: set[str]) -> None:
-    """Replace the launcher list in the ownership record (under the reconcile lease)."""
+def _record_launchers(spec: ToolSpec, launchers: set[str], pinned: set[str]) -> None:
+    """Replace the launcher list (and pinned directories) in the ownership record (under the
+    reconcile lease)."""
     record = json.loads(_owner_record(spec))
     record["launchers"] = sorted(launchers)
+    if pinned:
+        record["pinned_launchers"] = sorted(pinned)
     _atomic_write(spec.root / OWNER_FILE, json.dumps(record, sort_keys=True).encode("utf-8"))
 
 
@@ -1358,11 +1390,13 @@ def _install_generation(
             _construct(runtime, spec, uv, dist, version, generation, payload_hash, custody)
         with runtime.retention_lease(spec.root, generation):
             # Recorded before anything is published, so a launcher left behind in a former bin_dir
-            # (or after a crash) is still known when launcher directories are collected.
+            # (or after a crash) is still known when launcher directories are collected. An older
+            # record that cannot account for its launchers pins the directories present now.
             try:
-                _record_launchers(spec, set(_recorded_launchers(spec)) | {
+                recorded, pinned = _recorded_launchers(spec)
+                _record_launchers(spec, recorded | {
                     str(_shim_path(spec, entry)) for entry in spec.entry_points
-                })
+                }, pinned)
             except (OSError, ValueError) as exc:
                 raise ToolError(
                     f"cannot record the launchers of {spec.name} in {spec.root / OWNER_FILE}: {exc}. "
@@ -1382,13 +1416,16 @@ def _install_generation(
                 raise
             # Kept: whatever a launcher of ours still runs, in any bin_dir it was published to, and
             # what the replaced ones ran (a start that read the old launcher just before it was
-            # replaced may still be on its way there). If a recorded launcher cannot be checked,
-            # what it runs is unknown and nothing is collected.
+            # replaced may still be on its way there), and every directory an older record left
+            # unaccounted for. If a recorded launcher cannot be checked, what it runs is unknown
+            # and nothing is collected.
             try:
-                refs, launchers, complete = _launcher_refs(spec)
-                keep = refs | {ref for _entry, old in published.replaced.values() if (ref := _launcher_ref(old))}
+                refs, launchers, pinned, complete = _launcher_refs(spec)
+                keep = refs | pinned | {
+                    ref for _entry, old in published.replaced.values() if (ref := _launcher_ref(old))
+                }
                 keep.add(f"{LAUNCHERS_DIR}/{_launcher_id(spec)}")
-                _record_launchers(spec, launchers | {str(_shim_path(spec, e)) for e in spec.entry_points})
+                _record_launchers(spec, launchers | {str(_shim_path(spec, e)) for e in spec.entry_points}, pinned)
                 if complete:
                     _collect_launchers(spec, keep)
             except OSError:

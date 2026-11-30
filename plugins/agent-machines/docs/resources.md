@@ -269,7 +269,7 @@ Converge a package-manager package. Identity is `(manager, id)`, so the same
 | `source` | no | `uv-tool`/`pipx`: install from `{path: <dir>}` or `{git: <url>, ref: <optional ref>}` instead of the index. See [Installing from a source](#installing-from-a-source). `versioned-python-tool` requires `{path: <dir>}` (a local Python project). |
 | `entry_points` | `versioned-python-tool` | Explicit list of console-script names to publish as launchers. |
 | `install_root` | no | `versioned-python-tool`: where slots live (default `~/.agent-machines/tools/<id>`). |
-| `bin_dir` | no | `versioned-python-tool`: the shared launcher directory (default `$UV_TOOL_BIN_DIR`, `$XDG_BIN_HOME`, else `~/.local/bin`). |
+| `bin_dir` | no | `versioned-python-tool`: the shared launcher directory (default `$UV_TOOL_BIN_DIR`, `$XDG_BIN_HOME`, else `~/.local/bin`; a relative environment value is resolved against the working directory of the restore). |
 | `python` | no | `versioned-python-tool`: the uv-managed interpreter request (version or specifier). Defaults to the project's `[project] requires-python`; one of the two is required. |
 | `pin` | no | Hold at `version` where supported. With a schema-5 compatibility declaration, explicit `false` removes a WinGet pin; omission preserves pin metadata. |
 | `process_guard.names` | no | Exact process image names that defer replacement/removal while running. Windows process probing is supported now; an unavailable/unsupported probe defers safely. |
@@ -386,11 +386,15 @@ family, and children run through `installer_engine_process.run_owned`.
   again if the switch fails, so a restored launcher still runs. After a successful
   switch a launcher directory is collected only when no launcher of this install
   (declared or not) names it and it is not the one the replaced launchers named.
-  Every launcher path is added to the ownership record before it is written, so
-  launchers left in a former `bin_dir` still count; if a recorded launcher cannot be
-  checked, no launcher directory is collected. A failed build, install or
-  verification leaves the previous selection untouched and discards the candidate
-  together with its stage.
+  Every launcher path is added to the ownership record, as an absolute path, before
+  it is written, so launchers left in a former `bin_dir` (or a relative
+  `UV_TOOL_BIN_DIR` resolved from another working directory) still count; if a
+  recorded launcher cannot be checked, no launcher directory is collected. An
+  ownership record that cannot account for its launchers (written before launcher
+  paths were recorded, or holding a relative path) pins every launcher directory
+  present at that point; pinned directories are never collected automatically. A
+  failed build, install or verification leaves the previous selection untouched and
+  discards the candidate together with its stage.
 - **What counts as the same install.** A generation is reused only if the source
   fingerprint **and** the declaration (`python`, `entry_points`) match. A source
   change without a version bump, or a changed `python` or `entry_points`, installs a
