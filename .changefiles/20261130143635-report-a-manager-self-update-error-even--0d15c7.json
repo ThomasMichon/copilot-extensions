@@ -1,0 +1,9 @@
+{
+  "comment": "Report a Manager self-update error even when the remaining suite update succeeds.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
