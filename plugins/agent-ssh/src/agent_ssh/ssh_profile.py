@@ -50,6 +50,7 @@ METADATA_PREFIX = "# agent-ssh-metadata: "
 # Coordinates exclusive access to the single shared ~/.ssh/config[.d]; must
 # NOT be cell-scoped, so this is a namespacing prefix, not a runtime root.
 _LOCK_DIR_NAME = ".agent-ssh-locks"  # marketplace-isolation: allow shared-config-lock
+PUBLICATION_LOCK_NAME = "fragment-publication.lock"
 _TRANSPORT_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _OPTION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
@@ -492,7 +493,7 @@ def write_fragment(
     from .fragment_registry import publication_predecessor
 
     lock_dir = canonical_config_d.parent / _LOCK_DIR_NAME
-    with exclusive_file_lock(lock_dir / "fragment-publication.lock"), exclusive_file_lock(lock_dir / f"{frag.name}.lock"):
+    with exclusive_file_lock(lock_dir / PUBLICATION_LOCK_NAME), exclusive_file_lock(lock_dir / f"{frag.name}.lock"):
         proposed = {alias.casefold() for alias in profile_aliases(cfg)}
         current = publication_predecessor(target_frag, proposed, targeted=target is not None)
         if target is not None:
@@ -608,6 +609,15 @@ def _chmod(path: Path, mode: int) -> None:
         pass
 
 
+def add_guarded_write_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--target", help="Publish one alias, requiring unchanged sibling routes")
+    parser.add_argument("--previous-registry", type=Path, help="Expected managed source for --target")
+
+
+def valid_write_mode(args: argparse.Namespace) -> bool:
+    return (args.previous_registry is None or bool(args.target)) and not (args.print and args.target)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="emit-profile",
@@ -618,8 +628,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     ap.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     ap.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
+    add_guarded_write_options(ap)
     args = ap.parse_args(argv)
 
+    if not valid_write_mode(args):
+        print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
+        return 2
     try:
         cfg = load_file(args.config)
         module = load_file(args.module)
@@ -649,6 +663,8 @@ def main(argv: list[str] | None = None) -> int:
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
             module_path=args.module.resolve(strict=True),
+            target=args.target,
+            previous_registry=args.previous_registry,
         )
     except (OSError, ValueError) as exc:
         print(f"[FAIL] cannot emit managed SSH fragment: {exc}", file=sys.stderr)

@@ -51,7 +51,7 @@ def _cmd_driver(args: argparse.Namespace) -> int:
 
 
 def _cmd_emit_profile(args: argparse.Namespace) -> int:
-    if args.previous_registry is not None and not args.target or args.print and args.target:
+    if not ssh_profile.valid_write_mode(args):
         print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
         return 2
     try:
@@ -319,8 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     emit.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     emit.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     emit.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
-    emit.add_argument("--target", help="Publish one alias, requiring unchanged sibling routes")
-    emit.add_argument("--previous-registry", type=Path, help="Expected managed source for --target")
+    ssh_profile.add_guarded_write_options(emit)
     emit.set_defaults(func=_cmd_emit_profile)
 
     fleet = sub.add_parser(

@@ -136,6 +136,24 @@ def test_targeted_write_rejects_source_changed_since_inspection(
     assert frag.read_bytes() == original
 
 
+def test_compatibility_emitter_guards_first_and_replacement_writes(tmp_path: Path) -> None:
+    first, second, recipe = (tmp_path / name for name in ("first.json", "second.json", "module.json"))
+    recipe.write_text(json.dumps(_load_example("direct")), encoding="utf-8")
+    first.write_text('{"transport":"direct","machines":[{"name":"alpha"}]}', encoding="utf-8")
+    second.write_text('{"transport":"direct","machines":[{"name":"alpha"},{"name":"beta"}]}', encoding="utf-8")
+    config_d = tmp_path / "config.d"
+    args = ["--module", str(recipe), "--config-d", str(config_d), "--ssh-config", str(tmp_path / "config")]
+    assert ssh_profile.main([str(first), *args, "--target", "alpha", "--print"]) == 2
+    assert not config_d.exists()
+    assert ssh_profile.main([str(first), *args, "--target", "alpha"]) == 0
+    frag = config_d / ssh_profile.fragment_name("direct")
+    before = frag.read_bytes()
+    assert ssh_profile.main([str(second), *args, "--target", "beta"]) == 2
+    assert frag.read_bytes() == before
+    assert ssh_profile.main([str(second), *args, "--target", "beta", "--previous-registry", str(first)]) == 0
+    assert b"Host beta" in frag.read_bytes()
+
+
 def test_ordinary_update_checks_candidate_not_disjoint_legacy_aliases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
