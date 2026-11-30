@@ -65,6 +65,29 @@ class StateCommitUncertain(OSError):
 
 
 def state_dir() -> Path:
+    from .watch_application import standalone_root
+
+    root = standalone_root()
+    if root is not None:
+        # Older callbacks could select the app root itself as the watch home.
+        # Never strand its writer or acknowledged state by treating state/ as new.
+        old = watch_state_paths(root)
+        for marker in (old.historical_lock, old.retained_lock, old.staged_barrier,
+                       old.preparation_pin, old.journal, old.legacy_subscriptions,
+                       old.isolated_subscriptions.parent, root / "watch-daemon.lock"):
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            raise PermissionError("prior standalone watch state has unresolved ownership")
+        state = root / "state"
+        try:
+            info = state.lstat()
+        except FileNotFoundError:
+            return state
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
+            raise PermissionError("standalone watch state requires an ordinary app-owned directory")
+        return state
     override = os.environ.get("AGENT_PULL_REQUESTS_HOME", "").strip()
     return Path(override) if override else Path.home() / ".agent-pull-requests"
 

@@ -7,8 +7,10 @@ Lifecycle callers must compose those proofs before using a writer transition.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -28,6 +30,39 @@ _PINNED_FIELDS = (
 
 
 class _InstallationAPI(Protocol):
+    InstallationContextError: type[Exception]
+    CURRENT_VERSION_FILE: str
+    LAST_KNOWN_GOOD_FILE: str
+    RUNTIME_SLOT_OWNERSHIP_FILE: str
+    RUNTIME_SLOT_LOCK_TIMEOUT_SECONDS: float
+    _VALIDATION_SCOPE_DEPTH: ContextVar[int]
+
+    def path_is_within(self, child: Path, parent: Path) -> bool: ...
+    def _read_runtime_marker(self, path: Path, label: str) -> str | None: ...
+    def _is_link_or_junction(self, path: Path) -> bool: ...
+    def read_json(self, path: Path) -> Any: ...
+    def _current_environment(self, *, environment: Mapping[str, str], os_profile: Path | None,
+                             platform: str | None, wsl_distro: str | None) -> tuple[dict[str, Any], Path]: ...
+    def _DirectoryLock(self, path: Path, *, kind: str, marketplace_id: str,
+                       plugin_id: str = ..., timeout_seconds: float) -> AbstractContextManager[object]: ...
+    def validate_runtime_slot_completion(
+        self, *, context: Path, expected_marketplace_id: str, expected_plugin_id: str,
+        expected_payload_root: Path, expected_payload_version: str, snapshot_id: str,
+        runtime_version: str, durable_home: Path, environment: Mapping[str, str] | None,
+    ) -> dict[str, Any]: ...
+    def validate_runtime_slot_ownership(
+        self, *, context: Path, expected_marketplace_id: str, expected_plugin_id: str,
+        snapshot_id: str, runtime_version: str, durable_home: Path,
+        environment: Mapping[str, str] | None,
+    ) -> dict[str, Any]: ...
+    def cutover_runtime_slot(
+        self, *, context: Path, expected_marketplace_id: str, expected_plugin_id: str,
+        expected_payload_root: Path, expected_payload_version: str, snapshot_id: str,
+        runtime_version: str, expected_namespace_generation: int, expected_install_generation: int,
+        expected_current_version: str | None, expect_current_absent: bool, durable_home: Path,
+        environment: Mapping[str, str] | None,
+    ) -> dict[str, Any]: ...
+
     def paths_equal(self, left: str | Path, right: str | Path) -> bool: ...
 
     def validate_namespace_receipt(
@@ -58,6 +93,21 @@ def _absolute(path: Path, label: str) -> Path:
     if not path.is_absolute():
         raise ValueError(f"watch installation {label} must be absolute")
     return path
+
+
+@contextmanager
+def watch_transaction(
+    run_root: Path, *, timeout: float, validate: Callable[[], object],
+) -> Iterator[CutoverLock]:
+    positive_seconds(timeout)
+    validate()
+    guard = CutoverLock(run_root)
+    guard.acquire(timeout=timeout)
+    try:
+        validate()
+        yield guard
+    finally:
+        guard.release()
 
 
 @dataclass(frozen=True)
@@ -235,14 +285,10 @@ class WatchInstallation:
         positive_seconds(timeout)
         if os.getpid() != self._creating_pid:
             raise PermissionError("watch installation binding belongs to another process")
-        self.require_current(environment=environment)
-        lease = CutoverLock(self.run_root)
-        lease.acquire(timeout=timeout)
-        try:
-            self.require_current(environment=environment)
+        with watch_transaction(
+            self.run_root, timeout=timeout, validate=lambda: self.require_current(environment=environment),
+        ) as lease:
             yield lease
-        finally:
-            lease.release()
 
     @contextmanager
     def cleanup_transaction(

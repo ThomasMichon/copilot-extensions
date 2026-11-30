@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import ModuleType
+from typing import Any, Protocol
+
+
+class _MetadataReader(Protocol):
+    CURRENT_VERSION_FILE: str
+    LAST_KNOWN_GOOD_FILE: str
+
+    def _read_runtime_marker(self, path: Path, label: str) -> str | None: ...
+    def read_json(self, path: Path) -> Any: ...
+    def paths_equal(self, left: str | Path, right: str | Path) -> bool: ...
 
 PLUGIN = "agent-pull-requests"
 
 
 def require_selected_metadata(
-    api, *, root, runtime_version, snapshot_id, payload_root, payload_version, completed,
-):
+    api: _MetadataReader, *, root: Path, runtime_version: str, snapshot_id: str,
+    payload_root: str | Path, payload_version: str, completed: dict[str, Any],
+) -> None:
     current = api._read_runtime_marker(root / api.CURRENT_VERSION_FILE, "Current runtime")
     lkg = api._read_runtime_marker(root / api.LAST_KNOWN_GOOD_FILE, "Last known good")
     if current != runtime_version or lkg != runtime_version:
@@ -33,7 +45,8 @@ def require_selected_metadata(
         raise PermissionError("Selected manifest differs from the completed runtime")
 
 
-def select_runtime(api, status, durable, *, payload_root):
+def select_runtime(api: ModuleType, status: dict[str, Any], durable: Path, *,
+                   payload_root: Path) -> tuple[Path, Path] | None:
     if (status["status"], status["reason"], status["actualMode"]) != (
         "ready", "namespaced-active", "namespaced",
     ):

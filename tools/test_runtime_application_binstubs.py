@@ -2107,10 +2107,15 @@ def application(
         pytest.skip("a real uv executable is required")
     long_repair = getattr(request, "param", None) == "long-repair"
     standalone = getattr(request, "param", None) == "standalone-service"
+    watch = getattr(request, "param", None) == "standalone-watch"
     distribution = "agent-ssh-service" if standalone else "fixture-app"
     component = "ssh-service" if standalone else "fixture-app"
+    if watch:
+        component = distribution = "agent-pull-requests"
     wheel_prefix = distribution.replace("-", "_") + "-1.0.0"
     root = tmp_path / "runtime root"
+    if watch:
+        root = tmp_path / "apps" / component
     artifact = tmp_path / "artifacts"
     artifact.mkdir()
     wheel = artifact / (wheel_prefix + "-py3-none-any.whl")
@@ -2146,6 +2151,15 @@ def application(
         files["fixture_app.py"] = files["fixture_app.py"].replace(
             b"FIXTURE_APP_HOME", b"AGENT_SSH_SERVICE_HOME",
         )
+    if watch:
+        repo = Path(__file__).resolve().parents[1]
+        for project in [repo / "plugins" / component, *(repo / "libs" / name for name in (
+            "zdd", "single-instance-lease", "work-coalescing-singleton", "agent-procutil",
+            "pr-filters", "update-driver",
+        ))]:
+            package = project / "src"
+            for path in package.rglob("*.py"):
+                files[path.relative_to(package).as_posix()] = path.read_bytes()
     public_removal = getattr(request, "param", None) == "public-removal"
     if public_removal:
         files["fixture_removal.py"] = (
@@ -2213,7 +2227,7 @@ def application(
     output = io.StringIO()
     csv.writer(output, lineterminator="\n").writerows([*rows, (record, "", "")])
     files[record] = output.getvalue().encode()
-    with zipfile.ZipFile(wheel, "w") as archive:
+    with zipfile.ZipFile(wheel, "w", compression=zipfile.ZIP_DEFLATED if watch else zipfile.ZIP_STORED) as archive:
         for name, raw in files.items():
             archive.writestr(name, raw)
     source = tmp_path / "actual source"
@@ -2221,9 +2235,10 @@ def application(
     (source / "fixture_app.py").write_bytes(files["fixture_app.py"])
     if public_removal:
         (source / "fixture_removal.py").write_bytes(files["fixture_removal.py"])
+    entry = "agent_pull_requests.__main__:main" if watch else "fixture_app:cli"
     (source / "pyproject.toml").write_text(
         f'[project]\nname="{distribution}"\nversion="1.0.0"\n'
-        f'[project.scripts]\n{distribution}="fixture_app:cli"\n', encoding="utf-8",
+        f'[project.scripts]\n{distribution}="{entry}"\n', encoding="utf-8",
     )
     source_hash = engine.runtime_source.assembly_hash(source)
     identity = engine.runtime_source.SourceIdentity(
@@ -2268,9 +2283,9 @@ def application(
     emit(
         slot, distribution=distribution, version="1.0.0",
         requires_python=f">={sys.version_info.major}.{sys.version_info.minor}",
-        commands={distribution: "fixture_app:cli", "fixture-alias": "fixture_app:cli"},
+        commands={distribution: entry} if watch else {distribution: entry, "fixture-alias": entry},
         wheels={distribution: wheel},
-        setup=["--setup"], start=["--start"],
+        setup=[] if watch else ["--setup"], start=["__source-start"] if watch else ["--start"],
         construction=construction, runtime_source=identity.document(),
         remove="fixture_removal:main" if public_removal else None,
     )
@@ -2281,6 +2296,9 @@ def application(
     environment["UV_CACHE_DIR"] = str(root / "cache" / "uv")
     environment["UV_PYTHON_INSTALL_DIR"] = str(application_python)
     environment["UV_PYTHON_DOWNLOADS"] = "never"
+    if watch:
+        environment.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+        environment["AGENT_PULL_REQUESTS_HOME"] = str(root)
     home = tmp_path / "home"
     home.mkdir()
     environment.update(HOME=str(home), USERPROFILE=str(home))
@@ -2301,7 +2319,83 @@ def application(
     return root, slot, caller, environment
 
 
-def invoke(path: Path, arguments: list[str], caller: Path, environment: dict[str, str], *, host: str | None=None) -> subprocess.CompletedProcess[str]:
+@pytest.mark.parametrize("application", ["standalone-watch"], indirect=True)
+def test_standalone_watch_install_stays_cold(application: tuple[Path, Path, Path, dict[str, str]]) -> None:
+    root, slot, caller, environment = application
+    result = invoke(slot / ("install.ps1" if os.name == "nt" else "install.sh"), [], caller, environment)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / "current-version").read_text().strip() == slot.name
+    assert not (root / "state" / "watch-owner-transaction.json").exists()
+    assert not (root / "state" / "active.json").exists()
+
+
+@pytest.mark.skipif(os.environ.get("PR_WATCH_NATIVE_HANDOFF") != "1", reason="leased native writer case")
+@pytest.mark.parametrize("application", ["standalone-watch"], indirect=True)
+def test_standalone_watch_writer_handoff(
+    application: tuple[Path, Path, Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, slot, caller, environment = application
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "libs" / "agent-procutil" / "src"))
+    from agent_procutil.daemon_instances import InstanceCleanupResult, daemon_test_lifecycle
+
+    incoming = slot.with_name(slot.name + ".repair." + "d" * 32)
+    shutil.copytree(slot, incoming)
+    suffix = ".ps1" if os.name == "nt" else ".sh"
+    command = root / "versions" / slot.name / ("agent-pull-requests" + suffix)
+    journal = root / "state" / "watch-owner-transaction.json"
+    cleanup: list[InstanceCleanupResult] = []
+    with daemon_test_lifecycle(owner="standalone-watch-handoff", registry_root=caller / "instances",
+                               deadline=time.monotonic() + 600, cleanup_results=cleanup) as lease:
+        environment.update(lease)
+
+        def run(path: Path, args: list[str]) -> str:
+            result = invoke(path, args, caller, environment, timeout=215)
+            assert result.returncode == 0, result.stderr[-3500:]
+            return result.stdout
+
+        run(slot / ("install" + suffix), [])
+        assert not journal.exists()
+        run(incoming / ("install" + suffix), ["--stage"])
+        assert not journal.exists() and (root / "current-version").read_text().strip() == slot.name
+        subscription = ["--repo", "fixture/sample", "--number", "1", "--subscriber-id", "fixture-reader", "--json"]
+        callback = caller / "ack.py"
+        callback.write_text("import sys\nsys.stdin.buffer.read()\n", encoding="ascii")
+        def register(cli: Path, identity: str) -> str:
+            args = [identity if arg == "fixture-reader" else arg for arg in subscription]
+            response = json.loads(run(cli, ["watch", "subscribe", *args, "--acknowledged-notifications",
+                                            "--notify-argv", sys.executable, str(callback)]))
+            registration_id = response["registration_id"]
+            assert response["registered"] is True and isinstance(registration_id, str) and registration_id
+            return registration_id
+
+        def receipts(cli: Path) -> dict[str, str]:
+            return {row["subscriber_id"]: row["registration_id"]
+                    for row in json.loads(run(cli, ["watch", "status", "--json"]))["registrations"]}
+
+        expected = {"fixture-reader": register(command, "fixture-reader")}
+        before = json.loads(journal.read_bytes())
+        assert before["phase"] == "complete" and before["successor"]["generation"] == slot.name
+        run(incoming / ("install" + suffix), [])
+        after = json.loads(journal.read_bytes())
+        assert after["predecessor"] == before["successor"]
+        assert after["phase"] == "complete" and after["exited"] == ["predecessor"]
+        assert after["successor"]["generation"] == incoming.name
+        assert (incoming / "install-success.json").is_file()
+        command = incoming / command.name
+        assert receipts(command) == expected
+        expected["fixture-reader-b"] = register(command, "fixture-reader-b")
+        run(slot / ("install" + suffix), [])
+        returned = json.loads(journal.read_bytes())
+        assert returned["predecessor"] == after["successor"]
+        assert returned["phase"] == "complete" and returned["exited"] == ["predecessor"]
+        assert returned["successor"]["generation"] == slot.name
+        command = slot / command.name
+        assert receipts(command) == expected
+        run(command, ["stop"])
+    assert cleanup and all(row.status == "settled" for row in cleanup), cleanup
+
+
+def invoke(path: Path, arguments: list[str], caller: Path, environment: dict[str, str], *, host: str | None=None, timeout: int = 30) -> subprocess.CompletedProcess[str]:
     if path.suffix == ".ps1":
         host = host or shutil.which("powershell.exe") or shutil.which("pwsh")
         if host is None:
@@ -2317,7 +2411,7 @@ def invoke(path: Path, arguments: list[str], caller: Path, environment: dict[str
             pytest.skip("native POSIX execution is unavailable")
         command = [str(path), *arguments]
     return subprocess.run(
-        command, cwd=caller, env=environment, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        command, cwd=caller, env=environment, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
         creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
     )
 
@@ -3153,6 +3247,76 @@ def test_fresh_repair_generation_replaces_selection_and_retires_old_frontend(app
     selected_python = incoming / ".venv" / (
         "Scripts/python.exe" if os.name == "nt" else "bin/python"
     )
+    # Read the outgoing generation from the incoming interpreter, before GC.
+    probe = """
+import importlib.util, json, pathlib, sys, time
+old, new = map(pathlib.Path, sys.argv[1:])
+def watch(event, args):
+    if event == 'exec' and pathlib.Path(args[0].co_filename).is_relative_to(old):
+        raise AssertionError('retained slot code executed')
+sys.addaudithook(watch)
+spec = importlib.util.spec_from_file_location('incoming_installer', new / 'install.py')
+reader = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = reader
+spec.loader.exec_module(reader)
+decl = json.loads((old / 'application.json').read_bytes())
+expected = dict(component='fixture-app', command=decl['name'], entry_point=decl['module'],
+                source_commit=json.loads((old / 'runtime-source.json').read_bytes())['source_commit'],
+                profile_lock_id=decl['construction']['wheel_inputs']['lock_id'],
+                deadline=time.monotonic() + 60)
+got = reader.qualify_retained_application(old.name, **expected)
+assert got.slot.samefile(old) and got.root.samefile(new.parent.parent)
+try:
+    reader.qualify_retained_application(old.name, **{**expected, 'source_commit': '0' * 40})
+except ValueError as exc:
+    assert 'expected Source/profile' in str(exc)
+else:
+    raise AssertionError('wrong journal identity accepted')
+"""
+    observed = subprocess.run(
+        [str(selected_python), "-I", "-B", "-c", probe, str(slot), str(incoming)],
+        executable=engine._native_retained_path(selected_python), cwd=caller, env=environment,
+        capture_output=True, text=True, timeout=120,
+        creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+    )
+    assert observed.returncode == 0, observed.stdout + observed.stderr
+    outgoing_python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    self_observation = """
+import importlib.util, json, pathlib, sys, time
+old = pathlib.Path(sys.prefix).parent
+spec = importlib.util.spec_from_file_location('outgoing_installer', old / 'install.py')
+reader = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = reader
+spec.loader.exec_module(reader)
+decl = json.loads((old / 'application.json').read_bytes())
+identity = json.loads((old / 'runtime-source.json').read_bytes())
+args = dict(component='fixture-app', command=decl['name'], entry_point=decl['module'],
+            deadline=time.monotonic() + 60)
+got = reader.qualify_retained_application(old.name, source_commit=identity['source_commit'],
+                                         profile_lock_id=decl['construction']['wheel_inputs']['lock_id'], **args)
+assert got.slot.samefile(old)
+new = pathlib.Path(sys.argv[1])
+next_decl = json.loads((new / 'application.json').read_bytes())
+next_source = json.loads((new / 'runtime-source.json').read_bytes())
+other = reader.qualify_retained_application(new.name, source_commit=next_source['source_commit'],
+                                           profile_lock_id=next_decl['construction']['wheel_inputs']['lock_id'], **args)
+assert other.slot.samefile(new)
+try:
+    reader.qualify_installed_application(old, **args)
+except ValueError as exc:
+    assert 'not selected' in str(exc)
+else:
+    raise AssertionError('outgoing runtime admitted as selected')
+"""
+    observed = subprocess.run(
+        [str(outgoing_python), "-I", "-B", "-c", self_observation, str(incoming)],
+        executable=engine._native_retained_path(outgoing_python), cwd=caller, env=environment,
+        capture_output=True, text=True, timeout=120,
+        creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+    )
+    assert observed.returncode == 0, observed.stdout + observed.stderr
+    for selector in ("current-version", "last-known-good"):
+        assert (root / selector).read_text().strip() == incoming.name
     collected = subprocess.run(
         [str(selected_python), "-I", "-B", str(incoming / "runtime" / "versioned_runtime.py"),
          "--root", str(root), "--json", "gc", "--protect-pids", "--min-age-days", "0"],

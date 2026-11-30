@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,9 +13,10 @@ from uuid import UUID
 from zdd import diagnostics, process_exit
 from zdd.process_exit import ProcessExitReference
 
-from . import _installation_context as api
+from .watch_installation import context_api as api
 from ._selected_runtime import require_selected_metadata
 from .watch_installation import PLUGIN_ID, WatchInstallation
+from .watch_application import StandaloneInstallation, StandaloneWatchTarget
 
 
 def _fingerprint(value: object) -> str:
@@ -88,7 +90,7 @@ class WatchRuntime:
         )
 
     def require_current(
-        self, installation: WatchInstallation, *,
+        self, installation: WatchInstallation | StandaloneInstallation, *,
         environment: Mapping[str, str] | None = None,
         require_selected: bool = False,
     ) -> None:
@@ -100,10 +102,12 @@ class WatchRuntime:
         installation.require_current(environment=environment)
 
     def require_identity(
-        self, installation: WatchInstallation, *,
+        self, installation: WatchInstallation | StandaloneInstallation, *,
         environment: Mapping[str, str] | None = None,
         require_selected: bool = False,
     ) -> None:
+        if isinstance(installation, StandaloneInstallation):
+            raise PermissionError("cell watch runtime requires a cell installation")
         installation.read_identity(environment=environment)
         if (
             self.marketplace_id != installation.marketplace_id
@@ -143,9 +147,9 @@ class WatchRuntime:
 
     @classmethod
     def from_evidence(
-        cls, value: object, installation: WatchInstallation, *,
+        cls, value: object, installation: WatchInstallation | StandaloneInstallation, *,
         environment: Mapping[str, str] | None = None,
-    ) -> WatchRuntime:
+    ) -> WatchRuntime | StandaloneWatchTarget:
         installation.require_current(environment=environment)
         runtime = cls.from_identity_evidence(value, installation, environment=environment)
         installation.require_current(environment=environment)
@@ -153,9 +157,12 @@ class WatchRuntime:
 
     @classmethod
     def from_identity_evidence(
-        cls, value: object, installation: WatchInstallation, *,
+        cls, value: object, installation: WatchInstallation | StandaloneInstallation, *,
         environment: Mapping[str, str] | None = None,
-    ) -> WatchRuntime:
+    ) -> WatchRuntime | StandaloneWatchTarget:
+        if isinstance(installation, StandaloneInstallation):
+            installation.read_identity(environment=environment)
+            return StandaloneWatchTarget.retained(value, deadline=time.monotonic() + 120)
         if not isinstance(value, dict) or any(not isinstance(item, str) for item in value.values()):
             raise ValueError("watch runtime evidence must contain string fields")
         required = {
@@ -188,9 +195,9 @@ def native_start_time(pid: int) -> str | None:
 
 
 def capture_completed_pair(
-    target: object, predecessor: object, installation: WatchInstallation, *,
+    target: object, predecessor: object, installation: WatchInstallation | StandaloneInstallation, *,
     environment: Mapping[str, str] | None = None,
-) -> tuple[WatchRuntime, WatchInstance | None]:
+) -> tuple[WatchRuntime | StandaloneWatchTarget, WatchInstance | None]:
     """Join independent fresh build reads; neither result grants control."""
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
@@ -227,7 +234,7 @@ class WatchInstance:
     A discovery response alone is not permission to construct an expectation.
     """
 
-    runtime: WatchRuntime
+    runtime: WatchRuntime | StandaloneWatchTarget
     pid: int
     start_time: str
     instance_id: str
@@ -255,7 +262,7 @@ class WatchInstance:
 
     @classmethod
     def from_evidence(
-        cls, value: object, installation: WatchInstallation, *,
+        cls, value: object, installation: WatchInstallation | StandaloneInstallation, *,
         environment: Mapping[str, str] | None = None,
     ) -> WatchInstance:
         installation.require_current(environment=environment)
@@ -265,7 +272,7 @@ class WatchInstance:
 
     @classmethod
     def from_identity_evidence(
-        cls, value: object, installation: WatchInstallation, *,
+        cls, value: object, installation: WatchInstallation | StandaloneInstallation, *,
         environment: Mapping[str, str] | None = None,
     ) -> WatchInstance:
         if not isinstance(value, dict):
@@ -276,13 +283,22 @@ class WatchInstance:
         runtime = WatchRuntime.from_identity_evidence(
             runtime_value, installation, environment=environment,
         )
-        instance = cls(runtime, value.get("pid"), value.get("startTime"), value.get("instanceId"))
+        instance = cls.from_process_fields(runtime, value)
         if instance.evidence() != value:
             raise PermissionError("watch instance evidence does not match its runtime")
         return instance
 
+    @classmethod
+    def from_process_fields(
+        cls, runtime: WatchRuntime | StandaloneWatchTarget, fields: Mapping[str, object],
+    ) -> WatchInstance:
+        pid, birth, instance_id = fields.get("pid"), fields.get("startTime"), fields.get("instanceId")
+        if type(pid) is not int or not isinstance(birth, str) or not isinstance(instance_id, str):
+            raise ValueError("watch instance requires a native PID, birth token and instance UUID")
+        return cls(runtime, pid, birth, instance_id)
+
     def require_live(
-        self, installation: WatchInstallation, *,
+        self, installation: WatchInstallation | StandaloneInstallation, *,
         read_health: Callable[[], Mapping[str, object]],
         environment: Mapping[str, str] | None = None,
     ) -> Mapping[str, object]:
@@ -295,7 +311,7 @@ class WatchInstance:
         return health
 
     def require_live_identity(
-        self, installation: WatchInstallation, *,
+        self, installation: WatchInstallation | StandaloneInstallation, *,
         read_health: Callable[[], Mapping[str, object]],
         environment: Mapping[str, str] | None = None,
     ) -> Mapping[str, object]:
@@ -310,7 +326,7 @@ class WatchInstance:
         return health
 
     def require_native_identity(
-        self, installation: WatchInstallation, *,
+        self, installation: WatchInstallation | StandaloneInstallation, *,
         environment: Mapping[str, str] | None = None,
     ) -> None:
         """Validate a local process without fabricating a health exchange."""
@@ -319,7 +335,7 @@ class WatchInstance:
             raise ProcessLookupError("watch instance native identity changed or is unavailable")
 
     def capture_exit(
-        self, installation: WatchInstallation, *,
+        self, installation: WatchInstallation | StandaloneInstallation, *,
         read_health: Callable[[], Mapping[str, object]],
         environment: Mapping[str, str] | None = None,
     ) -> ProcessExitReference:
@@ -339,7 +355,7 @@ class WatchInstance:
             raise
 
     def capture_identity_exit(
-        self, installation: WatchInstallation, *,
+        self, installation: WatchInstallation | StandaloneInstallation, *,
         read_health: Callable[[], Mapping[str, object]],
         environment: Mapping[str, str] | None = None,
     ) -> ProcessExitReference:

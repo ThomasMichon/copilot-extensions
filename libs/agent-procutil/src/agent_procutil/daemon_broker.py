@@ -368,7 +368,8 @@ def _activate(command: list[str], env: dict[str, str], cwd: str, deadline: float
     }
     result = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _WMI_CREATE],
-        input=json.dumps(payload, ensure_ascii=True),
+        # This finite helper need not inherit a possibly overlong installer cwd.
+        cwd=powershell.parent, input=json.dumps(payload, ensure_ascii=True),
         encoding="utf-8", capture_output=True, timeout=_remaining(deadline),
         check=False, **no_window_kwargs(),
     )

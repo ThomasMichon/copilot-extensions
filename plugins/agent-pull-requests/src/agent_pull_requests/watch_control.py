@@ -21,11 +21,12 @@ from work_coalescing_singleton.client import request
 from zdd import diagnostics
 from zdd.process_exit import ProcessExitReference
 
-from . import _installation_context as api
+from .watch_installation import context_api as api
 from .watch_daemon import Fetch, NativeFetch, Notify
+from .watch_application import StandaloneInstallation
 from .watch_installation import WatchInstallation
-from .watch_invocation import WatchInvocation
-from .watch_journal import _passive_health, authorize_cleanup, authorize_control
+from .watch_invocation import StandaloneInvocation, WatchInvocation
+from .watch_journal import Document, _passive_health, authorize_cleanup, authorize_control
 from .watch_notification import default_notify, positive_seconds
 from .watch_runtime import WatchInstance
 from .watch_writer import WatchWriter
@@ -50,7 +51,7 @@ def _remaining(deadline: float) -> float:
 class WatchControlServer(CoalescingServer):
     """Do not let a caller-chosen key merge different authority-bearing requests."""
 
-    def handle_request(self, kind: str, key: str, payload: dict, deadline: float) -> dict:
+    def handle_request(self, kind: str, key: str, payload: Document, deadline: float | None) -> Document:
         if kind == _CONTROL:
             try:
                 key = hashlib.sha256(json.dumps(
@@ -65,7 +66,7 @@ class WatchControlOwner:
     """One physically attested process, initially passive and effect-free."""
 
     def __init__(
-        self, invocation: WatchInvocation, *, fetch: Fetch,
+        self, invocation: WatchInvocation | StandaloneInvocation, *, fetch: Fetch,
         notify: Notify = default_notify, poll_interval: float = 30.0,
         instance_id: str | None = None,
         native_fetch: NativeFetch | None = None,
@@ -82,7 +83,7 @@ class WatchControlOwner:
             native_fetch=native_fetch,
         )
 
-    def _installation(self) -> WatchInstallation:
+    def _installation(self) -> WatchInstallation | StandaloneInstallation:
         if os.getpid() != self._execution_pid:
             raise PermissionError("watch control owner belongs to another process")
         installation = self.invocation.fresh_installation()
@@ -122,18 +123,18 @@ class WatchControlOwner:
             environment={},
         )
 
-    def health(self) -> dict:
+    def health(self) -> Document:
         self._installation()
         return self._health_snapshot()
 
-    def _health_snapshot(self) -> dict:
+    def _health_snapshot(self) -> Document:
         return {
             **self.writer.compute("health", {}), "instance": self.instance.evidence(),
             "writerHeld": self.writer.writer_held, "readReady": self.writer.read_ready,
             "effectsEnabled": self.writer.daemon.effects_enabled,
         }
 
-    def compute(self, kind: str, payload: dict) -> dict:
+    def compute(self, kind: str, payload: Document) -> Document:
         try:
             if kind == "health":
                 return self.health()
@@ -154,7 +155,7 @@ class WatchControlOwner:
             log.error("Watch owner internal failure (%s)", type(error).__name__)
             return {"error": "watch-owner-internal-error", "retryable": False}
 
-    def _control(self, payload: dict) -> dict:
+    def _control(self, payload: Document) -> Document:
         if (
             set(payload) != {
                 "operation", "instance", "transactionId", "authorization", "nonce", "timeout",
@@ -237,7 +238,7 @@ class WatchControlClient:
 
     def __init__(
         self, *, endpoint: tuple[str, int, str], instance: WatchInstance,
-        installation: Callable[[], WatchInstallation],
+        installation: Callable[[], WatchInstallation | StandaloneInstallation],
         transaction: Callable[[], tuple[str, str]], request_timeout: float = 30.0,
     ) -> None:
         host, port, token = endpoint
@@ -252,7 +253,7 @@ class WatchControlClient:
         self._transaction = transaction
         self._request_timeout = positive_seconds(request_timeout)
 
-    def _request(self, kind: str, payload: dict, timeout: float) -> dict:
+    def _request(self, kind: str, payload: Document, timeout: float) -> Document:
         result = request(
             *self._endpoint, kind=kind, key=uuid4().hex, payload=payload,
             request_deadline_s=positive_seconds(timeout),
@@ -262,7 +263,7 @@ class WatchControlClient:
             raise WatchControlRefused("watch owner rejected the authenticated request")
         return result
 
-    def read_health_response(self, *, timeout: float | None = None) -> dict:
+    def read_health_response(self, *, timeout: float | None = None) -> Document:
         """Authenticated transport only; the journal must bracket this RPC itself."""
         budget = self._request_timeout if timeout is None else positive_seconds(timeout)
         deadline = time.monotonic() + budget
@@ -270,13 +271,13 @@ class WatchControlClient:
         _remaining(deadline)
         return health
 
-    def health(self, *, timeout: float | None = None) -> dict:
+    def health(self, *, timeout: float | None = None) -> Document:
         budget = self._request_timeout if timeout is None else positive_seconds(timeout)
         deadline = time.monotonic() + budget
         installation = self._installation()
         health = None
 
-        def authenticated_health() -> dict:
+        def authenticated_health() -> Document:
             nonlocal health
             health = self._request(
                 "health", {}, min(self._request_timeout, _remaining(deadline)),
@@ -311,7 +312,7 @@ class WatchControlClient:
             raise
         return reference
 
-    def control(self, operation: str, *, timeout: float | None = None) -> dict:
+    def control(self, operation: str, *, timeout: float | None = None) -> Document:
         if operation not in _OPERATIONS:
             raise ValueError("unsupported watch lifecycle operation")
         budget = self._request_timeout if timeout is None else positive_seconds(timeout)
@@ -321,7 +322,7 @@ class WatchControlClient:
             return self._control_request(operation, _remaining(deadline))
         response = None
 
-        def authenticated_control():
+        def authenticated_control() -> Document:
             nonlocal response
             response = self._control_request(operation, _remaining(deadline))
             return response
@@ -336,7 +337,7 @@ class WatchControlClient:
             raise WatchControlRefused("watch control validation did not observe a response")
         return response
 
-    def _control_request(self, operation: str, timeout: float) -> dict:
+    def _control_request(self, operation: str, timeout: float) -> Document:
         deadline = time.monotonic() + positive_seconds(timeout)
         transaction_id, authorization = self._transaction()
         nonce = str(uuid4())
@@ -354,7 +355,7 @@ class WatchControlClient:
             raise WatchControlRefused("watch owner returned ambiguous lifecycle acknowledgement")
         return response
 
-    def cleanup_health(self, *, timeout: float | None = None) -> dict:
+    def cleanup_health(self, *, timeout: float | None = None) -> Document:
         budget = self._request_timeout if timeout is None else positive_seconds(timeout)
         deadline = time.monotonic() + budget
         installation = self._installation()
@@ -379,7 +380,7 @@ class WatchControlClient:
             installation, read_health=self.cleanup_health, environment={},
         )
 
-    def cleanup_stop(self, *, timeout: float | None = None) -> dict:
+    def cleanup_stop(self, *, timeout: float | None = None) -> Document:
         budget = self._request_timeout if timeout is None else positive_seconds(timeout)
         deadline = time.monotonic() + budget
         self.cleanup_health(timeout=_remaining(deadline))
@@ -387,7 +388,7 @@ class WatchControlClient:
             "cleanup-stop", _remaining(deadline),
         )
 
-    def drain(self, *, timeout: float, poll: float, force: bool) -> dict:
+    def drain(self, *, timeout: float, poll: float, force: bool) -> Document:
         if force:
             raise WatchControlRefused("watch writer transfer never permits forced drain")
         positive_seconds(poll)
@@ -402,15 +403,15 @@ class WatchControlClient:
             raise WatchControlRefused("watch predecessor writer release is unconfirmed")
         return {"drained": True, "clean": True, "forced": False, "busy_sessions": []}
 
-    def undrain(self) -> dict:
+    def undrain(self) -> Document:
         return self.control("resume")
 
-    def shutdown(self) -> dict:
+    def shutdown(self) -> Document:
         self.control("retire")
         # Native exit confirmation belongs to the driver's pre-captured reference.
         return {"shutting_down": True}
 
-    def adopt_relay(self) -> dict:
+    def adopt_relay(self) -> Document:
         # ZDD's post-commit adoption hook enables effects. The earlier final
         # state reload uses control("adopt") while the journal is released.
         self.control("activate")

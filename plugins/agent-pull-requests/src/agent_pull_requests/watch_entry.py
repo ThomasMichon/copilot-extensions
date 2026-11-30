@@ -6,11 +6,11 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec, daemon_entrypoin
 from pathlib import Path
 
 import argparse
+import json
 import os
 import socket
 import sys
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 from uuid import uuid4
 
 from agent_procutil import spawn_daemon
@@ -22,18 +22,13 @@ from .watch_control import WatchControlClient, WatchControlOwner, WatchControlSe
 from .watch_custody import endpoint_tuple
 from .watch_driver import WatchDriver
 from .watch_daemon import Fetch, NativeFetch, read_watch_state
-from .watch_invocation import WatchInvocation
+from .watch_invocation import StandaloneInvocation, WatchInvocation
+from .watch_application import StandaloneInstallation, StandaloneWatchTarget
 from .watch_journal import WatchJournal, _regular_bytes, _target_selection, read_known_owner
 from .watch_runtime import WatchInstance
 from .watch_retirement import WatchRetirement
 
-if TYPE_CHECKING:
-    daemon_entrypoint = cast(
-        Callable[..., Callable[[Callable[..., int]], Callable[..., int]]], daemon_entrypoint,
-    )
-
-
-def _client(invocation: WatchInvocation, document: dict[str, Any], role: str) -> WatchControlClient:
+def _client(invocation: WatchInvocation | StandaloneInvocation, document: dict[str, Any], role: str) -> WatchControlClient:
     installation = invocation.fresh_installation()
     if document[role] is None or document["endpoints"][role] is None:
         raise PermissionError("watch owner discovery has no private endpoint custody")
@@ -45,7 +40,7 @@ def _client(invocation: WatchInvocation, document: dict[str, Any], role: str) ->
     )
 
 
-def dial(invocation: WatchInvocation) -> tuple[str, int, str] | None:
+def dial(invocation: WatchInvocation | StandaloneInvocation) -> tuple[str, int, str] | None:
     invocation.require_current()
     installation = invocation.fresh_installation()
     try:
@@ -94,7 +89,7 @@ def _port() -> int:
 
 
 def call(
-    invocation: WatchInvocation, kind: str, payload: dict[str, Any], *, boot: bool,
+    invocation: WatchInvocation | StandaloneInvocation, kind: str, payload: dict[str, Any], *, boot: bool,
 ) -> dict[str, Any]:
     endpoint = dial(invocation)
     if endpoint is None and boot:
@@ -120,7 +115,7 @@ def call(
 
 
 def incumbent(
-    invocation: WatchInvocation, guard: CutoverLock, *, timeout: float,
+    invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLock, *, timeout: float,
 ) -> WatchControlClient | None:
     """Resolve terminal custody under the caller's whole-transaction guard."""
     guard.require_owned()
@@ -166,24 +161,32 @@ def incumbent(
 
 
 def run_target(
-    journal: WatchJournal, invocation: WatchInvocation, *, poll_interval: float, timeout: float,
+    journal: WatchJournal, invocation: WatchInvocation | StandaloneInvocation, *, poll_interval: float, timeout: float,
 ) -> CutoverResult:
     def spawn(port: int, instance_id: str) -> Any:
         invocation.require_current()
         installation = invocation.fresh_installation()
         environment = dict(os.environ)
-        environment.update(
-            COPILOT_EXTENSIONS_CONTEXT=str(installation.receipt),
-            AGENT_RT_ROOT=str(installation.plugin_root),
-            COPILOT_PLUGIN_ROOT=str(installation.payload_root),
-        )
+        if isinstance(invocation.runtime, StandaloneWatchTarget):
+            invocation.runtime.require_current(installation, require_selected=True)
+            prefix = [str(invocation.runtime.python), "-I", "-B"]
+        else:
+            if isinstance(installation, StandaloneInstallation):
+                raise PermissionError("cell launch requires a cell installation")
+            environment.update(
+                COPILOT_EXTENSIONS_CONTEXT=str(installation.receipt),
+                AGENT_RT_ROOT=str(installation.plugin_root),
+                COPILOT_PLUGIN_ROOT=str(installation.payload_root),
+            )
+            prefix = [sys.executable, "-I"]
         return spawn_daemon(
             [
-                sys.executable, "-I", "-m", "agent_pull_requests", "serve",
+                *prefix, "-m", "agent_pull_requests", "serve",
                 "--passive-instance", instance_id, "--port", str(port),
                 "--poll-interval", str(poll_interval),
             ],
-            cwd=invocation.runtime.runtime_root,
+            cwd=(installation.state_root if isinstance(invocation.runtime, StandaloneWatchTarget)
+                 else invocation.runtime.runtime_root),
             instance=DaemonInstanceSpec(
                 "agent-pull-requests", invocation.runtime.runtime_root, Path(__file__).resolve(),
             ),
@@ -197,8 +200,8 @@ def run_target(
 
 
 def ensure(
-    invocation: WatchInvocation, *, restart: bool = False,
-    poll_interval: float = 30.0, timeout: float = 120.0,
+    invocation: WatchInvocation | StandaloneInvocation, *, restart: bool = False,
+    poll_interval: float = 30.0, timeout: float = 120.0, keep_cold: bool = False,
 ) -> bool:
     """Ensure an owner is ready; report whether guarded discovery found one."""
     invocation.require_current()
@@ -208,9 +211,15 @@ def ensure(
         invocation.require_current()
         read_watch_state(installation.state_root)
         owner = incumbent(invocation, guard, timeout=timeout)
+        if keep_cold and owner is None:
+            return False
         if owner is not None and not restart and owner.instance.runtime == invocation.runtime:
             return True
-        manifest = _regular_bytes(installation.plugin_root / "deploy-manifest.json")
+        manifest = (
+            json.dumps(invocation.runtime.evidence(), sort_keys=True).encode()
+            if isinstance(installation, StandaloneInstallation)
+            else _regular_bytes(installation.plugin_root / "deploy-manifest.json")
+        )
         if manifest is None:
             raise PermissionError("watch selected runtime has no completed deployment manifest")
         journal = WatchJournal.begin(
@@ -223,7 +232,7 @@ def ensure(
         return owner is not None
 
 
-def stop(invocation: WatchInvocation, *, timeout: float = 120.0) -> bool:
+def stop(invocation: WatchInvocation | StandaloneInvocation, *, timeout: float = 120.0) -> bool:
     """Stop only the attributable installation owner; never enter legacy shutdown."""
     from .watch_withdrawal import finish
 
@@ -243,7 +252,7 @@ def stop(invocation: WatchInvocation, *, timeout: float = 120.0) -> bool:
     runtime_root=lambda invocation, *args, **kwargs: invocation.runtime.runtime_root,
 )
 def serve_passive(
-    invocation: WatchInvocation, args: argparse.Namespace, *, fetch: Fetch,
+    invocation: WatchInvocation | StandaloneInvocation, args: argparse.Namespace, *, fetch: Fetch,
     native_fetch: NativeFetch | None = None,
 ) -> int:
     if not args.passive_instance or not 0 < args.port <= 65535:

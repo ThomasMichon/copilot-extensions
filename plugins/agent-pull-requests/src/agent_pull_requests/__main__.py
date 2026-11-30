@@ -26,17 +26,14 @@ from .github_contract import (
 from .watch_contract import PRSnapshot
 
 if TYPE_CHECKING:
-    from .watch_invocation import WatchInvocation
+    from .watch_invocation import StandaloneInvocation, WatchInvocation
 
-    daemon_entrypoint = cast(
-        Callable[..., Callable[[Callable[..., int]], Callable[..., int]]], daemon_entrypoint,
-    )
 _render_status = cast(Callable[[dict[str, Any]], str], _untyped_render_status)
 
 _WAIT_TERMINAL_STATES = frozenset({"MERGED", "CLOSED"})
 _WATCH_HANDLER_DRAIN_TIMEOUT_S = 5.0
 _WATCH_RESTART_STOP_TIMEOUT_S = 45.0
-_WATCH_INVOCATION: WatchInvocation | None = None
+_WATCH_INVOCATION: WatchInvocation | StandaloneInvocation | None = None
 
 
 def _agent_worktrees_command() -> str:
@@ -780,6 +777,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("__source-start", help=argparse.SUPPRESS)
     from .workspace_cli import add_parser as add_workspace_parser
     cast(Callable[[Any], None], add_workspace_parser)(subparsers)
     from .report_cli import add_parser as add_report_parser
@@ -984,12 +982,25 @@ def main(
     if args.command == "report":
         from .report_cli import run
         return cast(Callable[..., int], run)(args, report_host)
-    from .watch_invocation import WatchInvocation
+    from .watch_application import standalone_root
+    from .watch_invocation import StandaloneInvocation, WatchInvocation
     previous = _WATCH_INVOCATION
-    _WATCH_INVOCATION = WatchInvocation.capture(
-        require_selected=not (args.command == "serve" and args.passive_instance),
-    )
+    if args.command in {"__source-start", "serve", "watch", "restart", "stop"} and standalone_root() is not None:
+        _WATCH_INVOCATION = StandaloneInvocation.capture()
+    else:
+        if args.command == "__source-start":
+            raise PermissionError("watch installation callback requires the selected standalone application")
+        _WATCH_INVOCATION = WatchInvocation.capture(
+            require_selected=not (args.command == "serve" and args.passive_instance),
+        )
     try:
+        if args.command == "__source-start":
+            from .watch_entry import ensure
+
+            if not isinstance(_WATCH_INVOCATION, StandaloneInvocation):
+                raise PermissionError("watch installation callback lacks a standalone invocation")
+            ensure(_WATCH_INVOCATION, keep_cold=True)
+            return 0
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
     finally:
         _WATCH_INVOCATION = previous

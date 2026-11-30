@@ -10,13 +10,15 @@ import os
 import sys
 import sysconfig
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from uuid import uuid4
 
-from . import _installation_context as api
+from .watch_installation import context_api as api
+from .watch_application import StandaloneInstallation, StandaloneWatchTarget
 from .watch_installation import PLUGIN_ID, WatchInstallation
 from .watch_runtime import WatchInstance, WatchRuntime, native_start_time
 
@@ -257,3 +259,35 @@ class WatchInvocation:
             / self.runtime.snapshot_id / "src" / "agent_pull_requests" / "_peer_launch.py"
         )
         return self.peer_prefix(_snapshot_peer_launcher(path))
+
+
+@dataclass(frozen=True)
+class StandaloneInvocation:
+    installation: StandaloneInstallation
+    runtime: StandaloneWatchTarget
+
+    @classmethod
+    def capture(cls) -> StandaloneInvocation:
+        target = StandaloneWatchTarget.capture(deadline=time.monotonic() + 120)
+        _require_modules(target.runtime_root)
+        return cls(StandaloneInstallation(target.root), target)
+
+    def fresh_identity(self) -> StandaloneInstallation:
+        self.installation.read_identity()
+        return self.installation
+
+    fresh_installation = fresh_identity
+
+    def require_current(self) -> None:
+        self.runtime.require_identity(self.installation)
+
+    def instance(self, *, instance_id: str | None = None) -> WatchInstance:
+        self.require_current()
+        pid = os.getpid()
+        birth = native_start_time(pid)
+        if birth is None:
+            raise ProcessLookupError("watch running process lacks native birth evidence")
+        return WatchInstance(self.runtime, pid, birth, str(uuid4()) if instance_id is None else instance_id)
+
+    def snapshot_peer_prefix(self) -> list[str]:
+        raise PermissionError("standalone watch has no installed authentication provider binding")

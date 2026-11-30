@@ -695,6 +695,18 @@ def qualify_installed_application(
     ))
 
 
+def qualify_retained_application(
+    generation: str, *, component: str, command: str, entry_point: str,
+    source_commit: str, profile_lock_id: str, deadline: float,
+) -> InstalledApplicationSource:
+    """Verify a journal-named completed participant without executing sibling code."""
+    return cast(InstalledApplicationSource, _qualification().qualify_retained_application(
+        sys.modules[__name__], generation, component=component, command=command,
+        entry_point=entry_point, source_commit=source_commit, profile_lock_id=profile_lock_id,
+        deadline=deadline,
+    ))
+
+
 @contextmanager
 def _qualified(
     slot: Path, record: dict[str, Any], *, verify_on_exit: bool = True,

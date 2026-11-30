@@ -12,6 +12,13 @@
 
 ## Goal
 
+Keep Manager as the sole CLI selector writer; let PR-watch verify and switch
+the serving route, with install success recorded only after the handoff.
+An idle PR-watch installation stays idle. A selected CLI or an empty directory
+is not proof that the previous writer has stopped.
+Keep the new installation isolated. Preserve legacy state and report unresolved
+ownership; hand off writers already attributable to the standalone installation.
+
 Install base Logger as an on-demand CLI; select and reconcile session-sync
 separately when configured. Installing Logger alone must not start a sync
 or create a schedule.
