@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Exact frozen-generation recovery completion proposal, two retained receivers and complete 573-open observation](journal/2026/11.29-frozen-generation-recovery-and-retained-receivers.md)
+
 - [2026-11-29 - Whole Resume recurrence histories and distinct attestation errors retained after controlled-origin qualification](journal/2026/11.29-resume-recurrences-and-attestation-errors.md)
 
 - [2026-11-29 - Controlled receiver-origin qualification and an unresolved four-consumer Resume failure](journal/2026/11.29-controlled-report-origins-and-resume-gap.md)
