@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [transfer, native and update-boundary comparison](journal/2026/11.29-transfer-native-and-update-boundaries.md)
+reuses fourteen existing contract studies after complete current metadata
+qualification, without repeated body reads or new implementation proof.
+Finite transfer alternatives, spent native retry limits, both-architecture
+credit, effect cohorts, feed/source and installed/operational acceptance remain.
+#7758/#7500 retain their particular unresolved source questions.
+At retained 571 actual identities there are 220 pending, 293 current-retained,
+36 retained-prior, ten retained-new, six spent-open, five excluded and one
+coordination record. The post-review complete frontier has no arrival or
+departure, not a new paired census or reduction. No issue, final-unit,
+native, source/copy or resource effect occurs.
+
 The [existing-contract and keyed-continuation comparison](journal/2026/11.29-existing-contracts-and-keyed-continuation.md)
 reuses sixteen unchanged complete studies after current metadata qualification.
 #7116's later member claim preserves original keyed/retained continuation

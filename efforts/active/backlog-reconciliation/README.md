@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [transfer, native and update-boundary comparison](journal/2026/11.29-transfer-native-and-update-boundaries.md)
+reuses fourteen existing complete contract studies after current metadata
+qualification. Source/release credit remains distinct from native, installed,
+operational and custody acceptance; literal AND/OR alternatives and spent
+retry limits remain. #7758/#7500 source questions stay pending without new
+text acquisition. Fourteen research pairs become current-retained: at retained
+571 actual identities there are 220 pending and 293 current-retained.
+The complete post-review frontier has the same identities, not a new paired
+census or reduction. No issue, final-unit, native or resource effect follows.
+
 The [existing-contract and keyed-continuation comparison](journal/2026/11.29-existing-contracts-and-keyed-continuation.md)
 reuses sixteen unchanged complete studies with current actor/edit metadata
 and reads #7116's later narrow continuation claim. Existing finite runner,
