@@ -228,23 +228,48 @@ _scoped_identity_suffix() {
 }
 
 _normalize_install_dir() {
-    local raw="$1" py
-    for py in python3 python; do
-        if command -v "$py" >/dev/null 2>&1; then
-            "$py" -c 'import os, sys; print(os.path.normpath(os.path.abspath(os.path.expanduser(sys.argv[1]))))' "$raw"
-            return 0
-        fi
-    done
+    # Root identity is needed before Python or its UV prerequisite can be prepared.
+    local raw="$1" user entry name password uid gid gecos home shell part rest prefix="/" normalized index
     if [[ "$raw" == "~" ]]; then
         raw="$HOME"
     elif [[ "$raw" == "~/"* ]]; then
-        raw="$HOME/${raw#~/}"
+        raw="$HOME/${raw#\~/}"
+    elif [[ "$raw" == "~"* ]]; then
+        user="${raw#\~}"
+        user="${user%%/*}"
+        home=""
+        if command -v getent >/dev/null 2>&1; then
+            entry="$(getent passwd "$user" 2>/dev/null)" || entry=""
+            if [[ -n "$entry" ]]; then
+                IFS=: read -r name password uid gid gecos home shell <<< "$entry"
+            fi
+        elif command -v dscacheutil >/dev/null 2>&1; then
+            home="$(dscacheutil -q user -a name "$user" 2>/dev/null | sed -n 's/^dir: //p')"
+        fi
+        [[ -z "$home" ]] || raw="$home${raw:$((${#user} + 1))}"
     fi
     case "$raw" in
         /*) ;;
-        *) raw="$PWD/$raw" ;;
+        *) raw="$(pwd -P)/$raw" ;;
     esac
-    printf '%s\n' "$raw"
+    [[ "$raw" != //* || "$raw" == ///* ]] || prefix="//"
+    local -a parts=("")
+    rest="$raw/"
+    while [[ "$rest" == */* ]]; do
+        part="${rest%%/*}"
+        rest="${rest#*/}"
+        case "$part" in
+            ""|.) ;;
+            ..) if ((${#parts[@]} > 1)); then unset "parts[$((${#parts[@]} - 1))]"; fi ;;
+            *) parts+=("$part") ;;
+        esac
+    done
+    normalized="$prefix"
+    for ((index=1; index<${#parts[@]}; index++)); do
+        ((index == 1)) || normalized+="/"
+        normalized+="${parts[$index]}"
+    done
+    printf '%s\n' "$normalized"
 }
 
 LEGACY_INSTALL_DIR="$HOME/.agent-bridge"
@@ -348,6 +373,9 @@ if [[ "$REQUIRE_GRACEFUL_CUTOVER" -eq 1 && "$ACTION" != update ]]; then
     exit 1
 fi
 
+. "$SCRIPT_DIR/installer-bootstrap.sh"
+BRIDGE_BOOTSTRAP_PYTHON=""
+BRIDGE_INSTALLER_UV=""
 INSTALL_DIR="$(_normalize_install_dir "$INSTALL_DIR")"
 
 PUBLISH_GLOBAL_BINSTUBS=true
@@ -596,16 +624,9 @@ _bridge_cli() {
 }
 
 _bootstrap_python() {
-    # A python to run the stdlib-only versioned_runtime.py helper BEFORE the slot
-    # venv exists (e.g. the pre-build toss). Prefers the current `venv` link's
-    # python, then python3/python on PATH. Prints nothing + returns 1 if none
-    # found (#935).
-    if [[ -x "$LINK_DIR/bin/python" ]]; then echo "$LINK_DIR/bin/python"; return 0; fi
-    local __c
-    for __c in python3 python; do
-        if command -v "$__c" >/dev/null 2>&1; then command -v "$__c"; return 0; fi
-    done
-    return 1
+    [[ -n "${BRIDGE_BOOTSTRAP_PYTHON:-}" ]] ||
+        _initialize_bridge_bootstrap Inspect || return
+    printf '%s\n' "$BRIDGE_BOOTSTRAP_PYTHON"
 }
 
 _initialize_source_runtime() {
@@ -2998,6 +3019,18 @@ do_update() {
 
 # -- Dispatch ----------------------------------------------------------------
 
+case "$ACTION" in
+    install|update|provision)
+        _ensure_uv || exit $?
+        _initialize_bridge_bootstrap Prepare || exit $?
+        ;;
+    stamp|status)
+        if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
+            -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+            _initialize_bridge_bootstrap Inspect || exit $?
+        fi
+        ;;
+esac
 _LIFECYCLE_ACTION=""
 case "$ACTION" in
     install|provision) _LIFECYCLE_ACTION=install ;;
