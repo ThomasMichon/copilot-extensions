@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [late TTY recurrence and bounded receiving proposal](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md)
+qualifies #12670's sole automation discussion and preserves both distinct
+unresolved executions. A lossless 438-character addition fits the complete
+existing #11966 register without truncation. Only after reviewed intent,
+whole accepted receiving and current custody/recurrence-routing audits may the
+separate report token conditionally retire NOT_PLANNED; no technical fix,
+native result or resource transfer is claimed. At the retained 573-identity
+basis, there are 36 pending, 475 current-retained and one candidate, with
+every other category unchanged. No issue effect or new census occurs here.
+
 The [four-report origin and finite ratchet comparison](journal/2026/11.30-four-report-origins-and-finite-ratchet-correction.md)
 qualifies whole #9868/#9871/#13268/#13269 independently of their bot labels.
 Three distinct verifier/native outcomes remain OPEN. After reviewed #15132

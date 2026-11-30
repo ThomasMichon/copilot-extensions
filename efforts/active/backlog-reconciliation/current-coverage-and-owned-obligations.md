@@ -7,6 +7,17 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [late TTY recurrence and bounded receiving proposal](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md)
+resolves #12670's sole-discussion producer gap and preserves two independently
+OPEN input/execution cases. Its exact lossless addition fits the complete
+existing #11966 body with all prior cases, discussions and custodians intact.
+Reviewed intent, actual whole receiving and current custody/routing audits
+still precede any conditional NOT_PLANNED generated-token retirement.
+At the retained actual 573 identities, there are 36 pending,
+475 current-retained, one candidate, 36 retained-prior, thirteen retained-new,
+six spent-open, five excluded and one coordination record. No new census,
+issue effect, technical/native completion or resource transfer follows.
+
 The [four-report origin and finite ratchet comparison](journal/2026/11.30-four-report-origins-and-finite-ratchet-correction.md)
 resolves actual producer/original-purpose gaps for #9868/#9871/#13268/#13269.
 The first three retain distinct unresolved verifier/native outcomes.
