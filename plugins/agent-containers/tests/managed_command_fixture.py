@@ -119,7 +119,14 @@ def prepare_application(uv: Path, application: Path, slot: Path, env: dict[str, 
         "'selector':os.environ.get('UV_PYTHON'),'isolated':sys.flags.isolated,"
         "'bytecode':sys.dont_write_bytecode}\n"
         "Path(os.environ['APPLICATION_PROOF']).write_text(json.dumps(value),encoding='utf-8')\n"
-        "print('application stdout')\nprint('application stderr',file=sys.stderr)\nraise SystemExit(37)\n",
+        "if os.environ.get('APPLICATION_PID_PROOF'):\n"
+        " Path(os.environ['APPLICATION_PID_PROOF']).write_text(str(os.getpid()))\n"
+        "if os.environ.get('APPLICATION_RESULT') == '0':\n"
+        " import logging\n logging.error('private-report-canary')\n"
+        "print('application stdout')\nprint('application stderr',file=sys.stderr)\n"
+        "if os.environ.get('APPLICATION_SIGNAL') == '1':\n"
+        " import signal\n sys.stdout.flush()\n sys.stderr.flush()\n os.kill(os.getpid(),signal.SIGTERM)\n"
+        "raise SystemExit(int(os.environ.get('APPLICATION_RESULT','37')))\n",
         encoding="utf-8",
     )
     descriptor = slot / "share/copilot-extensions/agent_containers/readiness-isolation.json"

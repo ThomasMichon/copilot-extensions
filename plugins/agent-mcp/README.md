@@ -116,6 +116,16 @@ entry, without starting a new provisioning attempt. Foreground arguments, stdin,
 both output streams, exit status and isolated readiness remain unchanged. A
 genuinely absent runtime retains its existing first-use provisioning policy.
 
+Ordinary selected-interpreter module dispatch uses the payload-local
+`scripts/command-errors.pyz` owner in that same interpreter. Native gate refusals
+use only fixed causes from its packaged native helper, without Python discovery.
+Canonical command-error discovery can read these bounded records later; Windows
+also has qualified automatic application-entry and error-report scopes. POSIX
+automatic workers remain off. Readiness keeps its original isolated probe.
+Evidence excludes argv, stdin, environment, output and exception values; missing
+optional assets report unavailable coverage and leave the original command's
+streams and result authoritative. Entry return is not MCP/backend acceptance.
+
 1. Enable/install the `agent-mcp` plugin. Session-facing skills receive an exact
    payload-local command through the session command catalog; static MCP
    frontmatter and generated materialized fleets continue using the

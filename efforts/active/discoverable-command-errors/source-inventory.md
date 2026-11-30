@@ -55,9 +55,23 @@ observable after POSIX `exec`. Readiness keeps its isolated probe protocol.
 On Windows, archive-backed entries additionally observe fixed stdlib parser/logging/thread/
 unraisable metadata through the existing bounded writer; no callback writes to
 storage. POSIX automatic activation remains unqualified and disabled, with
-explicit/terminal evidence and native fork/signal owners unchanged. Other
-required-context dispatchers, legacy/service entries and errors
-without one of these reports retain separate adoption/qualification work.
+explicit/terminal evidence and native fork/signal owners unchanged.
+
+The remaining handwritten required-context gates now adopt the same optional
+archive/native resource composition: Worktrees, MCP, Vault, Index, CodeSpaces,
+Containers, Machines, Dispatch, Logger, SSH and Pull Requests. Pull Requests'
+existing cell adapter also forwards its selected application through the archive.
+Budget Guidance has no separate handwritten gate; its generated command remains
+with Invocation. Logger aliases share their fixed producer identity. These
+adapters preserve selected interpreters, readiness/health isolation, first-use
+policy, native argument/stream/result behavior and existing process custody.
+Missing optional assets preserve the original operation with explicit unavailable
+evidence. Source adoption does not establish a release, installed coverage, POSIX
+automatic reporting or backend acceptance.
+
+Legacy/service entries, project and application producers, development wrappers,
+separate receiving projections and errors without an adopted report retain their
+individual implementation/qualification gates.
 
 ## Existing implementation seams
 

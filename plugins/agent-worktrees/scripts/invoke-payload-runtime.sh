@@ -1,10 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+worktrees_entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    local evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-worktrees agent-worktrees-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Worktrees entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+worktrees_entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || worktrees_entry_fail "$code" explicit-error
+}
+trap 'worktrees_entry_unhandled "$?"' ERR
+
 PAYLOAD_ROOT="${AGENT_WORKTREES_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
     printf '[agent-worktrees] owning payload root is unavailable.\n' >&2
-    exit 126
+    worktrees_entry_fail 126 entrypoint-unavailable
 }
 
 SCRIPT_DIR="$PAYLOAD_ROOT/scripts"
@@ -283,10 +301,10 @@ resolve_runtime() {
     set -e
     if [[ "$result" -ne 0 ]]; then
         printf '[agent-worktrees] runtime resolver failed; update the owning installation.\n' >&2
-        exit 126
+        worktrees_entry_fail 126
     fi
     if [[ -n "$AGENT_RT_PY" ]]; then
-        AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || exit 126
+        AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || worktrees_entry_fail 126 python-unavailable
     fi
 }
 
@@ -349,18 +367,23 @@ sys.stdout.buffer.write("\n".join(arguments).encode("utf-8"))
     if [[ "$selected_cache" == $'-X\npycache_prefix='* ]]; then
         cache_arguments=(-X "${selected_cache#*$'\n'}")
     fi
+    if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
+        exec "$AGENT_RT_PY" "${cache_arguments[@]}" "$SCRIPT_DIR/command-errors.pyz" \
+            run agent-worktrees agent-worktrees-runtime agent_worktrees -- "$@"
+    fi
+    printf '[agent-worktrees] command evidence support unavailable; original command continues.\n' >&2
     exec "$AGENT_RT_PY" "${cache_arguments[@]}" -m agent_worktrees "$@"
 }
 
 [[ -f "$MODE_RUNNER" && -f "$JSON_QUERY" && -f "$RUNTIME_RESOLVER" &&
    -f "$INSTALLER" ]] || {
     printf '[agent-worktrees] installation-context runtime support is unavailable.\n' >&2
-    exit 126
+    worktrees_entry_fail 126
 }
 
 PROFILE_HOME="$(profile_home)" || {
     printf '[agent-worktrees] cannot determine the canonical account home.\n' >&2
-    exit 126
+    worktrees_entry_fail 126
 }
 POLICY="$PROFILE_HOME/.copilot-extensions/installation-mode.json"
 POLICY_PRESENT=0
@@ -393,7 +416,7 @@ set -e
 if [[ "$RESOLUTION_RC" -ne 0 ]]; then
     printf '[agent-worktrees] installation context could not be resolved: %s\n' \
         "$RESOLUTION" >&2
-    exit 126
+    worktrees_entry_fail 126
 fi
 RESOLUTION_STATUS="$(json_get "$RESOLUTION" "$(json_path status)" 2>/dev/null || true)"
 RESOLUTION_REASON="$(json_get "$RESOLUTION" "$(json_path reason)" 2>/dev/null || true)"
@@ -449,7 +472,7 @@ if [[ ( "$RESOLUTION_STATUS" == ready &&
       "$SIMPLE_POLICY_LEGACY" == 1 ]]; then
     if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
         printf '[agent-worktrees] requested installation context is not active.\n' >&2
-        exit 126
+        worktrees_entry_fail 126
     fi
 elif [[ ( "$RESOLUTION_STATUS" == ready &&
           "$RESOLUTION_REASON" == namespaced-active ) ||
@@ -459,12 +482,12 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
     CONTEXT="$(json_get "$RESOLUTION" "$(json_path context)" 2>/dev/null || true)"
     if [[ -z "$RUNTIME_ROOT" || -z "$CONTEXT" ]]; then
         printf '[agent-worktrees] active installation context is incomplete.\n' >&2
-        exit 126
+        worktrees_entry_fail 126
     fi
 else
     printf '[agent-worktrees] installation context blocks invocation: status=%s reason=%s.\n' \
         "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
-    exit 126
+    worktrees_entry_fail 126
 fi
 
 VALIDATED_NAMESPACE_GENERATION=""
@@ -482,7 +505,7 @@ if [[ "$ACTUAL_MODE" == namespaced ]]; then
     )
     VALIDATION="$(bash "$MODE_RUNNER" "${VALIDATION_ARGS[@]}")" || {
         printf '[agent-worktrees] installation context validation failed.\n' >&2
-        exit 126
+        worktrees_entry_fail 126
     }
     VALIDATED_NAMESPACE_GENERATION="$(
         json_get "$VALIDATION" "$(json_path namespaceGeneration)" 2>/dev/null || true
@@ -492,7 +515,7 @@ if [[ "$ACTUAL_MODE" == namespaced ]]; then
     )"
     [[ "$VALIDATED_INSTALL_GENERATION" == "$INSTALL_GENERATION" ]] || {
         printf '[agent-worktrees] installation context generation does not match governance.\n' >&2
-        exit 126
+        worktrees_entry_fail 126
     }
 fi
 
@@ -554,7 +577,7 @@ assert_plugin_runtime_publication() {
         return 0
     fi
     printf '[agent-worktrees] Runtime publication refused: %s Use explicit installation management to install or repair this runtime.\n' "$probe" >&2
-    exit 126
+    worktrees_entry_fail 126
 }
 
 resolve_runtime
@@ -592,15 +615,15 @@ if [[ -n "${AGENT_RT_PY:-}" ]]; then
 fi
 if [[ "${_aw_update_diagnostic:-0}" == 1 ]]; then
     printf '%s\n' '[agent-worktrees] selected update operation requires a provisioned runtime; use ordinary update to repair it.' >&2
-    exit 127
+    worktrees_entry_fail 127
 fi
 if [[ "$_aw_passive_observation" == 1 ]]; then
     printf '[agent-worktrees] observation reads require an existing runtime; self-provisioning is disabled.\n' >&2
-    exit 1
+    worktrees_entry_fail 1
 fi
 if [[ -n "${AGENT_WORKTREES_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-worktrees] runtime not provisioned (AGENT_WORKTREES_NO_SELFPROVISION set).\n' >&2
-    exit 1
+    worktrees_entry_fail 1
 fi
 
 printf '[agent-worktrees] runtime not provisioned -- provisioning from the owning payload.\n' >&2
@@ -628,7 +651,7 @@ stop_provision() {
         PROVISION_PID=""
     fi
     unlock_provision
-    exit "$exit_code"
+    worktrees_entry_fail "$exit_code" interrupted
 }
 run_provision() {
     local result
@@ -665,7 +688,7 @@ trap 'stop_provision 143' TERM
 
 installation_resolution_current || {
     printf '[agent-worktrees] installation governance changed while waiting; retry.\n' >&2
-    exit 126
+    worktrees_entry_fail 126
 }
 resolve_runtime
 if [[ -n "${AGENT_RT_PY:-}" ]]; then
@@ -680,7 +703,7 @@ assert_plugin_runtime_publication
 if [[ "$ACTUAL_MODE" == namespaced ]]; then
     [[ "$RESOLUTION_STATUS" == ready && "$RESOLUTION_REASON" == namespaced-active ]] || {
         printf '[agent-worktrees] deactivation-pending installation cannot provision a new runtime.\n' >&2
-        exit 126
+        worktrees_entry_fail 126
     }
     export COPILOT_EXTENSIONS_CONTEXT="$CONTEXT"
     run_provision bash "$INSTALLER" install --install-dir "$RUNTIME_ROOT" >&2
@@ -691,14 +714,14 @@ else
     [[ -f "$SNAPSHOT_INSTALLER" ]] || {
         printf '[agent-worktrees] stamped snapshot installer not found: %s\n' \
             "$SNAPSHOT_INSTALLER" >&2
-        exit 127
+        worktrees_entry_fail 127
     }
     run_provision bash "$SNAPSHOT_INSTALLER" provision >&2
 fi
 boot_trace provision-end
 installation_resolution_current || {
     printf '[agent-worktrees] installation governance changed during provisioning.\n' >&2
-    exit 126
+    worktrees_entry_fail 126
 }
 resolve_runtime
 boot_trace resolver-loaded
@@ -709,4 +732,4 @@ if [[ -n "${AGENT_RT_PY:-}" ]]; then
     run_runtime "$@"
 fi
 printf '[agent-worktrees] provisioning completed without a resolvable runtime.\n' >&2
-exit 1
+worktrees_entry_fail 1

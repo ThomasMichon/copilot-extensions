@@ -16,3 +16,6 @@ prepared_python = _source.prepared_python
 test_ready_command_admits_exact_prepared_application = (
     _source.test_ready_command_admits_exact_prepared_application
 )
+test_missing_evidence_archive_keeps_original_runtime_forwarding = (
+    _source.test_missing_evidence_archive_keeps_original_runtime_forwarding
+)

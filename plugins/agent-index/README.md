@@ -53,6 +53,18 @@ stdio and exit code. Missing admission refuses without acquisition or a new
 provisioning attempt. The cell validator's independent package probes remain
 a separate launch boundary from these gate-owned calls.
 
+Ordinary module forwarding, including the existing separate setup capture,
+uses payload-local `scripts/command-errors.pyz` in that same interpreter with
+unchanged isolation/cache options. Gate refusals use the packaged native
+fixed-cause helper. Canonical command-error discovery can read the durable
+records; Windows also has qualified automatic entry/error-report scopes.
+POSIX automatic workers remain off. Readiness keeps its original isolated
+probe; configuration-only and inert hook paths are not application dispatch.
+Records exclude arguments, stdin, environment, output and exception values.
+Missing optional assets report unavailable coverage and preserve original
+results and streams, without acquiring a runtime. Entry return is not indexer
+or engine acceptance.
+
 Windows installer management uses that prepared helper for activation-role
 reading as well. Service ensure, engine management and stop share the binstub's
 read-only completed-generation resolver, then admit its interpreter through

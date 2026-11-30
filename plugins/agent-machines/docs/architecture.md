@@ -27,6 +27,16 @@ deferred the venv build.
 
 ## Discovery and standalone behavior
 
+The required-context dispatcher records native entry refusals through the
+packaged fixed-cause evidence owner. Ordinary module forwarding (including
+configuration-only invocation) optionally uses the payload-local command-evidence
+archive on the same admitted interpreter. Missing evidence assets preserve the
+original dispatch. Health collection and readiness retain their separate isolated
+entries and options; configuration and health never gain first-use provisioning.
+Windows automatic entry traces and error reports use the existing writer; POSIX
+automatic reporting remains disabled. Local diagnostic metadata is not evidence
+of machine-state application or backend acceptance.
+
 Discovery is implemented in `src\agent_machines\discover.py`:
 
 1. Adopted project roots come from `~/.agent-worktrees/projects.yaml`.

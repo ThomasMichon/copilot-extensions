@@ -2,13 +2,31 @@
 # Installation driver contract: logger-first-use-v1
 set -euo pipefail
 
+logger_entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    local evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-logger agent-logger-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Logger entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+logger_entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || logger_entry_fail "$code" explicit-error
+}
+trap 'logger_entry_unhandled "$?"' ERR
+
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
 
 PAYLOAD_ROOT="${AGENT_LOGGER_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
     printf '[agent-logger] owning payload root is unavailable.\n' >&2
-    exit 126
+    logger_entry_fail 126 entrypoint-unavailable
 }
 
 SCRIPT_DIR="$PAYLOAD_ROOT/scripts"
@@ -32,7 +50,7 @@ case "$COMMAND:$MODULE" in
     *)
         printf '[agent-logger] unsupported payload dispatch target: %s -> %s\n' \
             "$COMMAND" "$MODULE" >&2
-        exit 126
+        logger_entry_fail 126 invalid-arguments
         ;;
 esac
 
@@ -127,7 +145,7 @@ resolve_runtime() {
     export AGENT_RT_ROOT
     if ! grep -Fq '# Trace contract: normal/read-only/ready-v1' "$RUNTIME_RESOLVER"; then
         printf '[agent-logger] read-only runtime resolver is unavailable; update or repair the owning payload.\n' >&2
-        exit 126
+        logger_entry_fail 126 entrypoint-unavailable
     fi
     local AGENT_RT_RESOLVE_TRACE_MODE="${1:-ready}"
     set +e
@@ -137,7 +155,7 @@ resolve_runtime() {
     set -e
     if [[ "$result" -ne 0 ]]; then
         printf '[agent-logger] runtime resolver failed; update the owning installation.\n' >&2
-        exit 126
+        logger_entry_fail 126
     fi
 }
 
@@ -150,18 +168,18 @@ admit_runtime_python() (
     fi
     if [[ ! -f "$provider" || ! -f "$capture" ]]; then
         printf '%s\n' '[agent-logger] application runtime admission support is unavailable; use explicit setup.' >&2
-        return 126
+        logger_entry_fail 126 entrypoint-unavailable
     fi
     uv="$(command -v uv)" || {
         printf '%s\n' '[agent-logger] uv is unavailable; prepare the command prerequisites through explicit setup.' >&2
-        return 126
+        logger_entry_fail 126 uv-unavailable
     }
     . "$capture"
     if ! capture_native_process 10 "$BASH" -c \
         '. "$1"; resolve_uv_runtime_python "$2" "$3"' \
         logger-runtime-admission "$provider" "$expected" "$uv"; then
         printf '%s\n' '[agent-logger] application runtime admission failed; use explicit setup.' >&2
-        return 126
+        logger_entry_fail 126 python-unavailable
     fi
     printf '%s\n' "$__native_capture_output"
 )
@@ -169,17 +187,21 @@ admit_runtime_python() (
 run_runtime() {
     AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || exit 126
     apply_runtime_env
+    if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
+        exec "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run agent-logger agent-logger-runtime "$MODULE" -- "$@"
+    fi
+    printf '[agent-logger] command evidence support unavailable; original command continues.\n' >&2
     exec "$AGENT_RT_PY" -m "$MODULE" "$@"
 }
 
 [[ -f "$MODE_RUNNER" && -f "$JSON_QUERY" && -f "$RUNTIME_RESOLVER" && -f "$INSTALLER" ]] || {
     printf '[agent-logger] installation-context runtime support is unavailable.\n' >&2
-    exit 126
+    logger_entry_fail 126 entrypoint-unavailable
 }
 
 PROFILE_HOME="$(profile_home)" || {
     printf '[agent-logger] cannot determine the canonical account home.\n' >&2
-    exit 126
+    logger_entry_fail 126
 }
 POLICY="$PROFILE_HOME/.copilot-extensions/installation-mode.json"
 POLICY_PRESENT=0
@@ -215,7 +237,7 @@ set -e
 if [[ "$RESOLUTION_RC" -ne 0 ]]; then
     printf '[agent-logger] installation context could not be resolved: %s\n' \
         "$RESOLUTION" >&2
-    exit 126
+    logger_entry_fail 126
 fi
 
 RESOLUTION_STATUS="$(json_get "$RESOLUTION" "$(json_path status)" 2>/dev/null || true)"
@@ -267,12 +289,12 @@ if { [[ "$RESOLUTION_STATUS" = ready &&
    [[ "$SIMPLE_POLICY_LEGACY" = 1 ]]; then
     if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
         printf '[agent-logger] requested installation context is not active.\n' >&2
-        exit 126
+        logger_entry_fail 126
     fi
     RUNTIME_ROOT="$(json_get "$RESOLUTION" "$(json_path legacy root)" 2>/dev/null || true)"
     if [[ "$RUNTIME_ROOT" != /* ]]; then
         printf '[agent-logger] installation context is missing the canonical legacy root.\n' >&2
-        exit 126
+        logger_entry_fail 126
     fi
 elif { [[ "$RESOLUTION_STATUS" = ready &&
           "$RESOLUTION_REASON" = namespaced-active ]]; } ||
@@ -280,13 +302,13 @@ elif { [[ "$RESOLUTION_STATUS" = ready &&
     if [[ "$ACTUAL_MODE" != namespaced ]]; then
         printf '[agent-logger] installation context blocks invocation: status=%s reason=%s.\n' \
             "$RESOLUTION_STATUS" "$RESOLUTION_REASON" >&2
-        exit 126
+        logger_entry_fail 126
     fi
     CONTEXT="$(json_get "$RESOLUTION" "$(json_path context)" 2>/dev/null || true)"
     MARKETPLACE_ID="$(json_get "$RESOLUTION" "$(json_path marketplaceId)" 2>/dev/null || true)"
     if [[ -z "$CONTEXT" || -z "$MARKETPLACE_ID" ]]; then
         printf '[agent-logger] active installation context is incomplete.\n' >&2
-        exit 126
+        logger_entry_fail 126
     fi
     VALIDATION_DURABLE_HOME="$CONTEXT"
     for _part in 1 2 3 4 5; do
@@ -300,26 +322,26 @@ elif { [[ "$RESOLUTION_STATUS" = ready &&
             --expected-payload-root "$PAYLOAD_ROOT"
     )" || {
         printf '[agent-logger] installation context validation failed.\n' >&2
-        exit 126
+        logger_entry_fail 126
     }
     VALIDATED_INSTALL_GENERATION="$(
         json_get "$VALIDATION" "$(json_path generation)" 2>/dev/null || true
     )"
     [[ -z "$INSTALL_GENERATION" || "$VALIDATED_INSTALL_GENERATION" = "$INSTALL_GENERATION" ]] || {
         printf '[agent-logger] installation context generation does not match governance.\n' >&2
-        exit 126
+        logger_entry_fail 126
     }
     RUNTIME_ROOT="$(json_get "$VALIDATION" "$(json_path pluginRoot)" 2>/dev/null || true)"
     [[ -n "$RUNTIME_ROOT" ]] || {
         printf '[agent-logger] active installation context is missing the plugin root.\n' >&2
-        exit 126
+        logger_entry_fail 126
     }
     SERVICE_SUFFIX="$(scoped_identity_suffix "$RUNTIME_ROOT")"
     INSTALLATION_ID="$MARKETPLACE_ID/agent-logger"
 else
     printf '[agent-logger] installation context blocks invocation: status=%s reason=%s.\n' \
         "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
-    exit 126
+    logger_entry_fail 126
 fi
 
 resolve_runtime
@@ -330,32 +352,32 @@ fi
 if [[ -n "${AGENT_LOGGER_NO_SELFPROVISION:-}" ]]; then
     printf '[%s] runtime not provisioned (AGENT_LOGGER_NO_SELFPROVISION set).\n' \
         "$COMMAND" >&2
-    exit 1
+    logger_entry_fail 1 python-unavailable
 fi
 
 if [[ -v AGENT_LOGGER_PINNED_CONTEXT ]]; then
     printf '[agent-logger] pinned invocation requires a prepared owning runtime; provision independently.\n' >&2
-    exit 126
+    logger_entry_fail 126 python-unavailable
 fi
 if [[ -n "$CONTEXT" || "$RUNTIME_ROOT" != "$HOME/.agent-logger" ||
       -v AGENT_LOGGER_INSTALLATION_ID ]]; then
     printf '[agent-logger] cold namespaced/custom-root provisioning requires explicit installation management.\n' >&2
-    exit 126
+    logger_entry_fail 126 bootstrap-failed
 fi
 if [[ -v UPDATE_DRIVER_WITNESS ]]; then
     printf '[agent-logger] nested first-use submission is unsupported; retain the current installation owner.\n' >&2
-    exit 126
+    logger_entry_fail 126 bootstrap-failed
 fi
 FIRST_USE="$PAYLOAD_ROOT/libs/update-driver/scripts/first-use.sh"
 if [[ ! -f "$FIRST_USE" ]] ||
    ! grep -Fq '# Installation driver lifecycle contract: logger-command-v1' "$FIRST_USE"; then
     printf '[agent-logger] packaged installation driver lacks the Logger command contract.\n' >&2
-    exit 126
+    logger_entry_fail 126 bootstrap-failed
 fi
 PROJECT="$(pwd -P)"
 bash "$FIRST_USE" "$HOME/.copilot-extensions/update-driver" "$PAYLOAD_ROOT" \
-    "$RUNTIME_ROOT" "$PROJECT" --installer-action provision --wait
+    "$RUNTIME_ROOT" "$PROJECT" --installer-action provision --wait || logger_entry_fail "$?" bootstrap-failed
 resolve_runtime
 [[ -z "${AGENT_RT_PY:-}" ]] || run_runtime "$@"
 printf '[%s] driver completed without a resolvable runtime.\n' "$COMMAND" >&2
-exit 1
+logger_entry_fail 1 bootstrap-failed

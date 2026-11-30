@@ -7,6 +7,14 @@ The **SSH connectivity layer** for the agent fabric. It provides a standalone
 and defines the transport-provider contract used by direct and tunnel
 transports.
 
+Native command-admission failures use the packaged command-evidence helper.
+The selected application runs through its same-interpreter archive, preserving
+foreground streams and results. Windows entry/report scopes are supported;
+the POSIX automatic report worker stays disabled. Missing evidence assets warn
+and preserve the original path without acquiring a runtime. Evidence contains
+fixed producer metadata, not SSH targets, arguments, input or diagnostic values,
+and does not establish remote acceptance.
+
 The payload carries canonical installer-engine Python helpers for the shared
 installation driver's fixed legacy `stamp`/`provision` recipe. Those files are
 maintained by `tools/sync-installer-engine.py`, not a separate SSH copier.

@@ -17,3 +17,8 @@ application_python = _source.application_python
 test_ready_command_admits_exact_prepared_application = (
     _source.test_ready_command_admits_exact_prepared_application
 )
+test_windows_command_evidence_controls = _source.test_windows_command_evidence_controls
+test_posix_optional_evidence_controls = _source.test_posix_optional_evidence_controls
+test_native_early_refusal_has_fresh_reader_evidence = (
+    _source.test_native_early_refusal_has_fresh_reader_evidence
+)

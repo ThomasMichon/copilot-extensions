@@ -1,4 +1,26 @@
 $ErrorActionPreference = 'Stop'
+function Write-McpEntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-mcp -Source agent-mcp-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (MCP entry); inspect command-error discovery') }
+        catch {}
+    }
+}
+
+function Exit-McpEntry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-McpEntryError $Code $Cause }
+    exit $Code
+}
+
+trap {
+    Write-McpEntryError $null explicit-error
+    break
+}
+
 $env:PYTHONUTF8 = '1'
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
@@ -23,7 +45,7 @@ foreach ($argument in $forwardArgs) {
 $payloadRoot = [Environment]::GetEnvironmentVariable('AGENT_MCP_PAYLOAD_ROOT', 'Process')
 if (-not $payloadRoot -or -not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
     [Console]::Error.WriteLine('[agent-mcp] owning payload root is unavailable.')
-    exit 126
+    Exit-McpEntry 126 entrypoint-unavailable
 }
 $payloadRoot = (Resolve-Path -LiteralPath $payloadRoot).Path
 $scriptDir = Join-Path $payloadRoot 'scripts'
@@ -43,13 +65,13 @@ if (
     [Console]::Error.WriteLine(
         '[agent-mcp] installation-context runtime support is unavailable.'
     )
-    exit 126
+    Exit-McpEntry 126 entrypoint-unavailable
 }
 
 $hostExe = (Get-Process -Id $PID).Path
 if (-not $hostExe) {
     [Console]::Error.WriteLine('[agent-mcp] PowerShell host executable is unavailable.')
-    exit 126
+    Exit-McpEntry 126 entrypoint-unavailable
 }
 
 $runtimeRoot = $legacyRoot
@@ -73,7 +95,7 @@ if ($LASTEXITCODE -ne 0) {
     [Console]::Error.WriteLine(
         '[agent-mcp] installation context could not be resolved.'
     )
-    exit 126
+    Exit-McpEntry 126
 }
 try {
     $resolution = ($resolutionJson -join "`n") | ConvertFrom-Json
@@ -81,7 +103,7 @@ try {
     [Console]::Error.WriteLine(
         '[agent-mcp] installation context returned malformed status.'
     )
-    exit 126
+    Exit-McpEntry 126
 }
 
 $resolutionStatus = [string]$resolution.status
@@ -99,7 +121,7 @@ if (
         [Console]::Error.WriteLine(
             '[agent-mcp] requested installation context is not active.'
         )
-        exit 126
+        Exit-McpEntry 126
     }
 }
 elseif (
@@ -123,7 +145,7 @@ elseif (
             "[agent-mcp] installation context blocks invocation: " +
             "status=$resolutionStatus reason=$resolutionReason."
         )
-        exit 126
+        Exit-McpEntry 126
     }
     $runtimeRoot = [string]$resolution.runtimeRoot
     $context = [string]$resolution.context
@@ -131,7 +153,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-mcp] active installation context is incomplete.'
         )
-        exit 126
+        Exit-McpEntry 126
     }
     $marketplaceRoot = Split-Path -Parent $payloadRoot
     $validationDurableHome = $context
@@ -151,7 +173,7 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-mcp] installation context validation failed.'
         )
-        exit 126
+        Exit-McpEntry 126
     }
     try {
         $validatedContext = ($validationJson -join "`n") | ConvertFrom-Json
@@ -159,13 +181,13 @@ elseif (
         [Console]::Error.WriteLine(
             '[agent-mcp] installation context validation was malformed.'
         )
-        exit 126
+        Exit-McpEntry 126
     }
     if ([string]$validatedContext.generation -cne $installGeneration) {
         [Console]::Error.WriteLine(
             '[agent-mcp] installation context generation does not match governance.'
         )
-        exit 126
+        Exit-McpEntry 126
     }
 }
 else {
@@ -173,7 +195,7 @@ else {
         "[agent-mcp] installation context blocks invocation: " +
         "status=$resolutionStatus reason=$resolutionReason."
     )
-    exit 126
+    Exit-McpEntry 126
 }
 
 function Resolve-RuntimePython {
@@ -214,7 +236,7 @@ function Get-AdmittedRuntimePython([string]$Interpreter) {
         return $selected.Python
     } catch {
         [Console]::Error.WriteLine("[agent-mcp] application runtime admission failed: $($_.Exception.Message)")
-        exit 126
+        Exit-McpEntry 126 python-unavailable
     }
 }
 
@@ -248,9 +270,19 @@ function Invoke-Runtime {
             (Join-Path $payloadRoot 'scripts\versioned_runtime_probe.py'),
             '--plugin', 'agent-mcp', '--module', 'agent_mcp', '--'
         ) + $forwardArgs
+    } else {
+        $entryArchive = Join-Path $scriptDir 'command-errors.pyz'
+        if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+            $nativeArgs = @(
+                $entryArchive, 'run', 'agent-mcp', 'agent-mcp-runtime', 'agent_mcp', '--'
+            ) + $forwardArgs
+        } else {
+            [Console]::Error.WriteLine('[agent-mcp] command evidence support unavailable; original command continues.')
+        }
     }
     $argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue
-    if (-not $argumentMode -or $argumentMode -eq 'Legacy') {
+    if ($PSVersionTable.PSVersion -lt [version]'7.3' -or
+        -not $argumentMode -or $argumentMode -eq 'Legacy') {
         $nativeArgs = @($nativeArgs | ForEach-Object {
             '"' + [regex]::Replace([regex]::Replace([string]$_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
         })
@@ -272,7 +304,7 @@ if ($env:AGENT_MCP_NO_SELFPROVISION) {
     [Console]::Error.WriteLine(
         '[agent-mcp] runtime not provisioned (AGENT_MCP_NO_SELFPROVISION set).'
     )
-    exit 1
+    Exit-McpEntry 1
 }
 
 New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null
@@ -327,7 +359,7 @@ if ($_provisionRc -ne 0) {
     [Console]::Error.WriteLine(
         "[agent-mcp] provisioning FAILED. See the log above; retry, or run: $installer provision -InstallDir $runtimeRoot"
     )
-    exit $_provisionRc
+    Exit-McpEntry $_provisionRc bootstrap-failed
 }
 
 if ($_provisionedPy) {
@@ -345,4 +377,4 @@ try {
 [Console]::Error.WriteLine(
     '[agent-mcp] provisioning reported success but no runtime slot resolved.'
 )
-exit 1
+Exit-McpEntry 1 bootstrap-failed
