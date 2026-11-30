@@ -26,6 +26,10 @@ import agent_procutil
 import pytest
 
 from agent_machines import managed_python_tool as T
+from agent_machines import managed_python_tool_build as TB
+from agent_machines import managed_python_tool_env as TE
+from agent_machines import managed_python_tool_model as TM
+from agent_machines import managed_python_tool_shims as TS
 from agent_machines import package_source
 from agent_machines import resources as R
 from agent_machines.managed_python_tool_assets import LAUNCHER_PY
@@ -146,25 +150,25 @@ class Rig:
         self.src.mkdir()
         self.root = tmp_path / "root"
         self.bin = tmp_path / "bin"
-        self.runtime = T._load_runtime()
+        self.runtime = TE._load_runtime()
         self.overrides: dict[str, Any] = {}  # declaration fields a test changes (python, entry_points, id, ...)
         self.uv = FakeUv(self, real_venv=real_venv)
-        monkeypatch.setattr(T, "_run_child", self.uv)
+        monkeypatch.setattr(TE, "_run_child", self.uv)
         #: what uv's queries answer: the launchers' lookup, the managed directory, slot admission
         self.found: Path | None = Path(HOST_PYTHON)
         self.managed: Path | None = Path(HOST_PYTHON).parent
         self.admit: Callable[[str], bool] = lambda python: Path(python).is_file()
         self.tools = {"uv": "uv", "pwsh": "pwsh", "powershell": "powershell"}
         monkeypatch.setattr(T, "shutil", SimpleNamespace(which=self.tools.get, rmtree=shutil.rmtree))
-        monkeypatch.setattr(T, "_on_path", self.tools.get)
+        monkeypatch.setattr(TE, "_on_path", self.tools.get)
         #: the engine's exact managed patch for an X.Y request (default: the request itself)
         self.exact: Callable[[str], str | None] = lambda request: request
         self.prepared: list[str] = []
-        monkeypatch.setattr(T, "_exact_patch", lambda spec, uv, request: self.exact(request))
-        monkeypatch.setattr(T, "_prepare_python", lambda uv, request: self.prepared.append(request))
-        monkeypatch.setattr(T, "_find_managed", lambda uv, request: self.found)
-        monkeypatch.setattr(T, "_managed_dir", lambda uv: self.managed)
-        monkeypatch.setattr(T, "_resolve_runtime_python", self._resolve)
+        monkeypatch.setattr(TB, "_exact_patch", lambda spec, uv, request: self.exact(request))
+        monkeypatch.setattr(TB, "_prepare_python", lambda uv, request: self.prepared.append(request))
+        monkeypatch.setattr(TE, "_find_managed", lambda uv, request: self.found)
+        monkeypatch.setattr(TE, "_managed_dir", lambda uv: self.managed)
+        monkeypatch.setattr(TE, "_resolve_runtime_python", self._resolve)
         self.set_version("0.1.0")
 
     def _resolve(self, expected: str, *, uv: str) -> str:
@@ -222,8 +226,8 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Rig:
 HOST_PYTHON = str(Path(getattr(sys, "_base_executable", "") or sys.executable).resolve())
 #: Selection settings a caller's shell may carry; the shim must not let them reach the lookup.
 HOSTILE_SELECTION = {"UV_PYTHON": sys.executable, "UV_NO_MANAGED_PYTHON": "1", "VIRTUAL_ENV": sys.prefix}
-#: The module's PATH-only resolver (the Rig replaces ``T._on_path`` with its own table).
-ON_PATH = T._on_path
+#: The module's PATH-only resolver (the Rig replaces ``TE._on_path`` with its own table).
+ON_PATH = TE._on_path
 
 
 _FAKE_UV = '''\
@@ -526,10 +530,10 @@ def test_run_child_settles_or_leaves_unconfirmed_as_the_owned_runner_reports(
     owned = SimpleNamespace(run_owned=run_owned, ChildTimeoutExpired=ChildTimeoutExpired,
                             ChildLaunchError=ChildLaunchError)
     monkeypatch.undo()  # use the real _run_child, not the fake
-    monkeypatch.setattr(T, "_owned_module", lambda *scripts: owned)
-    runtime = T._load_runtime()
+    monkeypatch.setattr(TE, "_owned_module", lambda *scripts: owned)
+    runtime = TE._load_runtime()
     custody = T.Custody(runtime, rig.root, "0.1.0", 7)
-    result = T._run_child(["uv", "x"], cwd=rig.tmp, timeout=5.0, custody=custody)
+    result = TE._run_child(["uv", "x"], cwd=rig.tmp, timeout=5.0, custody=custody)
     assert result.stdout == "ok"
     assert seen["construction_fd"] == 7 and seen["runtime_root"] == rig.root
     assert seen["runtime_version"] == "0.1.0" and seen["runtime_path"] == Path(str(runtime.__file__))
@@ -540,10 +544,10 @@ def test_run_child_settles_or_leaves_unconfirmed_as_the_owned_runner_reports(
     ):
         mode["raise"] = failure
         with pytest.raises(T.ChildFailed):  # the tree is confirmed stopped: a settled failure
-            T._run_child(["uv", "x"], cwd=rig.tmp, timeout=5.0, custody=custody)
+            TE._run_child(["uv", "x"], cwd=rig.tmp, timeout=5.0, custody=custody)
     mode["raise"] = RuntimeError("stop API error")
     with pytest.raises(RuntimeError, match="stop API error"):  # untranslated: unconfirmed
-        T._run_child(["uv", "x"], cwd=rig.tmp, timeout=5.0, custody=custody)
+        TE._run_child(["uv", "x"], cwd=rig.tmp, timeout=5.0, custody=custody)
 
 
 # --------------------------------------------------------------------------- #
@@ -685,7 +689,7 @@ def _installed_layout(tmp_path: Path) -> tuple[Path, Path]:
     )
     payload = tmp_path / "payload"
     (payload / "scripts").mkdir(parents=True)
-    for name in T._REQUIRED_HELPERS:
+    for name in TM._REQUIRED_HELPERS:
         shutil.copy2(SCRIPTS / name, payload / "scripts" / name)
     (payload / "plugin.json").write_text("{}", encoding="utf-8")
     return site, payload
@@ -710,8 +714,9 @@ def test_the_helpers_resolve_from_the_deployed_payload_not_from_the_installed_pa
     site, payload = _installed_layout(tmp_path)
     code = (
         "import json, agent_machines.managed_python_tool as T\n"
-        "runtime = T._load_runtime()\n"
-        "print(json.dumps([T.__file__, str(T._scripts_dir()), runtime.__file__]))\n"
+        "import agent_machines.managed_python_tool_env as TE\n"
+        "runtime = TE._load_runtime()\n"
+        "print(json.dumps([T.__file__, str(TE._scripts_dir()), runtime.__file__]))\n"
     )
     done = _run_installed(site, code, payload)
     assert done.returncode == 0, done.stderr
@@ -727,8 +732,9 @@ def test_without_a_payload_the_installed_package_says_where_it_looked(tmp_path: 
     shutil.copy2(SCRIPTS / "versioned_runtime.py", tmp_path / "scripts" / "versioned_runtime.py")
     code = (
         "import agent_machines.managed_python_tool as T\n"
+        "import agent_machines.managed_python_tool_env as TE\n"
         "try:\n"
-        "    T._scripts_dir()\n"
+        "    TE._scripts_dir()\n"
         "except T.ToolError as exc:\n"
         "    print(exc)\n"
     )
@@ -800,10 +806,11 @@ def test_a_real_uv_install_works_from_the_installed_layout(tmp_path: Path) -> No
         "import json, sys\n"
         "from pathlib import Path\n"
         "import agent_machines.managed_python_tool as T\n"
+        "import agent_machines.managed_python_tool_env as TE\n"
         f"desired = {{'id': 'demo-tool', 'manager': T.MANAGER, 'source': {{'path': {str(project)!r}}},\n"
         f"           'entry_points': ['demo-a', 'demo-b'], 'install_root': {str(root)!r},\n"
         f"           'bin_dir': {str(bin_dir)!r}}}\n"
-        "plat = 'windows' if T._windows() else 'linux'\n"
+        "plat = 'windows' if TE._windows() else 'linux'\n"
         f"outs = [T.reconcile(desired, platform=plat, home=Path({str(tmp_path)!r}), dry_run=False)\n"
         "        for _ in range(2)]\n"
         "print(json.dumps([T.__file__, [[o.action, o.detail] for o in outs]]))\n"
@@ -873,7 +880,7 @@ def test_two_installs_racing_for_one_launcher_name_leave_exactly_one_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     first, second = _tool_spec(tmp_path, "tool-a"), _tool_spec(tmp_path, "tool-b")
-    real, seen, gate = T._shim_state, threading.local(), threading.Barrier(2)
+    real, seen, gate = TS._shim_state, threading.local(), threading.Barrier(2)
 
     def state(spec: T.ToolSpec, entry: str) -> tuple[str, Path]:
         found = real(spec, entry)
@@ -882,12 +889,12 @@ def test_two_installs_racing_for_one_launcher_name_leave_exactly_one_winner(
             gate.wait(timeout=10)  # both installs have now seen the name as absent
         return found
 
-    monkeypatch.setattr(T, "_shim_state", state)
+    monkeypatch.setattr(TS, "_shim_state", state)
     results: dict[str, object] = {}
 
     def publish(spec: T.ToolSpec) -> None:
         try:
-            results[spec.name] = T._write_shims(spec)
+            results[spec.name] = TS._write_shims(spec)
         except T.Blocked as exc:
             results[spec.name] = exc
 
@@ -909,17 +916,17 @@ def test_a_failed_publish_undoes_the_launchers_it_created_and_restores_those_it_
     tmp_path: Path,
 ) -> None:
     spec = _tool_spec(tmp_path, "tool-a", entries=("demo-a", "demo-b", "demo-c"))
-    T._write_shims(spec)
-    stale = T._shim_path(spec, "demo-a")
+    TS._write_shims(spec)
+    stale = TS._shim_path(spec, "demo-a")
     old = stale.read_bytes().replace(b"current-version", b"old-selector")
     stale.write_bytes(old)  # ours but outdated: the next publish replaces it
-    T._shim_path(spec, "demo-b").unlink()  # missing: the next publish creates it
-    T._shim_path(spec, "demo-c").write_text("echo not ours", encoding="utf-8")  # foreign: blocks
+    TS._shim_path(spec, "demo-b").unlink()  # missing: the next publish creates it
+    TS._shim_path(spec, "demo-c").write_text("echo not ours", encoding="utf-8")  # foreign: blocks
     with pytest.raises(T.Blocked):
-        T._write_shims(spec)
+        TS._write_shims(spec)
     assert stale.read_bytes() == old  # replaced, then put back
-    assert not T._shim_path(spec, "demo-b").exists()  # created, then removed
-    assert T._shim_path(spec, "demo-c").read_text(encoding="utf-8") == "echo not ours"
+    assert not TS._shim_path(spec, "demo-b").exists()  # created, then removed
+    assert TS._shim_path(spec, "demo-c").read_text(encoding="utf-8") == "echo not ours"
 
 
 # --- what may be reused ---------------------------------------------------------------------- #
@@ -989,14 +996,14 @@ def test_a_launcher_lost_to_another_install_keeps_the_old_selection(
     assert rig.reconcile().action == "install"
     first, old = rig.current(), rig.shim("demo-a").read_bytes()
     rig.overrides["entry_points"] = list(ENTRIES)  # demo-b is new
-    real = T._create_exclusive
+    real = TS._create_exclusive
 
     def lose_the_race(path: Path, data: bytes, **kwargs: Any) -> None:
         if path.name.startswith("demo-b"):
             raise FileExistsError(path)  # someone else created it between the check and the publish
         real(path, data, **kwargs)
 
-    monkeypatch.setattr(T, "_create_exclusive", lose_the_race)
+    monkeypatch.setattr(TS, "_create_exclusive", lose_the_race)
     out = rig.reconcile()
     assert out.action == "blocked" and "created by another install" in out.detail
     assert rig.current() == first and rig.shim("demo-a").read_bytes() == old
@@ -1035,7 +1042,7 @@ def test_a_failed_switch_to_a_new_launcher_generation_leaves_the_old_command_run
     old_shim, old_dir = rig.shim().read_bytes(), _launcher_dir(rig)
     old_launcher = {p.name: p.read_bytes() for p in old_dir.iterdir()}
     # The next generation's launcher cannot run anything an old launcher hands it.
-    monkeypatch.setattr(T, "LAUNCHER_PY", "import sys\nsys.exit(97)\n")
+    monkeypatch.setattr(TS, "LAUNCHER_PY", "import sys\nsys.exit(97)\n")
     rig.set_version("0.2.0")
 
     def boom(root: Path, generation: str, **kwargs: object) -> None:
@@ -1065,7 +1072,7 @@ def test_launcher_directories_are_collected_only_once_no_launcher_of_ours_runs_t
     legacy.mkdir()
     (legacy / "launcher.py").write_text("raise SystemExit(1)\n")
     launcher = LAUNCHER_PY
-    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 2\n")
+    monkeypatch.setattr(TS, "LAUNCHER_PY", launcher + "\n# generation 2\n")
     rig.set_version("0.2.0")
     assert rig.reconcile().action == "update"
     second = _launcher_dir(rig)
@@ -1073,7 +1080,7 @@ def test_launcher_directories_are_collected_only_once_no_launcher_of_ours_runs_t
     assert not legacy.exists()  # no launcher of ours runs it
     # A launcher of ours outside the declaration still names its directory, so that one stays.
     rig.overrides["entry_points"] = ["demo-a"]
-    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 3\n")
+    monkeypatch.setattr(TS, "LAUNCHER_PY", launcher + "\n# generation 3\n")
     rig.set_version("0.3.0")
     assert rig.reconcile().action == "update"
     third = _launcher_dir(rig)
@@ -1095,7 +1102,7 @@ def test_a_launcher_left_in_a_former_bin_dir_keeps_its_launcher_directory(
     old_shim, old_dir = rig.shim(), _launcher_dir(rig)
     old_shims = [rig.shim(entry) for entry in ("demo-a", "demo-b")]
     launcher = LAUNCHER_PY
-    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 2\n")
+    monkeypatch.setattr(TS, "LAUNCHER_PY", launcher + "\n# generation 2\n")
     rig.bin = tmp_path / "bin2"
     rig.set_version("0.2.0")
     assert rig.reconcile().action == "update"
@@ -1108,7 +1115,7 @@ def test_a_launcher_left_in_a_former_bin_dir_keeps_its_launcher_directory(
     # Once no launcher of ours names it, it is collected and dropped from the record.
     for shim in old_shims:
         shim.unlink()
-    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 3\n")
+    monkeypatch.setattr(TS, "LAUNCHER_PY", launcher + "\n# generation 3\n")
     rig.set_version("0.3.0")
     assert rig.reconcile().action == "update"
     assert not old_dir.exists()
@@ -1123,19 +1130,19 @@ def test_launcher_directories_are_kept_when_a_recorded_launcher_cannot_be_checke
     _fake_uv_on_path(tmp_path, monkeypatch)
     assert rig.reconcile().action == "install"
     old_shim, old_dir = rig.shim(), _launcher_dir(rig)
-    monkeypatch.setattr(T, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 2\n")
+    monkeypatch.setattr(TS, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 2\n")
     rig.bin = tmp_path / "bin2"
     rig.set_version("0.2.0")
     assert rig.reconcile().action == "update"
-    real = T._launcher_text
+    real = TS._launcher_text
 
     def unreadable(path: Path) -> str | None:
         if Path(path).parent == old_shim.parent:
             raise PermissionError(13, "access denied", str(path))
         return real(path)
 
-    monkeypatch.setattr(T, "_launcher_text", unreadable)
-    monkeypatch.setattr(T, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 3\n")
+    monkeypatch.setattr(TS, "_launcher_text", unreadable)
+    monkeypatch.setattr(TS, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 3\n")
     rig.set_version("0.3.0")
     assert rig.reconcile().action == "update"
     assert old_dir.is_dir()  # what the unchecked launcher runs is unknown: nothing is collected
@@ -1159,7 +1166,7 @@ def test_an_ownership_record_from_before_launchers_were_recorded_pins_their_dire
     launcher = LAUNCHER_PY
     rig.bin = tmp_path / "bin2"
     for generation, version in ((2, "0.2.0"), (3, "0.3.0")):
-        monkeypatch.setattr(T, "LAUNCHER_PY", launcher + f"\n# generation {generation}\n")
+        monkeypatch.setattr(TS, "LAUNCHER_PY", launcher + f"\n# generation {generation}\n")
         rig.set_version(version)
         assert rig.reconcile().action == "update"
         assert old_dir.is_dir()  # what the unrecorded launchers run is unknown: never collected
@@ -1191,7 +1198,7 @@ def test_launchers_published_through_a_relative_bin_dir_are_recorded_by_absolute
     record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
     assert str(old_shim) in record["launchers"] and all(Path(p).is_absolute() for p in record["launchers"])
     monkeypatch.chdir(second)  # the same relative value now names another directory
-    monkeypatch.setattr(T, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 2\n")
+    monkeypatch.setattr(TS, "LAUNCHER_PY", LAUNCHER_PY + "\n# generation 2\n")
     rig.set_version("0.2.0")
     assert rig.reconcile().action == "update"
     assert (second / "rel-bin" / old_shim.name).is_file()
@@ -1202,7 +1209,7 @@ def test_launchers_published_through_a_relative_bin_dir_are_recorded_by_absolute
 
 
 def _launcher_ref_of(shim: Path) -> str:
-    ref = T._launcher_ref(shim.read_bytes())
+    ref = TS._launcher_ref(shim.read_bytes())
     assert ref is not None
     return ref
 
@@ -1278,7 +1285,7 @@ def test_construction_children_do_not_inherit_interpreter_selection(monkeypatch:
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("UV_PYTHON_PREFERENCE", "only-system")
     monkeypatch.setenv("AM_UNRELATED", "kept")
-    env = T._child_env()
+    env = TE._child_env()
     assert not {*HOSTILE_SELECTION, "UV_PYTHON_PREFERENCE"} & {key.upper() for key in env}
     assert env["AM_UNRELATED"] == "kept"
 
@@ -1302,8 +1309,8 @@ def test_both_shim_forms_find_the_projects_managed_python_and_record_no_interpre
     spec = T.ToolSpec(name="demo-tool", source=rig.src, entry_points=ENTRIES, root=rig.root.resolve(),
                       bin_dir=rig.bin, python=">=3.9")
     for windows in (True, False):
-        monkeypatch.setattr(T, "_windows", lambda windows=windows: windows)
-        text = T._shim_text(spec, "demo-a")
+        monkeypatch.setattr(TE, "_windows", lambda windows=windows: windows)
+        text = TS._shim_text(spec, "demo-a")
         assert " ".join(T.FIND_ARGS) in text and ">=3.9" in text and "-I -B" in text
         assert "agent-machines restore" in text and str(T.EXIT_UNAVAILABLE) in text
         for name in agent_procutil.managed_python._SELECTION_ENV:  # cleared for the lookup only
@@ -1378,7 +1385,7 @@ def test_a_launch_whose_slot_lost_its_managed_base_fails_with_an_action(
 
 def _launcher_dir(rig: Rig, entry: str = "demo-a") -> Path:
     """The launcher directory the installed launcher for ``entry`` runs."""
-    ref = T._launcher_ref(rig.shim(entry).read_bytes())
+    ref = TS._launcher_ref(rig.shim(entry).read_bytes())
     assert ref and ref.startswith(f"{T.LAUNCHERS_DIR}/"), ref
     return rig.root / ref
 
@@ -1557,8 +1564,8 @@ def test_uv_queries_need_success_and_exactly_one_line_under_the_scrubbed_offline
 
     for code, out, expected in [(17, "/x/python\n", None), (0, "/x/a\n/x/b\n", None), (0, "", None),
                                 (0, "/x/python\n", "/x/python")]:
-        monkeypatch.setattr(T, "run_caller_owned", answer(code, out))
-        assert T._uv_query("uv", ["python", "dir"]) == expected
+        monkeypatch.setattr(TE, "run_caller_owned", answer(code, out))
+        assert TE._uv_query("uv", ["python", "dir"]) == expected
     for env in seen:
         assert not set(HOSTILE_SELECTION) & {key.upper() for key in env}
         assert env["UV_OFFLINE"] == "1" and env["UV_NO_CONFIG"] == "1" and env["AM_UNRELATED"] == "kept"
@@ -1623,7 +1630,7 @@ def test_a_real_uv_launcher_refuses_a_slot_built_on_a_system_python(rig: Rig, tm
     subprocess.run([system, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True, timeout=90)
     slot = rig.root / "versions" / "0.1.0"
     _overlay(venv, slot)  # the slot is now a working venv on the system interpreter
-    python, entry = T._slot_python(slot), T._slot_entry(slot, "demo-a")
+    python, entry = TE._slot_python(slot), T._slot_entry(slot, "demo-a")
     entry.unlink()
     if WIN:
         shutil.copy2(python, entry)  # a launch that admitted the slot would run the probe below
@@ -1704,7 +1711,7 @@ def test_a_forward_slash_path_entry_finds_uv_for_both_reconcile_and_the_cmd_laun
     assert found is not None and os.path.normcase(os.path.normpath(found)) == os.path.normcase(
         str(lookup.parent / "uv.cmd")
     )
-    monkeypatch.setattr(T, "_on_path", ON_PATH)
+    monkeypatch.setattr(TE, "_on_path", ON_PATH)
     assert rig.reconcile().action == "none"
     done = _run_shim(rig, str(probe))
     assert done.returncode == 0, (done.stdout, done.stderr)
@@ -1728,42 +1735,42 @@ def test_the_engine_builds_under_windows_powershell_and_a_restricted_policy_with
     uv = cast(str, ON_PATH("uv"))
     spec = T.ToolSpec(name="demo-tool", source=tmp_path, entry_points=("demo-a",), root=tmp_path / "root",
                       bin_dir=tmp_path / "bin", python=request, scripts=SCRIPTS)
-    exact = T._selection(spec, uv, request, prepare=False)  # the engine's own patch resolution
+    exact = TB._selection(spec, uv, request, prepare=False)  # the engine's own patch resolution
     assert re.fullmatch(re.escape(request) + r"\.\d+", exact), exact
-    restricted = {**T._child_env(), "PSExecutionPolicyPreference": "Restricted"}
+    restricted = {**TE._child_env(), "PSExecutionPolicyPreference": "Restricted"}
     slot = tmp_path / "slot"
-    argv = [host, *T._venv_argv(spec, uv, slot, exact)[1:]]  # Windows PowerShell 5.1, not pwsh
+    argv = [host, *TB._venv_argv(spec, uv, slot, exact)[1:]]  # Windows PowerShell 5.1, not pwsh
     control = [arg for arg in argv if arg not in {"-ExecutionPolicy", "Bypass"}]
     refused = subprocess.run(control, capture_output=True, text=True, timeout=120, env=restricted)
     assert refused.returncode != 0 and not slot.exists()  # the policy is in force for a plain start
     done = subprocess.run(argv, capture_output=True, text=True, timeout=180, env=restricted)
     assert done.returncode == 0, (done.stdout, done.stderr)
-    home = T._slot_home(slot)
+    home = TE._slot_home(slot)
     assert home is not None and Path(home).resolve().is_relative_to(managed.resolve())
     # The same exact selection is what the launchers find and what slot admission accepts.
-    found = T._find_managed(uv, exact)
-    assert found is not None and T._canonical(found.parent) == T._canonical(home)
-    assert T._slot_admitted(slot, uv)
+    found = TE._find_managed(uv, exact)
+    assert found is not None and TE._canonical(found.parent) == TE._canonical(home)
+    assert TE._slot_admitted(slot, uv)
 
 
 def test_on_windows_an_x_y_request_is_pinned_to_the_engines_exact_patch_and_prepared_once(
     rig: Rig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(T, "_windows", lambda: True)
+    monkeypatch.setattr(TE, "_windows", lambda: True)
     spec = T.ToolSpec(name="demo-tool", source=rig.src, entry_points=ENTRIES, root=rig.root,
                       bin_dir=rig.bin, python="3.11")
     answers = iter([None, "3.11.18"])
     rig.exact = lambda request: next(answers)
-    assert T._selection(spec, "uv", "cpython@3.11", prepare=True) == "3.11.18"
+    assert TB._selection(spec, "uv", "cpython@3.11", prepare=True) == "3.11.18"
     assert rig.prepared == ["3.11"]  # prepared in the installer bootstrap's form, then resolved again
     rig.exact = lambda request: None
-    assert T._selection(spec, "uv", "3.11", prepare=False) == "3.11"  # a dry run prepares nothing
+    assert TB._selection(spec, "uv", "3.11", prepare=False) == "3.11"  # a dry run prepares nothing
     with pytest.raises(T.ToolError, match="uv python install 3.11"):
-        T._selection(spec, "uv", "3.11", prepare=True)
-    assert T._selection(spec, "uv", ">=3.9", prepare=True) == ">=3.9"  # not an X.Y request
-    monkeypatch.setattr(T, "_windows", lambda: False)
+        TB._selection(spec, "uv", "3.11", prepare=True)
+    assert TB._selection(spec, "uv", ">=3.9", prepare=True) == ">=3.9"  # not an X.Y request
+    monkeypatch.setattr(TE, "_windows", lambda: False)
     rig.exact = lambda request: "3.11.18"
-    assert T._selection(spec, "uv", "3.11", prepare=True) == "3.11"  # elsewhere, the request itself
+    assert TB._selection(spec, "uv", "3.11", prepare=True) == "3.11"  # elsewhere, the request itself
 
 
 @pytest.mark.skipif(not WIN, reason="RedirectionGuard and the X.Y junction are Windows-only")
@@ -1778,7 +1785,7 @@ def test_build_slot_admission_and_launchers_all_use_the_one_exact_patch(
         asked.append(request)
         return rig.found
 
-    monkeypatch.setattr(T, "_find_managed", find_managed)
+    monkeypatch.setattr(TE, "_find_managed", find_managed)
     assert rig.reconcile().action == "install"
     assert rig.prepared == ["3.11"]
     argv = {step: args for step, _cwd, args in rig.uv.invocations}
@@ -1797,7 +1804,7 @@ def test_build_slot_admission_and_launchers_all_use_the_one_exact_patch(
 def test_a_refused_install_never_prepares_a_managed_python(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, conflict: str,
 ) -> None:
-    monkeypatch.setattr(T, "_windows", lambda: True)
+    monkeypatch.setattr(TE, "_windows", lambda: True)
     rig.overrides["python"] = "3.11"
     rig.exact = lambda request: "3.11.18" if rig.prepared else None  # nothing prepared yet
     if conflict == "launcher":
@@ -1815,7 +1822,7 @@ def test_a_refused_install_never_prepares_a_managed_python(
 def test_a_launcher_name_taken_after_the_probe_is_refused_before_anything_is_prepared(
     rig: Rig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(T, "_windows", lambda: True)
+    monkeypatch.setattr(TE, "_windows", lambda: True)
     rig.overrides["python"] = "3.11"
     rig.exact = lambda request: "3.11.18" if rig.prepared else None
     real = rig.runtime._kernel_lease
@@ -1849,14 +1856,14 @@ def test_a_uv_query_that_times_out_is_blocked_and_changes_nothing(
     def stuck(*args: Any, **kwargs: Any) -> Any:
         raise subprocess.TimeoutExpired("uv", 10)
 
-    monkeypatch.setattr(T, "_resolve_runtime_python", stuck)  # the shared resolver's own uv query
+    monkeypatch.setattr(TE, "_resolve_runtime_python", stuck)  # the shared resolver's own uv query
     for dry_run in (True, False):
         out = rig.reconcile(dry_run=dry_run)
         assert out.action == "blocked" and "nothing was changed" in out.detail, out.detail
     assert (rig.current(), rig.slots(), {e: rig.shim(e).read_bytes() for e in ENTRIES}) == before
-    monkeypatch.setattr(T, "run_caller_owned", stuck)  # and this module's own queries
+    monkeypatch.setattr(TE, "run_caller_owned", stuck)  # and this module's own queries
     with pytest.raises(T.Blocked, match="did not answer"):
-        T._uv_query("uv", ["python", "dir"])
+        TE._uv_query("uv", ["python", "dir"])
 
 
 # --- unsupported input is an explicit error, never an exception ------------------------------- #
@@ -1942,8 +1949,9 @@ def test_an_unconfirmed_stop_keeps_the_stage_while_its_lease_is_held_and_reclaim
 STUB_MAIN = (
     "import json, os, pathlib\n"
     "import agent_machines.managed_python_tool as T\n"
+    "import agent_machines.managed_python_tool_env as TE\n"
     "try:\n"
-    "    scripts = str(T._scripts_dir(pathlib.Path.home()))\n"
+    "    scripts = str(TE._scripts_dir(pathlib.Path.home()))\n"
     "except T.ToolError as exc:\n"
     "    scripts = 'ERROR: ' + str(exc)\n"
     "print(json.dumps({'env': os.environ.get('AGENT_MACHINES_PAYLOAD_ROOT'), 'scripts': scripts}))\n"
@@ -2003,9 +2011,9 @@ def test_the_payload_variable_wins_over_the_install_record(
     (home / ".agent-machines").mkdir(parents=True)
     (home / ".agent-machines" / "payload-dir").write_text(str(other), encoding="utf-8")
     monkeypatch.setenv(T.PAYLOAD_ROOT_ENV, str(payload))
-    assert T._scripts_dir(home) == payload / "scripts"
+    assert TE._scripts_dir(home) == payload / "scripts"
     monkeypatch.delenv(T.PAYLOAD_ROOT_ENV)
-    assert T._scripts_dir(home) == other / "scripts"
+    assert TE._scripts_dir(home) == other / "scripts"
 
 
 def test_staging_is_kept_while_only_the_guardians_retention_lease_is_held(rig: Rig) -> None:
@@ -2054,7 +2062,7 @@ def test_a_source_that_changes_before_the_build_is_not_published(
 def test_a_failed_exclusive_create_fallback_leaves_no_partial_launcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(T, "_windows", lambda: False)
+    monkeypatch.setattr(TE, "_windows", lambda: False)
 
     def no_hard_links(src: str, dst: str) -> None:
         raise OSError(1, "this filesystem has no hard links")
@@ -2071,13 +2079,13 @@ def test_a_failed_exclusive_create_fallback_leaves_no_partial_launcher(
     monkeypatch.setattr(os, "fsync", fsync)
     target = tmp_path / "bin" / "demo-a"
     with pytest.raises(OSError, match="disk error"):
-        T._create_exclusive(target, b"launcher", executable=True)
+        TS._create_exclusive(target, b"launcher", executable=True)
     assert not target.exists()  # no partial launcher at the final path
     assert list(target.parent.iterdir()) == []  # and no temp file
-    T._create_exclusive(target, b"launcher")  # a later attempt works
+    TS._create_exclusive(target, b"launcher")  # a later attempt works
     assert target.read_bytes() == b"launcher"
     with pytest.raises(FileExistsError):  # and an existing file is never replaced
-        T._create_exclusive(target, b"other")
+        TS._create_exclusive(target, b"other")
     assert target.read_bytes() == b"launcher"
 
 
