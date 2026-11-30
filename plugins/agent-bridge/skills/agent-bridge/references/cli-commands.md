@@ -252,12 +252,11 @@ for pending, changed-facts and terminal refusal behavior.
 For agents
 that allow only **one session at a time** — CodeSpaces share a single
 checkout — `create` **refuses** if a session already exists rather than
-silently latching onto it, and tells you to end the existing one first:
-
-```bash
-<agent-bridge catalog argv[0]> end <existing-session-id>   # free the CodeSpace
-<agent-bridge catalog argv[0]> create <agent-name> "..."   # then start clean
-```
+silently latching onto it. Continue the existing session with `send` (which
+resumes it if stopped) instead of replacing it. Ending it to free the CodeSpace
+deletes its retained Bridge history; do that only under the separately
+authorized last-resort replacement procedure in
+[stop and resume](../../../docs/session-stop-and-resume.md).
 
 For a **singleton repo** (one anchor checkout, no worktree isolation),
 `create` is also a declared refusal: there is no second checkout to create.
@@ -373,20 +372,24 @@ session and whether that session's state is relevant to the work**:
 <agent-bridge catalog argv[0]> session-usage <session-id>   # how full is its context?
 ```
 
-- **Relevant & healthy** (same effort, context well under ~70%) → `send`
-  to continue it. Idle sessions continue normally. A session that was stopped
+- **Relevant** (same effort or owner) → `send` to continue it, including a
+  stopped session: `send` resumes the same conversation. Idle sessions continue
+  normally. A session that was stopped
   *mid-turn* can return `Operation cancelled by user` + an empty `end_turn` on
   the **first** reattached turn (a stale host cancel draining, not a broken
-  resume) — just `send` again and it continues.
-- **Stale / unrelated / context-heavy** (different effort, near the context
-  limit, or known-bad state) →
-  `<agent-bridge catalog argv[0]> end <session-id>` then the payload-local
-  `create` operation for a clean start.
+  resume) — just `send` again and it continues. Context pressure is handled by
+  same-owner context continuity, not by ending the session.
+- **Unrelated work** → dispatch it to the agent or worktree that owns that
+  work. Do not repurpose or delete another owner's retained session.
+- **Known-bad state** → diagnose and resume per
+  [stop and resume](../../../docs/session-stop-and-resume.md). A replacement
+  is a last resort after resume cannot recover the session, or an explicit
+  successor handoff; never routine `end` plus `create`.
 
 `send` is the safe default; it reuses/resumes and drains a stale cancel after
-one turn. Reach for `create` only when you have decided the existing session must
-be discarded (or the cancel signature *persists* across sends). See the
-*Resume on drop* section of the skill for the cause.
+one turn. Reach for `create` only when no retained session exists for the work,
+or after the last-resort conditions above. See the *Resume on drop* section of
+the skill for the cause.
 
 ### Session Management
 

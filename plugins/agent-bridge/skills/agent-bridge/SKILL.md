@@ -413,8 +413,11 @@ configuration, see `plugins/agent-bridge/docs/machine-config.md`.
 # Send follow-up
 <agent-bridge catalog argv[0]> send <session-id> "Now add the test framework"
 
-# When done
-<agent-bridge catalog argv[0]> end <session-id>
+# Stopping is not concluding: stop the process, keep the conversation resumable
+<agent-bridge catalog argv[0]> stop <session-id>
+
+# Conclude (`end`) only during that worktree's finalization or an explicit
+# successor handoff; `end` deletes the retained Bridge session and events.
 ```
 
 ### Checking What's Running
@@ -657,13 +660,13 @@ now-idle session continues normally:
 <agent-bridge catalog argv[0]> send <sid> "<same idempotent prompt>" --legacy-selector   # first turn ate the stale cancel; this one runs
 ```
 
-Only if it **keeps** cancelling (or the session is genuinely gone) and the
-operator authorizes context loss, discard and recreate:
-
-```bash
-<agent-bridge catalog argv[0]> end <sid>          # a daemon restart can also resurrect an old session as "active" — end that too
-<agent-bridge catalog argv[0]> create <agent> "<same idempotent prompt>"
-```
+If it **keeps** cancelling, preserve the session and diagnose it with
+`agent-bridge-troubleshooting`; stop and resume the same conversation per
+[stop and resume](../../docs/session-stop-and-resume.md). A daemon restart that
+shows an old session as "active" is evidence to diagnose, not a reason to end
+it. Replacement (`end` then `create`) is a last resort only when the retained
+conversation cannot be recovered, or for an explicit successor handoff, under
+separate operator authorization -- never a routine fix.
 
 > **Fixed in 0.4.0-dev206 — the idle-gap variant.** A distinct root cause used to
 > produce this exact symptom *without any stop, reattach, or redeploy*: the first
@@ -805,12 +808,16 @@ remove the spawned worktree. Without cleanup, these accumulate as orphaned
 ### Cleanup Responsibility
 
 The **host agent** (the session that called the payload-local `send` operation) is
-responsible for cleaning up worktrees it caused to be created. During
-the host session's wrap-up:
+responsible for cleaning up worktrees it caused to be created. This cleanup is
+part of **finalizing** those spawned worktrees, not routine session stopping:
+leave a bridge session resumable while its worktree is still live, and stop
+(rather than end) a session whose process merely needs to exit. When a spawned
+worktree is being finalized:
 
-1. **End bridge sessions first.** Run
-   `<agent-bridge catalog argv[0]> sessions` to find any active sessions. End
-   each one with `<agent-bridge catalog argv[0]> end <id>`.
+1. **End that worktree's bridge sessions first.** Run
+   `<agent-bridge catalog argv[0]> sessions` to find its sessions. End
+   each one with `<agent-bridge catalog argv[0]> end <id>` only after its work
+   is upstream or explicitly handed off.
 
 2. **Run worktree cleanup.** After ending bridge sessions, run:
    ```bash

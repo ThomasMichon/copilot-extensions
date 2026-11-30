@@ -658,9 +658,12 @@ agent-bridge sessions
 # Send a follow-up
 agent-bridge send <session-id> "Now run the full test suite"
 
-# End when done
-agent-bridge end <session-id>
+# Stop the process when idle; the conversation stays resumable
+agent-bridge stop <session-id>
 ```
+
+Conclude a session with `end` only during worktree finalization or an explicit
+successor handoff; see [stop and resume](session-stop-and-resume.md).
 
 ### Minimal Setup (Local-Only)
 

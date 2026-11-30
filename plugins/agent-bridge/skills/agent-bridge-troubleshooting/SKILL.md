@@ -212,8 +212,9 @@ recovery ladder is active:
 `submit_prompt` / `send` **opt in** to the last-resort recreate; an **explicit
 `resume`** and handoff paths **do not** (so an explicit resume never silently
 drops context). If even the ladder cannot recover, preserve the trace and file a
-bug. Use the manual `end` + `create` procedure above only with operator
-authorization.
+bug. Manual replacement is a last resort only under the separately authorized
+procedure in [stop and resume](../../docs/session-stop-and-resume.md); never
+routine `end` + `create`.
 
 ## Pull the persisted trace (diagnosing a fresh recurrence)
 
@@ -275,32 +276,38 @@ relay port is unstable** -- it oscillates (competing publishers / a cutover /
 a stale published port), so every git credential fetch that lands in a
 re-establish window hits a dead port. Fix tracked in **#580**.
 
-## Operator-authorized remediation -- end + recreate
+## Operator-authorized remediation -- stop + resume the same session
 
-**There is no non-destructive way to repair an *in-flight* session's relay
+**There is no non-destructive way to repair a *running* activation's relay
 reverse-forward.** Don't burn time restarting the daemon or opening warm-up
-connections to rescue the running session -- the wedged session's `-R` cannot be
-re-established under it, and while it holds the session the CodeSpace is
-**claimed** so you can't open a clean path either.
+connections to rescue it -- the wedged activation's `-R` cannot be
+re-established under it.
 
-By default, preserve the session, capture the trace below, and file a bug. Only
-when the operator confirms the work is durably committed and authorizes context
-loss should you end and recreate:
+By default, preserve the session, capture the trace below, and file a bug. When
+the operator authorizes remediation, stop the activation and resume the **same**
+session; do not delete it. Follow
+[stop and resume](../../docs/session-stop-and-resume.md): retain the native
+conversation ID, stop gracefully, verify the process exited, then resume:
 
 ```bash
-<agent-bridge catalog argv[0]> end <session>            # frees the CodeSpace claim + stops the flapping monitor
-<agent-bridge catalog argv[0]> send codespace:<name> "<low-context task>"   # fresh session binds a stable reverse-forward
+<agent-bridge catalog argv[0]> stop <session>              # preserves the conversation
+<agent-bridge catalog argv[0]> send <session> "<low-context task>"   # resumes the same conversation
 ```
 
-A **fresh** session resolves the host relay port from the current serving daemon
-**in-process** and binds a stable `-R` -- the flap does not recur unless the
-churn condition (a cutover mid-session, a stale published port) is still active.
-Good low-context validation prompts (they exercise the exact remote-auth path):
+Verify the returned native ID matches the retained one. Good low-context
+validation prompts (they exercise the exact remote-auth path):
 **"rebase on latest main"** or **"try pushing your work again"**. Tell the agent
 to **STOP and report the exact error if git auth fails** rather than retry-loop.
 
-> If a fresh session **also** flaps immediately, the churn condition is still
-> live -- go to *Diagnose the flap* and *Deeper checks* below before re-dispatching.
+> If the resumed session **still** flaps, the churn condition (a cutover
+> mid-session, a stale published port) is still live -- go to *Diagnose the
+> flap* and *Deeper checks* below. Do not replace the session to work around it.
+
+**Last resort only.** `end` destructively deletes the retained Bridge session
+and its events; it is not a process stop. Consider a replacement only when the
+same session cannot be resumed after diagnosis, or for an explicit successor
+handoff, and only with separate operator authorization after the work is
+durably committed and its objective and unresolved effects are preserved.
 
 ## Diagnose the flap (persisted, non-destructive)
 
@@ -377,17 +384,17 @@ by `get_live_relay_port()`. Two ways it goes bad:
 > purpose -- run *directly* it bypasses the venv; the daemon child reaches the
 > slot's packages only *through* the launcher.)
 
-Until the durable fix (**#580**) lands, an operator may choose **end + recreate**
-after reviewing the evidence and accepting context loss.
+Until the durable fix (**#580**) lands, an operator may authorize **stop +
+resume** of the same session after reviewing the evidence.
 
 ## Operator-authorized mitigations (relay flap)
 
-- Prefer **end + recreate** over daemon restarts -- a fresh session gets a clean
-  port; restarting the daemon under a live wedged session does not fix its `-R`.
+- Prefer **stop + resume** of the same session over daemon restarts -- restarting
+  the daemon under a live wedged session does not fix its `-R`.
 - If auth is only briefly needed and the session is otherwise fine, a single
   targeted remote op over a fresh **standalone** `agent-codespaces ssh <name>` <!-- marketplace-isolation: allow provider-management -->
   connection re-warms/verifies auth on that one connection (it does **not** fix
-  the in-flight bridge session's git -- that still needs end + recreate).
+  the in-flight bridge session's git -- that still needs stop + resume).
 
 ## Windows: daemon won't stay up / "auto-start not configured"
 
