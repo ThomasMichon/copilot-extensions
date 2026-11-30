@@ -23,6 +23,7 @@ def register_supervise_commands(
     supervise_scope.add_argument("--repo", help="lane to supervise (default: the calling repo)")
     supervise_scope.add_argument("--all-repos", action="store_true", help="supervise every lane (no repo scope)")
     p.add_argument("--label", action="append", help="only spawn queued tasks carrying this label (repeatable; opt-in gate)")
+    p.add_argument("--reject-label", action="append", metavar="LABEL", help="never spawn a queued task carrying this label (repeatable)")
     p.add_argument("--max-concurrent", "--max-active-processes", dest="max_concurrent", type=int, default=1, help="pool-local cap on live/launching worker processes (default: 1)")
     p.add_argument("--max-attempts", type=int, default=3, help="dead-letter a task after this many failed spawn attempts (default: 3; 0 = retry forever)")
     p.add_argument("--label-max-attempts", action="append", metavar="LABEL=N", help="per-label override of --max-attempts (repeatable), e.g. --label-max-attempts code-review=3 so raising one label's bound doesn't revive another label's stale tasks (N=0 = retry forever for that label)")
