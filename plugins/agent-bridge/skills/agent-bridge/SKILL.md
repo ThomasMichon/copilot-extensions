@@ -114,7 +114,22 @@ use `send <agent-name> "prompt" --legacy-selector`. Never use the
 Task tool for live cross-boundary communication -- it cannot
 reach those bridge venues.
 
-Run `<agent-bridge catalog argv[0]> agents` to see which agent names are available. If
+When the selected CLI's `version --contracts-json` declares
+`agent-bridge.potential-targets` version 1, use
+`<agent-bridge catalog argv[0]> potential-targets --json` for cached potential
+placements in the current project, or add explicit `--all-projects`,
+`--machine` and `--namespace` filters. This read does not ensure a daemon,
+refresh providers, check credentials or allocate a conversation. Missing or
+stale sources remain incomplete; unknown assignment never means free.
+Every placement still needs its existing owner's current creation or resume
+admission. Older daemons refuse this additive read without an active-discovery
+fallback. If the CLI declaration is absent, this optional passive read is
+unavailable; do not substitute active discovery.
+See [potential placements](../../docs/target-inventory.md#potential-placements).
+Use `list` or `show` for actual conversations. The existing `targets` command
+keeps its mixed inventory and cold-discovery behavior.
+
+Run `<agent-bridge catalog argv[0]> agents` to see the existing provider-discovery inventory. If
 your deployment includes a deployment-specific adapter skill (e.g.
 `multi-machine system-agent-bridge`), it will list the concrete machine and agent
 names for your environment.
