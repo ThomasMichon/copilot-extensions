@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,7 +16,10 @@ payload = command_payload
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _produce(payload: tuple[Path, dict[str, str]], tmp_path: Path, source: str) -> None:
+def _produce(
+    payload: tuple[Path, dict[str, str]], tmp_path: Path, source: str, *,
+    standalone_sdk: bool = False,
+) -> None:
     script = tmp_path / "trace-producer.py"
     script.write_text(
         "import sys\n"
@@ -24,7 +29,23 @@ def _produce(payload: tuple[Path, dict[str, str]], tmp_path: Path, source: str) 
         + source,
         encoding="utf-8",
     )
-    result = _run(payload, "run-script", "fixture-command", "fixture-source", str(script), "--")
+    if standalone_sdk:
+        # Manager runs the formatter as its own -m owner, not inside the
+        # automatic archive entry. Use the archive only as an SDK dependency.
+        launch = (
+            "import runpy,sys;"
+            f"sys.path.insert(0,{str(payload[0])!r});"
+            "from _command_evidence.process_telemetry.command_errors import CommandErrorRecorder;"
+            "recorder=CommandErrorRecorder('fixture-command','fixture-source');"
+            f"\nwith recorder.activate(): runpy.run_path({str(script)!r},run_name='__main__')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", launch], env=payload[1],
+            input=b"", capture_output=True, timeout=15, check=False,
+            creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+        )
+    else:
+        result = _run(payload, "run-script", "fixture-command", "fixture-source", str(script), "--")
     assert result.returncode == 0, result.stderr
     assert result.stdout == b""
 
@@ -65,14 +86,17 @@ def test_trace_survives_temporary_log_removal_and_later_attempts_with_fresh_filt
     assert evidence["unavailable"] == []
     records = sorted(evidence["records"], key=lambda record: record["sequence"])
     assert [record["event"] for record in records] == ["start", "stage", "finish"]
-    assert [record["sequence"] for record in records] == [0, 1, 2]
+    first = int(evidence["automatic_traces"]["supported"])
+    assert [record["sequence"] for record in records] == [first, first + 1, first + 2]
     assert len({record["correlation_id"] for record in records}) == 1
     assert all(record["launch_id"] == "b" * 12 for record in records)
     assert records[-1]["exit_code"] == 0 and records[-1]["elapsed_ms"] == 12.5
     assert "private-temporary-canary" not in json.dumps(evidence)
     assert _recent(payload)["records"] == []
     assert _traces(payload, "--launch-id", "b" * 12)["records"] == evidence["records"]
-    assert _traces(payload, "--correlation-id", records[0]["correlation_id"])["records"] == evidence["records"]
+    correlated = _traces(payload, "--correlation-id", records[0]["correlation_id"])["records"]
+    assert [record for record in correlated if record.get("attempt_id") == "a" * 32] == evidence["records"]
+    assert sorted(record["sequence"] for record in correlated) == list(range(3 + 2 * first))
     assert _traces(payload, "--command", "absent-command")["records"] == []
 
 
@@ -88,11 +112,12 @@ def test_trace_links_parent_error_cause_and_incomplete_scope_without_claiming_su
         "phase='completion',completeness='incomplete')\n"
     ))
     records = _traces(payload)["records"]
-    parent, = [record for record in records if record["command"] == "fixture-command"]
+    parent, = [record for record in records if record["code"] == "launch-started"]
     children = [record for record in records if record["command"] == "nested-command"]
     assert len(children) == 2 and all(record["parent_id"] == parent["correlation_id"] for record in children)
-    assert all(record["exit_code"] is None for record in records)
-    assert not any(record["event"] == "finish" for record in records)
+    explicit = [parent, *children]
+    assert all(record["exit_code"] is None for record in explicit)
+    assert not any(record["event"] == "finish" for record in explicit)
     cause, = _recent(payload)["records"]
     assert cause["correlation_id"] == children[0]["correlation_id"]
     assert "Setup failed:" in cause["message"]
@@ -110,24 +135,33 @@ def test_failed_trace_append_keeps_sequence_gap_and_primary_command_result(
         "assert recorder.record_trace('unknown','observation-lost','Evidence incomplete',"
         "phase='completion',completeness='incomplete')\n"
     ))
-    records = sorted(_traces(payload)["records"], key=lambda record: record["sequence"])
-    assert [record["sequence"] for record in records] == [0, 2]
+    evidence = _traces(payload)
+    records = sorted(
+        (record for record in evidence["records"] if record["code"] in {"launch-started", "observation-lost"}),
+        key=lambda record: record["sequence"],
+    )
+    first = int(evidence["automatic_traces"]["supported"])
+    assert [record["sequence"] for record in records] == [first, first + 2]
     assert records[-1]["event"] == "unknown"
     assert "private-storage-canary" not in json.dumps(records)
 
 
-def test_trace_rejects_unshaped_fields_before_creating_storage(
+def test_trace_rejects_unshaped_fields_before_persistence(
     payload: tuple[Path, dict[str, str]], tmp_path: Path,
 ) -> None:
     _produce(payload, tmp_path, (
+        "from unittest.mock import patch\n"
         "invalid=[{'links':{'prompt':'private-prompt-canary'}},"
         "{'elapsed_ms':float('nan')},{'elapsed_ms':-1},{'exit_code':0},"
         "{'links':{'attempt_id':'private argument canary'}}]\n"
-        "for options in invalid:\n"
-        "    assert not recorder.record_trace('stage','setup-started','Setup started',phase='application',**options)\n"
-        "assert not recorder.directory.exists()\n"
+        "with patch.object(recorder,'_persist') as persist:\n"
+        "    for options in invalid:\n"
+        "        assert not recorder.record_trace('stage','setup-started','Setup started',phase='application',**options)\n"
+        "    persist.assert_not_called()\n"
     ))
-    assert _traces(payload)["exists"] is False
+    evidence = _traces(payload)
+    assert evidence["exists"] is evidence["automatic_traces"]["supported"]
+    assert all(record["code"] in {"application-start", "application-returned"} for record in evidence["records"])
 
 
 @pytest.mark.parametrize("outcome", ["done", "failed", "incomplete"])
@@ -157,7 +191,7 @@ def test_shell_setup_producer_is_discoverable_after_its_temporary_output_is_gone
         "'--parent',str(os.getppid()),'--interactive','0']\n"
         f"assert main()=={1 if outcome == 'incomplete' else 0}\n"
         "for path in (events,ready,log): path.unlink(missing_ok=True)\n"
-    ))
+    ), standalone_sdk=True)
     evidence = _traces(payload, "--launch-id", "launch-fixture")
     assert evidence["unavailable"] == []
     records = sorted(evidence["records"], key=lambda record: record["sequence"])
@@ -210,5 +244,5 @@ def test_shell_setup_does_not_wait_or_write_stderr_when_evidence_is_contended(
         "assert ready.read_text()=='finished\\n'\n"
         "assert 'diagnostics degraded' in log.read_text()\n"
         "assert 'Launch setup trace incomplete' in log.read_text()\n"
-    ))
+    ), standalone_sdk=True)
     assert _traces(payload, "--launch-id", "launch-fixture")["records"] == []

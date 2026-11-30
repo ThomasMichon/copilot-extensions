@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from typing import Any, TextIO, cast
 
@@ -121,7 +122,7 @@ class CommandErrorRecorder:
         self._store: DiagnosticLog | None = None
         self._warned = False
         self._locks = {os.getpid(): threading.RLock()}
-        self._trace_sequences: dict[int, int] = {}
+        self._trace_sequences: dict[int, Iterator[int]] = {}
 
     def _degraded(self, error: Exception) -> None:
         self.last_error = type(error).__name__
@@ -224,6 +225,18 @@ class CommandErrorRecorder:
         same private custody and elapsed retention own errors and traces.
         Messages and links must exclude arguments, prompts and request content.
         """
+        return self._record_trace(
+            event, code, message, phase=phase, exit_code=exit_code,
+            elapsed_ms=elapsed_ms, links=links, observed_at=observed_at,
+            completeness=completeness, sequence=None,
+        )
+
+    def _record_trace(
+        self, event: str, code: str, message: str, *, phase: str,
+        exit_code: int | None, elapsed_ms: float | None,
+        links: dict[str, str] | None, observed_at: float | None,
+        completeness: str, sequence: int | None,
+    ) -> bool:
         with self._process_lock():
             try:
                 _identifier(code)
@@ -250,8 +263,10 @@ class CommandErrorRecorder:
                     raise ValueError("invalid command trace links")
                 safe_links = {key: _identifier(value) for key, value in (links or {}).items()}
                 pid = os.getpid()
-                sequence = self._trace_sequences.get(pid, 0)
-                self._trace_sequences[pid] = sequence + 1
+                if sequence is None:
+                    sequence = self._reserve_trace_sequence()
+                elif type(sequence) is not int or sequence < 0:
+                    raise ValueError("invalid reserved command trace sequence")
                 timestamp = (
                     datetime.now(timezone.utc) if observed_at is None
                     else datetime.fromtimestamp(observed_at, timezone.utc)
@@ -271,6 +286,11 @@ class CommandErrorRecorder:
             except Exception as error:
                 self._degraded(error)
                 return False
+
+    def _reserve_trace_sequence(self) -> int:
+        # Native CPython counter advances are shared by direct and queued
+        # producers without waiting for a persistence-held recorder lock.
+        return next(self._trace_sequences.setdefault(os.getpid(), count()))
 
     def maintain(self, *, force: bool = False) -> None:
         """Bound startup maintenance; explicit force requests the full history.
