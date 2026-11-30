@@ -489,25 +489,15 @@ def write_fragment(
     _chmod(config_d, 0o700)  # mkdir(mode=) is a no-op for ACLs on Windows
     frag = config_d / fragment_name(module["module"])
     target_frag = canonical_config_d / frag.name
-    from .fragment_registry import scan_fragment_registry
+    from .fragment_registry import publication_predecessor
 
     lock_dir = canonical_config_d.parent / _LOCK_DIR_NAME
     with exclusive_file_lock(lock_dir / "fragment-publication.lock"), exclusive_file_lock(lock_dir / f"{frag.name}.lock"):
-        report = scan_fragment_registry(canonical_config_d)
         proposed = {alias.casefold() for alias in profile_aliases(cfg)}
-        if any(proposed.intersection(alias.casefold() for alias in entry.aliases)
-               for entry in report.entries.values() if entry.transport != module["module"]):
-            raise ValueError("A proposed alias belongs to another transport")
-        if proposed.intersection(report.blocked_aliases) and any(
-            finding.entry != str(target_frag) for finding in report.findings
-        ):
-            raise ValueError("A proposed alias has conflicting managed ownership")
+        current = publication_predecessor(target_frag, proposed, targeted=target is not None)
         if target is not None:
             if registry_path is None or module_path is None or cfg.get("topology", "per-machine") != "per-machine":
                 raise ValueError("Targeted publication requires attributable per-machine inputs")
-            if report.findings or report.unscoped_blocking:
-                raise ValueError("Targeted publication requires complete managed route ownership")
-            current = report.entries.get(str(target_frag))
             machines = cfg["machines"]
             if sum(row["name"].casefold() == target.casefold() for row in machines) != 1:
                 raise ValueError("Target must occur exactly once in publication inputs")
@@ -520,6 +510,10 @@ def write_fragment(
                     raise ValueError("Targeted publication predecessor changed")
                 prior = load_file(previous_registry)
                 prior_module = load_file(Path(meta.module))
+                if not current.matches_document(render_fragment(
+                    prior, prior_module, registry_path=previous_registry, module_path=Path(meta.module),
+                )):
+                    raise ValueError("Targeted publication predecessor changed after inspection")
                 if prior.get("topology", "per-machine") != "per-machine":
                     raise ValueError("Targeted publication cannot replace another topology")
                 def siblings(reg: dict[str, Any], recipe: dict[str, Any]) -> list[str]:

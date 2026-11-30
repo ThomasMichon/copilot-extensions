@@ -107,6 +107,66 @@ def test_concurrent_transports_cannot_both_claim_alias(
     assert not (config_d / ssh_profile.fragment_name("second")).exists()
 
 
+def test_targeted_write_rejects_source_changed_since_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_d, config = tmp_path / "config.d", tmp_path / "config"
+    source, recipe = tmp_path / "a.json", tmp_path / "module.json"
+    module = _load_example("direct")
+    recipe.write_text(json.dumps(module), encoding="utf-8")
+    cfg = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "old.example.com"}]}
+    source.write_text(json.dumps(cfg), encoding="utf-8")
+    frag = ssh_profile.write_fragment(cfg, module, config_d, config, source, recipe)
+    original = frag.read_bytes()
+    edited = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "new.example.com"}]}
+    proposed = {"transport": "direct", "machines": [*edited["machines"], {"name": "beta"}]}
+    next_source = tmp_path / "b.json"
+    next_source.write_text(json.dumps(proposed), encoding="utf-8")
+    load = ssh_profile.load_file
+
+    def edit_then_read(path: Path) -> dict[str, Any]:
+        if path == source:
+            path.write_text(json.dumps(edited), encoding="utf-8")
+        return load(path)
+
+    monkeypatch.setattr(ssh_profile, "load_file", edit_then_read)
+    with pytest.raises(ValueError, match="predecessor changed"):
+        ssh_profile.write_fragment(proposed, module, config_d, config, next_source, recipe,
+                                   target="beta", previous_registry=source)
+    assert frag.read_bytes() == original
+
+
+def test_ordinary_update_checks_candidate_not_disjoint_legacy_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_d, config = tmp_path / "config.d", tmp_path / "config"
+    source, recipe = tmp_path / "registry.json", tmp_path / "module.json"
+    module = _load_example("direct")
+    recipe.write_text(json.dumps(module), encoding="utf-8")
+    cfg = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "old.example.com"}]}
+    source.write_text(json.dumps(cfg), encoding="utf-8")
+    frag = ssh_profile.write_fragment(cfg, module, config_d, config, source, recipe)
+    legacy = {"transport": "peer", "machines": [{"name": "beta"}, {"name": "gamma"}]}
+    peer = ssh_profile.write_fragment(legacy, {**module, "module": "peer"}, config_d, config)
+    peer_bytes = peer.read_bytes()
+    calls: list[tuple[str, ...]] = []
+    check = ssh_profile.openssh_syntax_error
+
+    def counted(path: Path, aliases: tuple[str, ...]) -> str | None:
+        calls.append(aliases)
+        return check(path, aliases)
+
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", counted)
+    edited = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "new.example.com"}]}
+    source.write_text(json.dumps(edited), encoding="utf-8")
+    ssh_profile.write_fragment(edited, module, config_d, config, source, recipe)
+    assert calls == [("alpha",)]
+    assert b"new.example.com" in frag.read_bytes() and peer.read_bytes() == peer_bytes
+    with pytest.raises(ValueError, match="another transport"):
+        ssh_profile.write_fragment({**edited, "machines": [{"name": "beta"}]}, module, config_d, config)
+    assert calls == [("alpha",)]
+
+
 @pytest.mark.parametrize("bad", ["registry", "module"])
 def test_both_entrypoints_reject_non_mapping_inputs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], bad: str,
