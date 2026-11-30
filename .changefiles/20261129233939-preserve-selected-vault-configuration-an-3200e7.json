@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve selected Vault configuration and native-default provenance in isolated cache-recovery helpers",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
