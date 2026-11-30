@@ -393,16 +393,6 @@ def qualify_installed_application(
     entry_point: str,
     deadline: float | None = None,
 ) -> InstalledApplicationSource:
-    return _qualify_executing_application(
-        _installer, slot, component=component, command=command, entry_point=entry_point,
-        deadline=deadline, selected=True,
-    )
-
-
-def _qualify_executing_application(
-    _installer: ModuleType, slot: Path, *, component: str, command: str, entry_point: str,
-    deadline: float | None, selected: bool,
-) -> InstalledApplicationSource:
     """Read selected completed Source/profile evidence without lifecycle effects.
 
     Use the existing isolated, no-bytecode startup context. This neither imports
@@ -460,19 +450,19 @@ def _qualify_executing_application(
         raise ValueError(
             "application Source component differs from the expected component"
         )
-    marker = (slot.name + "\n").encode("utf-8")
-    if (selected and _installer._read(
+    selected = (slot.name + "\n").encode("utf-8")
+    if _installer._read(
         root / "current-version"
-    ) != marker) or not runtime.is_complete(
+    ) != selected or not runtime.is_complete(
         root, slot.name, expect_hash=association.inputs["payload_hash"]
     ):
         raise ValueError("application Source slot is not selected and complete")
     _installer._inspect_application_wheels(slot, association, engine, deadline)
     runtime.require_immutable_environment(slot)
     _installer._unchanged_application(slot, association, engine)
-    if (selected and _installer._read(
+    if _installer._read(
         root / "current-version"
-    ) != marker) or not runtime.is_complete(
+    ) != selected or not runtime.is_complete(
         root, slot.name, expect_hash=association.inputs["payload_hash"]
     ):
         raise RuntimeError("application Source selection changed while reading")
@@ -487,60 +477,6 @@ def _qualify_executing_application(
             association.receipt["lock_id"],
         ),
     )
-
-
-def qualify_retained_application(
-    _installer: ModuleType, generation: str, *, component: str, command: str,
-    entry_point: str, source_commit: str, profile_lock_id: str, deadline: float,
-) -> InstalledApplicationSource:
-    """Read a completed participant as data with the executing slot's helpers."""
-    if not _installer.re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", generation):
-        raise ValueError("invalid retained application generation")
-    current = Path(_installer.sys.prefix).parent
-    self_read = current.name == generation
-    executing = _qualify_executing_application(
-        _installer, current, component=component, command=command,
-        entry_point=entry_point, deadline=deadline, selected=False,
-    )
-    if self_read:
-        if (getattr(executing.identity, "source_commit", None) != source_commit
-            or executing.profile_lock_id != profile_lock_id):
-            raise ValueError("retained application differs from the expected Source/profile")
-        return executing
-    slot = executing.root / "versions" / generation
-    selector = executing.root / "current-version"
-    initial = _installer._read(selector)
-    if initial not in ((current.name + "\n").encode(), (generation + "\n").encode()):
-        raise ValueError("retained application read requires a selected participant")
-    for path in (slot, slot / ".venv"):
-        info = path.lstat()
-        if not _installer.stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
-            raise ValueError("retained application slot must be an ordinary directory")
-    runtime, engine = _installer._resources(executing.slot)
-    record = _installer._application(slot)
-    if record["name"] != command or record["module"] != entry_point:
-        raise ValueError("retained application entry point differs")
-    association = _installer._construction_inputs(slot, record, runtime, engine, deadline)
-    if (
-        association.identity.plugin != component or association.identity.source_commit != source_commit
-        or association.receipt["lock_id"] != profile_lock_id
-    ):
-        raise ValueError("retained application differs from the expected Source/profile")
-    payload_hash = association.inputs["payload_hash"]
-    python = runtime.slot_python(executing.root, generation)
-    if python is None or not runtime.is_complete(executing.root, generation, expect_hash=payload_hash):
-        raise ValueError("retained application is not complete")
-    _installer._inspect_application_wheels(slot, association, engine, deadline)
-    runtime.require_immutable_environment(slot)
-    _installer._unchanged_application(slot, association, engine)
-    if (
-        not runtime.is_complete(executing.root, generation, expect_hash=payload_hash)
-        or _installer._read(selector) != initial
-    ):
-        raise RuntimeError("application selection or completion changed during retained read")
-    return cast("InstalledApplicationSource", _installer.InstalledApplicationSource(
-        slot, executing.root, python, association.identity, payload_hash, profile_lock_id,
-    ))
 
 
 @contextmanager

@@ -19,7 +19,6 @@ from zdd.process_exit import ProcessExitReference
 
 from . import _installation_context as _api
 from .watch_installation import PLUGIN_ID, WatchInstallation
-from .watch_application import StandaloneInstallation, StandaloneWatchTarget
 from .watch_custody import endpoint_tuple, endpoint_value, read_launch, require_absent
 from .watch_exit import observe_cleanup_exit, observe_exit, record_exit
 from .watch_private import confirm_private, require_private, write_private
@@ -92,11 +91,7 @@ def _persist(path: Path, document: Document, *, replace: bool = True) -> None:
     write_private(path, document, replace=replace)
 
 
-def _selection(installation: WatchInstallation | StandaloneInstallation) -> dict[str, str | None]:
-    if isinstance(installation, StandaloneInstallation):
-        raw = _regular_bytes(installation.run_root / "active.json")
-        return {"current": None, "lastKnownGood": None, "manifest": None,
-                "route": None if raw is None else raw.hex()}
+def _selection(installation: WatchInstallation) -> dict[str, str | None]:
     paths = {
         "current": installation.plugin_root / api.CURRENT_VERSION_FILE,
         "lastKnownGood": installation.plugin_root / api.LAST_KNOWN_GOOD_FILE,
@@ -109,12 +104,8 @@ def _selection(installation: WatchInstallation | StandaloneInstallation) -> dict
     }
 
 
-def _manifest(raw: bytes, runtime: WatchRuntime | StandaloneWatchTarget) -> None:
+def _manifest(raw: bytes, runtime: WatchRuntime) -> None:
     manifest = _json_object(raw)
-    if isinstance(runtime, StandaloneWatchTarget):
-        if manifest != runtime.evidence():
-            raise PermissionError("watch target differs from its standalone build")
-        return
     source = manifest.get("source")
     if (
         manifest.get("service") != PLUGIN_ID or not isinstance(source, dict)
@@ -136,8 +127,9 @@ def _route(raw: bytes, instance: WatchInstance) -> None:
         raise PermissionError("watch target route does not match exact successor")
 
 
-def _target_selection(installation: WatchInstallation | StandaloneInstallation, document: Document) -> None:
+def _target_selection(installation: WatchInstallation, document: Document) -> None:
     selected = _selection(installation)
+    version = document["target"]["runtimeVersion"]
     expected_route = document["targetRoute"]
     if document["successor"] is None and document["predecessor"] is None:
         expected_route = document["prior"]["route"]
@@ -151,11 +143,6 @@ def _target_selection(installation: WatchInstallation | StandaloneInstallation, 
                 actual.get(key) == expected.get(key)
                 for key in ("previous", "publication_history")
             )
-    if isinstance(installation, StandaloneInstallation):
-        if not route_matches:
-            raise PermissionError("watch standalone serving route differs from its journal")
-        return
-    version = document["target"]["runtimeVersion"]
     if (
         selected["current"] is None or selected["lastKnownGood"] is None
         or bytes.fromhex(selected["current"]).decode("utf-8").strip() != version
@@ -174,7 +161,7 @@ def _controller() -> dict[str, object]:
 
 
 def _controller_held(
-    installation: WatchInstallation | StandaloneInstallation, controller: Document, guard: CutoverLock | None,
+    installation: WatchInstallation, controller: Document, guard: CutoverLock | None,
 ) -> None:
     if guard is not None:
         if (
@@ -200,15 +187,15 @@ def _controller_held(
 
 
 def _read_identity(
-    installation: WatchInstallation | StandaloneInstallation, *, environment: Mapping[str, str] | None,
+    installation: WatchInstallation, *, environment: Mapping[str, str] | None,
 ) -> Document:
     return _read_evidence(installation, environment=environment)[0]
 
 
 def _read_evidence(
-    installation: WatchInstallation | StandaloneInstallation, *, environment: Mapping[str, str] | None,
+    installation: WatchInstallation, *, environment: Mapping[str, str] | None,
     expected_document: Document | None = None,
-) -> tuple[Document, WatchRuntime | StandaloneWatchTarget, dict[str, WatchInstance]]:
+) -> tuple[Document, WatchRuntime, dict[str, WatchInstance]]:
     installation.read_identity(environment=environment)
     raw = _private_bytes(installation.run_root / _FILE)
     if raw is None:
@@ -225,9 +212,9 @@ def _read_evidence(
 
 
 def _validate_document(
-    installation: WatchInstallation | StandaloneInstallation, document: Document, *, environment: Mapping[str, str] | None,
+    installation: WatchInstallation, document: Document, *, environment: Mapping[str, str] | None,
     concurrent_runtimes: bool = False,
-) -> tuple[Document, WatchRuntime | StandaloneWatchTarget, dict[str, WatchInstance]]:
+) -> tuple[Document, WatchRuntime, dict[str, WatchInstance]]:
     if set(document) != {
         "schema", "transactionId", "authorization", "installation", "phase", "revision",
         "controller", "prior", "target", "targetManifest", "predecessor", "successor",
@@ -263,12 +250,8 @@ def _validate_document(
         or any(char not in "0123456789abcdef" for char in authorization)
     ):
         raise ValueError("watch owner transaction authorization is invalid")
-    target: WatchRuntime | StandaloneWatchTarget
     predecessor = None
-    terminal_app = isinstance(installation, StandaloneInstallation) and document["phase"] in {"complete", "rolled-back"}
-    if terminal_app and document["phase"] == "rolled-back":
-        target = StandaloneWatchTarget.journal_identity(document["target"])
-    elif concurrent_runtimes and not terminal_app:
+    if concurrent_runtimes:
         target, predecessor = capture_completed_pair(
             document["target"], document["predecessor"], installation, environment=environment,
         )
@@ -285,17 +268,14 @@ def _validate_document(
                 key: item for key, item in value.items()
                 if key not in {"pid", "startTime", "instanceId"}
             } == target.evidence()
-            if terminal_app and role in (document["exited"] or []) and (
-                (document["phase"], role) in {("complete", "predecessor"), ("rolled-back", "successor")}
-            ):
-                instance = WatchInstance.from_exited_application(value)
-                if role == "successor" and not same_runtime:
-                    raise PermissionError("watch exited successor differs from the journal target")
-            elif role == "successor" or same_runtime:
+            if role == "successor" or same_runtime:
                 value = document[role]
                 if not isinstance(value, dict):
                     raise ValueError("watch successor evidence must be an object")
-                instance = WatchInstance.from_process_fields(target, value)
+                instance = WatchInstance(
+                    target, cast(int, value.get("pid")), cast(str, value.get("startTime")),
+                    cast(str, value.get("instanceId")),
+                )
                 if instance.evidence() != value:
                     raise PermissionError("watch successor does not match the completed target")
             else:
@@ -404,7 +384,7 @@ def _validate_document(
     return document, target, instances
 
 
-def _cleanup_document(installation: WatchInstallation | StandaloneInstallation, document: Document) -> None:
+def _cleanup_document(installation: WatchInstallation, document: Document) -> None:
     if (
         document["phase"] not in _CLEANUP_PHASES
         or _selection(installation) != document["prior"]
@@ -429,12 +409,8 @@ def _terminal_custody(document: Document) -> Document:
     }
 
 
-def _require_cell_history(installation: WatchInstallation | StandaloneInstallation, historical: object) -> None:
+def _require_cell_history(installation: WatchInstallation, historical: object) -> None:
     current = installation.evidence()
-    if isinstance(installation, StandaloneInstallation):
-        if historical != current:
-            raise PermissionError("watch journal belongs to another application")
-        return
     advancing = {"generation", "namespaceGeneration", "payloadRoot"}
     if (
         not isinstance(historical, dict) or set(historical) != set(current)
@@ -450,7 +426,7 @@ def _require_cell_history(installation: WatchInstallation | StandaloneInstallati
 
 
 def _archived_terminal(
-    installation: WatchInstallation | StandaloneInstallation, *, environment: Mapping[str, str] | None,
+    installation: WatchInstallation, *, environment: Mapping[str, str] | None,
 ) -> Document:
     """Only already-archived terminal history may cross a management receipt update."""
     installation.require_current(environment=environment)
@@ -472,7 +448,7 @@ def _archived_terminal(
 
 
 def read_known_owner(
-    installation: WatchInstallation | StandaloneInstallation, *, environment: Mapping[str, str] | None,
+    installation: WatchInstallation, *, environment: Mapping[str, str] | None,
 ) -> Document:
     """Read current custody or already-archived terminal history in this exact cell."""
     installation.read_identity(environment=environment)
@@ -488,7 +464,7 @@ class WatchJournal:
     """A controller journal; every write validates custody of the exact guard."""
 
     def __init__(
-        self, installation: WatchInstallation | StandaloneInstallation, guard: CutoverLock, document: Document, *,
+        self, installation: WatchInstallation, guard: CutoverLock, document: Document, *,
         environment: Mapping[str, str] | None,
     ) -> None:
         self.installation = installation
@@ -506,8 +482,8 @@ class WatchJournal:
 
     @classmethod
     def begin(
-        cls, installation: WatchInstallation | StandaloneInstallation, guard: CutoverLock, *,
-        target: WatchRuntime | StandaloneWatchTarget, target_manifest: bytes,
+        cls, installation: WatchInstallation, guard: CutoverLock, *,
+        target: WatchRuntime, target_manifest: bytes,
         predecessor: WatchInstance | None = None,
         environment: Mapping[str, str] | None = None,
     ) -> WatchJournal:
@@ -577,7 +553,7 @@ class WatchJournal:
 
     @classmethod
     def recover(
-        cls, installation: WatchInstallation | StandaloneInstallation, guard: CutoverLock, *,
+        cls, installation: WatchInstallation, guard: CutoverLock, *,
         environment: Mapping[str, str] | None = None,
         expected_document: Document | None = None,
     ) -> WatchJournal:
@@ -594,7 +570,7 @@ class WatchJournal:
 
     @classmethod
     def recover_cleanup(
-        cls, installation: WatchInstallation | StandaloneInstallation, guard: CutoverLock, *,
+        cls, installation: WatchInstallation, guard: CutoverLock, *,
         environment: Mapping[str, str] | None = None,
     ) -> WatchJournal:
         """Rotate controller custody for passive cleanup, leaving recovery pending."""
@@ -619,7 +595,7 @@ class WatchJournal:
     def _current(self) -> Document:
         return self._current_evidence()[0]
 
-    def _current_evidence(self) -> tuple[Document, WatchRuntime | StandaloneWatchTarget, dict[str, WatchInstance]]:
+    def _current_evidence(self) -> tuple[Document, WatchRuntime, dict[str, WatchInstance]]:
         self.installation.require_current(environment=self.environment)
         self._guard()
         evidence = _read_evidence(
@@ -905,7 +881,7 @@ class WatchJournal:
 
 
 def authorize_control(
-    installation: WatchInstallation | StandaloneInstallation, instance: WatchInstance, *, operation: str,
+    installation: WatchInstallation, instance: WatchInstance, *, operation: str,
     transaction_id: str, authorization: str,
     held_guard: CutoverLock | None = None,
     environment: Mapping[str, str] | None = None,
@@ -942,7 +918,7 @@ def authorize_control(
 
 
 def authorize_cleanup(
-    installation: WatchInstallation | StandaloneInstallation, instance: WatchInstance, *,
+    installation: WatchInstallation, instance: WatchInstance, *,
     transaction_id: str, authorization: str,
     held_guard: CutoverLock | None = None,
     environment: Mapping[str, str] | None = None,

@@ -12,12 +12,18 @@
 
 ## Goal
 
-Keep Manager as the sole CLI selector writer; let PR-watch verify and switch
-the serving route, with install success recorded only after the handoff.
-An idle PR-watch installation stays idle. A selected CLI or an empty directory
-is not proof that the previous writer has stopped.
-Keep the new installation isolated. Preserve legacy state and report unresolved
-ownership; hand off writers already attributable to the standalone installation.
+> Right. So long as a tool call only holds CWD on either the local calling worktree, the user ~/ root, or the tool's owned version slot folder, we don't need a live cutover, if that tool callhas a guaranteed "end" time. Only long-running services, which are expected not to terminate, need to have cutover flows.
+
+> pr-watch doesn't need ZDD cutover: each call routes to the "current install" and runs until done. Since it's a tool-call which exists, we don't need live cutover. Only the `agent-pull-requests` service will need cutover when it comes to the PR toolset.
+
+Keep Manager as the sole CLI selector writer. Installing the tool must not
+start, stop or hand off the service. Existing calls finish on their original
+build; new calls use the selected build. Qualify service readiness, one writer
+and durable subscription recovery separately from tool installation.
+Only a replacement service daemon retires its predecessor. Do not terminate
+finite `list`, `create`, or `embody` calls on update. The mux session outlives
+`embody`; prefer a thin shell launcher for `copilot` that hands the terminal
+to native mux attach. [Operator clarification](inception-transcript.md#finite-pr-watch-calls-and-the-pr-service).
 
 Install base Logger as an on-demand CLI; select and reconcile session-sync
 separately when configured. Installing Logger alone must not start a sync

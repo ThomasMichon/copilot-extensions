@@ -391,39 +391,6 @@ def test_real_subprocess_transaction_uses_same_native_lease(
     assert not installation.state_root.exists()
 
 
-def test_watch_transaction_contender_cannot_inspect_writer_before_admission(
-    tmp_path: Path,
-) -> None:
-    from agent_pull_requests.watch_installation import watch_transaction
-
-    contender = """
-import sys
-from pathlib import Path
-from agent_pull_requests.watch_custody import require_absent_writer
-from agent_pull_requests.watch_installation import watch_transaction
-from zdd.cutover_lock import CutoverLockedError
-root = Path(sys.argv[1])
-try:
-    with watch_transaction(root, timeout=0.1, validate=lambda: None) as guard:
-        guard.require_owned()
-        require_absent_writer(root)
-        print("verified absent")
-except CutoverLockedError:
-    print("contended")
-"""
-    def observe() -> str:
-        result = subprocess.run(
-            [sys.executable, "-c", contender, str(tmp_path)], capture_output=True,
-            text=True, check=True, timeout=10, **no_window_kwargs(),
-        )
-        assert isinstance(result.stdout, str)
-        return result.stdout.strip()
-
-    with watch_transaction(tmp_path, timeout=1.0, validate=lambda: None):
-        assert observe() == "contended"
-    assert observe() == "verified absent"
-
-
 def test_inherited_binding_refuses_before_lock_or_validation(
     installation: WatchInstallation, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

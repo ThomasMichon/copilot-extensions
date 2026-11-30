@@ -4,37 +4,31 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
-from .watch_application import StandaloneInstallation
 from .watch_installation import WatchInstallation
 from .watch_private import write_private
 from .watch_runtime import WatchInstance, WatchRuntime
 
 
-def require_absent(installation: WatchInstallation | StandaloneInstallation) -> None:
+def require_absent(installation: WatchInstallation) -> None:
     """Probe native writer availability, not stale rendezvous or holder PID text."""
-    require_absent_writer(installation.state_root)
-
-
-def require_absent_writer(state_root: Path) -> None:
-    """Test the writer lease in its established namespace; unknown is not absent."""
     from single_instance_lease import SingleInstance
 
-    try:
-        info = state_root.lstat()
-    except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-        raise PermissionError("watch absence probe requires an ordinary state directory")
-    lease = SingleInstance(state_root, service="agent-pull-requests-watch")
-    lease.acquire()
-    lease.release()
+    if os.path.lexists(installation.state_root):
+        info = installation.state_root.stat(follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise PermissionError("watch absence probe requires an ordinary state directory")
+        lease = SingleInstance(installation.state_root, service="agent-pull-requests-watch")
+        lease.acquire()
+        lease.release()
 
 
-def endpoint_value(endpoint: tuple[str, int, str]) -> dict[str, object]:
+def endpoint_value(endpoint: tuple[str, int, str]) -> dict:
     host, port, token = endpoint
     if (
         host != "127.0.0.1" or type(port) is not int or not 0 < port <= 65535
@@ -53,14 +47,14 @@ def endpoint_tuple(value: object) -> tuple[str, int, str]:
     return endpoint
 
 
-def launch_path(installation: WatchInstallation | StandaloneInstallation, document: dict[str, Any]) -> Path:
+def launch_path(installation: WatchInstallation, document: dict) -> Path:
     # The transaction ID has already been validated by the journal reader.
     return installation.run_root / f'watch-owner-launch-{document["transactionId"]}.json'
 
 
 def publish_launch(
-    installation: WatchInstallation | StandaloneInstallation, instance: WatchInstance, *,
-    endpoint: tuple[str, int, str], read_health: Callable[[], Mapping[str, object]],
+    installation: WatchInstallation, instance: WatchInstance, *,
+    endpoint: tuple[str, int, str], read_health,
     environment: Mapping[str, str] | None = None,
 ) -> None:
     """The actual effect-free child writes once under its live controller's guard."""
@@ -100,7 +94,7 @@ def publish_launch(
 
 
 def read_launch(
-    installation: WatchInstallation | StandaloneInstallation, document: dict[str, Any], *,
+    installation: WatchInstallation, document: dict, *,
     environment: Mapping[str, str] | None = None,
 ) -> tuple[WatchInstance, tuple[str, int, str]]:
     """Read only the known transaction's receipt; health and control remain separate."""
@@ -123,7 +117,9 @@ def read_launch(
     recorded = value["instance"]
     if not isinstance(recorded, dict):
         raise ValueError("watch launch instance must be an object")
-    instance = WatchInstance.from_process_fields(target, recorded)
+    instance = WatchInstance(
+        target, recorded.get("pid"), recorded.get("startTime"), recorded.get("instanceId"),
+    )
     if (
         instance.evidence() != recorded or instance.instance_id != document["launchInstanceId"]
         or (document["predecessor"] is not None

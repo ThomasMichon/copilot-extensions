@@ -3,21 +3,20 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from zdd import publication_history, routing
 
 if TYPE_CHECKING:
-    from .watch_application import StandaloneInstallation
     from .watch_installation import WatchInstallation
     from .watch_journal import WatchJournal
 
 
-def _body(table: dict[str, Any]) -> dict[str, Any]:
+def _body(table: dict) -> dict:
     return {key: value for key, value in table.items() if key != "epoch"}
 
 
-def restoration(document: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def restoration(document: dict) -> tuple[dict, dict]:
     from .watch_journal import _json_object
 
     raw = document["rollbackRoute"]
@@ -37,9 +36,7 @@ def restoration(document: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
         or publication_history.read(before) is None
         or old.pid != document["predecessor"]["pid"]
         or old.process_start_time != document["predecessor"]["startTime"]
-        or old.version != (document["predecessor"]["generation"]
-                           if document["predecessor"].get("kind") == "standalone-application"
-                           else document["predecessor"]["runtimeVersion"])
+        or old.version != document["predecessor"]["runtimeVersion"]
     ):
         raise PermissionError("watch route restoration lacks exact native publication custody")
     generations = []
@@ -62,7 +59,7 @@ def restoration(document: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
     return before, following
 
 
-def validate_restoration(document: dict[str, Any]) -> None:
+def validate_restoration(document: dict) -> None:
     if document["rollbackRoute"] is None:
         return
     if (
@@ -75,7 +72,7 @@ def validate_restoration(document: dict[str, Any]) -> None:
     restoration(document)
 
 
-def require_rollback_selection(installation: WatchInstallation | StandaloneInstallation, document: dict[str, Any]) -> None:
+def require_rollback_selection(installation: WatchInstallation, document: dict) -> None:
     from .watch_journal import _json_object, _selection
 
     selected = _selection(installation)
@@ -113,22 +110,19 @@ def restore_route(
         document["rollbackRoute"] = raw.hex()
     validate_restoration(document)
     before, expected = restoration(document)
-    old = routing.Endpoint.from_dict(expected["active"])
-    if old is None:
-        raise PermissionError("watch restoration has no attributable predecessor")
     actual = routing.read_table(journal.installation.run_root, strict=True)
     if time.monotonic() >= deadline:
         raise TimeoutError("watch route restoration deadline expired")
     if _body(actual or {}) == expected:
         if journal._document["rollbackRoute"] is None:
             raise PermissionError("watch restored route has no prior durable intent")
-        return old
+        return routing.Endpoint.from_dict(expected["active"])
     active = routing.Endpoint.from_dict(before["active"])
     if active != expected_active:
         raise PermissionError("watch native route differs from expected rollback owner")
     protected = {**before, publication_history.KEY: expected[publication_history.KEY]}
 
-    def record_intent(_active: dict[str, Any] | None) -> str | None:
+    def record_intent(_active: dict | None) -> str | None:
         journal._current()
         current = routing.read_table(journal.installation.run_root, strict=True)
         if current != before and (
@@ -141,6 +135,7 @@ def restore_route(
             raise TimeoutError("watch route restoration deadline expired")
         return None
 
+    old = routing.Endpoint.from_dict(expected["active"])
     restored, _ = routing.publish_active_with_previous_guarded(
         journal.installation.run_root, bind=old.bind, port=old.port, pid=old.pid,
         version=old.version, generation=old.generation,

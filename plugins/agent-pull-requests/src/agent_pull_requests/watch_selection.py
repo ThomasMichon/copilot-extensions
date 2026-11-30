@@ -5,19 +5,15 @@ from __future__ import annotations
 import os
 import tempfile
 from contextlib import contextmanager
-from collections.abc import Iterator
 from pathlib import Path
 
 from zdd.routing_persistence import windows_replace
 
-from .watch_installation import context_api as api
+from . import _installation_context as api
 from .watch_installation import PLUGIN_ID
-from .watch_journal import Document, WatchJournal, _regular_bytes, _selection
+from .watch_journal import WatchJournal, _regular_bytes, _selection
 from .watch_private import _sync_directory
 from .watch_runtime import WatchRuntime
-from .watch_application import StandaloneInstallation, StandaloneWatchTarget
-
-Selection = tuple[Document, WatchRuntime | StandaloneWatchTarget, dict[str, str | None]]
 
 
 def _replace_metadata(path: Path, value: bytes | None, *, expected: bytes | None) -> None:
@@ -54,7 +50,7 @@ class WatchSelection:
         self.journal = journal
         self.installation = journal.installation
 
-    def _read(self) -> Selection:
+    def _read(self) -> tuple[dict, WatchRuntime, dict]:
         document, target, _ = self.journal._current_evidence()
         self.installation.require_current(environment=self.journal.environment)
         selected = _selection(self.installation)
@@ -72,10 +68,8 @@ class WatchSelection:
         return document, target, selected
 
     @contextmanager
-    def _metadata_locks(self) -> Iterator[Selection]:
+    def _metadata_locks(self):
         installation = self.installation
-        if isinstance(installation, StandaloneInstallation):
-            raise PermissionError("standalone watch does not own CLI selection")
         signature = installation.evidence()
         self.journal._guard()
         genesis = api._DirectoryLock(
@@ -101,11 +95,6 @@ class WatchSelection:
             document["phase"] == "prepared" and document["predecessor"] is not None
         ):
             raise PermissionError("watch runtime selection is not authorized in this phase")
-        if isinstance(self.installation, StandaloneInstallation):
-            target.require_current(self.installation, require_selected=True)
-            return
-        if not isinstance(target, WatchRuntime):
-            raise PermissionError("cell selection requires a completed cell runtime")
         current = (
             None if selected["current"] is None
             else bytes.fromhex(selected["current"]).decode("utf-8").strip()
@@ -145,8 +134,6 @@ class WatchSelection:
             or document["successor"] is not None and "successor" not in document["exited"]
         ):
             raise PermissionError("watch selection rollback requires exact successor exit")
-        if isinstance(self.installation, StandaloneInstallation):
-            return
         paths = {
             "current": self.installation.plugin_root / api.CURRENT_VERSION_FILE,
             "lastKnownGood": self.installation.plugin_root / api.LAST_KNOWN_GOOD_FILE,

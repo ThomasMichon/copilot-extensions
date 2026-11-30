@@ -26,14 +26,14 @@ from .github_contract import (
 from .watch_contract import PRSnapshot
 
 if TYPE_CHECKING:
-    from .watch_invocation import StandaloneInvocation, WatchInvocation
+    from .watch_invocation import WatchInvocation
 
 _render_status = cast(Callable[[dict[str, Any]], str], _untyped_render_status)
 
 _WAIT_TERMINAL_STATES = frozenset({"MERGED", "CLOSED"})
 _WATCH_HANDLER_DRAIN_TIMEOUT_S = 5.0
 _WATCH_RESTART_STOP_TIMEOUT_S = 45.0
-_WATCH_INVOCATION: WatchInvocation | StandaloneInvocation | None = None
+_WATCH_INVOCATION: WatchInvocation | None = None
 
 
 def _agent_worktrees_command() -> str:
@@ -777,7 +777,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("__source-start", help=argparse.SUPPRESS)
     from .workspace_cli import add_parser as add_workspace_parser
     cast(Callable[[Any], None], add_workspace_parser)(subparsers)
     from .report_cli import add_parser as add_report_parser
@@ -972,6 +971,9 @@ def main(
     attention_host: Any = None, report_host: Any = None,
 ) -> int:
     global _WATCH_INVOCATION
+    # Older Manager footprints invoke this callback even for the on-demand CLI.
+    if (sys.argv[1:] if argv is None else argv) == ["__source-start"]:
+        return 0
     args = build_parser().parse_args(argv)
     if args.command == "workspace":
         from .workspace_cli import run
@@ -982,13 +984,12 @@ def main(
     if args.command == "report":
         from .report_cli import run
         return cast(Callable[..., int], run)(args, report_host)
-    from .watch_invocation import capture_command
+    from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
-    _WATCH_INVOCATION = capture_command(args.command, passive=args.command == "serve" and bool(args.passive_instance))
+    _WATCH_INVOCATION = WatchInvocation.capture(
+        require_selected=not (args.command == "serve" and args.passive_instance),
+    )
     try:
-        if args.command == "__source-start":
-            from .watch_entry import source_start
-            return source_start(_WATCH_INVOCATION)
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
     finally:
         _WATCH_INVOCATION = previous

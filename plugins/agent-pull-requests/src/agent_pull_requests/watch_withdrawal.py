@@ -8,41 +8,31 @@ import json
 import os
 import secrets
 import time
-from pathlib import Path
-from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from zdd import publication_history, routing
 from zdd.process_exit import observe_original_exit
 
-from .watch_application import StandaloneInstallation
 from .watch_custody import endpoint_tuple, require_absent
 from .watch_journal import (
-    Document,
     _controller, _controller_held, _json_object, _persist, _private_bytes,
     _require_cell_history, _selection, _terminal_custody,
 )
 from .watch_private import confirm_private
 from .watch_runtime import WatchInstance
 
-if TYPE_CHECKING:
-    from zdd.cutover_lock import CutoverLock
-    from .watch_control import WatchControlClient
-    from .watch_installation import WatchInstallation
-    from .watch_invocation import StandaloneInvocation, WatchInvocation
-
 _FILE = "watch-owner-withdrawal.json"
 
 
-def _digest(value: Document) -> str:
+def _digest(value: dict) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _route_body(value: str) -> Document:
+def _route_body(value: str) -> dict:
     return _json_object(bytes.fromhex(value))
 
 
-def _withdrawn(prior: Document) -> Document:
+def _withdrawn(prior: dict) -> dict:
     table = _route_body(prior["route"])
     endpoint = routing.Endpoint.from_dict(table.get("active", {}))
     if endpoint is None or endpoint.to_dict() != table["active"]:
@@ -53,18 +43,13 @@ def _withdrawn(prior: Document) -> Document:
             "previous": endpoint.to_dict()}
 
 
-def _archive_path(installation: WatchInstallation | StandaloneInstallation, route: Document) -> Path:
+def _archive_path(installation, route: dict):
     return installation.run_root / "watch-owner-withdrawals" / f"{_digest(route)}.json"
 
 
-def _validate(installation: WatchInstallation | StandaloneInstallation, document: Document) -> Document:
+def _validate(installation, document: dict) -> dict:
     installation.require_current(environment={})
-    fields = set(document)
-    if "cause" in fields:
-        if not isinstance(installation, StandaloneInstallation) or document["cause"] != "original-exit":
-            raise ValueError("watch withdrawal has an unknown cause")
-        fields.remove("cause")
-    if fields != {
+    if set(document) != {
         "schema", "transactionId", "authorization", "installation", "controller",
         "originId", "originDigest", "instance", "endpoint", "prior", "phase",
     } or document["schema"] != 1 or type(document["schema"]) is not int:
@@ -80,11 +65,9 @@ def _validate(installation: WatchInstallation | StandaloneInstallation, document
         or any(char not in "0123456789abcdef" for char in document["authorization"])
     ):
         raise ValueError("watch withdrawal capability or phase is invalid")
-    instance = (WatchInstance.from_exited_application(document["instance"]) if
-                isinstance(installation, StandaloneInstallation) and document["phase"] == "complete" else
-                WatchInstance.from_identity_evidence(
+    instance = WatchInstance.from_identity_evidence(
         document["instance"], installation, environment={},
-    ))
+    )
     endpoint = endpoint_tuple(document["endpoint"])
     raw = _private_bytes(
         installation.run_root / "watch-owner-history" / f'{document["originId"]}.json',
@@ -125,10 +108,7 @@ def _validate(installation: WatchInstallation | StandaloneInstallation, document
         )
     if not route_matches:
         raise PermissionError("watch withdrawal route differs from archived terminal custody")
-    if isinstance(installation, StandaloneInstallation):
-        if any(prior[key] is not None for key in ("current", "lastKnownGood", "manifest")):
-            raise PermissionError("standalone watch cannot withdraw CLI selection")
-    elif role == "successor":
+    if role == "successor":
         version = instance.runtime.runtime_version
         if prior["manifest"] != origin["targetManifest"] or any(
             prior[key] is None or bytes.fromhex(prior[key]).decode("utf-8").strip() != version
@@ -142,7 +122,7 @@ def _validate(installation: WatchInstallation | StandaloneInstallation, document
     return document
 
 
-def read(installation: WatchInstallation | StandaloneInstallation, origin: Document) -> Document | None:
+def read(installation, origin: dict) -> dict | None:
     """An older completed stop is inert; an unresolved stop always blocks."""
     raw = _private_bytes(installation.run_root / _FILE)
     if raw is None:
@@ -156,7 +136,7 @@ def read(installation: WatchInstallation | StandaloneInstallation, origin: Docum
     return None
 
 
-def require_withdrawn_route(installation: WatchInstallation | StandaloneInstallation, table: Document, *, probe_writer: bool = False) -> None:
+def require_withdrawn_route(installation, table: dict, *, probe_writer: bool = False) -> None:
     """Only an archived completed withdrawal licenses cold route reuse."""
     raw = _private_bytes(_archive_path(installation, table))
     if raw is None:
@@ -171,7 +151,7 @@ def require_withdrawn_route(installation: WatchInstallation | StandaloneInstalla
         require_absent(installation)
 
 
-def _require_selection(installation: WatchInstallation | StandaloneInstallation, document: Document, *, withdrawn: bool = False) -> None:
+def _require_selection(installation, document: dict, *, withdrawn: bool = False) -> None:
     selected = _selection(installation)
     if any(selected[key] != document["prior"][key] for key in ("current", "lastKnownGood", "manifest")):
         raise PermissionError("watch withdrawal selection changed")
@@ -181,8 +161,7 @@ def _require_selection(installation: WatchInstallation | StandaloneInstallation,
         raise PermissionError("watch withdrawal route changed")
 
 
-def authorize_withdrawal(installation: WatchInstallation | StandaloneInstallation, instance: WatchInstance, *,
-                         transaction_id: str, authorization: str) -> None:
+def authorize_withdrawal(installation, instance, *, transaction_id: str, authorization: str) -> None:
     raw = _private_bytes(installation.run_root / _FILE)
     if raw is None:
         raise PermissionError("watch stop has no durable withdrawal intent")
@@ -202,8 +181,7 @@ def authorize_withdrawal(installation: WatchInstallation | StandaloneInstallatio
     )
 
 
-def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLock, origin: Document, *,
-           client: WatchControlClient | None = None, timeout: float, exited_owner: bool = False) -> None:
+def finish(invocation, guard, origin: dict, *, client=None, timeout: float) -> None:
     """Reconcile an ambiguous stop, retaining custody until original exit and CAS."""
     from .watch_control import WatchControlClient
     from .watch_notification import positive_seconds
@@ -211,7 +189,7 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
     deadline = time.monotonic() + positive_seconds(timeout)
     invocation.require_current()
 
-    def remaining() -> float:
+    def remaining():
         guard.require_owned()
         left = deadline - time.monotonic()
         if left <= 0:
@@ -223,7 +201,7 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
     remaining()
     known_bytes = _private_bytes(installation.run_root / _FILE)
 
-    def persist_current(value: Document) -> None:
+    def persist_current(value):
         nonlocal known_bytes
         remaining()
         _controller_held(installation, _controller(), guard)
@@ -247,13 +225,6 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
                 "successor" if origin["phase"] == "complete" else "predecessor"
             ], "prior": _selection(installation), "phase": "requested",
         }
-        if exited_owner:
-            if not isinstance(installation, StandaloneInstallation) or observe_original_exit(
-                client.instance.pid, client.instance.start_time,
-            ) is not True:
-                raise PermissionError("watch crash recovery requires the original process to have exited")
-            require_absent(installation)
-            document["cause"] = "original-exit"
         _validate(installation, document)
         persist_current(document)
     elif document["phase"] == "requested":
@@ -261,9 +232,9 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
             raise PermissionError("pending watch withdrawal requires its original installation receipt")
         document.update(controller=_controller(), authorization=secrets.token_hex(32))
         persist_current(document)
+    instance = WatchInstance.from_evidence(document["instance"], installation, environment={})
     expected_route = _withdrawn(document["prior"])
     if document["phase"] != "complete":
-        instance = WatchInstance.from_evidence(document["instance"], installation, environment={})
         if observe_original_exit(instance.pid, instance.start_time) is not True:
             _require_selection(installation, document)
             client = WatchControlClient(
@@ -279,7 +250,7 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
             finally:
                 reference.close()
 
-        def require_exit(raw: Document | None) -> None:
+        def require_exit(raw):
             remaining()
             current = read(installation, origin)
             if current != document:
@@ -293,8 +264,6 @@ def finish(invocation: WatchInvocation | StandaloneInvocation, guard: CutoverLoc
         table = routing.read_table(installation.run_root, strict=True)
         if table != expected_route:
             active = routing.Endpoint.from_dict(_route_body(document["prior"]["route"])["active"])
-            if active is None:
-                raise PermissionError("watch withdrawal requires an exact active endpoint")
             routing.withdraw_active_guarded(
                 installation.run_root, expected_active=active, refuse_current=require_exit,
                 lock_deadline=deadline,

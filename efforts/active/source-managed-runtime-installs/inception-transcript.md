@@ -525,3 +525,14 @@ distinct. The receiving contract and corresponding acceptance change clear
 source review before implementation. This selection does not authorize native
 escape, containment or Job weakening, deployment, or another owner's source or
 resource takeover.
+
+### Finite PR-watch calls and the PR service
+
+> pr-watch doesn't need ZDD cutover: each call routes to the "current install" and runs until done. Since it's a tool-call which exists, we don't need live cutover. Only the `agent-pull-requests` service will need cutover when it comes to the PR toolset.
+
+This supersedes the earlier requirement to hand off a PR-watch writer during
+tool installation. Preserve the service's separate lifecycle and state.
+
+> Right. So long as a tool call only holds CWD on either the local calling worktree, the user ~/ root, or the tool's owned version slot folder, we don't need a live cutover, if that tool callhas a guaranteed "end" time. Only long-running services, which are expected not to terminate, need to have cutover flows.
+
+> Right. The flow of B retiring A only applies to the long-running service daemons, too. It shouldn't apply to most time-bounded calls. For example, `agent-worktrees list` or `agent-worktrees create` always terminate, so they don't need to be killed during an update. `agent-worktrees embody` does a "fire and forget" to create a mux session and terminates itself, so it's safe. `agent-worktrees copilot` should hand over to `[t|ps]mux attach -t ___`, so ideally the root is just a [sh|cmd|ps1] file that doesn't need cutover either.

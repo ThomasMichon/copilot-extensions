@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
 from uuid import uuid4
 
 from zdd import breadcrumb, routing
@@ -13,8 +12,7 @@ from zdd.process_exit import ProcessExitReference
 
 from .watch_control import WatchControlClient
 from .watch_custody import launch_path
-from .watch_journal import Document, WatchJournal, _json_object
-from .watch_runtime import WatchInstance
+from .watch_journal import WatchJournal, _json_object
 from .watch_notification import positive_seconds
 from .watch_publication import WatchRouting
 from .watch_selection import WatchSelection
@@ -24,10 +22,10 @@ class _Client:
     def __init__(self, driver: WatchDriver, role: str, client: WatchControlClient) -> None:
         self.driver, self.role, self.client = driver, role, client
 
-    def health(self) -> Document:
+    def health(self) -> dict:
         return self.client.health(timeout=self.driver.remaining())
 
-    def drain(self, *, timeout: float, poll: float, force: bool) -> Document:
+    def drain(self, *, timeout: float, poll: float, force: bool) -> dict:
         if self.role != "predecessor":
             raise PermissionError("watch drain requires the exact predecessor")
         self.driver.journal.advance("draining")
@@ -37,7 +35,7 @@ class _Client:
         self.driver.journal.advance("released")
         return result
 
-    def undrain(self) -> Document:
+    def undrain(self) -> dict:
         if self.role != "predecessor":
             raise PermissionError("watch resumption requires the exact predecessor")
         self.client.control("resume", timeout=self.driver.remaining())
@@ -48,7 +46,7 @@ class _Client:
             raise PermissionError("watch predecessor resumption remains unconfirmed")
         return {"draining": False}
 
-    def shutdown(self) -> Document:
+    def shutdown(self) -> dict:
         if self.role != "predecessor":
             raise PermissionError("watch retirement requires the exact predecessor")
         self.driver.commit()
@@ -59,7 +57,7 @@ class _Client:
         )
         return {"retired": True}
 
-    def adopt_relay(self) -> Document:
+    def adopt_relay(self) -> dict:
         if self.role != "successor":
             raise PermissionError("watch activation requires the exact successor")
         self.driver.commit()
@@ -90,8 +88,7 @@ class _Handle:
 class WatchDriver:
     """No shared success result substitutes for owner commit, exit and writer proof."""
 
-    def __init__(self, journal: WatchJournal, *, spawn: Callable[[int, str], object],
-                 pick_free_port: Callable[[], int], timeout: float) -> None:
+    def __init__(self, journal: WatchJournal, *, spawn, pick_free_port, timeout: float) -> None:
         self.journal = journal
         self.deadline = time.monotonic() + positive_seconds(timeout)
         self.spawn = spawn
@@ -106,7 +103,7 @@ class WatchDriver:
             raise TimeoutError("watch owner cutover deadline expired")
         return remaining
 
-    def _client(self, instance: WatchInstance, endpoint: tuple[str, int, str]) -> WatchControlClient:
+    def _client(self, instance, endpoint) -> WatchControlClient:
         return WatchControlClient(
             endpoint=endpoint, instance=instance,
             installation=lambda: self.journal.installation,
@@ -114,7 +111,7 @@ class WatchDriver:
             request_timeout=self.remaining(),
         )
 
-    def _remember(self, role: str, instance: WatchInstance, endpoint: tuple[str, int, str]) -> WatchControlClient:
+    def _remember(self, role, instance, endpoint) -> WatchControlClient:
         client = self._client(instance, endpoint)
         self.references[role] = client.capture_exit(timeout=self.remaining())
         self.clients[f"http://{endpoint[0]}:{endpoint[1]}"] = _Client(self, role, client)
@@ -198,13 +195,13 @@ class WatchDriver:
             if document["prior"]["route"] is not None else {}
         )
 
-        def refuse_old(raw: Document | None) -> str | None:
+        def refuse_old(raw):
             self.journal._current()
             return None if raw == prior.get("active") else "watch predecessor route changed"
 
         orchestrator = CutoverOrchestrator(
             self.journal.installation.run_root, bind="127.0.0.1",
-            version=self.journal._current_evidence()[1].runtime_version,
+            version=document["target"]["runtimeVersion"],
             spawn_passive=self._spawn, health_check=self._health,
             make_client=lambda url: self.clients[url], pick_free_port=self.pick_free_port,
             refuse_old=refuse_old, routing_mod=WatchRouting(self),
