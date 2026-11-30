@@ -303,7 +303,7 @@ async def venue_plugin_plan(
     committed ``related.yaml`` lane.
     """
     from .related_plugins import (
-        control_plane_anchors, declared_related_plugins, is_harness_plugin, related_plugins_for_repo,
+        control_plane_anchors, is_harness_plugin, layered_related_selection, related_plugins_for_repo,
     )
     from .session_host.container_transport import _run_provider
     from .transport import _reresolve_stale_interpreter
@@ -326,8 +326,13 @@ async def venue_plugin_plan(
         spec["source"]: spec for spec in specs if not is_harness_plugin(spec["source"])
     }
     if target.get("repo"):
+        layered = None
         if layered_related and not (target.get("plugin_plan") or codespace):
-            refs = await asyncio.to_thread(declared_related_plugins, target["repo"], roots)
+            layered = await asyncio.to_thread(layered_related_selection, target["repo"], roots)
+        if layered is not None:
+            # The seeded ``related_plugins`` come from the committed-file lane; a layered view supersedes them.
+            selected_related = {}
+            refs = layered
         else:
             refs = related_plugins_for_repo(target["repo"], anchors=roots)
         for ref in refs:

@@ -94,6 +94,21 @@ def test_empty_legacy_selection_is_authoritative(tmp_path: Path, monkeypatch: py
     assert rp.declared_related_plugins("product", [first, second]) == []
 
 
+@pytest.mark.parametrize(("legacy", "rows"), [
+    ("related: {}\n", _LAYERED_ROWS),
+    ("related: {}\n", [{"name": "product", "plugins": []}]),
+    (_LEGACY, None),
+])
+def test_later_anchors_not_queried_after_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: str, rows: list[dict[str, Any]] | None,
+) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    _write_related(first, legacy)
+    seen = _serve(monkeypatch, {first: rows, second: _LAYERED_ROWS})
+    rp.declared_related_plugins("product", [first, second])
+    assert seen == [first]
+
+
 def _fake_owner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, body: str) -> None:
     script = tmp_path / "fake_owner.py"
     script.write_text(body, encoding="utf-8")
@@ -177,6 +192,49 @@ async def test_container_stages_layered_plugins(tmp_path: Path, monkeypatch: pyt
         {"name": "example", "repo": "product"}, transport, "/selected", controller_cwd=str(root),
     )
     assert observed == [[_SELECTED]]
+
+
+_SEEDED = [{"source": "legacy@synthetic", "enable": True}, {"source": "stale@synthetic", "enable": True}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("plugins", "expected"), [
+    ([], []),
+    ([{"source": "legacy@synthetic", "enable": False}], [[{"source": "legacy@synthetic", "enable": False}]]),
+])
+async def test_container_layered_selection_replaces_seeded_related_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    plugins: list[dict[str, Any]], expected: list[list[dict[str, Any]]],
+) -> None:
+    """Namespace metadata seeds committed-file selections; a layered view replaces them."""
+    from agent_bridge.venue_plugins import venue_plugin_plan
+
+    root = tmp_path / "controller"
+    _write_related(root, _LEGACY)
+    _serve(monkeypatch, {root: [{"name": "product", "plugins": plugins}]})
+    observed = _capture_plan(monkeypatch)
+    await venue_plugin_plan(
+        {"name": "example", "repo": "product", "related_plugins": _SEEDED},
+        controller_cwd=str(root), layered_related=True,
+    )
+    assert observed == expected
+
+
+@pytest.mark.asyncio
+async def test_container_keeps_seeded_related_plugins_without_layered_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.venue_plugins import venue_plugin_plan
+
+    root = tmp_path / "controller"
+    _write_related(root, _LEGACY)
+    _serve(monkeypatch, {})
+    observed = _capture_plan(monkeypatch)
+    await venue_plugin_plan(
+        {"name": "example", "repo": "product", "related_plugins": _SEEDED},
+        controller_cwd=str(root), layered_related=True,
+    )
+    assert observed == [_SEEDED]
 
 
 @pytest.mark.asyncio

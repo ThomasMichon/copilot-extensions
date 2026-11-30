@@ -801,7 +801,8 @@ Worktrees owner's layered `agent-worktrees related list --json --repo <root>`
 view for each searched root, in order. That view applies the owner's precedence
 across plugin-contributed, canonical, harness, machine and knowledge layers.
 The first root whose view has a matching entry decides the selection, and an
-empty selection there is authoritative. A root whose owner is unavailable,
+empty selection there is authoritative. A layered selection replaces the
+committed-file selections recorded in the hosting metadata. A root whose owner is unavailable,
 refuses, times out or omits `plugins` falls back to that root's committed
 `.agent-worktrees/related.yaml`. CodeSpace and SSH plans read the committed
 files directly.

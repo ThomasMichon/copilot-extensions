@@ -313,22 +313,32 @@ def declared_related_plugins(repo: str | None, anchors: list[Path]) -> list[Plug
     matching entry's selection is returned even when empty, and a view with no
     matching entry moves on to the next anchor. An anchor whose owner is
     unavailable or predates the ``plugins`` field uses its committed
-    ``related.yaml``; when no anchor has a layered view this is exactly
+    ``related.yaml``; when no layered view decides the selection this is exactly
     :func:`related_plugins_for_repo`. ``[]`` when nothing matches.
     """
+    selection = layered_related_selection(repo, anchors)
+    return selection if selection is not None else related_plugins_for_repo(repo, anchors=anchors)
+
+
+def layered_related_selection(repo: str | None, anchors: list[Path]) -> list[PluginRef] | None:
+    """The selection a layered view decides for ``repo``; ``None`` leaves it to the committed lane.
+
+    Anchors are read one at a time, and later anchors are not queried once one
+    decides the selection.
+    """
     if not repo:
-        return []
+        return None
     target = repo.strip().lower()
-    views = [(anchor, _supported_view(_read_layered_related(anchor))) for anchor in anchors]
-    if all(rows is None for _anchor, rows in views):
-        return related_plugins_for_repo(repo, anchors=anchors)
-    for anchor, rows in views:
-        if rows is not None:
-            entry = _layered_entry(rows, target)
-            if entry is not None:
-                return _parse_plugin_items(entry["plugins"])
+    layered = False
+    for anchor in anchors:
+        rows = _supported_view(_read_layered_related(anchor))
+        if rows is None:
+            refs = _legacy_anchor_plugins(anchor, {target}, target)
+            if refs is not None:
+                return refs if layered else None
             continue
-        refs = _legacy_anchor_plugins(anchor, {target}, target)
-        if refs is not None:
-            return refs
-    return []
+        layered = True
+        entry = _layered_entry(rows, target)
+        if entry is not None:
+            return _parse_plugin_items(entry["plugins"])
+    return [] if layered else None
