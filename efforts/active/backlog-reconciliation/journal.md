@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-11-29 - Two later replacement-owner messages and eight unchanged finite-acceptance studies retained](journal/2026/11.29-legacy-lifecycles-and-finite-acceptance.md)
+
 - [2026-11-29 - Expanded tracing, changed owner evidence, controlled TTY recurrence and complete-study keeper reuse](journal/2026/11.29-changed-acceptance-and-retained-lifecycles.md)
 
 - [2026-11-29 - One audited recovered-merge completion, three retained inflow failures and complete 571-open observation](journal/2026/11.29-four-inflow-reports-and-recovered-merge.md#actual-recovered-merge-disposition)
