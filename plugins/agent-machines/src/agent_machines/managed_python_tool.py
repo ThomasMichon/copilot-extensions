@@ -14,10 +14,10 @@ reported blocked. The lock file is never deleted and the OS releases it when
 its holder dies; nothing here reads a PID or a timestamp to decide ownership.
 
 The install root belongs to exactly one tool: it carries an ownership record
-(``.agent-machines-tool.json``: manager and id) written under that lease. A root
-that is non-empty without the record, or that records another id, is refused with
-no changes (also for a dry run), so two tools can never flip each other's
-selector or collect each other's generations.
+(``.agent-machines-tool.json``: manager, id and the launcher paths it published)
+written under that lease. A root that is non-empty without the record, or that
+records another id, is refused with no changes (also for a dry run), so two tools
+can never flip each other's selector or collect each other's generations.
 
 Under the lease it re-checks, then builds a wheel from a copy of the source staged
 inside the root (``staging/<generation>/``, reclaimed with the candidate's
@@ -34,7 +34,10 @@ launcher directory is content-addressed: each launcher names its own
 it, so a restored launcher still runs the stdlib launcher it was written for. A
 launcher directory is removed only after a successful switch and only when no
 launcher of this install references it (the one the replaced launchers used is
-kept for starts already in flight). A failed build, install or verification leaves the
+kept for starts already in flight). Every launcher path this install publishes is
+added to the ownership record before it is written, so launchers left in a former
+``bin_dir`` still count; if a recorded launcher cannot be checked, nothing is
+removed. A failed build, install or verification leaves the
 previous selection untouched. If a child's process tree
 cannot be confirmed stopped (a timeout or stop-API error), nothing is switched
 and the unconfirmed candidate (and its staging) is kept: its construction lease
@@ -100,6 +103,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -501,7 +505,8 @@ def _on_path(name: str) -> str | None:
 
     Never the working directory: relative and drive-relative entries are skipped and each
     candidate is a full path (``shutil.which`` with a bare name searches the working directory
-    first on Windows under Python 3.11). The cmd and sh launchers resolve uv by the same rule.
+    first on Windows under Python 3.11). Forward-slash entries (``C:/tools``, ``//server/share``)
+    are absolute on Windows. The cmd and sh launchers resolve uv by the same rule.
     """
     windows = _windows()
     exts = [""]
@@ -811,6 +816,7 @@ def _shim_text(spec: ToolSpec, entry: str) -> str:
             ":am_dir\r\n"
             'set "AM_D=%~1"\r\n'
             "if not defined AM_D exit /b 0\r\n"
+            'set "AM_D=%AM_D:/=\\%"\r\n'  # "C:/x" is as absolute as "C:\x" (as reconcile reads it)
             'if "%AM_D:~1,2%"==":\\" goto am_dir_abs\r\n'
             'if not "%AM_D:~0,2%"=="\\\\" exit /b 0\r\n'
             ":am_dir_abs\r\n"
@@ -901,28 +907,64 @@ def _launcher_ref(text: bytes | str) -> str | None:
     return found.group(1).replace("\\", "/") if found else None
 
 
-def _launcher_refs(spec: ToolSpec) -> set[str]:
-    """Every launcher directory a launcher of this install in the shared directory still runs.
+def _launcher_text(path: Path) -> str | None:
+    """The text at ``path`` if a launcher could be there; ``None`` when nothing of ours can be.
 
-    Any file there carrying this install's marker counts, including one for an entry point no
-    longer declared, so no launcher of ours is left pointing at a removed directory.
+    ``OSError`` when it cannot be checked (it may still be a launcher of ours).
+    """
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            return None
+        return path.read_bytes().decode("utf-8", "replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _launcher_refs(spec: ToolSpec) -> tuple[set[str], set[str], bool]:
+    """``(refs, launchers, complete)`` over every launcher this install published.
+
+    The candidates are this install's recorded launcher paths (in any ``bin_dir`` it has used)
+    and the files in the current ``bin_dir``. ``refs`` are the launcher directories the ones
+    carrying this install's marker still run, including launchers of entry points no longer
+    declared; ``launchers`` are their paths, plus recorded ones that could not be checked.
+    ``complete`` is false when a recorded launcher (or the record itself) could not be checked,
+    so the caller cannot know what it still runs and must collect nothing.
     """
     prefix = f"{OWNER_PREFIX}: id={spec.name} root={spec.root} entry="
     refs: set[str] = set()
+    launchers: set[str] = set()
+    complete = True
     try:
-        candidates = list(spec.bin_dir.iterdir())
-    except OSError:
-        return refs
-    for path in candidates:
-        try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
-                continue
-            text = path.read_bytes().decode("utf-8", "replace")
-        except OSError:
+        recorded = [Path(value) for value in _recorded_launchers(spec)]
+    except (OSError, ValueError):
+        recorded, complete = [], False
+    try:
+        listed = list(spec.bin_dir.iterdir())
+    except OSError:  # every launcher this install writes is recorded before it is published
+        listed = []
+    seen: set[str] = set()
+    for path, is_recorded in [(p, True) for p in recorded] + [(p, False) for p in listed]:
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
             continue
-        if prefix in text and (ref := _launcher_ref(text)):
+        seen.add(key)
+        try:
+            text = _launcher_text(path)
+        except OSError:
+            if is_recorded:
+                complete = False
+                launchers.add(str(path))  # kept on record until it can be checked
+            continue
+        if text is None or prefix not in text:
+            continue  # gone, or replaced by something that is not ours
+        launchers.add(str(path))
+        ref = _launcher_ref(text)
+        if ref is None:
+            complete = False  # ours, but what it runs cannot be read
+        else:
             refs.add(ref)
-    return refs
+    return refs, launchers, complete
 
 
 def _collect_launchers(spec: ToolSpec, keep: set[str]) -> None:
@@ -1115,6 +1157,25 @@ def _claim_owner(spec: ToolSpec) -> None:
     _atomic_write(spec.root / OWNER_FILE, _owner_record(spec))
 
 
+def _recorded_launchers(spec: ToolSpec) -> list[str]:
+    """The launcher paths this install has published, in every ``bin_dir`` it has used.
+
+    ``OSError``/``ValueError`` when the record cannot be read: nothing is known then.
+    """
+    record = json.loads((spec.root / OWNER_FILE).read_bytes().decode("utf-8"))
+    value = record.get("launchers", []) if isinstance(record, dict) else None
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{spec.root / OWNER_FILE} has no valid launcher list")
+    return value
+
+
+def _record_launchers(spec: ToolSpec, launchers: set[str]) -> None:
+    """Replace the launcher list in the ownership record (under the reconcile lease)."""
+    record = json.loads(_owner_record(spec))
+    record["launchers"] = sorted(launchers)
+    _atomic_write(spec.root / OWNER_FILE, json.dumps(record, sort_keys=True).encode("utf-8"))
+
+
 # --------------------------------------------------------------------------- #
 # Plan and apply
 # --------------------------------------------------------------------------- #
@@ -1296,6 +1357,17 @@ def _install_generation(
         else:
             _construct(runtime, spec, uv, dist, version, generation, payload_hash, custody)
         with runtime.retention_lease(spec.root, generation):
+            # Recorded before anything is published, so a launcher left behind in a former bin_dir
+            # (or after a crash) is still known when launcher directories are collected.
+            try:
+                _record_launchers(spec, set(_recorded_launchers(spec)) | {
+                    str(_shim_path(spec, entry)) for entry in spec.entry_points
+                })
+            except (OSError, ValueError) as exc:
+                raise ToolError(
+                    f"cannot record the launchers of {spec.name} in {spec.root / OWNER_FILE}: {exc}. "
+                    "Nothing was published; restore that file's access and rerun agent-machines restore"
+                ) from exc
             fresh = _write_assets(spec)  # beside the launcher directory the current launchers run
             try:
                 published = _write_shims(spec)  # every entry exists before the selector can move
@@ -1308,14 +1380,17 @@ def _install_generation(
                 if fresh is not None:  # nothing references it once the old launchers are back
                     shutil.rmtree(fresh, ignore_errors=True)
                 raise
-            # Kept: whatever a launcher of ours still runs, and what the replaced ones ran (a start
-            # that read the old launcher just before it was replaced may still be on its way there).
-            keep = _launcher_refs(spec) | {
-                ref for _entry, old in published.replaced.values() if (ref := _launcher_ref(old))
-            }
-            keep.add(f"{LAUNCHERS_DIR}/{_launcher_id(spec)}")
+            # Kept: whatever a launcher of ours still runs, in any bin_dir it was published to, and
+            # what the replaced ones ran (a start that read the old launcher just before it was
+            # replaced may still be on its way there). If a recorded launcher cannot be checked,
+            # what it runs is unknown and nothing is collected.
             try:
-                _collect_launchers(spec, keep)
+                refs, launchers, complete = _launcher_refs(spec)
+                keep = refs | {ref for _entry, old in published.replaced.values() if (ref := _launcher_ref(old))}
+                keep.add(f"{LAUNCHERS_DIR}/{_launcher_id(spec)}")
+                _record_launchers(spec, launchers | {str(_shim_path(spec, e)) for e in spec.entry_points})
+                if complete:
+                    _collect_launchers(spec, keep)
             except OSError:
                 pass  # the switch succeeded; an unreferenced directory is collected next time
 

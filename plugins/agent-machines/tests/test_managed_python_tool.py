@@ -831,7 +831,10 @@ def test_a_real_uv_install_works_from_the_installed_layout(tmp_path: Path) -> No
 def test_a_root_owned_by_another_tool_is_refused_with_no_writes(rig: Rig) -> None:
     assert rig.reconcile().action == "install"
     record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
-    assert record == {"schema": 1, "manager": T.MANAGER, "id": "demo-tool"}
+    assert record == {
+        "schema": 1, "manager": T.MANAGER, "id": "demo-tool",
+        "launchers": sorted(str(rig.shim(entry)) for entry in ("demo-a", "demo-b")),
+    }
     before, calls, current = rig.tree(), list(rig.uv.calls), rig.current()
     rig.overrides["id"] = "other-tool"
     for dry_run in (False, True):
@@ -1078,6 +1081,65 @@ def test_launcher_directories_are_collected_only_once_no_launcher_of_ours_runs_t
     done = _run_shim(rig, str(probe))
     assert done.returncode == 0 and Path(done.stdout.strip()).name == "0.3.0", (done.stdout, done.stderr)
     assert rig.reconcile().action == "none"
+
+
+def test_a_launcher_left_in_a_former_bin_dir_keeps_its_launcher_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    _fake_uv_on_path(tmp_path, monkeypatch)
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    assert rig.reconcile().action == "install"
+    old_shim, old_dir = rig.shim(), _launcher_dir(rig)
+    old_shims = [rig.shim(entry) for entry in ("demo-a", "demo-b")]
+    launcher = T.LAUNCHER_PY
+    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 2\n")
+    rig.bin = tmp_path / "bin2"
+    rig.set_version("0.2.0")
+    assert rig.reconcile().action == "update"
+    assert _launcher_dir(rig) != old_dir and old_dir.is_dir()  # the old bin_dir's launchers still run it
+    record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
+    assert str(old_shim) in record["launchers"] and str(rig.shim()) in record["launchers"]
+    done = subprocess.run([str(old_shim), str(probe)], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    assert Path(done.stdout.strip()).name == "0.2.0"  # the old command, actually run
+    # Once no launcher of ours names it, it is collected and dropped from the record.
+    for shim in old_shims:
+        shim.unlink()
+    monkeypatch.setattr(T, "LAUNCHER_PY", launcher + "\n# generation 3\n")
+    rig.set_version("0.3.0")
+    assert rig.reconcile().action == "update"
+    assert not old_dir.exists()
+    record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
+    assert not any(Path(p).parent == tmp_path / "bin" for p in record["launchers"])
+
+
+def test_launcher_directories_are_kept_when_a_recorded_launcher_cannot_be_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    _fake_uv_on_path(tmp_path, monkeypatch)
+    assert rig.reconcile().action == "install"
+    old_shim, old_dir = rig.shim(), _launcher_dir(rig)
+    monkeypatch.setattr(T, "LAUNCHER_PY", T.LAUNCHER_PY + "\n# generation 2\n")
+    rig.bin = tmp_path / "bin2"
+    rig.set_version("0.2.0")
+    assert rig.reconcile().action == "update"
+    real = T._launcher_text
+
+    def unreadable(path: Path) -> str | None:
+        if Path(path).parent == old_shim.parent:
+            raise PermissionError(13, "access denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(T, "_launcher_text", unreadable)
+    monkeypatch.setattr(T, "LAUNCHER_PY", T.LAUNCHER_PY + "\n# generation 3\n")
+    rig.set_version("0.3.0")
+    assert rig.reconcile().action == "update"
+    assert old_dir.is_dir()  # what the unchecked launcher runs is unknown: nothing is collected
+    record = json.loads((rig.root / T.OWNER_FILE).read_text(encoding="utf-8"))
+    assert str(old_shim) in record["launchers"]  # still known for the next reconcile
 
 
 def test_a_launcher_whose_resolved_generation_was_collected_repins_under_the_managed_interpreter(
@@ -1557,6 +1619,30 @@ def test_the_launcher_admits_only_with_the_absolute_uv_its_shim_handed_over(rig:
         done = _launch(rig, "0.1.0", env=env)
         assert done.returncode == T.EXIT_NO_UV, (handed, done.stderr)
         assert "did not hand over" in done.stderr and "agent-machines restore" in done.stderr
+
+
+@pytest.mark.skipif(not WIN, reason="forward-slash drive paths are a Windows PATH form")
+def test_a_forward_slash_path_entry_finds_uv_for_both_reconcile_and_the_cmd_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = Rig(tmp_path, monkeypatch, real_venv=True)
+    assert rig.reconcile().action == "install"
+    probe = tmp_path / "probe.py"
+    probe.write_text(PROBE)
+    lookup = _fake_uv_on_path(tmp_path, monkeypatch)
+    slashed = str(lookup.parent).replace("\\", "/")
+    assert "/" in slashed and "\\" not in slashed
+    monkeypatch.setenv("PATH", os.pathsep.join([slashed, _path_without_uv()]))  # the only uv: C:/.../fake-uv
+    found = ON_PATH("uv")
+    assert found is not None and os.path.normcase(os.path.normpath(found)) == os.path.normcase(
+        str(lookup.parent / "uv.cmd")
+    )
+    monkeypatch.setattr(T, "_on_path", ON_PATH)
+    assert rig.reconcile().action == "none"
+    done = _run_shim(rig, str(probe))
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    lines = _lookups(lookup)  # the forward-slash entry's uv answered both the lookup and the admission
+    assert [line for line in lines if line.startswith("ARGS")] and [line for line in lines if line.startswith("ADMIT")]
 
 
 # The engine runs a real PowerShell venv build, beyond the default item deadline.

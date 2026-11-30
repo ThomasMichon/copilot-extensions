@@ -367,8 +367,8 @@ family, and children run through `installer_engine_process.run_owned`.
   (and reports `blocked` after the timeout). The lock file is never deleted and
   the OS releases it when its holder dies; there is no PID or timestamp
   staleness logic.
-- **One tool per install root.** The root records its owner (manager and `id`)
-  under that lease. A root that is non-empty without the record, or that records
+- **One tool per install root.** The root records its owner (manager and `id`,
+  plus the launcher paths it has published) under that lease. A root that is non-empty without the record, or that records
   another `id`, is reported `blocked` with no changes (also for `--dry-run`), so
   two tools never flip each other's `current-version` or collect each other's
   generations. Give each tool its own `install_root`.
@@ -385,7 +385,10 @@ family, and children run through `installer_engine_process.run_owned`.
   generation; a new one is written beside the old one, never over it, and is removed
   again if the switch fails, so a restored launcher still runs. After a successful
   switch a launcher directory is collected only when no launcher of this install
-  (declared or not) names it and it is not the one the replaced launchers named. A failed build, install or
+  (declared or not) names it and it is not the one the replaced launchers named.
+  Every launcher path is added to the ownership record before it is written, so
+  launchers left in a former `bin_dir` still count; if a recorded launcher cannot be
+  checked, no launcher directory is collected. A failed build, install or
   verification leaves the previous selection untouched and discards the candidate
   together with its stage.
 - **What counts as the same install.** A generation is reused only if the source
@@ -450,7 +453,8 @@ family, and children run through `installer_engine_process.run_owned`.
   variables cleared for that lookup only) and runs the stdlib launcher under it
   (`-I -B`). Both shim forms (`.cmd` and POSIX `sh`) do this, and accept the
   lookup only when `uv` exits 0 and prints exactly one existing absolute file path.
-  `uv` is resolved once from the absolute `PATH` entries only, never the working
+  `uv` is resolved once from the absolute `PATH` entries only (on Windows a drive or
+  UNC entry written with `/` counts too), never the working
   directory (restore resolves it the same way), and the shim hands that exact path to
   the launcher (`AGENT_MACHINES_TOOL_UV`, not passed on to the tool), so the lookup
   and admission use the same `uv`. This helper lookup is separate from admitting
