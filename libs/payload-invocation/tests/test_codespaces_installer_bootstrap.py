@@ -377,7 +377,7 @@ def test_bridge_cached_uv_follows_explicit_root(
 ) -> None:
     root = seed.root.with_name(root_name)
     seed.root.rename(root)
-    cached = root / "tool" / seed.uv.name
+    cached = root / ("tool" if uv_location == "cache" else "path tools") / seed.uv.name
     cached.parent.mkdir()
     seed.uv.rename(cached)
     environment = {key: value for key, value in seed.env.items() if key != "INSTALL_DIR"}
