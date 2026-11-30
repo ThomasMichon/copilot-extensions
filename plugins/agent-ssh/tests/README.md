@@ -118,7 +118,9 @@ tools/run-tests payload-invocation --test-file tests/test_ssh_installer_registry
 ```
 
 Select `powershell` or `pwsh` on native Windows. The path-gated workflow
-requires all 26 controls per native shell without skips. Actual offline UV
+requires all 26 controls per native shell without skips. Registry and
+detached-snapshot controls run in a separate native job packet, retaining the
+existing eight-minute job limit and every readiness control. Actual offline UV
 and prepared CPython 3.11.18 read raw and materialized registries with BOM,
 LF/CRLF, quoted Unicode YAML escapes, legacy repository keys, `srcroot`,
 home expansion and an apostrophe in the library name. Vendored/checkout
