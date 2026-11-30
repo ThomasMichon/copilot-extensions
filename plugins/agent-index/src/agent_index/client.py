@@ -9,6 +9,11 @@ import httpx
 
 from .indexing.change_hints import ChangeHints
 from .indexing.change_hints_contract import require_intake_v1, validate_scope
+from .hosted_query_contract import (
+    VERSION as QUERY_VERSION,
+    require_hosted_query_v1,
+    validate_hosted_query_response,
+)
 
 if TYPE_CHECKING:
     from .indexing.point_hints import PointChangeHints
@@ -50,9 +55,11 @@ class AgentIndexClient:
             if params is not None
             else None
         )
-        if self.read_headers is not None and (
-            method != "GET" or path not in {"/health", "/status", "/search", "/similar", "/clusters"}
-        ):
+        read_request = (
+            method == "GET"
+            and path in {"/health", "/status", "/search", "/similar", "/clusters"}
+        ) or (method == "POST" and path in {"/search", "/similar"})
+        if self.read_headers is not None and not read_request:
             raise RuntimeError("authenticated HTTP read clients cannot perform lifecycle operations")
         with httpx.Client(
             timeout=self.timeout, trust_env=self.read_headers is None, follow_redirects=False,
@@ -150,7 +157,22 @@ class AgentIndexClient:
         source: str | None,
         language: str | None,
         repo: str | None,
+        file_path_glob: str | None = None,
+        labels: list[str] | None = None,
+        camera: list[str] | None = None,
+        voice: list[str] | None = None,
+        model: str | None = None,
+        include_metadata: bool = False,
     ) -> dict[str, Any]:
+        """Use richer selectors only through a compatible selected receiver."""
+        if include_metadata or any(value is not None for value in (
+            file_path_glob, labels, camera, voice, model,
+        )):
+            return self._query_read("/search", {
+                "query": query, "limit": limit, "source": source, "language": language,
+                "repo": repo, "file_path_glob": file_path_glob, "labels": labels,
+                "camera": camera, "voice": voice, "model": model,
+            }, include_metadata=include_metadata)
         return self._request(
             "GET",
             "/search",
@@ -169,12 +191,42 @@ class AgentIndexClient:
         *,
         limit: int,
         source: str | None,
+        min_score: float | None = None,
+        language: str | None = None,
+        file_path_glob: str | None = None,
+        repo: str | None = None,
+        labels: list[str] | None = None,
+        camera: list[str] | None = None,
+        voice: list[str] | None = None,
+        include_metadata: bool = False,
     ) -> dict[str, Any]:
+        """Retain legacy reads unless an explicitly richer request is selected."""
+        if include_metadata or any(value is not None for value in (
+            min_score, language, file_path_glob, repo, labels, camera, voice,
+        )):
+            return self._query_read("/similar", {
+                "chunk_id": chunk_id, "limit": limit, "source": source,
+                "min_score": 0.0 if min_score is None else min_score,
+                "language": language, "file_path_glob": file_path_glob, "repo": repo,
+                "labels": labels, "camera": camera, "voice": voice,
+            }, include_metadata=include_metadata)
         return self._request(
             "GET",
             "/similar",
             params={"id": chunk_id, "limit": limit, "source": source},
         )
+
+    def _query_read(
+        self, path: str, body: dict[str, Any], *, include_metadata: bool,
+    ) -> dict[str, Any]:
+        require_hosted_query_v1(self.health())
+        result = self._request("POST", path, json={
+            "query_contract_version": QUERY_VERSION,
+            "include_metadata": include_metadata,
+            **body,
+        })
+        validate_hosted_query_response(result, include_metadata=include_metadata)
+        return result
 
     def clusters(
         self,

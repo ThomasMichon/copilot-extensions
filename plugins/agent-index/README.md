@@ -111,6 +111,9 @@ stdio adapter requires the explicit `[stdio-mcp]` extra and reports unavailable
 without it on either role, without installing anything. agent-index is a uniform retrieval capability every agent may use, so it
 is deliberately **not** wrapped in a sub-agent or an MCP tool; agents learn how
 to search from the sessionStart scope-binding hook's `additionalContext`.
+Optional Python-client selectors use the
+[versioned hosted query reads](docs/hosted-query-reads.md), preserving ordinary
+GET calls and refusing unsupported peers without dropping required filters.
 - **Engine split**: the light service runtime is torch-free by default; embedding
 runs through a durable engine daemon at `127.0.0.1:8421` unless an operator opts
 into another engine mode.

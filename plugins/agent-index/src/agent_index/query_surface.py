@@ -77,10 +77,10 @@ def format_error(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def hit_to_dict(hit: Any) -> dict[str, Any]:
+def hit_to_dict(hit: Any, *, include_metadata: bool = False) -> dict[str, Any]:
     """Convert a SearchResult-like object or mapping to the public hit shape."""
     chunk_id = _field(hit, "chunk_id", _field(hit, "id", ""))
-    return {
+    result = {
         "id": chunk_id,
         "chunk_id": chunk_id,
         "score": _field(hit, "score", 0.0),
@@ -92,6 +92,12 @@ def hit_to_dict(hit: Any) -> dict[str, Any]:
         "language": _field(hit, "language", ""),
         "content": _field(hit, "content", ""),
     }
+    if include_metadata:
+        metadata = _field(hit, "metadata", None)
+        if not isinstance(metadata, dict):
+            raise TypeError("Search hit metadata must be an object")
+        result["metadata"] = dict(metadata)
+    return result
 
 
 def _field(hit: Any, name: str, default: Any) -> Any:
