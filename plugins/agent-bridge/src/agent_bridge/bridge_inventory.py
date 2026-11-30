@@ -255,7 +255,10 @@ def _project(group: list[dict[str, Any]], *, owner_current: bool) -> dict[str, A
     if anchor and is_live is not True:
         return None
     status = "running" if is_live else "dormant" if is_live is False else "retained"
-    mode_session = current or (session if not registration else {})
+    mode_session = current or next(
+        (item["session"] for item in matching if item["session"].get("status") not in _TERMINAL),
+        session,
+    )
     transport = (
         _text(mode_session.get("target_type"))
         or _text(host.get("boundary"))

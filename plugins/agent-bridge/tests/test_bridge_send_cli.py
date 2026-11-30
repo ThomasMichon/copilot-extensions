@@ -147,6 +147,32 @@ def test_initial_health_failure_uses_real_client_factory_and_json_refusal(
     assert not tmp_db.execute_read("SELECT * FROM pending_prompts")
 
 
+@pytest.mark.parametrize("hosting", ["acp", "mux"])
+def test_retained_managed_metadata_does_not_hide_current_registered_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+    hosting: str,
+) -> None:
+    calls = wire(
+        monkeypatch, api,
+        row_changes={
+            "hosting": hosting,
+            "retained_managed_session_id": "original-managed-owner",
+        },
+    )
+    argv = ["--json", "send", "workspace-a", "work", "--bridge", "--idempotency-key", "original"]
+    cli.main(argv)
+    result = json.loads(capsys.readouterr().out)
+    assert result["accepted"] is True and result["session_id"] == "live-1"
+    assert len(tmp_db.execute_read("SELECT * FROM live_messages")) == 1
+    (message,) = tmp_db.execute_read("SELECT * FROM live_messages")
+    assert message["session_id"] == "live-1" and message["exact_session"] == 1
+    assert len([method for method, _path, _body in calls if method == "POST"]) == 1
+    assert not tmp_db.execute_read("SELECT * FROM pending_prompts")
+
+
 @pytest.mark.parametrize("selection", [[], ["--bridge"]])
 def test_selected_registered_send_persists_exact_input_and_original_receipt(
     monkeypatch: pytest.MonkeyPatch,

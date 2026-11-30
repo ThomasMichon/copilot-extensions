@@ -145,6 +145,10 @@ Listing never reads each conversation's transcript or imports native history.
 An observed workspace supplies its owning project, even when the native
 registration names a member repository. Explicitly conflicting owners remain
 separate. Missing liveness, hosting and transport evidence remains unknown.
+An event-stream registration does not replace the matching managed native's
+hosting metadata. A current matching managed observation takes precedence over
+retained history. Mux existence, bare-process liveness and cached bound-process
+hints do not establish that the selected native changed hosting mode.
 
 On a cold cache, passive workspace reads can retain compatible row identities
 from a stale or incomplete source. This includes exposed project sources and
@@ -895,6 +899,9 @@ This includes the real client's initial health and compatibility preflight.
 
 The selected row must identify a running conversation and a current admission
 owner. Retained managed history and metadata-only rows cannot accept a prompt.
+A live exact registration remains an admission source independently of retained
+managed history or the hosting label. Retained metadata alone does not grant
+control, and its presence does not hide a compatible current inbox.
 This operation never ensures a daemon, hydrates metadata, resumes a dormant
 conversation or creates a replacement. A running inventory observation does not
 authorize submission by itself: the existing owner checks again at admission.
