@@ -37,7 +37,15 @@ execute that archive in the **same interpreter process**:
 <selected-python> <payload>/scripts/command-errors.pyz run <fixed-command> <fixed-source> <module> -- <application-arguments>
 <selected-python> <payload>/scripts/command-errors.pyz run-script <fixed-command> <fixed-source> <script-path> -- <application-arguments>
 <prepared-python> <payload>/scripts/command-errors.pyz recent --limit 20
+<prepared-python> <payload>/scripts/command-errors.pyz traces --limit 20 --attempt-id <known-attempt-id>
 ```
+
+The additive `traces` reader inspects explicitly opted-in producer scopes in the
+same private diagnostic namespace. Command, correlation, attempt and launch
+selectors filter bounded tails; missing history and completion remain unknown.
+Its `trace_schema` field declares the selected reader's support. An older archive
+without that declaration is not a trace reader. This adds no required argument
+to a receiving command and does not automatically trace entry or setup stages.
 
 The canonical source templates declare `# payload-command-evidence: 1` on both
 platforms. A newer preparer uses that source contract, not its own package

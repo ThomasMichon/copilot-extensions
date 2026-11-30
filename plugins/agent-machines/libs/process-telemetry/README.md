@@ -228,6 +228,42 @@ rather than presenting an arbitrary directory prefix as the latest history.
 Unsupported/private-path checks fail closed for the evidence
 write while preserving the original operation.
 
+#### Explicit execution trace scopes
+
+`CommandErrorRecorder.record_trace(event, code, message, *, phase, exit_code=None,
+elapsed_ms=None, links=None, observed_at=None, completeness="producer-shaped")`
+adds `command-trace.v1` records to the **same** private diagnostic namespace.
+`event` is `start`, `stage`, `finish` or `unknown`; `phase` uses the error API's
+entry/parser/application/child/completion boundaries. The producer names its
+actual observed scope in `code` and supplies a safe diagnostic message.
+A finished wrapper scope is not backend acceptance or an observed OS exit.
+Absent terminal evidence remains unknown.
+
+Call this synchronous persistence API from the producer's existing off-callback
+writer, not a hook, UI callback or telemetry callback. It starts no worker or
+helper and does not activate automatic tracing. UTC observation time and an
+optional nonnegative elapsed duration are producer observations. Sequence numbers
+are recorder/process-local and advance across failed appends so a later successful
+record does not conceal that gap. The return value reports persistence, never
+the controlled command's result.
+
+Optional `links` accepts only fixed identifiers named `attempt_id`,
+`resolution_id`, `operation_id`, `launch_id` and `worktree_id`. These reference
+existing authorities; they do not copy private inputs, create attempts or grant
+replay. Nested recorder activation retains the enclosing correlation as
+`parent_id`, and errors emitted by that recorder share its correlation.
+Messages retain the same producer-shaping and redaction requirements as errors.
+
+`recent_traces()` has the same directory, limit, byte and file bounds as
+`recent_errors()`, plus optional `command`, `correlation_id`, `attempt_id` and
+`launch_id` selectors. It filters within those bounds, not through an unbounded
+search. It declares `trace_schema: "command-trace.v1"` and
+`coverage: "explicit-producer-scopes"`; that support declaration is not proof
+that a producer used it or that a historical invocation was fully traced.
+Old error-only records remain visible through `recent_errors()` and are never
+reinterpreted as complete traces. Trace retention is elapsed-age based, not
+dependent on temporary setup logs or a count of later launches.
+
 Invocation packages the same owners as `scripts/command-errors.pyz`; see its
 [entry contract](../payload-invocation/README.md#command-error-entry-support).
 The isolated archive does not shadow the application's installed packages.
