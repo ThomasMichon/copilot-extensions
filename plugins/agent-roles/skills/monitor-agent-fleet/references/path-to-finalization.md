@@ -55,9 +55,23 @@ records itself.
    finalized. Choose parking when the work is not needed soon or is blocked
    for a long time. Parking is not a way to avoid an ordinary blocker.
 
+   Parking is conditional on the native finalization gates. Each open PR
+   reaches an accepted outcome or a named transfer to a live owner; the effort
+   is transferred to a named tracked owner or issue before its claim is
+   released; and every outbound resource obligation (child worktrees, venues,
+   bridge sessions) is settled. Until those gates pass, the target stays in
+   the set with its blocker and next step recorded. The monitor never forces a
+   claim release or finalization past these gates.
+
 An indefinite charter, such as a standing reviewer or a host maintainer, has
 no path to finalization. Record it as `indefinite` and judge it by its own
 service measures.
+
+An **exploratory** target (no goal set yet) stays in the target set and the
+inventory, but gets the light-touch treatment from
+[agent charters](agent-charters.md): no complete or park pressure and no
+rework steer. Record its path as `exploratory` until a goal is established;
+only then does it get a path to finalization.
 
 ## Resuming dormant and crashed agents
 
@@ -80,7 +94,8 @@ whose work is not needed soon is steered to park, not left dormant.
 
 The fleet duty is **not done unless every target reads FINAL or ACTIVE, or
 there are no targets**. `unobserved`, `dormant`, `crashed`, `unknown` and
-`waiting` without a named gate all hold the done state open.
+`waiting` without a named gate all hold the done state open. A live
+exploratory target counts as ACTIVE.
 
 The done state is a fleet condition to reach and hold, not an end condition
 for a recurring assignment. When every target reads ACTIVE, the duty
