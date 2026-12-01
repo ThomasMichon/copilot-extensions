@@ -522,13 +522,23 @@ the non-public approval conversation.
 
 ## Plan
 
+The [three merged Vault candidates and new-report comparison](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md)
+maps complete #14570/#14587/#14628 requirements to actual merged #14590,
+selected current source/regressions and its attributed exact-source native
+outcome. Each conditional COMPLETED judgment still requires reviewed intent
+and its separate standing final unit; no issue effect has occurred.
+New #15152/#15154 and the changed hosted-query/native-profile milestones remain
+useful OPEN work, not retirement credits. The complete paired observation is
+575 OPEN: two arrivals since 573 and no departures. Optional #11819
+clarification remains unposted; all parent gates and source/resource limits remain.
+
 The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md#actual-new-generation-and-safe-no-post-outcome)
 now accounts for all 53 current #11819 automation discussions. A real new
 recurrence during review stopped the older 52-message clarification before
 any POST; its newly qualified whole report gives 40 Manager-first refusals
 and thirteen separate Resume/source-unit/artifact validation refusals.
-The revised exact clarification requires its own reviewed publication and
-fresh unchanged-generation/whole-preservation checks. Keep the record OPEN;
+The revised exact clarification is retained as unposted history rather than
+executed as optional commentary. Keep the record OPEN;
 no common cause, source/native completion, guard waiver or ownership transfer
 is claimed. At the retained 573-identity basis there remain 35 pending and
 476 current-retained studies, with every other category unchanged. This is

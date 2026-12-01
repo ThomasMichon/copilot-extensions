@@ -7,13 +7,24 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [merged Vault comparison and two new originals](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md)
+supports three conditional source/fixture completions through actual #14590,
+without consuming their final units or performing issue effects. The new
+Manager report and CI-scheduling request remain OPEN, as do the explicitly
+unfinished hosted-query, native-profile and broader owner requests.
+The complete 16:37:22 America/Los_Angeles observation is 575 OPEN: two arrivals
+and no departures since 573. Its exact partition is 35 pending,
+473 current-retained, 36 retained-prior, sixteen retained-new, three candidates,
+six spent-open, five excluded and one coordination record.
+All historical frames, source/copy holds and existing custody remain.
+
 The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md#actual-new-generation-and-safe-no-post-outcome)
 now has all 53 current qualified whole automation messages. A real new
 recurrence during review made the fresh-generation guard stop the older
 52-message draft before any POST. Its one newly qualified whole report changes
 the current counts to 40 Manager-first and 13 distinct post-Manager validation
 refusals, not a common initiating cause or repair. The revised exact clarification
-still requires reviewed intent, parent return and fresh whole-preservation guards.
+is retained as unposted history, not executed as optional issue commentary.
 Resume, source-unit preparation/execution, artifact-attestation and existing
 owner boundaries remain; #11819 stays OPEN.
 At the retained actual 573 identities there are 35 pending,
