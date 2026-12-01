@@ -36,7 +36,7 @@ def install(root: Path, evidence: Path) -> None:
         installer = self_install._runtime_installer()
 
         def activate(selected: Path) -> None:
-            outcome = installer._activate_after_bootstrap_update(root, selected)
+            outcome = installer._activate_after_bootstrap_update(root, selected, start_if_missing=True)
             if outcome.get("action") in ("error", "refused") or outcome.get("result", {}).get("ok") is False:
                 raise RuntimeError(f"Manager cutover failed: {outcome}")
 
