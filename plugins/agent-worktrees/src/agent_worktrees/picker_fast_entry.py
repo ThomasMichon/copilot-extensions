@@ -82,7 +82,10 @@ def dispatch(argv: list[str]) -> int | None:
     try:
         if not sys.stdin.isatty():
             return None
-        root = registry_paths.registry_root()
+        from .app_footprint import current
+
+        app = current()
+        root = app.root if app is not None else registry_paths.registry_root()
         result = _request(root, argv[1])
     except (AttributeError, OSError, TypeError, ValueError):
         return None
