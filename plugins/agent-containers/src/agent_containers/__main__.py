@@ -261,6 +261,9 @@ def _main(argv: list[str] | None = None) -> int:
         "(not-found -> exit 3).",
     )
     ns_resolve_p.add_argument("name", help="Container name")
+    ns_resolve_p.add_argument("--driver-exec-only", action="store_true",
+        help="Resolve only driver-exec members, without preparing SSH.",
+    )
     add_plugin_selection_arguments(ns_resolve_p)
     ns_target_p = sub.add_parser(
         "namespace-target-repo",

@@ -10,7 +10,12 @@ from .resolver import ContainerResolver, add_related_plugins
 
 def resolve(args: argparse.Namespace) -> int:
     try:
-        spec = asyncio.run(ContainerResolver().resolve_spec(args.name))
+        resolver = ContainerResolver()
+        request = (
+            resolver.resolve_spec(args.name, driver_exec_only=True)
+            if getattr(args, "driver_exec_only", False) else resolver.resolve_spec(args.name)
+        )
+        spec = asyncio.run(request)
     except KeyError as exc:
         print(str(exc).strip("'"), file=sys.stderr)
         return 3  # Bridge translates not-found back to KeyError.

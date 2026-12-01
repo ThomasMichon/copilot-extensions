@@ -173,6 +173,56 @@ def _provider_command(metadata: dict[str, Any]) -> list[str] | None:
     return prefix
 
 
+async def _refresh_runtime_binding(
+    venue: dict[str, Any], metadata: dict[str, Any], name: Any, expected: Any,
+) -> dict[str, Any] | None:
+    """Re-resolve a stored driver-exec venue that predates ``runtime_proxy``.
+
+    A bare instance ID makes the provider list the whole fleet, which a slow
+    multi-member driver cannot answer in time. Named resolution inspects only
+    this member. A failed, unparseable or unbound answer keeps the existing
+    bare-ID path; a binding for another target, fleet, driver or instance is
+    refused rather than used or bypassed. A timeout propagates.
+    """
+    from .session_host.container_transport import _run_provider
+
+    fleet = venue.get("fleet")
+    if (
+        venue.get("transport") != "driver-exec"
+        or not isinstance(fleet, str) or not fleet
+        or not isinstance(name, str) or not name
+        or venue.get("target_id") != f"container:{name}"
+        or not isinstance(expected, str) or not expected
+        or venue.get("instance_id") != expected
+    ):
+        return None
+    provider = _provider_command(metadata)
+    if provider is None:
+        return None
+    # A missing nonstandard name can require two inventories, each with a
+    # 30-second Docker probe and a 60-second driver deadline, plus overhead.
+    rc, output, _error = await _run_provider(
+        [*provider, "namespace-resolve", name, "--driver-exec-only"], timeout=200,
+    )
+    if rc:
+        return None
+    try:
+        spec = json.loads(output)
+    except ValueError:
+        return None
+    if not isinstance(spec, dict):
+        return None
+    refreshed = spec.get("venue")
+    if not isinstance(refreshed, dict) or "runtime_proxy" not in refreshed:
+        return None
+    if any(refreshed.get(key) != venue.get(key)
+           for key in ("target_id", "fleet", "driver", "instance_id")):
+        raise AgentHostingError(
+            "Container member no longer matches the stored venue; resolve the container again"
+        )
+    return spec
+
+
 async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, Any]:
     from .session_host.container_transport import _run_provider
 
@@ -186,6 +236,12 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
     if not isinstance(identity, str) or not identity:
         raise AgentHostingError("Container hosting check requires an exact receiving instance")
     runtime = ["docker"]
+    refreshed: dict[str, Any] | None = None
+    if venue.get("driver") and "runtime_proxy" not in venue:
+        refreshed = await _refresh_runtime_binding(venue, metadata, name, expected)
+        if refreshed is not None:
+            # Not persisted: the stored venue is unchanged.
+            venue = {**venue, "runtime_proxy": refreshed["venue"]["runtime_proxy"]}
     bound = "runtime_proxy" in venue
     binding = venue.get("runtime_proxy")
     environment: dict[str, str | None] = {}
@@ -280,6 +336,10 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
         metadata.get("workspace_folder") or venue.get("workspace_folder") or target.cwd
     )
     user = target.user
+    if refreshed is not None and (not user or not workspace):
+        # The refresh already resolved this instance; the bound inspect above re-checked it.
+        user = user or refreshed.get("user")
+        workspace = workspace or refreshed.get("workspace_folder")
     if not user or not workspace:
         resolver = bound_provider if bound else _provider_command(metadata)
         if resolver is None or not isinstance(name, str) or not name:

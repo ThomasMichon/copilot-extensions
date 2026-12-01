@@ -411,6 +411,8 @@ def _lane_flags(spec: dict[str, Any]) -> list[str]:
         argv += ["--repo", str(spec["repo"])]
     for label in spec.get("labels", []) or []:
         argv += ["--label", str(label)]
+    for label in spec.get("reject_labels", []) or []:
+        argv += ["--reject-label", str(label)]
     argv += ["--max-concurrent", str(spec.get("max_concurrent", 1))]
     argv += ["--max-attempts", str(spec.get("max_attempts", 3))]
     for k, v in (spec.get("label_max_attempts") or {}).items():
