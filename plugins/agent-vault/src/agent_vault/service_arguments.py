@@ -18,7 +18,7 @@ def parse_service_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--native-default-owner", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--tcp-port", type=int, default=None,
-                        help=f"TCP port (default: {config.DEFAULT_TCP_PORT})")
+                        help="TCP listener override (default: OS-assigned loopback port)")
     parser.add_argument("--ping", action="store_true", help="Check if service is running")
     parser.add_argument("--stop", action="store_true", help="Stop running service")
     parser.add_argument("--ensure-selected", action="store_true", help=argparse.SUPPRESS)
