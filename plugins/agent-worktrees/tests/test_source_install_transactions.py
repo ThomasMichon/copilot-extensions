@@ -185,6 +185,7 @@ def test_python_lifecycle_relays_stderr_before_completion(tmp_path: Path, host: 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . {_ps(SCRIPTS / 'versioned_runtime_native.ps1')}
+. {_ps(SCRIPTS.parents[2] / 'libs/installer-engine/installer-human-output.ps1')}
 $ScriptDir = {_ps(scripts)}
 $PluginDir = $ScriptDir
 $RuntimeInputPlugin = $ScriptDir
@@ -225,7 +226,7 @@ Write-Output 'caller-finished'
         finally:
             release.touch()
             output, _ = process.communicate(timeout=20)
-    assert output.count(b"native-result") == 1
+    assert output.count(b"native-result") == 1, diagnostic.read_text(encoding="utf-8")
     if code == 0:
         assert process.returncode == 0 and b"caller-finished" in output, (
             output + diagnostic.read_bytes()
@@ -315,6 +316,7 @@ def test_python_lifecycle_refusal_detail_survives_frontend_cleanup(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . {_ps(SCRIPTS / 'versioned_runtime_native.ps1')}
+. {_ps(SCRIPTS.parents[2] / 'libs/installer-engine/installer-human-output.ps1')}
 $ScriptDir = {_ps(scripts)}
 $PluginDir = $ScriptDir
 $RuntimeInputPlugin = $ScriptDir

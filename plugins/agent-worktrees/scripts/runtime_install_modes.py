@@ -15,6 +15,7 @@ from typing import Any, cast
 from collections.abc import Callable
 
 import runtime_install as lifecycle
+import runtime_install_governance as governance_types
 if sys.version_info >= (3, 11):
     import tomllib
 else:
@@ -98,7 +99,7 @@ print(json.dumps({"version": 1, "compatible": compatible}))
                 completed = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(lifecycle.engine, "run_owned"))(
                     [str(python), "-I", "-B", "-c", probe, str(slot), str(_MODE_OWNER_ABI)],
                     cwd=Path(root.anchor), env=environment, timeout=child_timeout,
-                    procutil=lifecycle.engine._procutil(admitted), construction_fd=descriptor,
+                    procutil=getattr(lifecycle.engine, "_procutil")(admitted), construction_fd=descriptor,
                     runtime_root=root, runtime_version=version,
                     runtime_path=Path(lifecycle.runtime.__file__),
                 )
@@ -147,7 +148,7 @@ def run(
     """Bootstrap installed control code without selecting a replacement slot."""
     governance = lifecycle.Governance(
         root, payload,
-        **cast(lifecycle.governance_types.SourceDescriptorOptions,
+        **cast(governance_types.SourceDescriptorOptions,
                {"source_descriptor": source_descriptor} if source_descriptor is not None else {}),
     )
     root = governance.root
@@ -270,7 +271,7 @@ def run(
                     completed = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(lifecycle.engine, "run_owned"))(
                         argv, cwd=Path(root.anchor), env=environment,
                         timeout=_CONTEXT_CHILD_TIMEOUT,
-                        procutil=lifecycle.engine._procutil(admitted),
+                        procutil=getattr(lifecycle.engine, "_procutil")(admitted),
                         construction_fd=retained[1],
                         runtime_root=root, runtime_version=retained[2],
                         runtime_path=Path(lifecycle.runtime.__file__),
@@ -350,7 +351,7 @@ def run_owned(
 
     governance = lifecycle.Governance(
         root, payload,
-        **cast(lifecycle.governance_types.SourceDescriptorOptions,
+        **cast(governance_types.SourceDescriptorOptions,
                {"source_descriptor": expected_governance["source_descriptor"]}
                if "source_descriptor" in expected_governance else {}),
     )
