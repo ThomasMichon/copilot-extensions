@@ -189,10 +189,13 @@ full gate for invalid lineage, uncertain coverage or escalation. Compatible
 official retained-head authority may avoid duplicate reviews only when the
 target's actual policy permits it.
 
-Start a round only on a qualifying trigger: a new head, author input, an
-overlapping base change or a relevant check/policy change. **Never republish an
-identical verdict on an unchanged head without new input**; a timer, watch
-renewal, unrelated merge or restart is not new input. Cap rounds without new
+Start a round only on a qualifying trigger: an author push or author input
+(reply, edit, reopen or explicit re-review request). A clean rebase or base
+advance carries the standing verdict forward and never blocks it; CI results
+and other PRs are not review inputs. A charter may opt in to overlapping base
+changes or check/policy changes as triggers. **Never republish an identical
+verdict on an unchanged head without new input**; a timer, watch renewal,
+unrelated merge or restart is not new input. Cap rounds without new
 author input per PR, then report the loop once and stop. A watch timeout is a
 normal no-change result: after the charter's unchanged-window count, back off
 to the backstop cadence instead of renewing at a fixed short cadence. Apply

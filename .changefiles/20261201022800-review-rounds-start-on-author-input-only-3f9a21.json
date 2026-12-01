@@ -1,0 +1,9 @@
+{
+  "comment": "Start review rounds only on author pushes or input by default; clean rebases and base advances carry the verdict.",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}

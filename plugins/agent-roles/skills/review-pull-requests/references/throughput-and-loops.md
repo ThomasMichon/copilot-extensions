@@ -52,11 +52,17 @@ and unknown intervals rather than inventing a latency diagnosis.
 
 ## Start a round only on a qualifying trigger
 
-A new review round requires new input: a new head revision; an author reply,
-edit, reopen or explicit re-review request; base movement that overlaps the
-change; or a relevant change in required checks or review policy. A timer tick,
-watch renewal, another PR's merge, a coordinator pass or a reviewer restart is
-not new input.
+A new review round requires author input: a new head pushed by the author, or
+an author reply, edit, reopen or explicit re-review request. A timer tick,
+watch renewal, another PR's merge, CI results, a coordinator pass or a reviewer
+restart is not new input. Review the PR's content, not its CI status or the
+state of other PRs.
+
+By default, base movement does not start a round. A clean rebase or target
+advance carries the standing verdict to the new head and never blocks or
+withholds a verdict; a genuine conflict returns the PR to its author. A charter
+may opt in to overlapping base movement or relevant changes in required checks
+or review policy as additional triggers; record that choice in the charter.
 
 Without a trigger the standing verdict stands. **Never republish an identical
 verdict on an unchanged head without new input.** Before publishing, compare
@@ -66,11 +72,13 @@ unchanged and post nothing. Any qualifying trigger prompts reassessment of a
 standing change request; clear it only when its blocking findings are resolved
 under repository policy, such as a required check that now passes.
 
-When only the base moves, check for conflicts and whether the base delta
-touches the PR's changed files, their direct dependencies or its required
-checks. Review only an overlapping delta; otherwise retain the verdict where
-the target's actual policy permits retained review authority. Do not re-review
-every open PR after each merge.
+When only the base moves, check for conflicts. Without an opt-in base trigger,
+retain the verdict where the target's actual policy permits retained review
+authority; when policy dismisses it, re-stamp the same verdict on the new head
+without repeating the analysis. With an opt-in base trigger, check whether the
+base delta touches the PR's changed files, their direct dependencies or its
+required checks. Review only an overlapping delta. Do not re-review every
+open PR after each merge.
 
 For adopted [Maintainer mode](maintainer-mode.md), a proven clean rebase can
 retain source assessment without a full rerun. Separately refresh native review
