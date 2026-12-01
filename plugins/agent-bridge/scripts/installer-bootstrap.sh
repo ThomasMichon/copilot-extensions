@@ -45,7 +45,7 @@ _bridge_select_bootstrap() (
         return 1
     fi
     export PATH="${uv%/*}:$PATH"
-    python="$(resolve_uv_bootstrap_python "$support/installer-instance-python-version.txt" "$operation")" || return
+    python="$(resolve_uv_bootstrap_python "$support/installer-instance-python-version.txt" "$operation" "$uv")" || return
     invoke_uv_bootstrap_environment "$python" -I -S -B -c \
         'import sys; sys.exit(sys.version_info < (3, 10))' </dev/null || return
     printf '%s\n%s\n' "$uv" "$python"

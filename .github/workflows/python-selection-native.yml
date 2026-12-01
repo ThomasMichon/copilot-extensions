@@ -3056,12 +3056,12 @@ jobs:
           roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-seed').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
           windows=os.environ['QUALIFIED_SHELL']!='bash';
-          expected=26 if windows else 44;
+          expected=26 if windows else 48;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_installer_seed'];
-          assert len(reports)==(22 if windows else 44)
+          assert len(reports)==(22 if windows else 48)
           and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['plugin'] for r in reports}=={'agent-bridge'};
           modes={'Prepare','Inspect','missing-uv','missing-request','unprepared','cold-uv',
@@ -3080,10 +3080,11 @@ jobs:
           and r['ambient_calls']==r['uv_calls']==0 for r in bound);
           cached=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='bridge_cached_uv_root'];
-          assert len(cached)==(0 if windows else 24);
+          assert len(cached)==(0 if windows else 28);
           assert windows or {(r['materialized'],r['action'],r['root_name'],r['uv_location']) for r in cached}==
           {(m,a,r,u) for m in (False,True) for a in ('stamp','status')
-          for r in ('custom bridge root','custom\nbridge root','custom bridge root\n') for u in ('cache','path')};
+          for r,u in [*((r,u) for r in ('custom bridge root','custom\nbridge root','custom bridge root\n')
+          for u in ('cache','path')),('custom:bridge root','cache')]};
           assert all(r['shell']=='bash' and r['network']=='disabled'
           and r['ambient_calls']==r['acquisitions']==0 for r in cached);
           print(json.dumps({'bridge_installer_seed':reports,'bridge_bound_bootstrap':bound,

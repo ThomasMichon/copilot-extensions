@@ -369,8 +369,12 @@ def test_bridge_source_status_reuses_bootstrap(
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
 @pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
 @pytest.mark.parametrize("action", ("stamp", "status"))
-@pytest.mark.parametrize("root_name", ("custom bridge root", "custom\nbridge root", "custom bridge root\n"))
-@pytest.mark.parametrize("uv_location", ("cache", "path"))
+@pytest.mark.parametrize(("root_name", "uv_location"), (
+    *((root, location) for root in (
+        "custom bridge root", "custom\nbridge root", "custom bridge root\n",
+    ) for location in ("cache", "path")),
+    pytest.param("custom:bridge root", "cache", id="colon-cache"),
+))
 def test_bridge_cached_uv_follows_explicit_root(
     seed: Seed, shell: str, materialized: bool, action: str, root_name: str, uv_location: str,
     record_property: Callable[[str, object], None],
