@@ -28,6 +28,16 @@ class ReadSender(Protocol):
     ) -> Reply: ...
 
 
+def startup_ping(sender: ReadSender, unavailable: type[RuntimeError]) -> Reply:
+    """Qualify startup without dialing an undiscovered native listener."""
+    try:
+        return sender(
+            {"action": "ping"}, 5.0, strict_endpoint=True, require_endpoint=True,
+        )
+    except unavailable:
+        return None
+
+
 _READ_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_read_sender", default=None)
 _MUTATION_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_mutation_sender", default=None)
 _PASSWORD_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_password_sender", default=None)
@@ -265,6 +275,9 @@ def send_command(
     if discovery_error is not None:
         raise discovery_error
     if require_endpoint and discovered is None:
+        result = extensions(False)
+        if result is not None:
+            return result
         raise boundary.unavailable("No selected native vault endpoint is advertised")
     if strict_endpoint and discovered is not None and discovered.transport not in (
         "tcp", "pipe" if boundary.is_windows else "unix",

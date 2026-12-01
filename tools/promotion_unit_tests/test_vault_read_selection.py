@@ -37,6 +37,9 @@ def production_functions(name: str, functions: set[str], namespace: dict[str, An
 
 @pytest.fixture
 def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    class EndpointUnavailable(RuntimeError):
+        pass
+
     state = SimpleNamespace(
         requests=[], discoveries=[], endpoint=19071, ready=True, bound=True,
         versions=[1], read_versions=[1], receipt=True, warm_state="idle", outcome="success", writes=[],
@@ -114,7 +117,7 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         tcp_send=reply, pipe_send=lambda *_a: pytest.fail("unexpected pipe"),
         registry=lambda: SimpleNamespace(try_transports=preferred),
         transport_context=SimpleNamespace, is_windows=True, is_wsl=False,
-        host="127.0.0.1", unavailable=RuntimeError, invalid=ValueError,
+        host="127.0.0.1", unavailable=EndpointUnavailable, invalid=ValueError,
     )
     cli.__dict__["send_command"] = lambda request, timeout=5.0, **options: transport.send_command(
         boundary, request, timeout, **options,
@@ -124,8 +127,12 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             sleep=lambda _delay: setattr(state, "ready", True),
         ),
         start_service=lambda *_a: pytest.fail("unexpected activation"),
+        startup_ping=transport.startup_ping,
+        rendezvous=SimpleNamespace(EndpointUnavailable=EndpointUnavailable),
     )
-    production_functions("cli", {"ensure_service", "_ready_for_work"}, cli.__dict__)
+    production_functions(
+        "cli", {"ensure_service", "_ready_for_work", "_startup_ping"}, cli.__dict__,
+    )
     reads = {
         "__name__": f"{PACKAGE}.credential_reads", "__package__": PACKAGE,
         "config": config, "os": caller.os,

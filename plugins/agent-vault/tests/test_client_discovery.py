@@ -194,9 +194,9 @@ def test_native_start_port_policy_with_unrelated_healthy_legacy_tcp(
     try:
         assert not (run_dir / "endpoint.json").exists()
         assert cli.cmd_start(None) == 0
-        assert len(launches) == int(tagged)
-        assert (selected.received is not None) is tagged
-        assert (unrelated.received is None) is tagged
+        assert launches == [["--tcp-port", "0", "--foreground"]]
+        assert selected.received is not None
+        assert unrelated.received is None
     finally:
         selected.close()
         unrelated.close()
@@ -224,6 +224,34 @@ def test_strict_failed_selection_never_contacts_legacy_tcp(
         assert response is not None and response["value"] == "unrelated authority"
     finally:
         server.close()
+
+
+def test_core_only_startup_keeps_fallback_extension_without_native_dial(
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch, empty_registry: ExtensionRegistry,
+) -> None:
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("core-only readiness must not dial or start a native daemon")
+
+    requests: list[str] = []
+
+    def core(
+        request: dict[str, Any], _timeout: float | None, _context: TransportContext,
+    ) -> dict[str, Any]:
+        requests.append(request["action"])
+        return {"ok": True, "pid": 456, "cli": "locked", "accepting_work": True}
+
+    monkeypatch.setattr(cli, "IS_WSL", False)
+    monkeypatch.setattr(cli, "_runtime_active", lambda: True)
+    monkeypatch.setattr(cli, "_send_tcp", forbidden)
+    monkeypatch.setattr(cli, "_send_socket", forbidden)
+    monkeypatch.setattr(cli, "pipe_send", forbidden)
+    monkeypatch.setattr(launch, "spawn_service", forbidden)
+    empty_registry.register_transport(core, name="core-delegation")
+
+    assert cli.ensure_service()
+    assert cli.cmd_start(None) == 0
+    assert requests == ["ping", "ping"]
+    assert not (run_dir / "endpoint.json").exists()
 
 
 def test_discover_returns_none_without_file(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -162,8 +162,10 @@ class ResolvedVault:
 def daemon_bind_port(context: ResolvedVault) -> int:
     """Keep the listener default separate from explicit client selection."""
     value = os.environ.get(BIND_PORT_ENV)
-    if context.sources.get("port") != "default" or value is None:
-        return context.port
+    if context.sources.get("port") != "default":
+        return 0 if context.port == DEFAULT_TCP_PORT else context.port
+    if value is None:
+        return 0
     if not value.isascii() or not value.isdigit() or not 0 <= int(value) <= 65535:
         raise ValueError("AGENT_VAULT_BIND_PORT must be an integer from 0 to 65535")
     return int(value)

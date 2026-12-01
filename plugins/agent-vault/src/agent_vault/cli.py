@@ -25,6 +25,7 @@ from .cli_status import (
 )
 from .config import IS_WINDOWS as IS_WINDOWS
 from .config import SOCKET_PATH, ResolvedVault
+from .command_transport import startup_ping
 from .credential_reads import cmd_get as cmd_get, legacy_cache_entry
 from .mutation_client import _ensure_unlocked_service as _ensure_unlocked_service, ordinary_mutation
 from .prompt import prompt_password as gui_prompt_password
@@ -286,6 +287,11 @@ def send_command(
 # ---------------------------------------------------------------------------
 
 
+def _startup_ping() -> dict[str, Any] | None:
+    """Do not accept an unrelated legacy TCP listener as this installation."""
+    return startup_ping(send_command, rendezvous.EndpointUnavailable)
+
+
 def _start_service_systemd() -> bool:
     """Start the vault service via systemd user unit if available."""
     unit = os.environ.get(config.SYSTEMD_UNIT_ENV) or "agent-vault.service"  # marketplace-isolation: allow legacy-compatibility
@@ -302,7 +308,7 @@ def _start_service_systemd() -> bool:
         )
         for _ in range(20):
             time.sleep(0.25)
-            resp = send_command({"action": "ping"})
+            resp = _startup_ping()
             if _ready_for_work(resp):
                 return True
         return False
@@ -342,7 +348,7 @@ def start_service(tcp_port: int | None = None) -> bool:
 
     for _ in range(20):
         time.sleep(0.25)
-        resp = send_command({"action": "ping"})
+        resp = _startup_ping()
         if _ready_for_work(resp):
             return True
     return False
@@ -360,13 +366,13 @@ def ensure_service(tcp_port: int | None = None) -> bool:
     fail fast when the host daemon is unreachable, rather than starting a
     shadowing local daemon (#3464).
     """
-    resp = send_command({"action": "ping"})
+    resp = _startup_ping()
     if resp and resp.get("ok"):
         if _ready_for_work(resp):
             return True
         for _ in range(20):
             time.sleep(0.25)
-            if _ready_for_work(send_command({"action": "ping"})):
+            if _ready_for_work(_startup_ping()):
                 return True
         return False
     if IS_WSL:
@@ -638,7 +644,7 @@ def cmd_installer_readiness(args: Any) -> int:
 def cmd_start(args: Any) -> int:
     if not _runtime_active():
         return 2
-    resp = send_command({"action": "ping"})
+    resp = _startup_ping()
     if _ready_for_work(resp):
         assert resp is not None
         status = _vault_status_label(resp["cli"])
@@ -646,7 +652,7 @@ def cmd_start(args: Any) -> int:
         return 0
 
     if ensure_service():
-        resp = send_command({"action": "ping"})
+        resp = _startup_ping()
         if _ready_for_work(resp):
             assert resp is not None
             status = _vault_status_label(resp["cli"])

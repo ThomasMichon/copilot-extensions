@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh bundled Vault listener-default configuration policy.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
