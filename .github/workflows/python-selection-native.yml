@@ -3407,7 +3407,6 @@ jobs:
 
   mixed-python:
     runs-on: windows-latest
-    # Successful runs take 3.4-4.9 minutes; a 5-minute limit cancelled half of all runs.
     timeout-minutes: 8
     env:
       QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -3571,6 +3570,36 @@ jobs:
           and r['selector_calls']==4 and r['phases']==['cold','cold','warm','warm']
           and all(v>0 for v in r['samples_seconds']) and r['network']=='no-downloads'
           and r['tail_qualification']=='insufficient samples' for r in reports)"
+
+  index-readers-windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+      - name: Bind qualification to the actual source
+        shell: pwsh
+        run: |
+          python -c "import os,subprocess; actual=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(); assert actual == os.environ['QUALIFICATION_SHA']; print('source='+actual)"
+      - name: Prepare the managed interpreter in disposable qualification storage
+        shell: pwsh
+        run: |
+          $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'bootstrap-managed-python'
+          uv python install --no-bin --no-registry cpython@3.12.13 cpython@3.11.18
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
       - name: Qualify Index PowerShell Core readers and actual ingress
         shell: pwsh
         env:
