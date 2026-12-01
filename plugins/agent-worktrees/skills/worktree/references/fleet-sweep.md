@@ -221,12 +221,14 @@ tell you the story resolved.
 
 ## Step 4 -- Respect the tool's own refusals
 
-Only after completing Step 3 for a verified completed, dormant session,
-`conclude-session --worktree <full-id> --session <session-id> --state concluded`
-records completion; `deregister-session --worktree-id <full-id> --session-id
-<session-id>` closes its registration and session claim. Neither substitutes for
-the objective evidence. Do not conclude a live owner or an unfinished relay leg
-to clear a cleanup blocker.
+After Step 3, finalize a completed worktree through its normal owner and
+publication/resource gates. Do not conclude dormant sessions as a sweep
+operation. Follow [stop and resume](../../../docs/session-stop-and-resume.md)
+when the request is to stop a process: retain the head and resume that same
+conversation later. Conclusion belongs to finalization or explicit successor
+handoff, not stale-liveness cleanup. For an already-finalized worktree with a
+missed session-end claim release, use the targeted recovery in
+[cleanup-details.md](cleanup-details.md); never use it to bypass unfinished work.
 
 Preview an exact candidate list with subject, PR/base landing evidence,
 objective disposition, outstanding owner, and any unknowns. Obtain the

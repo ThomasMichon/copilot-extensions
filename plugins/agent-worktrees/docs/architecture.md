@@ -1574,6 +1574,12 @@ finished.
 
 ### Current session, conclusion, and succession (the head pointer)
 
+For stopping or recovering Copilot, follow
+[stop and resume](session-stop-and-resume.md). Process exit ends an activation,
+not the conversation or head assignment. Operating policy reserves conclusion
+for worktree finalization or explicit successor handoff; the primitives below
+describe available mechanisms, not permission to conclude dormant sessions.
+
 A worktree is a *series of sessions*, not a single one. Its record carries an
 append-only lifecycle ledger; timestamps describe observations, while monotonic
 integers allocated under the record lock determine ordering:

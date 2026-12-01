@@ -413,8 +413,11 @@ configuration, see `plugins/agent-bridge/docs/machine-config.md`.
 # Send follow-up
 <agent-bridge catalog argv[0]> send <session-id> "Now add the test framework"
 
-# When done
-<agent-bridge catalog argv[0]> end <session-id>
+# Stopping is not concluding: stop the process, keep the conversation resumable
+<agent-bridge catalog argv[0]> stop <session-id>
+
+# Conclude (`end`) only during that worktree's finalization or an explicit
+# successor handoff; `end` deletes the retained Bridge session and events.
 ```
 
 ### Checking What's Running
@@ -513,71 +516,32 @@ turn count, and a visual bar.
 
 The REST API equivalent is `GET /api/v1/sessions/{id}/usage`.
 
-### Context-Aware Handoff (Long-Running Sessions)
+### Process stop, resume and context continuity
 
-When managing a remote agent across many turns, the host agent should
-monitor context usage and **proactively cycle the session** before the
-remote agent exhausts its context window. This is the host's
-responsibility -- the remote agent does not manage its own context
-lifecycle.
+Before stopping or recovering a session, read
+[stop and resume](../../docs/session-stop-and-resume.md).
+"End the session" means stop the Copilot process, not delete the Bridge row or
+conclude its durable conversation. Use graceful CLI/ACP exit first; force-stop
+the exact process only when graceful operations fail and authority covers it.
+Verify process exit separately from client disconnection or Bridge status.
 
-**When to bail: ~70% context usage.** This leaves room for the handoff
-prompt itself (which consumes context) and a safety margin before the
-75%/90% warning thresholds fire.
+Resume the same worktree head, or the last-known current conversation for an
+anchor or arbitrary working directory. Retain the native ID and hosting mode.
+Use [exact workspace resume](../../docs/target-inventory.md#exact-workspace-resume)
+when supported; an unknown outcome is not permission to create a replacement.
+Bridge `end` deletes retained Bridge state and is not the ordinary stop path.
 
-**The handoff cycle:**
+For context pressure, first use the session's supported same-owner context
+continuity. Let the remote owner checkpoint its objective, progress, approvals,
+holds and live obligations. Do not prescribe a fixed percentage at which to
+delete or replace its session.
 
-```bash
-# 1. Check usage (do this every 2-3 turns on long-running sessions)
-<agent-bridge catalog argv[0]> session-usage <session-id>
-
-# 2. If context_pct >= 70, request a handoff from the remote agent
-<agent-bridge catalog argv[0]> send <session-id> \
-  "Your context window is filling up. Generate a continuation prompt
-   for a fresh session to resume this work. Include:
-   - Original objective
-   - Progress so far (with file paths)
-   - Remaining work
-   - Key decisions and their rationale
-   - Gotchas or failed approaches
-   Keep it under 250 words. The new session will have full tool access."
-
-# 3. Capture the response -- that IS the handoff payload
-
-# 4. End the old session (its handoff payload is captured). Ending it also
-#    frees a one-session-per-CodeSpace agent so a fresh one can be created.
-<agent-bridge catalog argv[0]> end <session-id>
-
-# 5. Create a fresh session with the handoff as the first prompt. Use
-#    `create` (not `send`) -- `send` would resume the old session instead
-#    of giving the new context window a clean start.
-<agent-bridge catalog argv[0]> create <agent-name> "Resume: <captured handoff payload>"
-```
-
-**Key points:**
-
-- **No hooks or extensions required.** The host checks usage, makes the
-  decision, sends the handoff request, and manages the session roll.
-  The remote agent just answers a prompt.
-- **The remote agent doesn't need to know** about context limits. It
-  receives a normal prompt asking for a summary and responds normally.
-- **Session roll preserves the worktree.** When starting the new session
-  with the same agent name (and optionally the same `worktree_id` via
-  the API), the new session lands in the same checkout with all prior
-  commits available.
-- **70% is the bail point, not 75%.** The 75% `context_warning` and
-  90% `context_critical` SSE events are safety nets. If those fire,
-  the handoff should already be in progress.
-
-**Threshold reference:**
-
-| Context % | Signal | Host action |
-|-----------|--------|-------------|
-| 0-50% | Normal | Continue sending work |
-| 50-70% | Elevated | Monitor more frequently |
-| 70% | **Bail point** | Request handoff, stop sending new work |
-| 75% | `context_warning` SSE | Handoff should be in progress |
-| 90% | `context_critical` SSE | Emergency -- do not send more prompts |
+Use the `context-handoff` skill for an explicit successor transfer or when
+same-owner continuity is unavailable. Preserve the predecessor and continuation
+until the lifecycle owner records the accepted successor and two-way lineage.
+Do not use `end` plus `create` as a handoff shortcut. A new conversation is a
+last resort, not routine context management; conclusion belongs to explicit
+handoff or worktree finalization.
 
 **Assess progress against the assignment:** identify the remaining acceptance
 criterion, latest meaningful result and next expected evidence. A failed
@@ -696,13 +660,13 @@ now-idle session continues normally:
 <agent-bridge catalog argv[0]> send <sid> "<same idempotent prompt>" --legacy-selector   # first turn ate the stale cancel; this one runs
 ```
 
-Only if it **keeps** cancelling (or the session is genuinely gone) and the
-operator authorizes context loss, discard and recreate:
-
-```bash
-<agent-bridge catalog argv[0]> end <sid>          # a daemon restart can also resurrect an old session as "active" — end that too
-<agent-bridge catalog argv[0]> create <agent> "<same idempotent prompt>"
-```
+If it **keeps** cancelling, preserve the session and diagnose it with
+`agent-bridge-troubleshooting`; stop and resume the same conversation per
+[stop and resume](../../docs/session-stop-and-resume.md). A daemon restart that
+shows an old session as "active" is evidence to diagnose, not a reason to end
+it. Replacement (`end` then `create`) is a last resort only when the retained
+conversation cannot be recovered, or for an explicit successor handoff, under
+separate operator authorization -- never a routine fix.
 
 > **Fixed in 0.4.0-dev206 — the idle-gap variant.** A distinct root cause used to
 > produce this exact symptom *without any stop, reattach, or redeploy*: the first
@@ -844,12 +808,16 @@ remove the spawned worktree. Without cleanup, these accumulate as orphaned
 ### Cleanup Responsibility
 
 The **host agent** (the session that called the payload-local `send` operation) is
-responsible for cleaning up worktrees it caused to be created. During
-the host session's wrap-up:
+responsible for cleaning up worktrees it caused to be created. This cleanup is
+part of **finalizing** those spawned worktrees, not routine session stopping:
+leave a bridge session resumable while its worktree is still live, and stop
+(rather than end) a session whose process merely needs to exit. When a spawned
+worktree is being finalized:
 
-1. **End bridge sessions first.** Run
-   `<agent-bridge catalog argv[0]> sessions` to find any active sessions. End
-   each one with `<agent-bridge catalog argv[0]> end <id>`.
+1. **End that worktree's bridge sessions first.** Run
+   `<agent-bridge catalog argv[0]> sessions` to find its sessions. End
+   each one with `<agent-bridge catalog argv[0]> end <id>` only after its work
+   is upstream or explicitly handed off.
 
 2. **Run worktree cleanup.** After ending bridge sessions, run:
    ```bash
