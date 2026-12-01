@@ -92,18 +92,92 @@ rollback-support transition. The new writer stays disabled during reader
 expansion. This is source sequencing, not proof of installed reader adoption
 or authority for installation, service changes or queue replay.
 
+**Latest source-defect disposition:** the original Core owner's evidence path
+is unblocked by an explicitly scoped manual relay, not by successful Bridge
+delivery. Reconcile and correct the reported source defects: admitted steering
+must reach an idle SDK session; exact message inspection must expose its bounded
+original body rather than only receipt metadata; and a qualified live address
+must resolve its intended native conversation. Distinguish current-source
+defects from older installed-peer gaps before changing code. Preserve the
+original messages, native identities, source owners and resource holds.
+
 - **Kind:** completion
-- **Now:** reconcile the new real ACP native-start failure through its retained
-  creator, and deliver the separate cursor-neutral represented-read correction.
+- **Now:** the original Core owner's diagnosis is unblocked by the coordinator's
+  scoped relay of the original evidence and reply address. That relay is not a
+  native Bridge consumption or acceptance pass. Reconcile the three reported
+  source defects above against current source and deliver the required fixes
+  through normal review, CI and release. The remote host's adoption stays with
+  its retained maintainer, blocked by resident policy evaluation; no update by
+  this author or installer-custody change is authorized.
+  An earlier bounded read confirms its original
+  conversation is idle and still awaiting evidence. The original evidence
+  addendum remains admitted without SDK acceptance or consumption; earlier
+  coordination messages also remain pending. The selected remote CLI is
+  `0.9.503.dev1` and lacks the body-free pending-queue diagnostic. Its common
+  remote inventory is unsupported. The coordinator receives one original-key
+  blocker report for owner-led receiving and adoption reconciliation. No prompt
+  replay, queue preparation, source takeover or runtime repair follows.
+  The current local service has also undergone a native watchdog replacement;
+  its health-probe failure cause and sustained continuity remain unqualified.
+  Current passive metadata reports reader version one and no writer declaration,
+  not fresh proof of writer activation or of its disabled state.
+  The earlier client-correction adoption remains valid at its recorded instant:
+  the retained installer confirms adoption of the released
+  cursor-neutral read correction as selected and serving Bridge `0.9.607-dev2`.
+  The installed streaming CLI matches reviewed development and Main. A real
+  installed CLI read of an existing consumed receipt passes in 6.187 seconds,
+  with empty stderr, no caller override and the same native conversation.
+  This closes the client-correction rollout, not the failed native start,
+  managed response, dedicated CLI, lifecycle, fleet or root acceptance.
+  The original failed-validation journal, allocation, evidence and protected
+  consumers remain preserved. A later coordination return confirms the original
+  Core session is restored live with the same owner. Resume Bridge acceptance
+  in coordination with that owner, who has the native-initialize failure as its
+  next Core slice. The original key and journal remain untouched; no replay,
+  further cleanup, competing writer, takeover or new validation run follows
+  from this restoration. Exact native coordination is admitted to that owner
+  and the retained resource creator. The coordinator relays Core's acceptance,
+  and the creator's original message receipt confirms model-facing consumption.
+  Common-selector coordination separately refuses with incomplete inventory
+  while host-local exact registration confirms both conversations. A selected
+  remote read attributes that unavailable source to `unsupported_operation`;
+  it is not evidence that the restored owner is absent. Later local cache-only
+  version-two and version-three reads join both native identities, but do not
+  qualify the earlier cold-cache refusal. Preserve both consumer boundaries
+  without repairing Core or changing a held remote runtime here.
+  The original component update
+  and status request are settled and must not be repeated.
+  Normal
+  promotion `46676542778` succeeds. Main #15201 merges as `ab62aef26f97`,
+  Bridge `0.9.607-dev2`, pinning reviewed development `e75b3c0e6233`.
+  Both released content paths and the complete 11,525-node, 607-target template
+  match; the 300-second budget and disabled production stop writer remain.
+  Source release alone is not installed adoption or full root acceptance.
+  The separate installed result above closes only this client rollout.
+  Before restoration, no admitted Core owner or accepted successor was
+  established; recovery and custody required the operator's decision.
+  The original-owner return above supersedes that absence, not the resource
+  preservation requirements. Preserve the original
+  failed-validation key, journal and evidence without replay, cleanup, competing
+  writer or assumed takeover. Independent client delivery does not lift that
+  hold. Source #15200 merges as `e75b3c0e6233` after exact-head
+  approval, required CI, whole-file strict checks on both targets and both native
+  jobs. All six authored blobs and both trailers match. All 11,525 admitted units
+  pass in 151.299 seconds under the unchanged 300-second budget. Source merge is
+  not release, installed adoption or full root acceptance.
   The intended normal keyed creation reaches a native-start timeout with its
   original journal still pending and no returned native identity or first turn.
-  Normal conditional cleanup refuses because the managed session is not idle.
+  The added idle-only cleanup condition refuses, but the normal supported
+  non-force end then succeeds under the existing cleanup class. Its managed row
+  is absent; the original pending journal, workspace and unconfirmed native
+  history remain with their creator. This is not physical reclamation or
+  permission to replay the creation.
   Preserve the original allocation, evidence, deadline and creator custody;
   neither an intermediate native registration nor a timeout authorizes replay.
   The read correction removes an unnecessary cursor-owner lookup, not the
   native-start failure. Its focused controls and real source-CLI receipt read
-  pass; broader backend receipt-test discrepancies and exact-source CI remain
-  separately recorded gates. The native Bridge-only
+  pass; broader backend receipt-test discrepancies and actual native-start
+  diagnosis remain separate root gates. The native Bridge-only
   update completes with exit zero. The selected and serving `0.9.607-dev1`
   runtime contains all six reviewed changed modules. Fresh protected-consumer,
   configuration, old-message and unrelated-selection checks pass; earlier
@@ -864,6 +938,61 @@ the disabled stop writer, credentials, required review and CI remain unchanged.
 It does not authorize lifecycle operations on retained conversations, unrelated
 source repair, unknown-message replay or cleanup of another owner's resources.
 
+### Failed native-start custody hold
+
+The owner-absence part of this historical hold is superseded by
+**Original Core-owner restoration** below. Original-resource preservation and
+the prohibition on replay remain current.
+
+A later authenticated coordination return reports that no currently admitted
+Core owner or accepted successor is established. Recovery and custody go to the
+operator; a null head or non-live prior session is not an accepted handoff.
+Preserve the original failed-validation key, journal and evidence **without
+replay, cleanup, competing writer or assumed takeover**. The private owner
+record retains the original intake wording and concrete resource identities.
+
+The earlier successful non-force end is a recorded past outcome, not permission
+for further cleanup or a replacement conversation. Existing source publication
+and component-adoption authority remains bounded by this hold: independent
+client delivery may continue only where the held state stays intact. No Core
+source or runtime repair, ownership transfer or recovery is granted here.
+
+### Original Core-owner restoration
+
+A later authenticated coordination return confirms restoration of the original
+Core head and resumption of the same native conversation under the existing
+catalog-repair direction. This resolves the absent-owner blocker without a new
+owner or takeover. The retained Core owner has the managed ACP native-initialize
+failure as its next slice; this author resumes Bridge acceptance in coordination
+with it. Core source remains with that owner.
+
+The original failed-validation key and journal stay untouched, with no replay.
+The resource creator retains the original workspace, saved evidence and
+remaining disposition. Restoration is not native-start repair, new validation
+admission, cleanup permission or a transfer of those resources. All other
+authority limits, protected consumers and review and CI gates remain unchanged.
+
+### Scoped manual evidence relay and source corrections
+
+A later authenticated disposition reports that the coordinator woke the
+original Core conversation and relayed the original evidence body and reply
+address once. Core's catalog reads of the admitted messages returned only
+receipt metadata. The evidence creator supplied its original body; the
+coordinator's relay used no Bridge resend, cursor reset or restart. Core can now
+read the creator's existing packet read-only and return its diagnosis.
+
+This resolves that evidence route, not the underlying idle-submission, missing
+message-body or qualified-address defects. They remain with this Bridge author
+under the existing source assignment and normal review, test and release gates.
+First reconcile current source and completed fixes; an older installed peer is
+not proof that the same defect remains in current source.
+
+The reported pane action does not authorize this author to repeat it, replay
+messages, read held evidence, change Core source, allocate another native or
+repair a runtime. Remote Bridge adoption stays with its retained maintainer and
+resident-policy gate; installer custody remains untouched. All other authority
+limits and holds remain unchanged.
+
 ## Plan
 
 ### Phase 1 - Review the contract and capture the inception
@@ -890,6 +1019,9 @@ source repair, unknown-message replay or cleanup of another owner's resources.
   as proof that every queued-input stall is resolved.
 - [ ] Repeat the real consumer flow through an authorized validation lane and
   record any installed-adoption boundary separately from source completion.
+- [ ] Reconcile the observed idle steering failure with current receiver source;
+  qualify any required correction without replaying the original messages or
+  treating a manual wake as native delivery evidence.
 
 ### Phase 2 - Prove one truthful bridge inventory
 
@@ -940,6 +1072,11 @@ Installed fleet adoption is not claimed.
 
 ### Phase 3 - Align selectors and separate potential targets
 
+- [ ] Qualify bounded original-message body inspection for an exact message ID,
+  preserving native identity, receipt history, existing observation semantics,
+  explicit prior-provider limitations and the shared output bounds.
+- [ ] Reconcile the failed qualified live-address return with current resolution;
+  preserve explicit source failures, conflicting scope and exact native binding.
 - [ ] Align legacy live handles, automatic peer return and scoped session
   observation with the canonical owner identity when registration omits scope;
   preserve explicit conflicts, native identity and independent liveness, without
@@ -1150,6 +1287,9 @@ Installed fleet adoption is not claimed.
 
 ## Validation Plan
 
+- [ ] Exact admitted-message inspection returns the original bounded body and
+  truthful receipt state without submission, acknowledgement, cursor movement,
+  alias following or a native lifecycle effect.
 - [x] Realistic source/process fixtures show no active phantom after a Copilot
   process changes native sessions while its extension survives. Stopped, failed,
   replaced and exited conversations retain truthful non-active or unknown evidence.
