@@ -733,7 +733,16 @@ def _exec_worktree_manager(
     Picker invocation; only processes that never opted out of this job stay
     tied to it.
     """
-    argv = [mgr] if isinstance(mgr, str) else list(mgr)
+    prefix = [mgr] if isinstance(mgr, str) else list(mgr)
+    if project and subcommand in (["update"], ["update", "--no-project-controller"]):
+        from .manager_recovery import prepare_project_manager_release
+
+        try:
+            prepare_project_manager_release(tuple(prefix), project)
+        except (OSError, RuntimeError, ValueError) as error:
+            output.err(str(error))
+            return 1
+    argv = list(prefix)
     if subcommand:
         argv += list(subcommand)
     if project:
@@ -750,7 +759,6 @@ def _exec_worktree_manager(
         from .terminal_launch import select_receiver
         from agent_procutil import spawn_sync_in_kill_on_close_job
 
-        prefix = [mgr] if isinstance(mgr, str) else list(mgr)
         selected, env = select_receiver(prefix, env, timeout=10 if subcommand else None)
         argv = [*selected, *argv[len(prefix):]]
         proc, job_handle = spawn_sync_in_kill_on_close_job(argv, env=env)
