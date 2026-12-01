@@ -127,6 +127,35 @@ def test_producer_without_canonical_process_observation_refuses_before_creating_
     assert not root.exists()
 
 
+def test_queue_without_foundation_selector_is_reported_and_left_intact(area, tools):
+    for name in ("ps", "sleep"):
+        source = shutil.which(name)
+        assert source, f"required Linux native prerequisite unavailable: {name}"
+        (tools / name).symlink_to(source)
+    plugin = Path(__file__).resolve().parents[1]
+    library = plugin.parent
+    digest = subprocess.run(
+        [str(tools / "bash"), "-c",
+         'source "$1/single-instance-lease/src/single_instance_lease/operation.sh"; '
+         'source "$1/update-driver/src/update_driver/foundation.sh"; native_foundation_source_digest "$2"',
+         "digest", str(library), str(plugin)],
+        env=dict(os.environ, PATH=str(tools)), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=60, check=True,
+    ).stdout.strip()
+    root = area / "state"
+    root.mkdir(mode=0o700)
+    queue = root / "queue.sqlite3"
+    queue.write_bytes(b"existing canonical queue evidence")
+    result = subprocess.run(
+        [str(tools / "bash"), str(plugin / "scripts" / "foundation-produce.sh"), str(root), digest],
+        env=dict(os.environ, PATH=str(tools)), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode != 0 and "no foundation selector" in result.stderr, result.stderr
+    assert queue.read_bytes() == b"existing canonical queue evidence"
+    assert not (root / "foundation").exists()
+
+
 @pytest.mark.parametrize("name", [
     "queue.sqlite3", "queue.sqlite3-wal", "queue.sqlite3-shm", "queue.sqlite3-journal",
 ])
