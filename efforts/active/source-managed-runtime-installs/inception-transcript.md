@@ -541,6 +541,12 @@ tool installation. Preserve the service's separate lifecycle and state.
 
 ### App portfolio and recovery order
 
+Footprint selection amendment:
+
+> Note that we should permit a single config file placed into ~/.copilot-extensions/___ which will contain the config resolved by all tools and services, which will inform it which install footprint we are using; if it's not present we assume the old footprint
+>
+> For now, the new bootstrap should check for that file, and abort if the config doesn't permit the new footprint. We'll add a flag to the new bootstrap to force and update to the config file to accept the new footprint.
+
 > For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
 >
 > For tools which simply operate on live state, these will be the easiest to validate, since they don't maintain a cache which requires cutover. For tools which simply call into long-running services, these should also be easy to validate, so long as they know to look in the right place for port-discovery and have support for re-checking if they get a 403/404/50x from their call. Tools we need to watch out for are any which directly read or write "runtime state" to maintain a cache independent of live data.

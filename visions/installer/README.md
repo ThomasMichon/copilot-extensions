@@ -513,6 +513,13 @@ mandatory Manager or group transaction.
 
 ### owner-scoped-independent-recovery
 
+All tools and services resolve one user-level choice of installation
+footprint; absent configuration preserves legacy behavior. The new
+bootstrap requires an explicit choice of the new footprint. Its opt-in
+option persists that choice, rather than passing transient overrides to
+apps or impersonating a marketplace. A chosen footprint determines where
+to operate, not which optional services to enable.
+
 The same trusted self-install entry remains reachable when an old launcher,
 environment or redirect is broken. Read-only doctor, inventory and native
 transaction evidence precede a disruptive recovery. Positively owned incomplete
