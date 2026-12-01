@@ -918,6 +918,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
             spawn_fn=spawn_fn,
             repo=repo,
             labels=args.label or None,
+            reject_labels=getattr(args, "reject_label", None),
             max_concurrent=args.max_concurrent,
             max_attempts=args.max_attempts,
             label_max_attempts=_parse_label_max_attempts(

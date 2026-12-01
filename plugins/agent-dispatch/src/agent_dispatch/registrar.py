@@ -299,6 +299,8 @@ class ProfileDeclaration:
             args += ["--repo", self.repos]
         for label in self.labels:
             args += ["--label", label]
+        for label in sorted(self.filters.reject.get("task-type", ())):
+            args += ["--reject-label", label]
         args += ["--max-concurrent", str(self.concurrency)]
         args += ["--max-attempts", str(self.max_attempts)]
         for label, n in self.label_max_attempts.items():

@@ -53,6 +53,8 @@ def declaration_to_spec(decl: ProfileDeclaration) -> dict[str, Any]:
         spec["all_repos"] = True
     else:
         spec["repo"] = decl.repos
+    if rejected := decl.filters.reject.get("task-type"):
+        spec["reject_labels"] = sorted(rejected)
     if decl.label_max_attempts:
         spec["label_max_attempts"] = dict(decl.label_max_attempts)
     # Fleet dispatch (pool/origin/headless) is mutually exclusive with the
