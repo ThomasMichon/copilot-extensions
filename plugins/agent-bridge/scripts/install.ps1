@@ -1326,6 +1326,9 @@ function Resolve-VendoredLib {
     if (Test-Path (Join-Path $candidate 'pyproject.toml')) {
         return (Resolve-Path $candidate).Path
     }
+    if (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue) {
+        throw "Source-qualified payload is missing its materialized library: $LibName"
+    }
 
     # 2. Relative path (git checkout layout)
     $candidate = Join-Path $PluginDir "..\..\libs\$LibName"
@@ -1333,31 +1336,50 @@ function Resolve-VendoredLib {
         return (Resolve-Path $candidate).Path
     }
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
     $gitRepos = Join-Path $env:USERPROFILE '.git-repos'
     if (Test-Path $gitRepos) {
+        $registryCallerPath = $env:PATH
         try {
-            $result = & python3 -c @"
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+            $readerDir = $PSScriptRoot
+            if (-not [IO.File]::Exists((Join-Path $readerDir 'resolve_effective_config.py'))) {
+                $readerDir = Join-Path $PSScriptRoot '../../agent-index/scripts'
+            }
+            foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+                if (-not [IO.File]::Exists((Join-Path $readerDir $name))) {
+                    throw 'Optional registry reader support is unavailable.'
+                }
+            }
+            $python = Get-BootstrapPython
+            if (-not $python) { throw 'Prepared registry interpreter is unavailable.' }
+            . (Join-Path (Get-BridgeInstallerSupport) 'bootstrap-uv.ps1')
+            $probe = @'
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
 repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
 if repo:
     p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$LibName')
+    lib = os.path.join(p, 'libs', sys.argv[3])
     if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-"@ 2>$null
+'@
+            $nativeError = ''
+            $result = Invoke-Hidden -FilePath $python -ArgList @(
+                '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $readerDir, $gitRepos, $LibName
+            ) -Environment (Get-UvBootstrapEnvironment) -InputText '' -ErrorOutput ([ref]$nativeError) `
+                -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000 `
+                -CaptureEncoding ([Text.UTF8Encoding]::new($false))
             if ($LASTEXITCODE -eq 0 -and $result) {
                 return $result.Trim()
             }
-        } catch { }
+        } catch { } finally { $env:PATH = $registryCallerPath }
     }
 
     # 4. Common checkout path (repo exists but registry absent/stale)
@@ -2696,6 +2718,15 @@ function Materialize-SnapshotInstallerEngine {
         else { Join-Path $PSScriptRoot '../../../libs/agent-procutil/src/agent_procutil' }
     foreach ($name in @('native_owned.sh', 'native_capture.sh')) {
         $source = Join-Path $nativeSupport $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $readerSupport = if ($support -eq $PSScriptRoot) { $support }
+        else { Join-Path $PSScriptRoot '../../agent-index/scripts' }
+    foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+        $source = Join-Path $readerSupport $name
         $destination = Join-Path $scriptsDir $name
         if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force

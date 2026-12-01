@@ -48,10 +48,32 @@ is `/` or ends in redundant separators.
 
 Native skips are not passes. These are isolated source fixtures, not a
 production install, service/startup migration, network acquisition or installed
-adoption. Remaining constructor/feed, removal and registry producers retain
+adoption. Remaining constructor/feed and removal producers retain
 their separate work and owners.
 
 When PowerShell Core is already available on POSIX,
 `test_bridge_bootstrap_pwsh_posix.py` reuses six inspection/source/snapshot
 fixtures to catch parser and fixture-handoff errors locally. It does not
 emulate Windows or replace either native Windows packet.
+
+## Registry discovery
+
+`payload-invocation`'s `tests/test_ssh_installer_registry.py` covers both SSH
+and Bridge standalone dependency discovery. Select `agent-bridge and bash`,
+`agent-bridge and powershell` or `agent-bridge and pwsh` through the same
+contained test runner, optionally partitioning `raw` and `materialized`.
+
+Each product has 28 raw/materialized controls per native shell: configured
+path, source root and home expansion, Unicode/BOM/quoted YAML, malformed or
+missing inputs, missing prepared support, vendored/checkout precedence and
+source-qualified missing-vendor refusal. The real prepared interpreter runs
+without site packages or ambient Python; registry, runtime, caller environment
+and parent descriptors remain unchanged. Bridge additionally requires one
+managed lookup when registry selection runs.
+
+The optional native matrix requires every case and report without skips on
+Ubuntu/macOS Bash and both Windows shells under the existing eight-minute
+limits. Bridge's detached snapshot control also executes registry discovery
+after its original source tree becomes unavailable, proving bundled parser and
+capture closure rather than only checking copied filenames. These fixture-owned
+controls do not install or operate a production service.
