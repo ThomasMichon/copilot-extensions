@@ -1,11 +1,9 @@
 # Testing copilot-extensions
 
-Tests: [Containers](plugins/agent-containers/tests/README.md),
+Tests: [Bridge](plugins/agent-bridge/tests/README.md),
+[Containers](plugins/agent-containers/tests/README.md),
 [SSH](plugins/agent-ssh/tests/README.md), [Logger](plugins/agent-logger/tests/README.md),
 [Machines](plugins/agent-machines/tests/README.md).
-
-For standalone prepared registry discovery and detached snapshot coverage, see
-[Bridge helper qualification](plugins/agent-bridge/tests/README.md#registry-discovery).
 
 Bridge's `tests/test_installer_watchdog.py` exercises the shared PowerShell
 self-stage block in fresh synthetic homes under both Windows shell hosts.
