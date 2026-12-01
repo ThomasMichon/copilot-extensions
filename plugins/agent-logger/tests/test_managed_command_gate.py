@@ -239,14 +239,14 @@ def test_ready_command_admits_exact_prepared_application(
             item for item in records
             if item["source"] == "agent-logger-runtime" and item["code"] == "application-system-exit"
         ]
-        started = [
+        entered = [
             item for item in records
             if item["source"] == "agent-logger-runtime" and item["code"] == "application-start"
         ]
         assert all(item["exit_code"] == 37 for item in returned), reader.stdout
         # Shutdown delivery is bounded; dropped evidence must be reported, never silent.
         if incomplete:
-            assert len(started) == 2 and len(returned) <= 2, reader.stdout
+            assert len(entered) == 2 and len(returned) <= 2, reader.stdout
         else:
             assert len(returned) == 2, reader.stdout
         assert "foreground input" not in json.dumps(records)
