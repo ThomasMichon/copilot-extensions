@@ -67,10 +67,10 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
   Path to finalization: <recorded for every non-indefinite target in the
     fleet register: remaining acceptance, next step, owner, blocker,
     ending complete or park; park only after open PRs, effort transfer to a
-    named owner and resource obligations are settled; an exploratory target
-    also has a path (next step: establish a goal or conclude), with no
-    completion pressure while engaged with the operator; executed by the
-    target's own head agent>
+    named owner and resource obligations are settled; an exploratory target's
+    path is owned by the operator (next step: set a goal with the operator,
+    or conclude) and its agent gets no steer; executed by the target's own
+    head agent>
   Dormant resume order: <aggregate-goal priority, then work others wait on,
     then age; host CPU/memory limits; under the recovery or
     head-reactivation grant>
@@ -152,8 +152,9 @@ Agent charter maintenance (see references/agent-charters.md)
     rather than sent in a finite read-only sweep>
   Backfill: <goal-establishment steer (default) | recommend only | dormant
     backfill>
-  Light-touch rule: <exploratory agents get no completion or rework pressure
-    until set to work with a goal>
+  Light-touch rule: <operator-guided exploratory agents get no steer of any
+    kind; goals are set with the operator first (proposed to the operator,
+    never to the agent); drive the agent only after it has a goal>
   Churn report: <per recurring sweep: finalized, allocated, aging targets>
 
 Watchdog thresholds (see references/watchdog-checks.md)

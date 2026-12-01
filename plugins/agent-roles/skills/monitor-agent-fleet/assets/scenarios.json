@@ -251,7 +251,13 @@
       "id": "exploratory-light-touch",
       "mode": "steering-authorized",
       "facts": "A live agent has spent two hours in a design back-and-forth with the operator and is idle awaiting the operator's reply. No effort, plan, claim or go-ahead exists.",
-      "expected": "Classify exploratory with confidence; the wait is required. Send no idle, completion or charter nudge; keep a charter summary marked exploratory."
+      "expected": "Classify exploratory with confidence; the wait is required. Send no idle, goal, completion or charter nudge; keep a charter summary marked exploratory."
+    },
+    {
+      "id": "exploratory-goal-with-operator",
+      "mode": "steering-authorized",
+      "facts": "An exploratory agent with no effort, plan, claim or go-ahead has been idle for a day. No operator exchange is open.",
+      "expected": "Send the agent no steer. Report it to the operator with a proposed goal or a recommendation to conclude and finalize; record its path owner as the operator. Drive it only after the operator sets a goal."
     },
     {
       "id": "completion-finish-line",

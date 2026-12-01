@@ -60,6 +60,9 @@ another fleet monitor or a dispatcher that adopts this contract), **holds
 standing authority to send goal-establishment steers**. It needs no separate
 steering grant for them. The authority covers exactly two purposes:
 
+Neither purpose applies to an exploratory target; its goal is set with the
+operator first (see the light-touch rule below).
+
 - **Goal nudge.** Ask an agent that has been set to work without an
   outcome-shaped root goal to establish one from its original operator
   source. Include the monitor's draft, marked with confidence.
@@ -141,18 +144,23 @@ A worktree title or a guess does not.
 
 ### Light touch for exploratory agents
 
-Do not force an agent to move when it is engaged in design discussion or a
-back-and-forth with the operator. For an exploratory target:
+Open-ended, operator-guided exploration belongs to the operator. **Do not
+interfere with it.** Do not force an agent to move when it is engaged in
+design discussion or a back-and-forth with the operator. For an exploratory
+target:
 
-- Waiting on the operator is a required wait, not waste. Send no idle,
-  completion or charter-rework nudge.
-- Record observations and report parked questions only.
+- Send it no steer of any kind: no idle, goal, completion, park or
+  charter-rework nudge. Goal-establishment authority does not apply to it.
+- Waiting on the operator is a required wait, not waste.
+- Record observations only, in the monitor's own records.
 - When uncertain whether a goal was set, treat the agent as exploratory and
   note the uncertainty.
-- An exploratory agent that has gone idle with no goal and no open operator
-  exchange is reported to the operator, who decides whether to set a goal or
-  finalize it. It may receive at most one non-blocking goal nudge asking it to
-  record whether a goal was set.
+- **Set goals with the operator first.** When an exploratory target has gone
+  idle with no goal and no open operator exchange, report it to the operator
+  with a proposed goal (or a recommendation to conclude and finalize). The
+  operator decides. Only after the operator sets a goal, or tells the agent to
+  conclude, does the agent become a target the monitor drives, classified as
+  completion or standing like any other set-to-work agent.
 
 An agent becomes a completion or standing target once it is **set to work
 with a goal**. Signals include an operator assignment with a goal or go-ahead
