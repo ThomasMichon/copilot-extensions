@@ -1,0 +1,9 @@
+{
+  "comment": "Restore verified CodeSpace account credentials in rebuilt session-host forwards and relay probes without persisting tokens.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

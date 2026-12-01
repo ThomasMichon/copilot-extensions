@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -136,6 +138,47 @@ async def test_first_connection_resolves_account_without_prior_availability_read
     bound_source = manager.ensure_connected.await_args.args[1]
     assert bound_source.gh_env["GH_TOKEN"] == "owner-token"
     assert len(run_gh.call_args_list) == 4
+
+
+async def test_rehydrated_endpoint_credentials_reach_a_real_child(run_gh, monkeypatch):
+    from ssh_manager import SSHConfig
+    from ssh_manager.proxy import ssh_process_env
+
+    from agent_bridge.session_host.endpoints import (
+        endpoint_from_ssh_config,
+        resolve_ssh_config_from_endpoint,
+    )
+
+    run_gh.side_effect = [
+        _denied(),
+        _result(stdout="Logged in to github.com account owning-account\n"),
+        _result(stdout="owner-token"),
+        _result({"name": NAME, "state": "Available"}),
+    ]
+    endpoint = endpoint_from_ssh_config(
+        SSHConfig(host_alias="example.test"), 51000, 49555,
+        kind="codespace", extra={"codespace": NAME},
+    )
+    config = await resolve_ssh_config_from_endpoint(json.loads(json.dumps(endpoint)))
+    monkeypatch.setenv("GH_TOKEN", "changed-ambient-token")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import os; assert os.environ['GH_TOKEN'] == 'owner-token'; "
+        "assert 'GITHUB_TOKEN' not in os.environ; print('verified')",
+        env=ssh_process_env(config),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+    assert proc.returncode == 0, stderr.decode()
+    assert stdout.strip() == b"verified"
+    assert "owner-token" not in json.dumps(endpoint)
 
 
 @pytest.mark.parametrize("accessible", [True, False])

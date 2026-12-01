@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import replace
 from typing import Any
 
 from credential_relay.readiness import build_relay_ping_probe_command
@@ -154,13 +155,27 @@ def ssh_config_from_endpoint(endpoint: dict[str, Any]) -> SSHConfig:
     )
 
 
-def forward_from_endpoint(endpoint: dict[str, Any]) -> LocalForward:
+async def resolve_ssh_config_from_endpoint(endpoint: dict[str, Any]) -> SSHConfig:
+    """Rehydrate CodeSpace credentials without adding secrets to the descriptor."""
+    config = ssh_config_from_endpoint(endpoint)
+    name = endpoint.get("codespace")
+    if endpoint.get("kind") == "codespace" and isinstance(name, str) and name:
+        from .codespace_transport import CodeSpaceTransport
+
+        transport = CodeSpaceTransport(name, str(endpoint.get("repo") or ""))
+        config = replace(config, process_env=await transport.resolve_auth_env())
+    return config
+
+
+def forward_from_endpoint(
+    endpoint: dict[str, Any], *, config: SSHConfig | None = None,
+) -> LocalForward:
     """Build a :class:`LocalForward` (not yet established) from a descriptor.
 
     Pins the previously-advertised ``local_port`` so a cached ``HostRecord.port``
     still resolves after the forward is re-established on reattach.
     """
-    config = ssh_config_from_endpoint(endpoint)
+    config = config if config is not None else ssh_config_from_endpoint(endpoint)
     return LocalForward(
         config,
         int(endpoint["remote_port"]),
@@ -225,6 +240,8 @@ def relay_forwards_from_ssh_config(
 
 def codespace_reconnect_gate(
     endpoint: dict[str, Any],
+    *,
+    config: SSHConfig | None = None,
 ) -> Callable[[], Awaitable[bool]] | None:
     """Return a no-wake relay reconnect gate for a CodeSpace ``endpoint``.
 
@@ -237,30 +254,41 @@ def codespace_reconnect_gate(
         return None
     from .codespace_transport import CodeSpaceTransport
 
-    transport = CodeSpaceTransport(name, str(endpoint.get("repo") or ""))
+    from ssh_manager import CodespaceConfigSource
+
+    transport = CodeSpaceTransport(
+        name,
+        str(endpoint.get("repo") or ""),
+        source=CodespaceConfigSource(
+            name, gh_env=config.process_env if config is not None else None,
+        ),
+    )
     return transport.reconnect_allowed
 
 
 def relay_forwards_from_endpoint(
     endpoint: dict[str, Any],
     *,
+    config: SSHConfig | None = None,
     serving_probe_for_port: Callable[[int], Callable[[], Awaitable[bool]] | None]
     | None = None,
     host_port_resolver: Callable[[], int] | None = None,
 ) -> list[SupervisedRelayForward]:
     """Build credential-relay supervisors from an endpoint descriptor."""
+    config = config if config is not None else ssh_config_from_endpoint(endpoint)
     return relay_forwards_from_ssh_config(
-        ssh_config_from_endpoint(endpoint),
+        config,
         list(endpoint.get("reverse_forwards") or []),
         serving_probe_for_port=serving_probe_for_port,
         host_port_resolver=host_port_resolver,
-        reconnect_gate=codespace_reconnect_gate(endpoint),
+        reconnect_gate=codespace_reconnect_gate(endpoint, config=config),
     )
 
 
 def endpoint_serving_probe_factory(
     endpoint: dict[str, Any],
     *,
+    config: SSHConfig | None = None,
     fail_open: bool = True,
     timeout: float = 60.0,
 ) -> Callable[[int], Callable[[], Awaitable[bool]]]:
@@ -284,7 +312,7 @@ def endpoint_serving_probe_factory(
     before returning; cancellation is never a healthy hint. Mirrors
     ``spawner._serving_probe_for_port`` for the restart path.
     """
-    config = ssh_config_from_endpoint(endpoint)
+    config = config if config is not None else ssh_config_from_endpoint(endpoint)
 
     def _for_port(relay_port: int) -> Callable[[], Awaitable[bool]]:
         probe = build_relay_ping_probe_command(relay_port)

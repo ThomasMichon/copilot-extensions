@@ -798,6 +798,13 @@ not the transport Bridge uses internally or a replacement for durable TCP ACKs.
   under the other authenticated GitHub accounts. All lookup commands share a
   30-second budget. Unavailable or unverifiable venues remain untouched; a later
   Available result permits recovery. Healthy attached sessions need no check.
+- **Rebuilt CodeSpace connections retain verified account access.** A persisted
+  endpoint contains no token or subprocess environment. Before rebuilding its
+  SSH forward, Bridge resolves access to that exact CodeSpace through the same
+  account-aware availability lookup. The resulting in-memory environment is
+  shared by the frontend forward, relay supervisors, relay probes and reconnect
+  gates. Remote cleanup resolves access in the same way. An unverifiable account
+  blocks reconstruction without changing the active GitHub CLI account.
 - **Background reconnect is bounded.** Heartbeat-driven reconnect retries back
   off exponentially up to five minutes. An idle, unwatched session that keeps
   failing background recovery is parked dormant instead of hammering an
