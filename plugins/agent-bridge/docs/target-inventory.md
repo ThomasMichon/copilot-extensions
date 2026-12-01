@@ -648,7 +648,18 @@ Owned exact reads select the additive `native_only=true` option on the existing
 result API. Completed text is available only when its original retained turn
 record identifies the selected native conversation. Missing or different origin
 returns `unsupported_for_target`, not an answer relabelled from an earlier native
-conversation. Managed event history, active-work, pending-input and attention
+conversation. Ordinary managed turns, including drained queued turns, record
+completed-result origin separately from native transport enrollment. The producer
+retains the admitted ACP client and native identity, checks them before and after
+the prompt, and commits the origin with the successful response. The version-one
+origin binds the managed turn, native ID, response, stop reason and completion
+time. It survives database reopen; changed result content invalidates it.
+Failed or cancelled prompts and changed clients or identities do not gain origin.
+Older rows remain unconfirmed. Compatible older writers ignore the additive
+column; content they rewrite cannot retain a valid proof. Legacy readers keep
+their existing result contract. This does not populate native admission,
+acceptance or consumption receipts from ordinary queue observations.
+Managed event history, active-work, pending-input and attention
 projections have no native content-origin contract, so exact owned observations
 omit them and report reduced fidelity. This does not enroll a producer or require
 installation custody to read state. A legacy result read without `native_only`
@@ -673,7 +684,10 @@ owners, not live fleet or deployment evidence.
 read/wait selection, bounded output, registration rechecks, refusal and
 unchanged legacy-option boundaries.
 `tests/test_native_result_snapshot.py` qualifies matching, different and
-unconfirmed original content origins without changing legacy reads.
+unconfirmed original content origins without changing legacy reads. Its real
+managed prompt producer controls include direct and queued delivery, database
+reopen, pre-origin schema adoption, client/identity replacement, failed and
+cancelled prompts, and content rewritten by a compatible writer.
 The packet uses synthetic five-host observations and private registry fixtures.
 It exercises the actual CLI/client/API serialization and unsupported-capability
 refusal without native execution. It does not certify installed fleet adoption.

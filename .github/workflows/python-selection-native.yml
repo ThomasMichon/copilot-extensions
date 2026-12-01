@@ -2376,8 +2376,10 @@ jobs:
       fail-fast: false
       matrix:
         host: [powershell, pwsh]
+        plugin: [agent-ssh, agent-bridge]
     env:
       SSH_QUALIFICATION_SHELL: ${{ matrix.host }}
+      REGISTRY_QUALIFICATION_PLUGIN: ${{ matrix.plugin }}
     timeout-minutes: 8
     steps: &ssh-registry-steps
       - *command-native-checkout
@@ -2385,19 +2387,19 @@ jobs:
       - *command-native-uv
       - *command-native-interpreters
       - *installer-management-bash
-      - name: Qualify raw SSH prepared registry lookup
+      - name: Qualify raw standalone prepared registry lookup
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers
-          -k "raw and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          -k "${{ env.REGISTRY_QUALIFICATION_PLUGIN }} and raw and ${{ env.SSH_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/ssh-registry/raw
-      - name: Qualify materialized SSH prepared registry lookup
+      - name: Qualify materialized standalone prepared registry lookup
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers
-          -k "materialized and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          -k "${{ env.REGISTRY_QUALIFICATION_PLUGIN }} and materialized and ${{ env.SSH_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/ssh-registry/materialized
-      - name: Require every SSH registry control without skips
+      - name: Require every standalone registry control without skips
         env:
           QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
         run: >-
@@ -2409,6 +2411,7 @@ jobs:
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='ssh_installer_registry'];
           assert len(reports)==28 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={os.environ['REGISTRY_QUALIFICATION_PLUGIN']};
           assert {r['materialized'] for r in reports}=={False,True};
           assert {r['scenario'] for r in reports}=={'path','plain-path','srcroot','home','missing-library',
           'invalid','unprepared','missing-uv','missing-reader','partial-reader','vendored',
@@ -2417,12 +2420,14 @@ jobs:
           and r['ambient_calls']==0 and r['seconds']>0 for r in reports);
           print(json.dumps({'ssh_installer_registry':reports},sort_keys=True))"
       - name: Qualify detached SSH snapshot support closure
+        if: env.REGISTRY_QUALIFICATION_PLUGIN == 'agent-ssh'
         run: >-
           python tools/run-plugin-tests.py agent-ssh
           --test-file tests/test_install_snapshot.py --allow-explicit-tiers
           -k checkout_stamp_retains_complete_driver_graph_without_source
           --junit-dir qualification-evidence/ssh-registry-snapshot
       - name: Require actual detached SSH snapshot control without skips
+        if: env.REGISTRY_QUALIFICATION_PLUGIN == 'agent-ssh'
         run: >-
           python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-registry-snapshot').rglob('*.xml')];
@@ -2432,15 +2437,25 @@ jobs:
 
   ssh-registry-admission-linux:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [agent-ssh, agent-bridge]
     env:
       SSH_QUALIFICATION_SHELL: bash
+      REGISTRY_QUALIFICATION_PLUGIN: ${{ matrix.plugin }}
     timeout-minutes: 8
     steps: *ssh-registry-steps
 
   ssh-registry-admission-macos:
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [agent-ssh, agent-bridge]
     env:
       SSH_QUALIFICATION_SHELL: bash
+      REGISTRY_QUALIFICATION_PLUGIN: ${{ matrix.plugin }}
     timeout-minutes: 8
     steps: *ssh-registry-steps
 
@@ -2998,17 +3013,17 @@ jobs:
           assert len(cases)==3 and len({c.attrib['name'] for c in cases})==3;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Qualify prepared-only legacy removal with real finite ownership
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        if: runner.os != 'Windows'
         env:
           UNINSTALL_SELECTOR: ${{ runner.os == 'Windows' && 'pwsh or powershell' || 'bash' }}
-        run: >-
+        run: &machines-prepared-uninstall-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_uninstall_bootstrap_source.py --allow-explicit-tiers
           -k "${{ env.UNINSTALL_SELECTOR }}"
           --junit-dir qualification-evidence/machines-uninstall-bootstrap
       - name: Require real removal, durable preservation and refusal without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-prepared-uninstall-verifier >-
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-uninstall-bootstrap').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
@@ -3025,14 +3040,14 @@ jobs:
           and len(r['samples_seconds'])==2 and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'machines_uninstall_bootstrap':reports},sort_keys=True))"
       - name: Retain original idle removal and all six custody refusal controls
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-retained-uninstall-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_legacy_uninstall_source.py --allow-explicit-tiers
           --junit-dir qualification-evidence/machines-retained-removal
       - name: Require retained removal and custody assertions without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-retained-uninstall-verifier >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-retained-removal').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
@@ -3040,22 +3055,55 @@ jobs:
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Retain activated-runtime metadata shadow and broken-candidate controls
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        if: runner.os != 'Windows'
         env:
           METADATA_SELECTOR: ${{ runner.os == 'Windows' && 'agent-machines' || 'agent-machines and not test_windows_legacy_uninstall' }}
-        run: >-
+        run: &machines-uninstall-metadata-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_uninstall_metadata_source.py --allow-explicit-tiers
           -k "${{ env.METADATA_SELECTOR }}" --junit-dir qualification-evidence/machines-uninstall-metadata
       - name: Require each supported Machines metadata selection case without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-uninstall-metadata-verifier >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-uninstall-metadata').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           expected=8 if os.name=='nt' else 4;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+
+  machines-removal-admission-windows:
+    runs-on: windows-latest
+    env:
+      MACHINES_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps:
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - name: Qualify prepared-only legacy removal with real finite ownership
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        env:
+          UNINSTALL_SELECTOR: ${{ runner.os == 'Windows' && 'pwsh or powershell' || 'bash' }}
+        run: *machines-prepared-uninstall-controls
+      - name: Require real removal, durable preservation and refusal without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-prepared-uninstall-verifier
+      - name: Retain original idle removal and all six custody refusal controls
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-retained-uninstall-controls
+      - name: Require retained removal and custody assertions without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-retained-uninstall-verifier
+      - name: Retain activated-runtime metadata shadow and broken-candidate controls
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        env:
+          METADATA_SELECTOR: ${{ runner.os == 'Windows' && 'agent-machines' || 'agent-machines and not test_windows_legacy_uninstall' }}
+        run: *machines-uninstall-metadata-controls
+      - name: Require each supported Machines metadata selection case without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-uninstall-metadata-verifier
 
   command-evidence-windows:
     runs-on: windows-latest
@@ -3392,7 +3440,6 @@ jobs:
 
   mixed-python:
     runs-on: windows-latest
-    # Successful runs take 3.4-4.9 minutes; a 5-minute limit cancelled half of all runs.
     timeout-minutes: 8
     env:
       QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -3556,6 +3603,36 @@ jobs:
           and r['selector_calls']==4 and r['phases']==['cold','cold','warm','warm']
           and all(v>0 for v in r['samples_seconds']) and r['network']=='no-downloads'
           and r['tail_qualification']=='insufficient samples' for r in reports)"
+
+  index-readers-windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+      - name: Bind qualification to the actual source
+        shell: pwsh
+        run: |
+          python -c "import os,subprocess; actual=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(); assert actual == os.environ['QUALIFICATION_SHA']; print('source='+actual)"
+      - name: Prepare the managed interpreter in disposable qualification storage
+        shell: pwsh
+        run: |
+          $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'bootstrap-managed-python'
+          uv python install --no-bin --no-registry cpython@3.12.13 cpython@3.11.18
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
       - name: Qualify Index PowerShell Core readers and actual ingress
         shell: pwsh
         env:

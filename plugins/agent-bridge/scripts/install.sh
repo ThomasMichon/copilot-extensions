@@ -1188,13 +1188,17 @@ _drain_service() {
 # Returns 0 if found, 1 if not.
 _resolve_vendored_lib() {
     local lib_name="$1"
-    local candidate
+    local candidate python reader_dir capture
 
     # 1. Vendored inside agent-bridge (marketplace install layout)
     candidate="$PLUGIN_DIR/libs/$lib_name"
     if [[ -f "$candidate/pyproject.toml" ]]; then
         cd "$candidate" && pwd
         return 0
+    fi
+    if [[ -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
+        _fail "Source-qualified payload is missing its materialized library: $lib_name"
+        return 1
     fi
 
     # 2. Relative path (git checkout layout: plugins/agent-bridge/../../libs/<name>)
@@ -1204,25 +1208,46 @@ _resolve_vendored_lib() {
         return 0
     fi
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
+    reader_dir="$SCRIPT_DIR"
+    [[ -f "$reader_dir/resolve_effective_config.py" ]] ||
+        reader_dir="$SCRIPT_DIR/../../agent-index/scripts"
+    capture="$SCRIPT_DIR/native_capture.sh"
+    [[ -f "$capture" ]] ||
+        capture="$SCRIPT_DIR/../../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
     if [[ -f "$HOME/.git-repos" ]]; then
-        candidate="$(python3 -c "
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+        candidate="$(
+            # Only the installer parent owns these transaction locks and settlement.
+            trap - EXIT
+            exec 5>&- 6>&- 7>&- 8>&- 9>&-
+            unset BASH_ENV ENV
+            [[ -f "$reader_dir/resolve_effective_config.py" &&
+                -f "$reader_dir/config_schema.py" && -f "$reader_dir/config_yaml.py" &&
+                -f "$capture" ]] || exit 1
+            python="$(_bootstrap_python)" || exit
+            . "$capture" || exit
+            if capture_native_process 30 "$python" -I -S -B -X utf8 -c '
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
-repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
+repo = (reg or {}).get("repos", {}).get("copilot-extensions", {})
 if repo:
-    p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
+    p = repo.get("path", os.path.join(reg.get("srcroot", ""), "copilot-extensions"))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$lib_name')
-    if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
+    lib = os.path.join(p, "libs", sys.argv[3])
+    if os.path.isfile(os.path.join(lib, "pyproject.toml")):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-" 2>/dev/null)" && {
+' "$reader_dir" "$HOME/.git-repos" "$lib_name"; then
+                printf '%s' "$__native_capture_output"
+            else
+                exit $?
+            fi
+        )" 2>/dev/null && {
             echo "$candidate"
             return 0
         }
