@@ -235,6 +235,11 @@ boundary in a subshell without requiring Python, including selection-hint
 isolation; it still installs before its lookup. Under MSYS/Cygwin, it normalizes
 UV's native Windows result through the existing path adapter before checking
 that the selected executable is absolute and available.
+`resolve_uv_bootstrap_python` accepts an optional third argument naming an
+already selected absolute UV executable. It validates and uses that binding
+without another PATH lookup, so cached executables under colon-containing
+POSIX roots remain addressable. Existing two-argument callers retain PATH
+discovery.
 Both providers are declared assets of that consumer; raw development
 mirrors are not packaged qualification.
 Isolated selection suppresses UV configuration discovery and clears an explicit
