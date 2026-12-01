@@ -1762,7 +1762,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_codespaces_ready_source.py --allow-explicit-tiers
-          -k "${{ env.CODESPACES_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not signal' || '' }}"
+          -k "${{ env.CODESPACES_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (signal or evidence or zero-report or pipeline)' || '' }}"
           --junit-dir qualification-evidence/codespaces-ready
       - name: Require all Codespaces command controls and repeated reports without skips
         env:
@@ -1771,15 +1771,15 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          expected=26 if os.environ['RUNNER_OS']=='Windows' else 28;
+          expected=18 if os.environ['RUNNER_OS']=='Windows' else 28;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_command_admission'];
           assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           scenarios={'current','lkg','newest','namespaced','readiness','contract',
-          'missing-uv','missing-provider','missing-capture','old-evidence','unsafe-evidence',
-          'zero-report','pipeline'} | ({'signal'} if os.environ['RUNNER_OS']!='Windows' else set());
+          'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence',
+          'zero-report','pipeline','signal'} if os.environ['RUNNER_OS']!='Windows' else set());
           assert {(r['materialized'],r['scenario']) for r in reports}==
           {(m,s) for m in (False,True) for s in scenarios};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
@@ -1999,7 +1999,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_containers_ready_source.py --allow-explicit-tiers
-          -k "${{ env.CONTAINERS_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not signal' || '' }}"
+          -k "${{ env.CONTAINERS_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (signal or evidence or zero-report or pipeline)' || '' }}"
           --junit-dir qualification-evidence/containers-ready
       - name: Require all Containers command controls and repeated reports without skips
         env:
@@ -2008,15 +2008,15 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/containers-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          expected=26 if os.environ['RUNNER_OS']=='Windows' else 28;
+          expected=18 if os.environ['RUNNER_OS']=='Windows' else 28;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='containers_command_admission'];
           assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           scenarios={'current','lkg','newest','namespaced','readiness','contract',
-          'missing-uv','missing-provider','missing-capture','old-evidence','unsafe-evidence',
-          'zero-report','pipeline'} | ({'signal'} if os.environ['RUNNER_OS']!='Windows' else set());
+          'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence',
+          'zero-report','pipeline','signal'} if os.environ['RUNNER_OS']!='Windows' else set());
           assert {(r['materialized'],r['scenario']) for r in reports}==
           {(m,s) for m in (False,True) for s in scenarios};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
@@ -2320,7 +2320,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_ssh_ready_source.py --allow-explicit-tiers
-          -k "${{ env.SSH_QUALIFICATION_SHELL }}"
+          -k "${{ env.SSH_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (archive-unavailable or zero-report)' || '' }}"
           --junit-dir qualification-evidence/ssh-ready
       - name: Require all SSH command controls and repeated reports without skips
         env:
@@ -2329,11 +2329,12 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==18 and len({c.attrib['name'] for c in cases})==18;
+          expected=14 if os.environ['RUNNER_OS']=='Windows' else 18;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='ssh_command_admission'];
-          assert len(reports)==18 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else 2)
@@ -3056,44 +3057,102 @@ jobs:
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
 
-  machines-command-evidence-windows:
+  command-evidence-windows:
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        host: [powershell, pwsh, bash]
+        include:
+          - plugin: codespaces
+            host: powershell
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: codespaces
+            host: pwsh
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: containers
+            host: powershell
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: containers
+            host: pwsh
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: machines
+            host: powershell
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 2
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: machines
+            host: pwsh
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 2
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: machines
+            host: bash
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 2
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: ssh
+            host: powershell
+            selector: "archive-unavailable or zero-report"
+            expected: 4
+            uv_calls: 2
+            scenarios: "archive-unavailable,zero-report"
+          - plugin: ssh
+            host: pwsh
+            selector: "archive-unavailable or zero-report"
+            expected: 4
+            uv_calls: 2
+            scenarios: "archive-unavailable,zero-report"
     env:
-      MACHINES_QUALIFICATION_SHELL: ${{ matrix.host }}
+      EVIDENCE_PLUGIN: ${{ matrix.plugin }}
+      EVIDENCE_SHELL: ${{ matrix.host }}
     timeout-minutes: 8
     steps:
       - *command-native-checkout
       - *command-native-python
       - *command-native-uv
       - *command-native-interpreters
-      - name: Qualify retained Machines command evidence, zero-report and pipeline controls
+      - name: Qualify retained command evidence, zero-report and pipeline controls
         run: >-
           python tools/run-plugin-tests.py payload-invocation
-          --test-file tests/test_machines_ready_source.py --allow-explicit-tiers
-          -k "${{ env.MACHINES_QUALIFICATION_SHELL }} and (evidence or zero-report or pipeline)"
-          --junit-dir qualification-evidence/machines-command-evidence
+          --test-file tests/test_${{ matrix.plugin }}_ready_source.py --allow-explicit-tiers
+          -k "${{ matrix.host }} and (${{ matrix.selector }})"
+          --junit-dir qualification-evidence/${{ matrix.plugin }}-command-evidence
       - name: Require every Windows command evidence control without skips
         env:
-          QUALIFIED_SHELL: ${{ env.MACHINES_QUALIFICATION_SHELL }}
+          EXPECTED_CASES: ${{ matrix.expected }}
+          EXPECTED_UV_CALLS: ${{ matrix.uv_calls }}
+          EXPECTED_SCENARIOS: ${{ matrix.scenarios }}
         run: >-
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
-          roots=[ET.parse(p) for p in Path('qualification-evidence/machines-command-evidence').rglob('*.xml')];
+          plugin=os.environ['EVIDENCE_PLUGIN']; expected=int(os.environ['EXPECTED_CASES']);
+          roots=[ET.parse(p) for p in Path(f'qualification-evidence/{plugin}-command-evidence').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==8 and len({c.attrib['name'] for c in cases})==8;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
-          if p.attrib['name']=='machines_command_admission'];
-          assert len(reports)==8 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          if p.attrib['name']==f'{plugin}_command_admission'];
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['EVIDENCE_SHELL']};
           assert {(r['materialized'],r['scenario']) for r in reports}==
-          {(m,s) for m in (False,True) for s in ('old-evidence','unsafe-evidence','zero-report','pipeline')};
+          {(m,s) for m in (False,True) for s in os.environ['EXPECTED_SCENARIOS'].split(',')};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
-          and len(r['samples_seconds'])==2 and r['uv_calls']==2
+          and len(r['samples_seconds'])==2 and r['uv_calls']==int(os.environ['EXPECTED_UV_CALLS'])
           and all(v>0 for v in r['samples_seconds']) for r in reports);
-          print(json.dumps({'machines_command_admission':reports},sort_keys=True))"
+          print(json.dumps({f'{plugin}_command_admission':reports},sort_keys=True))"
 
   machines-ready-admission-linux:
     runs-on: ubuntu-latest
