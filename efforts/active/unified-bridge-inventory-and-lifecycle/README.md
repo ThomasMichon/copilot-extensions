@@ -93,8 +93,14 @@ expansion. This is source sequencing, not proof of installed reader adoption
 or authority for installation, service changes or queue replay.
 
 - **Kind:** completion
-- **Now:** review the active-fleet consolidation amendment above, then implement
-  and qualify its shared listing and truthful native activity. The released
+- **Now:** qualify the implemented common active/fleet listing, truthful native
+  activity, environment coverage and independent registered control. Preserve
+  exclusions, cancellation ownership and compatible legacy listing behavior.
+  Complete current-source review and validation, then normal Main release and
+  owner-coordinated consumer proof. The
+  [implementation journal](journal/2026/11.30-acp-hosting-and-admission.md#active-fleet-consolidation-amendment)
+  retains the qualification history. No installed activity migration or root
+  completion is claimed. The released
   hosting correction's retained-owner adoption and dedicated consumer return
   continue independently under their existing limits. The passive
   potential-placement API, client and command merge in

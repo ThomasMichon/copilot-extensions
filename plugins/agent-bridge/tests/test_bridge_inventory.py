@@ -128,6 +128,31 @@ def test_live_registration_joins_its_workspace_instead_of_duplicating_it() -> No
     assert set(row["sources"]) == {"worktrees", "extension"}
 
 
+@pytest.mark.parametrize("cached_bound_live", [False, True])
+def test_orphaned_extension_cannot_make_a_stopped_native_active(
+    cached_bound_live: bool,
+) -> None:
+    item = workspace(live=cached_bound_live)
+    item["worktree"]["last_session_id"] = "native-a"
+    item["worktree"]["session_lock_live"] = False
+    (row,) = project_bridges([item, registration(item)], sources(), project="demo")["bridges"]
+    assert row["session_id"] == "native-a"
+    assert row["live"] is False
+    assert row["status"] == "dormant"
+
+
+def test_orphaned_extension_cannot_replace_the_current_native_identity() -> None:
+    item = workspace(live=True)
+    item["worktree"]["last_session_id"] = "native-current"
+    item["worktree"]["session_lock_live"] = True
+    item["worktree"]["live_session_ids"] = ["native-current"]
+    (row,) = project_bridges([item, registration(item)], sources(), project="demo")["bridges"]
+    assert row["session_id"] == "native-current"
+    assert row["live"] is True
+    assert row["registered_session_id"] is None
+    assert row["control"] == "unavailable"
+
+
 def test_native_owner_head_joins_a_registration_without_reconstructing_its_machine() -> None:
     from agent_bridge.bridge_inventory import select_bridge
 

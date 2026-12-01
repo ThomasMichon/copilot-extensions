@@ -1,0 +1,9 @@
+{
+  "comment": "Consolidate active declared-fleet listing and qualify native conversation activity without trusting orphaned extensions",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

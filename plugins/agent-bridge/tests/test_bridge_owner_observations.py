@@ -89,6 +89,34 @@ def test_actual_owner_hint_survives_parsing_but_not_its_expired_window(
     assert row["disposition"]["activity"] == "Checking results"
 
 
+def test_native_process_binding_survives_owner_parsing() -> None:
+    item = workspace(live=True)
+    item["worktree"].update(
+        last_session_id="native-a",
+        session_lock_live=True,
+        live_session_ids=["native-current"],
+    )
+    (entry,) = parse_worktree_list(
+        json.dumps({"worktrees": [item["worktree"]]}), "demo@host-a",
+    )
+    item["worktree"] = entry.to_dict()
+    (row,) = project_bridges([item, registration(item)], sources(), project="demo")["bridges"]
+    assert row["session_id"] == "native-current"
+    assert row["live"] is True
+    assert row["registered_session_id"] is None
+
+
+@pytest.mark.parametrize("identities", [[None], "native-current"])
+def test_malformed_native_process_binding_cannot_become_empty_history(
+    identities: object,
+) -> None:
+    from agent_bridge.routes.worktree_refresh import DiscoveryReadError
+
+    raw = {"worktrees": [{"id": "workspace-a", "live_session_ids": identities}]}
+    with pytest.raises(DiscoveryReadError, match="source-native-identities-malformed"):
+        parse_worktree_list(json.dumps(raw), "demo@host-a")
+
+
 def test_attached_host_observation_keeps_an_idle_managed_anchor_visible() -> None:
     managed = {
         "kind": "managed",
@@ -158,7 +186,7 @@ async def test_interactive_resume_routes_to_registration_not_terminal_control(
     (row,) = (await inventory(request, project="demo"))["bridges"]
     assert row["route"] == {"host": "host-a", "handle": "native-a", "kind": "live"}
     assert row["managed_session_id"] is None
-    assert row["hosting"] == "mux"
+    assert row["hosting"] == ("acp" if same_native else "mux")
     assert row["session_id"] == "native-a"
 
 
