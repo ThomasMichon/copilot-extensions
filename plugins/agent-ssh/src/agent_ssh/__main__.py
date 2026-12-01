@@ -51,10 +51,14 @@ def _cmd_driver(args: argparse.Namespace) -> int:
 
 
 def _cmd_emit_profile(args: argparse.Namespace) -> int:
-    cfg = ssh_profile.load_file(args.config)
-    module = ssh_profile.load_file(args.module)
-    if not isinstance(cfg, dict) or not isinstance(module, dict):
-        print("[FAIL] registry and module roots must be mappings", file=sys.stderr)
+    if not ssh_profile.valid_write_mode(args):
+        print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
+        return 2
+    try:
+        cfg = ssh_profile.load_file(args.config)
+        module = ssh_profile.load_file(args.module)
+    except (OSError, ValueError) as exc:
+        print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
         return 2
     module_name = module.get("module")
     if not isinstance(module_name, str) or not ssh_profile.is_valid_transport(module_name):
@@ -86,6 +90,8 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
             module_path=args.module.resolve(strict=True),
+            target=args.target,
+            previous_registry=args.previous_registry,
         )
     except (OSError, KeyError, TypeError, ValueError) as exc:
         print(f"[FAIL] cannot render managed SSH fragment: {exc}", file=sys.stderr)
@@ -313,6 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     emit.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     emit.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     emit.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
+    ssh_profile.add_guarded_write_options(emit)
     emit.set_defaults(func=_cmd_emit_profile)
 
     fleet = sub.add_parser(
@@ -528,6 +535,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["emit-profile", "--describe-contract"]:
+        return ssh_profile.describe_contract()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.version or args.command == "version":

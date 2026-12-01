@@ -39,7 +39,9 @@ from .file_lock import exclusive_file_lock
 
 for _s in (sys.stdout, sys.stderr):
     try:
-        _s.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+        reconfigure = getattr(_s, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
     except Exception:
         pass
 
@@ -48,6 +50,7 @@ METADATA_PREFIX = "# agent-ssh-metadata: "
 # Coordinates exclusive access to the single shared ~/.ssh/config[.d]; must
 # NOT be cell-scoped, so this is a namespacing prefix, not a runtime root.
 _LOCK_DIR_NAME = ".agent-ssh-locks"  # marketplace-isolation: allow shared-config-lock
+PUBLICATION_LOCK_NAME = "fragment-publication.lock"
 _TRANSPORT_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _OPTION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
@@ -76,9 +79,12 @@ def load_file(path: Path) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     try:
         import yaml
-        return yaml.safe_load(text)
+        value = yaml.safe_load(text)
     except ModuleNotFoundError:
-        return json.loads(text)
+        value = json.loads(text)
+    if not isinstance(value, dict):
+        raise ValueError("Expected a mapping in profile inputs")
+    return value
 
 
 def is_valid_transport(value: str) -> bool:
@@ -472,7 +478,11 @@ def write_fragment(
     ssh_config: Path | None = None,
     registry_path: Path | None = None,
     module_path: Path | None = None,
+    target: str | None = None,
+    previous_registry: Path | None = None,
 ) -> Path:
+    if previous_registry is not None and target is None:
+        raise ValueError("A predecessor registry requires a targeted publication")
     validate_profile_inputs(cfg, module, require_transport_match=True)
     config_d = config_d or (_ssh_dir() / "config.d")
     config_d.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -480,8 +490,39 @@ def write_fragment(
     _chmod(config_d, 0o700)  # mkdir(mode=) is a no-op for ACLs on Windows
     frag = config_d / fragment_name(module["module"])
     target_frag = canonical_config_d / frag.name
-    lock_path = config_d.parent / _LOCK_DIR_NAME / f"{frag.name}.lock"
-    with exclusive_file_lock(lock_path):
+    from .fragment_registry import publication_predecessor
+
+    lock_dir = canonical_config_d.parent / _LOCK_DIR_NAME
+    with exclusive_file_lock(lock_dir / PUBLICATION_LOCK_NAME), exclusive_file_lock(lock_dir / f"{frag.name}.lock"):
+        proposed = {alias.casefold() for alias in profile_aliases(cfg)}
+        current = publication_predecessor(target_frag, proposed, targeted=target is not None)
+        if target is not None:
+            if registry_path is None or module_path is None or cfg.get("topology", "per-machine") != "per-machine":
+                raise ValueError("Targeted publication requires attributable per-machine inputs")
+            machines = cfg["machines"]
+            if sum(row["name"].casefold() == target.casefold() for row in machines) != 1:
+                raise ValueError("Target must occur exactly once in publication inputs")
+            if current is None:
+                if previous_registry is not None or len(machines) != 1 or os.path.lexists(target_frag):
+                    raise ValueError("Targeted publication expected a different predecessor")
+            else:
+                meta = current.metadata
+                if meta is None or previous_registry is None or Path(meta.registry) != previous_registry.resolve(strict=True):
+                    raise ValueError("Targeted publication predecessor changed")
+                stamped_registry = Path(meta.registry)
+                prior = load_file(stamped_registry)
+                prior_module = load_file(Path(meta.module))
+                if not current.matches_document(render_fragment(
+                    prior, prior_module, registry_path=stamped_registry, module_path=Path(meta.module),
+                )):
+                    raise ValueError("Targeted publication predecessor changed after inspection")
+                if prior.get("topology", "per-machine") != "per-machine":
+                    raise ValueError("Targeted publication cannot replace another topology")
+                def siblings(reg: dict[str, Any], recipe: dict[str, Any]) -> list[str]:
+                    return [render_host_block(row, recipe, reg) for row in reg["machines"]
+                            if row["name"].casefold() != target.casefold()]
+                if siblings(prior, prior_module) != siblings(cfg, module):
+                    raise ValueError("Targeted publication would change sibling routes")
         fd, temporary = tempfile.mkstemp(
             dir=str(canonical_config_d.parent),
             prefix=".agent-ssh-fragment-",  # marketplace-isolation: allow shared-config-lock
@@ -569,7 +610,28 @@ def _chmod(path: Path, mode: int) -> None:
         pass
 
 
+def describe_contract() -> int:
+    print(json.dumps({
+        "schema": "agent-ssh.emit-profile", "version": 1,
+        "capabilities": ["targeted-predecessor/v1"],
+        "concurrency": "participating-writers-only",
+    }))
+    return 0
+
+
+def add_guarded_write_options(parser: argparse.ArgumentParser) -> None:
+    parser.epilog = "Use emit-profile --describe-contract by itself to read the selected emitter's contract."
+    parser.add_argument("--target", help="Publish one alias, requiring unchanged sibling routes")
+    parser.add_argument("--previous-registry", type=Path, help="Expected managed source for --target")
+
+
+def valid_write_mode(args: argparse.Namespace) -> bool:
+    return (args.previous_registry is None or bool(args.target)) and not (args.print and args.target)
+
+
 def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) == ["--describe-contract"]:
+        return describe_contract()
     ap = argparse.ArgumentParser(
         prog="emit-profile",
         description="Emit an agent-ssh managed SSH fragment from a transport module + machine registry.",
@@ -579,13 +641,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     ap.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     ap.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
+    add_guarded_write_options(ap)
     args = ap.parse_args(argv)
 
-    cfg = load_file(args.config)
-    module = load_file(args.module)
+    if not valid_write_mode(args):
+        print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
+        return 2
     try:
+        cfg = load_file(args.config)
+        module = load_file(args.module)
         validate_profile_inputs(cfg, module, require_transport_match=True)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
         return 2
     assert isinstance(cfg, dict)
@@ -610,6 +676,8 @@ def main(argv: list[str] | None = None) -> int:
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
             module_path=args.module.resolve(strict=True),
+            target=args.target,
+            previous_registry=args.previous_registry,
         )
     except (OSError, ValueError) as exc:
         print(f"[FAIL] cannot emit managed SSH fragment: {exc}", file=sys.stderr)
