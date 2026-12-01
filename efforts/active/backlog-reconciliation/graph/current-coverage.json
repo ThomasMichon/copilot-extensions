@@ -528,7 +528,9 @@
     [15124, "inflow", "member", null, false, null, "retained-new", "merged-native-snapshot-copy-optimization-retains-failed-first-touch-and-complete-native-sequence-original-bounds"],
     [15138, "inflow", "member", null, false, null, "retained-new", "live-only-mux-acp-bare-inventory-hosting-per-host-status-and-budget-source-fulfillment-unestablished"],
     [15152, "inflow", "automation", null, false, null, "retained-new", "new-qualified-manager-tty-execution-primary-diagnostic-unresolved-existing-receiver-capacity-not-cleared"],
-    [15154, "inflow", "member", null, false, null, "retained-new", "recovered15145-incident-not-ci-description-edit-older-retry-scheduling-repair"]
+    [15154, "inflow", "member", null, false, null, "retained-new", "recovered15145-incident-not-ci-description-edit-older-retry-scheduling-repair"],
+    [15178, "inflow", "member", null, false, null, "retained-new", "birth-matched-legacy-headed-state-and-slow-census-consumer-acceptance"],
+    [15179, "inflow", "member", null, false, null, "retained-new", "original-owner-observation-cleanup-settlement-and-fresh-roster-publication"]
   ],
   "nodes": [
     [54, "original", "member", 7, true, "semantic-snapshot", "retained-current", "native-preference-and-Bridge-policy-acceptance"],
@@ -4082,5 +4084,53 @@
     "all_first_six_historical_fields_other_nodes_and_prior_frames_preserved": true,
     "new_product_native_execution_archive_read_or_resource_transfer": false,
     "all_source_copy_and_resource_holds_preserved": true
+  },
+  "later_parent_gate_map_and_two_owned_lifecycle_requests": {
+    "narrative": "../journal/2026/11.30-parent-gates-and-two-owned-lifecycle-requests.md",
+    "counting_observed_local": "2026-11-30T18:55:50.669212-08:00",
+    "whole_open": 574,
+    "original_cohort_open": 270,
+    "inflow_open": 304,
+    "current_member_creators_metadata_only": 484,
+    "other_creators_metadata_only": 90,
+    "complete_equal_issue_only_passes": 2,
+    "pages_per_complete_pass": [6, 6],
+    "complete_equal_roster_members": 15,
+    "current_open_numbers_basis": {
+      "previous_actual_numbers": "later_verified_three14590_completions_and_specific_native_route_keepers.current_open_numbers_basis",
+      "add_actual_paired_arrivals": [15178, 15179],
+      "remove_actual_departures": []
+    },
+    "outcomes_at_observed_actual574_identities": {
+      "pending": 35,
+      "retained-current": 473,
+      "retained-prior": 36,
+      "retained-new": 18,
+      "spent-open": 6,
+      "excluded": 5,
+      "coordination": 1
+    },
+    "distinct_historical_and_post_snapshot_identities": 609,
+    "new_complete_whole_originals": [15178, 15179],
+    "new_complete_whole_discussions": {"15178": 1, "15179": 1},
+    "actual_original_and_discussion_author_editor_qualification": true,
+    "existing_explicit_original_claims_preserved": true,
+    "15178_legacy_v2_parent_headed_state_and_birthmatched_observation_without_control_endpoint": true,
+    "15178_real_slow_inventory_consumer_singleflight_cancellation_freshness_acceptance_remains": true,
+    "15179_cleanup_ticket_settlement_is_distinct_from_broad_ready_health": true,
+    "15179_one_elected_monitor_does_not_exclude_owner_cleanup_publication_failure": true,
+    "15179_process_job_custody_pending_history_and_elected_publisher_preserved": true,
+    "primary_plan_gates_open": 5,
+    "primary_global_validation_gates_open": 11,
+    "gate_evidence_map_resolves_no_primary_checkbox": true,
+    "pending_rows_are_particular_qualification_gaps_not_never_read_originals": true,
+    "historical_final_unit_coverage_and_class_attribution_remain_unresolved": true,
+    "historical4437_chronology_not_proof_of_verification_class_or_invalid_closure": true,
+    "settled_dispositions_and_spent_units_not_replayed": true,
+    "issue_comments_or_closures": 0,
+    "new_final_units": 0,
+    "new_source_code_reads_or_native_execution": false,
+    "resource_or_claim_changes": false,
+    "all_prior_rows_frames_holds_and_primary_checkboxes_preserved": true
   }
 }
