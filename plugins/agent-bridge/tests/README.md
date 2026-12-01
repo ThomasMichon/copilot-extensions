@@ -13,7 +13,7 @@ tools/run-tests payload-invocation --test-file tests/test_bridge_installer_paths
 
 Select `powershell` or `pwsh` on native Windows. The path-gated workflow keeps
 these controls in their own eight-minute job packet, without adding them to
-the retained command-readiness budget. It requires all **48 helper controls
+the retained command-readiness budget. It requires all **56 helper controls
 per POSIX host**, **26 per Windows host**, and **28 POSIX path controls** without
 skips. Windows additionally proves both real checkout-stamp layouts after
 making their fixture sources unavailable, and both closed-wheel/native-driver
@@ -32,6 +32,9 @@ The cold-UV entry fixture replaces only the existing prerequisite owner's
 transport with an inert copy and verifies that owner runs before helper
 preparation; it does not introduce or qualify another downloader.
 Source-identity operations reuse one selected helper within the entry.
+Source-qualified Bash start/stop retain that parent selection through lifecycle
+begin, source identity and lifecycle finish. Unqualified start/stop keep
+lifecycle recording optional when prepared UV is absent.
 
 POSIX normalization runs the actual native function with poisoned PATH Python.
 It preserves relative/parent components, double-root spelling, home/user

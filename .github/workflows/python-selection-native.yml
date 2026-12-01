@@ -3086,17 +3086,18 @@ jobs:
           roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-seed').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
           windows=os.environ['QUALIFIED_SHELL']!='bash';
-          expected=26 if windows else 48;
+          expected=26 if windows else 56;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_installer_seed'];
-          assert len(reports)==(22 if windows else 48)
+          assert len(reports)==(22 if windows else 52)
           and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['plugin'] for r in reports}=={'agent-bridge'};
           modes={'Prepare','Inspect','missing-uv','missing-request','unprepared','cold-uv',
           'source-install','source-stamp','source-status','status'};
-          assert {r['mode'] for r in reports}==(modes|({'snapshot'} if windows else set()));
+          assert {r['mode'] for r in reports}==
+          (modes|({'snapshot'} if windows else {'source-start','source-stop'}));
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
           and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
@@ -3117,8 +3118,16 @@ jobs:
           for u in ('cache','path')),('custom:bridge root','cache')]};
           assert all(r['shell']=='bash' and r['network']=='disabled'
           and r['ambient_calls']==r['acquisitions']==0 for r in cached);
+          lifecycle=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_lifecycle_bootstrap'];
+          assert len(lifecycle)==(0 if windows else 8);
+          assert windows or {(r['materialized'],r['action'],r['qualified']) for r in lifecycle}==
+          {(m,a,q) for m in (False,True) for a in ('start','stop') for q in (False,True)};
+          assert all(r['shell']=='bash' and r['network']=='disabled'
+          and r['ambient_calls']==r['acquisitions']==0
+          and r['uv_lookups']==(1 if r['qualified'] else 0) for r in lifecycle);
           print(json.dumps({'bridge_installer_seed':reports,'bridge_bound_bootstrap':bound,
-          'bridge_cached_uv_root':cached},sort_keys=True))"
+          'bridge_cached_uv_root':cached,'bridge_lifecycle_bootstrap':lifecycle},sort_keys=True))"
       - name: Qualify interpreter-free POSIX Bridge root normalization
         if: runner.os != 'Windows'
         run: >-

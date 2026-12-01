@@ -3038,7 +3038,7 @@ case "$ACTION" in
         _ensure_uv || exit $?
         _initialize_bridge_bootstrap Prepare || exit $?
         ;;
-    stamp|status)
+    stamp|status|start|stop)
         if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN+x}" ||
             -e "$PLUGIN_DIR/runtime-source.json" || -L "$PLUGIN_DIR/runtime-source.json" ]]; then
             _initialize_bridge_bootstrap Inspect || exit $?

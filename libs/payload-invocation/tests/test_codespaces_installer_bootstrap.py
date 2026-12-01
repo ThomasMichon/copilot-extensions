@@ -220,7 +220,9 @@ def test_codespaces_installer_seed(
     samples = []
     for _ in range(2 if mode in ("Prepare", "Inspect") else 1):
         started = time.monotonic()
-        if mode in ("source-install", "source-stamp", "source-status", "status") or bridge_cold:
+        if mode in (
+            "source-install", "source-stamp", "source-status", "source-start", "source-stop", "status",
+        ) or bridge_cold:
             proof = seed.root.parent / "source-proof.json"
             seed.env["SEED_SOURCE_PROOF"] = str(proof)
             (seed.scripts / "versioned_runtime_source.py").write_text(
@@ -330,7 +332,10 @@ def test_codespaces_installer_seed(
         assert not any("python install" in call for call in calls)
     if mode == "status":
         assert not calls
-    elif mode in ("Prepare", "Inspect", "cold-uv", "source-install", "source-stamp", "source-status"):
+    elif mode in (
+        "Prepare", "Inspect", "cold-uv", "source-install", "source-stamp", "source-status",
+        "source-start", "source-stop",
+    ):
         assert any(
             "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
             in call for call in calls
@@ -363,6 +368,45 @@ def test_bridge_source_status_reuses_bootstrap(
     record_property: Callable[[str, object], None],
 ) -> None:
     test_codespaces_installer_seed(seed, shell, materialized, "source-status", record_property)
+
+
+@pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] == "bash"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+@pytest.mark.parametrize("action", ("start", "stop"))
+@pytest.mark.parametrize("qualified", (False, True), ids=("optional", "source"))
+def test_bridge_lifecycle_reuses_parent_bootstrap(
+    seed: Seed, shell: str, materialized: bool, action: str, qualified: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    if qualified:
+        test_codespaces_installer_seed(
+            seed, shell, materialized, "source-" + action, record_property,
+        )
+    else:
+        seed.uv.rename(seed.uv.with_name("unavailable-" + seed.uv.name))
+        assert "COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN" not in seed.env
+        assert not (seed.scripts.parent / "runtime-source.json").exists()
+        entry = seed.scripts / "install.sh"
+        marker = "_initialize_source_runtime || exit 1\n"
+        text = entry.read_text()
+        assert text.count(marker) == 1
+        entry.write_text(text.replace(marker, marker + "exit 0\n"), encoding="utf-8")
+        before = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+        result = subprocess.run(
+            [support._host(shell), str(entry), action, "--install-dir", str(seed.root)],
+            capture_output=True, text=True, env=seed.env, cwd=seed.root.parent,
+            timeout=40, creationflags=support.FLAGS,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before
+        assert not seed.log.exists()
+        assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    record_property("bridge_lifecycle_bootstrap", json.dumps({
+        "shell": shell, "materialized": materialized, "action": action, "qualified": qualified,
+        "network": "disabled", "acquisitions": 0, "ambient_calls": 0,
+        "uv_lookups": 1 if qualified else 0,
+    }))
 
 
 @pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] == "bash"))
