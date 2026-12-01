@@ -522,13 +522,51 @@ the non-public approval conversation.
 
 ## Plan
 
+The [whole-frame assessment-or-gap audit](journal/2026/11.30-whole-frame-assessment-or-gap-audit.md)
+resolves that literal Validation criterion at the retained complete 574-issue
+basis: 568 particular unfinished-issue gaps, one canonical coordination
+contract and five explicitly excluded metadata-only identities. The
+[exact correspondence](graph/assessment-or-gap-current.json) binds all
+identities to existing evidence without new source admission or issue effects.
+Five primary Plan and ten global Validation gates remain OPEN; current inflow,
+final observation, historical dispositions and custody are not thereby settled.
+
+The [specific retained-gap audit and retry correction](journal/2026/11.30-specific-retained-gaps-and-retry-correction.md)
+give 33 generically labelled rows attributable issue-specific evidence in
+an additive typed overlay, without changing historical rows or reading held
+sources. The genuinely edited #15154 discussion now identifies OPEN #15164
+as its proposed fix; merge, Main availability and hosted validation remain.
+The retained complete count is 574 OPEN. That checkpoint kept all sixteen
+primary gates OPEN pending their actual acceptance, including the whole-frame
+assessment-or-gap audit; no issue update, closure or final unit occurs.
+
+The [parent-gate evidence map and two owned lifecycle requests](journal/2026/11.30-parent-gates-and-two-owned-lifecycle-requests.md)
+distinguish substantial settled evidence from the sixteen remaining campaign
+gates. Whole qualified #15178/#15179 remain useful unfinished work under
+their original claims. The complete paired 18:55:50 America/Los_Angeles
+observation is 574 OPEN: those two arrivals and no departures since 572.
+All primary Plan/Validation clauses, historical frames and source/custody
+limits remain unchanged; this is neither two closures nor parent completion.
+
+The [three audited Vault completions](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md#actual-final-units-and-acknowledged-completed-outcomes)
+verify #14570/#14587/#14628 independently CLOSED/COMPLETED through #14590,
+after reviewed #15160 and each original's separate final unit. Their originals,
+old implementation claim, exact disclosed acknowledgments and custody remain.
+The complete paired post-completion observation is 572 OPEN: those three
+departures, no arrivals and no unrelated departures since 575.
+The [specific native and forwarded-route keepers](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md#related-native-and-forwarded-route-requests-remain-open)
+retain #14813/#14970 without another source/native qualification or issue effect.
+New #15152/#15154 and the hosted-query/native-profile milestones remain useful
+OPEN work. Optional #11819 clarification stays unposted; all parent gates and
+source/resource limits remain.
+
 The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md#actual-new-generation-and-safe-no-post-outcome)
 now accounts for all 53 current #11819 automation discussions. A real new
 recurrence during review stopped the older 52-message clarification before
 any POST; its newly qualified whole report gives 40 Manager-first refusals
 and thirteen separate Resume/source-unit/artifact validation refusals.
-The revised exact clarification requires its own reviewed publication and
-fresh unchanged-generation/whole-preservation checks. Keep the record OPEN;
+The revised exact clarification is retained as unposted history rather than
+executed as optional commentary. Keep the record OPEN;
 no common cause, source/native completion, guard waiver or ownership transfer
 is claimed. At the retained 573-identity basis there remain 35 pending and
 476 current-retained studies, with every other category unchanged. This is
@@ -7842,9 +7880,14 @@ incumbent parent check state remains unchanged.
   duplicate/subsumed outcomes, dependencies, incompatible alternatives and
   ownership constraints. Shared vocabulary or a graph path alone never
   authorizes closure; each proposed transfer has complete direct acceptance.
-- [ ] Every eligible remaining issue has a current vision/effort assessment
+- [x] Every eligible remaining issue has a current vision/effort assessment
   or an explicit unresolved research gap; excluded issues are not silently
   omitted or ranked from their titles.
+  The [whole-frame audit](journal/2026/11.30-whole-frame-assessment-or-gap-audit.md)
+  and [exact correspondence](graph/assessment-or-gap-current.json) resolve
+  this literal disjunction for the retained 574 identities without claiming
+  whole technical fulfillment, opening held sources or renewing spent units.
+  Current-inflow maintenance and final-enumeration gates remain independent.
   The [complete command-boundary claim](journal/2026/11.23-fleet-lanes-origin-and-housekeeping-intake.md#later-14336-intake-discoverable-command-errors)
   retains #14336's reviewed-effort prerequisite, all native Windows/POSIX
   entry classes, primary-error and privacy boundaries, and separate installer/

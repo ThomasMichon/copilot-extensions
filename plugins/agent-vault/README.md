@@ -60,6 +60,17 @@ Python nor changes the selected slot. Missing UV or native admission support
 refuses before either application entry, without another provisioning attempt.
 Configuration-root/context selection, pin ownership, activation and readiness
 policy remain unchanged.
+Ordinary module forwarding uses the payload-local `scripts/command-errors.pyz`
+owner with the same admitted interpreter and isolation options. Gate failures
+use the packaged native fixed-cause helper without runtime acquisition.
+Canonical command-error discovery exposes bounded durable evidence; Windows
+additionally has qualified automatic entry/error-report scopes, while POSIX
+automatic workers remain off. Readiness and invocation-contract reads keep
+their isolated probe, and configuration-empty/first-use branches keep their
+existing policy. No credentials, argv, stdin, environment, output or exception
+values enter these records. Missing optional evidence assets report unavailable
+coverage and preserve the original command; wrapper return is not Vault request
+acceptance or service readiness.
 The legacy session bootstrap uses that same owner for its first stamp and
 version-drift provisioning, without a separate installer PID/reaping guard.
 It returns only `{}` and a diagnostic launch acknowledgement within its hook

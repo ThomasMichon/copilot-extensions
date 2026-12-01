@@ -200,6 +200,17 @@ Linked slots and failed slot-path inspection produce an unknown generation,
 not a certified build or an unhandled traversal error. Observation never
 starts or repairs the delegated writer.
 
+Standalone installer helpers use the prepared managed interpreter declared by
+`installer-instance-python-version.txt`, not an installed application, signed
+base or PATH Python. Explicit setup retains the existing UV prerequisite owner
+before preparing that helper; inspection never acquires prerequisites.
+POSIX root normalization is native and preserves lexical path semantics before
+Python is available. The Windows native driver's selected interpreter and
+closed-wheel input remain their existing owners' bindings. Windows checkout snapshots
+retain the standalone helper/support closure. See the
+[bootstrap qualification guide](tests/README.md) for the finite source controls;
+these are not installed-service or full-adoption evidence.
+
 Windows installation captures unavailable optional Python-launcher versions as
 verbose diagnostics, not install failures. Signed-base discovery stops at the
 first accepted candidate and reuses it only within that installer process,

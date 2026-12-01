@@ -5,10 +5,56 @@ param(
     [string]$SrcRoot = (Join-Path $HOME 'src'),
     [string]$Root = (Join-Path $HOME '.copilot-extensions'),
     [ValidatePattern('^(main|[0-9a-f]{40})$')][string]$BootstrapRevision = 'main',
+    [switch]$ForceNewFootprint,
     [switch]$Stage,
     [switch]$ClearTrial
 )
 $ErrorActionPreference = 'Stop'
+$userProfile = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { $env:USERPROFILE } else { $env:HOME }
+if (-not $userProfile -or -not [IO.Path]::IsPathRooted($userProfile) -or
+    -not [IO.Directory]::Exists($userProfile)) { throw 'Invalid user profile' }
+$policyDir = Join-Path $userProfile '.copilot-extensions'
+$policy = Join-Path $policyDir 'install-footprint'
+
+function Get-FootprintMode {
+    try { $directory = [IO.File]::GetAttributes($policyDir) }
+    catch [IO.FileNotFoundException] { return 'legacy' }
+    catch [IO.DirectoryNotFoundException] { return 'legacy' }
+    if (-not ($directory -band [IO.FileAttributes]::Directory) -or
+        ($directory -band [IO.FileAttributes]::ReparsePoint)) { throw "Invalid footprint selector directory: $policyDir" }
+    try { $attributes = [IO.File]::GetAttributes($policy) }
+    catch [IO.FileNotFoundException] { return 'legacy' }
+    if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+        throw "Invalid footprint selector path: $policy"
+    }
+    $size = ([IO.FileInfo]$policy).Length
+    if ($size -ge 3 -and $size -le 8) {
+        $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($policy))
+        if ($text -cmatch '\A(new|legacy)(?:\r?\n)?\z') { return $Matches[1] }
+    }
+    throw "Invalid footprint selector: $policy"
+}
+
+if ((Get-FootprintMode) -ne 'new') {
+    if (-not $ForceNewFootprint) {
+        throw "New footprint not enabled in $policy. Use -ForceNewFootprint to opt in."
+    }
+    [IO.Directory]::CreateDirectory($policyDir) | Out-Null
+    $tempPolicy = Join-Path $policyDir ('.install-footprint.' + [guid]::NewGuid().ToString('N'))
+    $stream = [IO.File]::Open($tempPolicy, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes("new`n")
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally { $stream.Dispose() }
+        $null = Get-FootprintMode
+        if ([IO.File]::Exists($policy)) { [IO.File]::Replace($tempPolicy, $policy, [NullString]::Value) }
+        else { [IO.File]::Move($tempPolicy, $policy) }
+    } finally { [IO.File]::Delete($tempPolicy) }
+    if ((Get-FootprintMode) -ne 'new') { throw 'Footprint opt-in not confirmed' }
+}
+
 $argsForDriver = @('--root', $Root, '--srcroot', $SrcRoot)
 if ($Repo) { $argsForDriver += @('--repo', $Repo) }
 if ($KnowledgeRepo) { $argsForDriver += @('--knowledge-repo', $KnowledgeRepo) }

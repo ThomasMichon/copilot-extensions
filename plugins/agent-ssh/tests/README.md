@@ -13,8 +13,17 @@ tools/run-tests payload-invocation --test-file tests/test_ssh_ready_source.py --
 
 Select `powershell` or `pwsh` for native Windows hosts. Missing prerequisites
 skip locally and are not qualification. The path-gated native workflow requires
-all 14 cases per addressed shell without skips on Linux, macOS and both Windows
-hosts. Windows argument transport explicitly exercises Legacy native passing.
+all 18 cases per addressed shell without skips on Linux, macOS and both Windows
+hosts. On Windows the four archive-unavailable and zero-report cases run in the
+shared `command-evidence-windows` matrix job so the remaining 14 keep the
+admission job within its eight-minute limit. Windows argument transport
+explicitly exercises Legacy native passing.
+
+The workflow keeps command admission and POSIX metadata in the
+`ssh-ready-admission-*` jobs. Early bootstrap, construction/feed and prepared
+removal run in separate `ssh-installer-admission-*` jobs. Each retains the
+eight-minute limit and every original selector and no-skip assertion; installer
+qualification cannot consume the command packet's cleanup and evidence budget.
 
 Each raw/materialized pair covers current, last-known-good and newest complete
 slots, a namespaced root with spaces/quotes/Unicode, and missing UV, provider or

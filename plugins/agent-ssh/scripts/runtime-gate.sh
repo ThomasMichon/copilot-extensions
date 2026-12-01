@@ -2,13 +2,31 @@
 # Installation driver contract: ssh-first-use-v1
 set -euo pipefail
 
+ssh_entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    local evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-ssh agent-ssh-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (SSH entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+ssh_entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || ssh_entry_fail "$code" explicit-error
+}
+trap 'ssh_entry_unhandled "$?"' ERR
+
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
 
 PAYLOAD_ROOT="${AGENT_SSH_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
     printf '[agent-ssh] owning payload root is unavailable.\n' >&2
-    exit 126
+    ssh_entry_fail 126 entrypoint-unavailable
 }
 
 SCRIPT_DIR="$PAYLOAD_ROOT/scripts"
@@ -39,7 +57,7 @@ resolve_runtime() {
     export AGENT_RT_ROOT
     if ! grep -Fq '# Trace contract: normal/read-only/ready-v1' "$RUNTIME_RESOLVER"; then
         printf '[agent-ssh] read-only runtime resolver is unavailable; update or repair the owning payload.\n' >&2
-        exit 126
+        ssh_entry_fail 126 entrypoint-unavailable
     fi
     local AGENT_RT_RESOLVE_TRACE_MODE=ready
     set +e
@@ -49,7 +67,7 @@ resolve_runtime() {
     set -e
     if [[ "$result" -ne 0 ]]; then
         printf '[agent-ssh] runtime resolver failed; update the owning installation.\n' >&2
-        exit 126
+        ssh_entry_fail 126
     fi
 }
 
@@ -62,18 +80,18 @@ admit_runtime_python() (
     fi
     if [[ ! -f "$provider" || ! -f "$capture" ]]; then
         printf '%s\n' '[agent-ssh] application runtime admission support is unavailable; use explicit setup.' >&2
-        return 126
+        ssh_entry_fail 126 entrypoint-unavailable
     fi
     uv="$(command -v uv)" || {
         printf '%s\n' '[agent-ssh] uv is unavailable; prepare the command prerequisites through explicit setup.' >&2
-        return 126
+        ssh_entry_fail 126 uv-unavailable
     }
     . "$capture"
     if ! capture_native_process 10 "$BASH" -c \
         '. "$1"; resolve_uv_runtime_python "$2" "$3"' \
         ssh-runtime-admission "$provider" "$expected" "$uv"; then
         printf '%s\n' '[agent-ssh] application runtime admission failed; use explicit setup.' >&2
-        return 126
+        ssh_entry_fail 126 python-unavailable
     fi
     printf '%s\n' "$__native_capture_output"
 )
@@ -87,13 +105,17 @@ run_runtime() {
     else
         unset COPILOT_EXTENSIONS_CONTEXT
     fi
+    if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
+        exec "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run agent-ssh agent-ssh-runtime agent_ssh -- "$@"
+    fi
+    printf '[agent-ssh] command evidence support unavailable; original command continues.\n' >&2
     exec "$AGENT_RT_PY" -m agent_ssh "$@"
 }
 
 [[ -f "$MODE_RUNNER" && -f "$JSON_QUERY" && -f "$RUNTIME_RESOLVER" &&
    -f "$INSTALLER" ]] || {
     printf '[agent-ssh] installation-context runtime support is unavailable.\n' >&2
-    exit 126
+    ssh_entry_fail 126 entrypoint-unavailable
 }
 
 RUNTIME_ROOT="$LEGACY_ROOT"
@@ -119,7 +141,7 @@ set -e
 if [[ "$RESOLUTION_RC" -ne 0 ]]; then
     printf '[agent-ssh] installation context could not be resolved: %s\n' \
         "$RESOLUTION" >&2
-    exit 126
+    ssh_entry_fail 126
 fi
 
 RESOLUTION_STATUS="$(json_get "$RESOLUTION" "$(json_path status)" 2>/dev/null || true)"
@@ -136,7 +158,7 @@ if [[ "$RESOLUTION_STATUS" == ready &&
       "$DESIRED_MODE" == legacy ]]; then
     if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
         printf '[agent-ssh] requested installation context is not active.\n' >&2
-        exit 126
+        ssh_entry_fail 126
     fi
 elif [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" &&
         "$RESOLUTION_STATUS" == provenance-blocked &&
@@ -152,7 +174,7 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
     CONTEXT="$(json_get "$RESOLUTION" "$(json_path context)" 2>/dev/null || true)"
     if [[ -z "$RUNTIME_ROOT" || -z "$CONTEXT" ]]; then
         printf '[agent-ssh] active installation context is incomplete.\n' >&2
-        exit 126
+        ssh_entry_fail 126
     fi
     VALIDATION_DURABLE_HOME="$CONTEXT"
     for _part in 1 2 3 4 5; do
@@ -166,19 +188,19 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
             --expected-payload-root "$PAYLOAD_ROOT"
     )" || {
         printf '[agent-ssh] installation context validation failed.\n' >&2
-        exit 126
+        ssh_entry_fail 126
     }
     VALIDATED_INSTALL_GENERATION="$(
         json_get "$VALIDATION" "$(json_path generation)" 2>/dev/null || true
     )"
     [[ "$VALIDATED_INSTALL_GENERATION" == "$INSTALL_GENERATION" ]] || {
         printf '[agent-ssh] installation context generation does not match governance.\n' >&2
-        exit 126
+        ssh_entry_fail 126
     }
 else
     printf '[agent-ssh] installation context blocks invocation: status=%s reason=%s.\n' \
         "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
-    exit 126
+    ssh_entry_fail 126
 fi
 
 resolve_runtime
@@ -188,21 +210,21 @@ fi
 
 if [[ -n "${AGENT_SSH_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-ssh] runtime not provisioned (AGENT_SSH_NO_SELFPROVISION set).\n' >&2
-    exit 1
+    ssh_entry_fail 1 python-unavailable
 fi
 
 if [[ "${AGENT_SSH_PINNED_CONTEXT+x}" == x ]]; then
     printf '[agent-ssh] pinned invocation requires a prepared owning runtime; provision independently.\n' >&2
-    exit 126
+    ssh_entry_fail 126 python-unavailable
 fi
 if [[ -n "$CONTEXT" || "$RUNTIME_ROOT" != "$LEGACY_ROOT" ||
       ( -n "${AGENT_SSH_HOME:-}" && "$AGENT_SSH_HOME" != "$LEGACY_ROOT" ) ]]; then
     printf '[agent-ssh] cold namespaced/custom-root provisioning requires explicit installation management.\n' >&2
-    exit 126
+    ssh_entry_fail 126 bootstrap-failed
 fi
 if [[ "${UPDATE_DRIVER_WITNESS+x}" == x ]]; then
     printf '[agent-ssh] nested first-use submission is unsupported; retain the current installation owner.\n' >&2
-    exit 126
+    ssh_entry_fail 126 bootstrap-failed
 fi
 PROJECT="$(pwd -P)"
 EXECUTION_ROOT="$HOME/.copilot-extensions/update-driver"
@@ -212,13 +234,13 @@ first_use() {
     if [[ ! -f "$driver" ]] ||
        ! grep -Fq '# Installation driver lifecycle contract: ssh-command-v1' "$driver"; then
         printf '[agent-ssh] packaged installation driver lacks the SSH stamp lifecycle contract.\n' >&2
-        exit 126
+        ssh_entry_fail 126 bootstrap-failed
     fi
     bash "$driver" "$EXECUTION_ROOT" "$payload" "$RUNTIME_ROOT" "$PROJECT" \
-        --installer-action "$action" --wait
+        --installer-action "$action" --wait || ssh_entry_fail "$?" bootstrap-failed
 }
 first_use "$PAYLOAD_ROOT" stamp-provision
 resolve_runtime
 [[ -z "$AGENT_RT_PY" ]] || run_runtime "$@"
 printf '[agent-ssh] driver completed without a resolvable runtime.\n' >&2
-exit 1
+ssh_entry_fail 1 bootstrap-failed

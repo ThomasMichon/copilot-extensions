@@ -540,6 +540,12 @@ def _cmd_live_sessions(args: argparse.Namespace) -> None:
 
     core = _core()
     action = getattr(args, "live_action", None)
+    if action in {None, "list"}:
+        print(
+            "[DEPRECATED] live-sessions listing; use agent-bridge list --active --fleet --json. "
+            "The registered-only JSON shape remains available during the compatibility window.",
+            file=sys.stderr,
+        )
     if action in {None, "list"} and (
         getattr(args, "all_sources", False) or getattr(args, "hosts", None)
     ):
@@ -778,7 +784,9 @@ def register_inventory_commands(sub: argparse._SubParsersAction[Any]) -> None:
     machines_p.add_argument("--all-projects", action="store_true", help="Show every topology machine instead of the cwd/--project scope")
     machines_p.set_defaults(func=_cmd_machines)
 
-    live_p = sub.add_parser("live-sessions", help="List/resolve registered live interactive CLI sessions")
+    live_p = sub.add_parser(
+        "live-sessions", help="Deprecated listing; use list --active --fleet (legacy controls retained)"
+    )
     live_sub = live_p.add_subparsers(dest="live_action")
     live_list_p = live_sub.add_parser("list", help="List registered live interactive CLI sessions")
     live_list_p.add_argument("--worktree-id", help="Filter by worktree id")

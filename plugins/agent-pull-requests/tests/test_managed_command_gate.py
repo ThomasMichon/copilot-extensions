@@ -34,7 +34,7 @@ prepared_python = _fixture.prepared_python
 @pytest.mark.parametrize("scenario", [
     "current", "lkg", "newest", "cell", "cell-changed", "missing-uv",
     "missing-provider", "missing-capture", "cell-missing-bootstrap", "cell-missing-admission",
-    "long-body", "cell-long-body",
+    "long-body", "cell-long-body", "archive-unavailable",
 ])
 @pytest.mark.parametrize("materialized", [False, True], ids=["raw", "materialized"])
 def test_ready_command_admits_exact_prepared_application(
@@ -49,7 +49,7 @@ def test_ready_command_admits_exact_prepared_application(
         pytest.skip(f"{host} unavailable")
     uv, application, bootstrap, store = prepared_python
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     cell = scenario.startswith("cell")
     root = tmp_path / "selected application's \u03bb root" if cell else home / ".agent-pull-requests"
     payload = tmp_path / "source/plugins/agent-pull-requests"
@@ -60,6 +60,7 @@ def test_ready_command_admits_exact_prepared_application(
     if materialized:
         previous = sys.path[:]
         try:
+            sys.path.insert(0, str(REPO / "tools"))
             owner = runpy.run_path(str(REPO / "tools/materialize_installer_engine.py"))
             for source, target in owner["derived_file_pairs"](
                 REPO, payload.parents[1], copied_consumer=(PLUGIN, payload),
@@ -185,6 +186,8 @@ def test_ready_command_admits_exact_prepared_application(
         (scripts / "bootstrap-python-version.txt").write_text("cpython@3.99.0\n", encoding="utf-8")
     elif scenario == "cell-missing-admission":
         admission.rename(admission.with_suffix(".unavailable"))
+    if scenario == "archive-unavailable":
+        (scripts / "command-errors.pyz").rename(scripts / "unavailable.pyz")
     arguments = ["inspect", "space value", 'quote"value', "", "end\\", "\u03bb", "1234", "True"]
     if scenario.endswith("long-body"):
         arguments[-2:-2] = ["--body", "x" * 8000 + "\U0001f642" * 1000 + "y" * 16000]
@@ -226,7 +229,9 @@ def test_ready_command_admits_exact_prepared_application(
         )
         command = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)]
     original_slot, original_payload = snapshot(slot), snapshot(payload)
-    positive = scenario in ("current", "lkg", "newest", "cell", "long-body", "cell-long-body")
+    positive = scenario in (
+        "current", "lkg", "newest", "cell", "long-body", "cell-long-body", "archive-unavailable",
+    )
     application_lookup = f"python find --no-project --managed-python --no-python-downloads {python}"
     bootstrap_lookup = (
         "python find --no-project --system --managed-python --no-python-downloads "
@@ -286,6 +291,21 @@ def test_ready_command_admits_exact_prepared_application(
                 [f"application-fd-{fd}" for fd in range(5, 10)]
                 + [f"caller-fd-{fd}" for fd in range(5, 10)]
             ) * (cycle + 1)
+    if os.name == "nt" and positive and scenario != "archive-unavailable":
+        reader = subprocess.run(
+            [str(python), "-I", str(scripts / "command-errors.pyz"), "traces", "--limit", "50"],
+            env=env, capture_output=True, text=True, timeout=15, creationflags=HEADLESS,
+        )
+        assert reader.returncode == 0, reader.stderr
+        records = json.loads(reader.stdout)["records"]
+        returned = [
+            item for item in records
+            if item["source"] == "agent-pull-requests-runtime" and item["code"] == "application-system-exit"
+        ]
+        assert len(returned) == 2 and all(item["exit_code"] == 37 for item in returned), reader.stdout
+        assert "foreground input" not in json.dumps(records)
+    if scenario == "archive-unavailable":
+        assert "evidence support unavailable; original command continues" in result.stderr
     record_property("pull_requests_command_admission", json.dumps({
         "shell": host, "scenario": scenario, "materialized": materialized,
         "samples_seconds": samples, "network": "disabled", "runtime_python": "3.10.20",

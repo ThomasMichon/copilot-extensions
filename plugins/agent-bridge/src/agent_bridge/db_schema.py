@@ -177,6 +177,10 @@ class _SchemaMixin:
             item[1] for item in conn.execute("PRAGMA table_info(turns)")
         }:
             conn.execute("ALTER TABLE turns ADD COLUMN native_admission_json TEXT")
+        if "native_content_origin_json" not in {
+            item[1] for item in conn.execute("PRAGMA table_info(turns)")
+        }:
+            conn.execute("ALTER TABLE turns ADD COLUMN native_content_origin_json TEXT")
         live_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(live_messages)").fetchall()
         }

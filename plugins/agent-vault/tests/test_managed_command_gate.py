@@ -50,7 +50,7 @@ def test_ready_command_admits_before_application_and_pin_validation(
         pytest.skip(f"{host} unavailable")
     uv, bootstrap, application, store = prepared_python
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     legacy = home / ".agent-vault"
     root = tmp_path / "selected application's \u03bb root" if scenario == "namespaced" else legacy
     payload = tmp_path / "source/plugins/agent-vault"
@@ -61,6 +61,7 @@ def test_ready_command_admits_before_application_and_pin_validation(
     if materialized:
         previous = sys.path[:]
         try:
+            sys.path.insert(0, str(REPO / "tools"))
             owner = runpy.run_path(str(REPO / "tools/materialize_installer_engine.py"))
             for source, target in owner["derived_file_pairs"](
                 REPO, payload.parents[1], copied_consumer=(PLUGIN, payload),
@@ -88,7 +89,7 @@ def test_ready_command_admits_before_application_and_pin_validation(
     if os.name != "nt":
         for name in ("bash", "dirname", "awk", "tr", "sed", "date", "sort", "find",
                      "mktemp", "mkfifo", "sleep", "rm", "rmdir", "mkdir", "cat",
-                     "grep", "cut", "flock", "ln", "readlink", "cksum"):
+                     "grep", "cut", "flock", "ln", "readlink", "cksum", "stat", "tail", "mv"):
             executable = shutil.which(name)
             if name == "flock" and sys.platform == "darwin":
                 continue
@@ -191,7 +192,9 @@ def test_ready_command_admits_before_application_and_pin_validation(
         harness = tmp_path / "invoke.ps1"
         quoted = ",".join("'" + value.replace("'", "''") + "'" for value in arguments)
         harness.write_text(
-            "$PSNativeCommandArgumentPassing='Legacy'\n"
+            ("$PSNativeCommandArgumentPassing='Standard'\n" if host == "powershell" else
+             "$PSNativeCommandArgumentPassing='Legacy'\n")
+            +
             f"$forward=@({quoted})\n& '{str(payload / 'bin/agent-vault.ps1').replace(chr(39), chr(39)*2)}' @forward\n"
             "exit $LASTEXITCODE\n", encoding="utf-8-sig",
         )
@@ -221,6 +224,31 @@ def test_ready_command_admits_before_application_and_pin_validation(
         calls = uv_log.read_text(encoding="utf-8").splitlines() if uv_log.exists() else []
         assert calls == ([] if missing else [expected_lookup] * (cycle + 1)), result.stdout + result.stderr
         assert validation.exists() is (pinned and not missing)
+        if scenario in {"current", "missing-uv", "missing-provider", "pinned-rejected"}:
+            reader_env = {key: value for key, value in env.items() if key not in {"PYTHONPATH", "PYTHONHOME"}}
+            readback = subprocess.run(
+                [str(bootstrap), "-I", "-B", str(scripts / "command-errors.pyz"), "recent"],
+                env=reader_env, capture_output=True, text=True, timeout=15, creationflags=HEADLESS,
+            )
+            assert readback.returncode == 0, readback.stderr
+            assert "foreground input" not in readback.stdout and 'quote\\"value' not in readback.stdout
+            records = cast(list[dict[str, object]], json.loads(readback.stdout)["records"])
+            diagnostic = result.stdout + result.stderr + readback.stdout + readback.stderr
+            native_supported = (
+                host == "bash" and sys.platform == "linux"
+                or host != "bash" and os.name == "nt"
+            )
+            if not missing and not rejected or native_supported:
+                expected_cause = "python-unavailable" if missing else (
+                    "runtime-selection-failed" if rejected else "nonzero-exit"
+                )
+                assert any(
+                    row["command"] == "agent-vault" and row["code"] == expected_cause
+                    for row in records
+                ), diagnostic
+            else:
+                assert not records, diagnostic
+                assert "command evidence unavailable" in result.stderr, diagnostic
         if missing or rejected:
             assert not result.stdout and not proof.exists(), result.stdout + result.stderr
             continue

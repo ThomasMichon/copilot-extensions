@@ -328,7 +328,7 @@ capabilities.
 
 ## agent-bridge integration
 
-For deterministic `<prefix>-<n>` names, namespace resolution uses exact driver inspection instead of inventory. It checks every driver fleet that can own the name and refuses conflicting results, including a distinct Docker container with that name. A single inspection does not establish bare ID ownership.
+For deterministic `<prefix>-<n>` names, namespace resolution, exec and target-repository lookup use exact driver inspection instead of inventory. They check every driver fleet that can own the name and refuse conflicting results, including a distinct Docker container with that name. A single inspection does not establish bare ID ownership.
 
 For driver members, Bridge sends the Docker-shaped hosting checks through `agent-containers runtime-proxy`. When exactly one configured driver fleet owns the name, the provider advertises `venue.runtime_proxy` version 1. Bridge passes `--fleet`, `--member`, `--expected-runtime`, and the full instance ID. The proxy rechecks ownership, driver registration, and Docker name collisions without listing fleet members. Bridge runs the responding provider with its declared installation and config settings, including unset overrides, and removes `PYTHONPATH` and `PYTHONHOME` as the runtime gate does.
 

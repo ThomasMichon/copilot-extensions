@@ -197,6 +197,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         spawn_fn: SpawnFn,
         repo: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
         max_concurrent: int = 1,
         max_attempts: int = 3,
         label_max_attempts: Mapping[str, int] | None = None,
@@ -249,6 +250,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         self._configured_pool_mode = False
         self.repo = repo
         self.labels = set(labels) if labels else None
+        #: Tasks carrying any of these labels belong to another lane; never claimed here.
+        self.reject_labels = set(reject_labels or ())
         self.max_concurrent = max(1, int(max_concurrent))
         #: Legacy failed-spawn bound; zero disables dead-lettering.
         self.max_attempts = max(0, int(max_attempts))
@@ -490,6 +493,8 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 continue  # operator hold (Phase 1's Pause primitive) blocks re-queue
             if not self._matches_pool(t):
                 continue  # not opted in
+            if self.reject_labels & set(t.get("labels") or []):
+                continue  # rejected label: blocks new claims only, never settling owned tasks
             out.append(t)
         out.sort(key=lambda t: t.get("created_at") or 0)
         return out

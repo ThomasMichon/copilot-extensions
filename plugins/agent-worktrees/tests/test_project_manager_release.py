@@ -1,0 +1,141 @@
+"""Ordinary project updates must not ask a stale Manager to verify its successor."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import update_driver
+
+from agent_worktrees import config, manager_launch_cli, manager_recovery, update_cli
+
+
+@pytest.mark.parametrize("outcome", ["prepared", "current-reader", "adoption-changed", "child-refused"])
+def test_prepare_project_manager_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    def write(path: Path, data: bytes = b"") -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    root = tmp_path / "manager"
+    slot = root / "versions" / "0.7.251-dev1"
+    payload = slot / "payload"
+    selector = root / "current-version"
+    write(selector, slot.name.encode())
+    write(payload / "pyproject.toml", b'[project]\nname="copilot-extensions-worktree-manager"\n')
+    source = payload / "src/worktree_manager/source_config.py"
+    write(source, f"DEFAULT_REPO = {str(tmp_path)!r}\nDEFAULT_REF = 'main'\n".encode())
+    helper = Path("libs/versioned-runtime/standalone_build.py")
+    write(payload / "scripts/runtime-input-provider" / helper, b"current" if outcome == "current-reader" else b"old")
+    python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    write(python)
+
+    package = tmp_path / "installed" / "agent_worktrees"
+    scripts = package / "_runtime_assets/scripts"
+    entry = scripts / "project_manager_update.py"
+    write(entry)
+    write(scripts / "project-manager-release" / helper, b"current")
+    monkeypatch.setattr(manager_recovery, "__file__", str(package / "manager_recovery.py"))
+    monkeypatch.setattr(manager_recovery, "sys", SimpleNamespace(prefix=str(tmp_path / "installed")))
+    command = (str(root / "manager"),)
+    adoption = manager_recovery.Adoption(
+        root, command, ((selector, hashlib.sha256(selector.read_bytes()).hexdigest()),),
+        tmp_path / "registry", (), (0, 0, 0, 0),
+    )
+    monkeypatch.setattr(manager_recovery, "adopted_manager", lambda: adoption)
+    monkeypatch.setattr(update_driver, "participant_environment", lambda: {"TEST_WITNESS": "owned"})
+    monkeypatch.setattr(manager_launch_cli, "_agent_worktrees_launch_command", Mock(return_value=["engine"]))
+
+    events: list[str] = []
+
+    @contextmanager
+    def lease(selected_root: Path, version: str) -> Iterator[None]:
+        assert (selected_root, version) == (root, slot.name)
+        events.append("lease")
+        if outcome == "adoption-changed":
+            source.write_bytes(b"changed")
+        try:
+            yield
+        finally:
+            events.append("release")
+
+    monkeypatch.setattr(manager_recovery, "_runtime_api", lambda: SimpleNamespace(retention_lease=lease))
+
+    def run(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float, durable_effects: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        assert events == ["lease"]
+        events.append("launch")
+        assert argv[:-1] == [str(python), "-I", "-B", str(entry), str(root)]
+        evidence = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
+        assert evidence["root"] == str(root)
+        assert [str(source), hashlib.sha256(source.read_bytes()).hexdigest()] in evidence["evidence"]
+        assert env["TEST_WITNESS"] == "owned" and env["WORKTREE_MANAGER_ROOT"] == str(root)
+        assert durable_effects
+        return subprocess.CompletedProcess(argv, 3 if outcome == "child-refused" else 0, "", "invalid artifact")
+
+    monkeypatch.setattr(manager_recovery, "_run", run)
+    if outcome in ("adoption-changed", "child-refused"):
+        reason = "adoption/source changed" if outcome == "adoption-changed" else r"exit 3.*invalid artifact"
+        with pytest.raises(manager_recovery.RecoveryRefused, match=reason):
+            manager_recovery.prepare_project_manager_release(command, "example")
+        assert selector.read_text() == slot.name
+    else:
+        manager_recovery.prepare_project_manager_release(command, "example")
+    assert events == {
+        "current-reader": [], "adoption-changed": ["lease", "release"],
+        "prepared": ["lease", "launch", "release"], "child-refused": ["lease", "launch", "release"],
+    }[outcome]
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["published-release", "invalid-release"])
+def test_project_update_admits_release_before_manager_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid: bool,
+) -> None:
+    root = tmp_path / "manager"
+    root.mkdir()
+    selector = root / "current-version"
+    selector.write_text("0.7.251-dev1", encoding="utf-8")
+    command = (str(tmp_path / "registered-manager"),)
+    calls: list[str] = []
+
+    def prepare(selected: tuple[str, ...], project: str) -> None:
+        assert tuple(selected) == command and project == "example"
+        calls.append("preparation")
+        if not valid:
+            raise ValueError("artifact digest mismatch")
+        selector.write_text("0.7.261-dev1", encoding="utf-8")
+
+    def exec_manager(executable: str, argv: list[str], env: dict[str, str]) -> None:
+        assert executable == command[0]
+        assert argv == [*command, "update", "--project", "example"]
+        calls.append("manager")
+        assert selector.read_text(encoding="utf-8") == "0.7.261-dev1"
+        raise SystemExit(0)
+
+    monkeypatch.setattr(update_cli, "_usable_worktree_manager", lambda: command)
+    monkeypatch.setattr(config, "active_project", lambda: "example")
+    core = SimpleNamespace(_exec_worktree_manager=manager_launch_cli._exec_worktree_manager)
+    monkeypatch.setattr(update_cli, "_core", lambda: core)
+    monkeypatch.setattr(update_cli, "_invocation_update_context", lambda: None)
+    monkeypatch.setattr(manager_launch_cli, "platform", SimpleNamespace(system=lambda: "Linux"))
+    monkeypatch.setattr(manager_launch_cli, "_agent_worktrees_launch_command", Mock(return_value=["engine"]))
+    monkeypatch.setattr(os, "execvpe", exec_manager)
+    monkeypatch.setattr(manager_recovery, "prepare_project_manager_release", prepare)
+    if valid:
+        with pytest.raises(SystemExit) as launched:
+            update_cli.manager_handoff(argparse.Namespace())
+        assert launched.value.code == 0
+    else:
+        assert update_cli.manager_handoff(argparse.Namespace()) == 1
+    assert calls == (["preparation", "manager"] if valid else ["preparation"])
+    if not valid:
+        assert selector.read_text(encoding="utf-8") == "0.7.251-dev1"

@@ -438,6 +438,8 @@ function Write-Step { param([string]$Msg) Write-Host "  ...    $Msg" -Foreground
 function Write-Warn { param([string]$Msg) Write-Host "  [WARN] $Msg" -ForegroundColor Yellow }
 
 . (Join-Path $PSScriptRoot '..\..\..\libs\installer-engine\installer-engine.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:BridgeInstallerSelection = $null
 
 Set-Item -Path Function:Ensure-UvShared -Value ${function:Ensure-Uv}
 Set-Item -Path Function:Invoke-UvPipInstallResilientShared -Value ${function:Invoke-UvPipInstallResilient}
@@ -662,20 +664,9 @@ function Ensure-RuntimeSlotRetention {
 
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    if ($env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON) {
-        return $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON
-    }
-    <# A python to run the stdlib-only versioned_runtime.py helper BEFORE the
-       slot venv exists (e.g. the pre-build toss). Prefers a signed base python,
-       then python3/python on PATH. Returns $null if none found. #>
-    $sb = Get-SignedBasePython
-    if ($sb) { return $sb }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | Select-Object -First 1
-        if ($c) { return $c.Source }
-    }
-    return $null
+    if ($script:driverPython) { return $script:driverPython }
+    if (-not $script:BridgeInstallerSelection) { Initialize-BridgeBootstrap -Operation Inspect }
+    return $script:BridgeInstallerSelection.Python
 }
 
 function Get-SourceRuntimeIdentity {
@@ -706,9 +697,8 @@ function Initialize-SourceRuntime {
     } catch [System.IO.DirectoryNotFoundException] {
         if (-not (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN)) { return }
     }
-    if (-not $WheelProfile -and -not $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON) {
-        $seedPython = Resolve-NativeBootstrapPython -Action $Action -Root $InstallDir
-        if ($seedPython) { $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $seedPython }
+    if (-not $WheelProfile -and -not $script:driverPython -and -not $script:BridgeInstallerSelection) {
+        Initialize-BridgeBootstrap -Operation Inspect
     }
     $script:SourceRuntimeIdentity = Get-SourceRuntimeIdentity
     $script:SrcVersion = ($SourceRuntimeIdentity | ConvertFrom-Json).runtime_version
@@ -1336,6 +1326,9 @@ function Resolve-VendoredLib {
     if (Test-Path (Join-Path $candidate 'pyproject.toml')) {
         return (Resolve-Path $candidate).Path
     }
+    if (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue) {
+        throw "Source-qualified payload is missing its materialized library: $LibName"
+    }
 
     # 2. Relative path (git checkout layout)
     $candidate = Join-Path $PluginDir "..\..\libs\$LibName"
@@ -1343,31 +1336,50 @@ function Resolve-VendoredLib {
         return (Resolve-Path $candidate).Path
     }
 
-    # 3. Git repo registry (~/.git-repos) -- use Python for safe YAML parsing
+    # 3. Optional registry lookup uses only prepared Python and bundled support.
     $gitRepos = Join-Path $env:USERPROFILE '.git-repos'
     if (Test-Path $gitRepos) {
+        $registryCallerPath = $env:PATH
         try {
-            $result = & python3 -c @"
-import pathlib, os
-try:
-    import yaml
-except ImportError:
+            $readerDir = $PSScriptRoot
+            if (-not [IO.File]::Exists((Join-Path $readerDir 'resolve_effective_config.py'))) {
+                $readerDir = Join-Path $PSScriptRoot '../../agent-index/scripts'
+            }
+            foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+                if (-not [IO.File]::Exists((Join-Path $readerDir $name))) {
+                    throw 'Optional registry reader support is unavailable.'
+                }
+            }
+            $python = Get-BootstrapPython
+            if (-not $python) { throw 'Prepared registry interpreter is unavailable.' }
+            . (Join-Path (Get-BridgeInstallerSupport) 'bootstrap-uv.ps1')
+            $probe = @'
+import pathlib, os, sys
+sys.path.insert(0, sys.argv[1])
+from resolve_effective_config import _load_yaml_mapping
+state, reg = _load_yaml_mapping(pathlib.Path(sys.argv[2]))
+if state != "ready":
     raise SystemExit(1)
-reg = yaml.safe_load(pathlib.Path.home().joinpath('.git-repos').read_text())
 repo = (reg or {}).get('repos', {}).get('copilot-extensions', {})
 if repo:
     p = repo.get('path', os.path.join(reg.get('srcroot', ''), 'copilot-extensions'))
     p = os.path.expanduser(p)
-    lib = os.path.join(p, 'libs', '$LibName')
+    lib = os.path.join(p, 'libs', sys.argv[3])
     if os.path.isfile(os.path.join(lib, 'pyproject.toml')):
         print(lib)
         raise SystemExit(0)
 raise SystemExit(1)
-"@ 2>$null
+'@
+            $nativeError = ''
+            $result = Invoke-Hidden -FilePath $python -ArgList @(
+                '-I', '-S', '-B', '-X', 'utf8', '-c', $probe, $readerDir, $gitRepos, $LibName
+            ) -Environment (Get-UvBootstrapEnvironment) -InputText '' -ErrorOutput ([ref]$nativeError) `
+                -TimeoutMilliseconds 30000 -CleanupMilliseconds 3000 `
+                -CaptureEncoding ([Text.UTF8Encoding]::new($false))
             if ($LASTEXITCODE -eq 0 -and $result) {
                 return $result.Trim()
             }
-        } catch { }
+        } catch { } finally { $env:PATH = $registryCallerPath }
     }
 
     # 4. Common checkout path (repo exists but registry absent/stale)
@@ -2688,6 +2700,35 @@ function Materialize-SnapshotInstallerEngine {
         $source = Resolve-SnapshotInstallerEngineSource -Ext $ext
         $destination = Join-Path $scriptsDir $name
         if ([System.IO.Path]::GetFullPath($source) -ne [System.IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $support = Get-BridgeInstallerSupport
+    foreach ($name in @(
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $support $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $nativeSupport = if ($support -eq $PSScriptRoot) { $support }
+        else { Join-Path $PSScriptRoot '../../../libs/agent-procutil/src/agent_procutil' }
+    foreach ($name in @('native_owned.sh', 'native_capture.sh')) {
+        $source = Join-Path $nativeSupport $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $readerSupport = if ($support -eq $PSScriptRoot) { $support }
+        else { Join-Path $PSScriptRoot '../../agent-index/scripts' }
+    foreach ($name in @('resolve_effective_config.py', 'config_schema.py', 'config_yaml.py')) {
+        $source = Join-Path $readerSupport $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
@@ -4189,6 +4230,17 @@ function Write-InstallerLifecycle {
     }
 }
 
+if (-not $WheelProfile -and -not $driverPython -and -not $ForceTaskRepair) {
+    if (-not $DryRun -and $Action -in @('install', 'update', 'provision')) {
+        if (-not (Ensure-Uv)) { throw 'UV prerequisite setup failed before installer helper preparation.' }
+        Initialize-BridgeBootstrap -Operation Prepare
+    } elseif ($Action -in @('stamp', 'status') -and (
+        (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+        (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+    )) {
+        Initialize-BridgeBootstrap -Operation Inspect
+    }
+}
 $script:InstallerLifecycleAction = if ($ForceTaskRepair) { '' }
     elseif ($Action -in @('install', 'provision')) { 'install' }
     elseif ($Action -in @('update', 'start', 'stop')) { $Action } else { '' }

@@ -1,0 +1,9 @@
+{
+  "comment": "Start a standalone Worktrees app from its own selected slot and isolate its state from the legacy marketplace installation.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

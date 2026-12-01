@@ -70,7 +70,7 @@ source-change authority.
 | # | Goal | Each sweep must show |
 |---|------|----------------------|
 | G1 | **Discover the fleet regularly** from every declared roster and topology source | A per-venue coverage line: read, or a gap with the literal error |
-| G2 | **Keep every target on-charter and drive it to resolution**: correct detours, tangents and loops, and move completion charters toward finalization | A disposition per live head (running, required wait, productive wait or waste); for every waste, a steer within scope or a recorded reason not to send one (in read-only mode, the recommended steer); for every completion target, its remaining acceptance and the resolution step due; for every infrastructure blocker, its repair rung or recommendation |
+| G2 | **Keep every target on-charter and drive it to resolution**: correct detours, tangents and loops, and move completion charters toward finalization | A disposition per live head (running, required wait, productive wait or waste); for every waste, a steer within scope or a recorded reason not to send one (in read-only mode, the recommended steer); for every non-indefinite target, its [path to finalization](references/path-to-finalization.md) (remaining acceptance, next step, owner, blocker, ending complete or park, with park conditional on the native PR, effort-transfer and obligation gates); an exploratory target's path is owned by the operator (next step: set a goal with the operator, or conclude), and the monitor sends that agent no steer; for every infrastructure blocker, its repair rung or recommendation |
 | G3 | **Find weak points in guidance, efforts and charters** that let agents drift, and propose fixes | Each new finding mapped to a [weak-point catalogue](assets/WEAK-POINTS.md) pattern with a proposed fix, or "no new pattern" |
 | G4 | **Find weak points in this monitor's own charter, skill and readers**, and recommend improvements | Reader corrections and monitor blind spots captured per [self-improvement](references/self-improvement.md), or "none" |
 | G5 | **Recur until confident** every target works under optimum guidance (recorded recurring assignments only) | Current cadence and consecutive healthy-sweep count; the confidence cadence relaxes only after the charter's required healthy sweeps (default two), a sweep with a coverage gap or unknown target earns no healthy credit, and any waste finding returns it to the confidence cadence |
@@ -83,7 +83,10 @@ unnecessary. A monitor that drives charters to resolution sees churn:
 completion agents finalize and drop out, and new ones replace them. Under a
 recurring assignment, run until its recorded end
 condition and report confidence per goal; **never self-declare an open-ended
-assignment done**.
+assignment done**. For a recurring fleet assignment, the fleet duty is not
+done unless every target worktree reads FINAL or ACTIVE, or none remain, and
+even then the monitor keeps every agent active; see
+[done state](references/path-to-finalization.md#done-state).
 
 ## 1. Establish the charter
 
@@ -165,6 +168,14 @@ worktrees per project on each host with the native `fleet` or `list --json`
 reader and its derived `state`, never a session-history sweep. A project or
 host that was not read is a coverage gap, not zero active work.
 
+**Targets are worktrees, not machines.** A recurring fleet charter targets
+every worktree of the monitor's own harness repository that has an assigned
+agent and is not finalized, including dormant and crashed ones. Machines only
+help find them: a worktree on an unreached or held machine stays a target,
+recorded as `unobserved` with its reason. Worktrees created in service of
+another worktree, and other harness repositories' worktrees, are not targets.
+See [target set](references/path-to-finalization.md#target-set).
+
 Capture source and observation time. Distinguish running, live-idle, explicitly
 held, terminal and unknown. Include live-idle owners with outstanding assigned
 work. Deduplicate paired worktrees, represented sessions and subordinate agents;
@@ -212,7 +223,10 @@ indefinite service) or **exploratory** (no goal set yet). An indefinite
 reviewer is judged by intake coverage and response latency, not by whether it
 ever stops. **Handle exploratory agents with a light touch**: an agent in
 design discussion or a back-and-forth with the operator is not forced to move.
-Once an agent is set to work with a goal, stay on its case. Changed operator
+Do not interfere with open-ended, operator-guided exploration: send it no
+steer, and set its goal with the operator first, by proposing one to the
+operator, never to the agent. Once an agent is set to work with a goal,
+actively drive it and stay on its case. Changed operator
 intent can legitimately enlarge a goal; a child PR, review round or worktree
 title cannot. The agent's own charter stays authoritative. When it is missing
 or diverges, steer the agent to backfill or reconcile it, rather than
@@ -277,7 +291,7 @@ diagnosis, one changed next action and one observable exit. Prioritize:
 For completion targets, choose the resolution step from
 [driving to resolution](references/agent-charters.md#drive-completion-charters-to-resolution):
 the next criterion, the finish line or a charter rework. Standing targets get
-only the on-course check. Exploratory targets get no completion pressure.
+only the on-course check. Exploratory targets get no steer at all.
 
 Repetition is a diagnostic signal, not an automatic failure count. Compare
 source, selector, hypothesis, environment and result. Do not lower a required
@@ -420,6 +434,12 @@ effects under their recorded grants:
   conflicting execution has ended. R4 uses native succession, preserves
   predecessor lineage, and is reported as recovery only after the successor is
   verified as the authoritative native head.
+- **Dormant resume.** As resources free up, resume dormant and crashed
+  targets one at a time on a saturated host, ordered by aggregate-goal
+  priority, then work others wait on, then age, under the recovery or
+  head-reactivation grant. Steer a dormant target whose work is not needed
+  soon to park. See
+  [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
 - **Planned lifecycle.** Stop, update, restart or cycle a persistent agent only
   at a safe checkpoint, under a recorded planned-lifecycle scope. The
   dispatcher or the maintainer may request it; the monitor executes it.

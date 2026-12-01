@@ -7,10 +7,10 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from . import config as cfg
 from . import worktrees_observation_contract as observations
@@ -22,6 +22,13 @@ from .worktrees_projection_index import (
     ProjectionUnavailable,
     Selection,
 )
+
+if TYPE_CHECKING:
+    from .hook_facts_publication import HookFactsPublisher
+    from .status_monitor_cutover import ControlServer
+
+_Document = dict[str, Any]
+_Stream = Callable[[_Document, Callable[[], bool]], Iterator[_Document]]
 
 CONTRACT_VERSION = 1
 READ_ACTION = "worktrees-read"
@@ -46,7 +53,7 @@ _FIELDS = frozenset(
 )
 
 
-def request_selection(payload: dict) -> tuple[str, dict]:
+def request_selection(payload: _Document) -> tuple[str, _Document]:
     if not isinstance(payload, dict) or set(payload) - _FIELDS:
         raise ProjectionError("invalid current-roster request fields")
     if type(payload.get("contract_version")) is not int:
@@ -56,7 +63,7 @@ def request_selection(payload: dict) -> tuple[str, dict]:
     project = _identity(payload.get("project"), name="project")
     if cfg._PROJECT_NAME_RE.fullmatch(project) is None:
         raise ProjectionError("invalid project")
-    selection = {}
+    selection: _Document = {}
     for name in ("worktree_id", "codename", "status_filter", "platform_filter"):
         value = payload.get(name)
         selection[name] = value
@@ -120,16 +127,20 @@ class WorktreesRuntime:
     """No request callback loads records or waits for the owner's state lock."""
 
     @classmethod
-    def for_monitor(cls, wake, admitted, context, *, interval: float = 30.0):
+    def for_monitor(
+        cls, wake: threading.Event, admitted: Callable[[], bool], context: _Document | None,
+        *, interval: float = 30.0,
+    ) -> WorktreesRuntime:
         import os
 
         from . import status_monitor_cutover, status_monitor_runtime
+        from .app_footprint import projection_path
         from .hook_facts_publication import HookFactsPublisher
         from .runtime_identity import PROCESS_GENERATION
 
         root = status_monitor_runtime._aw_runtime_home()
         return cls(
-            root / "worktrees-current.sqlite3", wake=wake, admitted=admitted,
+            projection_path(root), wake=wake, admitted=admitted,
             elected=lambda: status_monitor_cutover.active_generation_for_pid(os.getpid()) is not None,
             hook_facts=HookFactsPublisher(
                 root, PROCESS_GENERATION, project_root=cfg.project_dir, context=context,
@@ -138,8 +149,10 @@ class WorktreesRuntime:
         )
 
     def __init__(
-        self, db_path: Path, *, wake=None, now=time.monotonic, elected=None, admitted=None,
-        hook_facts=None, freshness_bound: float = freshness_bound_for(30.0),
+        self, db_path: Path, *, wake: threading.Event | None = None,
+        now: Callable[[], float] = time.monotonic, elected: Callable[[], bool] | None = None,
+        admitted: Callable[[], bool] | None = None, hook_facts: HookFactsPublisher | None = None,
+        freshness_bound: float = freshness_bound_for(30.0),
     ) -> None:
         from .worktrees_feed import WorktreesFeed
 
@@ -182,7 +195,7 @@ class WorktreesRuntime:
         self.refreshes = RefreshRequests()
 
     @property
-    def _read_elected(self):
+    def _read_elected(self) -> Callable[[], bool] | None:
         return self._elected if self._admitted is None else self._admitted
 
     def activate(self) -> None:
@@ -251,12 +264,12 @@ class WorktreesRuntime:
         if self.hook_facts is not None:
             self.hook_facts.close()
 
-    def health(self) -> dict:
+    def health(self) -> _Document:
         from .worktrees_feed import BOOTSTRAP_CAPABILITY, FEED_CAPABILITY
         from .worktrees_refresh import CAPABILITY as REFRESH_CAPABILITY
 
         with self._lock:
-            result = {
+            result: _Document = {
                 "capabilities": [
                     CAPABILITY, FEED_CAPABILITY, BOOTSTRAP_CAPABILITY, REFRESH_CAPABILITY,
                     observations.CAPABILITY, "picker-bootstrap-v1",
@@ -282,19 +295,19 @@ class WorktreesRuntime:
             }
         return result
 
-    def observation_read(self, payload: dict) -> dict:
+    def observation_read(self, payload: _Document) -> _Document:
         return self.observations.point(payload)
 
-    def observation_history(self, payload: dict) -> dict:
+    def observation_history(self, payload: _Document) -> _Document:
         return self.observations.point(payload, history=True)
 
-    def observation_status(self) -> dict:
+    def observation_status(self) -> _Document:
         return self.observations.status()
 
-    def native_compute(self, kind: str, payload: dict) -> dict:
+    def native_compute(self, kind: str, payload: _Document) -> _Document:
         return self.native_observations.compute(kind, payload)
 
-    def observation_counts(self, server) -> dict[str, int]:
+    def observation_counts(self, server: ControlServer) -> dict[str, int]:
         from .owner_observation_transport import FEED_ACTION, HISTORY_ACTION, READ_ACTION
 
         counts = self.observations.counts()
@@ -309,7 +322,7 @@ class WorktreesRuntime:
             **self.native_observations.counts(),
         }
 
-    def observation_busy(self, server) -> list[str]:
+    def observation_busy(self, server: ControlServer) -> list[str]:
         return [key for key, count in self.observation_counts(server).items() if count]
 
     def observation_wait_closed(self, timeout: float) -> None:
@@ -321,37 +334,40 @@ class WorktreesRuntime:
         ):
             raise ObservationError("observation requests have not settled", "unavailable")
 
-    def agenda_handle(self, action: str, payload: dict) -> dict:
+    def agenda_handle(self, action: str, payload: _Document) -> _Document:
         return (
             self.agendas.publish(payload) if action == "agenda-publish"
             else self.agendas.read(payload)
         )
 
     def stream(
-        self, action: str, payload: dict, disconnected: Callable[[], bool],
-    ) -> Iterator[dict]:
+        self, action: str, payload: _Document, disconnected: Callable[[], bool],
+    ) -> Iterator[_Document]:
         from .owner_observation_contract import error
         from .owner_observation_transport import FEED_ACTION
 
         if action == FEED_ACTION:
             return self.observations.stream(payload, disconnected)
+        reader: _Stream
         if action == "agenda-feed":
-            return self.agendas.stream(payload, disconnected)
-        if action == "worktrees-feed":
-            return self.feed.stream(payload, disconnected)
-        return iter((error("unsupported-action", "action is not a held observation feed"),))
+            reader = cast(_Stream, self.agendas.stream)
+        elif action == "worktrees-feed":
+            reader = cast(_Stream, self.feed.stream)
+        else:
+            return iter((error("unsupported-action", "action is not a held observation feed"),))
+        return reader(payload, disconnected)
 
-    def agenda_counts(self, server) -> dict:
+    def agenda_counts(self, server: ControlServer) -> dict[str, int]:
         return {
             "agenda-feed": self.agendas.feed.active_count(),
             "agenda-read": server.current_read_count("agenda-read"),
             "agenda-publish": server.current_read_count("agenda-publish"),
         }
 
-    def agenda_busy(self, server) -> list[str]:
+    def agenda_busy(self, server: ControlServer) -> list[str]:
         return [key for key, value in self.agenda_counts(server).items() if value]
 
-    def picker_bootstrap(self, payload: dict) -> dict:
+    def picker_bootstrap(self, payload: _Document) -> _Document:
         from . import picker_bootstrap_runtime
         from .execution_spaces import ExecutionSpaceError
 
@@ -398,7 +414,7 @@ class WorktreesRuntime:
                 if self._wake is not None:
                     self._wake.set()
 
-    def handle(self, payload: dict) -> dict:
+    def handle(self, payload: _Document) -> _Document:
         try:
             project, selection = request_selection(payload)
         except ProjectionError as exc:
@@ -461,7 +477,7 @@ class WorktreesRuntime:
             self._label_passive_freshness(result, refreshed_at)
         return result
 
-    def _label_passive_freshness(self, result: dict, refreshed_at: float | None) -> None:
+    def _label_passive_freshness(self, result: _Document, refreshed_at: float | None) -> None:
         """Prove a demand-free read current only from this resident's recent publish.
 
         Passive readers renew no demand, so a project whose demand lapsed (or
@@ -488,12 +504,12 @@ class WorktreesRuntime:
             return
         result["availability"] = {"status": "stale", "reason": reason}
 
-    def read_publication(self, project: str, **selection: Any) -> dict:
+    def read_publication(self, project: str, **selection: Any) -> _Document:
         return worktrees_reporting.read_publication(
             self.store.read, project, platform=self.store.wire_platform, **selection,
         )
 
-    def _failure(self, code: str, message: str) -> dict:
+    def _failure(self, code: str, message: str) -> _Document:
         return {
             "ok": False,
             "contract_version": CONTRACT_VERSION,
@@ -518,9 +534,10 @@ class WorktreesRuntime:
         return self._now()
 
     def publish(
-        self, project: str, rows, *, observed_at: float, record_heads=None,
+        self, project: str, rows: Iterable[_Document], *, observed_at: float,
+        record_heads: dict[str, _Document] | None = None,
         collected_from: float | None = None,
-        refresh_requests=(),
+        refresh_requests: Iterable[tuple[str, _Document]] = (),
     ) -> None:
         project = _identity(project, name="project")
         started = self._now()

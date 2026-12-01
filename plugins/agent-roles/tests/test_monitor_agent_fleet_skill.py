@@ -488,7 +488,8 @@ def test_agent_charters_drive_resolution_with_light_touch() -> None:
     charter = " ".join(_read(SKILL / "assets" / "CHARTER.md").split())
     assert "(references/agent-charters.md)" in skill
     assert "**Handle exploratory agents with a light touch**" in skill
-    assert "Once an agent is set to work with a goal, stay on its case" in skill
+    assert "Once an agent is set to work with a goal, actively drive it and stay on its case" in skill
+    assert "set its goal with the operator first" in skill
     for requirement in (
         "**The agent's own charter is authoritative; the monitor's copy is a "
         "summary.**",
@@ -663,3 +664,33 @@ def test_r4_successor_and_standing_recovery_respect_monitor_gates() -> None:
     for term in ("host-ready", "recovery-revoke", "already admitted",
                  "original Bridge operation"):
         assert term in section
+
+def test_fleet_targets_worktrees_with_path_to_finalization() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    skill_raw = _read(SKILL / "SKILL.md")
+    assert "(references/path-to-finalization.md)" in skill_raw
+    text = flat(SKILL / "references" / "path-to-finalization.md")
+    for term in (
+        "Machines are a discovery aid, never a filter",
+        "`unobserved`",
+        "in service of another worktree",
+        "other harness repositories",
+        "**Complete.**",
+        "**Park.**",
+        "releases its claim on the effort",
+        "open issue",
+        "every target reads FINAL or ACTIVE",
+        "Keep every agent active",
+        "never finalizes, abandons or edits another owner's records",
+        "Only an indefinite charter is exempt",
+        "The monitor does not interfere with exploration",
+        "establish a goal with the operator",
+    ):
+        assert term in text, term
+    assert "with an established goal" not in " ".join(skill_raw.split())
+    register = flat(SKILL / "references" / "fleet-register.md")
+    assert "Path to finalization" in register and "`unobserved`" in register
+    charter = flat(SKILL / "assets" / "CHARTER.md")
+    assert "Done state:" in charter and "Dormant resume order:" in charter

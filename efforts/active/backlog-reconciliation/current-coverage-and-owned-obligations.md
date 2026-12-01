@@ -7,13 +7,63 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [whole-frame assessment-or-gap audit](journal/2026/11.30-whole-frame-assessment-or-gap-audit.md)
+and [exact evidence correspondence](graph/assessment-or-gap-current.json)
+account for all retained 574 identities: 568 eligible unfinished issues with
+particular gaps, the canonical coordination contract and five untouched,
+unranked excluded records. This resolves the literal assessment-or-gap
+Validation criterion on that dated basis, not every source, semantic,
+historical, final-observation or custody gate. The remaining five Plan and
+ten global Validation clauses stay OPEN. All historical frames, original
+reading limits, spent procedures and source/resource holds remain.
+
+The [specific retained gaps and edited retry correction](journal/2026/11.30-specific-retained-gaps-and-retry-correction.md)
+give 33 generically labelled rows particular unresolved questions and existing
+admitted evidence pointers. This additive overlay preserves all historical
+rows, the 574-identity partition and actual whole-reading boundaries.
+It is not a new whole census or universal assessment-or-gap proof.
+The whole later edited #15154 discussion identifies candidate PR #15164,
+observed OPEN/unmerged; #15145 remains the affected incident/recovery,
+not the fulfilling fix. Merge, Main availability and hosted retry validation
+remain unmet owner gates. No issue comment, closure, final unit, source/native
+execution or custody change occurred; that checkpoint kept all sixteen
+primary gates OPEN.
+
+The [parent-gate map and two owned lifecycle requests](journal/2026/11.30-parent-gates-and-two-owned-lifecycle-requests.md)
+record whole qualified #15178/#15179 as useful unfinished work, preserving
+their existing claims and distinct native observation/cleanup acceptance.
+The complete paired 18:55:50 America/Los_Angeles observation is 574 OPEN:
+270 original and 304 inflow identities, with only those two arrivals and
+no departures since the preceding 572 observation. Its partition is
+35 pending, 473 current-retained, 36 retained-prior, eighteen retained-new,
+six spent-open, five excluded and one coordination record.
+The sixteen-gate map distinguishes settled reviewed evidence from remaining
+qualification, receiving, semantic, historical verification, final-observation
+and owner-led closeout conditions. No primary checkbox is resolved.
+The 35 pending rows identify particular source or changed-generation gaps,
+not 35 never-read originals or permission to reopen held sources.
+No issue comment, closure, final unit, source-code read, native execution
+or resource/claim change accompanies this observation.
+
+The [audited Vault outcome and specific keepers](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md#actual-final-units-and-acknowledged-completed-outcomes)
+verify three acknowledged COMPLETED dispositions through #14590 after reviewed
+#15160 and three separate final units. Every original, old discussion and
+custodian is preserved; those units and effects are settled, never replayed.
+The complete 17:16:48 America/Los_Angeles observation is 572 OPEN: only those
+three departures, no arrivals or unrelated departures since 575. Its exact
+partition is 35 pending, 473 current-retained, 36 retained-prior, sixteen
+retained-new, six spent-open, five excluded and one coordination record.
+#14813/#14970 retain specific native/policy and forwarded-route correspondence
+gaps; the two new reports, hosted-query, native-profile and broader owner
+requests remain OPEN. All historical frames, source/copy holds and custody remain.
+
 The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md#actual-new-generation-and-safe-no-post-outcome)
 now has all 53 current qualified whole automation messages. A real new
 recurrence during review made the fresh-generation guard stop the older
 52-message draft before any POST. Its one newly qualified whole report changes
 the current counts to 40 Manager-first and 13 distinct post-Manager validation
 refusals, not a common initiating cause or repair. The revised exact clarification
-still requires reviewed intent, parent return and fresh whole-preservation guards.
+is retained as unposted history, not executed as optional issue commentary.
 Resume, source-unit preparation/execution, artifact-attestation and existing
 owner boundaries remain; #11819 stays OPEN.
 At the retained actual 573 identities there are 35 pending,

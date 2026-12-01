@@ -474,6 +474,9 @@ async def test_carrier_reaches_real_native_client_api_without_cursor_writes(
 
     from agent_bridge import client_read_budget
 
+    clock = [0.0]
+    monkeypatch.setattr(client_read_budget, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
     class Response(io.BytesIO):
         status = 200
 
@@ -486,7 +489,8 @@ async def test_carrier_reaches_real_native_client_api_without_cursor_writes(
             # (t + 15) - t can round above 15 when the coarse Windows clock has not ticked.
             assert left is not None and 0 < left <= 15 + 1e-9
         elif left is not None:
-            assert 0 < timeout <= left + 0.05
+            assert 0 < timeout <= left
+        clock[0] += 0.001
         params = dict(parse_qsl(url.query))
         if url.netloc == "observer":
             observer_calls.append((req.get_method(), url.path, params))

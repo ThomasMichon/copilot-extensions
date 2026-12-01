@@ -1,0 +1,9 @@
+{
+  "comment": "Run independent prepared-app callbacks concurrently and report failed or blocked apps without replaying them.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

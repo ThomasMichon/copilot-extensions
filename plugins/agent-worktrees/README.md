@@ -21,6 +21,15 @@ application execution without downloading or installing prerequisites. Explicit
 setup prepares them; existing context, fallback, first-use and terminal routing
 owners remain unchanged.
 
+The handwritten payload gate retains fixed-cause native refusal evidence and
+forwards ordinary commands through its optional same-selected-interpreter
+command archive. Windows uses the archive's existing bounded report/trace writer;
+POSIX automatic reporting remains disabled. Readiness keeps its isolated probe,
+cache flags and terminal ownership remain unchanged, and missing evidence support
+warns without changing the original command or result. Records exclude command
+arguments, stdin and application streams; see
+[command evidence](../../libs/process-telemetry/README.md).
+
 Automatic hook handling establishes managed-repository membership before
 resident lifecycle priority or shared policy-lock admission. Unmanaged callers
 return the existing no-op result without waiting for that lock. Managed callers
@@ -232,12 +241,23 @@ runtime resolvers. This keeps controller routing independent of the legacy
 `payload-dir` snapshot marker. Payload-local commands retain their own helpers;
 older or unconfigured runtimes retain the existing Manager fallback.
 
-Source-qualified application setup also publishes the canonical PowerShell and
+Marketplace-backed Source application setup also publishes the canonical PowerShell and
 POSIX runtime resolvers from its installed wheel into the installation's `bin/`.
 Existing Manager launchers can therefore select the completed application slot
 without an earlier native installation. Setup requires both packaged resolvers
 before updating either file and preserves project registries and unrelated
 commands.
+
+Worktrees installed under `<suite>/apps/agent-worktrees/versions/<version>`
+uses its own slot instead of looking up a marketplace payload. The user must
+select `new` in `~/.copilot-extensions/install-footprint`; a missing or legacy
+selection does not let the app write to the legacy installation instead.
+Staging prepares the environment without publishing commands. During setup,
+Worktrees reads `<suite>/registry`, uses `<suite>/repos/<project>` for project
+state, and publishes registered project commands in the app's `bin/`.
+Monitor routing and locks belong to the app root; the rebuildable roster
+database is `state/worktrees-current.sqlite3` under that root. These paths
+do not migrate legacy records or transfer an active service.
 
 `update --inventory --json` advertises
 `project_controller_delegation` version 1 only when the running engine and

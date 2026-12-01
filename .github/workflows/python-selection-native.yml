@@ -222,6 +222,9 @@ on:
       - plugins/agent-bridge/scripts/runtime-gate.ps1
       - plugins/agent-bridge/scripts/install.sh
       - plugins/agent-bridge/scripts/install.ps1
+      - plugins/agent-bridge/scripts/installer-bootstrap.sh
+      - plugins/agent-bridge/scripts/installer-bootstrap.ps1
+      - libs/payload-invocation/tests/test_bridge_installer_paths.py
       - plugins/agent-bridge/scripts/bootstrap-uv.ps1
       - plugins/agent-bridge/scripts/bootstrap-uv.sh
       - plugins/agent-bridge/tests/test_managed_service_launcher_sh.py
@@ -471,8 +474,8 @@ jobs:
           roots=[ET.parse(p) for p in Path('qualification-evidence/dispatch-ready-admission').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
           native=[c for c in cases if c.find('skipped') is None];
-          expected=24 if os.name=='nt' else 12;
-          assert len(cases)==32 and len(native)==expected+8;
+          expected=26 if os.name=='nt' else 13;
+          assert len(cases)==34 and len(native)==expected+8;
           assert all(c.find(t) is None for c in native for t in ('error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='dispatch_ready_admission'];
@@ -1680,7 +1683,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_mcp_ready_source.py --allow-explicit-tiers
-          -k "${{ env.MCP_QUALIFICATION_SHELL }}"
+          -k "test_ready_command_admits_exact_prepared_application and ${{ env.MCP_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/mcp-ready
       - name: Require every native control and repeated work report without skips
         env:
@@ -1759,7 +1762,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_codespaces_ready_source.py --allow-explicit-tiers
-          -k "${{ env.CODESPACES_QUALIFICATION_SHELL }}"
+          -k "${{ env.CODESPACES_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (signal or evidence or zero-report or pipeline)' || '' }}"
           --junit-dir qualification-evidence/codespaces-ready
       - name: Require all Codespaces command controls and repeated reports without skips
         env:
@@ -1768,12 +1771,17 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/codespaces-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==18 and len({c.attrib['name'] for c in cases})==18;
+          expected=18 if os.environ['RUNNER_OS']=='Windows' else 28;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='codespaces_command_admission'];
-          assert len(reports)==18 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
-          assert {r['materialized'] for r in reports}=={False,True};
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          scenarios={'current','lkg','newest','namespaced','readiness','contract',
+          'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence',
+          'zero-report','pipeline','signal'} if os.environ['RUNNER_OS']!='Windows' else set());
+          assert {(r['materialized'],r['scenario']) for r in reports}==
+          {(m,s) for m in (False,True) for s in scenarios};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and r['bootstrap_python']=='3.11.18'
           and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else 2)
@@ -1991,7 +1999,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_containers_ready_source.py --allow-explicit-tiers
-          -k "${{ env.CONTAINERS_QUALIFICATION_SHELL }}"
+          -k "${{ env.CONTAINERS_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (signal or evidence or zero-report or pipeline)' || '' }}"
           --junit-dir qualification-evidence/containers-ready
       - name: Require all Containers command controls and repeated reports without skips
         env:
@@ -2000,12 +2008,17 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/containers-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==18 and len({c.attrib['name'] for c in cases})==18;
+          expected=18 if os.environ['RUNNER_OS']=='Windows' else 28;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='containers_command_admission'];
-          assert len(reports)==18 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
-          assert {r['materialized'] for r in reports}=={False,True};
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          scenarios={'current','lkg','newest','namespaced','readiness','contract',
+          'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence',
+          'zero-report','pipeline','signal'} if os.environ['RUNNER_OS']!='Windows' else set());
+          assert {(r['materialized'],r['scenario']) for r in reports}==
+          {(m,s) for m in (False,True) for s in scenarios};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and r['bootstrap_python']=='3.11.18'
           and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else 2)
@@ -2129,7 +2142,7 @@ jobs:
     timeout-minutes: 8
     steps: *containers-ready-steps
 
-  ssh-ready-admission-windows:
+  ssh-installer-admission-windows:
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -2138,7 +2151,7 @@ jobs:
     env:
       SSH_QUALIFICATION_SHELL: ${{ matrix.host }}
     timeout-minutes: 8
-    steps: &ssh-ready-steps
+    steps: &ssh-installer-steps
       - *command-native-checkout
       - *command-native-python
       - *command-native-uv
@@ -2262,6 +2275,22 @@ jobs:
           assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
           and r['ambient_calls']==0 for r in reports);
           print(json.dumps({'ssh_prepared_uninstall':reports},sort_keys=True))"
+
+  ssh-ready-admission-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [powershell, pwsh]
+    env:
+      SSH_QUALIFICATION_SHELL: ${{ matrix.host }}
+    timeout-minutes: 8
+    steps: &ssh-ready-steps
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - *installer-management-bash
       - name: Qualify native SSH drift metadata and retained Linux handoff
         if: runner.os != 'Windows'
         shell: bash
@@ -2291,7 +2320,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_ssh_ready_source.py --allow-explicit-tiers
-          -k "${{ env.SSH_QUALIFICATION_SHELL }}"
+          -k "${{ env.SSH_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (archive-unavailable or zero-report)' || '' }}"
           --junit-dir qualification-evidence/ssh-ready
       - name: Require all SSH command controls and repeated reports without skips
         env:
@@ -2300,17 +2329,32 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==14 and len({c.attrib['name'] for c in cases})==14;
+          expected=14 if os.environ['RUNNER_OS']=='Windows' else 18;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='ssh_command_admission'];
-          assert len(reports)==14 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else 2)
           and r['uv_calls']==(0 if r['scenario'].startswith('missing-') else 2)
           and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'ssh_command_admission':reports},sort_keys=True))"
+
+  ssh-installer-admission-linux:
+    runs-on: ubuntu-latest
+    env:
+      SSH_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *ssh-installer-steps
+
+  ssh-installer-admission-macos:
+    runs-on: macos-latest
+    env:
+      SSH_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *ssh-installer-steps
 
   ssh-ready-admission-linux:
     runs-on: ubuntu-latest
@@ -2332,8 +2376,10 @@ jobs:
       fail-fast: false
       matrix:
         host: [powershell, pwsh]
+        plugin: [agent-ssh, agent-bridge]
     env:
       SSH_QUALIFICATION_SHELL: ${{ matrix.host }}
+      REGISTRY_QUALIFICATION_PLUGIN: ${{ matrix.plugin }}
     timeout-minutes: 8
     steps: &ssh-registry-steps
       - *command-native-checkout
@@ -2341,19 +2387,19 @@ jobs:
       - *command-native-uv
       - *command-native-interpreters
       - *installer-management-bash
-      - name: Qualify raw SSH prepared registry lookup
+      - name: Qualify raw standalone prepared registry lookup
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers
-          -k "raw and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          -k "${{ env.REGISTRY_QUALIFICATION_PLUGIN }} and raw and ${{ env.SSH_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/ssh-registry/raw
-      - name: Qualify materialized SSH prepared registry lookup
+      - name: Qualify materialized standalone prepared registry lookup
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_ssh_installer_registry.py --allow-explicit-tiers
-          -k "materialized and ${{ env.SSH_QUALIFICATION_SHELL }}"
+          -k "${{ env.REGISTRY_QUALIFICATION_PLUGIN }} and materialized and ${{ env.SSH_QUALIFICATION_SHELL }}"
           --junit-dir qualification-evidence/ssh-registry/materialized
-      - name: Require every SSH registry control without skips
+      - name: Require every standalone registry control without skips
         env:
           QUALIFIED_SHELL: ${{ env.SSH_QUALIFICATION_SHELL }}
         run: >-
@@ -2365,6 +2411,7 @@ jobs:
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='ssh_installer_registry'];
           assert len(reports)==28 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={os.environ['REGISTRY_QUALIFICATION_PLUGIN']};
           assert {r['materialized'] for r in reports}=={False,True};
           assert {r['scenario'] for r in reports}=={'path','plain-path','srcroot','home','missing-library',
           'invalid','unprepared','missing-uv','missing-reader','partial-reader','vendored',
@@ -2373,12 +2420,14 @@ jobs:
           and r['ambient_calls']==0 and r['seconds']>0 for r in reports);
           print(json.dumps({'ssh_installer_registry':reports},sort_keys=True))"
       - name: Qualify detached SSH snapshot support closure
+        if: env.REGISTRY_QUALIFICATION_PLUGIN == 'agent-ssh'
         run: >-
           python tools/run-plugin-tests.py agent-ssh
           --test-file tests/test_install_snapshot.py --allow-explicit-tiers
           -k checkout_stamp_retains_complete_driver_graph_without_source
           --junit-dir qualification-evidence/ssh-registry-snapshot
       - name: Require actual detached SSH snapshot control without skips
+        if: env.REGISTRY_QUALIFICATION_PLUGIN == 'agent-ssh'
         run: >-
           python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/ssh-registry-snapshot').rglob('*.xml')];
@@ -2388,15 +2437,25 @@ jobs:
 
   ssh-registry-admission-linux:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [agent-ssh, agent-bridge]
     env:
       SSH_QUALIFICATION_SHELL: bash
+      REGISTRY_QUALIFICATION_PLUGIN: ${{ matrix.plugin }}
     timeout-minutes: 8
     steps: *ssh-registry-steps
 
   ssh-registry-admission-macos:
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: [agent-ssh, agent-bridge]
     env:
       SSH_QUALIFICATION_SHELL: bash
+      REGISTRY_QUALIFICATION_PLUGIN: ${{ matrix.plugin }}
     timeout-minutes: 8
     steps: *ssh-registry-steps
 
@@ -2520,11 +2579,11 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/logger-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==24 and len({c.attrib['name'] for c in cases})==24;
+          assert len(cases)==26 and len({c.attrib['name'] for c in cases})==26;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='logger_command_admission'];
-          assert len(reports)==24 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['materialized'] for r in reports}=={False,True};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else 2)
@@ -2649,13 +2708,13 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/pull-requests-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==24 and len({c.attrib['name'] for c in cases})==24;
+          assert len(cases)==26 and len({c.attrib['name'] for c in cases})==26;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='pull_requests_command_admission'];
-          assert len(reports)==24 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           assert {r['materialized'] for r in reports}=={False,True};
-          positive={'current','lkg','newest','cell','long-body','cell-long-body'};
+          positive={'current','lkg','newest','cell','long-body','cell-long-body','archive-unavailable'};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and r['bootstrap_python']==('3.11.18' if r['scenario'].startswith('cell') else None)
           and len(r['samples_seconds'])==(2 if r['scenario'] in positive else 1)
@@ -2705,12 +2764,15 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/worktrees-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==22 and len({c.attrib['name'] for c in cases})==22;
+          assert len(cases)==23 and len({c.attrib['name'] for c in cases})==23;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='worktrees_command_admission'];
-          assert len(reports)==22 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
-          assert {r['materialized'] for r in reports}=={False,True};
+          assert len(reports)==23 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {(r['materialized'],r['scenario']) for r in reports}==
+          {(m,s) for m in (False,True) for s in ('module','lkg','newest','namespaced',
+          'installer-readiness','invocation-contract','cache-policy','prune',
+          'missing-uv','missing-provider','missing-capture')} | {(False,'evidence-unavailable')};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else 2)
           and r['uv_calls']==(0 if r['scenario'].startswith('missing-') else 2)
@@ -2838,7 +2900,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_ready_source.py --allow-explicit-tiers
-          -k "${{ env.MACHINES_QUALIFICATION_SHELL }}"
+          -k "${{ env.MACHINES_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (signal or evidence or zero-report or pipeline)' || '' }}"
           --junit-dir qualification-evidence/machines-ready
       - name: Require all Machines controls and repeated reports without skips
         env:
@@ -2847,12 +2909,18 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/machines-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==26 and len({c.attrib['name'] for c in cases})==26;
+          expected=26 if os.environ['RUNNER_OS']=='Windows' else 36;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib['name']=='machines_command_admission'];
-          assert len(reports)==26 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
-          assert {r['materialized'] for r in reports}=={False,True};
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          scenarios={'module','configuration','health-run','health-prepare','health-job',
+          'installer-readiness','invocation-contract','lkg','newest','namespaced',
+          'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence',
+          'zero-report','pipeline','signal'} if os.environ['RUNNER_OS']!='Windows' else set());
+          assert {(r['materialized'],r['scenario']) for r in reports}==
+          {(m,s) for m in (False,True) for s in scenarios};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
           and len(r['samples_seconds'])==(1 if r['scenario'].startswith('missing-') else 2)
           and r['uv_calls']==(0 if r['scenario'].startswith('missing-') else 2)
@@ -2945,17 +3013,17 @@ jobs:
           assert len(cases)==3 and len({c.attrib['name'] for c in cases})==3;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Qualify prepared-only legacy removal with real finite ownership
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        if: runner.os != 'Windows'
         env:
           UNINSTALL_SELECTOR: ${{ runner.os == 'Windows' && 'pwsh or powershell' || 'bash' }}
-        run: >-
+        run: &machines-prepared-uninstall-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_uninstall_bootstrap_source.py --allow-explicit-tiers
           -k "${{ env.UNINSTALL_SELECTOR }}"
           --junit-dir qualification-evidence/machines-uninstall-bootstrap
       - name: Require real removal, durable preservation and refusal without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-prepared-uninstall-verifier >-
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-uninstall-bootstrap').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
@@ -2972,14 +3040,14 @@ jobs:
           and len(r['samples_seconds'])==2 and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'machines_uninstall_bootstrap':reports},sort_keys=True))"
       - name: Retain original idle removal and all six custody refusal controls
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-retained-uninstall-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_legacy_uninstall_source.py --allow-explicit-tiers
           --junit-dir qualification-evidence/machines-retained-removal
       - name: Require retained removal and custody assertions without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-retained-uninstall-verifier >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-retained-removal').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
@@ -2987,22 +3055,152 @@ jobs:
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Retain activated-runtime metadata shadow and broken-candidate controls
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        if: runner.os != 'Windows'
         env:
           METADATA_SELECTOR: ${{ runner.os == 'Windows' && 'agent-machines' || 'agent-machines and not test_windows_legacy_uninstall' }}
-        run: >-
+        run: &machines-uninstall-metadata-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_uninstall_metadata_source.py --allow-explicit-tiers
           -k "${{ env.METADATA_SELECTOR }}" --junit-dir qualification-evidence/machines-uninstall-metadata
       - name: Require each supported Machines metadata selection case without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-uninstall-metadata-verifier >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-uninstall-metadata').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           expected=8 if os.name=='nt' else 4;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+
+  machines-removal-admission-windows:
+    runs-on: windows-latest
+    env:
+      MACHINES_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps:
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - name: Qualify prepared-only legacy removal with real finite ownership
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        env:
+          UNINSTALL_SELECTOR: ${{ runner.os == 'Windows' && 'pwsh or powershell' || 'bash' }}
+        run: *machines-prepared-uninstall-controls
+      - name: Require real removal, durable preservation and refusal without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-prepared-uninstall-verifier
+      - name: Retain original idle removal and all six custody refusal controls
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-retained-uninstall-controls
+      - name: Require retained removal and custody assertions without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-retained-uninstall-verifier
+      - name: Retain activated-runtime metadata shadow and broken-candidate controls
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        env:
+          METADATA_SELECTOR: ${{ runner.os == 'Windows' && 'agent-machines' || 'agent-machines and not test_windows_legacy_uninstall' }}
+        run: *machines-uninstall-metadata-controls
+      - name: Require each supported Machines metadata selection case without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-uninstall-metadata-verifier
+
+  command-evidence-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - plugin: codespaces
+            host: powershell
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: codespaces
+            host: pwsh
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: containers
+            host: powershell
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: containers
+            host: pwsh
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 6
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: machines
+            host: powershell
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 2
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: machines
+            host: pwsh
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 2
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: machines
+            host: bash
+            selector: "evidence or zero-report or pipeline"
+            expected: 8
+            uv_calls: 2
+            scenarios: "old-evidence,unsafe-evidence,zero-report,pipeline"
+          - plugin: ssh
+            host: powershell
+            selector: "archive-unavailable or zero-report"
+            expected: 4
+            uv_calls: 2
+            scenarios: "archive-unavailable,zero-report"
+          - plugin: ssh
+            host: pwsh
+            selector: "archive-unavailable or zero-report"
+            expected: 4
+            uv_calls: 2
+            scenarios: "archive-unavailable,zero-report"
+    env:
+      EVIDENCE_PLUGIN: ${{ matrix.plugin }}
+      EVIDENCE_SHELL: ${{ matrix.host }}
+    timeout-minutes: 8
+    steps:
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - name: Qualify retained command evidence, zero-report and pipeline controls
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_${{ matrix.plugin }}_ready_source.py --allow-explicit-tiers
+          -k "${{ matrix.host }} and (${{ matrix.selector }})"
+          --junit-dir qualification-evidence/${{ matrix.plugin }}-command-evidence
+      - name: Require every Windows command evidence control without skips
+        env:
+          EXPECTED_CASES: ${{ matrix.expected }}
+          EXPECTED_UV_CALLS: ${{ matrix.uv_calls }}
+          EXPECTED_SCENARIOS: ${{ matrix.scenarios }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          plugin=os.environ['EVIDENCE_PLUGIN']; expected=int(os.environ['EXPECTED_CASES']);
+          roots=[ET.parse(p) for p in Path(f'qualification-evidence/{plugin}-command-evidence').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']==f'{plugin}_command_admission'];
+          assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['EVIDENCE_SHELL']};
+          assert {(r['materialized'],r['scenario']) for r in reports}==
+          {(m,s) for m in (False,True) for s in os.environ['EXPECTED_SCENARIOS'].split(',')};
+          assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
+          and len(r['samples_seconds'])==2 and r['uv_calls']==int(os.environ['EXPECTED_UV_CALLS'])
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({f'{plugin}_command_admission':reports},sort_keys=True))"
 
   machines-ready-admission-linux:
     runs-on: ubuntu-latest
@@ -3017,6 +3215,116 @@ jobs:
       MACHINES_QUALIFICATION_SHELL: bash
     timeout-minutes: 8
     steps: *machines-ready-steps
+
+  bridge-bootstrap-admission-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [powershell, pwsh]
+    env:
+      BRIDGE_QUALIFICATION_SHELL: ${{ matrix.host }}
+    timeout-minutes: 8
+    steps: &bridge-bootstrap-steps
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify raw Bridge early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-bridge and raw and ${{ env.BRIDGE_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/bridge-seed/raw
+      - name: Qualify materialized Bridge early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-bridge and materialized and ${{ env.BRIDGE_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/bridge-seed/materialized
+      - name: Require every Bridge helper and retained-owner control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.BRIDGE_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          windows=os.environ['QUALIFIED_SHELL']!='bash';
+          expected=26 if windows else 56;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='codespaces_installer_seed'];
+          assert len(reports)==(22 if windows else 52)
+          and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={'agent-bridge'};
+          modes={'Prepare','Inspect','missing-uv','missing-request','unprepared','cold-uv',
+          'source-install','source-stamp','source-status','status'};
+          assert {r['mode'] for r in reports}==
+          (modes|({'snapshot'} if windows else {'source-start','source-stop'}));
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          bound=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_bound_bootstrap'];
+          assert len(bound)==(4 if windows else 0);
+          assert not windows or {(r['materialized'],r['binding']) for r in bound}==
+          {(m,b) for m in (False,True) for b in ('wheel','driver')};
+          assert all(r['shell']==os.environ['QUALIFIED_SHELL'] and r['network']=='disabled'
+          and r['ambient_calls']==r['uv_calls']==0 for r in bound);
+          cached=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_cached_uv_root'];
+          assert len(cached)==(0 if windows else 28);
+          assert windows or {(r['materialized'],r['action'],r['root_name'],r['uv_location']) for r in cached}==
+          {(m,a,r,u) for m in (False,True) for a in ('stamp','status')
+          for r,u in [*((r,u) for r in ('custom bridge root','custom\nbridge root','custom bridge root\n')
+          for u in ('cache','path')),('custom:bridge root','cache')]};
+          assert all(r['shell']=='bash' and r['network']=='disabled'
+          and r['ambient_calls']==r['acquisitions']==0 for r in cached);
+          lifecycle=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_lifecycle_bootstrap'];
+          assert len(lifecycle)==(0 if windows else 8);
+          assert windows or {(r['materialized'],r['action'],r['qualified']) for r in lifecycle}==
+          {(m,a,q) for m in (False,True) for a in ('start','stop') for q in (False,True)};
+          assert all(r['shell']=='bash' and r['network']=='disabled'
+          and r['ambient_calls']==r['acquisitions']==0
+          and r['uv_lookups']==(1 if r['qualified'] else 0) for r in lifecycle);
+          print(json.dumps({'bridge_installer_seed':reports,'bridge_bound_bootstrap':bound,
+          'bridge_cached_uv_root':cached,'bridge_lifecycle_bootstrap':lifecycle},sort_keys=True))"
+      - name: Qualify interpreter-free POSIX Bridge root normalization
+        if: runner.os != 'Windows'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_bridge_installer_paths.py --allow-explicit-tiers
+          --junit-dir qualification-evidence/bridge-paths
+      - name: Require all POSIX Bridge path controls without skips
+        if: runner.os != 'Windows'
+        run: >-
+          python -c "import json; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-paths').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==28 and len({c.attrib['name'] for c in cases})==28;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_install_path'];
+          assert len(reports)==28 and all(r['ambient_calls']==0 and r['network']=='disabled' for r in reports);
+          print(json.dumps({'bridge_install_path':reports},sort_keys=True))"
+
+  bridge-bootstrap-admission-linux:
+    runs-on: ubuntu-latest
+    env:
+      BRIDGE_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *bridge-bootstrap-steps
+
+  bridge-bootstrap-admission-macos:
+    runs-on: macos-latest
+    env:
+      BRIDGE_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *bridge-bootstrap-steps
 
   bridge-ready-admission-windows:
     runs-on: windows-latest
@@ -3132,7 +3440,6 @@ jobs:
 
   mixed-python:
     runs-on: windows-latest
-    # Successful runs take 3.4-4.9 minutes; a 5-minute limit cancelled half of all runs.
     timeout-minutes: 8
     env:
       QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -3296,6 +3603,36 @@ jobs:
           and r['selector_calls']==4 and r['phases']==['cold','cold','warm','warm']
           and all(v>0 for v in r['samples_seconds']) and r['network']=='no-downloads'
           and r['tail_qualification']=='insufficient samples' for r in reports)"
+
+  index-readers-windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+      - name: Bind qualification to the actual source
+        shell: pwsh
+        run: |
+          python -c "import os,subprocess; actual=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(); assert actual == os.environ['QUALIFICATION_SHA']; print('source='+actual)"
+      - name: Prepare the managed interpreter in disposable qualification storage
+        shell: pwsh
+        run: |
+          $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'bootstrap-managed-python'
+          uv python install --no-bin --no-registry cpython@3.12.13 cpython@3.11.18
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
       - name: Qualify Index PowerShell Core readers and actual ingress
         shell: pwsh
         env:

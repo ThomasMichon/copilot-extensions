@@ -93,7 +93,8 @@ def start_published_application() -> int:
 
 @contextmanager
 def application_publication() -> Iterator[None]:
-    """Complete application startup through the original command owner's lease."""
+    """Publish through the executing app's selected root or the original marketplace owner."""
+    from . import app_footprint
     from . import _command_binding as binding
     from ._build_info import BUILD_INFO
     from .runtime_candidate import _native
@@ -115,6 +116,30 @@ def application_publication() -> Iterator[None]:
         or BUILD_INFO["runtime_version"] != slot.name
     ):
         raise RuntimeError("Application deployment differs from its installed Source identity")
+    app = app_footprint.current()
+    if app is not None:
+        from .runtime_monitor_retirements import _runtime
+
+        if not app.root.samefile(root):
+            raise RuntimeError("Worktrees publication differs from its application footprint")
+        runtime = _runtime()
+
+        def verify_selection() -> None:
+            if runtime.current_version(root) != slot.name or not runtime.is_complete(
+                root, slot.name, expect_hash=construction["payload_hash"],
+            ):
+                raise RuntimeError("Worktrees application is not the selected complete slot")
+
+        with runtime._publication_lease(root):
+            verify_selection()
+            prior = read_manifest(root)
+        yield
+        with runtime._publication_lease(root):
+            verify_selection()
+            if read_manifest(root) != prior:
+                raise RuntimeError("Worktrees deployment changed during application startup")
+            publish(root, content)
+        return
     owner = Path(os.environ["COPILOT_PLUGIN_STAGED_FROM"])
     if not owner.is_absolute():
         raise ValueError("Application publication requires its absolute original command owner")

@@ -145,7 +145,8 @@ def _environment(home: Path, paths: list[Path]) -> dict[str, str]:
 
 
 def _case(
-    tmp_path: Path, plugin: str, layout: str, *, provisioned: bool = True
+    tmp_path: Path, plugin: str, layout: str, *, provisioned: bool = True,
+    prepare_uninstall_profile: bool = True,
 ) -> tuple[Path, Path, Path, dict[str, bytes]]:
     """Use current parent bytes, including its actual vendored helper closure."""
     original = SOURCE / "plugins" / plugin
@@ -175,10 +176,11 @@ def _case(
             shutil.copy2(source, target)
     finally:
         sys.path[:] = previous
-    profile_path = payload / "scripts" / "uninstall-profile.json"
-    profile = json.loads(profile_path.read_text())
-    profile["module"] = "fixture_external_uninstall_" + plugin.replace("-", "_")
-    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    if prepare_uninstall_profile:
+        profile_path = payload / "scripts" / "uninstall-profile.json"
+        profile = json.loads(profile_path.read_text())
+        profile["module"] = "fixture_external_uninstall_" + plugin.replace("-", "_")
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
     home = tmp_path / "home"
     root = home / ("." + plugin)
     root.mkdir(parents=True)

@@ -23,11 +23,15 @@ on:
       - "plugins/agent-bridge/tests/test_worktree_native_resume.py"
       - "plugins/agent-bridge/tests/test_retained_metadata_recovery.py"
       - "plugins/agent-bridge/tests/test_native_bound_prompt.py"
+      - "plugins/agent-bridge/tests/test_native_result_snapshot.py"
       - "plugins/agent-bridge/tests/test_remote_result_snapshot.py"
       - "plugins/agent-bridge/tests/test_bridge_observation_cli.py"
       - "plugins/agent-bridge/tests/test_session_selection.py"
       - "plugins/agent-bridge/tests/test_target_inventory.py"
       - "plugins/agent-bridge/tests/test_bridge_inventory.py"
+      - "plugins/agent-bridge/tests/test_bridge_active_fleet.py"
+      - "plugins/agent-bridge/tests/test_bridge_owner_observations.py"
+      - "plugins/agent-bridge/tests/test_bridge_fleet_inventory.py"
       - "plugins/agent-bridge/tests/test_remote_native_prompt.py"
       - "plugins/agent-bridge/tests/test_remote_live_prompt.py"
       - "plugins/agent-bridge/tests/test_remote_live_prompt_http.py"
@@ -78,6 +82,7 @@ jobs:
             --test-file tests/test_bridge_send_cli.py `
             --test-file tests/test_bridge_remote_send_cli.py `
             --test-file tests/test_native_bound_prompt.py `
+            --test-file tests/test_native_result_snapshot.py `
             --test-file tests/test_remote_result_snapshot.py `
             --test-file tests/test_bridge_observation_cli.py `
             --test-file tests/test_remote_native_prompt.py `
@@ -110,7 +115,9 @@ jobs:
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_target_inventory.py `
             --test-file tests/test_bridge_inventory.py `
-            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error or registered_retained_managed_native_keeps_its_hosting_mode" `
+            --test-file tests/test_bridge_active_fleet.py `
+            --test-file tests/test_bridge_owner_observations.py `
+            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error or registered_retained_managed_native_keeps_its_hosting_mode or test_bridge_active_fleet or orphaned_extension or native_process_binding or interactive_resume_routes_to_registration" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -199,6 +206,7 @@ jobs:
             --test-file tests/test_bridge_send_cli.py `
             --test-file tests/test_bridge_remote_send_cli.py `
             --test-file tests/test_native_bound_prompt.py `
+            --test-file tests/test_native_result_snapshot.py `
             --test-file tests/test_remote_result_snapshot.py `
             --test-file tests/test_bridge_observation_cli.py `
             --test-file tests/test_remote_native_prompt.py `
@@ -230,7 +238,9 @@ jobs:
           python tools/run-plugin-tests.py agent-bridge `
             --test-file tests/test_target_inventory.py `
             --test-file tests/test_bridge_inventory.py `
-            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error or registered_retained_managed_native_keeps_its_hosting_mode" `
+            --test-file tests/test_bridge_active_fleet.py `
+            --test-file tests/test_bridge_owner_observations.py `
+            -k "cold_passive_owner or passive_degraded_rows or blocked_standalone_read or standalone_observation_error or registered_retained_managed_native_keeps_its_hosting_mode or test_bridge_active_fleet or orphaned_extension or native_process_binding or interactive_resume_routes_to_registration" `
             --allow-explicit-tiers --timeout 180 --plugin-timeout 600 --test-timeout 30 `
             --junit-dir "$env:RUNNER_TEMP/bridge-degraded-inventory-results"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

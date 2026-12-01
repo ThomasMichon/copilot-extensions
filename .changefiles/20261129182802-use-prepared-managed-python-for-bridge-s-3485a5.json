@@ -1,0 +1,13 @@
+{
+  "comment": "Use prepared managed Python for Bridge standalone early helpers and retain shared fixture compatibility.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

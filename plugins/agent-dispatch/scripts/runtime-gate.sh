@@ -1,5 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
+DISPATCH_ENTRY_RECORDED=0
+
+dispatch_entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    DISPATCH_ENTRY_RECORDED=1
+    local evidence_scripts="${BASH_SOURCE[0]%/*}"
+    if [[ "${evidence_scripts##*/}" == bin && -n "${PAYLOAD_ROOT:-}" ]]; then
+        evidence_scripts="$PAYLOAD_ROOT/scripts"
+    fi
+    local evidence="$evidence_scripts/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-dispatch agent-dispatch-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Dispatch entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+dispatch_entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || dispatch_entry_fail "$code" explicit-error
+}
+trap 'dispatch_entry_unhandled "$?"' ERR
 
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
@@ -54,12 +78,12 @@ if [[ "${SCRIPT_DIR##*/}" == bin ]]; then
     fi
     case "${AGENT_DISPATCH_COMMAND_MODULE:-agent_dispatch}" in
         agent_dispatch|agent_dispatch.board_cli) MODULE="${AGENT_DISPATCH_COMMAND_MODULE:-agent_dispatch}" ;;
-        *) printf '[agent-dispatch] unsupported command module.\n' >&2; exit 126 ;;
+        *) printf '[agent-dispatch] unsupported command module.\n' >&2; dispatch_entry_fail 126 invalid-arguments ;;
     esac
 else
     PAYLOAD_ROOT="${AGENT_DISPATCH_PAYLOAD_ROOT:-}"
     [[ "$PAYLOAD_ROOT" == "$(cd -P -- "$SCRIPT_DIR/.." && pwd)" ]] || {
-        printf '[agent-dispatch] owning payload root is unavailable.\n' >&2; exit 126
+        printf '[agent-dispatch] owning payload root is unavailable.\n' >&2; dispatch_entry_fail 126 entrypoint-unavailable
     }
     LEGACY_ROOT="${AGENT_DISPATCH_INSTALL_DIR:-$HOME/.agent-dispatch}" # marketplace-isolation: allow legacy compatibility root
 fi
@@ -71,17 +95,17 @@ fi
 for support in "$MODE_RUNNER" "$JSON_QUERY" "$RESOLVER_CAPABILITY"; do
     [[ -f "$support" ]] || {
         printf '[agent-dispatch] required runtime admission support is unavailable: %s\n' "$support" >&2
-        exit 126
+        dispatch_entry_fail 126 entrypoint-unavailable
     }
 done
 grep -Fq '# Trace contract: normal/read-only/ready-v1' "$RESOLVER_CAPABILITY" || {
     printf '[agent-dispatch] read-only runtime resolver is unavailable; update the owning installation.\n' >&2
-    exit 126
+    dispatch_entry_fail 126 entrypoint-unavailable
 }
 value() { LC_ALL=C awk -f "$JSON_QUERY" -v mode="${3:-get}" -v "query_path=$2" <<<"$1"; }
 fail_context() {
     printf '[agent-dispatch] installation context blocks invocation: %s\n' "$*" >&2
-    exit 126
+    dispatch_entry_fail 126
 }
 legacy_invocation_allowed() {
     [[ "$(value "$1" status)" == ready && "$(value "$1" actualMode)" == legacy &&
@@ -142,17 +166,17 @@ resolve_runtime() {
     [[ -f "$RESOLVER" ]] || return 0
     if ! . "$RESOLVER"; then
         printf '[agent-dispatch] runtime resolver failed; update the owning installation.\n' >&2
-        exit 126
+        dispatch_entry_fail 126
     fi
 }
 run_runtime() {
     local selector="$SCRIPT_DIR/_bootstrap_python/bootstrap-uv.sh"
     [[ -f "$selector" ]] || {
         printf '[agent-dispatch] managed runtime selection is unavailable; use explicit installation management.\n' >&2
-        exit 126
+        dispatch_entry_fail 126 entrypoint-unavailable
     }
     . "$selector"
-    AGENT_RT_PY="$(resolve_uv_runtime_python "$AGENT_RT_PY")" || exit $?
+    AGENT_RT_PY="$(resolve_uv_runtime_python "$AGENT_RT_PY")" || dispatch_entry_fail "$?" python-unavailable
     export AGENT_DISPATCH_INSTALL_DIR="$RUNTIME_ROOT"
     if [[ -n "$CONTEXT" ]]; then
         export COPILOT_EXTENSIONS_CONTEXT="$CONTEXT"
@@ -162,6 +186,12 @@ run_runtime() {
     if [[ "$READINESS_PROBE" == 1 ]]; then
         exec "$AGENT_RT_PY" -I -B -X utf8 "$PAYLOAD_ROOT/scripts/versioned_runtime_probe.py" --plugin agent-dispatch --module "$MODULE" -- "$@"
     fi
+    local evidence_scripts="$SCRIPT_DIR"
+    if [[ "$GLOBAL" == 1 ]]; then evidence_scripts="$PAYLOAD_ROOT/scripts"; fi
+    if [[ -f "$evidence_scripts/command-errors.pyz" ]]; then
+        exec "$AGENT_RT_PY" "$evidence_scripts/command-errors.pyz" run agent-dispatch agent-dispatch-runtime "$MODULE" -- "$@"
+    fi
+    printf '[agent-dispatch] command evidence support unavailable; original command continues.\n' >&2
     exec "$AGENT_RT_PY" -m "$MODULE" "$@"
 }
 if [[ "$CONFIGURATION_ONLY" == 1 ]]; then
@@ -172,39 +202,39 @@ fi
 [[ -z "$AGENT_RT_PY" ]] || run_runtime "$@"
 if [[ "$CONFIGURATION_ONLY" == 1 ]]; then
     printf '[agent-dispatch] runtime not provisioned (configuration-only; no self-provision).\n' >&2
-    exit 1
+    dispatch_entry_fail 1 python-unavailable
 fi
 if [[ "$SERVICE_LAUNCH" == 1 ]]; then
     printf '[agent-dispatch] service runtime is not prepared; use explicit installation management.\n' >&2
-    exit 1
+    dispatch_entry_fail 1 python-unavailable
 fi
 if [[ -n "${AGENT_DISPATCH_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-dispatch] runtime not provisioned (AGENT_DISPATCH_NO_SELFPROVISION set).\n' >&2
-    exit 1
+    dispatch_entry_fail 1 python-unavailable
 fi
 AUTO_ACTION_CHECK_REQUIRED=0
 require_automatic_reconcile() {
     [[ -f "$PAYLOAD_ROOT/scripts/action_controls.py" ]] || {
         printf '[agent-dispatch] cold runtime prerequisite unavailable: payload action reader is missing; use explicit installation management.\n' >&2
-        exit 126
+        dispatch_entry_fail 126 entrypoint-unavailable
     }
     [[ -f "$SCRIPT_DIR/bootstrap-python.sh" ]] || {
         printf '[agent-dispatch] cold runtime prerequisite unavailable: managed bootstrap reader is missing; use explicit installation management.\n' >&2
-        exit 126
+        dispatch_entry_fail 126 entrypoint-unavailable
     }
     . "$SCRIPT_DIR/bootstrap-python.sh"
     local python
-    python="$(dispatch_bootstrap_python)" || exit $?
+    python="$(dispatch_bootstrap_python)" || dispatch_entry_fail "$?" python-unavailable
     local root
     local -a roots=("$ACTION_POLICY_ROOT")
     [[ "$ACTION_POLICY_ROOT" == "$RUNTIME_ROOT" ]] || roots+=("$RUNTIME_ROOT")
     for root in "${roots[@]}"; do
         [[ "$root" == /* ]] || {
             printf '[agent-dispatch] selected installation root must be absolute; use explicit installation management.\n' >&2
-            exit 126
+            dispatch_entry_fail 126 bootstrap-failed
         }
         "$python" -I -B "$PAYLOAD_ROOT/scripts/action_controls.py" \
-            --root "$root" --action automatic-runtime-reconcile --automatic </dev/null >/dev/null || exit $?
+            --root "$root" --action automatic-runtime-reconcile --automatic </dev/null >/dev/null || dispatch_entry_fail "$?" bootstrap-failed
     done
 }
 assert_publication() {
@@ -223,21 +253,21 @@ assert_publication() {
           "$(value "$probe" "$root_path")" != "$RUNTIME_ROOT" ||
           "$(value "$probe" $'deployment\034path')" != "$RUNTIME_ROOT/runtime-deployment.json" ]]; then
         printf '[agent-dispatch] Runtime publication refused: %s Use explicit installation management to install or repair this runtime.\n' "$probe" >&2
-        exit 3
+        dispatch_entry_fail 3 bootstrap-failed
     fi
     if [[ -z "$CONTEXT" ]] && ! legacy_invocation_allowed "$probe"; then
         printf '[agent-dispatch] Runtime publication refused: %s Use explicit installation management to migrate this runtime.\n' "$probe" >&2
-        exit 3
+        dispatch_entry_fail 3 bootstrap-failed
     fi
     if [[ -n "$CONTEXT" ]]; then
         # Dispatch's native installer has not adopted installation-cell staging.
         # Do not let its legacy staging/default service paths mutate another root.
         printf '[agent-dispatch] installation-cell first-use provisioning is unavailable; use explicit installation management for this context.\n' >&2
-        exit 126
+        dispatch_entry_fail 126 bootstrap-failed
     fi
     if [[ "$RUNTIME_ROOT" != "$DEFAULT_RUNTIME_ROOT" ]]; then
         printf '[agent-dispatch] scoped first-use provisioning is unavailable; use explicit installation management for this root.\n' >&2
-        exit 126
+        dispatch_entry_fail 126 bootstrap-failed
     fi
     probe="$(bash "$MODE_RUNNER" probe-legacy --payload-root "$PAYLOAD_ROOT" \
         --plugin-id agent-dispatch --legacy-root "$RUNTIME_ROOT")" || rc=$?
@@ -246,7 +276,7 @@ assert_publication() {
           "$(value "$probe" $'legacy\034root')" != "$RUNTIME_ROOT" ]] ||
        ! legacy_invocation_allowed "$probe"; then
         printf '[agent-dispatch] Runtime publication refused: %s\n' "$probe" >&2
-        exit 3
+        dispatch_entry_fail 3 bootstrap-failed
     fi
 }
 assert_publication
@@ -269,13 +299,13 @@ select_provision_source() {
     done
     if [[ "$SOURCE_PRESENT" == 1 && "$SOURCE_PINNED" == 0 ]]; then
         printf 'Selected source snapshot is unavailable; refusing a different provisioning source.\n' >&2
-        exit 126
+        dispatch_entry_fail 126 bootstrap-failed
     fi
     if [[ "$SOURCE_PINNED" == 0 ]]; then
         for slot in "$RUNTIME_ROOT"/versions/*+source.* "$RUNTIME_ROOT"/versions/*.source.*; do
             [[ ! -d "$slot" ]] || {
                 printf 'Source runtime recovery requires an exact source selector; refusing upstream provisioning.\n' >&2
-                exit 126
+                dispatch_entry_fail 126 bootstrap-failed
             }
         done
     fi
@@ -284,7 +314,7 @@ select_provision_source() {
     if [[ "$SOURCE_PINNED" == 1 ]]; then INSTALLER="$SOURCE_PAYLOAD/scripts/install.sh"; fi
     if [[ "$SOURCE_PINNED" == 1 && ! -f "$INSTALLER" ]]; then
         printf 'Selected source snapshot is unavailable; refusing a different provisioning source.\n' >&2
-        exit 126
+        dispatch_entry_fail 126 bootstrap-failed
     fi
 }
 select_provision_source
@@ -335,11 +365,14 @@ cleanup() {
         printf '[agent-dispatch] Could not release the owned provisioning lock.\n' >&2
         [[ "$result" != 0 ]] || result=1
     fi
+    if [[ "$result" != 0 && "$DISPATCH_ENTRY_RECORDED" != 1 ]]; then
+        dispatch_entry_fail "$result" bootstrap-failed
+    fi
     exit "$result"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'dispatch_entry_fail 130 interrupted' INT
+trap 'dispatch_entry_fail 143 interrupted' TERM
 if command -v flock >/dev/null 2>&1 && [[ "${COPILOT_EXT_NO_FLOCK:-}" != 1 ]]; then
     exec 9>"$RUNTIME_ROOT/.provision.lock"
     flock 9
@@ -363,7 +396,7 @@ else
             if [[ "$REAP_WAITS" -ge 30 ]]; then
                 printf '[agent-dispatch] provisioning reaper mutex is unavailable: %s; retry or repair it through explicit installation management.\n' \
                     "$REAP_MUTEX" >&2
-                exit 126
+                dispatch_entry_fail 126 bootstrap-failed
             fi
             REAP_WAITS=$((REAP_WAITS + 1))
             sleep 1
@@ -432,4 +465,4 @@ if ! write_provision_status "failed rc=$rc"; then
 fi
 STATUS_ACTIVE=0
 printf '[agent-dispatch] provisioning did not yield a runtime (rc=%s); see the installer diagnostics above.\n' "$rc" >&2
-exit "$rc"
+dispatch_entry_fail "$rc" bootstrap-failed

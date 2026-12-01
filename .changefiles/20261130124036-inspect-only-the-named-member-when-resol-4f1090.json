@@ -1,0 +1,13 @@
+{
+  "comment": "Inspect only the named member when resolving a container worker, and refresh a legacy stored venue to its bound proxy, so slow fleet inventory no longer blocks resume.",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

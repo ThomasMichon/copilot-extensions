@@ -271,6 +271,14 @@ version and uninterrupted service handoff come after that breadth, not before.
 Listing a role does not enable it: a client-only install starts no host, and
 staging starts neither. An actual incoming failure is not readiness.
 
+An admitted app installs and runs from its version slot whether or not a
+marketplace was ever installed. Bootstrap invokes the app; it does not set
+compatibility shims, impersonate a source marketplace, or invent an original
+plugin payload to satisfy a callback. The app owns its public commands and
+readiness. Installation work for independent apps proceeds in parallel. A
+failure is attributed to the app and its actual dependents; other eligible
+apps finish and the suite reports their individual outcomes.
+
 Classify the *operation*, not just its executable:
 
 - A live-state tool reads or modifies the authority directly. There is no
@@ -504,6 +512,13 @@ state-compatible rollback. Independent components remain usable without a
 mandatory Manager or group transaction.
 
 ### owner-scoped-independent-recovery
+
+All tools and services resolve one user-level choice of installation
+footprint; absent configuration preserves legacy behavior. The new
+bootstrap requires an explicit choice of the new footprint. Its opt-in
+option persists that choice, rather than passing transient overrides to
+apps or impersonating a marketplace. A chosen footprint determines where
+to operate, not which optional services to enable.
 
 The same trusted self-install entry remains reachable when an old launcher,
 environment or redirect is broken. Read-only doctor, inventory and native

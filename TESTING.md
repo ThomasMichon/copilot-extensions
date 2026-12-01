@@ -1,6 +1,7 @@
 # Testing copilot-extensions
 
-Tests: [Containers](plugins/agent-containers/tests/README.md),
+Tests: [Bridge](plugins/agent-bridge/tests/README.md),
+[Containers](plugins/agent-containers/tests/README.md),
 [SSH](plugins/agent-ssh/tests/README.md), [Logger](plugins/agent-logger/tests/README.md),
 [Machines](plugins/agent-machines/tests/README.md).
 
@@ -127,9 +128,19 @@ Codespaces' [command-admission controls](plugins/agent-codespaces/tests/README.m
 retain prepared helper/application separation, forwarding, refusal and exact
 offline UV work in raw/materialized layouts; native jobs require all reports.
 
+Handwritten required-context gate controls additionally inspect retained command
+evidence from fresh processes, optional-asset fallback and private canaries.
+Native refusal records require Linux/Bash or Windows/PowerShell; unsupported
+pairs must preserve the primary result and explicitly warn without records.
+Application-archive checks remain independent and cross-platform. Native
+qualifiers retain exact scenario/layout inventories and all original work
+assertions; Windows omits unsupported POSIX signal cases rather than accepting
+skipped qualification. These are native lanes, not additions to the required
+unit packet.
+
 Index's `tests/test_managed_command_gate.py` runs the actual Bash and PowerShell
 gates with independent prepared 3.11.18 bootstrap and 3.10.20 application
-interpreters. Fourteen scenarios per shell cover current/LKG/newest, namespaced
+interpreters. Fourteen original scenarios per shell cover current/LKG/newest, namespaced
 bootstrap reuse, setup capture, readiness, missing marker/selector/UV/support
 and an unprepared store, with poisoned ambient Python and inherited selectors.
 Explicit first-use provisioning retains its parent lock while admitting the
@@ -145,6 +156,9 @@ requires every Bash control on Ubuntu/macOS and both PowerShell hosts on
 Windows, plus every measured offline report without skips. These fixtures
 isolate context/configuration ownership and do not qualify the cell validator's
 independent package probes, installed-host adoption or complete command latency.
+Four additional materialized controls retain current dispatch, readiness,
+missing-provider and missing-capture behavior through the same standalone
+adapter, bringing its selected packet to eighteen cases per shell.
 
 Index's `tests/test_managed_cell_probes.py` separately covers those package-origin
 probes and the smoke-build site-directory probe. Eighteen raw/materialized controls

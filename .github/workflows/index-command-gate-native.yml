@@ -32,6 +32,8 @@ on:
       - libs/installer-engine/bootstrap-capture.ps1
       - libs/installer-engine/bootstrap-capture.exe
       - libs/agent-procutil/src/agent_procutil/native_capture.sh
+      - libs/agent-procutil/src/agent_procutil/python_cache_permissions.py
+      - libs/agent-procutil/tests/test_python_cache_acl.py
 
 permissions:
   contents: read
@@ -42,7 +44,7 @@ jobs:
     timeout-minutes: 8
     env:
       GATE_SELECTOR: bash
-      EXPECTED_CASES: "14"
+      EXPECTED_CASES: "18"
       EXPECTED_CONSTRUCTION_CASES: "8"
       EXPECTED_DEPENDENCY_CASES: "8"
     steps: &command-gate-steps
@@ -171,16 +173,48 @@ jobs:
     timeout-minutes: 8
     env:
       GATE_SELECTOR: bash
-      EXPECTED_CASES: "14"
+      EXPECTED_CASES: "18"
       EXPECTED_CONSTRUCTION_CASES: "8"
       EXPECTED_DEPENDENCY_CASES: "8"
     steps: *command-gate-steps
+  python-cache-acl-macos:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - name: Pin uv to .python-version
+        uses: ./.github/actions/pin-uv-python
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+      - name: Qualify native Darwin cache ACL admission
+        env:
+          PYTEST_ADDOPTS: "--tb=short -vv"
+        run: >-
+          python tools/run-plugin-tests.py agent-procutil
+          --test-file tests/test_python_cache_acl.py --allow-explicit-tiers
+          --junit-dir qualification-evidence/python-cache-acl
+      - name: Require every native Darwin ACL control
+        run: >-
+          python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
+          cases=[c for p in Path('qualification-evidence/python-cache-acl').rglob('*.xml')
+          for c in ET.parse(p).iter('testcase')];
+          native=[c for c in cases if c.attrib['name'].startswith('test_native_macos_absent_acl_and_explicit_grant')];
+          assert len(native)==2, native;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          print(f'native={len(native)} total={len(cases)}')"
   index-command-gate-windows:
     runs-on: windows-latest
     timeout-minutes: 8
     env:
       GATE_SELECTOR: not bash
-      EXPECTED_CASES: "28"
+      EXPECTED_CASES: "36"
       EXPECTED_CONSTRUCTION_CASES: "16"
       EXPECTED_DEPENDENCY_CASES: "16"
     steps: *command-gate-steps

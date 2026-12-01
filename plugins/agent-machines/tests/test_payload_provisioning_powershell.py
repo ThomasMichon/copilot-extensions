@@ -74,6 +74,10 @@ def test_first_use_preserves_installer_output_and_exit_codes(
     context_scripts = scripts / "installation-context"
     context_scripts.mkdir(parents=True)
     admission_support(payload, packaged_command)
+    shutil.copytree(
+        packaged_command / "scripts/command-errors", scripts / "command-errors",
+    )
+    shutil.copy2(packaged_command / "scripts/command-errors.pyz", scripts / "command-errors.pyz")
     home.mkdir()
     runtime = home / (".agent-machines" if mode == "legacy" else "cell runtime")
     context = home / "cell context.json"
@@ -281,6 +285,19 @@ def test_first_use_preserves_installer_output_and_exit_codes(
             assert result.stdout == ""
             assert result.stderr.endswith("final diagnostic without newline")
             assert not (runtime / "ready").exists()
+            records = [
+                json.loads(line) for line in
+                (home / ".copilot-extensions/logs/diagnostics/commands/command-errors.jsonl")
+                .read_text(encoding="utf-8").splitlines()
+            ]
+            assert any(
+                row["schema"] == "command-error.v1"
+                and row["command"] == "agent-machines"
+                and row["source"] == "agent-machines-runtime-gate"
+                and row["code"] == "bootstrap-failed"
+                and row["exit_code"] == 37
+                for row in records
+            )
         else:
             assert json.loads(result.stdout) == ["version", "argument with spaces"]
 

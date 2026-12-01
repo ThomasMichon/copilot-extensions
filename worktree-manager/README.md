@@ -118,6 +118,17 @@ any activates; dependencies activate before consumers. Stage failure prevents
 all activation. Failure after activation starts remains partial, not automatic
 rollback or permission to replay unrelated work. Existing busy/unsettled driver
 outcomes remain explicit.
+
+Within each phase, up to four independent callbacks run at once. Manager
+records a JSON outcome in the request output for each selected app, including
+the phase, callback exit code on failure, or the failed prerequisites for a
+blocked app. An ordinary nonzero callback does not cancel unrelated callbacks.
+After they settle, the phase reports `partial-failure` and returns the first
+failed callback's exit code in plan order. This does not undo selections or
+prove that a failed startup had no effects. Lost custody, an expired deadline,
+or an unconfirmed child exit stops new admissions; Manager waits for work
+already admitted and preserves the driver's interruption handling.
+
 Apply performs no-effect source, existing-slot and prerequisite validation
 before request admission and again before execution scope. A rejected footprint
 therefore does not fence a later corrected request; mutation-time rechecks and
