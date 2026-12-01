@@ -300,6 +300,7 @@ def install(
 ) -> None:
     """App setup owns environment construction, selection and actual readiness."""
     from update_driver import participant_environment
+    from .application_install_phase import run_phase
 
     installer, shell = prepared if prepared is not None else _preflight(applications)
     runtime = installer.runtime
@@ -331,7 +332,7 @@ def install(
                     require_installed=False, timeout=remaining(),
                 ))
         for staging in ((True,) if stage else (True, False)):
-            for application in applications:
+            def prepare(application: Application) -> Callable[[], subprocess.CompletedProcess[str]]:
                 remaining()
                 _verify_copy(application.slot, application)
                 entry = application.slot / "bin" / ("setup.ps1" if os.name == "nt" else "setup.sh")
@@ -350,19 +351,19 @@ def install(
                 }
                 environment.update(roots)
                 environment.update(participant_environment())
-                result = process.run_owned(
-                    command, cwd=Path(application.slot.anchor) if os.name == "nt" else application.slot,
-                    env=environment, timeout=remaining(),
-                    deadline=deadline, procutil=agent_procutil,
-                    construction_fd=descriptors[application.name],
-                    runtime_root=application.root, runtime_version=application.version,
-                    runtime_path=Path(runtime.__file__),
-                    allow_breakaway=not staging,
-                )
-                if result.stdout:
-                    print(result.stdout, end="")
-                if result.stderr:
-                    print(result.stderr, end="", file=sys.stderr)
+
+                def invoke() -> subprocess.CompletedProcess[str]:
+                    return cast(subprocess.CompletedProcess[str], process.run_owned(
+                        command, cwd=Path(application.slot.anchor) if os.name == "nt" else application.slot,
+                        env=environment, timeout=remaining(), deadline=deadline, procutil=agent_procutil,
+                        construction_fd=descriptors[application.name], runtime_root=application.root,
+                        runtime_version=application.version, runtime_path=Path(runtime.__file__),
+                        allow_breakaway=not staging,
+                    ))
+
+                return invoke
+
+            run_phase(applications, "stage" if staging else "activate", prepare)
 
 
 def main(argv: list[str] | None = None) -> int:
