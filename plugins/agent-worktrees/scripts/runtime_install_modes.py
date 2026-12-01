@@ -142,9 +142,14 @@ def run(
     expected_source_identity: dict[str, Any] | None = None,
     frontend: dict[str, Any] | None = None,
     recover_adopted_manager: bool = False,
+    source_descriptor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bootstrap installed control code without selecting a replacement slot."""
-    governance = lifecycle.Governance(root, payload)
+    governance = lifecycle.Governance(
+        root, payload,
+        **cast(lifecycle.governance_types.SourceDescriptorOptions,
+               {"source_descriptor": source_descriptor} if source_descriptor is not None else {}),
+    )
     root = governance.root
     if mode in ("dev", "dev-release"):
         owner = _resolve_owner(plugin, owner, source_required=mode == "dev")
@@ -343,7 +348,12 @@ def run_owned(
     lifecycle._load_installed(control_slot)
     from agent_worktrees import status_monitor_cutover as cutover
 
-    governance = lifecycle.Governance(root, payload)
+    governance = lifecycle.Governance(
+        root, payload,
+        **cast(lifecycle.governance_types.SourceDescriptorOptions,
+               {"source_descriptor": expected_governance["source_descriptor"]}
+               if "source_descriptor" in expected_governance else {}),
+    )
     if governance.signature() != expected_governance:
         raise lifecycle.InstallationRefused(
             "Installation governance changed before mode ownership"

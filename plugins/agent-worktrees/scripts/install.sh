@@ -1445,6 +1445,9 @@ _deploy_python_runtime() {
     esac
     [[ -z "$OWNER_ARG" ]] || mode_args+=(--owner "$OWNER_ARG")
     [[ -z "$INSTALL_SOURCE_ARG" ]] || mode_args+=(--install-source "$INSTALL_SOURCE_ARG")
+    if [[ -n "${RUNTIME_SOURCE_DESCRIPTOR:-}" && -z "$INSTALL_SOURCE_ARG" ]]; then
+        mode_args+=(--source-descriptor "$RUNTIME_SOURCE_DESCRIPTOR")
+    fi
     [[ "$ACTION" != update || "${AGENT_WORKTREES_TARGETED_UPDATE:-}" == "1" ]] || mode_args+=(--recover-adopted-manager)
     base="$(_bootstrap_python exclude-venv-dir)" || {
         err "The Python-owned installer requires a base Python 3.11+ outside the target slot"
