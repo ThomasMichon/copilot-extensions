@@ -6,10 +6,21 @@
 ## Current objective and scope
 
 Move generic install/update management from `agent-worktrees` to
-`worktree-manager`, with one fully converted component proving install and update
-using only the new flow before broad app refactoring. Extend the existing
+`worktree-manager`. Keep Manager as the reference without making completion of
+its deepest handoff case a prerequisite for coverage of other apps. Extend the existing
 promotion and installer machinery; do not build a parallel dependency resolver,
 queue or lifecycle engine.
+
+Use the [app portfolio manifest](portfolio-manifest.md) for the next work unit.
+Apply the [startup and recovery order](../../../visions/installer/README.md#apps-start-and-recover-before-they-hand-off)
+across the whole installable roster. First exercise each selected command or
+daemon from its incoming slot, without the outgoing executable. Next withhold
+only recoverable state and prove usable recovery by default; measure rebuild
+time and source work on representative data. Only then make an outgoing
+export, migration or daemon handoff the subject of qualification. Historical
+handoff evidence remains useful but cannot mark an untested startup row done.
+The same app can expose a live read, a client, a cache writer and a service.
+Record them separately when their state or validation differs.
 
 Finite tools select the current build at entry and retain it until exit.
 No live handoff is needed when the call has a guaranteed end time and holds
@@ -246,9 +257,11 @@ B's slot. Selecting older code does not restore an older copy of user data.
 5. Qualify Worktree Manager's real install and update through this path
    exclusively, reconciling its existing source owners. Include its actual dependencies
    and lifecycle; a CLI-only result does not qualify service/IPC behavior.
-6. Only after that complete reference flow passes, convert additional apps
-   through bounded owner-scoped slices. Existing historical qualification is
-   retained, not relabeled as qualification of this new model.
+6. Alongside step 5, use the app manifest to qualify every remaining command
+   and expected service role through bounded, owner-scoped slices. First
+   cover independent startup across apps, then default recovery. Do not wait
+   for Manager handoff or start portfolio-wide migration before those breadth
+   gates pass. Keep historical evidence at its tested revision and scope.
 7. Retire Main's root `worktree-manager/` dev-source copy in stages (#14501).
    `apps/worktree-manager` is the new-flow footprint, not a drop-in payload for
    the legacy entry: legacy `bootstrap.ps1`/`.sh` runs
