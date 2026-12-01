@@ -1,0 +1,9 @@
+{
+  "comment": "Fleet monitor records a path to finalization for exploratory targets too; only indefinite charters are exempt",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}
