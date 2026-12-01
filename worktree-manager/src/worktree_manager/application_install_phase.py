@@ -7,6 +7,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
 import subprocess
 import sys
+import threading
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -26,6 +27,19 @@ def run_phase(
     outcomes: dict[str, str] = {}
     failures: dict[str, subprocess.CalledProcessError] = {}
     fatal: Exception | None = None
+    gate = threading.Lock()
+    stopped = threading.Event()
+
+    def invoke(callback: _Callback) -> subprocess.CompletedProcess[str]:
+        try:
+            return callback()
+        except subprocess.CalledProcessError:
+            raise
+        except BaseException:
+            # Close admission before the executor exposes this future as finished.
+            with gate:
+                stopped.set()
+            raise
 
     def report(app: Application, state: str, **details: object) -> None:
         outcomes[app.name] = state
@@ -35,7 +49,7 @@ def run_phase(
     with ThreadPoolExecutor(max_workers=min(_MAX_IN_FLIGHT, len(applications)) or 1) as pool:
         while pending or running:
             for name, app in tuple(pending.items()):
-                if fatal is not None:
+                if fatal is not None or stopped.is_set():
                     report(app, "not-attempted", reason="request-interrupted")
                 elif not all(dep in outcomes for dep in app.dependencies):
                     continue
@@ -43,7 +57,13 @@ def run_phase(
                     report(app, "blocked", dependencies=blocked)
                 elif len(running) < _MAX_IN_FLIGHT:
                     try:
-                        running[pool.submit(prepare(app))] = app
+                        callback = prepare(app)
+                        # Preparing the scoped child environment can outlast a peer.
+                        with gate:
+                            if stopped.is_set():
+                                report(app, "not-attempted", reason="request-interrupted")
+                            else:
+                                running[pool.submit(invoke, callback)] = app
                     except Exception as error:
                         fatal = error
                         report(app, "unconfirmed", reason=type(error).__name__)
@@ -73,9 +93,9 @@ def run_phase(
                 else:
                     report(app, "succeeded")
                 if result.stdout:
-                    print(result.stdout, end="")
+                    print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
                 if result.stderr:
-                    print(result.stderr, end="", file=sys.stderr)
+                    print(result.stderr, end="" if result.stderr.endswith("\n") else "\n", file=sys.stderr)
     if fatal is not None:
         print(json.dumps({"state": "interrupted", "phase": phase, "applications": outcomes}), flush=True)
         raise fatal

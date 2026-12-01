@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable
+from concurrent.futures import Future, wait
 from pathlib import Path
 import shutil
 import subprocess
@@ -268,6 +269,63 @@ def test_unconfirmed_child_stops_new_admissions(
         "state": "interrupted", "phase": "activate",
         "applications": {"first": "unconfirmed", "other": "not-attempted"},
     }
+
+
+def test_unconfirmed_peer_after_wait_snapshot_closes_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import application_install_phase as phase
+
+    apps = footprints.plan(application_set(tmp_path, [
+        ("ready", "1.0", []), ("lost", "1.0", []), ("later", "1.0", ["ready"]),
+    ]), tmp_path / "installed")
+    monkeypatch.setattr(phase, "_MAX_IN_FLIGHT", 2)
+    release = threading.Event()
+    prepared: list[str] = []
+    lost = RuntimeError("unconfirmed")
+
+    def prepare(app: footprints.Application) -> Callable[[], subprocess.CompletedProcess[str]]:
+        prepared.append(app.name)
+
+        def callback() -> subprocess.CompletedProcess[str]:
+            if app.name == "lost":
+                assert release.wait(5)
+                raise lost
+            return subprocess.CompletedProcess(app.name, 0, stdout="", stderr="")
+
+        return callback
+
+    def snapshot(
+        running: dict[Future[subprocess.CompletedProcess[str]], footprints.Application], *, return_when: str,
+    ) -> tuple[set[Future[subprocess.CompletedProcess[str]]], set[Future[subprocess.CompletedProcess[str]]]]:
+        done, pending = wait(running, return_when=return_when, timeout=5)
+        if not release.is_set():
+            assert {running[job].name for job in done} == {"ready"}
+            release.set()
+            assert next(iter(pending)).exception(timeout=5) is lost
+        return done, pending
+
+    monkeypatch.setattr(phase, "wait", snapshot)
+    with pytest.raises(RuntimeError) as failure:
+        phase.run_phase(apps, "activate", prepare)
+    assert failure.value is lost and prepared == ["ready", "lost"]
+
+
+def test_unterminated_child_output_does_not_consume_failure_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import application_install_phase as phase
+
+    apps = footprints.plan(application_set(tmp_path, [("bad", "1.0", [])]), tmp_path / "installed")
+    def fail() -> subprocess.CompletedProcess[str]:
+        raise subprocess.CalledProcessError(7, "setup", output="progress", stderr="detail")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        phase.run_phase(apps, "activate", lambda _: fail)
+    output = capsys.readouterr()
+    lines = output.out.splitlines()
+    assert lines[-2] == "progress" and json.loads(lines[-1])["state"] == "partial-failure"
+    assert output.err == "detail\n"
 
 
 def test_repeated_staging_preserves_active_selection_and_disposable_slot_state(
