@@ -1,0 +1,9 @@
+{
+  "comment": "Avoid cursor-owner discovery for cursor-neutral represented reads",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
