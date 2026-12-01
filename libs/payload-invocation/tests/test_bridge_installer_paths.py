@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
     "relative", "parent", "empty", "root", "double-root", "triple-root",
     "home", "home-child", "known-user", "unknown-user", "quote", "backslash", "newline",
     "cwd-newline", "cwd-double-newline", "cwd-newline-empty", "argument-trailing-newline",
+    "cwd-root", "cwd-root-empty", "cwd-root-parent",
 ))
 def test_bridge_install_path_never_uses_ambient_python(
     tmp_path: Path, case: str, record_property: Callable[[str, object], None],
@@ -40,6 +41,9 @@ def test_bridge_install_path_never_uses_ambient_python(
         "backslash": r"parent/../literal\backslash/state", "newline": "parent/../line\nbreak/state",
         "cwd-newline": "state", "cwd-double-newline": "state", "cwd-newline-empty": "",
         "argument-trailing-newline": "line\n",
+        "cwd-root": str(tmp_path).lstrip("/") + "/state",
+        "cwd-root-empty": "",
+        "cwd-root-parent": "../" + str(tmp_path).lstrip("/") + "/state",
     }
     value = values[case]
     source = (ROOT / "plugins/agent-bridge/scripts/install.sh").read_text()
@@ -62,7 +66,9 @@ def test_bridge_install_path_never_uses_ambient_python(
     environment = {key: item for key, item in os.environ.items() if key not in {"BASH_ENV", "ENV"}}
     environment.update(PATH=str(tools), AMBIENT_MARKER=str(marker))
     cwd = tmp_path
-    if case.startswith("cwd-"):
+    if case.startswith("cwd-root"):
+        cwd = Path("/")
+    elif case.startswith("cwd-"):
         cwd = tmp_path / ("line\n\n" if case == "cwd-double-newline" else "line\n")
         cwd.mkdir()
     expected = os.path.normpath(os.path.join(str(cwd.resolve()), os.path.expanduser(value)))

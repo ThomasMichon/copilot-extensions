@@ -252,7 +252,8 @@ _normalize_install_dir() {
         /*) ;;
         *)
             working="$(builtin pwd -P && builtin printf .)" || return
-            raw="${working%$'\n.'}/$raw"
+            working="${working%$'\n.'}"
+            raw="${working%/}/$raw"
             ;;
     esac
     [[ "$raw" != //* || "$raw" == ///* ]] || prefix="//"
