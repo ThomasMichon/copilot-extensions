@@ -200,6 +200,7 @@ class _EventsMixin:
         stop_reason: str | None = None,
         tool_calls_json: str | None = None,
         completed_at: float | None = None,
+        native_content_origin_json: str | None = None,
     ) -> None:
         self = cast("Database", self)
         updates: list[str] = []
@@ -219,6 +220,9 @@ class _EventsMixin:
         if completed_at is not None:
             updates.append("completed_at=?")
             params.append(completed_at)
+        if native_content_origin_json is not None:
+            updates.append("native_content_origin_json=?")
+            params.append(native_content_origin_json)
         if not updates:
             return
         params.extend([session_id, turn_index])

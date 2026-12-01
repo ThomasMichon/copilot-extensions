@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve ordinary managed completed-result native origin without transport enrollment",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
