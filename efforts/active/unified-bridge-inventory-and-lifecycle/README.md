@@ -93,9 +93,41 @@ expansion. This is source sequencing, not proof of installed reader adoption
 or authority for installation, service changes or queue replay.
 
 - **Kind:** completion
-- **Now:** correct the real managed-ACP completed-result content-origin gap
-  through the existing Bridge source owner and normal source gates. Retained-owner
-  adoption of the active/fleet release passes. A new disposable ACP conversation
+- **Now:** reconcile the new real ACP native-start failure through its retained
+  creator, and deliver the separate cursor-neutral represented-read correction.
+  The intended normal keyed creation reaches a native-start timeout with its
+  original journal still pending and no returned native identity or first turn.
+  Normal conditional cleanup refuses because the managed session is not idle.
+  Preserve the original allocation, evidence, deadline and creator custody;
+  neither an intermediate native registration nor a timeout authorizes replay.
+  The read correction removes an unnecessary cursor-owner lookup, not the
+  native-start failure. Its focused controls and real source-CLI receipt read
+  pass; broader backend receipt-test discrepancies and exact-source CI remain
+  separately recorded gates. The native Bridge-only
+  update completes with exit zero. The selected and serving `0.9.607-dev1`
+  runtime contains all six reviewed changed modules. Fresh protected-consumer,
+  configuration, old-message and unrelated-selection checks pass; earlier
+  discrepancies remain separate. This proves adoption, not common-consumer or
+  root acceptance. The creator retains the earlier workspace and claim.
+  Selected native code treats plain self-session claims as advisory for its
+  ordinary obligation gate, while protected producer, pair and handoff gates
+  remain blocking. Classify the actual claim and native admission predicate;
+  neither its active label alone nor an unconfirmed null observation proves
+  capacity or settlement. Preserve actual gates, cleanup custody and the
+  original validation limits. Normal promotion
+  `46640989961` succeeds. Main #15199 merges as `8368cd7fec58`, Bridge
+  `0.9.607-dev1`, pinning reviewed development `e26694ca05b9`. All twelve released
+  content paths and the complete 11,521-node, 605-target admission match.
+  The 300-second budget and disabled production stop writer remain intact.
+  This proves source release, not installed adoption or root completion.
+  Source #15198 merges as `e26694ca05b9` after
+  current-head Copilot approval, resolved feedback, required CI and both native
+  OS jobs. All sixteen authored blobs and both trailers match the merge.
+  All 11,521 admitted units pass in 145.420 seconds under the unchanged
+  300-second budget. Preserve the earlier failing consumer and original cleanup
+  custody. The creator's fresh workspace observation is pending, not confirmed
+  finalization or permission to replay cleanup. Retained-owner adoption of the
+  earlier active/fleet release passes. A new disposable ACP conversation
   resolves by managed ID, native ID and workspace handle to one common row.
   New keyed echoes complete before and after a confirmed same-native resume.
   The common bounded read still refuses the completed result because its native
@@ -1156,6 +1188,10 @@ Installed fleet adoption is not claimed.
   history; unrelated owners and original message IDs remain intact.
 - [ ] Anchor allocation and both break-glass exceptions enforce repository
   eligibility and current custody before effects.
+- [ ] Reconcile five ordinary-inbox alias and retirement test expectations with
+  the retained-input contract through the existing inbox owner. Preserve distinct
+  legacy-row coverage and original native receipt ownership; do not weaken the
+  implementation or required CI to make those assertions pass.
 - [x] Focused unit/Node tests, Python lint/typing, install-contract and required
   source CI pass for the exact published source.
   #15183 qualifies all 11,507 admitted units, 18 changed Python files on both
