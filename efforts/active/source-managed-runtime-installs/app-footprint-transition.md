@@ -100,6 +100,19 @@ Manager repair followed by delegation back to a Worktrees/project-engine
 controller is not this flow. Worktrees is one consumer in the roster.
 The orchestration tool composes existing discovery, construction, setup and
 lifecycle owners; the bootstrap script does not implement their algorithms.
+
+The bootstrap sets no shims. Exercise each app's own install and invocation
+paths with no marketplace, payload-local resolver or plugin-host environment.
+Keep materializing a verified source pin distinct from requiring the
+marketplace that once delivered the app. A failure at that boundary is an
+app fix (Worktrees command publication is the first measured case), not an
+invitation to set a compatibility variable or create a wrapper in bootstrap.
+
+Preserve the complete staging barrier; run eligible apps concurrently within
+each phase. On full setup, wait only for real dependencies and conflicting
+publications. Finish other eligible work, retain individual success receipts
+and known failures, distinguish an uncertain start from a confirmed exit,
+and report which dependents were blocked. No partial result is suite success.
 Manager is the carrier for those vendored tools, keeping bootstrap small rather
 than introducing a running-Manager-daemon requirement.
 Before obtaining that tooling, the bootstrap resolves the target source/ref

@@ -271,6 +271,14 @@ version and uninterrupted service handoff come after that breadth, not before.
 Listing a role does not enable it: a client-only install starts no host, and
 staging starts neither. An actual incoming failure is not readiness.
 
+An admitted app installs and runs from its version slot whether or not a
+marketplace was ever installed. Bootstrap invokes the app; it does not set
+compatibility shims, impersonate a source marketplace, or invent an original
+plugin payload to satisfy a callback. The app owns its public commands and
+readiness. Installation work for independent apps proceeds in parallel. A
+failure is attributed to the app and its actual dependents; other eligible
+apps finish and the suite reports their individual outcomes.
+
 Classify the *operation*, not just its executable:
 
 - A live-state tool reads or modifies the authority directly. There is no

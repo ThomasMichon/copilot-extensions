@@ -34,7 +34,114 @@ declared console commands at this revision.
   baseline/rebuild method and subsequent delta work. Do not copy private
   deployment records into this manifest.
 
+### App capability matrix
+
+The unit here is an independently installable **app**, not an enabled plugin.
+**No bootstrap shims**: bootstrap may select a source pin and call the app's
+own install/command entry. It must not synthesize marketplace identity,
+set `COPILOT_PLUGIN_STAGED_FROM`, borrow a plugin host/venv, or install a
+compatibility wrapper to make a failing app appear to work. A separately
+addressed legacy marketplace installation keeps its existing behavior.
+Immutable source and wheel provenance is still required; *where an app
+originally appeared in a marketplace* is not authority for its new slot.
+
+| Mark | Meaning |
+|---|---|
+| **T** | Observed on Windows at release `1e2df1df5678` in the [six-app install][trial]. A copy or stage result is not proof of cold startup. |
+| **H** | Bounded historical installed evidence in the [contributor matrix][matrix] or the cited PR. Not a current release/platform guarantee. |
+| **P** | A prebuilt first-party bundle is listed in the pinned release index. Not proof that the app's full wheel closure installs cleanly on a given OS. |
+| **S** | Source contract/renderer exists; no installed witness claimed. |
+| **?** | Unknown/not yet proved. **Fail** is an observed incompatibility, not a missing test. **N/A** needs an explicit reason. |
+
+**Copy** means a relocatable app directory can be copied into an independent
+version slot without the original checkout. **Wheels** means prebuilt wheels
+and their closed dependencies, not an editable install or a build at startup.
+**Stage** must leave commands, selectors, registrations and running services
+unchanged. **Empty boot** requires *both* no prior version and no existing
+runtime/live data in an isolated installation, with no marketplace assistance.
+A retained trial or “cold” CLI in a preconfigured fixture does not establish
+that stronger conjunction. A configured role may use its declared inputs;
+it must not need its predecessor's data to start. **Recovery** is independent
+restoration or measured rebuild. **Migration** is compatibility with an
+outgoing version after acknowledged work, not merely selecting old code.
+The last two columns separate process accounting from confirmed clean exit.
+
+| App | Copy | Wheels | `uv run` slot commands¹ | `--stage` | Empty boot | Recovery | Migration | Track processes | Clean shutdown |
+|---|---|---|---|---|---|---|---|---|---|
+| `worktree-manager` | T | T | T (2) | T | ?; H fresh reference | H code repair/repeat #13069; state recovery open | H compatible selection; data migration ? | H mux owner | H fixture exit; protect session keepers |
+| `agent-worktrees` | T | T | T | T | ? empty-data; **Fail** on marketplace-free startup in T | ?; preserve live records, rebuild derived DB | ? | S monitor and session updater | ? for new-footprint monitor |
+| `agent-bridge` | H | H | S | H | ?; H cold frontend | H original admission receipt #13557; survivor recovery open | H bounded Host/ACP; full ? | H frontend PID/birth | H authenticated frontend exit; not Session Host exit |
+| `agent-pull-requests` | T | T | T | T | H #15129 clean CLI fixture, no daemon | ? for durable watches; CLI is not a store | ?; no finite-call transfer | S on-demand watcher | S drain/stop; standalone service separate |
+| `agent-remote-driver` | ? | P | S | ? | ?; audit connector/marketplace coupling | S ensure after confirmed exit; sessions ? | ? | S native service and Host identities | S exact instance stop; keep independent Hosts |
+| `agent-codespaces` | H | H | S | H | ?; H base client, Owner disabled on Linux | ? for leases and connectivity | H bounded Windows Owner reversal; data migration ? | H Windows Owner fixture | H scoped Owner replacement; other lanes ? |
+| `agent-containers` | H | H | S | H | ?; H base client | ? for loans/forwards | H fixture state retention; full ? | S proxy/forward keeper | ? |
+| `agent-dispatch` | H | H | S | H | ?; H cold coordinator | H proposal/wake subsets #13541/#13581 | H historical quiescent DB; active leases ? | H coordinator | H bounded coordinator exit; supervisor lanes ? |
+| `agent-index` | ? | P | S | ? | ?; client must not start host | ?; corpus, deletions and derived index | ? | S light service/engine lifecycle | ? |
+| `agent-logger` | T | T | T (6) | T | ?; T base selected on **populated** trial | ? for cursors/output and duplicate prevention | ? | ? for scheduled sync; no base resident | N/A base CLI; sync termination ? |
+| `agent-machines` | H | H | S | H | ?; H cold fixture | ? for accepted actions and schedules | ? | ? for owned jobs; no base resident | N/A base CLI; jobs ? |
+| `agent-mcp` | H | H | S | H | ?; H configured cold fixture | H bounded denied publication/retry | H Windows forward/reverse; backend data ? | H authenticated owner | H Linux pidfd/Windows exit; backend custody separate |
+| `agent-ssh` | T | T | T | T | ?; H BASE cold fixture | ? for profile records and original forwards | ? | S connection keeper | ?; client exit not connection shutdown |
+| `agent-vault` | ? | P | S | ? | ?; defined locked/disabled status | ?; preserve vault, revocations and key custody | ? | S service/lease | ? |
+| `budget-guidance` | T | T | T | T | ?; T absent-config slot read, not selected boot | ?; do not turn missing observations into zero | ? | N/A bounded offline read; other modes ? | N/A for same bounded read |
+| `fleet-manager` | ? | P | S | ? | ?; BASE planner evidence only | ?; preserve policy and operation receipts | ? | S configured Gateway roles | ?; protected connections not cleanup targets |
+| `agent-chat-service` | ? | P | S (2) | ? | ?; foreground host is not installation proof | ?; channels, membership, events/cursors | ? | S admitted foreground host | ? |
+| `agent-dispatch-service` | H | H | S | H | ?; H independent wrapper/host fixture | H coordinator evidence only; wrapper recovery ? | H bounded state retention; full ? | H underlying coordinator | H bounded native cleanup |
+| `agent-index-service` | ? | P | S | ? | ? | ?; preserve store inputs before rebuild | ? | S admitted host | ? |
+| `agent-pull-requests-service` | ? | P | S | ? | ?; explicit foreground hosting | ?; restore replay/cache and subscriber positions | ? | S host identity | ? |
+| `agent-ssh-service` | H | H | S | H | ?; H Windows cold service fixture | H lost-prepare reply/retry; full state ? | H fenced replacement, preserved fixture; full ? | H original/successor identity | H outgoing self-exit on Windows |
+| `agent-index-engine` | ? | P | N/A: module entry, no console binstub | ? | ?; heavy configured host only | ?; measure cold model/derived index cost | ? | S shim and worker identities | S idle-worker shutdown; installed recovery ? |
+
+¹ This column refers to the **slot-local command**, not to every launcher that
+shares its name. The [per-binstub CSV](portfolio-binstubs.csv) distinguishes
+direct `uv run`, selection-only delegation, non-UV legacy/auxiliary code and
+unknown routes. `T` is inspection of all four emitted shell spellings for
+each command and `install` in the six staged apps (72 actual files). It is
+not 72 native executions. `S` describes rendering from the declared entry,
+not global publication or a live install. Wheel-generated venv console scripts
+are Python package entries, not substitutes for the exposed UV launchers.
+
+The CSV key is `(app, surface, binstub)`, including each POSIX, PowerShell
+and CMD spelling. `direct` means the file invokes `uv run`; `via-selected-slot`
+and `via-slot-install` are **not direct**: they delegate to an app-owned
+UV entry. `renderer-only` rows come from `slot_binstubs`, `setup_binstubs`
+and `global_binstubs`; run them on the target before promoting their status.
+Where a legacy payload dispatcher or bundled helper has not been traced
+through its final executable, its name is not evidence that it uses UV.
+Do not install or change those legacy paths from the new bootstrap.
+On a roster change, reconcile rows against `[project.scripts]`, the
+renderer outputs, the apps' tracked `bin/` files and installer-generated
+aliases. Check each concrete exposed file in the installed slot separately.
+Content-only packages listed below have no independent app version slot,
+wheel or app service lifecycle; those capabilities are not applicable to
+the payload itself. Test its individual helper or owning app where present.
+
+**First app-owned fix: Worktrees.** The incoming CLI was selected, but the
+published `application_publication()` required the original marketplace's
+payload path before starting the monitor. The result was
+`ApplicationStartupUncertain`, not a missing package. Give the app a native
+slot-owned setup/command-publication path, retain its state/one-writer
+contract, and keep marketplace-specific publication on the legacy route.
+Test with the marketplace absent and its environment unset, from a copied
+slot and prebuilt wheels; prove actual monitor readiness and clean shutdown.
+Apply the same test to other apps, especially optional connector registration.
+Do **not** make bootstrap supply a placeholder or bypass publication safety.
+
+**Suite result, not a dependency verdict.** All six apps in [the trial][trial]
+staged. Logger, PR CLI and SSH selected and returned success; Worktrees
+selected without success; Budget Guidance and Manager were never selected.
+Their slot-local offline status/version commands still worked. The released
+serial full-setup loop stopped at the first error; it did not report those
+last two as failed dependencies. Target: schedule independent installs in
+parallel, honor real provider readiness and shared publication constraints,
+preserve per-app failed/uncertain/blocked/not-attempted distinctions, and
+return an incomplete suite result after unrelated eligible work finishes.
+
+[trial]: https://github.com/ThomasMichon/copilot-extensions/issues/12905#issuecomment-7296599259
+
 ### Installed commands
+
+
+For literal per-file `uv run` status, see the [binstub inventory](portfolio-binstubs.csv).
 
 One row per command name, not per OS spelling (`name`, `.sh`, `.ps1`, `.cmd`).
 Owners and their launch modes come from the `[project.scripts]` declarations
@@ -50,13 +157,13 @@ an arbitrary current wheel.
 | `worktree-manager-install` | Record; finite footprint installer | Packaged Manager consumer exercised in #13069; distinct alias/global invocation still needs a witness. | Recover finite request and selection; no second setup on ambiguous completion. |
 | `agent-worktrees` | Live + client + cache; mode depends on verb | Linux stage passed; fresh setup lacked original command-owner context. Published Windows copied-slot attempt also selected without a success receipt; #12905. | Preserve `.<repo>/worktrees`, Git checkouts, claims and sessions. Remove only the derived DB in a fixture and rebuild from the live roster, not by regenerating the roster. Measure both costs separately. |
 | `agent-bridge` | Client + record; service, host and route inventory | Windows and Linux fixture startup/readiness in [matrix]; later suite attempt exposed a path comparison, corrected in #13875. | #13557 qualifies historical admission after a lost reply. Reattach original hosts without replay or replacement; cold discovery still open. |
-| `agent-pull-requests` | Live/client; subscription and report modes differ | #15129: Windows cold install-success, no watch writer. Release `1e2df1df5678` carries the exact CLI callback. Full suite retry is not implied. | Live status needs no transfer; service discovery and subscription durability are separate. Do not create a service on CLI installation. |
+| `agent-pull-requests` | Live/client; subscription and report modes differ | #15129: Windows cold install-success, no watch writer. The six-app retry on `1e2df1df5678` selected the CLI, recorded success and returned its version. | Live status needs no transfer; service discovery and subscription durability are separate. Do not create a service on CLI installation. |
 | `agent-remote-driver` | Client + record; Driver and independent Session Hosts | Independent app and `service ensure` declared in [Driver][driver]; new-footprint client/startup with source unavailable unverified here. | Rediscover original hosts and their accepted streams. Dropping Driver cache is not ending a conversation. |
 | `agent-codespaces` | Live + client + record; external venue, local leases and forwarding | Windows owner fixture; Linux base CLI with Owner disabled in [matrix]. | Re-list existing venues; preserve lease identity, relay decisions and unknown operations. No provision/borrow as a startup test. |
 | `agent-containers` | Live + client + record; Docker inventory and local loans | Windows and Linux base CLI/provider fixtures in [matrix]. | Re-read runtime inventory, retain loan and forwarded-port custody. A missing cache is not permission to recreate containers. |
 | `agent-dispatch` | Client + record; queue coordinator | Windows and Linux copied-application coordinator witnesses in [matrix]; later scheduling-path repair #13877. | #13512/#13541: bounded unowned proposal recovery; #13581: original wake receipt survives queue loss. Active leases and full data set unproved. |
 | `agent-index` | Client + cache; configured index host | Source/engine separation exists; new-footprint configured client-to-service read unverified. An absent target is not a request to install a server. | Rediscover host; test query against restored index, not just CLI help. |
-| `agent-logger` | Live + record; selected sources, sinks and optional jobs | Base CLI selected with install-success in the six-app trial at `138d0ac9dbc4`; base Logger starts no sync. | Preserve outputs and identifiers. Test restart without scheduling a duplicate sync or rewriting history. |
+| `agent-logger` | Live + record; selected sources, sinks and optional jobs | Selected with install-success in the six-app trial at `1e2df1df5678`; selected-slot version returned. Base Logger starts no sync. | Preserve outputs and identifiers. Test restart without scheduling a duplicate sync or rewriting history. |
 | `collate-session` | Live; Logger session inputs | Declared Logger alias; direct selected-slot invocation unverified. | Re-collate the same fixture inputs; no alias-specific handoff. |
 | `read-session-digest` | Live; Logger digest inputs | Declared alias; separate invocation unverified. | Read retained digest with source checkout absent. |
 | `prepare-session-log` | Live + record; Logger input and prepared output | Declared alias; separate invocation unverified. | Read known input and preserve its prepared artifact, not a duplicate log. |
