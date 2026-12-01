@@ -777,14 +777,22 @@ because a newer one appeared or an older one went quiet. Succession is a
 one that continued it — so the lineage of work in a worktree is traversable in
 either direction, not reconstructed from timestamps.
 
+Stopping Copilot ends its process activation, not its durable session or
+current-head assignment. Graceful CLI or ACP exit is preferred; an authorized
+force-stop follows only when graceful operations fail. Recovery normally resumes
+the same worktree head, or the last-known current conversation for an anchor or
+arbitrary working directory. Conclusion belongs to worktree finalization or an
+explicit successor handoff. Creating a replacement conversation is a last resort,
+not ordinary process cleanup or context management.
+
 Because a second controller on one checkout is a resource clash — two agents
 racing the same tree — **starting a new session where the current one is not yet
 concluded is gated, not silent.** The caller must resolve the incumbent one of
 three ways before a fresh session is permitted: **reuse** it (continue the
 existing conversation — the default, since the worktree is already the caller's
 charge), **hand it off** (have the incumbent produce a continuation, conclude it,
-and open a successor seeded from it), or **sunset** it (drive the incumbent to a
-finished disposition and retire it). A deliberate **break-glass** override remains
+and open a successor seeded from it), or **sunset** it (settle the worktree's
+objective and obligations, then finalize it). A deliberate **break-glass** override remains
 for the exceptional case, but the safe default is that the fabric *refuses to
 duplicate* rather than quietly spawning a rival. This is the session-level
 expression of *discover-before-duplicate* and *derive-dont-duplicate*: the
@@ -805,6 +813,12 @@ authorized. With no compatible provider, the same handoff remains recoverable
 for manual pickup rather than becoming a silent no-op.
 
 ### context-pressure-drives-handoff
+Same-owner context-window continuation is not session succession. When the host
+supports it, preserve the native conversation and use that continuity before
+creating a successor. The handoff policy below applies when responsibility
+actually transfers or same-owner continuity is unavailable; pressure alone
+never authorizes deleting a conversation.
+
 Context saturation is a legitimate **driver** of a handoff, but a driver held
 under **explicit policy**, never a reflex. Automatic in-place roll on pressure is
 **opt-in and off by default**: a hosted session hands itself off as its context

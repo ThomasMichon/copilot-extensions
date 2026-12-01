@@ -24,6 +24,11 @@ description: >
 
 # Repairing worktrees & sessions
 
+Before stopping or recovering a Copilot process, read
+[stop and resume](../../docs/session-stop-and-resume.md). Preserve its durable
+session and current-head assignment. Conclusion is for finalization or explicit
+successor handoff, not a way to clear stale liveness or make resume possible.
+
 Use the exact `argv[0]` from the agent-worktrees session command catalog for
 every direct runtime operation below. Replace
 `<agent-worktrees catalog argv[0]>` with that raw path, quote it at each shell
@@ -556,7 +561,7 @@ forks a second Copilot that collides with the live lock (*"active process
 lock"*). The picker is meant to offer **Reclaim / Stop** for this state. To
 resolve by hand:
 
-- **Reclaim the orphan, then resume fresh:**
+- **Reclaim the orphan, then resume the same conversation in a new process:**
   ```
   <project> worktrees reclaim --worktree-id <id> --bare-only        # dry run — lists targets
   <project> worktrees reclaim --worktree-id <id> --bare-only --yes  # reap bare orphans
@@ -565,8 +570,8 @@ resolve by hand:
   cwd is the worktree, homing `mux`); target it with
   `<project> worktrees reclaim --worktree-id <id> --yes` (no `--bare-only`).
 - **Windows has no `remux`** (ConPTY cannot adopt a running process) — the
-  `reclaim` → resume-fresh path above is the only route; do not expect to reattach
-  a bare Copilot in place.
+  `reclaim` → resume path above restarts the process, not the conversation.
+  Retain the native session ID; do not expect to reattach a bare Copilot in place.
 - **Clean residual stale locks:** after the process is gone, a dead-PID
   `inuse.<pid>.lock` can linger and keep the session looking busy. Remove **only**
   locks whose PID is confirmed dead (validate the PID first), then resume.
