@@ -522,6 +522,14 @@ the non-public approval conversation.
 
 ## Plan
 
+The [parent-gate evidence map and two owned lifecycle requests](journal/2026/11.30-parent-gates-and-two-owned-lifecycle-requests.md)
+distinguish substantial settled evidence from the sixteen remaining campaign
+gates. Whole qualified #15178/#15179 remain useful unfinished work under
+their original claims. The complete paired 18:55:50 America/Los_Angeles
+observation is 574 OPEN: those two arrivals and no departures since 572.
+All primary Plan/Validation clauses, historical frames and source/custody
+limits remain unchanged; this is neither two closures nor parent completion.
+
 The [three audited Vault completions](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md#actual-final-units-and-acknowledged-completed-outcomes)
 verify #14570/#14587/#14628 independently CLOSED/COMPLETED through #14590,
 after reviewed #15160 and each original's separate final unit. Their originals,

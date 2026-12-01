@@ -7,6 +7,22 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [parent-gate map and two owned lifecycle requests](journal/2026/11.30-parent-gates-and-two-owned-lifecycle-requests.md)
+record whole qualified #15178/#15179 as useful unfinished work, preserving
+their existing claims and distinct native observation/cleanup acceptance.
+The complete paired 18:55:50 America/Los_Angeles observation is 574 OPEN:
+270 original and 304 inflow identities, with only those two arrivals and
+no departures since the preceding 572 observation. Its partition is
+35 pending, 473 current-retained, 36 retained-prior, eighteen retained-new,
+six spent-open, five excluded and one coordination record.
+The sixteen-gate map distinguishes settled reviewed evidence from remaining
+qualification, receiving, semantic, historical verification, final-observation
+and owner-led closeout conditions. No primary checkbox is resolved.
+The 35 pending rows identify particular source or changed-generation gaps,
+not 35 never-read originals or permission to reopen held sources.
+No issue comment, closure, final unit, source-code read, native execution
+or resource/claim change accompanies this observation.
+
 The [audited Vault outcome and specific keepers](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md#actual-final-units-and-acknowledged-completed-outcomes)
 verify three acknowledged COMPLETED dispositions through #14590 after reviewed
 #15160 and three separate final units. Every original, old discussion and
