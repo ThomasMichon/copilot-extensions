@@ -663,3 +663,32 @@ def test_r4_successor_and_standing_recovery_respect_monitor_gates() -> None:
     for term in ("host-ready", "recovery-revoke", "already admitted",
                  "original Bridge operation"):
         assert term in section
+
+def test_fleet_targets_worktrees_with_path_to_finalization() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    skill_raw = _read(SKILL / "SKILL.md")
+    assert "(references/path-to-finalization.md)" in skill_raw
+    text = flat(SKILL / "references" / "path-to-finalization.md")
+    for term in (
+        "Machines are a discovery aid, never a filter",
+        "`unobserved`",
+        "in service of another worktree",
+        "other harness repositories",
+        "**Complete.**",
+        "**Park.**",
+        "releases its claim on the effort",
+        "open issue",
+        "every target reads FINAL or ACTIVE",
+        "Keep every agent active",
+        "never finalizes, abandons or edits another owner's records",
+        "Only an indefinite charter is exempt",
+        "establish a goal or to conclude the exploration",
+    ):
+        assert term in text, term
+    assert "with an established goal" not in " ".join(skill_raw.split())
+    register = flat(SKILL / "references" / "fleet-register.md")
+    assert "Path to finalization" in register and "`unobserved`" in register
+    charter = flat(SKILL / "assets" / "CHARTER.md")
+    assert "Done state:" in charter and "Dormant resume order:" in charter
