@@ -10,7 +10,9 @@ from typing import Any
 def _scope(args: argparse.Namespace) -> dict[str, Any]:
     from . import __main__ as core
 
-    all_projects = getattr(args, "all_projects", False)
+    all_projects = getattr(args, "all_projects", False) or (
+        getattr(args, "fleet", False) and not getattr(args, "project", None)
+    )
     project = None if all_projects else core._sender_repo()
     if not project and not all_projects:
         raise SystemExit("Cannot determine project; use --project REPO or --all-projects")
@@ -33,6 +35,12 @@ def command(args: argparse.Namespace) -> None:
     hosts = getattr(args, "hosts", None)
     if hosts:
         scope["hosts"] = hosts
+    if getattr(args, "active", False):
+        scope["active"] = True
+    if getattr(args, "fleet", False):
+        scope["fleet"] = True
+    if getattr(args, "excluded_hosts", None):
+        scope["excluded_hosts"] = args.excluded_hosts
     result = core._get_client(ensure=False).list_bridges(**scope)
     worktree_id = getattr(args, "worktree_id", None)
     if worktree_id:
@@ -127,6 +135,18 @@ def register(sub: argparse._SubParsersAction[Any]) -> None:
     parser.add_argument("--namespace")
     parser.add_argument("--status", choices=("running", "dormant", "retained"))
     parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--active", action="store_true",
+        help="Only conversations with confirmed native Copilot process activity",
+    )
+    parser.add_argument(
+        "--fleet", action="store_true",
+        help="Read declared machine and venue sources; defaults to all projects",
+    )
+    parser.add_argument(
+        "--exclude-host", dest="excluded_hosts", action="append",
+        help="Do not contact this declared host; retain explicit excluded-source evidence",
+    )
     parser.add_argument(
         "--host",
         dest="hosts",

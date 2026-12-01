@@ -1,0 +1,57 @@
+# Bridge standalone helper qualification
+
+Back to [Bridge](../README.md) and the [repository testing guide](../../../TESTING.md).
+
+Run the actual prepared-helper and early source-entry controls in separate
+raw/materialized partitions:
+
+```text
+tools/run-tests payload-invocation --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers -k "agent-bridge and raw and bash"
+tools/run-tests payload-invocation --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers -k "agent-bridge and materialized and bash"
+tools/run-tests payload-invocation --test-file tests/test_bridge_installer_paths.py --allow-explicit-tiers
+```
+
+Select `powershell` or `pwsh` on native Windows. The path-gated workflow keeps
+these controls in their own eight-minute job packet, without adding them to
+the retained command-readiness budget. It requires all **56 helper controls
+per POSIX host**, **26 per Windows host**, and **28 POSIX path controls** without
+skips. Windows additionally proves both real checkout-stamp layouts after
+making their fixture sources unavailable, and both closed-wheel/native-driver
+bindings with UV absent and no replacement selection.
+The Bash cases additionally retain UV at a non-default root, both cached and
+on PATH, across source-qualified stamp/status entries and layouts. Embedded
+and trailing newlines retain candidate and selected-executable boundaries.
+Cached UV under a colon-containing root is passed directly to the shared
+selector, rather than rediscovered through POSIX PATH's colon separators.
+
+The fixture uses actual offline UV and prepared CPython 3.11.18, poisoned
+ambient selectors and the canonical raw/materialized support. It measures
+repeated helper inspection/preparation, missing UV/request/interpreter,
+early install/stamp/status handoff and unchanged durable state.
+The cold-UV entry fixture replaces only the existing prerequisite owner's
+transport with an inert copy and verifies that owner runs before helper
+preparation; it does not introduce or qualify another downloader.
+Source-identity operations reuse one selected helper within the entry.
+Source-qualified Bash start/stop retain that parent selection through lifecycle
+begin, source identity and lifecycle finish. Unqualified start/stop keep
+lifecycle recording optional when prepared UV is absent.
+
+POSIX normalization runs the actual native function with poisoned PATH Python.
+It preserves relative/parent components, double-root spelling, home/user
+expansion, spaces/quotes, literal backslashes and newline-containing paths
+without requiring a Python prerequisite. The actual entry assignment also
+preserves trailing newlines in the working directory or selected root.
+Relative roots resolved from `/` retain the same spelling and installation
+identity as their absolute equivalent, without manufacturing a `//` prefix.
+Home and named-user expansion retain that same identity when the selected home
+is `/` or ends in redundant separators.
+
+Native skips are not passes. These are isolated source fixtures, not a
+production install, service/startup migration, network acquisition or installed
+adoption. Remaining constructor/feed, removal and registry producers retain
+their separate work and owners.
+
+When PowerShell Core is already available on POSIX,
+`test_bridge_bootstrap_pwsh_posix.py` reuses six inspection/source/snapshot
+fixtures to catch parser and fixture-handoff errors locally. It does not
+emulate Windows or replace either native Windows packet.

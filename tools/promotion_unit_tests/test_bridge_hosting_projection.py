@@ -1,4 +1,4 @@
-"""Represented native events do not change the selected conversation's mode."""
+"""Represented events do not establish native hosting or process activity."""
 
 from __future__ import annotations
 
@@ -36,7 +36,10 @@ def package(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
 def test_retained_native_hosting_uses_current_execution_evidence(
     monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
-    helper = load(monkeypatch, "_retained_hosting_inventory", BRIDGE + "bridge_inventory.py")
+    root = "_retained_hosting_inventory"
+    package(monkeypatch, root)
+    load(monkeypatch, root + ".bridge_native_activity", BRIDGE + "bridge_native_activity.py")
+    helper = load(monkeypatch, root + ".bridge_inventory", BRIDGE + "bridge_inventory.py")
     warm_mux = scenario in ("bare-native", "cached-hint", "conflicting-live-id")
     workspace: dict[str, Any] = {
         "kind": "worktree", "handle": "workspace", "project": "example",
@@ -100,6 +103,43 @@ def test_retained_native_hosting_uses_current_execution_evidence(
         assert row["hosting"] == ("cli" if scenario == "current-cli" else "acp")
         assert row["transport"] == "local"
     assert report["complete"] is False
+
+
+@pytest.mark.parametrize("copilot_live", [False, True])
+def test_native_activity_uses_current_workspace_process_binding(
+    monkeypatch: pytest.MonkeyPatch, copilot_live: bool,
+) -> None:
+    root = "_native_activity_inventory"
+    package(monkeypatch, root)
+    load(monkeypatch, root + ".bridge_native_activity", BRIDGE + "bridge_native_activity.py")
+    helper = load(monkeypatch, root + ".bridge_inventory", BRIDGE + "bridge_inventory.py")
+    workspace = {
+        "kind": "worktree", "handle": "workspace", "project": "example",
+        "worktree": {
+            "id": "workspace", "path": "/work/example", "machine": "fixture",
+            "last_session_id": "previous-native", "session_count": 1,
+            "session_bound_live": True,
+            "session_lock_live": copilot_live,
+            "live_session_ids": ["current-native"] if copilot_live else [],
+        },
+    }
+    extension = {
+        "kind": "live", "handle": "previous-native",
+        "registration": {
+            "session_id": "previous-native", "worktree_id": "workspace",
+            "repo": "example", "machine": "fixture", "cwd": "/work/example",
+            "status": "live",
+        },
+    }
+    (row,) = helper.project_bridges(
+        [workspace, extension],
+        {"worktrees": {"completeness": "complete", "freshness": "fresh"}},
+        project="example",
+    )["bridges"]
+    assert row["live"] is copilot_live
+    assert row["session_id"] == ("current-native" if copilot_live else "previous-native")
+    if copilot_live:
+        assert row["registered_session_id"] is None
 
 
 @pytest.mark.parametrize("host", [None, "fixture"])

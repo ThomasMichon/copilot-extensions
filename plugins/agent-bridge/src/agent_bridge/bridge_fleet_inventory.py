@@ -11,6 +11,7 @@ from .remote_errors import RemoteBridgeError
 
 MAX_HOSTS = 16
 HOST_TIMEOUT = 15.0
+FLEET_TIMEOUT = 60.0
 
 
 def validate_report(value: Any) -> dict[str, Any]:
@@ -29,6 +30,7 @@ def validate_report(value: Any) -> dict[str, Any]:
             and isinstance(row.get("control"), str)
             and (row.get("route") is None or isinstance(row["route"], dict))
             and (row.get("live") is None or type(row["live"]) is bool)
+            and (row.get("active") is None or type(row["active"]) is bool)
             and all(
                 row.get(key) is None or isinstance(row[key], str)
                 for key in (
@@ -47,18 +49,16 @@ def validate_report(value: Any) -> dict[str, Any]:
     return value
 
 
-async def fleet_inventory(
+async def _observe_hosts(
     request: Any,
     hosts: list[str],
-    **scope: Any,
-) -> dict[str, Any]:
+    *, deadline: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    from .bridge_declared_fleet import is_local_route
     from .remote_operations import RemoteOperationService, validate_host
 
-    if not hosts or len(hosts) > MAX_HOSTS:
-        raise ValueError(f"select between 1 and {MAX_HOSTS} Bridge hosts")
     selected = list(dict.fromkeys(validate_host(host) for host in hosts))
     resolver = request.app.state.resolver
-    local = getattr(getattr(resolver, "_local_machine", None), "key", None)
     service = getattr(request.app.state, "remote_operations", None)
     service = service or RemoteOperationService(resolver)
     limit = asyncio.Semaphore(4)
@@ -66,7 +66,7 @@ async def fleet_inventory(
     async def read(host: str) -> tuple[str, dict[str, Any]]:
         async with limit:
             try:
-                if host == local:
+                if is_local_route(resolver, host):
                     result = await asyncio.wait_for(
                         inventory(request, local_only=True), HOST_TIMEOUT
                     )
@@ -77,6 +77,10 @@ async def fleet_inventory(
                     **validate_report(result),
                     "identity_complete": type(result.get("identity_version")) is int
                     and result["identity_version"] >= 2,
+                    "activity_complete": result.get("activity_version") == 1
+                    and result.get("activity_complete") is True,
+                    **({"activity_reason": "native_activity_unsupported"}
+                       if result.get("activity_version") != 1 else {}),
                 }
             except (
                 RemoteBridgeError,
@@ -93,7 +97,27 @@ async def fleet_inventory(
                     "complete": False,
                 }
 
-    observations = dict(await asyncio.gather(*(read(host) for host in selected)))
+    if deadline is None:
+        return dict(await asyncio.gather(*(read(host) for host in selected)))
+    tasks = {asyncio.create_task(read(host)): host for host in selected}
+    if not tasks:
+        return {}
+    try:
+        done, pending = await asyncio.wait(tasks, timeout=deadline)
+        observations = dict(task.result() for task in done)
+        for task in pending:
+            observations[tasks[task]] = {
+                "availability": "unavailable", "reason": "fleet_read_timeout", "complete": False,
+            }
+        return observations
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _report(observations: dict[str, dict[str, Any]], **scope: Any) -> dict[str, Any]:
     seen: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for host, result in observations.items():
         for original in result.get("bridges", []):
@@ -124,16 +148,24 @@ async def fleet_inventory(
             )
         )
         and (not scope.get("live") or row.get("live") is True)
+        and (not scope.get("active") or row.get("active") is True)
     ]
     return {
         "version": 1,
         "identity_version": 2,
+        "activity_version": 1,
+        "activity_complete": all(
+            result.get("activity_complete") is True for result in observations.values()
+        ) and all(row.get("active") is not None for row, _conflict in reconciled),
         "bridges": bridges,
         "complete": not any(conflict for _row, conflict in reconciled)
         and all(
             result["complete"] is True and result.get("identity_complete") is True
             for result in observations.values()
-        ),
+        ) and (not scope.get("active") or (
+            all(result.get("activity_complete") is True for result in observations.values())
+            and all(row.get("active") is not None for row, _conflict in reconciled)
+        )),
         "sources": {
             "hosts": {
                 host: {key: value for key, value in result.items() if key != "bridges"}
@@ -141,3 +173,24 @@ async def fleet_inventory(
             }
         },
     }
+
+
+async def fleet_inventory(
+    request: Any, hosts: list[str], **scope: Any,
+) -> dict[str, Any]:
+    if not hosts or len(hosts) > MAX_HOSTS:
+        raise ValueError(f"select between 1 and {MAX_HOSTS} Bridge hosts")
+    return _report(await _observe_hosts(request, hosts), **scope)
+
+
+async def declared_fleet_inventory(
+    request: Any, excluded: list[str], **scope: Any,
+) -> dict[str, Any]:
+    from .bridge_declared_fleet import declared_sources
+
+    hosts, unavailable, providers = declared_sources(request.app.state, excluded)
+    observations = await _observe_hosts(request, hosts, deadline=FLEET_TIMEOUT)
+    report = _report({**observations, **unavailable}, **scope)
+    report["sources"]["providers"] = providers
+    report["complete"] = report["complete"] and providers.get("complete") is True
+    return report
