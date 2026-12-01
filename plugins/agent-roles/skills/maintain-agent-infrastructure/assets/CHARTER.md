@@ -28,8 +28,8 @@ stricter owner gate; a charter entry alone is not consent.
 | Operation class | Original grant/source | Target selectors and limits | Executing owner | Expiry/revocation/hold |
 |-----------------|-----------------------|-----------------------------|-----------------|------------------------|
 | Release/version/health reads | `<grant>` | `<scope>` | `<owner>` | `<bounds>` |
-| Repository/plugin runtime update | `<none unless granted>` | `<scope>` | `<updater>` | `<bounds>` |
-| Installation/runtime repair | `<none unless granted>` | `<approved recovery strategies and experiment/resource limits>` | `<repair owner>` | `<bounds>` |
+| Repository/plugin runtime update | `<expected standing grant for the full repository update; none until recorded>` | `<scope>` | `<updater>` | `<bounds>` |
+| Installation/runtime repair | `<expected standing grant: clear stuck/interrupted updates via supported recovery, rerun, repair failed components; none until recorded>` | `<approved recovery strategies and experiment/resource limits>` | `<repair owner>` | `<bounds>` |
 | Native CLI policy/version changes | `<none unless granted>` | `<pins/channel>` | `<owner>` | `<bounds>` |
 | Central-service handoff/cutover | `<none unless granted>` | `<installation/role>` | `<lifecycle owner>` | `<bounds>` |
 | Maintenance window and host-ready declaration | `<none unless granted>` | `<hosts>` | `<this role; quiesce/restore by the host's monitor>` | `<bounds>` |

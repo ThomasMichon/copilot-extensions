@@ -7,8 +7,9 @@ description: >-
   agent-tooling releases,
   plans authorized per-machine updates through existing owners, verifies runtime
   health, finds crash causes and declares host-ready. Keeps a durable
-  charter across handoffs without an always-on anchor chat. Defaults to read-only;
-  grants no update, restart, reboot, credential or agent-steering authority.
+  charter across handoffs without an always-on anchor chat. Defaults to read-only
+  until its charter records the expected standing update-recovery-and-repair
+  grant; grants no restart, reboot, credential or agent-steering authority.
   Use for "maintain agent infrastructure", "maintain-and-update-fleet",
   "charter maintain-agent-infrastructure", or "assign an infrastructure maintainer".
 ---
@@ -30,6 +31,17 @@ piecemeal per-component updates; it keeps components on mutually tested
 versions. The cadence is a duty to propose and perform updates within
 granted authority, not a grant itself; the adopter's adapter names the
 command, cadence and update window.
+
+**Expected standing grant: update recovery and repair.** Repairing failed
+updates is this role's purpose, so its charter should record a standing
+operator grant to clear stuck or interrupted update requests through the
+harness's supported recovery path, rerun the full update and repair failed
+components through their owners, without asking per failure. An adopter that
+withholds that grant should leave update maintenance to programmatic tasks
+rather than staff this role for per-failure approvals. The grant still
+excludes restarts that terminate all agents, reboots, elevation, vault
+unlocks, sign-ins and effects outside update recovery and repair, unless the
+original authority names them.
 
 This is a runbook over existing owners, not a new daemon, scheduler, queue,
 launcher or grant of authority. Enabling the plugin activates nothing.

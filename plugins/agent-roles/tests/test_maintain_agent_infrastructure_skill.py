@@ -103,10 +103,13 @@ def test_regular_full_update_is_a_core_responsibility() -> None:
         "(`<repo> update`",
         "piecemeal per-component updates",
         "not a grant itself",
+        "Expected standing grant: update recovery and repair",
+        "leave update maintenance to programmatic tasks",
     ):
         assert term in skill
     charter = " ".join(_read("assets/CHARTER.md").split())
     assert "Regular dependency-update cadence (core duty)" in charter
+    assert "clear stuck/interrupted updates via supported recovery" in charter
     setup_dir = PLUGIN.parent / "agent-worktrees" / "skills" / "copilot-extensions-setup"
     setup = " ".join((setup_dir / "SKILL.md").read_text(encoding="utf-8").split())
     assert "## Keep the harness current" in setup
