@@ -522,15 +522,17 @@ the non-public approval conversation.
 
 ## Plan
 
-The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md)
-qualifies and reads all 52 current #11819 discussions: 51 new whole messages
-and one reused known recurrence, not a new original. Thirty-nine report a
-Manager-first refusal; thirteen pass that gate but fail separate Resume,
-source-unit or artifact validation. Keep the existing cross-validation
-record OPEN without a common-cause, source/native completion, guard waiver or
-ownership transfer. At the retained 573-identity basis, there are 35 pending
-and 476 current-retained studies, with every other category unchanged.
-This is not a new census, issue effect or reduction.
+The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md#actual-new-generation-and-safe-no-post-outcome)
+now accounts for all 53 current #11819 automation discussions. A real new
+recurrence during review stopped the older 52-message clarification before
+any POST; its newly qualified whole report gives 40 Manager-first refusals
+and thirteen separate Resume/source-unit/artifact validation refusals.
+The revised exact clarification requires its own reviewed publication and
+fresh unchanged-generation/whole-preservation checks. Keep the record OPEN;
+no common cause, source/native completion, guard waiver or ownership transfer
+is claimed. At the retained 573-identity basis there remain 35 pending and
+476 current-retained studies, with every other category unchanged. This is
+not a new census, issue effect or reduction.
 
 The [late TTY recurrence and audited outcome](journal/2026/11.30-one-late-tty-recurrence-and-bounded-receiving.md#actual-whole-receiving-and-independent-tracking-retirement)
 preserves both #12670 executions in the complete OPEN #11966 register.
