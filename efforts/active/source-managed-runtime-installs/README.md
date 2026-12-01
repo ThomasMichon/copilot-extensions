@@ -12,6 +12,21 @@
 
 ## Goal
 
+> For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
+
+Use the [portfolio manifest](portfolio-manifest.md) as the work queue:
+**Apps** means everything installable from copilot-extensions, independent of
+marketplace delivery. Separate live-state tools, clients and cache owners.
+Prefer local, push/delta-maintained caches for services. Rebuild derived
+state from live data when fast enough; preserve authoritative records and
+measure the cost. The [operator's clarification](inception-transcript.md#app-portfolio-and-recovery-order)
+distinguishes Worktrees' live roster records from its rebuildable database.
+Execution order:
+first cover startup across the roster, then recovery without an outgoing
+executable, then migration and handoff. No incumbent check, stale record or
+missing old build is a startup prerequisite. A selected service must start
+without requiring every optional service to run on every host.
+
 > Right. So long as a tool call only holds CWD on either the local calling worktree, the user ~/ root, or the tool's owned version slot folder, we don't need a live cutover, if that tool callhas a guaranteed "end" time. Only long-running services, which are expected not to terminate, need to have cutover flows.
 
 > pr-watch doesn't need ZDD cutover: each call routes to the "current install" and runs until done. Since it's a tool-call which exists, we don't need live cutover. Only the `agent-pull-requests` service will need cutover when it comes to the PR toolset.
@@ -477,6 +492,11 @@ locks describe different facts; no new competing artifact authority is needed.
 
 ## Request
 
+**App-wide breadth (2026-11-30):** the [verbatim amendment](inception-transcript.md#app-portfolio-and-recovery-order)
+supersedes the sequencing of the earlier reference-first request below.
+Keep the reference acceptance, but do not wait for its outgoing handoff
+before covering startup and independent recovery across the rest of the apps.
+
 **Manager-owned footprints (2026-11-16), settled summary:** move generic install
 management out of Worktrees into Manager; promotion produces wholly-copyable app
 directories; local pinned-Dev/WIP promotion handles vendoring and local version
@@ -829,6 +849,10 @@ preserves the complete pre-amendment record.
 
 ### Installed portfolio recovery and reversal
 
+- [ ] Cover every manifest row with first-use startup and independent
+  recovery evidence on its supported platforms. Work across uncovered rows
+  before extending any single app's migration or handoff. Preserve earlier
+  bounded evidence; a passing row is not a portfolio pass.
 - [x] Recover a recorded Dispatch wake through a separately installed Bridge
   (#13581). With the queue withheld, the original wake receipt survived both
   installed candidate directions on Windows. An ambiguous admission stayed
@@ -856,8 +880,10 @@ Existing checked rows below retain only their historical scope.
   actual dependency staging/IPC readiness, new application-root coexistence,
   separated durable/disposable state and neutral app/global commands.
   No legacy-installer fallback or historical partial witness counts.
-- [ ] F4: After F3 passes, convert additional apps through bounded existing-owner
-  slices; preserve independently required native and authorized installed gates.
+- [ ] F4: Cover the remaining apps breadth-first through their existing
+  owners, alongside the F3 reference. Prove startup and default recovery for
+  every applicable manifest row before prioritizing outgoing migration. Retain
+  native and authorized installed gates.
 
 ### Incremental source-install integration
 
@@ -1120,7 +1146,9 @@ independent objectives, not recursively imported completion gates.
   #11708; technical rows below remain open.
 - [ ] V2: Record a finite addressed inventory of installed commands/services,
   roles/profiles, global roots, configuration/data and relevant protected
-  dependencies. No uninstalled optional role, every runtime root or unrelated
+  dependencies. Reconcile each installation against the [full app
+  roster](portfolio-manifest.md), recording enabled, not selected and unknown
+  separately; absence from one trial is not portfolio coverage. No uninstalled optional role, every runtime root or unrelated
   architecture/provider becomes required merely by appearing in an app matrix.
 - [ ] V3: Qualify authentic selected source, exact per-run selection,
   promotion-produced complete non-editable inputs, unchanged-input reuse and

@@ -9,7 +9,7 @@
   all three of its roles.
 - **Scope:** branch (application intent; configuration detail lives in its child)
 - **Status:** Active
-- **Last revised:** 2026-11-23
+- **Last revised:** 2026-11-30
 - **Reality docs:** [`docs/install-contract.md`](../../docs/install-contract.md) ·
   [`docs/architecture.md`](../../docs/architecture.md)
 
@@ -259,6 +259,52 @@ This contract is intent, not a claim that every installer already realizes it.
 The [architecture adoption boundary](../../docs/architecture.md#replacement-lifecycle-target-and-current-adoption)
 and [install contract](../../docs/install-contract.md#authoritative-replacement-and-completion)
 distinguish implemented mechanisms from remaining work.
+
+### Apps start and recover before they hand off
+
+An **app** is anything installable from copilot-extensions. A marketplace plugin
+is one delivery form, not the unit of coverage. Every command and every service
+role has an identified startup and recovery path. First make **all** selected
+apps start from the incoming footprint without needing a working predecessor;
+then prove recovery by default across the roster. Migration from an outgoing
+version and uninterrupted service handoff come after that breadth, not before.
+Listing a role does not enable it: a client-only install starts no host, and
+staging starts neither. An actual incoming failure is not readiness.
+
+Classify the *operation*, not just its executable:
+
+- A live-state tool reads or modifies the authority directly. There is no
+  private cache to transfer. A finite invocation stays on the build it entered;
+  new invocations select the new build. Do not kill the old call on update.
+- A service client discovers the installation's current endpoint at use.
+  A 403, 404 or 5xx can be a stale route: rediscover through the same trusted
+  owner, then retry a safe read within the caller's deadline. The response may
+  instead mean denied, absent or failed. Do not change identity, suppress the
+  result, or replay a write of unknown outcome. Reconcile such a write with
+  its original operation identifier.
+- A cache-owning tool or service identifies its authoritative input, durable
+  user changes, and rebuildable projection separately. Store derived runtime
+  state by version/schema in the app's state namespace, outside immutable code.
+  For Worktrees, `.<repo>/worktrees` **is live state**: reconstructing the roster
+  is expensive. The database projected from those records is comparatively
+  cheap to recreate. Database loss is not permission to discard or recreate
+  the records.
+- A resident service normally answers from local state kept current by push
+  notifications and incremental sync, rather than repeatedly scanning live
+  files or polling upstream. On first start, missing or incompatible cache,
+  rebuild from authority if fast enough at representative scale. Measure cold
+  time to useful readiness, data volume and upstream work. Preserve and resume
+  from a delta cursor only when it is still valid; reconcile gaps. For a
+  costly rebuild, support a compatible versioned export/import as an
+  optimization, with an independent restore path if the exporter is gone.
+  Acknowledged edits, deletions, revocations and effect receipts are not
+  disposable cache; neither recovery path may lose them or repeat an effect.
+
+Retire only an outgoing, independently owned central daemon, not a finite
+tool, mux attachment, session owner or protected connection. A cache miss or
+failed old-version check is never a reason to block incoming startup. Do not
+serve a fictitious empty result, report readiness before required data is
+available, or admit conflicting writers while recovery is running.
 
 ### repo-plugin-enablement
 Shows a repository's effective marketplace and plugin enablement, including
