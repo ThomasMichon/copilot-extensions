@@ -513,7 +513,7 @@
     [14943, "inflow", "member", null, false, null, "retained-new", "owner-retained-completed-cleanup-fixture-expectation-after-delivered-execution-intent-boundary"],
     [14961, "inflow", "member", null, false, null, "external-closed", "owner-reported-six-clause-source-completion-with-release-adoption-and-parent-owners-retained"],
     [14962, "inflow", "member", null, false, null, "retained-current", "credit14974-lazy-authority-source-retain-successor-exit-diagnostics-and-persistent-cutover-failure-handling"],
-    [14970, "inflow", "member", null, false, null, "retained-new", "bounded-forward-health-admission-recovery-and-self-retire-with-separate-ssh-orphan-finding"],
+    [14970, "inflow", "member", null, false, null, "retained-new", "merged14971-direct-start-self-retire-source-retains-original-previous-or-retry-representation-gap-secondary-ssh-finding-preserved"],
     [14975, "inflow", "member", null, false, null, "retained-new", "distinct-federation-client-and-coordinator-on-demand-success-cache-bounded-retry-with-optional-rotation-invalidation"],
     [14979, "inflow", "member", null, false, null, "external-closed", "provider-confirmed-unrelated-completed-departure-title-body-discussion-unread-no-campaign-completion-credit"],
     [14983, "inflow", "member", null, false, null, "external-closed", "provider-confirmed-unrelated-completed-departure-no-campaign-fulfillment-or-parent-completion-credit"],
@@ -1103,16 +1103,16 @@
     [14461, "inflow", "member", 2, false, null, "retained-current", "native-plugin-content-root-candidate-unmerged"],
     [14501, "inflow", "member", 4, false, null, "retained-current", "staged-install-footprint-runner-approval-and-compatible-fleet-migration-open"],
     [14509, "inflow", "member", null, false, null, "spent-open", "verification-class-spent"],
-    [14570, "inflow", "member", 2, false, null, "candidate", "merged14590-windows-crypto-path-source-and-attributed-exact-native-flow-final-unit-required"],
+    [14570, "inflow", "member", 2, false, null, "completed-source", "completed14590-bounded-windows-crypto-path-source-and-attributed-native-fixture-original-ack-provider-audited"],
     [14579, "inflow", "member", null, false, null, "spent-open", "verification-class-spent"],
-    [14587, "inflow", "member", 2, false, null, "candidate", "merged14590-single-fresh-peer-observation-and-isolated-invocation-final-unit-required"],
+    [14587, "inflow", "member", 2, false, null, "completed-source", "completed14590-one-fresh-vault-observation-original-ack-and-proper-provider-closure-audited"],
     [14606, "inflow", "member", 8, false, null, "retained-current", "merged-local-managed-cli-slice-not-complete-remote-known-native-qualified-address-or-no-replay-acceptance"],
-    [14628, "inflow", "member", 2, false, null, "candidate", "merged14590-canonical-closed-wheel-complete-export-and-refusals-final-unit-required"],
+    [14628, "inflow", "member", 2, false, null, "completed-source", "completed14590-canonical-closed-wheel-complete-export-original-ack-and-proper-provider-closure-audited"],
     [14637, "inflow", "member", 2, false, null, "retained-current", "consumer-pilot-delivered-additional-model-native-qualification-incomplete"],
     [14690, "inflow", "member", 2, false, null, "retained-current", "older-shared-git-fixture-isolation-remains-distinct-from-new-witness"],
     [14729, "inflow", "member", 3, false, null, "retained-current", "disjoint-source-admission-contention-decision-and-concurrent-qualification-open"],
     [14791, "inflow", "member", 1, false, null, "retained-new", "distinct-unfinished-request"],
-    [14813, "inflow", "member", 4, false, null, "retained-new", "distinct-unfinished-request"],
+    [14813, "inflow", "member", 4, false, null, "retained-new", "both-prepared-native-io-hosts-file-local-write-and-current-guard-policy-binding-unproved-related13234-open"],
     [14823, "inflow", "member", 1, false, null, "retained-new", "distinct-unfinished-request"]
   ],
   "later_verified_obsolete_test_report_outcome": {
@@ -3968,6 +3968,117 @@
       "excluded": 5,
       "coordination": 1
     },
+    "all_first_six_historical_fields_other_nodes_and_prior_frames_preserved": true,
+    "new_product_native_execution_archive_read_or_resource_transfer": false,
+    "all_source_copy_and_resource_holds_preserved": true
+  },
+  "later_verified_three14590_completions_and_specific_native_route_keepers": {
+    "narrative": "../journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md#actual-final-units-and-acknowledged-completed-outcomes",
+    "reviewed_intent_pr": 15160,
+    "reviewed_intent_merge": "c0fde0b4adf7aff3c1182785b2462204e745f444",
+    "reviewed_intent_public_ai_disclosure_retained": true,
+    "reviewed_intent_authored_coauthor_trailer_preserved_by_squash": false,
+    "history_rewritten_or_tooling_source_changed": false,
+    "actual_fulfilling_pr": 14590,
+    "actual_fulfilling_source": "9acac324525a178cd5116afa4b6fd58c1ed35dfe",
+    "actual_fulfilling_merge": "f305d14b583a6e91bfc7b1c0da454c2c5d9b2568",
+    "completed_originals": [
+      {
+        "issue": 14570,
+        "state": "CLOSED",
+        "reason": "COMPLETED",
+        "closed_local": "2026-11-30T17:11:38-08:00",
+        "disclosed_acknowledgment": "https://github.com/ThomasMichon/copilot-extensions/issues/14570#issuecomment-7297156121",
+        "whole_original_and_incumbent_discussions_preserved": true,
+        "sole_new_discussion_exact_disclosed_ack": true,
+        "sole_own_new_closed_event_and_no_reopen": true
+      },
+      {
+        "issue": 14587,
+        "state": "CLOSED",
+        "reason": "COMPLETED",
+        "closed_local": "2026-11-30T17:11:43-08:00",
+        "disclosed_acknowledgment": "https://github.com/ThomasMichon/copilot-extensions/issues/14587#issuecomment-7297157858",
+        "whole_original_and_incumbent_discussions_preserved": true,
+        "sole_new_discussion_exact_disclosed_ack": true,
+        "sole_own_new_closed_event_and_no_reopen": true
+      },
+      {
+        "issue": 14628,
+        "state": "CLOSED",
+        "reason": "COMPLETED",
+        "closed_local": "2026-11-30T17:11:48-08:00",
+        "disclosed_acknowledgment": "https://github.com/ThomasMichon/copilot-extensions/issues/14628#issuecomment-7297159479",
+        "whole_original_and_incumbent_discussions_preserved": true,
+        "sole_new_discussion_exact_disclosed_ack": true,
+        "sole_own_new_closed_event_and_no_reopen": true
+      }
+    ],
+    "separate_original_specific_final_units": 3,
+    "one_contemporaneous_roster_and_pr_snapshot_explicitly_shared_not_renewed": true,
+    "complete_final_roster_members": 15,
+    "source_current_review_metadata": {
+      "id": 6109040569,
+      "state": "COMMENTED",
+      "inline": 0
+    },
+    "source_review_threads": 7,
+    "source_unresolved_review_threads": 0,
+    "source_observed_terminal_checks": 39,
+    "all_three_actual_required_checks_success_before_merge": true,
+    "source_native_pr_gate_app": 15368,
+    "source_review_bot_bodies_read": false,
+    "native_evidence_attributed_to_delivering_author_not_campaign_execution": true,
+    "each_actual_final_unit_and_effect_settled_never_replay": true,
+    "six_prior_spent_open_cases_not_renewed": true,
+    "counting_observed_local": "2026-11-30T17:16:48.709688-08:00",
+    "whole_open": 572,
+    "original_cohort_open": 270,
+    "inflow_open": 302,
+    "current_member_creators_metadata_only": 482,
+    "other_creators_metadata_only": 90,
+    "complete_equal_issue_only_passes": 2,
+    "pages_per_complete_pass": [
+      6,
+      6
+    ],
+    "complete_equal_roster_members": 15,
+    "current_open_numbers_basis": {
+      "previous_actual_numbers": "later_three_vault_source_candidates_and_new_report_boundaries.current_open_numbers_basis",
+      "add_actual_paired_arrivals": [],
+      "remove_actual_departures": [
+        14570,
+        14587,
+        14628
+      ]
+    },
+    "unrelated_departures": [],
+    "oldest_pending_current_qualification": {
+      "issue": 5472,
+      "created_at_local": "2026-10-05T23:27:32-07:00",
+      "meaning": "Oldest pending changed-outcome/source-qualification gap, not new unread-original credit or priority from title"
+    },
+    "outcomes_at_observed_actual572_identities": {
+      "pending": 35,
+      "retained-current": 473,
+      "retained-prior": 36,
+      "retained-new": 16,
+      "spent-open": 6,
+      "excluded": 5,
+      "coordination": 1
+    },
+    "retained_specific_keepers": [
+      14813,
+      14970
+    ],
+    "14813_two_native_families_and_separate_current_policy_binding_not_qualified": true,
+    "14813_related13234_actual_open_unmerged": true,
+    "14970_related14971_actual_merge": "3fe3859c8d61665426ecc237e709b1b9a8a98e8e",
+    "14970_four_selected_paths_exact_merged_current_and_focused_static_source_read": true,
+    "14970_deliberate_set_aside_not_previous_mapping_remains_original_scope_gap": true,
+    "14970_retained_previous_or_retry_alternative_and_excluded_ssh_observation_preserved": true,
+    "new_original_or_discussion_credit_from_reused_keeper_studies": false,
+    "only_three_completed_pairs_and_two_retained_gap_descriptions_changed": true,
     "all_first_six_historical_fields_other_nodes_and_prior_frames_preserved": true,
     "new_product_native_execution_archive_read_or_resource_transfer": false,
     "all_source_copy_and_resource_holds_preserved": true

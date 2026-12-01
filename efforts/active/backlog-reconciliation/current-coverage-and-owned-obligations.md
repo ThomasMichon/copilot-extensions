@@ -7,16 +7,17 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [merged Vault comparison and two new originals](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md)
-supports three conditional source/fixture completions through actual #14590,
-without consuming their final units or performing issue effects. The new
-Manager report and CI-scheduling request remain OPEN, as do the explicitly
-unfinished hosted-query, native-profile and broader owner requests.
-The complete 16:37:22 America/Los_Angeles observation is 575 OPEN: two arrivals
-and no departures since 573. Its exact partition is 35 pending,
-473 current-retained, 36 retained-prior, sixteen retained-new, three candidates,
-six spent-open, five excluded and one coordination record.
-All historical frames, source/copy holds and existing custody remain.
+The [audited Vault outcome and specific keepers](journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md#actual-final-units-and-acknowledged-completed-outcomes)
+verify three acknowledged COMPLETED dispositions through #14590 after reviewed
+#15160 and three separate final units. Every original, old discussion and
+custodian is preserved; those units and effects are settled, never replayed.
+The complete 17:16:48 America/Los_Angeles observation is 572 OPEN: only those
+three departures, no arrivals or unrelated departures since 575. Its exact
+partition is 35 pending, 473 current-retained, 36 retained-prior, sixteen
+retained-new, six spent-open, five excluded and one coordination record.
+#14813/#14970 retain specific native/policy and forwarded-route correspondence
+gaps; the two new reports, hosted-query, native-profile and broader owner
+requests remain OPEN. All historical frames, source/copy holds and custody remain.
 
 The [complete promotion-refusal corpus](journal/2026/11.30-complete-promotion-refusal-corpus.md#actual-new-generation-and-safe-no-post-outcome)
 now has all 53 current qualified whole automation messages. A real new
