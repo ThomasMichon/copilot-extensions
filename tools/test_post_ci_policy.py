@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -257,13 +258,56 @@ def test_only_superseded_pr_ci_is_cancelled(
 ) -> None:
     ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     concurrency = ci["concurrency"]
-    assert concurrency["group"] == (
-        "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' "
-        "&& github.run_attempt > 1 && github.run_id || github.ref }}"
-    )
     condition = concurrency["cancel-in-progress"]
     assert isinstance(condition, str)
     assert _ci_condition(condition, event=event, action=action) is expected
+
+
+def _ci_group(template: str, event: str, ref: str, run: int, attempt: int) -> str:
+    # Evaluate only the operands used by this workflow; unknown expressions fail.
+    operands: dict[str, str | bool] = {
+        "github.workflow": "CI", "github.ref": ref, "github.run_id": str(run),
+        "github.event_name == 'pull_request'": event == "pull_request",
+        "github.run_attempt > 1": attempt > 1,
+    }
+
+    def render(match: re.Match[str]) -> str:
+        for alternative in match[1].split("||"):
+            for term in alternative.split("&&"):
+                value = operands[term.strip()]
+                if not value:
+                    break
+            else:
+                return str(value)
+        raise AssertionError("empty concurrency key")
+
+    return re.sub(r"\$\{\{(.*?)\}\}", render, template)
+
+
+def test_retry_leaves_newer_pr_run_pending() -> None:
+    ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
+    events = ci.get("on", ci.get(True))["pull_request"]
+    assert {"synchronize", "edited"} <= set(events["types"])
+    assert "dev" not in events["branches-ignore"]
+    template = ci["concurrency"]["group"]
+    ref = "refs/pull/42/merge"
+    first = _ci_group(template, "pull_request", ref, 100, 1)
+    edited = _ci_group(template, "pull_request", ref, 101, 1)
+    retry = _ci_group(template, "pull_request", ref, 100, 2)
+    assert first == edited
+    # Actions keeps one pending request per group. Enqueue A's retry after B.
+    pending = {edited: "B"}
+    pending[retry] = "retry A"
+    assert pending[edited] == "B"
+    assert _ci_group(template, "pull_request", ref, 101, 2) != retry
+
+
+@pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
+def test_non_pr_retries_keep_the_ref_group(event: str) -> None:
+    ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
+    ref = "refs/heads/dev"
+    for attempt in (1, 2):
+        assert _ci_group(ci["concurrency"]["group"], event, ref, 100, attempt) == f"ci-CI-{ref}"
 
 
 def test_source_ci_does_not_allocate_retired_standalone_integration_jobs() -> None:
