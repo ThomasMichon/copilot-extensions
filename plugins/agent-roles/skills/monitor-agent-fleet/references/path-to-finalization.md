@@ -1,0 +1,109 @@
+# Worktree scope, path to finalization and done state
+
+Back to [Monitor agent fleet](../SKILL.md).
+
+A recurring fleet monitor tracks **worktrees**, not machines or live
+processes. Its job is to make every tracked worktree progress toward its goal
+and reach a clean ending, or stay on its indefinite charter. This reference
+defines the target set, the two acceptable endings, the order for resuming
+dormant agents and the fleet's done state. It grants no authority: each effect
+below still needs the scope the charter records for it.
+
+## Target set
+
+Targets are **every worktree of the monitor's own harness repository that
+has an assigned agent and is not finalized**, wherever it runs. Include
+running, idle, dormant and crashed worktrees. A dormant worktree is usually
+paused to save CPU or memory, or its agent died in a crash; it is still a
+target.
+
+- **Machines are a discovery aid, never a filter.** Use the topology manifest
+  and transport readiness to find worktrees. No machine, platform or
+  reachability boundary removes a qualifying worktree. A worktree on a
+  machine the monitor cannot reach stays a target, recorded as
+  `unobserved` with the reason and the repair route. It counts against the
+  done state. An operator hold on a host limits what the monitor does there;
+  it does not remove that host's worktrees from the target set. List them as
+  `unobserved` with the hold as the reason.
+- **Exclude worktrees created in service of another worktree**: paired
+  knowledge or state worktrees, child source worktrees in other repositories,
+  and venue workers. Their owning worktree owns them. Observe one only through
+  its owner, and only when it blocks the owner's path to finalization.
+- **Exclude worktrees of other harness repositories.** Behavior overrides
+  apply per harness repository, so each harness runs its own fleet monitor.
+  Report another harness's worktree only when it visibly blocks a target.
+- **Enumerate per project.** Read the harness repository's project registry on
+  each host with the native worktree reader. A host or project that was not
+  read is a coverage gap, not zero worktrees.
+
+## Path to finalization
+
+For every target whose charter is not indefinite, record its **path to
+finalization** in the [fleet register](fleet-register.md): the remaining
+acceptance, the next step, its owner, its blocker and the intended ending.
+Most worktrees are expected to reach their goal and finalize. There are two
+acceptable endings. The worktree's own head agent executes them; the monitor
+steers toward them and never finalizes, abandons or edits another owner's
+records itself.
+
+1. **Complete.** The assignment is done and delivered through its required
+   gates (review, CI, merge, release or deployment as its delivery bar
+   requires). Then the worktree is finalized.
+2. **Park.** All outstanding work is checked in and delivered or pushed for
+   review. The effort reflects the current status and is tracked by an open
+   issue. The worktree releases its claim on the effort. Then the worktree is
+   finalized. Choose parking when the work is not needed soon or is blocked
+   for a long time. Parking is not a way to avoid an ordinary blocker.
+
+   Parking is conditional on the native finalization gates. Each open PR
+   reaches an accepted outcome or a named transfer to a live owner; the effort
+   is transferred to a named tracked owner or issue before its claim is
+   released; and every outbound resource obligation (child worktrees, venues,
+   bridge sessions) is settled. Until those gates pass, the target stays in
+   the set with its blocker and next step recorded. The monitor never forces a
+   claim release or finalization past these gates.
+
+An indefinite charter, such as a standing reviewer or a host maintainer, has
+no path to finalization. Record it as `indefinite` and judge it by its own
+service measures.
+
+An **exploratory** target (no goal set yet) stays in the target set and the
+inventory, but gets the light-touch treatment from
+[agent charters](agent-charters.md): no complete or park pressure and no
+rework steer. Record its path as `exploratory` until a goal is established;
+only then does it get a path to finalization.
+
+## Resuming dormant and crashed agents
+
+As resources free up, resume dormant and crashed agents. Order them by how
+much their work is needed:
+
+1. Work that serves the highest-priority aggregate goal.
+2. Work that other agents wait on.
+3. Age: the longest-dormant worktree first.
+
+Respect host CPU and memory limits. On a saturated host, resume one agent at
+a time and verify it is live before the next. Resume the same head session
+first, under the charter's head-reactivation or recovery grant (see
+[reactivating an inactive head](dormant-correction.md#reactivating-an-inactive-head)
+and the [recovery rules](repair-escalation.md#recovery-rules)). Without that
+grant, report the candidate and the recommended order. A dormant worktree
+whose work is not needed soon is steered to park, not left dormant.
+
+## Done state
+
+The fleet duty is **not done unless every target reads FINAL or ACTIVE, or
+there are no targets**. `unobserved`, `dormant`, `crashed`, `unknown` and
+`waiting` without a named gate all hold the done state open. A live
+exploratory target counts as ACTIVE.
+
+The done state is a fleet condition to reach and hold, not an end condition
+for a recurring assignment. When every target reads ACTIVE, the duty
+continues:
+
+- Keep every agent active. An agent goes idle only when the operator is truly
+  needed or a recorded special circumstance applies.
+- Answer an agent's basic form prompt when the request is within the charter
+  and its [answer scope](pending-input.md). Report other prompts with a
+  recommended answer.
+- Continue to steer every target along its path to finalization.

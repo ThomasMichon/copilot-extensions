@@ -1,0 +1,9 @@
+{
+  "comment": "Fleet monitor tracks all non-final harness worktrees with a path to finalization and done state",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}

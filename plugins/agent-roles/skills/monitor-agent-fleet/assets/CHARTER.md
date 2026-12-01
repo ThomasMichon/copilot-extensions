@@ -13,11 +13,20 @@ Charter owner: <session/worktree that owns this role; transfer requires acceptan
 Report home: <private destination for findings>
 
 Scope
-  Targets: <machines/workspaces/owners, resolved through topology readers>
+  Targets: <for a recurring fleet charter: every worktree of this harness
+    repository with an assigned agent that is not finalized, including
+    dormant and crashed ones, on any machine; see
+    references/path-to-finalization.md "Target set". Otherwise: named
+    workspaces/owners resolved through topology readers>
+  Harness repository: <the one repository whose worktrees this monitor
+    tracks; other harnesses run their own monitor>
   Roster source: <fixed list | re-resolved each cycle from the topology
     manifest and transport readiness: add ready, retire removed, keep
-    unready as a gap>
-  Exclusions: <owners, repositories or work never observed or steered>
+    unready as a gap. Machines only find targets; a target on an unreached
+    or held machine stays a target, recorded as unobserved>
+  Exclusions: <named owners or worktrees never observed or steered;
+    worktrees created in service of another worktree and other harness
+    repositories are excluded by default>
   Model requirement: <selected model targets must run, or none; verify from
     runtime context/usage metadata, not per-turn model notices>
   Observation period: <time range or "from now">
@@ -52,6 +61,18 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     limit, recorded deadline passed>
   End condition: <finite stop criterion or explicit indefinite service + owner;
     an open-ended assignment is never self-declared done>
+  Done state: <recurring fleet charter: every target reads FINAL or ACTIVE,
+    or none remain; held, not ended: keep every agent active and answer
+    in-charter form prompts. See references/path-to-finalization.md>
+  Path to finalization: <recorded per non-indefinite target with a goal in
+    the fleet register: remaining acceptance, next step, owner, blocker,
+    ending complete or park; park only after open PRs, effort transfer to a
+    named owner and resource obligations are settled; exploratory targets
+    stay inventoried without completion pressure; executed by the target's
+    own head agent>
+  Dormant resume order: <aggregate-goal priority, then work others wait on,
+    then age; host CPU/memory limits; under the recovery or
+    head-reactivation grant>
 
 Steering scope (only if explicitly granted; else "none")
   Recipients: <owners/selectors allowed to receive steers>
@@ -169,6 +190,12 @@ Acceptance: <what a completed sweep or a healthy service period must show>
 - Every waste finding and steer maps to a weak-point pattern or "no new
   pattern", and monitor difficulties were captured as proposed improvements.
 - Every target resolves through an existing owner, or is a recorded gap.
+- Under a recurring fleet charter, the target set is every non-finalized
+  worktree of the harness repository with an assigned agent, independent of
+  machine reach: each unreached one is listed as `unobserved` with a reason,
+  each non-indefinite target has a path to finalization (complete or park),
+  and the duty is reported done only while every target reads FINAL or
+  ACTIVE, or none remain.
 - A recurring cycle with a re-resolved roster records its manifest source,
   readiness results and machines added, retired or kept as gaps.
 - Every finding cites evidence and a coverage manifest; inferred purpose is
