@@ -3,6 +3,14 @@
 See the [configuration reference](docs/configuration.md) for native files,
 fields, precedence, source-relative provisioning and credential boundaries.
 
+The required-context runtime gate records native entry refusals through the
+packaged fixed-cause evidence owner. Ordinary module forwarding optionally uses
+the payload-local command-evidence archive on the same admitted interpreter;
+missing evidence assets leave the original dispatch available. Readiness keeps
+its isolated probe. Windows automatic application-entry traces and error reports
+use the existing writer; POSIX automatic reporting remains disabled. Evidence is
+local diagnostic metadata, not CodeSpace or backend acceptance.
+
 Wheel-application regular installation invokes the app-owned `__source-setup`
 and `__source-start` receivers. Setup contributes the plain schema-0
 `providers.d/agent-codespaces.standalone.json`, referencing the exact installed

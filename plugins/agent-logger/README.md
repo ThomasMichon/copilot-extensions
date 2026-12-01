@@ -1,5 +1,13 @@
 # agent-logger
 
+The six declared command gates share fixed `agent-logger` command-evidence
+identity, with native admission failures and same-interpreter application
+forwarding through packaged support. Windows entry/report scopes are supported;
+the POSIX automatic report worker stays disabled. Missing evidence assets warn
+and retain the original dispatch path without provisioning. Records exclude
+session contents, arguments, input and diagnostic values; application entry
+does not establish sync or cold-store acceptance.
+
 Reusable Copilot CLI **session logging** for the GitHub Copilot CLI,
 packaged as a copilot-extensions plugin. It factors the reusable ends of a
 session-to-log pipeline out of any single bespoke service:

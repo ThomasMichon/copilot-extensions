@@ -26,6 +26,7 @@ __all__ = ["packaged_command", "prepared_python"]
     "module", "configuration", "health-run", "health-prepare", "health-job",
     "installer-readiness", "invocation-contract", "lkg", "newest", "namespaced",
     "missing-uv", "missing-provider", "missing-capture",
+    "old-evidence", "unsafe-evidence", "zero-report", "pipeline", "signal",
 ])
 @pytest.mark.parametrize("materialized", [False, True], ids=["raw", "materialized"])
 def test_ready_command_admits_exact_prepared_application(
@@ -35,12 +36,14 @@ def test_ready_command_admits_exact_prepared_application(
 ) -> None:
     if host == "powershell" and os.name != "nt":
         pytest.skip("This control requires the addressed native shell")
+    if scenario == "signal" and (host != "bash" or os.name == "nt"):
+        pytest.skip("This control requires native POSIX signal disposition")
     shell = bash_host() if host == "bash" else shutil.which(host)
     if not shell:
         pytest.skip(f"{host} unavailable")
     uv, application, store = prepared_python
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     root = tmp_path / "selected application's \u03bb root" if scenario == "namespaced" else home / ".agent-machines"
     payload = tmp_path / "source/plugins/agent-machines"
     shutil.copytree(packaged_command, payload)
@@ -48,6 +51,7 @@ def test_ready_command_admits_exact_prepared_application(
     if materialized:
         previous = sys.path[:]
         try:
+            sys.path.insert(0, str(REPO / "tools"))
             owner = runpy.run_path(str(REPO / "tools/materialize_installer_engine.py"))
             for source, target in owner["derived_file_pairs"](
                 REPO, payload.parents[1], copied_consumer=(PLUGIN, payload),
@@ -136,7 +140,14 @@ def test_ready_command_admits_exact_prepared_application(
         "'utf8':sys.flags.utf8_mode,'context':os.environ.get('COPILOT_EXTENSIONS_CONTEXT'),"
         "'selector':os.environ.get('UV_PYTHON')}\n"
         "Path(os.environ['APPLICATION_PROOF']).write_text(json.dumps(value),encoding='utf-8')\n"
-        "print('application stdout')\nprint('application stderr',file=sys.stderr)\nraise SystemExit(37)\n",
+        "if os.environ.get('APPLICATION_PID_PROOF'):\n"
+        " Path(os.environ['APPLICATION_PID_PROOF']).write_text(str(os.getpid()))\n"
+        "if os.environ.get('APPLICATION_RESULT') == '0':\n"
+        " import logging\n logging.error('private-report-canary')\n"
+        "print('application stdout')\nprint('application stderr',file=sys.stderr)\n"
+        "if os.environ.get('APPLICATION_SIGNAL') == '1':\n"
+        " import signal\n sys.stdout.flush()\n sys.stderr.flush()\n os.kill(os.getpid(),signal.SIGTERM)\n"
+        "raise SystemExit(int(os.environ.get('APPLICATION_RESULT','37')))\n",
         encoding="utf-8",
     )
     compiled = subprocess.run(
@@ -182,6 +193,15 @@ def test_ready_command_admits_exact_prepared_application(
     )
     if context:
         env["COPILOT_EXTENSIONS_CONTEXT"] = str(context)
+    env["APPLICATION_RESULT"] = "0" if scenario == "zero-report" else "37"
+    env["APPLICATION_SIGNAL"] = "1" if scenario == "signal" else "0"
+    env.pop("APPLICATION_PID_PROOF", None)
+    if scenario == "old-evidence":
+        (scripts / "command-errors.pyz").rename(scripts / "command-errors.unavailable")
+    elif scenario == "unsafe-evidence":
+        directory = home / ".copilot-extensions/logs/diagnostics/commands"
+        directory.parent.mkdir(parents=True, mode=0o700)
+        directory.write_text("private-storage-canary", encoding="utf-8")
     if scenario == "missing-provider":
         provider.rename(provider.with_suffix(".unavailable"))
     elif scenario == "missing-capture":
@@ -197,7 +217,16 @@ def test_ready_command_admits_exact_prepared_application(
         "health-prepare": ["health", "prepare-job"], "health-job": ["health", "job"],
         "installer-readiness": ["installer-readiness"], "invocation-contract": ["invocation-contract"],
     }.get(scenario, ["inspect"])
-    arguments = [*prefix, "space value", 'quote"value', "", "end\\", "\u03bb", "1234", "True"]
+    arguments = [
+        *prefix, "space value", 'quote"value', "", "end\\", "\u03bb",
+        "2026-01-02T03:04:05Z", "1234", "True",
+    ]
+    object_pipeline = scenario == "pipeline" and host != "bash"
+    native_input = "" if object_pipeline else "foreground input\n"
+    expected_input = (
+        "object-pipeline-canary-1\nobject-pipeline-canary-2\n"
+        if object_pipeline else native_input
+    )
     command = [shell, (payload / "bin/agent-machines").as_posix(), *arguments]
     descriptors = tmp_path / "inherited-fds"
     if host == "bash":
@@ -220,14 +249,28 @@ def test_ready_command_admits_exact_prepared_application(
             ]
     else:
         harness = tmp_path / "invoke.ps1"
+        entry = payload / "bin/agent-machines.ps1"
+        if object_pipeline:
+            declaration = json.loads((payload / "payload-invocation.json").read_text(encoding="utf-8"))
+            entry = payload / declaration["payloadDispatcher"]["windows"]
+            env["AGENT_MACHINES_PAYLOAD_ROOT"] = str(payload)
         quoted = ",".join("'" + value.replace("'", "''") + "'" for value in arguments[:-2])
         harness.write_text(
-            "$PSNativeCommandArgumentPassing='Legacy'\n"
-            f"$port=1234\n$enabled=$true\n$forward=@({quoted}) + @($port,$enabled)\n"
-            f"& '{str(payload / 'bin/agent-machines.ps1').replace(chr(39), chr(39)*2)}' @forward\n"
+            ("$PSNativeCommandArgumentPassing='Standard'\n" if scenario == "zero-report" or object_pipeline
+             else "$PSNativeCommandArgumentPassing='Legacy'\n")
+            + f"$port=1234\n$enabled=$true\n$forward=@({quoted}) + @($port,$enabled)\n"
+            + ("@('object-pipeline-canary-1','object-pipeline-canary-2') | " if object_pipeline else "")
+            + f"& '{str(entry).replace(chr(39), chr(39)*2)}' @forward\n"
             "exit $LASTEXITCODE\n", encoding="utf-8-sig",
         )
         command = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)]
+    if host == "bash" and os.name != "nt" and scenario in {"module", "signal"}:
+        env["APPLICATION_PID_PROOF"] = str(tmp_path / "application-pid")
+        env["GATE_PID_PROOF"] = str(tmp_path / "gate-pid")
+        command = [
+            shell, "-c", 'printf "%s" "$$" > "$GATE_PID_PROOF"\nexec "$@"',
+            "machines-exec-identity", *command,
+        ]
     if host == "bash" and os.name != "nt" and scenario == "module":
         env["INHERITED_FD_TARGET"] = str(descriptors)
         command = [
@@ -245,14 +288,15 @@ def test_ready_command_admits_exact_prepared_application(
     for cycle in range(1 if missing else 2):
         started = time.monotonic()
         result = subprocess.run(
-            command, env=env, cwd=tmp_path, input="foreground input\n",
+            command, env=env, cwd=tmp_path, input=native_input,
             capture_output=True, text=True, encoding="utf-8", timeout=35, creationflags=HEADLESS,
         )
         samples.append(time.monotonic() - started)
         assert not Path(env["AMBIENT_MARKER"]).exists()
         assert "installer should not run" not in result.stderr, result.stdout + result.stderr
         assert snapshot(slot) == before_slot and snapshot(payload) == before_payload
-        assert result.returncode == (126 if missing else 37), result.stdout + result.stderr
+        expected_code = 126 if missing else -15 if scenario == "signal" else int(env["APPLICATION_RESULT"])
+        assert result.returncode == expected_code, result.stdout + result.stderr
         lookups = uv_log.read_text(encoding="utf-8").splitlines() if uv_log.exists() else []
         assert lookups == ([] if missing else [
             f"python find --no-project --managed-python --no-python-downloads {lookup_python}",
@@ -264,13 +308,47 @@ def test_ready_command_admits_exact_prepared_application(
         isolated = scenario.startswith("health-") or scenario in ("installer-readiness", "invocation-contract")
         probe = scenario in ("installer-readiness", "invocation-contract")
         assert result.stdout.strip() == "application stdout" and "application stderr" in result.stderr
+        if "APPLICATION_PID_PROOF" in env:
+            assert Path(env["APPLICATION_PID_PROOF"]).read_text() == Path(env["GATE_PID_PROOF"]).read_text()
         assert json.loads(proof.read_text(encoding="utf-8")) == {
             "python": str(python), "prefix": str(slot), "version": [3, 10, 20],
-            "argv": arguments, "stdin": "foreground input\n", "cwd": str(tmp_path),
+            "argv": arguments, "stdin": expected_input, "cwd": str(tmp_path),
             "context": str(context) if context else None, "selector": "unrelated-python",
             "isolated": int(isolated), "no_bytecode": not isolated or probe,
             "utf8": int(not isolated or probe),
         }
+        reader = packaged_command / "scripts/command-errors.pyz"
+        for kind in ("recent", "traces"):
+            fresh = subprocess.run(
+                [str(python), "-I", "-B", str(reader), kind], env=env, cwd=tmp_path,
+                capture_output=True, text=True, timeout=15, creationflags=HEADLESS,
+            )
+            assert fresh.returncode == 0, fresh.stderr
+            records = json.loads(fresh.stdout)["records"]
+            wrapped = not isolated and scenario not in {"old-evidence", "unsafe-evidence", "signal"}
+            retained = wrapped and (
+                os.name == "nt" or kind == "recent" and env["APPLICATION_RESULT"] != "0"
+            )
+            if retained:
+                assert records, {"discovery": json.loads(fresh.stdout), "stderr": result.stderr}
+                assert all(row["command"] == "agent-machines" for row in records)
+                # Shutdown delivery is bounded; dropped evidence must be reported, never silent.
+                incomplete = "Automatic command evidence incomplete" in result.stderr
+                observed = {"records": records, "stderr": result.stderr}
+                if kind == "traces":
+                    codes = {row["code"] for row in records}
+                    expected = {"application-start", "application-system-exit"}
+                    if incomplete:
+                        assert "application-start" in codes and codes <= expected, observed
+                    else:
+                        assert codes == expected, observed
+                elif scenario == "zero-report" and os.name == "nt" and not incomplete:
+                    assert any(row["code"] == "error-log-record" for row in records), observed
+            else:
+                assert not records
+            assert not any(value in json.dumps(records) for value in (
+                "foreground input", "object-pipeline-canary", "quote", "space value", "private-", str(tmp_path),
+            ))
         if host == "bash" and os.name != "nt" and scenario == "module":
             assert descriptors.read_text(encoding="utf-8").splitlines() == (
                 [f"application-fd-{fd}" for fd in range(5, 10)]

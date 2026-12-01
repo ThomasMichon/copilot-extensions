@@ -109,8 +109,12 @@ def _macos_check(path: Path) -> None:
     library.acl_get_tag_type.restype = ctypes.c_int
     library.acl_free.argtypes = [ctypes.c_void_p]
     library.acl_free.restype = ctypes.c_int
+    ctypes.set_errno(0)
     acl = library.acl_get_file(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED.
     if not acl:
+        # Darwin also uses ENOENT for an absent extended ACL on an existing object.
+        if ctypes.get_errno() == errno.ENOENT:
+            return
         raise PermissionError("macOS bytecode cache ACL could not be verified")
     try:
         entry, tag = ctypes.c_void_p(), ctypes.c_uint()
@@ -133,6 +137,17 @@ def _macos_check(path: Path) -> None:
         library.acl_free(acl)
 
 
+def _macos_check_current(path: Path, inspected: os.stat_result) -> None:
+    _macos_check(path)
+    current = path.lstat()
+    before = (
+        inspected.st_dev, inspected.st_ino, inspected.st_mode, inspected.st_uid, inspected.st_gid,
+    )
+    after = (current.st_dev, current.st_ino, current.st_mode, current.st_uid, current.st_gid)
+    if before != after:
+        raise PermissionError("bytecode cache changed during macOS ACL verification")
+
+
 def check(path: Path, *, ancestor: bool = False, private: bool = False) -> None:
     """Refuse indirection, foreign ownership and unprivileged mutation."""
     info = path.lstat()
@@ -152,7 +167,7 @@ def check(path: Path, *, ancestor: bool = False, private: bool = False) -> None:
         if private and info.st_mode & 0o077:
             raise PermissionError("bytecode cache traversal is not private")
         if sys.platform == "darwin":
-            _macos_check(path)
+            _macos_check_current(path, info)
 
 
 def check_ancestors(path: Path) -> None:
@@ -171,7 +186,7 @@ def check_file(path: Path, *, private: bool = True) -> None:
     elif info.st_uid != os.getuid() or info.st_mode & (0o077 if private else 0o022):
         raise PermissionError("bytecode cache metadata is not private")
     elif sys.platform == "darwin":
-        _macos_check(path)
+        _macos_check_current(path, info)
 
 
 def check_bytecode(path: Path, *, max_entries: int = 256, seconds: float = 0.05) -> None:

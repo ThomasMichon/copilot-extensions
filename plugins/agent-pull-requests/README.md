@@ -1,5 +1,13 @@
 # agent-pull-requests
 
+Native admission failures use packaged command evidence. Legacy and selected
+cell application dispatch use the same selected interpreter's archive; the
+cell adapter retains its separate isolated bootstrap. Windows entry/report
+scopes are supported; the POSIX automatic report worker stays disabled.
+Missing evidence assets warn and preserve the original path without runtime
+acquisition. Records exclude PR bodies, arguments, input and diagnostic values;
+local entry is not provider acceptance.
+
 The optional [filtered-population profile](docs/filtered-populations.md) composes
 driver-aware expressions, inert named sets and independently owned continuing
 subscriptions through the existing foreground service/store/observer.

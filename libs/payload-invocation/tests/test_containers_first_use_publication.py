@@ -32,6 +32,40 @@ def containers_release(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _release_payload(tmp_path_factory.mktemp("containers-release"), "agent-containers")
 
 
+def _command_evidence_changes(
+    before: dict[str, Any], after: dict[str, Any], primary_result: int,
+) -> set[str]:
+    directory = ".copilot-extensions/logs/diagnostics/commands"
+    log = f"{directory}/command-errors.jsonl"
+    current, previous = after.get(log), before.get(log)
+    if current == previous:
+        return set()
+    assert current is not None and not current[0] and isinstance(current[2], bytes)
+    retained = previous[2] if previous is not None else b""
+    assert isinstance(retained, bytes) and current[2].startswith(retained)
+    appended = current[2][len(retained):]
+    records = [json.loads(line) for line in appended.splitlines() if line.strip()]
+    assert records
+    for record in records:
+        assert record["schema"] in {"command-error.v1", "command-trace.v1"}
+        assert record["command"] == "agent-containers"
+        assert record["source"] in {"agent-containers-runtime", "agent-containers-runtime-gate"}
+        assert record["exit_code"] in {None, primary_result}
+        assert isinstance(record["correlation_id"], str) and record["correlation_id"]
+    assert all(value not in appended for value in (
+        b"recorded installer diagnostic", b"recorded runtime diagnostic", b"bangs !", b"tail space",
+    ))
+    directories = {
+        ".", ".copilot-extensions", ".copilot-extensions/logs",
+        ".copilot-extensions/logs/diagnostics", directory,
+    }
+    for name in directories:
+        assert name in after and after[name][0] and after[name][2] is None
+    lock = f"{directory}/.command-errors.lock"
+    assert lock in after and not after[lock][0]
+    return directories | {log, lock}
+
+
 @pytest.mark.parametrize(("scope", "state", "entry"), [
     (scope, state, "payload")
     for scope in ("legacy", "selected-cell")
@@ -300,18 +334,20 @@ def test_containers_actual_first_use_publication(
         f"scope={scope} state={state} entry={entry} rc={result.returncode} "
         f"changed={changed}\n{result.stdout}{result.stderr}"
     )
+    diagnostic_changes = _command_evidence_changes(before, after, result.returncode)
+    operational_changes = set(changed) - diagnostic_changes
     relative = root.relative_to(fixture["home"]).as_posix()
     if entry in {"unavailable", "no-pointer"} and not healthy:
         assert result.returncode == 126, evidence
         assert "retained runtime gate is unavailable" in result.stderr, evidence
-        assert not changed and not marker.exists(), evidence
+        assert not operational_changes and not marker.exists(), evidence
         return
     if state in {"policy-under-lock", "mode-under-lock"}:
         assert result.returncode == 3, evidence
         assert ("migration-required" if state == "mode-under-lock" else "deployment-managed") in result.stderr, evidence
         assert policy_path.read_bytes() == peer_policy.read_bytes(), evidence
         assert not marker.exists() and not (root / ".provision-status").exists(), evidence
-        assert set(changed) <= {
+        assert operational_changes <= {
             relative, f"{relative}/logs", f"{relative}/logs/boot-trace.jsonl",
             f"{relative}/.provision.lock", policy_path.relative_to(fixture["home"]).as_posix(),
             policy_path.parent.relative_to(fixture["home"]).as_posix(),
@@ -330,7 +366,7 @@ def test_containers_actual_first_use_publication(
         assert result.returncode != 0 and expected in result.stderr, evidence
         if state == "failed-resolver":
             assert result.returncode == 126, evidence
-        assert not changed and not marker.exists(), evidence
+        assert not operational_changes and not marker.exists(), evidence
         return
     allowed = {relative, f"{relative}/logs", f"{relative}/logs/boot-trace.jsonl"}
     if healthy:
@@ -352,4 +388,4 @@ def test_containers_actual_first_use_publication(
         allowed.update(f"{relative}/{name}" for name in (
             marker.name, ".provision-status", ".provision.lock",
         ))
-    assert set(changed) <= allowed, evidence
+    assert operational_changes <= allowed, evidence

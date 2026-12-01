@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from datetime import datetime, timezone
 from importlib import import_module
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 from types import ModuleType
@@ -78,6 +81,58 @@ def _prepare_qualified_runtime(runtime: Path, payload: Path) -> None:
     ):
         directory.mkdir(parents=True, exist_ok=True)
         shutil.copy2(PLUGIN / "readiness-isolation.json", directory / "readiness-isolation.json")
+
+
+def _assert_only_activation_refusal_diagnostic(home: Path) -> None:
+    root = home / ".copilot-extensions"
+    directories = {"logs", "logs/diagnostics", "logs/diagnostics/commands"}
+    files = {
+        "logs/diagnostics/commands/.command-errors.lock",
+        "logs/diagnostics/commands/command-errors.jsonl",
+    }
+    root_info = root.lstat()
+    assert stat.S_ISDIR(root_info.st_mode) and not root.is_symlink()
+    assert not getattr(root_info, "st_file_attributes", 0) & 0x400
+    if os.name != "nt":
+        assert root_info.st_mode & 0o077 == 0
+    entries = {path.relative_to(root).as_posix(): path for path in root.rglob("*")}
+    assert set(entries) == directories | files
+    for relative, path in entries.items():
+        info = path.lstat()
+        assert not path.is_symlink() and not getattr(info, "st_file_attributes", 0) & 0x400
+        assert stat.S_ISDIR(info.st_mode) if relative in directories else stat.S_ISREG(info.st_mode)
+        if relative in files:
+            assert info.st_nlink == 1
+        if os.name != "nt":
+            assert info.st_mode & 0o077 == 0
+    commands = root / "logs" / "diagnostics" / "commands"
+    assert (commands / ".command-errors.lock").stat().st_size == 0
+    data = commands / "command-errors.jsonl"
+    assert 0 < data.stat().st_size <= 8192
+    text = data.read_text(encoding="utf-8")
+    assert text.endswith("\n") and text.count("\n") == 1
+    value: object = json.loads(text)
+    assert isinstance(value, dict)
+    record = cast(dict[str, object], value)
+    expected: dict[str, object] = {
+        "schema": "command-error.v1",
+        "command": "agent-vault",
+        "source": "agent-vault-runtime-gate",
+        "phase": "entry",
+        "code": "runtime-selection-failed",
+        "message": "The runtime selector failed",
+        "exit_code": 3,
+        "completeness": "producer-shaped",
+    }
+    assert set(record) == set(expected) | {"ts", "pid", "correlation_id"}
+    assert {key: record[key] for key in expected} == expected
+    timestamp = record["ts"]
+    assert isinstance(timestamp, str)
+    assert datetime.fromisoformat(timestamp).utcoffset() == timezone.utc.utcoffset(None)
+    pid = record["pid"]
+    assert type(pid) is int and pid > 0
+    correlation = record["correlation_id"]
+    assert isinstance(correlation, str) and re.fullmatch("[0-9a-f]{32}", correlation)
 
 
 @pytest.mark.parametrize("package", [False, True])
@@ -989,7 +1044,7 @@ def test_actual_cold_activation_uses_managed_python_without_runtime(tmp_path: Pa
 def test_native_inactive_or_invalid_first_touch_never_installs(tmp_path: Path, configuration: bool | str | None, entry: str) -> None:
     home = tmp_path / "home"
     project = tmp_path / "project"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     project.mkdir()
     _, payload, _, _, _ = prepare_payload(tmp_path, "legacy")
     (tmp_path / ".agent-vault.json").unlink()
@@ -1036,7 +1091,11 @@ def test_native_inactive_or_invalid_first_touch_never_installs(tmp_path: Path, c
         assert list(existing.parent.iterdir()) == [existing]
     else:
         assert not (home / ".agent-vault").exists()
-    assert not (home / ".copilot-extensions").exists()
+    if entry == "readiness" and invalid and (os.name == "nt" or sys.platform == "linux"):
+        assert result.returncode == 1
+        _assert_only_activation_refusal_diagnostic(home)
+    else:
+        assert not (home / ".copilot-extensions").exists()
     assert not (project / "handoff").exists()
     assert not (payload / "scripts" / "inline-entered").exists()
 

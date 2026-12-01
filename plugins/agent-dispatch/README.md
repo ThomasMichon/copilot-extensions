@@ -17,6 +17,14 @@ application entry without acquisition or a new self-provision attempt. Current,
 last-known-good and newest-complete selection, configuration-only telemetry,
 readiness isolation and native argument/stdio/exit behavior remain unchanged.
 
+The native gates record failures through the packaged command-evidence helper;
+ordinary module forwarding uses the same selected interpreter and packaged
+archive. Readiness retains its isolated probe. Windows application entry and
+error-report scopes are supported; the POSIX automatic report worker stays
+disabled. Missing evidence assets warn and retain the original dispatch path,
+not runtime acquisition. These records establish local observations, never
+coordinator or backend acceptance.
+
 The POSIX focus-guidance contributor reuses the payload's declared, prepared
 managed bootstrap interpreter for its isolated JSON readers. It never searches
 PATH for Python or acquires an interpreter. Missing prerequisites retain its

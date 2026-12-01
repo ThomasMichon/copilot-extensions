@@ -23,6 +23,7 @@ SCENARIOS = (
     "payload-namespaced", "global-board", "payload-telemetry", "payload-readiness",
     "global-missing-uv", "payload-missing-provider", "global-missing-capture",
     "telemetry-missing-uv",
+    "payload-report-zero",
 )
 
 
@@ -62,6 +63,12 @@ def stage_command_admission_support(scripts: Path) -> None:
         path = scripts / source.relative_to(fixture.SCRIPTS)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    evidence = runpy.run_path(str(fixture.REPO / "libs/payload-invocation/command_evidence.py"))
+    (scripts / "command-errors.pyz").write_bytes(evidence["archive"](fixture.REPO))
+    for name, content in evidence["native_files"](fixture.REPO).items():
+        path = scripts / "command-errors" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
 
 
 @pytest.fixture(scope="module")
@@ -131,6 +138,11 @@ def test_ready_command_admits_managed_application_without_acquisition(
         "Path(os.environ['READY_EVIDENCE']).write_text(json.dumps(value),encoding='utf-8')\n"
         "print('application stdout')\nprint('application stderr',file=sys.stderr)\nsys.exit(37)\n"
     )
+    if scenario == "payload-report-zero":
+        application = application.replace(
+            "sys.exit(37)",
+            "import logging; logging.error('private reported value'); sys.exit(0)",
+        )
     for name in ("__main__.py", "board_cli.py"):
         (package / name).write_text(application, encoding="utf-8")
     descriptor = slot / "share/copilot-extensions/agent_dispatch/readiness-isolation.json"
@@ -246,7 +258,8 @@ def test_ready_command_admits_managed_application_without_acquisition(
             assert "application runtime admission failed" in result.stderr
             assert not evidence.exists()
         else:
-            assert result.returncode == 37, result.stdout + result.stderr
+            expected_code = 0 if scenario == "payload-report-zero" else 37
+            assert result.returncode == expected_code, result.stdout + result.stderr
             assert result.stdout.strip() == "application stdout"
             assert "application stderr" in result.stderr
             actual = json.loads(evidence.read_text(encoding="utf-8"))
@@ -264,6 +277,32 @@ def test_ready_command_admits_managed_application_without_acquisition(
         }
     if "telemetry" in scenario:
         assert not (root / "logs").exists()
+    if os.name == "nt" and not refused:
+        reader = subprocess.run(
+            [str(python), "-I", str(payload / "scripts/command-errors.pyz"), "traces", "--limit", "50"],
+            env=env, capture_output=True, text=True, timeout=15, creationflags=fixture.HEADLESS,
+        )
+        assert reader.returncode == 0, reader.stderr
+        records = json.loads(reader.stdout)["records"]
+        returned = [
+            item for item in records
+            if item["source"] == "agent-dispatch-runtime" and item["code"] == "application-system-exit"
+        ]
+        if scenario == "payload-readiness":
+            assert not returned, reader.stdout
+        else:
+            assert len(returned) == 2, reader.stdout
+            assert all(item["exit_code"] == expected_code for item in returned), reader.stdout
+        assert "caller input" not in json.dumps(records)
+        if scenario == "payload-report-zero":
+            reader = subprocess.run(
+                [str(python), "-I", str(payload / "scripts/command-errors.pyz"), "recent", "--limit", "50"],
+                env=env, capture_output=True, text=True, timeout=15, creationflags=fixture.HEADLESS,
+            )
+            assert reader.returncode == 0, reader.stderr
+            reports = json.loads(reader.stdout)["records"]
+            assert sum(item["code"] == "error-log-record" for item in reports) == 2, reader.stdout
+            assert "private reported value" not in json.dumps(reports)
     record_property("dispatch_ready_admission", json.dumps({
         "shell": shell, "scenario": scenario, "samples_seconds": samples,
         "network": "disabled", "runtime_python": "3.10.20", "bootstrap_python": "3.11.18",

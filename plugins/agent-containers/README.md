@@ -31,6 +31,14 @@ policy still governs genuinely absent-runtime first use. These checks do not
 establish fleet readiness or migrate every child producer; see the
 [isolated command controls](tests/README.md).
 
+The required-context gate records native entry refusals through the packaged
+fixed-cause evidence owner. Ordinary module dispatch optionally uses the
+payload-local command-evidence archive on the same admitted interpreter;
+unavailable evidence assets preserve original forwarding. Readiness retains its
+isolated probe. Windows automatic application-entry traces and error reports use
+the existing writer; POSIX automatic reporting remains disabled. These local
+diagnostic records establish neither container readiness nor backend acceptance.
+
 The internal `__source-setup` and `__source-start` callbacks validate
 configuration strictly and repeatably without
 starting Docker, fleet members, relays or Session Hosts. Containers has no

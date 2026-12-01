@@ -22,3 +22,6 @@ application_python = _original.application_python
 test_command_gate_retains_prepared_bindings_without_ambient_fallback = (
     _original.test_command_gate_retains_prepared_bindings_without_ambient_fallback
 )
+test_materialized_command_gate_retains_prepared_bindings = (
+    _original.test_materialized_command_gate_retains_prepared_bindings
+)
