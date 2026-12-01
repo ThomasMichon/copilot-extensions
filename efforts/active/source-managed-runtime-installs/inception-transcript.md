@@ -548,3 +548,19 @@ tool installation. Preserve the service's separate lifecycle and state.
 > For services, we expect few services to directly read or write live date without having an intermediary cache. This is because we really want to avoid live services agressively polling non-optimized data or upstream services. We prefer local caching with push-notifications and delta-sync APIs. But this means that after an update, the new version needs to either grab an export from the previous version and migrate it, or re-create from scratch. Re-creation from scratch *is* accpetable as a default behavior, provided it's not super slow. Notably, rebuilding the agent-worktrees roster is quite expensive, and so we consider the `.<repo>/worktrees` content to be live state, but the DB created from that is much cheaper and can be re-created.
 >
 > When I say "plugins", I actually mean "everything installable from copilot-extensions". As we are moving away from delivering these via marketplace plugins via this work, let's refer to these as "apps"
+
+> Ideally, we install all apps in parallel
+
+> We will need to modify agent-worktrees and other relevant apps to support the "new footprint" install path, which doesn't care about its source marketplace at all. This is part of the work you'll need to track in the manifest.
+>
+> In the manifest, track for each app:
+> - Does it support a clean copy-to-version-slot deployment?
+> - Does it support clean pre-built wheels?
+> - Does it have binstubs which all use `uv run` (create a row per binstub)
+> - Does it support `--stage`?
+> - Does it boot cleanly without an existing version present or any existing runtime/live data?
+> - Does it support recovery?
+> - Does it support migration from previous versions?
+> - Does it support tracking its outstanding processes and clean shutdown?
+
+> Right. The bootstrap must not set any shims; the apps just need to be updated to support being installed and invoked by the new-footprint bootstrap.

@@ -12,6 +12,16 @@
 
 ## Goal
 
+The new-footprint bootstrap invokes each app's own install and command
+entries directly. **It sets no shims.** Update apps, starting with the
+observed Worktrees first-install failure, to run from a copied, admitted slot
+without a source marketplace, plugin host, original payload or its
+environment. Preserve the existing marketplace installation as a separate
+supported route. Track the eight requested capabilities per app and `uv run`
+per binstub in the [manifest](portfolio-manifest.md#app-capability-matrix).
+Install independent apps concurrently; record an individual failure and
+block only actual dependents, not unrelated apps later in the roster.
+
 > For this whole effort, we need to make a big manifest of every known binstub (e.g. `agent-worktrees`, `agent-bridge`, etc.) and every long-running service daemon we expect to initialize. We should list its current known status with respect to the install footprint. By-default, every tool or service is expected to "just start". If we make the transitions to storing local runtime state in the new footprint, and track it per-version with recovery and migration, then no tool or service should ever have a reason to block startup on any checks. Once we have all tools and services so they work with full-recovery-by-default, then we move to supporting migration and handoff from outgoing versions. But we need breadth-first handling of every tool or service in our plugin roser.
 
 Use the [portfolio manifest](portfolio-manifest.md) as the work queue:
