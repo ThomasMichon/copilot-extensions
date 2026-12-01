@@ -254,7 +254,10 @@ def test_only_superseded_pr_ci_is_cancelled(
 ) -> None:
     ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     concurrency = ci["concurrency"]
-    assert concurrency["group"] == "ci-${{ github.workflow }}-${{ github.ref }}"
+    assert concurrency["group"] == (
+        "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' "
+        "&& github.run_attempt > 1 && github.run_id || github.ref }}"
+    )
     condition = concurrency["cancel-in-progress"]
     assert isinstance(condition, str)
     assert _ci_condition(condition, event=event, action=action) is expected
