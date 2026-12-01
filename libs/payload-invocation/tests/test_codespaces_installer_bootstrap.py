@@ -502,9 +502,10 @@ def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
     library = registry_checkout / "libs" / "fixture'lib"
     library.mkdir(parents=True)
     (library / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
-    (Path(seed.env["HOME"]) / ".git-repos").write_text(json.dumps({
-        "repos": {"copilot-extensions": {"path": str(registry_checkout)}},
-    }), encoding="utf-8")
+    (Path(seed.env["HOME"]) / ".git-repos").write_text(
+        "repos:\n  copilot-extensions:\n    path: " + json.dumps(str(registry_checkout)) + "\n",
+        encoding="utf-8",
+    )
     registry_probe = snapshot / "scripts/registry-probe.ps1"
     registry_probe.write_text(
         _program(replace(seed, scripts=snapshot / "scripts"), shell, "fixture'lib"),
