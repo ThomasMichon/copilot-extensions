@@ -1,0 +1,9 @@
+{
+  "comment": "Dehydrate: configurable long timeout for whole-checkout git steps; reconcile settles an interrupted removal",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
