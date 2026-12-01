@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
@@ -23,9 +28,201 @@ def _reset_scratch() -> Path:
     return SCRATCH
 
 
-def _load_example(name: str) -> dict:
+def _load_example(name: str) -> dict[str, Any]:
     with (ROOT / "contract" / "examples" / f"{name}.module.yaml").open(encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        value = yaml.safe_load(f)
+        assert isinstance(value, dict)
+        return value
+
+
+def test_targeted_write_preserves_sibling_and_requires_current_source(tmp_path: Path) -> None:
+    module = _load_example("direct")
+    recipe = tmp_path / "module.json"
+    recipe.write_text(json.dumps(module), encoding="utf-8")
+    alpha = {"name": "alpha", "hostname": "alpha.example.com", "user": "agent"}
+    beta = {"name": "beta", "hostname": "beta.example.com", "user": "agent"}
+
+    def publish(name: str, rows: list[dict[str, str]], previous: Path | None = None) -> Path:
+        source = tmp_path / (name + ".json")
+        cfg: dict[str, Any] = {"transport": "direct", "machines": rows}
+        if previous is not None:
+            cfg["topology"] = "per-machine"
+        source.write_text(json.dumps(cfg), encoding="utf-8")
+        return ssh_profile.write_fragment(
+            cfg, module, tmp_path / "config.d", tmp_path / "config", source, recipe,
+            target=rows[-1]["name"], previous_registry=previous,
+        )
+
+    first = tmp_path / "first.json"
+    frag = publish("first", [alpha])
+    publish("second", [alpha, beta], first)
+    before = frag.read_bytes()
+    assert b"Host alpha" in before and b"Host beta" in before
+    with pytest.raises(ValueError, match="predecessor"):
+        publish("stale", [alpha, beta], first)
+    with pytest.raises(ValueError, match="sibling"):
+        publish("dropped", [beta], tmp_path / "second.json")
+    assert frag.read_bytes() == before
+
+
+@pytest.mark.parametrize("second_targeted", [True, False])
+def test_concurrent_transports_cannot_both_claim_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_targeted: bool,
+) -> None:
+    config_d = tmp_path / "config.d"
+    started, release, contender = threading.Event(), threading.Event(), threading.Event()
+    original = ssh_profile.openssh_syntax_error
+
+    def pause_first(path: Path, aliases: tuple[str, ...]) -> str | None:
+        if threading.current_thread().name == "first" and not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return original(path, aliases)
+
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", pause_first)
+
+    def publish(name: str, targeted: bool) -> Path:
+        threading.current_thread().name = name
+        cfg = {"transport": name, "machines": [{"name": "alpha", "hostname": "example.com"}]}
+        module = {**_load_example("direct"), "module": name}
+        source, recipe = tmp_path / (name + ".json"), tmp_path / (name + "-module.json")
+        source.write_text(json.dumps(cfg), encoding="utf-8")
+        recipe.write_text(json.dumps(module), encoding="utf-8")
+        if name == "second":
+            contender.set()
+        return ssh_profile.write_fragment(cfg, module, config_d, tmp_path / "config",
+                                          source, recipe, target="alpha" if targeted else None)
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(publish, "first", True)
+        try:
+            assert started.wait(5)
+            second = pool.submit(publish, "second", second_targeted)
+            assert contender.wait(5)
+        finally:
+            release.set()
+        assert first.result().is_file()
+        with pytest.raises(ValueError, match="another transport"):
+            second.result()
+    assert not (config_d / ssh_profile.fragment_name("second")).exists()
+
+
+def test_targeted_write_rejects_source_changed_since_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_d, config = tmp_path / "config.d", tmp_path / "config"
+    source, recipe = tmp_path / "a.json", tmp_path / "module.json"
+    module = _load_example("direct")
+    recipe.write_text(json.dumps(module), encoding="utf-8")
+    cfg = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "old.example.com"}]}
+    source.write_text(json.dumps(cfg), encoding="utf-8")
+    frag = ssh_profile.write_fragment(cfg, module, config_d, config, source, recipe)
+    original = frag.read_bytes()
+    edited = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "new.example.com"}]}
+    proposed = {"transport": "direct", "machines": [*edited["machines"], {"name": "beta"}]}
+    next_source = tmp_path / "b.json"
+    next_source.write_text(json.dumps(proposed), encoding="utf-8")
+    load = ssh_profile.load_file
+
+    def edit_then_read(path: Path) -> dict[str, Any]:
+        if path == source:
+            path.write_text(json.dumps(edited), encoding="utf-8")
+        return load(path)
+
+    monkeypatch.setattr(ssh_profile, "load_file", edit_then_read)
+    with pytest.raises(ValueError, match="predecessor changed"):
+        ssh_profile.write_fragment(proposed, module, config_d, config, next_source, recipe,
+                                   target="beta", previous_registry=source)
+    assert frag.read_bytes() == original
+
+
+def test_compatibility_emitter_guards_first_and_replacement_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    first, second, recipe = (tmp_path / name for name in ("first.json", "second.json", "module.json"))
+    recipe.write_text(json.dumps(_load_example("direct")), encoding="utf-8")
+    first.write_text('{"transport":"direct","machines":[{"name":"alpha"}]}', encoding="utf-8")
+    second.write_text('{"transport":"direct","machines":[{"name":"alpha"},{"name":"beta"}]}', encoding="utf-8")
+    config_d = tmp_path / "config.d"
+    args = ["--module", str(recipe), "--config-d", str(config_d), "--ssh-config", str(tmp_path / "config")]
+    assert ssh_profile.main([str(first), *args, "--target", "alpha", "--print"]) == 2
+    assert not config_d.exists()
+    assert ssh_profile.main([str(first), *args, "--target", "alpha"]) == 0
+    frag = config_d / ssh_profile.fragment_name("direct")
+    before = frag.read_bytes()
+    assert ssh_profile.main([str(second), *args, "--target", "beta"]) == 2
+    assert frag.read_bytes() == before
+    assert ssh_profile.main([str(second), *args, "--target", "beta", "--previous-registry", second.name]) == 2
+    assert frag.read_bytes() == before
+    assert ssh_profile.main([str(second), *args, "--target", "beta", "--previous-registry", first.name]) == 0
+    assert b"Host beta" in frag.read_bytes()
+
+
+def test_selected_emitters_report_guarded_contract_without_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_ssh.__main__ import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ssh_profile, "load_file", lambda *_: pytest.fail("contract read profile sources"))
+    monkeypatch.setattr(ssh_profile, "write_fragment", lambda *_a, **_kw: pytest.fail("contract wrote a fragment"))
+    for entry, argv in ((main, ["emit-profile", "--describe-contract"]), (ssh_profile.main, ["--describe-contract"])):
+        assert entry(argv) == 0
+        declaration = json.loads(capsys.readouterr().out)
+        assert declaration["schema"] == "agent-ssh.emit-profile" and declaration["version"] == 1
+        assert "targeted-predecessor/v1" in declaration["capabilities"]
+        assert declaration["concurrency"] == "participating-writers-only"
+        with pytest.raises(SystemExit) as rejected:
+            entry([*argv, "registry.json", "--module", "module.json"])
+        assert rejected.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
+def test_ordinary_update_checks_candidate_not_disjoint_legacy_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_d, config = tmp_path / "config.d", tmp_path / "config"
+    source, recipe = tmp_path / "registry.json", tmp_path / "module.json"
+    module = _load_example("direct")
+    recipe.write_text(json.dumps(module), encoding="utf-8")
+    cfg = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "old.example.com"}]}
+    source.write_text(json.dumps(cfg), encoding="utf-8")
+    frag = ssh_profile.write_fragment(cfg, module, config_d, config, source, recipe)
+    legacy = {"transport": "peer", "machines": [{"name": "beta"}, {"name": "gamma"}]}
+    peer = ssh_profile.write_fragment(legacy, {**module, "module": "peer"}, config_d, config)
+    peer_bytes = peer.read_bytes()
+    calls: list[tuple[str, ...]] = []
+    check = ssh_profile.openssh_syntax_error
+
+    def counted(path: Path, aliases: tuple[str, ...]) -> str | None:
+        calls.append(aliases)
+        return check(path, aliases)
+
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", counted)
+    edited = {"transport": "direct", "machines": [{"name": "alpha", "hostname": "new.example.com"}]}
+    source.write_text(json.dumps(edited), encoding="utf-8")
+    ssh_profile.write_fragment(edited, module, config_d, config, source, recipe)
+    assert calls == [("alpha",)]
+    assert b"new.example.com" in frag.read_bytes() and peer.read_bytes() == peer_bytes
+    with pytest.raises(ValueError, match="another transport"):
+        ssh_profile.write_fragment({**edited, "machines": [{"name": "beta"}]}, module, config_d, config)
+    assert calls == [("alpha",)]
+
+
+@pytest.mark.parametrize("bad", ["registry", "module"])
+def test_both_entrypoints_reject_non_mapping_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad: str,
+) -> None:
+    from agent_ssh.__main__ import main
+
+    registry, module = tmp_path / "registry.json", tmp_path / "module.json"
+    registry.write_text("[]" if bad == "registry" else '{"transport":"direct","machines":[]}', encoding="utf-8")
+    module.write_text("[]" if bad == "module" else json.dumps(_load_example("direct")), encoding="utf-8")
+    args = [str(registry), "--module", str(module), "--print"]
+    for entry, argv in ((main, ["emit-profile", *args]), (ssh_profile.main, args)):
+        assert entry(argv) == 2
+        assert "[FAIL]" in capsys.readouterr().err
 
 
 def test_cloudflare_recipe_direct_recipe_and_coexistence() -> None:
@@ -95,9 +292,11 @@ def test_chmod_windows_removes_owner_rights() -> None:
     assert user and user in acl  # only the current user is granted
 
 
-def _load_transport(name: str) -> dict:
+def _load_transport(name: str) -> dict[str, Any]:
     with (ROOT / "transports" / name / "module.yaml").open(encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        value = yaml.safe_load(f)
+        assert isinstance(value, dict)
+        return value
 
 
 def test_wsl_transport_interop_proxycommand() -> None:
@@ -164,17 +363,17 @@ def test_provider_exec_recipe_uses_no_network_endpoint_or_key() -> None:
     assert "PasswordAuthentication no" in fragment
 
 
-def written_name(module: dict) -> str:
+def written_name(module: dict[str, Any]) -> str:
     return ssh_profile.fragment_name(module["module"])
 
 
-def _load_wsl_emit_registry():
+def _load_wsl_emit_registry() -> ModuleType:
     import importlib.util
 
     path = ROOT / "transports" / "wsl" / "deploy" / "emit-registry.py"
     spec = importlib.util.spec_from_file_location("wsl_emit_registry", path)
-    mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
@@ -222,7 +421,7 @@ def test_wsl_emit_registry_from_machines_yaml() -> None:
 
 
 @pytest.mark.parametrize("selector", ["guest-custom", "guest-profile", "desktop", "os-host"])
-def test_wsl_emit_registry_independent_logical_profile(tmp_path, selector, capsys):
+def test_wsl_emit_registry_independent_logical_profile(tmp_path: Path, selector: str, capsys: pytest.CaptureFixture[str]) -> None:
     from machine_transport import find_machine_entry, resolve_ssh_target
 
     mod = _load_wsl_emit_registry()
@@ -245,6 +444,7 @@ def test_wsl_emit_registry_independent_logical_profile(tmp_path, selector, capsy
     entries = mod._load_machines(topology)
     native = find_machine_entry(entries, "native-profile")
     guest = find_machine_entry(entries, registry["machines"][0]["name"])
+    assert native is not None and guest is not None
     assert native.key == "desktop"
     assert guest.key == "guest-custom"
     assert native.physical_host == guest.physical_host == "desktop"
@@ -260,7 +460,7 @@ def test_wsl_emit_registry_independent_logical_profile(tmp_path, selector, capsy
     [{"name": "wsl", "alias": "one"}, {"name": "wsl", "alias": "two"}],
     [{"name": "windows", "alias": "same"}, {"name": "wsl", "alias": "same"}],
 ])
-def test_wsl_emit_registry_refuses_ambiguous_profiles(tmp_path, capsys, environments):
+def test_wsl_emit_registry_refuses_ambiguous_profiles(tmp_path: Path, capsys: pytest.CaptureFixture[str], environments: list[dict[str, str]]) -> None:
     mod = _load_wsl_emit_registry()
     topology = tmp_path / "machines.yaml"
     topology.write_text(yaml.safe_dump({"machines": {
@@ -273,7 +473,7 @@ def test_wsl_emit_registry_refuses_ambiguous_profiles(tmp_path, capsys, environm
     assert "ambiguous" in capsys.readouterr().err
 
 
-def test_wsl_emit_registry_does_not_guess_hostname_prefix(tmp_path, monkeypatch, capsys):
+def test_wsl_emit_registry_does_not_guess_hostname_prefix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     mod = _load_wsl_emit_registry()
     topology = tmp_path / "machines.yaml"
     topology.write_text(yaml.safe_dump({"machines": {
@@ -286,7 +486,7 @@ def test_wsl_emit_registry_does_not_guess_hostname_prefix(tmp_path, monkeypatch,
     assert "Could not resolve" in capsys.readouterr().err
 
 
-def test_wsl_emit_registry_cli_round_trip(tmp_path):
+def test_wsl_emit_registry_cli_round_trip(tmp_path: Path) -> None:
     """Fresh input exercises the actual script import/CLI contract without SSH."""
     from machine_transport import find_machine_entry, normalize_machine_entries, parse_machines_yaml
 
@@ -305,12 +505,13 @@ def test_wsl_emit_registry_cli_round_trip(tmp_path):
             "--identity-file", "~/.ssh/id_fixture",
         ],
         capture_output=True, text=True, timeout=20,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert proc.returncode == 0, proc.stderr
     registry = yaml.safe_load(proc.stdout)
     entries = normalize_machine_entries(parse_machines_yaml(topology))
-    assert find_machine_entry(entries, registry["machines"][0]["name"]).key == "desktop-wsl"
+    guest = find_machine_entry(entries, registry["machines"][0]["name"])
+    assert guest is not None and guest.key == "desktop-wsl"
     fragment = ssh_profile.render_fragment(registry, _load_transport("wsl"))
     assert "Host guest-profile" in fragment
     assert "IdentityFile ~/.ssh/id_fixture" in fragment
