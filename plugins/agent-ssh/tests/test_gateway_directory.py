@@ -117,7 +117,7 @@ def test_writer_preflight_allows_the_profile_writer_to_create_a_shared_parent(tm
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("scope", ["provider", "profile", "fragment", "root"])
+@pytest.mark.parametrize("scope", ["provider", "profile", "publication", "fragment", "root"])
 def test_writer_preflight_rejects_lock_file_directories_without_effects(tmp_path: Path, scope: str) -> None:
     from agent_ssh import gateway_profile, ssh_profile
 
@@ -128,6 +128,7 @@ def test_writer_preflight_rejects_lock_file_directories_without_effects(tmp_path
     path = {
         "provider": sources / "gateway-provider.lock",
         "profile": sources / "gateway.lock",
+        "publication": locks / "fragment-publication.lock",
         "fragment": locks / (ssh_profile.fragment_name("gateway") + ".lock"),
         "root": config["ssh_config"].parent / ssh_profile._LOCK_DIR_NAME / "root-config.lock",
     }[scope]

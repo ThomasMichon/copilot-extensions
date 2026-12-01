@@ -10,8 +10,8 @@ import stat
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +116,9 @@ class ManagedFragment:
     file_identity: FileIdentity
     metadata: FragmentMetadata | None = None
 
+    def matches_document(self, text: str) -> bool:
+        return self.document_digest == _digest(text)
+
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {
             "entry": self.path,
@@ -140,6 +143,7 @@ class FragmentRegistryReport:
     blocked_aliases: frozenset[str]
     unscoped_blocking: bool = False
     indeterminate_aliases: frozenset[str] = frozenset()
+    claims: Mapping[str, FragmentClaims] = field(default_factory=dict)
 
     @property
     def active_aliases(self) -> frozenset[str]:
@@ -772,7 +776,7 @@ class PersistentWarningTracker:
 
     def select(
         self,
-        findings,
+        findings: Iterable[Finding],
         *,
         now: float | None = None,
     ) -> WarningBatch:
@@ -987,7 +991,23 @@ def scan_fragment_registry(
         blocked_aliases=frozenset(blocked_aliases),
         unscoped_blocking=unscoped_blocking,
         indeterminate_aliases=frozenset(indeterminate_aliases),
+        claims=claims,
     )
+
+
+def publication_predecessor(path: Path, proposed: set[str], *, targeted: bool) -> ManagedFragment | None:
+    """Inspect ownership only. The writer syntax-checks the actual candidate before replace."""
+    report = scan_fragment_registry(path.parent, syntax_check=lambda _path, _aliases: None)
+    if report.snapshot.authority is ScanAuthority.INDETERMINATE:
+        raise ValueError("Managed fragment ownership could not be inspected")
+    for entry, claim in report.claims.items():
+        if Path(entry) == path:
+            continue
+        if proposed.intersection(alias.casefold() for alias in claim.aliases):
+            raise ValueError("A proposed alias belongs to another transport")
+    if targeted and (report.findings or report.unscoped_blocking):
+        raise ValueError("Targeted publication requires complete managed route ownership")
+    return report.entries.get(str(path))
 
 
 class FragmentRegistry:

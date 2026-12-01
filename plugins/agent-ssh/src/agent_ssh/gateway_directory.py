@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import stat
+from typing import cast
 
 from . import gateway_authorization, gateway_provider
 
@@ -25,7 +26,7 @@ def _writer_directories(config_d: Path, ssh_config: Path, authorization_dir: Pat
 
 def validate_writer_destinations(
     *, config_d: Path, ssh_config: Path, authorization_dir: Path | None,
-    authorization_target: dict, authorization_controller: str,
+    authorization_target: dict[str, str], authorization_controller: str,
     gateway: str, identity_file: Path,
 ) -> None:
     """Validate existing direct and derived writer kinds without creating anything."""
@@ -64,6 +65,7 @@ def validate_writer_destinations(
     for path in (
         directories["sources"] / "gateway-provider.lock",
         directories["sources"] / "gateway.lock",
+        directories["fragment-locks"] / ssh_profile.PUBLICATION_LOCK_NAME,
         directories["fragment-locks"] / (ssh_profile.fragment_name("gateway") + ".lock"),
         directories["root-locks"] / "root-config.lock",
     ):
@@ -92,11 +94,11 @@ def validate_consumer_state(
 
 
 def apply_update(
-    update, *, policy_path: Path, machine: str, environment: str,
+    update: object, *, policy_path: Path, machine: str, environment: str,
     gateway: str, controller: str, identity_file: Path, public_key_file: Path,
     authorization_dir: Path | None, config_d: Path | None = None,
     ssh_config: Path | None = None,
-) -> dict:
+) -> gateway_authorization.Document:
     """Rebuild through the existing profile and target-local authorization owners.
 
     The machine's setup/lifetime owner explicitly selects this local write scope.
@@ -110,7 +112,7 @@ def apply_update(
 
     if not isinstance(update, DirectoryUpdate):
         raise ValueError("An authenticated Fleet directory update is required")
-    policy_type, _, decode = gateway_provider._sdk()
+    policy_type, _, decode = cast(gateway_authorization.SDK, gateway_provider._sdk)()
     local = policy_type.from_dict(decode(gateway_provider._read(policy_path)))
     selected = update.to_dict()
     remote = policy_type.from_dict(selected["policy"])
@@ -118,10 +120,10 @@ def apply_update(
     if local.policy_digest != remote.policy_digest or directory["controller"] != controller:
         raise PermissionError("SSH directory differs from the selected local policy/controller")
     with public_key_file.open("rb") as stream:
-        public = stream.read(257)
-    if len(public) > 256:
+        key_bytes = stream.read(257)
+    if len(key_bytes) > 256:
         raise ValueError("Gateway local public-key file exceeds its bound")
-    public = public.decode("ascii").strip()
+    public = key_bytes.decode("ascii").strip()
     profiles = project_gateway_profiles(
         local, directory, machine=machine, environment=environment,
         gateway=gateway, identity_file=str(identity_file), local_public_key=public,

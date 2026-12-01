@@ -3,7 +3,7 @@
 - **Subject:** The first-class pull-request plugin and independently operable PR service.
 - **Scope:** leaf (child of agent-fabric)
 - **Status:** Active
-- **Last revised:** 2026-11-11
+- **Last revised:** 2026-11-30
 - **Reality docs:** [PR plugin](../../../plugins/agent-pull-requests/README.md)
 
 ## Purpose & Intent
@@ -22,6 +22,12 @@ subscription lifetimes or delivery reliability.
 ## Concepts & Components
 
 ### PR plugin and thin clients
+
+`agent-worktrees pr-watch` should delegate to `agent-pull-requests watch`;
+that client should reach the independently installed PR service. A finite
+call stays on its selected build until it returns. Durable observation,
+registration recovery and live handoff belong to the service, not to
+either client. See the [app startup and recovery model](../../installer/README.md#apps-start-and-recover-before-they-hand-off).
 
 `agent-pull-requests` is the PR-domain surface. Worktree-aware callers retain
 their source identity, publication obligations and repository policy while
