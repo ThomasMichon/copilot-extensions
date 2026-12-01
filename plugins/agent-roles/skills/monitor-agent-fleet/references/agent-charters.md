@@ -159,7 +159,8 @@ target:
   idle with no goal and no open operator exchange, report it to the operator
   with a proposed goal (or a recommendation to conclude and finalize). The
   operator decides. Only after the operator sets a goal, or tells the agent to
-  conclude, does the agent become a target the monitor drives.
+  conclude, does the agent become a target the monitor drives, classified as
+  completion or standing like any other set-to-work agent.
 
 An agent becomes a completion or standing target once it is **set to work
 with a goal**. Signals include an operator assignment with a goal or go-ahead

@@ -77,9 +77,11 @@ the operator wait as a required wait (see the light-touch rule in
 [agent charters](agent-charters.md#light-touch-for-exploratory-agents)). When
 an exploratory target is idle or dormant with no open operator exchange, the
 monitor reports it to the operator with a proposed goal, or a recommendation
-to conclude and finalize. After the operator sets a goal, the target becomes a
-completion target: its path names the acceptance and the ending as above, and
-the monitor drives it.
+to conclude and finalize. After the operator sets a goal, classify the new
+charter first. A completion charter gets a path that names the acceptance and
+the ending as above, and the monitor drives it. A standing charter (for
+example an ongoing reviewer or watcher duty) becomes `indefinite` and is
+judged by its own service measures, with no finalization pressure.
 
 ## Resuming dormant and crashed agents
 
