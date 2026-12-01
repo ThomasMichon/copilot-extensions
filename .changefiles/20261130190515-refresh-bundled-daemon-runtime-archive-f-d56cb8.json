@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh bundled daemon runtime archive for Darwin Python-cache ACL handling",
+  "changes": [
+    {
+      "plugin": "wsl-setup",
+      "type": "patch"
+    }
+  ]
+}
