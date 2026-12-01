@@ -62,6 +62,70 @@ def _digest(path: Path) -> str | None:
     return hashlib.sha256(value).hexdigest() if value is not None else None
 
 
+def prepare_project_manager_release(command: tuple[str, ...], project: str) -> None:
+    """Prepare Main before handing the suite update to a retained, incompatible reader."""
+    from update_driver import participant_environment
+
+    witness = participant_environment()
+    if not project or not witness:
+        return
+    adoption = adopted_manager()
+    if adoption is None or tuple(command) != adoption.command:
+        return
+    slot = _slot(adoption.root, _read(adoption.root / "current-version"))
+    if slot is None or (slot / "application.json").exists():
+        return
+    helper = Path("libs/versioned-runtime/standalone_build.py")
+    incumbent = _read(slot / "payload/scripts/runtime-input-provider" / helper)
+    if incumbent is None:
+        return
+    scripts = Path(__file__).resolve().parent / "_runtime_assets/scripts"
+    if not scripts.is_relative_to(Path(sys.prefix).resolve()):
+        raise RecoveryRefused("Project release preparation requires the installed Worktrees package")
+    reader = scripts / "project-manager-release"
+    trusted = _read(reader / helper)
+    if trusted is None:
+        raise RecoveryRefused("Worktrees has no packaged Manager release reader")
+    if trusted == incumbent:
+        return
+    adoption = adoption.with_source()
+    if adoption.ref != "main":
+        return
+    config = _read(adoption.root / "config.toml")
+    if config and tomllib.loads(config.decode("utf-8")).get("runtime_source", {}).get("channel", "marketplace") != "marketplace":
+        return
+    runtime = _runtime_api()
+    entry = scripts / "project_manager_update.py"
+    _ordinary(entry)
+    inputs = adoption.root / ".installer-inputs"
+    inputs.mkdir(exist_ok=True)
+    _ordinary(inputs, directory=True)
+    with runtime.retention_lease(adoption.root, slot.name), tempfile.TemporaryDirectory(dir=inputs) as held:
+        adoption.verify()
+        evidence = Path(held) / "adoption.json"
+        _write_adoption_evidence(adoption, evidence)
+        python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        _ordinary(python)
+        result = _run(
+            [str(python), "-I", "-B", str(entry), str(adoption.root), str(evidence)],
+            cwd=Path.cwd(), env={
+                **os.environ, **witness, "WORKTREE_MANAGER_ROOT": str(adoption.root),
+                "WORKTREE_MANAGER_ENGINE_ARGV": json.dumps(manager_launch_cli._agent_worktrees_launch_command(None)),
+            }, timeout=1800, durable_effects=True,
+        )
+        if result.returncode:
+            detail = update_events.bounded((result.stdout or "") + (result.stderr or ""), 1600, tail=True)
+            raise RecoveryRefused(f"Manager release preparation failed (exit {result.returncode}): {detail}")
+
+
+def _write_adoption_evidence(adoption: Adoption, evidence: Path) -> None:
+    evidence.write_text(json.dumps({
+        "schema": "copilot-extensions.manager-adoption", "version": 1,
+        "root": str(adoption.root), "evidence": [[str(path), digest] for path, digest in adoption.evidence],
+        "registry": str(adoption.registry), "registrations": list(adoption.registrations),
+    }), encoding="utf-8")
+
+
 def _slot(root: Path, selection: bytes | None) -> Path | None:
     if selection is None:
         return None
@@ -498,11 +562,7 @@ def _repair(adoption: Adoption, env: dict[str, str]) -> dict[str, str]:
             raise RecoveryRefused("Selected Manager source has an incompatible recovery protocol")
         adoption.verify()
         evidence = snapshot / "adoption.json"
-        evidence.write_text(json.dumps({
-            "schema": "copilot-extensions.manager-adoption", "version": 1,
-            "root": str(adoption.root), "evidence": [[str(path), digest] for path, digest in adoption.evidence],
-            "registry": str(adoption.registry), "registrations": list(adoption.registrations),
-        }), encoding="utf-8")
+        _write_adoption_evidence(adoption, evidence)
         result = _run([
             str(python), "-I", "-S", "-B", "-X", "utf8", str(entry),
             "--root", str(adoption.root), "--payload", str(payload),

@@ -16,16 +16,16 @@ import uuid
 
 import agent_procutil
 
-from .engine_environment import _engine_environment
-from . import engine_client
-from .runtime_source import acquire
-from .runtime_source_config import RuntimeSource
-from .self_install_runtime import load_runtime_installer
-from .runtime_identity import runtime_scripts, running_payload_dir
+from worktree_manager.engine_environment import _engine_environment
+from worktree_manager import engine_client
+from worktree_manager.runtime_source import acquire
+from worktree_manager.runtime_source_config import RuntimeSource
+from worktree_manager.self_install_runtime import load_runtime_installer
+from worktree_manager.runtime_identity import runtime_scripts, running_payload_dir
 
 
 def _scoped_client(client: list[str], repository: str) -> list[str] | None:
-    from .repository_authentication import _runtime_command
+    from worktree_manager.repository_authentication import _runtime_command
 
     selected = engine_client.installed_engine_command()
     if (
@@ -117,7 +117,7 @@ def _preparation_python(
 @contextmanager
 def prepared(
     repo: str, root: Path, *, environment: dict[str, str] | None = None,
-    uv: Path | None = None,
+    uv: Path | None = None, _installed_provider: Path | None = None,
 ) -> Iterator[tuple[Path, dict[str, Any]] | None]:
     """Keep the prepared source and admitted wheels held through native update."""
     repository = _repository(repo)
@@ -134,7 +134,7 @@ def prepared(
     deadline = time.monotonic() + 600
     scripts = runtime_scripts(Path(__file__).resolve().parent, running_payload_dir)
     installer = load_runtime_installer(scripts)
-    provider = _provider(scripts)
+    provider = _installed_provider if _installed_provider is not None else _provider(scripts)
     selected_uv = installer.engine._select_uv_executable(str(uv) if uv is not None else shutil.which("uv") or "")
     base = root / "manager-source"
     output = base / "runtime-sources" / "released" / uuid.uuid4().hex
