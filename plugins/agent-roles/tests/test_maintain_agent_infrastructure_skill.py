@@ -93,6 +93,36 @@ def test_repair_default_keeps_diagnosis_active_without_assigning_source() -> Non
     assert "copilot-extensions Maintainer" not in charter
 
 
+def test_regular_full_update_is_a_core_responsibility() -> None:
+    skill = " ".join(_read("SKILL.md").split())
+    frontmatter = skill.split("---", 2)[1]
+    assert "current on a regular cadence" in frontmatter
+    for term in (
+        "Core responsibility: keep the harness current",
+        "plugin, app, tool and service dependencies",
+        "(`<repo> update`",
+        "piecemeal per-component updates",
+        "not a grant itself",
+    ):
+        assert term in skill
+    charter = " ".join(_read("assets/CHARTER.md").split())
+    assert "Regular dependency-update cadence (core duty)" in charter
+    setup_dir = PLUGIN.parent / "agent-worktrees" / "skills" / "copilot-extensions-setup"
+    setup = " ".join((setup_dir / "SKILL.md").read_text(encoding="utf-8").split())
+    assert "## Keep the harness current" in setup
+    assert "prefer it to per-component updates" in setup
+    keep_current = " ".join(
+        (setup_dir / "references" / "keep-current.md").read_text(encoding="utf-8").split()
+    )
+    for term in (
+        "`<repo> update`",
+        "Prefer it to per-component updates",
+        "re-run the full update",
+        "agent-roles:maintain-agent-infrastructure",
+    ):
+        assert term in keep_current
+
+
 def test_unreachable_and_recovery_checks_preserve_original_owners() -> None:
     text = _read("SKILL.md") + _read("references/rollout-and-recovery.md")
     for term in (

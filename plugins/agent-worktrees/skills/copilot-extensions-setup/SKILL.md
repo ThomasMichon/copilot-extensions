@@ -534,3 +534,9 @@ Two WSL-specific facts:
   plugin's `wsl-setup:setting-up-wsl` skill (§ "Copilot CLI in WSL") for the details, and
   its `wsl-setup:setting-up-wsl` / `wsl-setup:troubleshooting-wsl-networking` skills for the distro,
   networking, and keepalive setup that this bootstrap assumes is already done.
+
+## Keep the harness current
+
+Keep each machine current with the full repository update, `<repo> update`,
+and prefer it to per-component updates; repair failures through each
+component's owner. See [references/keep-current.md](references/keep-current.md).

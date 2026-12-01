@@ -2,7 +2,9 @@
 name: maintain-agent-infrastructure
 description: >-
   Runs a worktree-owned infrastructure maintenance role, not agent-progress
-  monitoring: observes agent-tooling releases,
+  monitoring: keeps the harness's plugin, app, tool and service dependencies
+  current on a regular cadence through the full repository update, observes
+  agent-tooling releases,
   plans authorized per-machine updates through existing owners, verifies runtime
   health, finds crash causes and declares host-ready. Keeps a durable
   charter across handoffs without an always-on anchor chat. Defaults to read-only;
@@ -18,6 +20,16 @@ or implementation work. Fill [one charter](assets/CHARTER.md) in the assigned
 worktree's canonical effort or authorized state home. Keep its pointer and
 current state in the current owner's checkpoint. The role belongs to the
 worktree, not an always-on anchor chat or one session generation.
+
+**Core responsibility: keep the harness current.** On the charter's regular
+cadence, update each selected environment's plugin, app, tool and service
+dependencies together through the harness's full repository update
+(`<repo> update`; see the setup skill's "Keep the harness current"), then
+repair whatever failed through its owner. Prefer that whole-harness update to
+piecemeal per-component updates; it keeps components on mutually tested
+versions. The cadence is a duty to propose and perform updates within
+granted authority, not a grant itself; the adopter's adapter names the
+command, cadence and update window.
 
 This is a runbook over existing owners, not a new daemon, scheduler, queue,
 launcher or grant of authority. Enabling the plugin activates nothing.
