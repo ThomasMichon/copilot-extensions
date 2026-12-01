@@ -90,7 +90,10 @@ def test_passive_degradation_never_makes_invalid_owner_rows_compatible(
 def test_native_workspace_assignment_supplies_scope_without_guessing_an_execution_host(
     monkeypatch: pytest.MonkeyPatch, conflict: str,
 ) -> None:
-    helper = load(monkeypatch, "_native_workspace_inventory", BRIDGE + "bridge_inventory.py")
+    root = "_native_workspace_inventory"
+    package(monkeypatch, root)
+    load(monkeypatch, root + ".bridge_native_activity", BRIDGE + "bridge_native_activity.py")
+    helper = load(monkeypatch, root + ".bridge_inventory", BRIDGE + "bridge_inventory.py")
     workspace = {
         "kind": "worktree", "handle": "workspace", "project": "example",
         "worktree": {
@@ -117,7 +120,7 @@ def represented_scope(monkeypatch: pytest.MonkeyPatch) -> tuple[ModuleType, Any,
     root = "_represented_owner_scope"
     package(monkeypatch, root)
     package(monkeypatch, root + ".routes")
-    for name in ("bridge_inventory", "bridge_observations", "live_peer_address"):
+    for name in ("bridge_native_activity", "bridge_inventory", "bridge_observations", "live_peer_address"):
         load(monkeypatch, root + "." + name, BRIDGE + name + ".py")
     load(monkeypatch, root + ".routes.worktree_refresh", BRIDGE + "routes/worktree_refresh.py")
     helper = load(monkeypatch, root + ".represented_scope", BRIDGE + "represented_scope.py")

@@ -86,10 +86,16 @@ class InventoryClientMixin:
         self: InventoryClient, *, project: str | None = None, machine: str | None = None,
         namespace: str | None = None, status: str | None = None, live: bool = False,
         all_projects: bool = False, hosts: list[str] | None = None, local_only: bool = False,
+        active: bool = False,
+        fleet: bool = False, excluded_hosts: list[str] | None = None,
     ) -> dict[str, Any]:
+        if fleet and project is None:
+            all_projects = True
         return InventoryClientMixin._list_bridges(
             self, project=project, machine=machine, namespace=namespace, status=status,
             live=live, all_projects=all_projects, hosts=hosts, local_only=local_only,
+            active=active,
+            fleet=fleet, excluded_hosts=excluded_hosts,
         )
 
     def _list_bridges(
@@ -98,6 +104,8 @@ class InventoryClientMixin:
         all_projects: bool = False, hosts: list[str] | None = None, local_only: bool = False,
         identity_version: int = 1,
         include_retained_managed: bool = False,
+        active: bool = False,
+        fleet: bool = False, excluded_hosts: list[str] | None = None,
     ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
         from .client import BridgeClientError
@@ -106,18 +114,28 @@ class InventoryClientMixin:
 
         if not project and not all_projects:
             raise ValueError("select a project or explicitly select all projects")
+        if fleet and (hosts or local_only) or excluded_hosts and not fleet:
+            raise ValueError("fleet cannot select explicit hosts or local_only; exclusions require fleet")
         params = {
             key: value for key, value in {
                 "project": project, "machine": machine, "namespace": namespace, "status": status,
                 "live": "true" if live else None,
+                "active": "true" if active else None,
+                "fleet": "true" if fleet else None,
+                "excluded_hosts": ",".join(excluded_hosts) if excluded_hosts else None,
                 "hosts": ",".join(hosts) if hosts else None,
                 "local_only": "true" if local_only else None,
                 "include_retained_managed": "true" if include_retained_managed else None,
             }.items() if value is not None
         }
+        capabilities = {"bridge_inventory": max(identity_version, 3 if include_retained_managed else 1)}
+        if active:
+            capabilities["bridge_activity"] = 1
+        if fleet:
+            capabilities["bridge_fleet"] = 1
         send = protocol_floored_request(
             self, PLUGIN_READINESS_PROTOCOL_VERSION,
-            capabilities={"bridge_inventory": max(identity_version, 3 if include_retained_managed else 1)},
+            capabilities=capabilities,
         )
         attempted = False
 
@@ -128,12 +146,21 @@ class InventoryClientMixin:
         try:
             report = validate_report(send(
                 "GET", "/api/v1/bridges", params=params or None,
-                request_timeout=(15.0 * ((len(hosts) + 3) // 4) + 10.0) if hosts else None,
+                request_timeout=70.0 if fleet else (
+                    (15.0 * ((len(hosts) + 3) // 4) + 10.0) if hosts else None
+                ),
                 _on_request=mark_attempt,
             ))
             version = report.get("identity_version")
             if include_retained_managed and (type(version) is not int or version < 3):
                 raise ValueError("retained managed inventory is unconfirmed")
+            if active and (
+                type(report.get("activity_version")) is not int
+                or report["activity_version"] != 1
+                or type(report.get("activity_complete")) is not bool
+                or any(row.get("active") is not True for row in report["bridges"])
+            ):
+                raise ValueError("native process activity is unconfirmed")
             return report
         except BridgeClientError as error:
             setattr(error, "_bridge_inventory_attempted", attempted)

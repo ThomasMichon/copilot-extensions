@@ -281,6 +281,13 @@ identity and custody; never replace a session to apply a changed preference.
 
 Use `list --json` for project-scoped conversation discovery and `show ID --json`
 to inspect one exact workspace/native/managed identity from that projection.
+Use `list --active --fleet --json` for active conversations across the declared
+fleet. It requires the serving daemon's `bridge_activity: 1` and `bridge_fleet: 1`
+capabilities. An explicit `--project` retains project scope; otherwise `--fleet`
+spans projects. Keep required exclusions with `--exclude-host NAME`: excluded,
+unreachable and unsupported venue sources remain explicit, never zero.
+`active: null` is unknown, and an extension PID alone is not activity proof.
+The new flags refuse unsupported peers rather than using legacy liveness.
 Both preserve source failures and never ensure the daemon, hydrate metadata or
 start/resume a conversation. Use `--all-projects` deliberately for cross-project
 lookup, and repeat `--host HOST` for selected remote Bridge hosts. Multiple
@@ -423,22 +430,21 @@ configuration, see `plugins/agent-bridge/docs/machine-config.md`.
 ### Checking What's Running
 
 Use `list` for the caller's project bridges, including dormant worktree
-conversations, or `list --all-projects` only when a fleet-wide project view is
-intended. Select each remote Bridge with repeatable `--host`.
-`live-sessions list --all-sources --host HOST --json` includes managed and
-standalone conversations as well as native registrations. The legacy
-`--json live-sessions list` remains registration-only. Check `complete` and
-per-host source evidence; a listed conversation may have unavailable control.
+conversations, or `list --active --fleet --json` for active fleet discovery.
+Select particular remote Bridges with repeatable `--host` instead of `--fleet`.
+`live-sessions` listing is deprecated. Its registered-only JSON and control
+operations remain compatible during the supported transition; the old
+`--all-sources` adapter still uses the common projection. Do not count
+registered rows or surviving extension processes as active Copilot sessions.
+Check `complete`, `activity_complete` and per-host source evidence; a listed
+conversation may have unavailable control or unknown activity.
 These new reads never ensure a service. See
 [conversation inventory](../../docs/target-inventory.md#conversation-inventory)
 for the versioned envelope and supported rollback.
 
 ```bash
-# See all active sessions (CONTEXT column shows usage %)
-<agent-bridge catalog argv[0]> sessions
-
-# Get JSON for programmatic use
-<agent-bridge catalog argv[0]> --json sessions
+# See active conversations across declared sources
+<agent-bridge catalog argv[0]> list --active --fleet --json
 ```
 
 ### Reading liveness -- `stalled` is usually deep thinking, NOT a wedge

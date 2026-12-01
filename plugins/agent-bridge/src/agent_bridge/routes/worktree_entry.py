@@ -69,6 +69,7 @@ class WorktreeEntry:
     session_bound_live: bool | None = None
     session_lock_live: bool | None = None
     head_yielded: bool | None = None
+    live_session_ids: list[str] | None = None
 
     def interactive_cli_state(self) -> str:
         """Classify interactive-CLI ownership from mux liveness.
@@ -120,6 +121,7 @@ class WorktreeEntry:
             "last_session_id": self.last_session_id,
             "session_bound_live": self.session_bound_live,
             "session_lock_live": self.session_lock_live,
+            "live_session_ids": self.live_session_ids,
             "head_yielded": self.head_yielded,
         }
 
@@ -150,6 +152,12 @@ def parse_worktree_list(raw: str, agent_name: str) -> list[WorktreeEntry]:
         worktree_id = row.get("id") or row.get("name", "")
         if not isinstance(worktree_id, str) or not worktree_id:
             continue
+        native_ids = row.get("live_session_ids")
+        if native_ids is not None and (
+            not isinstance(native_ids, list)
+            or not all(isinstance(value, str) and value for value in native_ids)
+        ):
+            raise DiscoveryReadError("source-native-identities-malformed")
         entries.append(
             WorktreeEntry(
                 id=worktree_id,
@@ -183,6 +191,7 @@ def parse_worktree_list(raw: str, agent_name: str) -> list[WorktreeEntry]:
                 last_session_id=row.get("last_session_id"),
                 session_bound_live=_boolean_hint(row.get("session_bound_live")),
                 session_lock_live=_boolean_hint(row.get("session_lock_live")),
+                live_session_ids=native_ids,
                 head_yielded=_boolean_hint(row.get("head_yielded")),
             )
         )
