@@ -857,7 +857,10 @@ def legacy_install_dir() -> Path:
 
 
 def install_dir() -> Path:
-    """Selected lexical absolute legacy/cell root, preserving filesystem aliases."""
+    """Control/monitor namespace; suite registries are separate in an app footprint."""
+    from .app_footprint import current
+    if (app := current()) is not None:
+        return app.root
     return Path(os.path.abspath(registry_paths.registry_root(legacy_install_dir())))
 
 
@@ -1661,14 +1664,13 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
                 )
             if cp_sources:
                 anchors.extend(
-                    related.config_contribution_anchor(
+                    (related.config_contribution_anchor(
                         source.anchor, source.origin,
                         state_repo=getattr(source, "state_repo", ""),
-                        **({
-                            "directory_form": getattr(source, "directory_form", False),
-                            "source_tier": getattr(source, "tier", None),
-                        } if getattr(source, "directory_form", False) else {}),
-                    )
+                        directory_form=True, source_tier=getattr(source, "tier", None),
+                    ) if getattr(source, "directory_form", False) else related.config_contribution_anchor(
+                        source.anchor, source.origin, state_repo=getattr(source, "state_repo", ""),
+                    ))
                     for source in cp_sources
                     if source.anchor
                 )

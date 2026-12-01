@@ -31,6 +31,7 @@ from . import config as cfg
 from . import launch_wrapper_assets as lwa
 from . import project_state, registry_paths
 from . import output, pr_authority
+from .app_footprint import source_application_root as _application_root
 from .installer_binstub_io import _write_binstub_if_changed
 from agent_procutil import no_window_kwargs
 
@@ -64,7 +65,10 @@ def bin_dir() -> Path:
     """~/.agent-worktrees/bin"""
     return install_dir() / "bin"
 def local_bin() -> Path:
-    """~/.local/bin"""
+    """Project command directory for the executing installation."""
+    from . import app_footprint
+    if (app := app_footprint.current()) is not None:
+        return app.commands
     return cfg._home() / ".local" / "bin"
 
 
@@ -504,17 +508,6 @@ def is_reserved_project_command(project: str) -> bool:
     return key in _RESERVED_BINSTUB_NAMES
 
 
-def _application_root() -> Path | None:
-    environment = Path(sys.prefix).resolve()
-    slot = environment.parent
-    if (
-        environment.name == ".venv" and slot.parent.name == "versions"
-        and (slot / "application.json").is_file()
-    ):
-        return slot.parent.parent
-    return None
-
-
 def _payload_root(repo_dir: str | Path | None = None) -> Path:
     application = _application_root()
     if application is not None:
@@ -617,6 +610,9 @@ def _command_arbitration_dir() -> Path:
 
     Follow the same home as local_bin(), including AGENT_HOME isolation.
     """
+    from . import app_footprint
+    if (app := app_footprint.current()) is not None:
+        return app.state / "binstub-receipts"
     return (
         cfg.legacy_install_dir() / "binstub-receipts"
     )  # marketplace-isolation: allow globally arbitrated project command

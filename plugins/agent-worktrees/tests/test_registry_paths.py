@@ -9,11 +9,14 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import yaml
+from plugin_activation import ActivationReport
 
 from agent_worktrees import (
     __main__ as m,
@@ -22,17 +25,32 @@ from agent_worktrees import (
     config_migrations,
     doctor,
     installer,
+    output,
     project_state,
     registry_paths,
     repos,
 )
 from agent_worktrees.picker_support import pivots
+from agent_worktrees.project_adoption import prepare_namespaced_project_state
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 CONTEXT_HELPER = (
     PLUGIN_ROOT / "scripts" / "installation-context" / "installation_context.py"
 )
 REGISTRY_HELPER = PLUGIN_ROOT / "scripts" / "registry_root.py"
+
+def _context() -> dict[str, Any]:
+    result = registry_paths.installation_context()
+    assert result is not None
+    return result
+
+
+def _load_script(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _payload(tmp_path: Path, label: str, plugin: str = "agent-worktrees") -> Path:
@@ -56,7 +74,7 @@ def _stamp(
     marketplace: str,
     repository: str,
     plugin: str = "agent-worktrees",
-    source: dict | None = None,
+    source: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     # Scrub ambient installation-context env this test process may have
     # inherited from a live Copilot CLI session it is itself running inside
@@ -100,7 +118,7 @@ def _stamp(
     return Path(result["installReceipt"]), Path(result["pluginRoot"])
 
 
-def _select(monkeypatch, context: Path, payload: Path) -> None:
+def _select(monkeypatch: pytest.MonkeyPatch, context: Path, payload: Path) -> None:
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(context))
     monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", str(payload))
     monkeypatch.delenv("COPILOT_PLUGIN_ROOT", raising=False)
@@ -114,7 +132,7 @@ def _register_repo(name: str, remote: str) -> None:
     repos.write_registry(registry)
 
 
-def test_registry_paths_standalone_import_needs_no_package_or_site_dependencies(tmp_path):
+def test_registry_paths_standalone_import_needs_no_package_or_site_dependencies(tmp_path: Path) -> None:
     home = tmp_path / "synthetic-home"
     program = """
 import importlib.util
@@ -134,14 +152,14 @@ print(module._legacy_root())
          str(PLUGIN_ROOT / "src" / "agent_worktrees" / "registry_paths.py")],
         cwd=tmp_path, env={**os.environ, "AGENT_HOME": str(home)},
         capture_output=True, text=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == str(home / ".agent-worktrees") + "\n"
     assert completed.stderr == ""
 
 
-def test_legacy_paths_remain_exact_and_ignore_runtime_root(monkeypatch, tmp_path):
+def test_legacy_paths_remain_exact_and_ignore_runtime_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.delenv("AGENT_HOME", raising=False)
     monkeypatch.setenv("AGENT_RT_ROOT", str(tmp_path / "spoofed-runtime"))
@@ -158,7 +176,7 @@ def test_legacy_paths_remain_exact_and_ignore_runtime_root(monkeypatch, tmp_path
     {"service": "agent-worktrees", "source": {"path": "."}},
     {"service": "agent-worktrees", "source": []},
 ])
-def test_relocated_payload_discovery_refuses_invalid_deployment(monkeypatch, tmp_path, manifest):
+def test_relocated_payload_discovery_refuses_invalid_deployment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, manifest: dict[str, Any]) -> None:
     runtime = tmp_path / ".agent-worktrees"
     runtime.mkdir()
     (runtime / "deploy-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -173,7 +191,7 @@ def test_relocated_payload_discovery_refuses_invalid_deployment(monkeypatch, tmp
         registry_paths._payload_root()
 
 
-def test_explicit_context_does_not_consult_legacy_payload_deployment(monkeypatch, tmp_path):
+def test_explicit_context_does_not_consult_legacy_payload_deployment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     runtime = tmp_path / ".agent-worktrees"
     runtime.mkdir()
     (runtime / "deploy-manifest.json").write_text("invalid", encoding="utf-8")
@@ -188,7 +206,7 @@ def test_explicit_context_does_not_consult_legacy_payload_deployment(monkeypatch
     assert registry_paths._payload_root() == tmp_path / "Lib"
 
 
-def test_explicit_context_selects_all_three_registry_files(monkeypatch, tmp_path):
+def test_explicit_context_selects_all_three_registry_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     isolated_home = tmp_path / "sandbox"
     monkeypatch.setenv("AGENT_HOME", str(isolated_home))
     payload = _payload(tmp_path, "payload")
@@ -212,7 +230,7 @@ def test_explicit_context_selects_all_three_registry_files(monkeypatch, tmp_path
         config.legacy_install_dir()
     )
     owner = installer._binstub_owner()
-    resolved_context = registry_paths.installation_context()
+    resolved_context = _context()
     assert owner["marketplace_id"] == resolved_context["marketplaceId"]
     assert owner["install_receipt"] == resolved_context["installReceipt"]
     _register_repo("example", "https://github.com/example/repo.git")
@@ -223,7 +241,7 @@ def test_explicit_context_selects_all_three_registry_files(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_installed_registry_validation_never_executes_live_payload_code(monkeypatch, tmp_path, nested):
+def test_installed_registry_validation_never_executes_live_payload_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, nested: bool) -> None:
     payload = _payload(tmp_path, "payload")
     context, plugin_root = _stamp(
         tmp_path / "durable", payload,
@@ -233,7 +251,7 @@ def test_installed_registry_validation_never_executes_live_payload_code(monkeypa
     prefix = tmp_path / "installed"
     bootstrap = prefix / ".runtime-bootstrap"
     shutil.copytree(payload / "scripts", bootstrap)
-    monkeypatch.setattr(registry_paths.sys, "prefix", str(prefix / ".venv" if nested else prefix))
+    monkeypatch.setattr(sys, "prefix", str(prefix / ".venv" if nested else prefix))
     (payload / "scripts" / "registry_root.py").write_text(
         'raise AssertionError("executed mutable registry helper")\n', encoding="utf-8",
     )
@@ -241,10 +259,10 @@ def test_installed_registry_validation_never_executes_live_payload_code(monkeypa
         'raise AssertionError("executed mutable context validator")\n', encoding="utf-8",
     )
     assert config.install_dir() == plugin_root
-    assert registry_paths.installation_context()["pluginRoot"] == str(plugin_root)
+    assert _context()["pluginRoot"] == str(plugin_root)
 
 
-def test_wheel_registry_helper_does_not_fall_back_to_mutable_payload(monkeypatch, tmp_path):
+def test_wheel_registry_helper_does_not_fall_back_to_mutable_payload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     package = tmp_path / "installed-package"
     scripts = package / "_runtime_assets" / "scripts"
     scripts.mkdir(parents=True)
@@ -254,12 +272,12 @@ def test_wheel_registry_helper_does_not_fall_back_to_mutable_payload(monkeypatch
         'raise AssertionError("mutable payload executed")\n', encoding="utf-8",
     )
     monkeypatch.setattr(registry_paths, "__file__", str(package / "registry_paths.py"))
-    monkeypatch.setattr(registry_paths.sys, "prefix", str(tmp_path / "environment"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "environment"))
     monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", str(payload))
     assert registry_paths._helper().OWNER == "wheel"
 
 
-def test_wheel_resident_hook_client_uses_packaged_policy(monkeypatch, tmp_path):
+def test_wheel_resident_hook_client_uses_packaged_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     package = tmp_path / "installed-package"
     scripts = package / "_runtime_assets" / "scripts"
     scripts.mkdir(parents=True)
@@ -271,32 +289,33 @@ def test_wheel_resident_hook_client_uses_packaged_policy(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(m, "__file__", str(package / "__main__.py"))
     monkeypatch.setattr(config, "install_dir", lambda: data)
-    assert m._load_hook_client_module().OWNER == "wheel"
+    client = m._load_hook_client_module()
+    assert client is not None and client.OWNER == "wheel"
 
 
-def test_incomplete_installed_registry_bootstrap_cannot_fall_back_to_payload(monkeypatch, tmp_path):
+def test_incomplete_installed_registry_bootstrap_cannot_fall_back_to_payload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     payload = _payload(tmp_path, "payload")
     prefix = tmp_path / "installed"
     (prefix / ".runtime-bootstrap").mkdir(parents=True)
-    monkeypatch.setattr(registry_paths.sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", str(payload))
     with pytest.raises(ValueError, match="helper is unavailable"):
         registry_paths._helper()
 
 
-def test_registry_validator_reuses_code_but_revalidates_context(monkeypatch, tmp_path):
+def test_registry_validator_reuses_code_but_revalidates_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     payload = _payload(tmp_path, "payload")
     context, plugin_root = _stamp(
         tmp_path / "durable", payload,
         marketplace="cached", repository="Example-Org/Cached-Validator",
     )
     _select(monkeypatch, context, payload)
-    monkeypatch.setattr(registry_paths.sys, "prefix", str(tmp_path / "uninstalled"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "uninstalled"))
 
     assert config.install_dir() == plugin_root
     first = sys.modules["_agent_worktrees_registry_installation_context"]
     original_code = dict(first._registry_compiled_sources)
-    assert registry_paths.installation_context()["pluginRoot"] == str(plugin_root)
+    assert _context()["pluginRoot"] == str(plugin_root)
     second = sys.modules["_agent_worktrees_registry_installation_context"]
     assert second is not first
     assert original_code
@@ -312,15 +331,15 @@ def test_registry_validator_reuses_code_but_revalidates_context(monkeypatch, tmp
     "installation_context.py", "_installation_context_base.py",
 ])
 def test_registry_validator_reloads_changed_code_with_same_stat(
-    monkeypatch, tmp_path, changed_file,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, changed_file: str,
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, plugin_root = _stamp(
         tmp_path / "durable", payload,
         marketplace="changed", repository="Example-Org/Changed-Validator",
     )
     _select(monkeypatch, context, payload)
-    monkeypatch.setattr(registry_paths.sys, "prefix", str(tmp_path / "uninstalled"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "uninstalled"))
     source = payload / "scripts" / "installation-context" / changed_file
     source.write_text(source.read_text(encoding="utf-8") + "\nCACHE_PROBE = 'before'\n",
                       encoding="utf-8")
@@ -340,21 +359,21 @@ def test_registry_validator_reloads_changed_code_with_same_stat(
     assert second.CACHE_PROBE == "after!"
 
 
-def test_registry_validator_does_not_retain_interleaved_fragment_code(monkeypatch, tmp_path):
+def test_registry_validator_does_not_retain_interleaved_fragment_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     payload = _payload(tmp_path, "payload")
     context, plugin_root = _stamp(
         tmp_path / "durable", payload,
         marketplace="interleaved", repository="Example-Org/Interleaved-Validator",
     )
     _select(monkeypatch, context, payload)
-    monkeypatch.setattr(registry_paths.sys, "prefix", str(tmp_path / "uninstalled"))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "uninstalled"))
     fragment = payload / "scripts" / "installation-context" / "_installation_context_base.py"
     original = fragment.read_text(encoding="utf-8") + "\nCACHE_PROBE = 'original'\n"
     fragment.write_text(original, encoding="utf-8")
     read_text = Path.read_text
 
-    def interleaved_read(path, *args, **kwargs):
-        if path == fragment:
+    def interleaved_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path.name == fragment.name and path.samefile(fragment):
             path.write_text(original.replace("'original'", "'interleaved'"), encoding="utf-8")
             try:
                 return read_text(path, *args, **kwargs)
@@ -374,7 +393,7 @@ def test_registry_validator_does_not_retain_interleaved_fragment_code(monkeypatc
     assert second.CACHE_PROBE == "original"
 
 
-def test_binstub_arbitration_is_shared_across_validated_cells(monkeypatch, tmp_path):
+def test_binstub_arbitration_is_shared_across_validated_cells(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     isolated_home = tmp_path / "sandbox"
     monkeypatch.setenv("AGENT_HOME", str(isolated_home))
     ledger = isolated_home / ".agent-worktrees" / "binstub-receipts"
@@ -403,7 +422,7 @@ def test_binstub_arbitration_is_shared_across_validated_cells(monkeypatch, tmp_p
     assert not (Path.home() / ".agent-worktrees" / "binstub-receipts").exists()
 
 
-def test_two_cells_do_not_share_registry_writes(monkeypatch, tmp_path):
+def test_two_cells_do_not_share_registry_writes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     first_payload = _payload(tmp_path, "first-payload")
     second_payload = _payload(tmp_path, "second-payload")
     first_context, first_root = _stamp(
@@ -444,7 +463,7 @@ def test_two_cells_do_not_share_registry_writes(monkeypatch, tmp_path):
     assert "second:" not in first_repos
 
 
-def test_invalid_context_refuses_legacy_fallback(monkeypatch, tmp_path):
+def test_invalid_context_refuses_legacy_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     isolated_home = tmp_path / "sandbox"
     monkeypatch.setenv("AGENT_HOME", str(isolated_home))
     payload = _payload(tmp_path, "payload")
@@ -465,8 +484,8 @@ def test_invalid_context_refuses_legacy_fallback(monkeypatch, tmp_path):
 
 
 def test_missing_registry_helper_has_bounded_validation_error(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -481,7 +500,7 @@ def test_missing_registry_helper_has_bounded_validation_error(
         config.global_config_path()
 
 
-def test_context_rejects_foreign_plugin_and_payload(monkeypatch, tmp_path):
+def test_context_rejects_foreign_plugin_and_payload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     aw_payload = _payload(tmp_path, "aw-payload")
     other_payload = _payload(tmp_path, "other-payload", plugin="agent-bridge")
     foreign_context, _ = _stamp(
@@ -507,7 +526,7 @@ def test_context_rejects_foreign_plugin_and_payload(monkeypatch, tmp_path):
         config.global_config_path()
 
 
-def test_eager_migration_only_mutates_selected_registry_root(monkeypatch, tmp_path):
+def test_eager_migration_only_mutates_selected_registry_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     payload = _payload(tmp_path, "payload")
     context, plugin_root = _stamp(
         tmp_path / "durable",
@@ -534,8 +553,8 @@ def test_eager_migration_only_mutates_selected_registry_root(monkeypatch, tmp_pa
 
 
 def test_namespaced_pivot_activation_stands_down_without_legacy_scan(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -550,14 +569,14 @@ def test_namespaced_pivot_activation_stands_down_without_legacy_scan(
         lambda: pytest.fail("legacy plugin activation must not run"),
     )
 
-    report = pivots._resolve_activation()
+    report = cast(Callable[[], ActivationReport], pivots._resolve_activation)()
 
     assert not report.active
 
 
 def test_namespaced_project_state_uses_stable_repository_identity(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, plugin_root = _stamp(
         tmp_path / "durable",
@@ -589,8 +608,8 @@ def test_namespaced_project_state_uses_stable_repository_identity(
 
 
 def test_ownership_scan_survives_a_duplicate_remote_entry(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Installation-cell regression (copilot-extensions PR #7102): a
     conflicting (duplicate-key) ``remote`` entry anywhere in repos.yaml must
     not silently select a wrong remote for either registered project, nor
@@ -639,8 +658,8 @@ def test_ownership_scan_survives_a_duplicate_remote_entry(
 
 
 def test_ownership_scan_reports_uncertainty_for_a_linked_repos_registry(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Installation-cell regression (copilot-extensions PR #7102): a
     symlink/reparse-point repos.yaml must not be silently skipped while
     cfg.project_dir() still follows it through its own strict read -- it
@@ -682,8 +701,8 @@ def test_ownership_scan_reports_uncertainty_for_a_linked_repos_registry(
 
 
 def test_same_repository_has_same_id_but_isolated_cell_state(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     first_payload = _payload(tmp_path, "first-payload")
     second_payload = _payload(tmp_path, "second-payload")
     first_context, _ = _stamp(
@@ -721,8 +740,8 @@ def test_same_repository_has_same_id_but_isolated_cell_state(
 
 
 def test_default_remote_port_does_not_change_repository_identity(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -746,8 +765,8 @@ def test_default_remote_port_does_not_change_repository_identity(
 
 
 def test_relative_remote_cannot_own_namespaced_project_state(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -762,7 +781,7 @@ def test_relative_remote_cannot_own_namespaced_project_state(
         project_state.ensure_project_state("example")
 
 
-def test_removing_the_last_repo_leaves_a_valid_empty_registry(monkeypatch, tmp_path):
+def test_removing_the_last_repo_leaves_a_valid_empty_registry(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """An empty registry (no srcroot/account_map/repos) must round-trip as a
     valid mapping baseline, not an all-comment document the reader treats as
     invalid -- otherwise the very next write raises RegistryConflictError
@@ -784,7 +803,7 @@ def test_removing_the_last_repo_leaves_a_valid_empty_registry(monkeypatch, tmp_p
     assert "second" in repos.read_registry().repos
 
 
-def test_concurrent_identity_publication_is_idempotent(monkeypatch, tmp_path):
+def test_concurrent_identity_publication_is_idempotent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -805,8 +824,8 @@ def test_concurrent_identity_publication_is_idempotent(monkeypatch, tmp_path):
 
 
 def test_failed_identity_publication_leaves_no_partial_receipt(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -828,15 +847,15 @@ def test_failed_identity_publication_leaves_no_partial_receipt(
     with pytest.raises(OSError, match="interrupted"):
         project_state.ensure_project_state("example")
 
-    cell_root = Path(registry_paths.installation_context()["cellRoot"])
+    cell_root = Path(_context()["cellRoot"])
     assert not list((cell_root / "repos").glob("*/identity.json"))
     monkeypatch.setattr(project_state, "_publish_receipt", original_publish)
     assert project_state.ensure_project_state("example").is_dir()
 
 
 def test_namespaced_project_state_requires_identity_receipt(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -852,8 +871,8 @@ def test_namespaced_project_state_requires_identity_receipt(
 
 
 def test_namespaced_registration_persists_cell_config_dir(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -863,7 +882,7 @@ def test_namespaced_registration_persists_cell_config_dir(
     )
     _select(monkeypatch, context, payload)
     _register_repo("example", "https://github.com/example/repo.git")
-    monkeypatch.setattr(installer.output, "ok", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(output, "ok", lambda *_args, **_kwargs: None)
 
     with pytest.raises(ValueError, match="identity receipt is unreadable"):
         config.project_dir("example")
@@ -878,8 +897,8 @@ def test_namespaced_registration_persists_cell_config_dir(
 
 
 def test_namespaced_first_adoption_prepares_identity_before_project_dir(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -899,15 +918,15 @@ def test_namespaced_first_adoption_prepares_identity_before_project_dir(
         ),
     )
 
-    assert m._prepare_namespaced_project_state(
+    assert prepare_namespaced_project_state(
         "example", repo_dir, "windows"
     )
     assert config.project_dir("example").is_dir()
 
 
 def test_namespaced_doctor_reports_and_repairs_missing_identity(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -938,8 +957,8 @@ def test_namespaced_doctor_reports_and_repairs_missing_identity(
 
 
 def test_namespaced_doctor_reports_filesystem_repair_failure(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -974,8 +993,8 @@ def test_namespaced_doctor_reports_filesystem_repair_failure(
 
 
 def test_namespaced_doctor_repairs_repo_entry_before_identity(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -1017,8 +1036,8 @@ def test_namespaced_doctor_repairs_repo_entry_before_identity(
 
 
 def test_namespaced_doctor_reports_repo_registry_write_failure(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     payload = _payload(tmp_path, "payload")
     context, _ = _stamp(
         tmp_path / "durable",
@@ -1068,15 +1087,11 @@ def test_namespaced_doctor_reports_repo_registry_write_failure(
 
 @pytest.mark.parametrize("legacy_grant", [False, True])
 def test_cross_repo_guard_isolates_shared_checkout_by_installation(
-    monkeypatch, tmp_path, legacy_grant
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy_grant: bool
+) -> None:
     scripts = PLUGIN_ROOT / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
-    spec = importlib.util.spec_from_file_location(
-        "cell_test_cross_repo_guard", scripts / "cross_repo_guard.py"
-    )
-    guard = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(guard)
+    guard = _load_script("cell_test_cross_repo_guard", scripts / "cross_repo_guard.py")
     payload = _payload(tmp_path, "payload")
     cells = [
         _stamp(
@@ -1122,11 +1137,7 @@ def test_cross_repo_guard_isolates_shared_checkout_by_installation(
     monkeypatch.setattr(
         subprocess, "run", lambda *a, **k: pytest.fail("hook started a subprocess"),
     )
-    client_spec = importlib.util.spec_from_file_location(
-        "cell_test_hook_client", scripts / "hook_client.py"
-    )
-    client = importlib.util.module_from_spec(client_spec)
-    client_spec.loader.exec_module(client)
+    client = _load_script("cell_test_hook_client", scripts / "hook_client.py")
     registry = SimpleNamespace(resolve_registry_root=guard.resolve_registry_root)
     other_policy = SimpleNamespace(decide=lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -1156,14 +1167,10 @@ def test_cross_repo_guard_isolates_shared_checkout_by_installation(
     assert not target.exists()
 
 
-def test_cross_repo_guard_invalid_cell_never_reuses_legacy_cache(monkeypatch, tmp_path):
+def test_cross_repo_guard_invalid_cell_never_reuses_legacy_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     scripts = PLUGIN_ROOT / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
-    spec = importlib.util.spec_from_file_location(
-        "invalid_cell_cross_repo_guard", scripts / "cross_repo_guard.py"
-    )
-    guard = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(guard)
+    guard = _load_script("invalid_cell_cross_repo_guard", scripts / "cross_repo_guard.py")
     consumer = tmp_path / "consumer"
     (consumer / ".git").mkdir(parents=True)
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "missing.json"))
