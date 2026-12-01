@@ -522,11 +522,13 @@
     [15034, "inflow", "automation", null, false, null, "completed-incident", "separately-audited-exact-generation-merge-recovered-not-permanent-timeout-repair-other-input-or-rollout"],
     [15054, "inflow", "automation", null, false, null, "retained-current", "original-publication-failure-unresolved-later-success-publishes-different-dev-source"],
     [15056, "inflow", "automation", null, false, null, "retained-current", "recorded-sigstore-verifier-initialization-failure-no-exact-source-recovery-proved"],
-    [15091, "inflow", "member", null, false, null, "retained-new", "proposal-first-negotiated-hosted-selectors-optional-metadata-and-no-unfiltered-fallback"],
+    [15091, "inflow", "member", null, false, null, "retained-new", "merged15131-transport-source-retains-published-and-consumed-receiver-qualification-and-parent-acceptance"],
     [15112, "inflow", "automation", null, false, null, "retired-generated-report", "actual129th-open-case-in11966-with-ack-original-and-receiver-first-routing"],
     [15122, "inflow", "member", null, false, null, "retained-new", "bootstrap-deadline-and-persistent-appdomain-cleanup-fence-two-distinct-clauses"],
-    [15124, "inflow", "member", null, false, null, "retained-new", "claimed-managed-bootstrap-native-profile-prerequisites-and-bounded-phase-attribution"],
-    [15138, "inflow", "member", null, false, null, "retained-new", "live-only-mux-acp-bare-inventory-hosting-per-host-status-and-budget-source-fulfillment-unestablished"]
+    [15124, "inflow", "member", null, false, null, "retained-new", "merged-native-snapshot-copy-optimization-retains-failed-first-touch-and-complete-native-sequence-original-bounds"],
+    [15138, "inflow", "member", null, false, null, "retained-new", "live-only-mux-acp-bare-inventory-hosting-per-host-status-and-budget-source-fulfillment-unestablished"],
+    [15152, "inflow", "automation", null, false, null, "retained-new", "new-qualified-manager-tty-execution-primary-diagnostic-unresolved-existing-receiver-capacity-not-cleared"],
+    [15154, "inflow", "member", null, false, null, "retained-new", "recovered15145-incident-not-ci-description-edit-older-retry-scheduling-repair"]
   ],
   "nodes": [
     [54, "original", "member", 7, true, "semantic-snapshot", "retained-current", "native-preference-and-Bridge-policy-acceptance"],
@@ -983,7 +985,7 @@
     [11805, "inflow", "member", 10, true, null, "completed-source", null],
     [11815, "inflow", "member", 1, true, null, "retained-current", "encoded-remote-default-branch-source-candidate-unmerged"],
     [11818, "inflow", "automation", 6, false, null, "retained-current", "distinct-pre-dialog-failure-without-same-generation-recovery"],
-    [11819, "inflow", "automation", 0, false, null, "retained-current", "whole53-mixed-refusals-old52-draft-unposted-current53-clarification-review-pending"],
+    [11819, "inflow", "automation", 0, false, null, "retained-current", "whole53-mixed-refusals-reviewed-drafts-unposted-optional-comment-not-executed-record-open"],
     [11856, "inflow", "automation", 2, false, null, "retained-current", "distinct-clean-exit-stage-installed-qualification-failure"],
     [11875, "inflow", "member", 10, true, null, "retained-current", "sharing-owner-native-hold-and-distinct-profile-failure"],
     [11891, "inflow", "member", 10, true, null, "retained-current", "unchanged-selector-inventory-and-real-boundary-controls"],
@@ -1021,7 +1023,7 @@
     [12817, "inflow", "member", 1, true, null, "pending", "actual-whole-original-source-copy-and-no-revisit-hold"],
     [12872, "inflow", "member", 5, true, null, "retained-current", "fixture-namespace-and-config-stub-candidate-unmerged"],
     [12900, "inflow", "member", 40, true, null, "retained-current", "Profile reconstruction/selected-generation partials credited; disabled-task startup hold, old serving incumbent and hold-preserving cutover/live-caller proof remain with owner."],
-    [12905, "inflow", "member", 53, true, null, "retained-current", "complete-twenty-discussion-manager-native-and-trial-custody-gates"],
+    [12905, "inflow", "member", 53, true, null, "retained-current", "finite15129-tool-installation-not-whole-manager-native-service-succession-or-all-app-reversal"],
     [12920, "inflow", "member", 12, true, null, "retained-current", "Whole shared repository-context extraction remains planned;13690keeps itOPEN and14485bounded CLI/resident startup repair is not shared core."],
     [12942, "inflow", "member", 3, true, null, "retained-current", "six-actual-revisions-read-owner-routing-and-source-candidate-unmerged"],
     [12946, "inflow", "member", 2, true, null, "retained-current", "lazy-native-directory-only-trust-through-contained-wheel-worker"],
@@ -1101,11 +1103,11 @@
     [14461, "inflow", "member", 2, false, null, "retained-current", "native-plugin-content-root-candidate-unmerged"],
     [14501, "inflow", "member", 4, false, null, "retained-current", "staged-install-footprint-runner-approval-and-compatible-fleet-migration-open"],
     [14509, "inflow", "member", null, false, null, "spent-open", "verification-class-spent"],
-    [14570, "inflow", "member", 2, false, null, "retained-current", "owned-windows-crypto-path-source-and-installed-key-flow-claim-open"],
+    [14570, "inflow", "member", 2, false, null, "candidate", "merged14590-windows-crypto-path-source-and-attributed-exact-native-flow-final-unit-required"],
     [14579, "inflow", "member", null, false, null, "spent-open", "verification-class-spent"],
-    [14587, "inflow", "member", 2, false, null, "retained-current", "fresh-single-peer-selection-and-isolated-invocation-claim-open"],
-    [14606, "inflow", "member", 8, false, null, "retained-current", "durable-input-partials-do-not-complete-local-remote-known-native-owner-acceptance"],
-    [14628, "inflow", "member", 2, false, null, "retained-current", "claimed-closed-wheel-complete-export-preparation-delivery-unestablished"],
+    [14587, "inflow", "member", 2, false, null, "candidate", "merged14590-single-fresh-peer-observation-and-isolated-invocation-final-unit-required"],
+    [14606, "inflow", "member", 8, false, null, "retained-current", "merged-local-managed-cli-slice-not-complete-remote-known-native-qualified-address-or-no-replay-acceptance"],
+    [14628, "inflow", "member", 2, false, null, "candidate", "merged14590-canonical-closed-wheel-complete-export-and-refusals-final-unit-required"],
     [14637, "inflow", "member", 2, false, null, "retained-current", "consumer-pilot-delivered-additional-model-native-qualification-incomplete"],
     [14690, "inflow", "member", 2, false, null, "retained-current", "older-shared-git-fixture-isolation-remains-distinct-from-new-witness"],
     [14729, "inflow", "member", 3, false, null, "retained-current", "disjoint-source-admission-contention-decision-and-concurrent-qualification-open"],
@@ -3880,6 +3882,93 @@
     "all_prior_frames_and_counting_fields_preserved": true,
     "issue_effects_or_final_completion_units": 0,
     "new_reduction_or_closure_credit": 0,
+    "new_product_native_execution_archive_read_or_resource_transfer": false,
+    "all_source_copy_and_resource_holds_preserved": true
+  },
+  "later_three_vault_source_candidates_and_new_report_boundaries": {
+    "narrative": "../journal/2026/11.30-vault-completion-candidates-and-new-report-boundaries.md",
+    "conditional_completed_candidates": [
+      14570,
+      14587,
+      14628
+    ],
+    "actual_delivering_pr": 14590,
+    "actual_source_head": "9acac324525a178cd5116afa4b6fd58c1ed35dfe",
+    "actual_merge": "f305d14b583a6e91bfc7b1c0da454c2c5d9b2568",
+    "selected_nineteen_source_and_regression_paths_exact_merged_current_dev": true,
+    "twelve_current_peer_copies_equal_canonical": true,
+    "native_evidence_attributed_to_exact_source_author_not_campaign_execution": true,
+    "source_review_bot_bodies_read": false,
+    "source_cpp_metadata": {
+      "review": 6109040569,
+      "state": "COMMENTED",
+      "inline_comments": 0
+    },
+    "unresolved_source_threads": 0,
+    "source_originals_unchanged_and_implementation_claim_preserved": true,
+    "final_completion_units_started": 0,
+    "issue_effects_or_reduction_credit": 0,
+    "retained_gap_refinements": [
+      11819,
+      12905,
+      14606,
+      15091,
+      15124
+    ],
+    "optional11819_clarification_drafts_remain_unposted": true,
+    "new_complete_qualified_originals": [
+      15152,
+      15154
+    ],
+    "new_discussion_ids": [
+      7294381546,
+      7295232692
+    ],
+    "15152_actual_report_producer": {
+      "workflow": 366720516,
+      "run": 46536186832,
+      "attempt": 1,
+      "job": 142272098142,
+      "step_started_utc": "2026-11-30T23:42:21Z",
+      "step_completed_utc": "2026-11-30T23:42:27Z",
+      "original_created_utc": "2026-11-30T23:42:24Z"
+    },
+    "existing11966_accepted_body_characters": 65528,
+    "15152_key_absent_and_no_truncation_new_canonical_or_routing_effect": true,
+    "15154_recovery_is_not_requested_prevention_or_diagnostics_completion": true,
+    "finite_recent_reference_metadata_scope": 505,
+    "prior_eighteen_report_reference_checks_reused": true,
+    "counting_observed_local": "2026-11-30T16:37:22.726836-08:00",
+    "whole_open": 575,
+    "original_cohort_open": 270,
+    "inflow_open": 305,
+    "current_member_creators_metadata_only": 485,
+    "other_creators_metadata_only": 90,
+    "complete_equal_issue_only_passes": 2,
+    "pages_per_complete_pass": [
+      6,
+      6
+    ],
+    "complete_equal_roster_members": 15,
+    "current_open_numbers_basis": {
+      "previous_actual_numbers": "later_verified12670_tracking_supersession_and_new_live_inventory_request.current_open_numbers_basis",
+      "add_actual_paired_arrivals": [
+        15152,
+        15154
+      ],
+      "remove_actual_departures": []
+    },
+    "outcomes_at_observed_actual575_identities": {
+      "pending": 35,
+      "retained-current": 473,
+      "retained-prior": 36,
+      "retained-new": 16,
+      "candidate": 3,
+      "spent-open": 6,
+      "excluded": 5,
+      "coordination": 1
+    },
+    "all_first_six_historical_fields_other_nodes_and_prior_frames_preserved": true,
     "new_product_native_execution_archive_read_or_resource_transfer": false,
     "all_source_copy_and_resource_holds_preserved": true
   }
