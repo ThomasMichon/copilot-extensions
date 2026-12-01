@@ -18,13 +18,16 @@ the checkpoint. One row per assigned agent:
 | Worktree | Native worktree identity and current head session |
 | Host | Machine or environment that runs it |
 | Duty | Assigned duty or charter reference from the assignment map |
-| State | `running`, `live-idle`, `held`, `stopped for maintenance`, `recovering`, `terminal` or `unknown` |
+| State | `running`, `live-idle`, `dormant`, `held`, `stopped for maintenance`, `recovering`, `unobserved`, `terminal` or `unknown` |
+| Path to finalization | For a non-indefinite target: remaining acceptance, next step, owner, blocker and ending (`complete` or `park`); `indefinite` otherwise. See [path to finalization](path-to-finalization.md) |
 | Last observed | Time and native reader of the last observation |
 | Source | Evidence reference, such as a reader result or a recovery record |
 
 An error or a timeout leaves the state `unknown`, not `terminal`. Keep
 `stopped for maintenance` until the monitor resumes the agent and verifies
-it is live.
+it is live. A target on a machine the monitor could not reach is
+`unobserved` with the reason; it stays a row and holds the
+[done state](path-to-finalization.md#done-state) open.
 
 ## Join with the assignment map
 
