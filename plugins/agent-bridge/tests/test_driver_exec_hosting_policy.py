@@ -212,7 +212,10 @@ def _refreshing_provider(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refresh_seconds", [0, 60], ids=["prompt", "driver-deadline"])
+@pytest.mark.parametrize(
+    "refresh_seconds", [0, 60, 55 + 20, 30 + 55 + 10 + 25],
+    ids=["prompt", "driver-deadline", "inspect-and-capabilities", "inventory-and-capabilities"],
+)
 async def test_legacy_driver_venue_uses_refreshed_binding_for_named_member(
     monkeypatch: pytest.MonkeyPatch, refresh_seconds: float,
 ) -> None:
@@ -223,14 +226,13 @@ async def test_legacy_driver_venue_uses_refreshed_binding_for_named_member(
     assert [argv[10] if len(argv) > 10 else argv[1] for argv, _ in calls] == [
         "namespace-resolve", "inspect", "exec",
     ]
-    assert calls[0][1] == 70
     assert calls[1][0][-1] == INSTANCE
     assert target.venue is not None and "runtime_proxy" not in target.venue  # not persisted
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("refresh", "refresh_seconds", "error"), [
-    (_refreshed_spec(), 71, "timed out after 70s"),
+    (_refreshed_spec(), 201, "timed out after 200s"),
     (_refreshed_spec(instance_id=INSTANCE + "0"), 0, "no longer matches"),
     (_refreshed_spec(fleet="other"), 0, "no longer matches"),
     (_refreshed_spec(driver="other-driver"), 0, "no longer matches"),

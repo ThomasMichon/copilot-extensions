@@ -199,9 +199,10 @@ async def _refresh_runtime_binding(
     provider = _provider_command(metadata)
     if provider is None:
         return None
-    # Allow the 60-second driver deadline plus provider overhead.
+    # A missing nonstandard name can require two inventories, each with a
+    # 30-second Docker probe and a 60-second driver deadline, plus overhead.
     rc, output, _error = await _run_provider(
-        [*provider, "namespace-resolve", name, "--driver-exec-only"], timeout=70,
+        [*provider, "namespace-resolve", name, "--driver-exec-only"], timeout=200,
     )
     if rc:
         return None
