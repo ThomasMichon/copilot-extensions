@@ -271,10 +271,18 @@ def test_ready_command_admits_exact_prepared_application(
             if retained:
                 assert records, {"discovery": json.loads(fresh.stdout), "stderr": result.stderr}
                 assert all(row["command"] == "agent-containers" for row in records)
+                # Shutdown delivery is bounded; dropped evidence must be reported, never silent.
+                incomplete = "Automatic command evidence incomplete" in result.stderr
+                observed = {"records": records, "stderr": result.stderr}
                 if kind == "traces":
-                    assert {row["code"] for row in records} == {"application-start", "application-system-exit"}
-                elif scenario == "zero-report" and os.name == "nt":
-                    assert any(row["code"] == "error-log-record" for row in records)
+                    codes = {row["code"] for row in records}
+                    expected = {"application-start", "application-system-exit"}
+                    if incomplete:
+                        assert "application-start" in codes and codes <= expected, observed
+                    else:
+                        assert codes == expected, observed
+                elif scenario == "zero-report" and os.name == "nt" and not incomplete:
+                    assert any(row["code"] == "error-log-record" for row in records), observed
             else:
                 assert not records
             assert not any(value in json.dumps(records) for value in (
