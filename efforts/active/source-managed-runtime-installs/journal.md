@@ -2,6 +2,21 @@
 
 [Back to the effort](README.md). The Plan and Validation Plan remain the completion gate.
 
+## 2026-12-01 - Standalone Worktrees setup and the suite failure boundary
+
+The Worktrees changes in #15187 merged into `dev`. A copied Windows wheel
+staged offline and published app and project commands from a separate suite
+registry. The reviewed Picker path uses the app's monitor root. This is not
+live monitor readiness, a release-qualified deployment or installed recovery.
+The [portfolio](portfolio-manifest.md#worktrees-setup-fixture) tracks outstanding
+grant revocation and creation-attempt receipt recovery separately.
+
+The Manager work that follows addresses the observed serial fail-fast path:
+when one app fails activation after the complete stage barrier, unrelated
+ready apps should finish and dependent apps should report why they did not
+run. Keep the existing request, deadline, slot retention and uncertain
+cleanup behavior. Do not retry an uncertain start to obtain a complete report.
+
 ## 2026-11-20 - Recover saved and cleared proposal drafts without the queue
 
 The original installed reader reconstructed the proposal but lost its saved

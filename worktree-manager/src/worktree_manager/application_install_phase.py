@@ -1,0 +1,86 @@
+"""Schedule independent app callbacks within one retained installation request."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import json
+import subprocess
+import sys
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .application_footprints import Application
+
+_MAX_IN_FLIGHT = 4
+_Callback = Callable[[], subprocess.CompletedProcess[str]]
+
+
+def run_phase(
+    applications: tuple[Application, ...], phase: str,
+    prepare: Callable[[Application], _Callback],
+) -> None:
+    """Keep admission and reporting on the request thread; workers own finite children."""
+    pending = {app.name: app for app in applications}
+    running: dict[Future[subprocess.CompletedProcess[str]], Application] = {}
+    outcomes: dict[str, str] = {}
+    failures: dict[str, subprocess.CalledProcessError] = {}
+    fatal: Exception | None = None
+
+    def report(app: Application, state: str, **details: object) -> None:
+        outcomes[app.name] = state
+        print(json.dumps({"application": app.name, "version": app.version, "phase": phase,
+                          "outcome": state, **details}), flush=True)
+
+    with ThreadPoolExecutor(max_workers=min(_MAX_IN_FLIGHT, len(applications)) or 1) as pool:
+        while pending or running:
+            for name, app in tuple(pending.items()):
+                if fatal is not None:
+                    report(app, "not-attempted", reason="request-interrupted")
+                elif not all(dep in outcomes for dep in app.dependencies):
+                    continue
+                elif blocked := [dep for dep in app.dependencies if outcomes[dep] != "succeeded"]:
+                    report(app, "blocked", dependencies=blocked)
+                elif len(running) < _MAX_IN_FLIGHT:
+                    try:
+                        running[pool.submit(prepare(app))] = app
+                    except Exception as error:
+                        fatal = error
+                        report(app, "unconfirmed", reason=type(error).__name__)
+                else:
+                    continue
+                del pending[name]
+            if not running:
+                if pending:
+                    raise ValueError("application dependency graph cannot make progress")
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for job in done:
+                app = running.pop(job)
+                try:
+                    result = job.result()
+                except subprocess.CalledProcessError as error:
+                    # The execution owner confirmed exit, not that startup had no effects.
+                    failures[app.name] = error
+                    report(app, "callback-failed", exit_code=error.returncode)
+                    result = subprocess.CompletedProcess(error.cmd, error.returncode, error.stdout, error.stderr)
+                except Exception as error:
+                    # Unknown custody or deadline: admit no more callbacks, join admitted peers.
+                    if fatal is None:
+                        fatal = error
+                    report(app, "unconfirmed", reason=type(error).__name__)
+                    continue
+                else:
+                    report(app, "succeeded")
+                if result.stdout:
+                    print(result.stdout, end="")
+                if result.stderr:
+                    print(result.stderr, end="", file=sys.stderr)
+    if fatal is not None:
+        print(json.dumps({"state": "interrupted", "phase": phase, "applications": outcomes}), flush=True)
+        raise fatal
+    if failures:
+        print(json.dumps({"state": "partial-failure", "phase": phase, "applications": outcomes}), flush=True)
+        first = next(failures[app.name] for app in applications if app.name in failures)
+        # Preserve the canonical settled-exit classification and original exit code.
+        raise subprocess.CalledProcessError(first.returncode, first.cmd) from first

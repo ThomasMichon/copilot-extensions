@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -188,6 +190,84 @@ def test_stage_failure_never_activates_any_application(
     assert error.value.returncode == 7
     assert log.read_text(encoding="utf-8").splitlines() == ["provider:stage", "consumer:stage"]
     assert all(not (app.root / "current-version").exists() for app in planned)
+
+
+def test_real_independent_activation_finishes_after_peer_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = application_set(tmp_path, [
+        ("bad", "1.0", []), ("good", "1.0", []), ("dependent", "1.0", ["bad"]),
+        ("good-child", "1.0", ["good"]),
+    ])
+    target = tmp_path / "installed"
+    planned = footprints.plan(source, target)
+    for app in planned:
+        entry = app.source / "bin"
+        peer = {"good": "BAD_ROOT", "bad": "GOOD_ROOT"}.get(app.name)
+        sh, ps = ["set -eu", 'if [ "${1:-}" = --stage ]; then exit 0; fi'], [
+            "$ErrorActionPreference = 'Stop'", "if ($args -contains '--stage') { exit 0 }",
+        ]
+        sh += [f'root="${app.environment}"', 'echo started > "$root/attempted"']
+        ps += [f"$root = $env:{app.environment}", "Set-Content (Join-Path $root 'attempted') started"]
+        if peer:
+            sh += [f'peer="${peer}/attempted"', 'n=0; while [ ! -f "$peer" ] && [ "$n" -lt 100 ]; '
+                   'do sleep 0.1; n=$((n+1)); done', 'test -f "$peer" || exit 10']
+            ps += [f"$peer = Join-Path $env:{peer} 'attempted'",
+                   "for ($n=0; $n -lt 100 -and !(Test-Path $peer); $n++) { Start-Sleep -Milliseconds 100 }",
+                   "if (!(Test-Path $peer)) { exit 10 }"]
+        if app.name == "bad":
+            sh += ["exit 7"]
+            ps += ["exit 7"]
+        elif app.name == "good-child":
+            sh += ['test -f "$GOOD_ROOT/current-version"']
+            ps += ["if (!(Test-Path (Join-Path $env:GOOD_ROOT 'current-version'))) { exit 11 }"]
+        (entry / "setup.sh").write_text("\n".join([*sh, 'echo 1.0 > "$root/current-version"']), encoding="utf-8")
+        (entry / "setup.ps1").write_text("\n".join([*ps, "Set-Content (Join-Path $root 'current-version') '1.0'"]), encoding="utf-8")
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        footprints.install(planned, stage=False, deadline=time.monotonic() + 90)
+    assert failure.value.returncode == 7
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    outcomes = {
+        row["application"]: row["outcome"] for row in records
+        if row.get("phase") == "activate" and "application" in row
+    }
+    assert outcomes == {
+        "bad": "callback-failed", "good": "succeeded", "dependent": "blocked", "good-child": "succeeded",
+    }
+    assert records[-1] == {"state": "partial-failure", "phase": "activate", "applications": outcomes}
+    assert not (target / "dependent/attempted").exists()
+    assert (target / "good-child/current-version").read_text(encoding="utf-8").strip() == "1.0"
+
+
+def test_unconfirmed_child_stops_new_admissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager import application_install_phase as phase
+
+    planned = footprints.plan(application_set(tmp_path, [
+        ("first", "1.0", []), ("other", "1.0", []),
+    ]), tmp_path / "installed")
+    monkeypatch.setattr(phase, "_MAX_IN_FLIGHT", 1)
+    caller = threading.current_thread()
+    attempts: list[str] = []
+    lost = RuntimeError("child settlement unconfirmed")
+
+    def prepare(app: footprints.Application) -> Callable[[], subprocess.CompletedProcess[str]]:
+        assert threading.current_thread() is caller
+        attempts.append(app.name)
+
+        def invoke() -> subprocess.CompletedProcess[str]:
+            raise lost
+
+        return invoke
+
+    with pytest.raises(RuntimeError) as failure:
+        phase.run_phase(planned, "activate", prepare)
+    assert failure.value is lost and attempts == ["first"]
+    assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {
+        "state": "interrupted", "phase": "activate",
+        "applications": {"first": "unconfirmed", "other": "not-attempted"},
+    }
 
 
 def test_repeated_staging_preserves_active_selection_and_disposable_slot_state(
