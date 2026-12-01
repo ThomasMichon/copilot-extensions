@@ -59,6 +59,8 @@ class SpawnChild(Protocol):
 
 @pytest.mark.parametrize("source,client_port,explicit,expected", [
     ("default", 19999, None, 0),
+    ("global", 19999, None, 0),
+    ("repo", 19999, None, 0),
     ("env", 4242, None, 4242),
     ("repo", 4242, None, 4242),
     ("default", 19999, 4343, 4343),
@@ -72,7 +74,7 @@ def test_direct_generation_start_applies_listener_default_before_binding(
 
     monkeypatch.setattr(service, "run_dir", lambda: tmp_path / "run")
     monkeypatch.setattr(generation, "home_dir", lambda: tmp_path)
-    monkeypatch.setenv(config.BIND_PORT_ENV, "0")
+    monkeypatch.delenv(config.BIND_PORT_ENV, raising=False)
     monkeypatch.setattr(
         config, "resolve_context",
         lambda: SimpleNamespace(port=client_port, sources={"port": source}),

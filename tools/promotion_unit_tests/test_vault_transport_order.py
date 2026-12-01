@@ -52,9 +52,12 @@ def boundary(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         request: dict[str, Any], _timeout: float | None,
         context: SimpleNamespace, **options: object,
     ) -> dict[str, Any] | None:
-        assert options == {"before_builtin": True}
         assert request["kpdb"] == "synthetic-vault"
         assert context.group == "Example"
+        if options in ({}, {"before_builtin": False}):
+            calls.append("fallback")
+            return None
+        assert options == {"before_builtin": True}
         calls.append("preferred")
         response: dict[str, Any] | None = state.response
         return response
@@ -119,7 +122,9 @@ def test_unavailable_discovery_preserves_preferred_authority_without_native_fall
             assert caught.value is boundary.invalid
         elif mode == "declined":
             assert caught.value is boundary.original
-    assert boundary.calls == ["discovery", "preferred"]
+    assert boundary.calls == [
+        "discovery", "preferred", *(["fallback"] if mode == "absent" else []),
+    ]
 
 
 def test_legacy_strict_call_retains_its_existing_absent_advertisement_default(

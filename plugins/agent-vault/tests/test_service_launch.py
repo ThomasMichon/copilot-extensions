@@ -67,6 +67,8 @@ def test_start_service_launches_through_spawn_service(
 
 @pytest.mark.parametrize("configured_port,source,explicit,expected", [
     (19999, "default", None, 0),
+    (19999, "global", None, 0),
+    (19999, "repo", None, 0),
     (4242, "env", None, 4242),
     (4242, "repo", None, 4242),
     (19999, "default", 4343, 4343),
@@ -78,7 +80,7 @@ def test_daemon_bind_default_does_not_change_client_context(
 ) -> None:
     from types import SimpleNamespace
 
-    monkeypatch.setenv(config.BIND_PORT_ENV, "0")
+    monkeypatch.delenv(config.BIND_PORT_ENV, raising=False)
     monkeypatch.setattr(
         config, "resolve_context",
         lambda: SimpleNamespace(port=configured_port, sources={"port": source}),

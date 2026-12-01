@@ -220,7 +220,6 @@ class ServiceGeneration:
         api = self.api
         self.requested_port = tcp_port if tcp_port is not None else (
             config.daemon_bind_port(config.resolve_context())
-            if config.BIND_PORT_ENV in os.environ else api.configured_tcp_port()
         )
         self.service._runtime_can_work = False
         try:
