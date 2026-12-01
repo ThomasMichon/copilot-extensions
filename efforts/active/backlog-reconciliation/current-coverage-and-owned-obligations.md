@@ -7,6 +7,16 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [whole-frame assessment-or-gap audit](journal/2026/11.30-whole-frame-assessment-or-gap-audit.md)
+and [exact evidence correspondence](graph/assessment-or-gap-current.json)
+account for all retained 574 identities: 568 eligible unfinished issues with
+particular gaps, the canonical coordination contract and five untouched,
+unranked excluded records. This resolves the literal assessment-or-gap
+Validation criterion on that dated basis, not every source, semantic,
+historical, final-observation or custody gate. The remaining five Plan and
+ten global Validation clauses stay OPEN. All historical frames, original
+reading limits, spent procedures and source/resource holds remain.
+
 The [specific retained gaps and edited retry correction](journal/2026/11.30-specific-retained-gaps-and-retry-correction.md)
 give 33 generically labelled rows particular unresolved questions and existing
 admitted evidence pointers. This additive overlay preserves all historical
@@ -16,7 +26,8 @@ The whole later edited #15154 discussion identifies candidate PR #15164,
 observed OPEN/unmerged; #15145 remains the affected incident/recovery,
 not the fulfilling fix. Merge, Main availability and hosted retry validation
 remain unmet owner gates. No issue comment, closure, final unit, source/native
-execution or custody change occurs; all sixteen primary gates remain OPEN.
+execution or custody change occurred; that checkpoint kept all sixteen
+primary gates OPEN.
 
 The [parent-gate map and two owned lifecycle requests](journal/2026/11.30-parent-gates-and-two-owned-lifecycle-requests.md)
 record whole qualified #15178/#15179 as useful unfinished work, preserving

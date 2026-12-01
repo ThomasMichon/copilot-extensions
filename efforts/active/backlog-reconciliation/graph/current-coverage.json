@@ -4197,5 +4197,29 @@
     "product_source_review_body_or_native_execution": false,
     "resource_or_claim_changes": false,
     "all_prior_rows_frames_holds_and_primary_checkboxes_preserved": true
+  },
+  "later_whole_frame_assessment_or_gap_audit": {
+    "narrative": "../journal/2026/11.30-whole-frame-assessment-or-gap-audit.md",
+    "correspondence": "assessment-or-gap-current.json",
+    "basis": "later_parent_gate_map_and_two_owned_lifecycle_requests",
+    "whole_open_at_retained_observation": 574,
+    "eligible_unfinished_issues_with_particular_gaps": 568,
+    "canonical_coordination_contract": 1,
+    "excluded_counted_metadata_only_untouched_unranked": 5,
+    "explicit_subject_source_groups": 89,
+    "all574_effective_gap_or_scope_rows_semantically_read": true,
+    "generic_labels_not_accepted_without_particular_existing_evidence": true,
+    "source_or_reference_counts_not_substituted_for_semantic_correspondence": true,
+    "whole_frame_literal_assessment_or_gap_criterion_satisfied_at_identity_basis": true,
+    "primary_plan_gates_open": 5,
+    "primary_global_validation_gates_open": 10,
+    "other15_primary_gates_remain_open": true,
+    "future_inflow_and_final_enumeration_not_qualified_by_snapshot": true,
+    "pending_or_retained_prior_not_given_whole_original_or_fulfillment_credit": true,
+    "new_complete_census": false,
+    "new_original_or_held_source_or_review_body_reads": false,
+    "new_final_units_or_issue_effects": 0,
+    "resource_or_claim_changes": false,
+    "all_prior_rows_frames_and_actual_holds_preserved": true
   }
 }
