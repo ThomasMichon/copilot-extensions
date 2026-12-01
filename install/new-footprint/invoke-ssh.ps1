@@ -7,11 +7,13 @@ param(
     [Parameter(Mandatory)][string]$KnowledgeRepo,
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$SrcRoot,
+    [switch]$ForceNewFootprint,
     [switch]$Stage
 )
 $ErrorActionPreference = 'Stop'
 $options = @{Repo=$Repo; KnowledgeRepo=$KnowledgeRepo; Root=$Root; SrcRoot=$SrcRoot;
              BootstrapRevision=$BootstrapRevision; Stage=[bool]$Stage}
+if ($ForceNewFootprint) { $options['ForceNewFootprint'] = $true }
 $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($options | ConvertTo-Json -Compress)))
 $remote = @'
 $ErrorActionPreference = 'Stop'

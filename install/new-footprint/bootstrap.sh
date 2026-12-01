@@ -12,6 +12,7 @@ knowledge=${KNOWLEDGE_REPO:-}
 revision=main
 flags=()
 cleanup=false
+force_new=false
 while (($#)); do
     case "$1" in
         --root) root=${2:?missing root}; shift 2 ;;
@@ -20,11 +21,54 @@ while (($#)); do
         --knowledge-repo) knowledge=${2:?missing knowledge repo}; shift 2 ;;
         --bootstrap-revision) revision=${2:?missing bootstrap revision}; shift 2 ;;
         --stage) flags+=("$1"); shift ;;
+        --force-new-footprint) force_new=true; shift ;;
         --clear-trial) flags+=("$1"); cleanup=true; shift ;;
         *) printf 'Unknown bootstrap option: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
 [[ $revision == main || $revision =~ ^[0-9a-f]{40}$ ]] || exit 2
+
+# This entry also runs from stdin, before any adjacent helpers are available.
+profile=$HOME
+case "$OSTYPE" in
+    msys*|cygwin*) profile=$(cygpath -u "${USERPROFILE:?missing user profile}") ;;
+esac
+[[ $profile == /* && -d $profile ]] || { printf 'Invalid user profile\n' >&2; exit 1; }
+policy_dir="$profile/.copilot-extensions"
+policy="$policy_dir/install-footprint"
+footprint_mode() {
+    local value
+    if [[ -L $policy_dir || ( -e $policy_dir && ( ! -d $policy_dir || ! -x $policy_dir ) ) ||
+          -L $policy || ( -e $policy && ! -f $policy ) ]]; then
+        printf 'Invalid footprint selector path: %s\n' "$policy" >&2; return 1
+    fi
+    if [[ ! -e $policy ]]; then printf 'legacy'; return; fi
+    for value in new legacy; do
+        if cmp -s "$policy" <(printf '%s\n' "$value") || cmp -s "$policy" <(printf '%s' "$value") ||
+           cmp -s "$policy" <(printf '%s\r\n' "$value"); then
+            printf '%s' "$value"; return
+        fi
+    done
+    printf 'Invalid or unreadable footprint selector: %s\n' "$policy" >&2; return 1
+}
+mode=$(footprint_mode)
+if [[ $mode != new ]]; then
+    if ! "$force_new"; then
+        printf 'New footprint not enabled in %s. Use --force-new-footprint to opt in.\n' "$policy" >&2
+        exit 1
+    fi
+    (
+        umask 077
+        mkdir -p -- "$policy_dir"
+        tmp=$(mktemp "$policy_dir/.install-footprint.XXXXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        printf 'new\n' > "$tmp"
+        footprint_mode >/dev/null
+        mv -f -- "$tmp" "$policy"
+    )
+    [[ $(footprint_mode) == new ]] || { printf 'Footprint opt-in not confirmed\n' >&2; exit 1; }
+fi
+
 args=(--root "$root" --srcroot "$srcroot")
 [[ -z $repo ]] || args+=(--repo "$repo")
 [[ -z $knowledge ]] || args+=(--knowledge-repo "$knowledge")
