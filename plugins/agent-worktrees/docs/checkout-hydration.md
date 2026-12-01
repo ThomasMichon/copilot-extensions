@@ -123,8 +123,27 @@ removal run under a per-repository reservation lock in the Git common
 directory. Under that lock, after the final clean probe and immediately
 before removal, the retained-data hold is checked again, so an ignored
 `.effort-agenda` created while the lock was awaited refuses instead of being
-deleted. If removal fails, the entry is kept and reconcile decides: an
-intact clean checkout rolls back, a partly removed one is a hold.
+deleted. If removal fails, the entry is kept and reconcile decides (see
+below): a clean checkout rolls back, and a partly removed one is finished or
+rolled back.
+
+### Git step timeouts
+
+Whole-checkout Git steps (`worktree remove`, `worktree add`, `reset --hard`
+and `status`) take time in proportion to the file count. A checkout of about
+250,000 files can take several minutes to remove. These steps use a separate
+timeout, 1800 seconds by default. Set it in the project's machine-local
+`config.yaml`, or with the `AGENT_WORKTREES_HYDRATION_GIT_TIMEOUT` environment
+variable (seconds), which takes precedence:
+
+```yaml
+checkout_dehydration:
+  git_timeout_seconds: 3600
+```
+
+Other Git calls keep a 60-second timeout. A timed-out step is a `git-timeout`
+refusal that names the step. The catalog entry stays at its stage, and
+`hydration --reconcile <id>` settles the checkout.
 
 ## Rehydrate, reconcile and recover
 
@@ -144,19 +163,30 @@ holds nothing but its `.git` file and no index. Overrides such as
 requires a clean status, verifies branch and HEAD, and deletes the catalog
 entry last.
 
-Reconcile never removes a valid checkout:
+Reconcile never removes a complete checkout:
 
 - Stage `removing` with a clean, valid checkout at the snapshot HEAD rolls
-  back to hydrated; a different HEAD or a partly removed (dirty) checkout is a
-  hold.
+  back to hydrated; a different HEAD is a hold.
+- Stage `removing` with a partly removed checkout, while the branch tip still
+  equals the snapshot HEAD, is settled without manual steps. `git worktree
+  remove` deletes the checkout's `.git` file early, so reconcile first
+  rewrites it from the still-registered, unlocked Git admin dir (on the
+  recorded branch). If the index matches HEAD and the only differences are
+  deleted tracked files, reconcile finishes the removal
+  (`interrupted-dehydrate-completed`). If that removal fails, or Windows
+  reports a file in use, it restores the files with `git reset --hard HEAD`
+  (`interrupted-dehydrate-rolled-back`). Modified or untracked files, hidden
+  index flags or a moved branch are a hold.
+- Stage `removing` with the path gone (or empty) while Git still registers it
+  drops that admin dir and completes the dehydration.
 - A valid checkout at any other stage completes the rehydrate. An unpopulated
   checkout (only `.git`, no index) gets its config and then its files; files
   without an index, or a checkout that is not clean afterwards, are a hold.
   The snapshot config is restored only at stage `rehydrating` without the
   `config_restored` marker; a populated checkout whose per-worktree config
   differs from the snapshot is a `worktree-config-conflict` hold.
-- A partial or foreign path, or an absent path that Git still registers, is a
-  hold.
+- A partial or foreign path, or an absent path that Git still registers, is
+  otherwise a hold.
 - An absent, unregistered path becomes `dehydrated`.
 
 Recover rebuilds a missing tracking record only for a `dehydrated` entry whose

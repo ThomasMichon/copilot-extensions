@@ -989,7 +989,8 @@ def _pr_finalize_precondition(
         f"'{upstream}' and the tracked PR is not merged. In '{strategy}' mode "
         f"finalize verifies only alignment with {upstream} (the feature branch "
         f"is not consulted): once the PR merges, run 'agent-worktrees sync' to "
-        f"realign, then finalize.{evidence_note}"
+        f"realign, then finalize. To free only the checkout while the PR stays "
+        f"open, run 'agent-worktrees dehydrate {record.worktree_id}'.{evidence_note}"
     )
 
 

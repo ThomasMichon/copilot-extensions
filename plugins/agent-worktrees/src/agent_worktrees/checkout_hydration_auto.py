@@ -69,22 +69,26 @@ CANDIDATE_LOCK_TIMEOUT = 10.0
 # -- policy ---------------------------------------------------------------
 
 
-def policy_mode(repo_name: str | None) -> str:
-    """``automatic`` only when the machine-local project config says so exactly.
-
-    Unreadable or malformed configuration means ``manual``: never remove a
-    checkout on uncertain intent. Manual never disables entry hydration.
-    """
+def policy_section(repo_name: str | None) -> dict[str, Any]:
+    """The machine-local ``checkout_dehydration`` section; empty when unreadable or malformed."""
     import yaml
 
     try:
         raw = (cfg.project_dir(repo_name) / "config.yaml").read_text(encoding="utf-8")
         data = yaml.safe_load(raw)
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError):
-        return MODE_MANUAL
+        return {}
     section = data.get(POLICY_KEY) if isinstance(data, dict) else None
-    mode = section.get("mode") if isinstance(section, dict) else None
-    return MODE_AUTOMATIC if mode == MODE_AUTOMATIC else MODE_MANUAL
+    return section if isinstance(section, dict) else {}
+
+
+def policy_mode(repo_name: str | None) -> str:
+    """``automatic`` only when the machine-local project config says so exactly.
+
+    Unreadable or malformed configuration means ``manual``: never remove a
+    checkout on uncertain intent. Manual never disables entry hydration.
+    """
+    return MODE_AUTOMATIC if policy_section(repo_name).get("mode") == MODE_AUTOMATIC else MODE_MANUAL
 
 
 # -- state files ----------------------------------------------------------
