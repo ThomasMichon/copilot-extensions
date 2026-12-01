@@ -155,6 +155,7 @@ The realization below is **agent-recommended**. The plan gate cleared in
 
 - [ ] Bootstrap/interpreter resolution, malformed arguments, caught and uncaught
   application failures, nonzero native exits and error-level/zero-exit reports.
+  Includes the open [Containers publication-fixture provenance qualification](journal/2026/11.30%20required-context-ingress.md#additional-fixture-provenance-qualification).
 - [ ] Exact command result, stderr/stdout streaming, JSON/IPC cleanliness,
   Unicode, large output, concurrent invocations and nested correlation.
 - [ ] Interactive TTY and stdin preservation; cancellation, retained descendants,
@@ -202,6 +203,11 @@ observations landed in
 #15116. These are metadata-only producer scopes; full cause diagnostics,
 composed launch/resume qualification, containing release and installed proof
 remain open.
+Windows same-interpreter application-entry scopes landed in #15119 through
+the existing qualified report writer, including coordinated explicit/automatic
+ordering, bounded queue frames and native compatibility controls. This does
+not activate POSIX automatic reporting or qualify every remaining entry owner,
+containing release, full diagnostic cause or installed adoption.
 POSIX automatic activation is
 an explicitly open slice: its native fork/signal/cancellation prototype remains
 owned by this effort, not abandoned or treated as deployed. The standalone Node error-path

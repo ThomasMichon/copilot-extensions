@@ -1,5 +1,24 @@
 # Installation driver contract: pull-requests-first-use-v1
 $ErrorActionPreference = 'Stop'
+function Write-PullRequestsEntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-pull-requests -Source agent-pull-requests-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (PR entry); inspect command-error discovery') }
+        catch {}
+    }
+}
+function Exit-PullRequestsEntry {
+    param([int]$Code, [string]$Cause)
+    if ($Code -ne 0) { Write-PullRequestsEntryError $Code $Cause }
+    exit $Code
+}
+trap {
+    Write-PullRequestsEntryError $null explicit-error
+    break
+}
 $forward = [string[]]@($args)
 $mode = & (Join-Path $PSScriptRoot 'payload-mode.ps1')
 $OutputEncoding = New-Object Text.UTF8Encoding($false)
@@ -35,7 +54,7 @@ function Get-AdmittedRuntimePython([string]$Interpreter) {
         return $selected.Python
     } catch {
         [Console]::Error.WriteLine("[agent-pull-requests] application runtime admission failed: $($_.Exception.Message)")
-        exit 126
+        Exit-PullRequestsEntry 126 python-unavailable
     }
 }
 
@@ -49,6 +68,8 @@ function Invoke-PythonEntry {
         $argumentFile = New-PullRequestsArgumentFile $json
         $encodedPath = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($argumentFile))
         $encodedTarget = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Target))
+        $entryArchive = Join-Path $PSScriptRoot 'command-errors.pyz'
+        $encodedArchive = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($entryArchive))
         $entry = @'
 import base64,json,os,runpy,subprocess,sys
 os.environ.pop('PYTHONHOME',None)
@@ -66,12 +87,24 @@ except (OSError,ValueError) as error:
     print('Argument transport refused: '+str(error),file=sys.stderr)
     raise SystemExit(126)
 if sys.argv[3]=='script':
-    sys.argv=[target,'--']+arguments
-    runpy.run_path(target,run_name='__main__')
+    archive=base64.b64decode(sys.argv[4]).decode('utf-8')
+    if os.path.isfile(archive):
+        sys.argv=[archive,'run-script','agent-pull-requests','agent-pull-requests-cell',target,'--','--',*arguments]
+        runpy.run_path(archive,run_name='__main__')
+    else:
+        print('[agent-pull-requests] command evidence support unavailable; original command continues.',file=sys.stderr)
+        sys.argv=[target,'--']+arguments
+        runpy.run_path(target,run_name='__main__')
 else:
+    archive=base64.b64decode(sys.argv[4]).decode('utf-8')
+    command=[sys.executable,'-m',target,*arguments]
+    if os.path.isfile(archive):
+        command=[sys.executable,archive,'run','agent-pull-requests','agent-pull-requests-runtime',target,'--',*arguments]
+    else:
+        print('[agent-pull-requests] command evidence support unavailable; original command continues.',file=sys.stderr)
     try:
         result=subprocess.run(
-            [sys.executable,'-m',target,*arguments],env=os.environ.copy(),
+            command,env=os.environ.copy(),
             stdin=sys.stdin,stdout=sys.stdout,stderr=sys.stderr,
             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),
         )
@@ -82,9 +115,9 @@ else:
 '@
         $ErrorActionPreference = 'Continue'
         if ($ScriptEntry) {
-            & $Python -I -c $entry $encodedTarget $encodedPath script
+            & $Python -I -c $entry $encodedTarget $encodedPath script $encodedArchive
         } else {
-            & $Python -I -B -X utf8 -c $entry $encodedTarget $encodedPath module
+            & $Python -I -B -X utf8 -c $entry $encodedTarget $encodedPath module $encodedArchive
         }
         $invocationExit = $LASTEXITCODE
     } catch {
@@ -93,7 +126,7 @@ else:
     } finally {
         if ($argumentFile) { Remove-PullRequestsArgumentFile $argumentFile }
     }
-    exit $invocationExit
+    Exit-PullRequestsEntry $invocationExit native-command-failed
 }
 
 if ($mode -ceq 'legacy') {
@@ -126,7 +159,7 @@ if ($mode -ceq 'legacy') {
         & $nativeShell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $firstUse `
             -Root $executionRoot -Payload $payload -RuntimeRoot $env:AGENT_RT_ROOT `
             -Project $location.ProviderPath -Wait
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) { Exit-PullRequestsEntry $LASTEXITCODE bootstrap-failed }
         $ErrorActionPreference = 'Stop'
         . $resolver -TraceMode ready
     }
@@ -141,7 +174,7 @@ try {
     if (-not $python) { throw 'Prepared command bootstrap Python is unavailable.' }
 } catch {
     [Console]::Error.WriteLine("[agent-pull-requests] command bootstrap Python admission failed: $($_.Exception.Message)")
-    exit 126
+    Exit-PullRequestsEntry 126 python-unavailable
 }
 Invoke-PythonEntry -Python $python -Target (Join-Path $PSScriptRoot 'cell_invoke.py') `
     -ScriptEntry -Arguments $forward

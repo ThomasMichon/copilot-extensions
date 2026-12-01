@@ -15,6 +15,7 @@ import time
 import agent_procutil
 import pytest
 
+from . import source_publication_fixture as fixture
 from .test_managed_bootstrap_reader import prepared_managed_helper as prepared_managed_helper
 from .service_launcher_fixture import stage_service_launchers
 from .test_managed_ready_ingress_ps1 import stage_command_admission_support
@@ -322,10 +323,9 @@ if (-not $script:rows.Count -or
 
 
 def function(path: Path, name: str) -> str:
-    match = re.search(
-        rf"(?ms)^function {re.escape(name)}(?:\s|\().*?^\}}",
-        path.read_text(encoding="utf-8"),
-    )
+    if path == GATE:
+        return fixture.runtime_gate_function(name, path=path)
+    match = re.search(rf"(?ms)^function {re.escape(name)}(?:\s|\().*?^\}}", path.read_text(encoding="utf-8"))
     assert match, name
     return match.group(0)
 

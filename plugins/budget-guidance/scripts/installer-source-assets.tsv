@@ -182,6 +182,7 @@ copy	libs/agent-procutil/tests/test_owned_no_deadline.py	libs/agent-procutil/tes
 copy	libs/agent-procutil/tests/test_owned_soft_timeout.py	libs/agent-procutil/tests/test_owned_soft_timeout.py
 copy	libs/agent-procutil/tests/test_owned_streaming.py	libs/agent-procutil/tests/test_owned_streaming.py
 copy	libs/agent-procutil/tests/test_process_retirement.py	libs/agent-procutil/tests/test_process_retirement.py
+copy	libs/agent-procutil/tests/test_python_cache_acl.py	libs/agent-procutil/tests/test_python_cache_acl.py
 copy	libs/agent-procutil/tests/test_python_cache_collect.py	libs/agent-procutil/tests/test_python_cache_collect.py
 copy	libs/agent-procutil/tests/test_python_cache_legacy.py	libs/agent-procutil/tests/test_python_cache_legacy.py
 copy	libs/agent-procutil/tests/test_python_cache_owner.py	libs/agent-procutil/tests/test_python_cache_owner.py

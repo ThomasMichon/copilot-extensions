@@ -1,4 +1,22 @@
 $ErrorActionPreference = 'Stop'
+function Write-EntryError {
+    param([Nullable[long]]$Code, [string]$Cause)
+    $savedCode = $global:LASTEXITCODE
+    try {
+        . (Join-Path $PSScriptRoot 'command-errors\command-errors.ps1')
+        Write-CommandErrorEvidence -Command agent-machines -Source agent-machines-runtime-gate -Cause $Cause -ExitCode $Code
+    } catch {
+        try { [Console]::Error.WriteLine('command evidence unavailable (Machines entry); inspect command-error discovery') } catch {}
+    } finally { $global:LASTEXITCODE = $savedCode }
+}
+function Exit-Entry {
+    param([int]$Code, [string]$Cause = 'runtime-selection-failed')
+    if ($Code -ne 0) { Write-EntryError $Code $Cause }
+    exit $Code
+}
+trap { Write-EntryError $null explicit-error; break }
+$hasPipelineInput = $MyInvocation.ExpectingInput
+$pipelineInput = if ($hasPipelineInput) { @($input) } else { @() }
 $env:PYTHONUTF8 = '1'
 Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
@@ -13,7 +31,7 @@ $payloadRoot = [Environment]::GetEnvironmentVariable(
 )
 if (-not $payloadRoot -or -not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
     [Console]::Error.WriteLine('[agent-machines] owning payload root is unavailable.')
-    exit 126
+    Exit-Entry 126 entrypoint-unavailable
 }
 $payloadRoot = (Resolve-Path -LiteralPath $payloadRoot).Path
 $scriptDir = Join-Path $payloadRoot 'scripts'
@@ -27,7 +45,7 @@ if (
     [Console]::Error.WriteLine(
         '[agent-machines] installation-context runtime resolver is unavailable.'
     )
-    exit 126
+    Exit-Entry 126 entrypoint-unavailable
 }
 
 $runtimeRoot = $legacyRoot
@@ -45,7 +63,7 @@ $policyPresent = (
 $hostExe = (Get-Process -Id $PID).Path
 if (-not $hostExe) {
     [Console]::Error.WriteLine('[agent-machines] PowerShell host executable is unavailable.')
-    exit 126
+    Exit-Entry 126 entrypoint-unavailable
 }
 
     $statusArgs = @(
@@ -68,7 +86,7 @@ if (-not $hostExe) {
         [Console]::Error.WriteLine(
             '[agent-machines] installation context could not be resolved.'
         )
-        exit 126
+        Exit-Entry 126
     }
     try {
         $resolution = ($resolutionJson -join "`n") | ConvertFrom-Json
@@ -76,7 +94,7 @@ if (-not $hostExe) {
         [Console]::Error.WriteLine(
             '[agent-machines] installation context returned malformed status.'
         )
-        exit 126
+        Exit-Entry 126
     }
     $resolutionStatus = [string]$resolution.status
     $resolutionReason = [string]$resolution.reason
@@ -139,7 +157,7 @@ if (-not $hostExe) {
             [Console]::Error.WriteLine(
                 '[agent-machines] requested installation context is not active.'
             )
-            exit 126
+            Exit-Entry 126
         }
         $runtimeRoot = $legacyRoot
     }
@@ -155,7 +173,7 @@ if (-not $hostExe) {
                 "[agent-machines] installation context blocks invocation: " +
                 "status=$resolutionStatus reason=$resolutionReason."
             )
-            exit 126
+            Exit-Entry 126
         }
         $runtimeRoot = [string]$resolution.runtimeRoot
         $context = [string]$resolution.context
@@ -164,7 +182,7 @@ if (-not $hostExe) {
             [Console]::Error.WriteLine(
                 '[agent-machines] active installation context is incomplete.'
             )
-            exit 126
+            Exit-Entry 126
         }
     }
     else {
@@ -172,7 +190,7 @@ if (-not $hostExe) {
             "[agent-machines] installation context blocks invocation: " +
             "status=$resolutionStatus reason=$resolutionReason."
         )
-        exit 126
+        Exit-Entry 126
     }
 
 function Resolve-AgentMachinesRuntime {
@@ -214,7 +232,7 @@ function Get-AdmittedRuntimePython([string]$Interpreter) {
         return $selected.Python
     } catch {
         [Console]::Error.WriteLine("[agent-machines] application runtime admission failed: $($_.Exception.Message)")
-        exit 126
+        Exit-Entry 126
     }
 }
 
@@ -237,18 +255,30 @@ function Invoke-AgentMachinesRuntime([string]$Python) {
         $pythonFlags = @('-I', '-B', '-X', 'utf8')
         $entryPath = Join-Path $scriptDir 'versioned_runtime_probe.py'
         $entryArgs = @('--plugin', 'agent-machines', '--module', 'agent_machines', '--') + $entryArgs
+    } else {
+        $entryArchive = Join-Path $scriptDir 'command-errors.pyz'
+        if (Test-Path -LiteralPath $entryArchive -PathType Leaf) {
+            $entryPath = $entryArchive
+            $entryArgs = @('run', 'agent-machines', 'agent-machines-runtime', 'agent_machines', '--') + $entryArgs
+        } else {
+            [Console]::Error.WriteLine('[agent-machines] command evidence support unavailable; original command continues.')
+        }
     }
     $ErrorActionPreference = 'Continue'
     try {
-        if (-not $argumentMode -or $argumentMode -eq 'Legacy') {
+        if ($PSVersionTable.PSVersion -lt [version]'7.3' -or
+            -not $argumentMode -or $argumentMode -eq 'Legacy') {
             $json = ConvertTo-Json -InputObject @($entryPath, $entryArgs) -Depth 4 -Compress
             $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
             $runtimeBootstrap = "import base64,json,runpy,sys;path,args=json.loads(base64.b64decode(sys.argv[1]));sys.argv=[path or 'agent_machines']+args;runpy.run_path(path,run_name='__main__') if path else runpy.run_module('agent_machines',run_name='__main__',alter_sys=True)"
-            & $Python @pythonFlags -c $runtimeBootstrap $encoded
+            if ($hasPipelineInput) { $pipelineInput | & $Python @pythonFlags -c $runtimeBootstrap $encoded }
+            else { & $Python @pythonFlags -c $runtimeBootstrap $encoded }
         } elseif ($entryPath) {
-            & $Python @pythonFlags $entryPath @entryArgs
+            if ($hasPipelineInput) { $pipelineInput | & $Python @pythonFlags $entryPath @entryArgs }
+            else { & $Python @pythonFlags $entryPath @entryArgs }
         } else {
-            & $Python -m agent_machines @forwardArgs
+            if ($hasPipelineInput) { $pipelineInput | & $Python -m agent_machines @forwardArgs }
+            else { & $Python -m agent_machines @forwardArgs }
         }
     } finally {
         $ErrorActionPreference = $previousEap
@@ -421,14 +451,14 @@ if ($readOnlyRuntimeEntry) {
     [Console]::Error.WriteLine(
         "[agent-machines] $operation requires an already provisioned runtime; use the native setup owner."
     )
-    exit 1
+    Exit-Entry 1 python-unavailable
 }
 if ($env:AGENT_MACHINES_NO_SELFPROVISION) {
     [Console]::Error.WriteLine(
         '[agent-machines] runtime not provisioned ' +
         '(AGENT_MACHINES_NO_SELFPROVISION set).'
     )
-    exit 1
+    Exit-Entry 1 python-unavailable
 }
 
 $installer = Join-Path $scriptDir 'init.ps1'
@@ -436,7 +466,7 @@ if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
     [Console]::Error.WriteLine(
         "[agent-machines] payload installer not found: $installer"
     )
-    exit 127
+    Exit-Entry 127 entrypoint-unavailable
 }
 [Console]::Error.WriteLine(
     '[agent-machines] runtime not provisioned -- provisioning from the owning payload.'
@@ -453,16 +483,16 @@ if ($actualMode -ceq 'namespaced') {
             '[agent-machines] deactivation-pending installation cannot ' +
             'provision a new runtime.'
         )
-        exit 126
+        Exit-Entry 126
     }
     $provisionStatus = Invoke-AgentMachinesInstaller $installer 'cell-provision'
-    if ($provisionStatus -ne 0) { exit $provisionStatus }
+    if ($provisionStatus -ne 0) { Exit-Entry $provisionStatus bootstrap-failed }
     $python = Resolve-AgentMachinesRuntime
     if ($python) { Invoke-AgentMachinesRuntime $python }
     [Console]::Error.WriteLine(
         '[agent-machines] provisioning completed without a resolvable runtime.'
     )
-    exit 1
+    Exit-Entry 1 bootstrap-failed
 }
 
 if (-not (Test-Path -LiteralPath $runtimeRoot)) {
@@ -488,7 +518,7 @@ try {
     if ($python) { Invoke-AgentMachinesRuntime $python }
 
     $provisionStatus = Invoke-AgentMachinesInstaller $installer 'stamp'
-    if ($provisionStatus -ne 0) { exit $provisionStatus }
+    if ($provisionStatus -ne 0) { Exit-Entry $provisionStatus bootstrap-failed }
     $snapshot = ''
     try {
         $snapshot = ([IO.File]::ReadAllText(
@@ -508,10 +538,10 @@ try {
             "[agent-machines] stamped snapshot installer not found: " +
             $snapshotInstaller
         )
-        exit 127
+        Exit-Entry 127 entrypoint-unavailable
     }
     $provisionStatus = Invoke-AgentMachinesInstaller $snapshotInstaller 'provision'
-    if ($provisionStatus -ne 0) { exit $provisionStatus }
+    if ($provisionStatus -ne 0) { Exit-Entry $provisionStatus bootstrap-failed }
 
     $python = Resolve-AgentMachinesRuntime
     if ($python) { Invoke-AgentMachinesRuntime $python }
@@ -521,4 +551,4 @@ try {
 [Console]::Error.WriteLine(
     '[agent-machines] provisioning completed without a resolvable runtime.'
 )
-exit 1
+Exit-Entry 1 bootstrap-failed

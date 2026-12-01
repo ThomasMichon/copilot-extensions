@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -102,14 +101,9 @@ def test_powershell_cold_readers_select_managed_python_before_policy(
     )
     runner = tmp_path / "reader.ps1"
     if entry == "runtime-gate.ps1":
-        admission = re.search(
-            r"(?ms)^function Assert-AutomaticRuntimeReconcile\s.*?^\}",
-            (scripts / entry).read_text(encoding="utf-8"),
-        )
-        assert admission
         body = (
             f"$payloadRoot = {quote(payload)}\n$runtimeRoot = {quote(root)}\n"
-            + admission.group(0)
+            + fixture.runtime_gate_function("Assert-AutomaticRuntimeReconcile", path=scripts / entry)
             + "\nAssert-AutomaticRuntimeReconcile\nthrow 'provision boundary reached'\n"
         )
     else:

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import Any, cast
 
 import pytest
 
@@ -19,6 +20,45 @@ from .managed_command_fixture import (
 )
 
 __all__ = ["packaged_command", "prepared_python"]
+
+
+def _read_evidence(
+    python: Path, payload: Path, environment: dict[str, str], mode: str = "recent",
+) -> dict[str, Any]:
+    result = subprocess.run(
+        [str(python), "-I", "-B", str(payload / "scripts/command-errors.pyz"), mode],
+        env=environment, capture_output=True, text=True, encoding="utf-8",
+        timeout=15, creationflags=HEADLESS,
+    )
+    assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
+    return cast(dict[str, Any], json.loads(result.stdout))
+
+
+def _evidence_failure(
+    python: Path, payload: Path, environment: dict[str, str],
+    evidence: dict[str, Any], stderr: str,
+) -> str:
+    code = (
+        "import ctypes,sys;sys.path.insert(0,sys.argv[1]);"
+        "from _command_evidence.process_telemetry.command_errors import _prepare,default_directory;"
+        "print('fixture evidence preparation',flush=True)\n"
+        "try:\n"
+        " _prepare(default_directory())\n"
+        "except Exception:\n"
+        " print('fixture evidence preparation errno='+str(ctypes.get_errno()),flush=True)\n"
+        " raise\n"
+        "print('fixture evidence preparation passed')"
+    )
+    try:
+        result = subprocess.run(
+            [str(python), "-I", "-B", "-c", code, str(payload / "scripts/command-errors.pyz")],
+            env=environment, capture_output=True, text=True, encoding="utf-8",
+            timeout=5, creationflags=HEADLESS,
+        )
+        diagnostic = result.stdout + result.stderr
+    except subprocess.TimeoutExpired:
+        diagnostic = "fixture evidence preparation diagnostic timed out"
+    return json.dumps(evidence) + "\n" + stderr + "\n" + diagnostic
 
 
 @pytest.mark.parametrize("host", ["bash", "pwsh", "powershell"])
@@ -40,7 +80,7 @@ def test_ready_command_admits_exact_prepared_application(
         pytest.skip(f"{host} unavailable")
     uv, application, store = prepared_python
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     root = tmp_path / "selected application's \u03bb root" if scenario == "namespaced" else home / ".agent-worktrees"
     payload = tmp_path / "source/plugins/agent-worktrees"
     shutil.copytree(packaged_command, payload)
@@ -48,6 +88,7 @@ def test_ready_command_admits_exact_prepared_application(
     if materialized:
         previous = sys.path[:]
         try:
+            sys.path.insert(0, str(REPO / "tools"))
             owner = runpy.run_path(str(REPO / "tools/materialize_installer_engine.py"))
             for source, target in owner["derived_file_pairs"](
                 REPO, payload.parents[1], copied_consumer=(PLUGIN, payload),
@@ -89,7 +130,8 @@ def test_ready_command_admits_exact_prepared_application(
     if os.name != "nt":
         for name in ("bash", "dirname", "awk", "tr", "sed", "date", "sort", "find", "wc",
                      "mktemp", "mkfifo", "sleep", "rm", "rmdir", "mkdir", "cat",
-                     "grep", "cut", "ln", "readlink", "cksum", "id",
+                     "grep", "cut", "ln", "readlink", "cksum", "id", "stat", "tail", "mv",
+                     *(("flock",) if sys.platform == "linux" else ()),
                      *(("dscl",) if sys.platform == "darwin" else ())):
             executable = shutil.which(name)
             assert executable, name
@@ -206,7 +248,10 @@ def test_ready_command_admits_exact_prepared_application(
         )
         capture.rename(capture.with_suffix(".unavailable"))
     probe = scenario in ("installer-readiness", "invocation-contract")
-    arguments = [scenario if probe else "inspect", "space value", "\u03bb", "1234", "True"]
+    arguments = [
+        scenario if probe else "inspect", "space value", "\u03bb", "1234", "True",
+        "", 'quote "inside"', "tail\\", "2026-11-30T12:00:00Z",
+    ]
     entry = payload / "bin/payload/agent-worktrees"
     if host == "bash":
         setup = (
@@ -236,6 +281,10 @@ def test_ready_command_admits_exact_prepared_application(
             "exit $LASTEXITCODE\n", encoding="utf-8-sig",
         )
         command = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(harness)]
+    unavailable_evidence = scenario == "evidence-unavailable"
+    if unavailable_evidence:
+        (scripts / "command-errors.pyz").unlink()
+    reader_payload = packaged_command if unavailable_evidence else payload
     before_slot, before_payload = snapshot(slot), snapshot(payload)
     samples: list[float] = []
     missing = scenario.startswith("missing-")
@@ -258,6 +307,17 @@ def test_ready_command_admits_exact_prepared_application(
             assert "application runtime admission" in result.stderr or "uv is unavailable" in result.stderr
             assert not result.stdout and not proof.exists() and not prune.exists()
             assert not list((root / "logs").glob("*.prune-marker.*"))
+            evidence = _read_evidence(python, reader_payload, env)
+            native_supported = (host != "bash" and os.name == "nt") or (
+                host == "bash" and sys.platform == "linux"
+            )
+            if native_supported:
+                assert any(
+                    record["source"] == "agent-worktrees-runtime-gate" and record["exit_code"] == 126
+                    for record in evidence["records"]
+                ), _evidence_failure(python, reader_payload, env, evidence, result.stderr)
+            else:
+                assert "command evidence unavailable" in result.stderr
             continue
         assert result.stdout.strip() == "application stdout" and "application stderr" in result.stderr
         assert json.loads(proof.read_text(encoding="utf-8")) == {
@@ -266,6 +326,25 @@ def test_ready_command_admits_exact_prepared_application(
             "context": str(context) if context else None, "selector": "unrelated-python",
             "isolated": int(probe), "no_bytecode": not bool(cache), "cache": str(cache) if cache else None,
         }
+        if not probe:
+            evidence = _read_evidence(python, reader_payload, env)
+            if unavailable_evidence:
+                assert "command evidence support unavailable" in result.stderr
+                assert not any(
+                    record["source"] == "agent-worktrees-runtime" for record in evidence["records"]
+                )
+            else:
+                assert any(
+                    record["source"] == "agent-worktrees-runtime" and record["code"] == "nonzero-exit"
+                    and record["exit_code"] == 37 for record in evidence["records"]
+                ), _evidence_failure(python, reader_payload, env, evidence, result.stderr)
+            assert all(
+                private not in json.dumps(evidence["records"])
+                for private in ("foreground input", "space value", "application stderr")
+            )
+            if os.name == "nt" and not unavailable_evidence:
+                traces = _read_evidence(python, reader_payload, env, "traces")
+                assert any(record["code"] == "application-system-exit" for record in traces["records"]), traces
         if scenario == "prune":
             deadline = time.monotonic() + 5
             while not prune.exists() and time.monotonic() < deadline:
@@ -286,3 +365,39 @@ def test_ready_command_admits_exact_prepared_application(
         "samples_seconds": samples, "network": "disabled", "runtime_python": "3.10.20",
         "uv_calls": len(lookups),
     }))
+
+
+@pytest.mark.parametrize("host", ["bash", "pwsh", "powershell"])
+def test_missing_evidence_archive_keeps_original_runtime_forwarding(
+    tmp_path: Path, host: str, prepared_python: tuple[Path, Path, Path],
+    packaged_command: Path, record_property: Callable[[str, object], None],
+) -> None:
+    test_ready_command_admits_exact_prepared_application(
+        tmp_path, host, "evidence-unavailable", False, prepared_python,
+        packaged_command, record_property,
+    )
+
+
+def test_evidence_preparation_diagnostic_uses_archive_namespace(
+    tmp_path: Path, prepared_python: tuple[Path, Path, Path], packaged_command: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    environment = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    diagnostic = _evidence_failure(
+        prepared_python[1], packaged_command, environment, {"records": []}, "fixture stderr",
+    )
+    assert "fixture evidence preparation" in diagnostic, diagnostic
+    assert "ModuleNotFoundError" not in diagnostic, diagnostic
+    if sys.platform in ("linux", "win32"):
+        assert "fixture evidence preparation passed" in diagnostic, diagnostic
+    assert not list(home.rglob("command-errors*.jsonl"))
+    blocked = tmp_path / "home-file"
+    blocked.write_text("not a directory", encoding="utf-8")
+    environment.update(HOME=str(blocked), USERPROFILE=str(blocked))
+    refused = _evidence_failure(
+        prepared_python[1], packaged_command, environment, {"records": []}, "fixture stderr",
+    )
+    assert "fixture evidence preparation errno=" in refused, refused
+    assert "Traceback" in refused and "ModuleNotFoundError" not in refused, refused
+    assert "fixture evidence preparation passed" not in refused, refused

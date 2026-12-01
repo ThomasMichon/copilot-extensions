@@ -33,7 +33,7 @@ prepared_python = _fixture.prepared_python
 @pytest.mark.parametrize("host", ["bash", "pwsh", "powershell"])
 @pytest.mark.parametrize("scenario", [
     "current", "lkg", "newest", "namespaced",
-    "missing-uv", "missing-provider", "missing-capture",
+    "missing-uv", "missing-provider", "missing-capture", "archive-unavailable", "zero-report",
 ])
 @pytest.mark.parametrize("materialized", [False, True], ids=["raw", "materialized"])
 def test_ready_command_admits_exact_prepared_application(
@@ -48,7 +48,7 @@ def test_ready_command_admits_exact_prepared_application(
         pytest.skip(f"{host} unavailable")
     uv, application, store = prepared_python
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     legacy = home / ".agent-ssh"
     root = tmp_path / "selected application's \u03bb root" if scenario == "namespaced" else legacy
     payload = tmp_path / "source/plugins/agent-ssh"
@@ -58,6 +58,7 @@ def test_ready_command_admits_exact_prepared_application(
     if materialized:
         previous = sys.path[:]
         try:
+            sys.path.insert(0, str(REPO / "tools"))
             owner = runpy.run_path(str(REPO / "tools/materialize_installer_engine.py"))
             for source, target in owner["derived_file_pairs"](
                 REPO, payload.parents[1], copied_consumer=(PLUGIN, payload),
@@ -110,6 +111,17 @@ def test_ready_command_admits_exact_prepared_application(
             env.pop(name)
     slot = root / "versions/1.2.3"
     python = prepare_application(uv, application, slot, env)
+    if scenario == "zero-report":
+        application_module = slot / (
+            "Lib/site-packages/agent_ssh/__main__.py" if os.name == "nt"
+            else "lib/python3.10/site-packages/agent_ssh/__main__.py"
+        )
+        application_module.write_text(
+            application_module.read_text(encoding="utf-8").replace(
+                "raise SystemExit(37)",
+                "import logging; logging.error('private reported value'); raise SystemExit(0)",
+            ), encoding="utf-8",
+        )
     if scenario != "newest":
         (root / ("last-known-good" if scenario == "lkg" else "current-version")).write_text(
             "1.2.3\n", encoding="utf-8",
@@ -149,7 +161,9 @@ def test_ready_command_admits_exact_prepared_application(
             "bootstrap-capture.ps1" if os.name == "nt" else "versioned_runtime_native.ps1"
         )
         capture.rename(capture.with_suffix(".unavailable"))
-    arguments = ["inspect", "space value", 'quote"value', "", "end\\", "\u03bb", "1234", "True"]
+    if scenario == "archive-unavailable":
+        (scripts / "command-errors.pyz").rename(scripts / "unavailable.pyz")
+    arguments = ["inspect", "space value", 'quote"value', "", "end\\", "\u03bb", "2026-11-30", "1234", "True"]
     command = [shell, str(payload / "bin/agent-ssh"), *arguments]
     descriptors = tmp_path / "inherited-fds"
     if host == "bash" and scenario == "current":
@@ -166,7 +180,9 @@ def test_ready_command_admits_exact_prepared_application(
         harness = tmp_path / "invoke.ps1"
         quoted = ",".join("'" + value.replace("'", "''") + "'" for value in arguments[:-2])
         harness.write_text(
-            "$PSNativeCommandArgumentPassing='Legacy'\n"
+            ("$PSNativeCommandArgumentPassing='Standard'\n" if scenario == "zero-report" else
+             "$PSNativeCommandArgumentPassing='Legacy'\n")
+            +
             f"$port=1234\n$enabled=$true\n$forward=@({quoted}) + @($port,$enabled)\n"
             f"& '{str(payload / 'bin/agent-ssh.ps1').replace(chr(39), chr(39)*2)}' @forward\n"
             "exit $LASTEXITCODE\n", encoding="utf-8-sig",
@@ -185,7 +201,8 @@ def test_ready_command_admits_exact_prepared_application(
         assert not Path(env["AMBIENT_MARKER"]).exists()
         assert "installer should not run" not in result.stderr, result.stdout + result.stderr
         assert snapshot(slot) == original_slot and snapshot(payload) == original_payload
-        assert result.returncode == (126 if missing else 37), result.stdout + result.stderr
+        expected_code = 126 if missing else 0 if scenario == "zero-report" else 37
+        assert result.returncode == expected_code, result.stdout + result.stderr
         lookups = uv_log.read_text(encoding="utf-8").splitlines() if uv_log.exists() else []
         assert lookups == ([] if missing else [expected_lookup] * (cycle + 1)), result.stdout + result.stderr
         assert calls.read_text(encoding="utf-8").splitlines() == (
@@ -207,6 +224,28 @@ def test_ready_command_admits_exact_prepared_application(
                 [f"application-fd-{fd}" for fd in range(5, 10)]
                 + [f"caller-fd-{fd}" for fd in range(5, 10)]
             ) * (cycle + 1)
+    if os.name == "nt" and scenario in ("current", "zero-report"):
+        for operation, expected in (
+            ("traces", "application-system-exit"),
+            ("recent", "error-log-record" if scenario == "zero-report" else "nonzero-exit"),
+        ):
+            reader = subprocess.run(
+                [str(python), "-I", str(scripts / "command-errors.pyz"), operation, "--limit", "50"],
+                env=env, capture_output=True, text=True, timeout=15, creationflags=HEADLESS,
+            )
+            assert reader.returncode == 0, reader.stderr
+            records = json.loads(reader.stdout)["records"]
+            matching = [
+                item for item in records
+                if item["source"] == "agent-ssh-runtime" and item["code"] == expected
+            ]
+            assert len(matching) == 2, reader.stdout
+            if operation == "traces":
+                assert all(item["exit_code"] == expected_code for item in matching)
+            assert "private reported value" not in json.dumps(records)
+            assert "foreground input" not in json.dumps(records)
+    if scenario == "archive-unavailable":
+        assert "evidence support unavailable; original command continues" in result.stderr
     record_property("ssh_command_admission", json.dumps({
         "shell": host, "scenario": scenario, "materialized": materialized,
         "samples_seconds": samples, "network": "disabled", "runtime_python": "3.10.20",

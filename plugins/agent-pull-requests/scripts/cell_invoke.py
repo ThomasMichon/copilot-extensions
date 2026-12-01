@@ -267,9 +267,21 @@ def execute(arguments: list[str], *, bootstrap: bool = False) -> int:
         COPILOT_EXTENSIONS_CONTEXT=status["context"], COPILOT_PLUGIN_ROOT=str(PAYLOAD),
         AGENT_RT_ROOT=str(root),
     )
+    command = [python_entry, "-I", "-m", "agent_pull_requests", *arguments]
+    archive = PAYLOAD / "scripts" / "command-errors.pyz"
+    if archive.is_file():
+        command = [
+            python_entry, "-I", str(archive), "run", PLUGIN,
+            "agent-pull-requests-runtime", "agent_pull_requests", "--", *arguments,
+        ]
+    else:
+        print(
+            "[agent-pull-requests] command evidence support unavailable; original command continues.",
+            file=sys.stderr,
+        )
     # Windows execv does not preserve the native target's exit status.
     return subprocess.run(  # noqa: S603 -- canonically validated same-cell target, argv only
-        [python_entry, "-I", "-m", "agent_pull_requests", *arguments],
+        command,
         env=environment, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
         check=False, **adapter.process_helpers().no_window_kwargs(),
     ).returncode
