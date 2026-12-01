@@ -189,6 +189,7 @@ def test_ready_command_admits_exact_prepared_application(
     original_slot, original_payload = snapshot(slot), snapshot(payload)
     samples: list[float] = []
     expected_lookup = f"python find --no-project --managed-python --no-python-downloads {python}"
+    incomplete = False
     for cycle in range(1 if missing else 2):
         started = time.monotonic()
         result = subprocess.run(
@@ -209,6 +210,7 @@ def test_ready_command_admits_exact_prepared_application(
             assert "application runtime admission" in result.stderr or "uv is unavailable" in result.stderr
             assert not result.stdout and not proof.exists(), result.stdout + result.stderr
             continue
+        incomplete = incomplete or "Automatic command evidence incomplete" in result.stderr
         suffix_hash = hashlib.sha256(str(root).lower().encode()).hexdigest()[:12]
         assert result.stdout.strip() == "application stdout" and "application stderr" in result.stderr
         assert json.loads(proof.read_text(encoding="utf-8")) == {
@@ -237,7 +239,16 @@ def test_ready_command_admits_exact_prepared_application(
             item for item in records
             if item["source"] == "agent-logger-runtime" and item["code"] == "application-system-exit"
         ]
-        assert len(returned) == 2 and all(item["exit_code"] == 37 for item in returned), reader.stdout
+        started = [
+            item for item in records
+            if item["source"] == "agent-logger-runtime" and item["code"] == "application-start"
+        ]
+        assert all(item["exit_code"] == 37 for item in returned), reader.stdout
+        # Shutdown delivery is bounded; dropped evidence must be reported, never silent.
+        if incomplete:
+            assert len(started) == 2 and len(returned) <= 2, reader.stdout
+        else:
+            assert len(returned) == 2, reader.stdout
         assert "foreground input" not in json.dumps(records)
     if scenario == "archive-unavailable":
         assert "evidence support unavailable; original command continues" in result.stderr
