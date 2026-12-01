@@ -1,0 +1,9 @@
+{
+  "comment": "Fleet monitor never steers operator-guided exploratory agents; goals are set with the operator first",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}

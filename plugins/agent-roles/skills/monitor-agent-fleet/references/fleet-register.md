@@ -19,7 +19,7 @@ the checkpoint. One row per assigned agent:
 | Host | Machine or environment that runs it |
 | Duty | Assigned duty or charter reference from the assignment map |
 | State | `running`, `live-idle`, `dormant`, `held`, `stopped for maintenance`, `recovering`, `unobserved`, `terminal` or `unknown` |
-| Path to finalization | For a non-indefinite target: remaining acceptance, next step, owner, blocker and ending (`complete` or `park`, park only after its PR, effort-transfer and obligation gates pass); for an exploratory target (no goal yet), the next step is goal establishment or conclusion, with no completion pressure while it is engaged with the operator; `indefinite` only for an indefinite charter. See [path to finalization](path-to-finalization.md) |
+| Path to finalization | For a non-indefinite target: remaining acceptance, next step, owner, blocker and ending (`complete` or `park`, park only after its PR, effort-transfer and obligation gates pass); for an exploratory target (no goal yet), owner `operator` and next step "set a goal with the operator, or conclude"; the monitor sends that agent no steer; `indefinite` only for an indefinite charter. See [path to finalization](path-to-finalization.md) |
 | Last observed | Time and native reader of the last observation |
 | Source | Evidence reference, such as a reader result or a recovery record |
 

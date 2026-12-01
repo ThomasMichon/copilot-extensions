@@ -67,16 +67,19 @@ An indefinite charter, such as a standing reviewer or a host maintainer, has
 no path to finalization. Record it as `indefinite` and judge it by its own
 service measures.
 
-Only an indefinite charter is exempt. An **exploratory** target (no goal set
-yet) is not indefinite, so it also gets a recorded path to finalization. Its
-next step is to establish a goal or to conclude the exploration, and its owner
-is the operator exchange or the head agent. While it is engaged with the
-operator it keeps the light-touch treatment from
-[agent charters](agent-charters.md): no complete, park or rework steer, and
-the operator wait is a required wait. An exploratory target that is idle or
-dormant with no goal and no open operator exchange is reported to the operator
-with a recommended ending (set a goal, or park and finalize). Once a goal is
-established, its path names the acceptance and the ending as above.
+Only an indefinite charter is exempt. An **exploratory** target (open-ended,
+operator-guided work with no goal set yet) is not indefinite, so the monitor
+also records a path for it, but that path belongs to the operator. Its next
+step is to establish a goal with the operator or to conclude the exploration,
+and its owner is the operator. **The monitor does not interfere with
+exploration**: it sends the exploratory agent no steer of any kind, and treats
+the operator wait as a required wait (see the light-touch rule in
+[agent charters](agent-charters.md#light-touch-for-exploratory-agents)). When
+an exploratory target is idle or dormant with no open operator exchange, the
+monitor reports it to the operator with a proposed goal, or a recommendation
+to conclude and finalize. After the operator sets a goal, the target becomes a
+completion target: its path names the acceptance and the ending as above, and
+the monitor drives it.
 
 ## Resuming dormant and crashed agents
 
