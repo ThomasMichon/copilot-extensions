@@ -121,6 +121,12 @@ payload path before starting the monitor. The result was
 `ApplicationStartupUncertain`, not a missing package. Give the app a native
 slot-owned setup/command-publication path, retain its state/one-writer
 contract, and keep marketplace-specific publication on the legacy route.
+An independent read from the installed `1e2df1df5678` Worktrees interpreter,
+with no plugin context or staged-from input, found `_aw_runtime_home()` equal
+to `legacy_install_dir()`, not the app root or its `state/`. No monitor was
+started. Changing only the failing lookup could therefore aim a new monitor
+at legacy state. Prove the incoming monitor, control endpoint, native lock,
+child launch and shutdown all use this installation's own namespace.
 Test with the marketplace absent and its environment unset, from a copied
 slot and prebuilt wheels; prove actual monitor readiness and clean shutdown.
 Apply the same test to other apps, especially optional connector registration.
