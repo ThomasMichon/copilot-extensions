@@ -194,9 +194,9 @@ def test_native_start_port_policy_with_unrelated_healthy_legacy_tcp(
     try:
         assert not (run_dir / "endpoint.json").exists()
         assert cli.cmd_start(None) == 0
-        assert len(launches) == int(tagged)
-        assert (selected.received is not None) is tagged
-        assert (unrelated.received is None) is tagged
+        assert launches == [["--tcp-port", "0", "--foreground"]]
+        assert selected.received is not None
+        assert unrelated.received is None
     finally:
         selected.close()
         unrelated.close()

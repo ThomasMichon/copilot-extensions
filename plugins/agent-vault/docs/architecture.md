@@ -105,7 +105,7 @@ The resolver also supports legacy flat global keys (`kpdb`, `group`/`vault_group
 
 The daemon is local-only. It serves the same newline-framed JSON protocol over the transports that are available on the host:
 
-- POSIX: a Unix socket (`AGENT_VAULT_SOCKET`, default currently `/tmp/agent-vault-service.sock`) and a loopback TCP listener (`127.0.0.1:<resolved port>`, default `19999`). If TCP bind fails but the Unix socket is up, the daemon keeps serving over the socket.
+- POSIX: a Unix socket (`AGENT_VAULT_SOCKET`, default currently `/tmp/agent-vault-service.sock`) and an OS-assigned loopback TCP listener. If TCP bind fails but the Unix socket is up, the daemon keeps serving over the socket.
 - Windows: loopback TCP plus a best-effort named pipe (`AGENT_VAULT_PIPE`, default `\\.\pipe\agent-vault`). The named pipe is the preferred advertised endpoint when it binds; TCP is advertised as an alternate for WSL/host-boundary callers.
 
 On startup the daemon writes a rendezvous file at `~/.agent-vault/run/endpoint.json` (`AGENT_VAULT_RUN_DIR` overrides) using `src/agent_vault/rendezvous.py`. Clients resolve in this order:
@@ -116,7 +116,17 @@ On startup the daemon writes a rendezvous file at `~/.agent-vault/run/endpoint.j
 4. Legacy fixed Unix socket / TCP fallback.
 5. Registered extension transports. `before_builtin=True` transports run before built-ins; default transports run after built-ins fail.
 
-This matches the discovery/transport patterns while preserving the legacy fixed port for backward compatibility.
+Native listeners bind port zero by default and advertise the actual bound port.
+The historical `19999` value, including a retained repository/global setting,
+remains a client compatibility value, not a fixed default listener. Explicit
+non-default configured ports retain their behavior. A service `--tcp-port`
+argument overrides the listener; `AGENT_VAULT_BIND_PORT` selects its default when
+the client port has not been explicitly configured.
+
+Ordinary commands retain legacy dialing for older services, but startup
+qualification requires a discovered endpoint or a selected extension transport.
+An unrelated Windows/WSL listener at the legacy TCP address cannot satisfy
+`start`, `ensure_service` or post-launch readiness.
 
 Detached startup retains the lexical absolute home selection for custody
 checks. A linked home or parent is refused before creating the runtime directory

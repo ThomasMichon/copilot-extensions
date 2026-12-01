@@ -1,0 +1,9 @@
+{
+  "comment": "Use discovered OS-assigned Vault listener ports and qualify native startup against the selected endpoint.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}

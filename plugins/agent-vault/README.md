@@ -382,6 +382,14 @@ agent-vault which
 agent-vault which --json
 ```
 
+Native TCP listeners use OS-assigned loopback ports and publish their actual
+address in `run/endpoint.json`; named pipes and Unix sockets remain preferred.
+The historical default port, including a retained `19999` setting, no longer
+reserves a shared Windows/WSL TCP address. Explicit non-default configured ports
+and service `--tcp-port` overrides remain available. Clients discover the
+running endpoint without a configuration edit. Startup never treats an
+undiscovered legacy TCP listener as proof that the selected service is running.
+
 ## Daily use
 
 ```bash
