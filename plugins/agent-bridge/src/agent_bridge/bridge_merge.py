@@ -8,13 +8,18 @@ from typing import Any
 def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     """Prefer positive current evidence without turning history into ownership."""
     ordered = sorted(rows, key=lambda row: str((row.get("route") or {}).get("host") or ""))
-    active = [
+    qualified = [row for row in ordered if type(row.get("active")) is bool]
+    active = [row for row in qualified if row["active"]] or qualified or [
         row
         for row in ordered
         if row.get("live") is True
         or row.get("control") == "registered"
         or row.get("control_reason") == "identity_ambiguous"
     ]
+    active.extend(
+        row for row in ordered
+        if row.get("control_reason") == "identity_ambiguous" and row not in active
+    )
     current_ids = {
         value
         for row in active
@@ -43,7 +48,7 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     )
     candidates = active or ordered
     if native:
-        candidates = [row for row in candidates if row.get("session_id") == native] or candidates
+        candidates = [row for row in ordered if row.get("session_id") == native] or candidates
     primary = max(
         candidates,
         key=lambda row: (
@@ -97,6 +102,20 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
             }
         ),
     )
+    if any("active" in row for row in ordered):
+        matching = [row for row in ordered if native and row.get("session_id") == native]
+        activity = {row["active"] for row in matching if type(row.get("active")) is bool}
+        confirmed = next(iter(activity)) if len(activity) == 1 and not ambiguous else None
+        merged["active"] = confirmed
+        merged["activity_reason"] = (
+            None if confirmed is True
+            else next((
+                row.get("activity_reason") for row in matching if row.get("active") is False
+            ), "process-exited") if confirmed is False
+            else "native_activity_conflict" if len(activity) > 1
+            else "native_identity_unconfirmed" if ambiguous
+            else "native_process_unconfirmed"
+        )
     routes = []
     for row in ordered:
         route = row.get("route")

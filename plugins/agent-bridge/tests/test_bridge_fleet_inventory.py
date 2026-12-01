@@ -707,7 +707,10 @@ def test_source_cli_negotiates_and_reads_real_inventory_without_native_execution
                 assert row["session_id"] == "native-real"
                 assert row["worktree_id"] == bound.entry.id
                 assert row["control"] == "registered"
-                assert calls == ["/health", "/api/v1/bridges"]
+                expected_calls = ["/health", "/api/v1/bridges"]
+                if operation == "show" and capability == 2:
+                    expected_calls.append("/health")
+                assert calls == expected_calls
         else:
             with pytest.raises(SystemExit) as refused:
                 cli.main(argv)

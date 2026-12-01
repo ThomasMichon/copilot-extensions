@@ -438,6 +438,8 @@ function Write-Step { param([string]$Msg) Write-Host "  ...    $Msg" -Foreground
 function Write-Warn { param([string]$Msg) Write-Host "  [WARN] $Msg" -ForegroundColor Yellow }
 
 . (Join-Path $PSScriptRoot 'installer-engine.ps1')
+. (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+$script:BridgeInstallerSelection = $null
 
 Set-Item -Path Function:Ensure-UvShared -Value ${function:Ensure-Uv}
 Set-Item -Path Function:Invoke-UvPipInstallResilientShared -Value ${function:Invoke-UvPipInstallResilient}
@@ -662,20 +664,9 @@ function Ensure-RuntimeSlotRetention {
 
 function Get-BootstrapPython {
     if ($WheelProfile) { return $WheelPython }
-    if ($env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON) {
-        return $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON
-    }
-    <# A python to run the stdlib-only versioned_runtime.py helper BEFORE the
-       slot venv exists (e.g. the pre-build toss). Prefers a signed base python,
-       then python3/python on PATH. Returns $null if none found. #>
-    $sb = Get-SignedBasePython
-    if ($sb) { return $sb }
-    foreach ($cand in 'python3', 'python') {
-        $c = Get-Command $cand -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch 'WindowsApps' } | Select-Object -First 1
-        if ($c) { return $c.Source }
-    }
-    return $null
+    if ($script:driverPython) { return $script:driverPython }
+    if (-not $script:BridgeInstallerSelection) { Initialize-BridgeBootstrap -Operation Inspect }
+    return $script:BridgeInstallerSelection.Python
 }
 
 function Get-SourceRuntimeIdentity {
@@ -706,9 +697,8 @@ function Initialize-SourceRuntime {
     } catch [System.IO.DirectoryNotFoundException] {
         if (-not (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN)) { return }
     }
-    if (-not $WheelProfile -and -not $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON) {
-        $seedPython = Resolve-NativeBootstrapPython -Action $Action -Root $InstallDir
-        if ($seedPython) { $env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON = $seedPython }
+    if (-not $WheelProfile -and -not $script:driverPython -and -not $script:BridgeInstallerSelection) {
+        Initialize-BridgeBootstrap -Operation Inspect
     }
     $script:SourceRuntimeIdentity = Get-SourceRuntimeIdentity
     $script:SrcVersion = ($SourceRuntimeIdentity | ConvertFrom-Json).runtime_version
@@ -2691,6 +2681,26 @@ function Materialize-SnapshotInstallerEngine {
             Copy-Item -LiteralPath $source -Destination $destination -Force
         }
     }
+    $support = Get-BridgeInstallerSupport
+    foreach ($name in @(
+        'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
+        'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+    )) {
+        $source = Join-Path $support $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
+    $nativeSupport = if ($support -eq $PSScriptRoot) { $support }
+        else { Join-Path $PSScriptRoot '../../../libs/agent-procutil/src/agent_procutil' }
+    foreach ($name in @('native_owned.sh', 'native_capture.sh')) {
+        $source = Join-Path $nativeSupport $name
+        $destination = Join-Path $scriptsDir $name
+        if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Force
+        }
+    }
     $installSh = Join-Path $scriptsDir 'install.sh'
     if (Test-Path $installSh) {
         $shText = [System.IO.File]::ReadAllText($installSh)
@@ -4189,6 +4199,17 @@ function Write-InstallerLifecycle {
     }
 }
 
+if (-not $WheelProfile -and -not $driverPython -and -not $ForceTaskRepair) {
+    if (-not $DryRun -and $Action -in @('install', 'update', 'provision')) {
+        if (-not (Ensure-Uv)) { throw 'UV prerequisite setup failed before installer helper preparation.' }
+        Initialize-BridgeBootstrap -Operation Prepare
+    } elseif ($Action -in @('stamp', 'status') -and (
+        (Test-Path Env:\COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) -or
+        (Get-Item -LiteralPath (Join-Path $PluginDir 'runtime-source.json') -Force -ErrorAction SilentlyContinue)
+    )) {
+        Initialize-BridgeBootstrap -Operation Inspect
+    }
+}
 $script:InstallerLifecycleAction = if ($ForceTaskRepair) { '' }
     elseif ($Action -in @('install', 'provision')) { 'install' }
     elseif ($Action -in @('update', 'start', 'stop')) { $Action } else { '' }

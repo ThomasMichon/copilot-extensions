@@ -54,16 +54,29 @@ async def list_bridges(
     request: Request, project: str | None = None, machine: str | None = None,
     namespace: str | None = None, status: str | None = None, live: bool = False,
     hosts: str | None = None, local_only: bool = False, include_retained_managed: bool = False,
+    active: bool = False,
+    fleet: bool = False, excluded_hosts: str | None = None,
 ) -> dict[str, Any]:
     from .bridge_inventory import inventory
-    from .bridge_fleet_inventory import fleet_inventory
+    from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
     from .remote_errors import RemoteBridgeError
 
     scope = dict(project=project, machine=machine, namespace=namespace, status=status, live=live)
+    if active:
+        scope["active"] = True
+    if fleet and (hosts is not None or local_only) or excluded_hosts is not None and not fleet:
+        raise HTTPException(400, detail="fleet conflicts with explicit hosts/local_only; exclusions require fleet")
     if include_retained_managed:
-        if hosts is not None:
+        if hosts is not None or fleet:
             raise HTTPException(400, detail="retained managed expansion is a local coordinator lookup")
         scope["include_retained_managed"] = True
+    if fleet:
+        try:
+            return await declared_fleet_inventory(
+                request, excluded_hosts.split(",") if excluded_hosts is not None else [], **scope,
+            )
+        except (ValueError, RemoteBridgeError) as error:
+            raise HTTPException(400, detail=str(error)) from error
     if hosts is not None:
         if local_only:
             raise HTTPException(400, detail="local_only cannot select remote hosts")

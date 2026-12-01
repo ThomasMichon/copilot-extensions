@@ -222,6 +222,9 @@ on:
       - plugins/agent-bridge/scripts/runtime-gate.ps1
       - plugins/agent-bridge/scripts/install.sh
       - plugins/agent-bridge/scripts/install.ps1
+      - plugins/agent-bridge/scripts/installer-bootstrap.sh
+      - plugins/agent-bridge/scripts/installer-bootstrap.ps1
+      - libs/payload-invocation/tests/test_bridge_installer_paths.py
       - plugins/agent-bridge/scripts/bootstrap-uv.ps1
       - plugins/agent-bridge/scripts/bootstrap-uv.sh
       - plugins/agent-bridge/tests/test_managed_service_launcher_sh.py
@@ -2129,7 +2132,7 @@ jobs:
     timeout-minutes: 8
     steps: *containers-ready-steps
 
-  ssh-ready-admission-windows:
+  ssh-installer-admission-windows:
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -2138,7 +2141,7 @@ jobs:
     env:
       SSH_QUALIFICATION_SHELL: ${{ matrix.host }}
     timeout-minutes: 8
-    steps: &ssh-ready-steps
+    steps: &ssh-installer-steps
       - *command-native-checkout
       - *command-native-python
       - *command-native-uv
@@ -2262,6 +2265,22 @@ jobs:
           assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
           and r['ambient_calls']==0 for r in reports);
           print(json.dumps({'ssh_prepared_uninstall':reports},sort_keys=True))"
+
+  ssh-ready-admission-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [powershell, pwsh]
+    env:
+      SSH_QUALIFICATION_SHELL: ${{ matrix.host }}
+    timeout-minutes: 8
+    steps: &ssh-ready-steps
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - *installer-management-bash
       - name: Qualify native SSH drift metadata and retained Linux handoff
         if: runner.os != 'Windows'
         shell: bash
@@ -2311,6 +2330,20 @@ jobs:
           and r['uv_calls']==(0 if r['scenario'].startswith('missing-') else 2)
           and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'ssh_command_admission':reports},sort_keys=True))"
+
+  ssh-installer-admission-linux:
+    runs-on: ubuntu-latest
+    env:
+      SSH_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *ssh-installer-steps
+
+  ssh-installer-admission-macos:
+    runs-on: macos-latest
+    env:
+      SSH_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *ssh-installer-steps
 
   ssh-ready-admission-linux:
     runs-on: ubuntu-latest
@@ -3017,6 +3050,116 @@ jobs:
       MACHINES_QUALIFICATION_SHELL: bash
     timeout-minutes: 8
     steps: *machines-ready-steps
+
+  bridge-bootstrap-admission-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [powershell, pwsh]
+    env:
+      BRIDGE_QUALIFICATION_SHELL: ${{ matrix.host }}
+    timeout-minutes: 8
+    steps: &bridge-bootstrap-steps
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - *installer-management-bash
+      - name: Qualify raw Bridge early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-bridge and raw and ${{ env.BRIDGE_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/bridge-seed/raw
+      - name: Qualify materialized Bridge early managed installer bootstrap
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_codespaces_installer_bootstrap.py --allow-explicit-tiers
+          -k "agent-bridge and materialized and ${{ env.BRIDGE_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/bridge-seed/materialized
+      - name: Require every Bridge helper and retained-owner control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.BRIDGE_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-seed').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          windows=os.environ['QUALIFIED_SHELL']!='bash';
+          expected=26 if windows else 56;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='codespaces_installer_seed'];
+          assert len(reports)==(22 if windows else 52)
+          and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {r['plugin'] for r in reports}=={'agent-bridge'};
+          modes={'Prepare','Inspect','missing-uv','missing-request','unprepared','cold-uv',
+          'source-install','source-stamp','source-status','status'};
+          assert {r['mode'] for r in reports}==
+          (modes|({'snapshot'} if windows else {'source-start','source-stop'}));
+          assert {r['materialized'] for r in reports}=={False,True};
+          assert all(r['network']=='disabled' and r['bootstrap_python']=='3.11.18'
+          and r['ambient_calls']==0 and len(r['samples_seconds'])==(2 if r['mode'] in ('Prepare','Inspect') else 1)
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          bound=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_bound_bootstrap'];
+          assert len(bound)==(4 if windows else 0);
+          assert not windows or {(r['materialized'],r['binding']) for r in bound}==
+          {(m,b) for m in (False,True) for b in ('wheel','driver')};
+          assert all(r['shell']==os.environ['QUALIFIED_SHELL'] and r['network']=='disabled'
+          and r['ambient_calls']==r['uv_calls']==0 for r in bound);
+          cached=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_cached_uv_root'];
+          assert len(cached)==(0 if windows else 28);
+          assert windows or {(r['materialized'],r['action'],r['root_name'],r['uv_location']) for r in cached}==
+          {(m,a,r,u) for m in (False,True) for a in ('stamp','status')
+          for r,u in [*((r,u) for r in ('custom bridge root','custom\nbridge root','custom bridge root\n')
+          for u in ('cache','path')),('custom:bridge root','cache')]};
+          assert all(r['shell']=='bash' and r['network']=='disabled'
+          and r['ambient_calls']==r['acquisitions']==0 for r in cached);
+          lifecycle=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_lifecycle_bootstrap'];
+          assert len(lifecycle)==(0 if windows else 8);
+          assert windows or {(r['materialized'],r['action'],r['qualified']) for r in lifecycle}==
+          {(m,a,q) for m in (False,True) for a in ('start','stop') for q in (False,True)};
+          assert all(r['shell']=='bash' and r['network']=='disabled'
+          and r['ambient_calls']==r['acquisitions']==0
+          and r['uv_lookups']==(1 if r['qualified'] else 0) for r in lifecycle);
+          print(json.dumps({'bridge_installer_seed':reports,'bridge_bound_bootstrap':bound,
+          'bridge_cached_uv_root':cached,'bridge_lifecycle_bootstrap':lifecycle},sort_keys=True))"
+      - name: Qualify interpreter-free POSIX Bridge root normalization
+        if: runner.os != 'Windows'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_bridge_installer_paths.py --allow-explicit-tiers
+          --junit-dir qualification-evidence/bridge-paths
+      - name: Require all POSIX Bridge path controls without skips
+        if: runner.os != 'Windows'
+        run: >-
+          python -c "import json; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-paths').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==28 and len({c.attrib['name'] for c in cases})==28;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_install_path'];
+          assert len(reports)==28 and all(r['ambient_calls']==0 and r['network']=='disabled' for r in reports);
+          print(json.dumps({'bridge_install_path':reports},sort_keys=True))"
+
+  bridge-bootstrap-admission-linux:
+    runs-on: ubuntu-latest
+    env:
+      BRIDGE_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *bridge-bootstrap-steps
+
+  bridge-bootstrap-admission-macos:
+    runs-on: macos-latest
+    env:
+      BRIDGE_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps: *bridge-bootstrap-steps
 
   bridge-ready-admission-windows:
     runs-on: windows-latest

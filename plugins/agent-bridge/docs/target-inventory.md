@@ -133,6 +133,49 @@ and `complete`. It requires the caller's project, explicit `--project REPO`, or
 explicit `--all-projects`. `--machine`, `--namespace`, `--status` and `--live`
 filter the same projection. It does not ensure the Bridge service.
 
+For active conversations across declared sources, use:
+
+```text
+agent-bridge list --active --fleet --json
+```
+
+`--active` requires the executing daemon's `bridge_activity: 1` capability.
+Rows add `active: true|false|null` and `activity_reason`; existing `status` and
+`live` meanings remain compatible. A current workspace owner's native process
+IDs or a matching native execution owner can establish activity. A surviving
+extension, warm mux or cached process hint alone cannot. Unknown native activity
+is `null`, not inactive. The active filter omits unknown rows but sets
+`activity_complete: false` and `complete: false`; it never certifies false zero.
+The response declares `activity_version: 1`.
+
+`--fleet` requires `bridge_fleet: 1`. It selects configured machine/environment
+routes and retains provider-venue coverage without starting discovery or
+guessing an SSH alias. Missing, not-ready and unsupported provider routes are
+explicit unavailable sources. Profile-load failures remain unavailable topology
+evidence even when surviving routes are healthy. An admitted provider-managed
+SSH profile remains the route owner; listing does not open an alternative interactive provider
+connection. Without an explicit `--project`, fleet listing spans projects.
+An explicit project still filters the common inventory.
+
+Multi-environment machines contribute separate declared environment aliases,
+including the coordinator's own machine. Only the matching machine and current
+platform use the local read; sibling environments use their configured SSH
+routes or remain explicitly unavailable. An environment alias excludes its
+route independently; a machine key excludes all of that machine's routes.
+
+Use repeatable `--exclude-host NAME` with `--fleet` to preserve an operational
+exclusion. The excluded source stays visible and is not contacted. An unknown
+or empty exclusion refuses before host contact. A declared SSH alias excludes its
+selected route, including a single-environment route addressed by its machine key.
+A provider venue exclusion also suppresses its mapped machine routes; those
+routes remain explicitly excluded instead of being contacted for other venues.
+`--fleet` cannot combine with explicit
+`--host` or `local_only`. Declared fleet reads retain the four-reader and
+15-second per-host limits, with a 60-second aggregate observation deadline;
+unfinished reads remain explicit failures. They do not recursively crawl peers.
+Caller cancellation cancels and settles owned fleet reads, including queued
+hosts that have not yet been contacted.
+
 The projection includes session-backed dormant worktrees, managed conversations,
 extension registrations and standalone Hosts observed by the existing inventory.
 Empty worktrees remain potential targets, not conversations. Dormant anchors
@@ -158,7 +201,8 @@ complete. Until a good snapshot exists, later nonempty degraded reads can
 update the retained identities. Explicit current-refresh requests still reject
 degraded responses. An exact cached `last_session_id` can join a native registration with missing project
 or machine metadata; conflicting scope remains separate. Live registration
-proves its own liveness. Stale workspace hints do not prove current liveness,
+proves its receiver lease, not that Copilot still serves its native session.
+Stale workspace hints do not prove current liveness,
 control or permission to resume.
 
 The represented `/live-sessions/resolve` consumer also composes missing scope
@@ -189,12 +233,15 @@ Select remote Bridge hosts explicitly with repeatable `--host`:
 
 ```text
 agent-bridge --project example --json list --host host-a --host host-b
-agent-bridge live-sessions list --all-sources --host host-a --host host-b --json
+agent-bridge list --all-projects --active --host host-a --host host-b --json
 ```
 
-The latter selects only observed live conversations across all projects,
-including managed ACP conversations and standalone Hosts. Existing
-`live-sessions list` output and its registration-only JSON array are unchanged.
+The latter selects only qualified active conversations across all projects,
+including managed ACP conversations and standalone Hosts. `live-sessions`
+listing is deprecated in favor of the common list. During the compatibility
+window its registration-only JSON array remains unchanged, with the warning
+on stderr rather than in JSON. The existing `--all-sources`/host-qualified
+listing adapter still delegates to the common projection.
 `--all` and `--supervisor` retain their registration-only meaning and cannot
 be combined with the new source-union selection.
 
@@ -618,6 +665,10 @@ legacy snapshots do not perform the extra recheck.
 The [contained source runner](../../../TESTING.md) can select
 `tests/test_bridge_inventory.py`, `tests/test_bridge_listing_cli.py` and
 `tests/test_bridge_fleet_inventory.py` with `--allow-explicit-tiers`.
+`tests/test_bridge_active_fleet.py` exercises the requested CLI through the
+real client and HTTP API, capability refusal before inventory contact,
+declared-route exclusions and unchanged deprecated JSON. It uses synthetic
+owners, not live fleet or deployment evidence.
 `tests/test_bridge_observation_cli.py` qualifies explicit local and single-host
 read/wait selection, bounded output, registration rechecks, refusal and
 unchanged legacy-option boundaries.

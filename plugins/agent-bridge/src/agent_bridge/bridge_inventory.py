@@ -6,6 +6,10 @@ import ntpath
 import posixpath
 from typing import Any
 
+from .bridge_native_activity import (
+    native_activity, observed_native_sessions, recorded_native_sessions, workspace_native_identities,
+)
+
 CAPABILITY = "bridge_inventory"
 _TERMINAL = {"stopped", "ended", "failed", "expired", "taken-over", "closed"}
 
@@ -88,6 +92,10 @@ def _identity(target: dict[str, Any]) -> tuple[str | None, str | None, str | Non
 
 def _native(item: dict[str, Any]) -> str | None:
     row = item.get("session") or item.get("registration") or item.get("worktree") or {}
+    if item.get("kind") == "worktree":
+        observed = recorded_native_sessions(row)
+        if observed:
+            return next(iter(observed)) if len(observed) == 1 else None
     if item.get("kind") == "managed":
         native = _text(row.get("acp_session_id"))
         durable = _text(row.get("durable_session_id"))
@@ -118,6 +126,11 @@ def _matches(first: dict[str, Any], second: dict[str, Any]) -> bool:
     if a[2] and b[2]:
         return a[2] == b[2]
     native_a, native_b = _native(first), _native(second)
+    if (
+        first.get("kind") == "worktree" and native_b in workspace_native_identities(first["worktree"])
+        or second.get("kind") == "worktree" and native_a in workspace_native_identities(second["worktree"])
+    ):
+        return True
     if native_a and native_b:
         return native_a == native_b
     return bool(a[1] and b[1] and a[3] and b[3] and (ntpath.isabs(a[3]) or posixpath.isabs(a[3])))
@@ -129,6 +142,12 @@ def _matches_group(item: dict[str, Any], group: list[dict[str, Any]]) -> bool:
     ):
         return False
     workspace, native = _identity(item)[2], _native(item)
+    if native and any(
+        other.get("kind") == "worktree"
+        and native in workspace_native_identities(other["worktree"])
+        for other in group
+    ):
+        return True
     return bool(
         not native
         or any(workspace and workspace == _identity(other)[2] for other in group)
@@ -149,6 +168,7 @@ def _project(
 ) -> dict[str, Any] | None:
     workspace = next((item for item in group if item.get("kind") == "worktree"), None)
     metadata = workspace["worktree"] if workspace else {}
+    owner_natives = observed_native_sessions(metadata, owner_current=owner_current)
     candidates = [item for item in group if item.get("kind") != "worktree"]
     live = [
         item
@@ -166,6 +186,7 @@ def _project(
         item["registration"]
         for item in live
         if item.get("kind") == "live" and isinstance(item.get("registration"), dict)
+        and (not owner_natives or item["registration"].get("session_id") in owner_natives)
     ]
     hosts = [
         item["registration"]
@@ -185,6 +206,7 @@ def _project(
     identities = {
         value
         for value in [
+            *(owner_natives or ()),
             *[_text(row.get("session_id")) for row in registrations],
             *[_native(item) for item in active_managed],
             *[_native(item) for item in live if item.get("kind") == "session_host"],
@@ -216,7 +238,9 @@ def _project(
     count = count if type(count) is int and count >= 0 else 0
     bound_live = metadata.get("session_bound_live") if owner_current else None
     lock_live = metadata.get("session_lock_live") if owner_current else None
-    process_live = bound_live is True or lock_live is True
+    process_live = bool(owner_natives) if owner_natives is not None else (
+        bound_live is True or lock_live is True
+    )
     if (
         not workspace
         and not live
@@ -235,7 +259,7 @@ def _project(
     )
     native = native or standalone_native or _text(metadata.get("acp_session_id"))
     positive = (
-        bool(registrations)
+        (bool(registrations) and owner_natives != set())
         or any(row.get("liveness") in {"observed", "active", "stalled"} for row in hosts)
         or any(
             row.get("status") not in _TERMINAL
@@ -252,7 +276,7 @@ def _project(
         and not any(_native(item) for item in candidates)
     ):
         return None
-    negative = bound_live is False or (
+    negative = owner_natives == set() or bound_live is False or (
         bool(session)
         and (session.get("status") in _TERMINAL or session.get("session_live") is False)
     )
@@ -279,6 +303,9 @@ def _project(
     namespace = name.split(":", 1)[0] if ":" in name else _text(venue.get("kind")) or "local"
     handle = worktree_id or _text(group[0].get("handle"))
     controlled = not ambiguous and bool(registration or current)
+    active, activity_reason = native_activity(
+        native, owner_natives=owner_natives, managed=managed, hosts=hosts, ambiguous=ambiguous,
+    )
     return {
         "handle": handle,
         "session_id": None if ambiguous else native,
@@ -306,6 +333,8 @@ def _project(
         "session_count": max(count, 1 if candidates or process_live or owner_head else 0),
         "status": status,
         "live": is_live,
+        "active": active,
+        "activity_reason": activity_reason,
         "hosting": _text(mode_session.get("mode"))
         or (
             "session_host"
@@ -362,6 +391,7 @@ def project_bridges(
     namespace: str | None = None,
     status: str | None = None,
     live: bool = False,
+    active: bool = False,
     include_retained_managed: bool = False,
 ) -> dict[str, Any]:
     """Keep assignment, liveness and control separate without hydrating metadata."""
@@ -383,6 +413,10 @@ def project_bridges(
         for value, mapping in ((_identity(item)[2], by_workspace), (_native(item), by_native)):
             if value and not any(existing is group for existing in mapping.get(value, [])):
                 mapping.setdefault(value, []).append(group)
+        if item.get("kind") == "worktree":
+            for value in workspace_native_identities(item["worktree"]):
+                if not any(existing is group for existing in by_native.get(value, [])):
+                    by_native.setdefault(value, []).append(group)
         key = path_key(item)
         if key and not any(existing is group for existing in by_path.get(key, [])):
             by_path.setdefault(key, []).append(group)
@@ -419,6 +453,7 @@ def project_bridges(
             groups.append(group)
         index(item, group)
     bridges = []
+    activity_complete = True
     for group in groups:
         workspace = next((item for item in group if item.get("kind") == "worktree"), {})
         evidence = (
@@ -453,14 +488,20 @@ def project_bridges(
             continue
         if live and row["live"] is not True:
             continue
+        activity_complete = activity_complete and row["active"] is not None
+        if active and row["active"] is not True:
+            continue
         bridges.append(row)
     return {
         "version": 1,
         "identity_version": 3 if include_retained_managed else 2,
+        "activity_version": 1,
+        "activity_complete": activity_complete,
         "bridges": bridges,
         "sources": sources,
         "complete": bool(sources)
         and all(_source_complete(value) for value in sources.values())
+        and (not active or activity_complete)
         and not any(row["control_reason"] == "identity_ambiguous" for row in bridges),
     }
 

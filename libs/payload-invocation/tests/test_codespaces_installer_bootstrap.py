@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 
 import pytest
 
@@ -54,8 +55,10 @@ def seed(
 ) -> Seed:
     support._host(shell)
     uv, python, store = prepared_uninstall_python
+    plugin = getattr(request, "param", "agent-codespaces")
     payload, root, internal, _ = support._case(
-        tmp_path, getattr(request, "param", "agent-codespaces"), ".venv", provisioned=False,
+        tmp_path, plugin, ".venv", provisioned=False,
+        prepare_uninstall_profile=plugin != "agent-bridge",
     )
     root.chmod(0o700)
     scripts = payload / "scripts"
@@ -101,17 +104,21 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
     probe = (
         "import json,sys; print(json.dumps({'python':sys.executable,"
         "'version':list(sys.version_info[:3]),'stdin':sys.stdin.read(),"
-        "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode}))"
+        "'isolated':sys.flags.isolated,'bytecode':sys.dont_write_bytecode,"
+        "'runtime_version':'1.0.0'}))"
     )
-    pull_requests = seed.scripts.parent.name == "agent-pull-requests"
-    ssh = seed.scripts.parent.name == "agent-ssh"
-    source_identity = pull_requests or ssh
-    stem = "pull_requests" if pull_requests else "ssh" if ssh else "codespaces"
-    title = "PullRequests" if pull_requests else "Ssh" if ssh else "Codespaces"
+    plugin = json.loads((seed.scripts.parent / "plugin.json").read_text())["name"]
+    pull_requests = plugin == "agent-pull-requests"
+    ssh = plugin == "agent-ssh"
+    bridge = plugin == "agent-bridge"
+    source_identity = pull_requests or ssh or bridge
+    stem = "pull_requests" if pull_requests else "ssh" if ssh else "bridge" if bridge else "codespaces"
+    title = "PullRequests" if pull_requests else "Ssh" if ssh else "Bridge" if bridge else "Codespaces"
     target = "versioned_runtime_source.py" if source_identity else "versioned_runtime.py"
     (seed.scripts / target).write_text(probe, encoding="utf-8")
     installer = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
     expression = (
+        r"^_initialize_source_runtime\(\) \{.*?^\}" if bridge and shell == "bash" else
         r"^_source_runtime_identity\(\) \{.*?^\}" if source_identity and shell == "bash" else
         r"^function Get-SourceRuntimeIdentity \{.*?^\}" if source_identity else
         r"^_run_versioned_runtime\(\) \{.*?^\}" if shell == "bash" else
@@ -129,9 +136,12 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
             f"SCRIPT_DIR={_quote(seed.scripts, shell)}\n"
             f"PLUGIN_DIR={_quote(seed.scripts.parent, shell)}\nPACKAGE_VERSION=1.0.0\n"
+            + (f"INSTALL_DIR={_quote(seed.root, shell)}\nexport COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN=fixture\n" if bridge else "")
+            +
             f"{support._bootstrap(seed.scripts.parent, shell)}\n{source_python}\n{helper.group()}\n"
             f"_initialize_{stem}_bootstrap {operation} || exit $?\n"
-            + ("_source_runtime_identity\n" if source_identity else "_run_versioned_runtime --fixture\n")
+            + ('_initialize_source_runtime || exit $?\nprintf "%s\\n" "$SOURCE_RUNTIME_IDENTITY"\n' if bridge else
+               "_source_runtime_identity\n" if source_identity else "_run_versioned_runtime --fixture\n")
         )
         command = [support._host(shell), "--noprofile", "--norc", "-c", code]
     else:
@@ -140,6 +150,9 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
             f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
             f"$WheelProfile=''\n$Action='install'\n$script:{title}InstallerSelection=$null\n"
+            + (f"$driverPython=$null\n$InstallDir={_quote(seed.root, shell)}\n"
+               f"$ScriptDir={_quote(seed.scripts, shell)}\n" if bridge else "")
+            +
             f"$PluginDir={_quote(seed.scripts.parent, shell)}\n$PackageVersion='1.0.0'\n"
             f"{support._bootstrap(seed.scripts.parent, shell)}\n{helper.group()}\n"
             f"Initialize-{title}Bootstrap -Operation {operation}\n"
@@ -158,7 +171,7 @@ def _run(seed: Seed, shell: str, operation: str) -> subprocess.CompletedProcess[
 
 @pytest.mark.parametrize("shell", support.HOSTS)
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
-@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests", "agent-ssh"), indirect=True)
+@pytest.mark.parametrize("seed", ("agent-codespaces", "agent-pull-requests", "agent-ssh", "agent-bridge"), indirect=True)
 @pytest.mark.parametrize(
     "mode", ("Prepare", "Inspect", "missing-uv", "missing-request", "unprepared",
              "cold-uv", "source-install", "source-stamp", "status"),
@@ -177,7 +190,11 @@ def test_codespaces_installer_seed(
         store = seed.root.parent / "empty-store"
         store.mkdir()
         seed.env["UV_PYTHON_INSTALL_DIR"] = str(store)
-    if mode == "cold-uv":
+    bridge_cold = mode == "cold-uv" and seed.scripts.parent.name == "agent-bridge"
+    if bridge_cold:
+        seed.env["UV_INSTALL_DIR"] = str(seed.root.parent / "user tools")
+        seed.env["SEED_UV_OWNER"] = str(seed.root.parent / "uv-owner")
+    if mode == "cold-uv" and not bridge_cold:
         destination = seed.root.parent / "user tools"
         seed.env["UV_INSTALL_DIR"] = str(destination)
         if shell == "bash":
@@ -203,7 +220,9 @@ def test_codespaces_installer_seed(
     samples = []
     for _ in range(2 if mode in ("Prepare", "Inspect") else 1):
         started = time.monotonic()
-        if mode in ("source-install", "source-stamp", "source-status", "status"):
+        if mode in (
+            "source-install", "source-stamp", "source-status", "source-start", "source-stop", "status",
+        ) or bridge_cold:
             proof = seed.root.parent / "source-proof.json"
             seed.env["SEED_SOURCE_PROOF"] = str(proof)
             (seed.scripts / "versioned_runtime_source.py").write_text(
@@ -219,12 +238,28 @@ def test_codespaces_installer_seed(
                 COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN="fixture",
                 COPILOT_EXTENSIONS_RUNTIME_SOURCE_TARGET="fixture",
             )
-            action = mode.removeprefix("source-")
+            action = "install" if bridge_cold else mode.removeprefix("source-")
             entry = seed.scripts / ("install.sh" if shell == "bash" else "install.ps1")
             text = entry.read_text()
+            if bridge_cold:
+                owner = (
+                    '_ensure_uv() {\nmkdir -p "$UV_INSTALL_DIR"\n'
+                    'cp "$SEED_TEST_UV" "$UV_INSTALL_DIR/uv"\nchmod +x "$UV_INSTALL_DIR/uv"\n'
+                    'export PATH="$UV_INSTALL_DIR:$PATH"\nprintf owner >> "$SEED_UV_OWNER"\n}'
+                    if shell == "bash" else
+                    "function Ensure-Uv {\n[void][IO.Directory]::CreateDirectory($env:UV_INSTALL_DIR)\n"
+                    f"[IO.File]::Copy($env:SEED_TEST_UV,(Join-Path $env:UV_INSTALL_DIR '{seed.uv.name}'))\n"
+                    "$env:PATH=$env:UV_INSTALL_DIR+[IO.Path]::PathSeparator+$env:PATH\n"
+                    "[IO.File]::AppendAllText($env:SEED_UV_OWNER,'owner')\nreturn $true\n}"
+                )
+                pattern = r"^_ensure_uv\(\) \{.*?^\}" if shell == "bash" else r"^function Ensure-Uv \{.*?^\}"
+                text, count = re.subn(pattern, lambda _: owner, text, flags=re.M | re.S)
+                assert count == 1
             marker = (
                 "_initialize_source_runtime || exit 1\n"
-                if shell == "bash" and seed.scripts.parent.name == "agent-ssh" else
+                if shell == "bash" and seed.scripts.parent.name in ("agent-ssh", "agent-bridge") else
+                "    if ($Action -ne 'schedule' -and -not $ForceTaskRepair) { Initialize-SourceRuntime }\n"
+                if shell != "bash" and seed.scripts.parent.name == "agent-bridge" else
                 "Initialize-SourceRuntime\n"
                 if shell != "bash" and seed.scripts.parent.name == "agent-ssh" else
                 "    _initialize_source_runtime || exit 1\n"
@@ -262,8 +297,8 @@ def test_codespaces_installer_seed(
         samples.append(time.monotonic() - started)
         success = mode not in ("missing-uv", "missing-request", "unprepared", "status")
         if mode == "status":
-            if seed.scripts.parent.name == "agent-ssh":
-                # SSH retains source-receipt validation on status, but never acquires.
+            if seed.scripts.parent.name in ("agent-ssh", "agent-bridge"):
+                # Source-receipt validation on status never acquires prerequisites.
                 assert result.returncode != 0, result.stdout + result.stderr
             else:
                 expected = "agent-pull-requests status" if seed.scripts.parent.name == "agent-pull-requests" else "Agent Codespaces Status"
@@ -271,18 +306,22 @@ def test_codespaces_installer_seed(
         else:
             assert (result.returncode == 0) == success, result.stdout + result.stderr
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
-        if mode in ("Prepare", "Inspect", "cold-uv"):
+        if mode in ("Prepare", "Inspect", "cold-uv") and not bridge_cold:
             observed = json.loads(result.stdout)
             assert Path(observed["python"]).resolve() == seed.python
             assert observed["version"] == [3, 11, 18]
             assert observed["stdin"] == "caller input\n"
             assert observed["isolated"] == 1 and observed["bytecode"]
-        elif mode.startswith("source-"):
+        elif mode.startswith("source-") or bridge_cold:
             observed = json.loads(proof.read_text())
             assert Path(observed["python"]).resolve() == seed.python
             assert observed["isolated"] == 1 and observed["bytecode"]
             if seed.scripts.parent.name == "agent-ssh":
                 assert observed["calls"] == 3
+            elif seed.scripts.parent.name == "agent-bridge":
+                assert observed["calls"] == 1
+            if bridge_cold:
+                assert Path(seed.env["SEED_UV_OWNER"]).read_text() == "owner"
         elif mode == "status":
             assert not proof.exists()
         if not success or mode == "status":
@@ -293,12 +332,15 @@ def test_codespaces_installer_seed(
         assert not any("python install" in call for call in calls)
     if mode == "status":
         assert not calls
-    elif mode in ("Prepare", "Inspect", "cold-uv", "source-install", "source-stamp", "source-status"):
+    elif mode in (
+        "Prepare", "Inspect", "cold-uv", "source-install", "source-stamp", "source-status",
+        "source-start", "source-stop",
+    ):
         assert any(
             "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
             in call for call in calls
         )
-    if seed.scripts.parent.name == "agent-ssh" and mode.startswith("source-"):
+    if seed.scripts.parent.name in ("agent-ssh", "agent-bridge") and (mode.startswith("source-") or bridge_cold):
         assert sum("python find" in call for call in calls) == 1, calls
     record_property("codespaces_installer_seed", json.dumps({
         "plugin": seed.scripts.parent.name,
@@ -316,6 +358,180 @@ def test_ssh_source_status_reuses_bootstrap(
     record_property: Callable[[str, object], None],
 ) -> None:
     test_codespaces_installer_seed(seed, shell, materialized, "source-status", record_property)
+
+
+@pytest.mark.parametrize("shell", support.HOSTS)
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+def test_bridge_source_status_reuses_bootstrap(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    test_codespaces_installer_seed(seed, shell, materialized, "source-status", record_property)
+
+
+@pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] == "bash"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+@pytest.mark.parametrize("action", ("start", "stop"))
+@pytest.mark.parametrize("qualified", (False, True), ids=("optional", "source"))
+def test_bridge_lifecycle_reuses_parent_bootstrap(
+    seed: Seed, shell: str, materialized: bool, action: str, qualified: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    if qualified:
+        test_codespaces_installer_seed(
+            seed, shell, materialized, "source-" + action, record_property,
+        )
+    else:
+        seed.uv.rename(seed.uv.with_name("unavailable-" + seed.uv.name))
+        assert "COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN" not in seed.env
+        assert not (seed.scripts.parent / "runtime-source.json").exists()
+        entry = seed.scripts / "install.sh"
+        marker = "_initialize_source_runtime || exit 1\n"
+        text = entry.read_text()
+        assert text.count(marker) == 1
+        entry.write_text(text.replace(marker, marker + "exit 0\n"), encoding="utf-8")
+        before = {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+        result = subprocess.run(
+            [support._host(shell), str(entry), action, "--install-dir", str(seed.root)],
+            capture_output=True, text=True, env=seed.env, cwd=seed.root.parent,
+            timeout=40, creationflags=support.FLAGS,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before
+        assert not seed.log.exists()
+        assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    record_property("bridge_lifecycle_bootstrap", json.dumps({
+        "shell": shell, "materialized": materialized, "action": action, "qualified": qualified,
+        "network": "disabled", "acquisitions": 0, "ambient_calls": 0,
+        "uv_lookups": 1 if qualified else 0,
+    }))
+
+
+@pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] == "bash"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+@pytest.mark.parametrize("action", ("stamp", "status"))
+@pytest.mark.parametrize(("root_name", "uv_location"), (
+    *((root, location) for root in (
+        "custom bridge root", "custom\nbridge root", "custom bridge root\n",
+    ) for location in ("cache", "path")),
+    pytest.param("custom:bridge root", "cache", id="colon-cache"),
+))
+def test_bridge_cached_uv_follows_explicit_root(
+    seed: Seed, shell: str, materialized: bool, action: str, root_name: str, uv_location: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    root = seed.root.with_name(root_name)
+    seed.root.rename(root)
+    cached = root / ("tool" if uv_location == "cache" else "path tools") / seed.uv.name
+    cached.parent.mkdir()
+    seed.uv.rename(cached)
+    environment = {key: value for key, value in seed.env.items() if key != "INSTALL_DIR"}
+    if uv_location == "path":
+        environment["PATH"] = str(cached.parent) + os.pathsep + environment["PATH"]
+    test_codespaces_installer_seed(
+        replace(seed, root=root, uv=cached, env=environment), shell, materialized,
+        "source-" + action, record_property,
+    )
+    record_property("bridge_cached_uv_root", json.dumps({
+        "shell": shell, "materialized": materialized, "action": action,
+        "root_name": root_name, "uv_location": uv_location,
+        "network": "disabled", "acquisitions": 0, "ambient_calls": 0,
+    }))
+
+
+@pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] != "bash"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
+    seed: Seed, shell: str, materialized: bool,
+    record_property: Callable[[str, object], None],
+) -> None:
+    source = seed.scripts.parents[2]
+    capture = source / "libs/agent-procutil/src/agent_procutil"
+    capture.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "libs/agent-procutil/src/agent_procutil/native_owned.sh", capture)
+    project = tomllib.loads((seed.scripts.parent / "pyproject.toml").read_text())
+    for name, declaration in project["tool"]["uv"]["sources"].items():
+        library = (seed.scripts.parent / declaration["path"]).resolve()
+        library.relative_to(source)
+        library.mkdir(parents=True, exist_ok=True)
+        (library / "pyproject.toml").write_text(
+            f'[project]\nname="{name}"\nversion="1.0.0"\n', encoding="utf-8",
+        )
+    entry = seed.scripts / "install.ps1"
+    text, count = re.subn(
+        r"^function Write-Binstubs \{.*?(?=^function Resolve-SnapshotInstallerEngineSource \{)",
+        "function Write-Binstubs {}\n\n",
+        entry.read_text(), flags=re.M | re.S,
+    )
+    assert count == 1
+    entry.write_text(text, encoding="utf-8")
+    before = {p.relative_to(seed.root): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()}
+    started = time.monotonic()
+    result = subprocess.run(
+        [support._host(shell), "-NoProfile", "-File", str(entry),
+         "-Action", "stamp", "-InstallDir", str(seed.root)],
+        capture_output=True, text=True, env=seed.env, cwd=seed.root.parent,
+        timeout=40, creationflags=support.FLAGS,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    snapshot = Path((seed.root / "payload-dir").read_text().strip())
+    assert snapshot.parent == seed.root / "snapshots"
+    for name in (
+        "installer-bootstrap.sh", "installer-bootstrap.ps1", "bootstrap-uv.sh", "bootstrap-uv.ps1",
+        "installer-instance-python-version.txt", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+        "native_owned.sh", "native_capture.sh",
+    ):
+        assert (snapshot / "scripts" / name).is_file(), name
+    source.rename(source.with_name("unavailable-source"))
+    observed = _run(replace(seed, scripts=snapshot / "scripts"), shell, "Inspect")
+    assert observed.returncode == 0, observed.stdout + observed.stderr
+    assert Path(json.loads(observed.stdout)["python"]).resolve() == seed.python
+    assert all((seed.root / name).read_bytes() == value for name, value in before.items())
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    record_property("codespaces_installer_seed", json.dumps({
+        "plugin": "agent-bridge", "shell": shell, "materialized": materialized, "mode": "snapshot",
+        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "samples_seconds": [time.monotonic() - started],
+    }))
+
+
+@pytest.mark.parametrize("shell", tuple(host for host in support.HOSTS if host.values[0] != "bash"))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+@pytest.mark.parametrize("binding", ("wheel", "driver"))
+def test_bridge_bound_bootstrap_keeps_the_existing_owner(
+    seed: Seed, shell: str, materialized: bool, binding: str,
+    record_property: Callable[[str, object], None],
+) -> None:
+    seed.uv.rename(seed.uv.with_name("unavailable-" + seed.uv.name))
+    code = (
+        "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
+        + ("$WheelProfile='fixture'\n" if binding == "wheel" else "$WheelProfile=''\n")
+        + f"$WheelPython={_quote(seed.python, shell)}\n"
+        + (f"$driverPython={_quote(seed.python, shell)}\n" if binding == "driver" else "$driverPython=$null\n")
+        + "$script:BridgeInstallerSelection=$null\n"
+        + f"$env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON={_quote(seed.tools / 'python3.cmd', shell)}\n"
+        + support._bootstrap(seed.scripts.parent, shell) + "\n"
+        + f"if ((Get-BootstrapPython) -cne {_quote(seed.python, shell)}) {{ throw 'Bootstrap owner changed' }}\n"
+    )
+    script = seed.scripts / "bound-bootstrap.ps1"
+    script.write_text(code, encoding="utf-8")
+    result = subprocess.run(
+        [support._host(shell), "-NoProfile", "-File", str(script)],
+        capture_output=True, text=True, env=seed.env, cwd=seed.root.parent,
+        timeout=40, creationflags=support.FLAGS,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not seed.log.exists()
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+    record_property("bridge_bound_bootstrap", json.dumps({
+        "shell": shell, "materialized": materialized, "binding": binding,
+        "network": "disabled", "uv_calls": 0, "ambient_calls": 0,
+    }))
 
 
 @pytest.mark.parametrize("shell", support.HOSTS)

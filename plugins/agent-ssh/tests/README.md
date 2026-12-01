@@ -16,6 +16,12 @@ skip locally and are not qualification. The path-gated native workflow requires
 all 14 cases per addressed shell without skips on Linux, macOS and both Windows
 hosts. Windows argument transport explicitly exercises Legacy native passing.
 
+The workflow keeps command admission and POSIX metadata in the
+`ssh-ready-admission-*` jobs. Early bootstrap, construction/feed and prepared
+removal run in separate `ssh-installer-admission-*` jobs. Each retains the
+eight-minute limit and every original selector and no-skip assertion; installer
+qualification cannot consume the command packet's cleanup and evidence budget.
+
 Each raw/materialized pair covers current, last-known-good and newest complete
 slots, a namespaced root with spaces/quotes/Unicode, and missing UV, provider or
 capture support. Successful cases run twice with exact application selection,
