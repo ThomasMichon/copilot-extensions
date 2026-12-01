@@ -5,10 +5,15 @@ from __future__ import annotations
 import json
 import math
 import time
+from argparse import Namespace
+from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 from zdd import routing
 
 from . import status_monitor_cutover as control
+from .app_footprint import projection_path
 from . import config as cfg
 from . import worktrees_observation_contract as observations
 from . import worktrees_reporting
@@ -32,7 +37,7 @@ class _ResidentUnready(_ResidentRetryable):
     """A validated resident error reports that its first roster is not ready."""
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> ModuleType:
     if name == "monitor":
         from . import status_monitor_runtime
 
@@ -40,7 +45,7 @@ def __getattr__(name: str):
     raise AttributeError(name)
 
 
-def validate_result(result: dict, request: dict, *, quality: str = "current") -> dict:
+def validate_result(result: dict[str, Any], request: dict[str, Any], *, quality: str = "current") -> dict[str, Any]:
     if not isinstance(result, dict) or type(result.get("contract_version")) is not int:
         raise ProjectionUnavailable("resident lacks worktrees-current-v1; update the engine")
     if result["contract_version"] not in (CONTRACT_VERSION, observations.VERSION) or (
@@ -88,7 +93,7 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
         or count < len(rows)
         or type(head.get("selected_count")) is not int
         or head["selected_count"] != len(rows)
-        or type(observed_at) not in (int, float)
+        or (type(observed_at) is not int and type(observed_at) is not float)
         or not math.isfinite(observed_at)
         or observed_at < 0
     ):
@@ -109,7 +114,10 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
         if "reporting_context" in result:
             worktrees_reporting.validate(result["reporting_context"])
         if result["contract_version"] == observations.VERSION:
-            observations.validate_rows(rows, result.get("observations"), revision)
+            items = result.get("observations")
+            if not isinstance(items, list):
+                raise ProjectionError("incomplete observation roster")
+            observations.validate_rows(rows, items, revision)
         for row in rows:
             if result["contract_version"] == observations.VERSION:
                 wid = row["id"]
@@ -165,7 +173,7 @@ def validate_result(result: dict, request: dict, *, quality: str = "current") ->
     return result
 
 
-def resident_endpoint(runtime_home):
+def resident_endpoint(runtime_home: Path) -> routing.Endpoint:
     """Reject a confirmed dead route before a short Windows connect can time out."""
     from . import locks
 
@@ -191,20 +199,20 @@ def _control_client() -> control.ControlClient:
     return control.ControlClient(endpoint.base_url, token=token, timeout=READ_TIMEOUT)
 
 
-def read_health() -> dict:
+def read_health() -> dict[str, Any]:
     """Read the actual authenticated resident's capabilities, without an advisory fallback."""
     return _control_client().health()
 
 
-def _resident(request: dict) -> dict:
+def _resident(request: dict[str, Any]) -> dict[str, Any]:
     point_request = {key: value for key, value in request.items() if key != "bootstrap"}
     return validate_result(_control_client().worktrees_read(point_request), request)
 
 
-def saved_result(request: dict, reason: str, *, db_path=None) -> dict:
+def saved_result(request: dict[str, Any], reason: str, *, db_path: Path | None = None) -> dict[str, Any]:
     """Read the bounded saved publication without starting or computing anything."""
     project, selection = request_selection(request)
-    path = cfg.install_dir() / "worktrees-current.sqlite3" if db_path is None else db_path
+    path = projection_path(cfg.install_dir()) if db_path is None else db_path
     result = worktrees_reporting.read_publication(
         lambda project, **kwargs: read_advisory(path, project, **kwargs), project, **selection,
         contract_version=request["contract_version"],
@@ -219,7 +227,7 @@ def saved_result(request: dict, reason: str, *, db_path=None) -> dict:
     return validate_result(result, request, quality="advisory")
 
 
-def _wait_current(request: dict, *, recover: bool) -> dict:
+def _wait_current(request: dict[str, Any], *, recover: bool) -> dict[str, Any]:
     """Wait for usable resident data; the invoking process owns overall lifetime."""
     request_selection(request)
     next_recovery = 0.0
@@ -244,7 +252,7 @@ def _wait_current(request: dict, *, recover: bool) -> dict:
         delay = min(delay * 2, 1.0)
 
 
-def read_current(request: dict, *, recover: bool = True, wait: bool = False) -> dict:
+def read_current(request: dict[str, Any], *, recover: bool = True, wait: bool = False) -> dict[str, Any]:
     if wait or "refresh_id" in request:
         return _wait_current(request, recover=recover)
     request_selection(request)
@@ -301,14 +309,14 @@ def read_current(request: dict, *, recover: bool = True, wait: bool = False) -> 
     try:
         return saved_result(
             request, unavailable or "Resident unavailable; showing saved worktrees",
-            db_path=monitor._aw_runtime_home() / "worktrees-current.sqlite3",
+            db_path=projection_path(monitor._aw_runtime_home()),
         )
     except (ProjectionError, ProjectionUnavailable) as exc:
         failure = ResidentRecoveryPending if recovery_pending else ProjectionUnavailable
         raise failure(f"{unavailable}; no usable advisory roster: {exc}") from exc
 
 
-def emit_current(args) -> int:
+def emit_current(args: Namespace) -> int:
     from . import config as cfg
     from . import list_cache, output
 
@@ -321,7 +329,7 @@ def emit_current(args) -> int:
         return output._json_error("--passive cannot be combined with --follow, --glance or --refresh")
     if getattr(args, "refresh", False) and getattr(args, "follow", False):
         return output._json_error("--refresh cannot be combined with --follow")
-    request = {
+    request: dict[str, Any] = {
         "contract_version": CONTRACT_VERSION,
         "project": cfg.project_name(),
         "worktree_id": getattr(args, "worktree_id", None),

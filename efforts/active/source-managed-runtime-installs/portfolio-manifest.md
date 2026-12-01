@@ -69,7 +69,7 @@ The last two columns separate process accounting from confirmed clean exit.
 | App | Copy | Wheels | `uv run` slot commands¹ | `--stage` | Empty boot | Recovery | Migration | Track processes | Clean shutdown |
 |---|---|---|---|---|---|---|---|---|---|
 | `worktree-manager` | T | T | T (2) | T | ?; H fresh reference | H code repair/repeat #13069; state recovery open | H compatible selection; data migration ? | H mux owner | H fixture exit; protect session keepers |
-| `agent-worktrees` | T | T | T | T | ? empty-data; **Fail** on marketplace-free startup in T | ?; preserve live records, rebuild derived DB | ? | S monitor and session updater | ? for new-footprint monitor |
+| `agent-worktrees` | T | T | T | T; offline frozen-wheel fixture | ? monitor; [setup fixture](#worktrees-setup-fixture); **Fail** on marketplace-free startup in T | ?; preserve live records, rebuild derived DB | ? | S monitor and session updater | ? for new-footprint monitor |
 | `agent-bridge` | H | H | S | H | ?; H cold frontend | H original admission receipt #13557; survivor recovery open | H bounded Host/ACP; full ? | H frontend PID/birth | H authenticated frontend exit; not Session Host exit |
 | `agent-pull-requests` | T | T | T | T | H #15129 clean CLI fixture, no daemon | ? for durable watches; CLI is not a store | ?; no finite-call transfer | S on-demand watcher | S drain/stop; standalone service separate |
 | `agent-remote-driver` | ? | P | S | ? | ?; audit connector/marketplace coupling | S ensure after confirmed exit; sessions ? | ? | S native service and Host identities | S exact instance stop; keep independent Hosts |
@@ -114,6 +114,19 @@ aliases. Check each concrete exposed file in the installed slot separately.
 Content-only packages listed below have no independent app version slot,
 wheel or app service lifecycle; those capabilities are not applicable to
 the payload itself. Test its individual helper or owning app where present.
+
+#### Worktrees setup fixture
+
+On Windows, a copied frozen candidate staged offline via its own `bin/setup.ps1
+--stage`. With no marketplace variables, its installed interpreter refused a
+missing user opt-in. With the fixture profile opted in, it read the suite
+registry and resolved the monitor lock and derived database under the app.
+The packaged constructor then verified the wheel origins and stamped the
+installed build. Its `__source-setup` callback published both the app command
+and a registered project's command under the app's `bin`. The registry was
+unchanged; no version was selected, no legacy directory was created, and no
+monitor was started. This is setup evidence, not service readiness, clean
+shutdown, recovery, or a retry of the failed released build.
 
 **First app-owned fix: Worktrees.** The incoming CLI was selected, but the
 published `application_publication()` required the original marketplace's
