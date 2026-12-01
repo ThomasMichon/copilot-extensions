@@ -1,0 +1,9 @@
+{
+  "comment": "Write session guidance when ~/.copilot is a relocated junction or symlink",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
