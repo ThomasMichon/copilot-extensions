@@ -124,8 +124,12 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             sleep=lambda _delay: setattr(state, "ready", True),
         ),
         start_service=lambda *_a: pytest.fail("unexpected activation"),
+        startup_ping=transport.startup_ping,
+        rendezvous=SimpleNamespace(EndpointUnavailable=RuntimeError),
     )
-    production_functions("cli", {"ensure_service", "_ready_for_work"}, cli.__dict__)
+    production_functions(
+        "cli", {"ensure_service", "_ready_for_work", "_startup_ping"}, cli.__dict__,
+    )
     reads = {
         "__name__": f"{PACKAGE}.credential_reads", "__package__": PACKAGE,
         "config": config, "os": caller.os,

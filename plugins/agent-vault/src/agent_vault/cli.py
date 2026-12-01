@@ -25,6 +25,7 @@ from .cli_status import (
 )
 from .config import IS_WINDOWS as IS_WINDOWS
 from .config import SOCKET_PATH, ResolvedVault
+from .command_transport import startup_ping
 from .credential_reads import cmd_get as cmd_get, legacy_cache_entry
 from .mutation_client import _ensure_unlocked_service as _ensure_unlocked_service, ordinary_mutation
 from .prompt import prompt_password as gui_prompt_password
@@ -288,12 +289,7 @@ def send_command(
 
 def _startup_ping() -> dict[str, Any] | None:
     """Do not accept an unrelated legacy TCP listener as this installation."""
-    try:
-        return send_command(
-            {"action": "ping"}, strict_endpoint=True, require_endpoint=True,
-        )
-    except rendezvous.EndpointUnavailable:
-        return None
+    return startup_ping(send_command, rendezvous.EndpointUnavailable)
 
 
 def _start_service_systemd() -> bool:
