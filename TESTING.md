@@ -4,6 +4,21 @@ Tests: [Containers](plugins/agent-containers/tests/README.md),
 [SSH](plugins/agent-ssh/tests/README.md), [Logger](plugins/agent-logger/tests/README.md),
 [Machines](plugins/agent-machines/tests/README.md).
 
+`payload-invocation`'s `tests/test_ssh_installer_registry.py` covers both SSH
+and Bridge standalone dependency discovery. Each product has 28 raw/materialized
+controls per native shell: configured path, source root and home expansion,
+Unicode/BOM/quoted YAML, malformed or missing inputs, missing prepared support,
+vendored/checkout precedence and source-qualified missing-vendor refusal.
+The real prepared interpreter runs without site packages or ambient Python;
+registry, runtime, caller environment and parent descriptors remain unchanged.
+Bridge additionally requires one managed lookup when registry selection runs.
+The optional native matrix requires every case and report without skips on
+Ubuntu/macOS Bash and both Windows shells under the existing eight-minute
+limits. Bridge's detached snapshot control also executes registry discovery
+after its original source tree becomes unavailable, proving bundled parser and
+capture closure rather than only checking copied filenames. These fixture-owned
+controls do not install or operate a production service.
+
 Bridge's `tests/test_installer_watchdog.py` exercises the shared PowerShell
 self-stage block in fresh synthetic homes under both Windows shell hosts.
 The contained selection is `tools/run-tests.ps1 agent-bridge --test-file

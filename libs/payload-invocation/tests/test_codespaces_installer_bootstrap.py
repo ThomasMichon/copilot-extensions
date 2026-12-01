@@ -450,6 +450,11 @@ def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
     record_property: Callable[[str, object], None],
 ) -> None:
     source = seed.scripts.parents[2]
+    if not materialized:
+        reader = source / "plugins/agent-index/scripts"
+        reader.mkdir(parents=True, exist_ok=True)
+        for name in ("resolve_effective_config.py", "config_schema.py", "config_yaml.py"):
+            shutil.move(seed.scripts / name, reader / name)
     capture = source / "libs/agent-procutil/src/agent_procutil"
     capture.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "libs/agent-procutil/src/agent_procutil/native_owned.sh", capture)
@@ -484,12 +489,34 @@ def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
         "installer-bootstrap.sh", "installer-bootstrap.ps1", "bootstrap-uv.sh", "bootstrap-uv.ps1",
         "installer-instance-python-version.txt", "bootstrap-capture.ps1", "bootstrap-capture.exe",
         "native_owned.sh", "native_capture.sh",
+        "resolve_effective_config.py", "config_schema.py", "config_yaml.py",
     ):
         assert (snapshot / "scripts" / name).is_file(), name
     source.rename(source.with_name("unavailable-source"))
     observed = _run(replace(seed, scripts=snapshot / "scripts"), shell, "Inspect")
     assert observed.returncode == 0, observed.stdout + observed.stderr
     assert Path(json.loads(observed.stdout)["python"]).resolve() == seed.python
+    from test_ssh_installer_registry import _program
+
+    registry_checkout = seed.root.parent / "registered checkout"
+    library = registry_checkout / "libs" / "fixture'lib"
+    library.mkdir(parents=True)
+    (library / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    (Path(seed.env["HOME"]) / ".git-repos").write_text(json.dumps({
+        "repos": {"copilot-extensions": {"path": str(registry_checkout)}},
+    }), encoding="utf-8")
+    registry_probe = snapshot / "scripts/registry-probe.ps1"
+    registry_probe.write_text(
+        _program(replace(seed, scripts=snapshot / "scripts"), shell, "fixture'lib"),
+        encoding="utf-8",
+    )
+    registry_result = subprocess.run(
+        [support._host(shell), "-NoProfile", "-File", str(registry_probe)],
+        capture_output=True, text=True, encoding="utf-8", env=seed.env,
+        cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+    )
+    assert registry_result.returncode == 0, registry_result.stdout + registry_result.stderr
+    assert Path(registry_result.stdout.strip()).samefile(library)
     assert all((seed.root / name).read_bytes() == value for name, value in before.items())
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("codespaces_installer_seed", json.dumps({

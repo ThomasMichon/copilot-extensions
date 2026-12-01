@@ -1,0 +1,9 @@
+{
+  "comment": "Use the prepared managed interpreter and bundled configuration reader for optional standalone dependency registry discovery.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
