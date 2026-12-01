@@ -420,7 +420,6 @@ def _cmd_read(args: argparse.Namespace) -> None:
     if bridge_mode:
         bridge_observation_cli.read(client, args)
         return
-    caller_id = core._caller_id_for(args)
     target = args.session_id
     from .protocol import REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION
 
@@ -456,6 +455,7 @@ def _cmd_read(args: argparse.Namespace) -> None:
     if getattr(args, "message_id", None) is not None:
         print("[FAIL] --message-id requires a represented live session with receipt support.", file=sys.stderr)
         sys.exit(2)
+    caller_id = core._caller_id_for(args)
     client = core._get_client()
     renderer = core._make_renderer(args)
     session_id, follow_handle = core._resolve_read_target(client, target)
