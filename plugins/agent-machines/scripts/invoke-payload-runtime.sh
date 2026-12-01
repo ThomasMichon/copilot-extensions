@@ -1,5 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
+entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    local evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-machines agent-machines-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Machines entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || entry_fail "$code" explicit-error
+}
+trap 'entry_unhandled "$?"' ERR
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
 CONFIGURATION_ENTRY=0
@@ -19,7 +36,7 @@ fi
 PAYLOAD_ROOT="${AGENT_MACHINES_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
     printf '[agent-machines] owning payload root is unavailable.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 }
 
 SCRIPT_DIR="$PAYLOAD_ROOT/scripts"
@@ -85,7 +102,7 @@ resolve_runtime() {
         set -e
         if [[ "$result" -ne 0 ]]; then
             printf '[agent-machines] runtime resolver failed; update the owning installation.\n' >&2
-            exit 126
+            entry_fail 126
         fi
     fi
 }
@@ -99,18 +116,18 @@ admit_runtime_python() (
     fi
     if [[ ! -f "$provider" || ! -f "$capture" ]]; then
         printf '%s\n' '[agent-machines] application runtime admission support is unavailable; use explicit setup.' >&2
-        return 126
+        entry_fail 126 entrypoint-unavailable
     fi
     uv="$(command -v uv)" || {
         printf '%s\n' '[agent-machines] uv is unavailable; prepare the command prerequisites through explicit setup.' >&2
-        return 126
+        entry_fail 126 uv-unavailable
     }
     . "$capture"
     if ! capture_native_process 10 "$BASH" -c \
         '. "$1"; resolve_uv_runtime_python "$2" "$3"' \
         machines-runtime-admission "$provider" "$expected" "$uv"; then
         printf '%s\n' '[agent-machines] application runtime admission failed; use explicit setup.' >&2
-        return 126
+        entry_fail 126
     fi
     printf '%s\n' "$__native_capture_output"
 )
@@ -130,17 +147,22 @@ run_runtime() {
             exec "$AGENT_RT_PY" -I -B -X utf8 "$SCRIPT_DIR/versioned_runtime_probe.py" \
                 --plugin agent-machines --module agent_machines -- "$@" ;;
     esac
+    if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
+        exec "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run \
+            agent-machines agent-machines-runtime agent_machines -- "$@"
+    fi
+    printf '%s\n' '[agent-machines] command evidence support unavailable; original command continues.' >&2
     exec "$AGENT_RT_PY" -m agent_machines "$@"
 }
 
 [[ -f "$MODE_RUNNER" && -f "$JSON_QUERY" && -f "$RUNTIME_RESOLVER" ]] || {
     printf '[agent-machines] installation-context runtime resolver is unavailable.\n' >&2
-    exit 126
+    entry_fail 126 entrypoint-unavailable
 }
 
 PROFILE_HOME="$(profile_home)" || {
     printf '[agent-machines] cannot determine the canonical account home.\n' >&2
-    exit 126
+    entry_fail 126
 }
 POLICY="$PROFILE_HOME/.copilot-extensions/installation-mode.json"
 POLICY_PRESENT=0
@@ -173,7 +195,7 @@ DESIRED_MODE=legacy
     set -e
     if [[ "$RESOLUTION_RC" -ne 0 ]]; then
         printf '[agent-machines] installation context could not be resolved: %s\n' "$RESOLUTION" >&2
-        exit 126
+        entry_fail 126
     fi
     RESOLUTION_STATUS="$(json_get "$RESOLUTION" "$(json_path status)" 2>/dev/null || true)"
     RESOLUTION_REASON="$(json_get "$RESOLUTION" "$(json_path reason)" 2>/dev/null || true)"
@@ -209,7 +231,7 @@ DESIRED_MODE=legacy
           "$SIMPLE_POLICY_LEGACY" == 1 ]]; then
         if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
             printf '[agent-machines] requested installation context is not active.\n' >&2
-            exit 126
+            entry_fail 126
         fi
         RUNTIME_ROOT="$LEGACY_ROOT"
     elif [[ ( "$RESOLUTION_STATUS" == ready &&
@@ -221,12 +243,12 @@ DESIRED_MODE=legacy
         MARKETPLACE_ID="$(json_get "$RESOLUTION" "$(json_path marketplaceId)" 2>/dev/null || true)"
         if [[ -z "$RUNTIME_ROOT" || -z "$CONTEXT" || -z "$MARKETPLACE_ID" ]]; then
             printf '[agent-machines] active installation context is incomplete.\n' >&2
-            exit 126
+            entry_fail 126
         fi
     else
         printf '[agent-machines] installation context blocks invocation: status=%s reason=%s.\n' \
             "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
-        exit 126
+        entry_fail 126
     fi
 
 resolve_runtime
@@ -237,34 +259,34 @@ if [[ "$READ_ONLY_RUNTIME_ENTRY" == 1 ]]; then
     operation=Configuration
     if [[ "$HEALTH_RUN_ENTRY" == 1 ]]; then operation='Health collection'; fi
     printf '[agent-machines] %s requires an already provisioned runtime; use the native setup owner.\n' "$operation" >&2
-    exit 1
+    entry_fail 1 python-unavailable
 fi
 if [[ -n "${AGENT_MACHINES_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-machines] runtime not provisioned (AGENT_MACHINES_NO_SELFPROVISION set).\n' >&2
-    exit 1
+    entry_fail 1 python-unavailable
 fi
 
 INSTALLER="$SCRIPT_DIR/init.sh"
 [[ -f "$INSTALLER" ]] || {
     printf '[agent-machines] payload installer not found: %s\n' "$INSTALLER" >&2
-    exit 127
+    entry_fail 127 entrypoint-unavailable
 }
 printf '[agent-machines] runtime not provisioned -- provisioning from the owning payload.\n' >&2
 printf '::agent-provisioning:: plugin=agent-machines eta_seconds=120 reason=first-use\n' >&2
 if [[ "$ACTUAL_MODE" == namespaced ]]; then
     [[ "$RESOLUTION_STATUS" == ready && "$RESOLUTION_REASON" == namespaced-active ]] || {
         printf '[agent-machines] deactivation-pending installation cannot provision a new runtime.\n' >&2
-        exit 126
+        entry_fail 126
     }
     bash "$INSTALLER" cell-provision \
         --context "$CONTEXT" \
-        --expected-marketplace-id "$MARKETPLACE_ID" >&2
+        --expected-marketplace-id "$MARKETPLACE_ID" >&2 || entry_fail "$?" bootstrap-failed
     resolve_runtime
     if [[ -n "${AGENT_RT_PY:-}" ]]; then
         run_runtime "$@"
     fi
     printf '[agent-machines] provisioning completed without a resolvable runtime.\n' >&2
-    exit 1
+    entry_fail 1 bootstrap-failed
 fi
 
 mkdir -p "$RUNTIME_ROOT"
@@ -330,14 +352,14 @@ if [[ -n "${AGENT_RT_PY:-}" ]]; then
     run_runtime "$@"
 fi
 
-bash "$INSTALLER" stamp >&2
+bash "$INSTALLER" stamp >&2 || entry_fail "$?" bootstrap-failed
 SNAPSHOT="$(cat "$LEGACY_ROOT/payload-dir" 2>/dev/null || true)"
 SNAPSHOT_INSTALLER="$SNAPSHOT/scripts/init.sh"
 [[ -f "$SNAPSHOT_INSTALLER" ]] || {
     printf '[agent-machines] stamped snapshot installer not found: %s\n' "$SNAPSHOT_INSTALLER" >&2
-    exit 127
+    entry_fail 127 entrypoint-unavailable
 }
-bash "$SNAPSHOT_INSTALLER" provision >&2
+bash "$SNAPSHOT_INSTALLER" provision >&2 || entry_fail "$?" bootstrap-failed
 
 resolve_runtime
 if [[ -n "${AGENT_RT_PY:-}" ]]; then
@@ -346,4 +368,4 @@ if [[ -n "${AGENT_RT_PY:-}" ]]; then
     run_runtime "$@"
 fi
 printf '[agent-machines] provisioning completed without a resolvable runtime.\n' >&2
-exit 1
+entry_fail 1 bootstrap-failed

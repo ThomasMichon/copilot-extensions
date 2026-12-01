@@ -35,7 +35,7 @@ prepared_python = _fixture.prepared_python
 @pytest.mark.parametrize("host", ["bash", "pwsh", "powershell"])
 @pytest.mark.parametrize("scenario", [
     *TARGETS, "lkg", "newest", "namespaced",
-    "missing-uv", "missing-provider", "missing-capture",
+    "missing-uv", "missing-provider", "missing-capture", "archive-unavailable",
 ])
 @pytest.mark.parametrize("materialized", [False, True], ids=["raw", "materialized"])
 def test_ready_command_admits_exact_prepared_application(
@@ -50,7 +50,7 @@ def test_ready_command_admits_exact_prepared_application(
         pytest.skip(f"{host} unavailable")
     uv, application, store = prepared_python
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     legacy = home / ".agent-logger"
     root = tmp_path / "selected application's \u03bb root" if scenario == "namespaced" else legacy
     payload = tmp_path / "source/plugins/agent-logger"
@@ -60,6 +60,7 @@ def test_ready_command_admits_exact_prepared_application(
     if materialized:
         previous = sys.path[:]
         try:
+            sys.path.insert(0, str(REPO / "tools"))
             owner = runpy.run_path(str(REPO / "tools/materialize_installer_engine.py"))
             for source, target in owner["derived_file_pairs"](
                 REPO, payload.parents[1], copied_consumer=(PLUGIN, payload),
@@ -158,6 +159,8 @@ def test_ready_command_admits_exact_prepared_application(
             "bootstrap-capture.ps1" if os.name == "nt" else "versioned_runtime_native.ps1"
         )
         capture.rename(capture.with_suffix(".unavailable"))
+    if scenario == "archive-unavailable":
+        (scripts / "command-errors.pyz").rename(scripts / "unavailable.pyz")
     target = scenario if scenario in TARGETS else "agent-logger"
     module = TARGETS[target]
     arguments = ["inspect", "space value", 'quote"value', "", "end\\", "\u03bb", "1234", "True"]
@@ -186,6 +189,7 @@ def test_ready_command_admits_exact_prepared_application(
     original_slot, original_payload = snapshot(slot), snapshot(payload)
     samples: list[float] = []
     expected_lookup = f"python find --no-project --managed-python --no-python-downloads {python}"
+    incomplete = False
     for cycle in range(1 if missing else 2):
         started = time.monotonic()
         result = subprocess.run(
@@ -206,6 +210,7 @@ def test_ready_command_admits_exact_prepared_application(
             assert "application runtime admission" in result.stderr or "uv is unavailable" in result.stderr
             assert not result.stdout and not proof.exists(), result.stdout + result.stderr
             continue
+        incomplete = incomplete or "Automatic command evidence incomplete" in result.stderr
         suffix_hash = hashlib.sha256(str(root).lower().encode()).hexdigest()[:12]
         assert result.stdout.strip() == "application stdout" and "application stderr" in result.stderr
         assert json.loads(proof.read_text(encoding="utf-8")) == {
@@ -223,6 +228,30 @@ def test_ready_command_admits_exact_prepared_application(
                 [f"application-fd-{fd}" for fd in range(5, 10)]
                 + [f"caller-fd-{fd}" for fd in range(5, 10)]
             ) * (cycle + 1)
+    if os.name == "nt" and not missing and scenario != "archive-unavailable":
+        reader = subprocess.run(
+            [str(python), "-I", str(scripts / "command-errors.pyz"), "traces", "--limit", "50"],
+            env=env, capture_output=True, text=True, timeout=15, creationflags=HEADLESS,
+        )
+        assert reader.returncode == 0, reader.stderr
+        records = json.loads(reader.stdout)["records"]
+        returned = [
+            item for item in records
+            if item["source"] == "agent-logger-runtime" and item["code"] == "application-system-exit"
+        ]
+        entered = [
+            item for item in records
+            if item["source"] == "agent-logger-runtime" and item["code"] == "application-start"
+        ]
+        assert all(item["exit_code"] == 37 for item in returned), reader.stdout
+        # Shutdown delivery is bounded; dropped evidence must be reported, never silent.
+        if incomplete:
+            assert len(entered) == 2 and len(returned) <= 2, reader.stdout
+        else:
+            assert len(returned) == 2, reader.stdout
+        assert "foreground input" not in json.dumps(records)
+    if scenario == "archive-unavailable":
+        assert "evidence support unavailable; original command continues" in result.stderr
     if scenario == "agent-logger":
         blocked_env = {
             **env, "COPILOT_EXTENSIONS_PAYLOAD_COMMAND": "session-sync",

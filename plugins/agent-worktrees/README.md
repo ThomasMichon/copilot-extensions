@@ -21,6 +21,15 @@ application execution without downloading or installing prerequisites. Explicit
 setup prepares them; existing context, fallback, first-use and terminal routing
 owners remain unchanged.
 
+The handwritten payload gate retains fixed-cause native refusal evidence and
+forwards ordinary commands through its optional same-selected-interpreter
+command archive. Windows uses the archive's existing bounded report/trace writer;
+POSIX automatic reporting remains disabled. Readiness keeps its isolated probe,
+cache flags and terminal ownership remain unchanged, and missing evidence support
+warns without changing the original command or result. Records exclude command
+arguments, stdin and application streams; see
+[command evidence](../../libs/process-telemetry/README.md).
+
 Automatic hook handling establishes managed-repository membership before
 resident lifecycle priority or shared policy-lock admission. Unmanaged callers
 return the existing no-op result without waiting for that lock. Managed callers

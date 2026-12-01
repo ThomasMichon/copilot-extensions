@@ -268,6 +268,7 @@ def test_activation_import_checks_use_target_slot_python() -> None:
 
 def _fixture(
     tmp_path: Path, shell: str, *, native_configuration_owner: bool = True,
+    runtime_python: Path | None = None,
 ) -> tuple[Path, dict[str, str]]:
     subprocess.run(
         ["git", "init", "--quiet", str(tmp_path)],
@@ -382,9 +383,9 @@ printf '{"pluginRoot":"%s","versionsRoot":"%s/versions","snapshotsRoot":"%s/snap
                 (PLUGIN / "libs" / "zdd" / "src").as_posix(),
             )
         )
-        env["TEST_PYTHON"] = _fake_runtime(
-            tmp_path,
-            DEFAULT_FAKE_RUNTIME,
+        env["TEST_PYTHON"] = (
+            runtime_python if runtime_python is not None
+            else _fake_runtime(tmp_path, DEFAULT_FAKE_RUNTIME)
         ).as_posix()
         return scripts / "runtime-gate.sh", env
     shutil.copy2(PLUGIN / "scripts" / "runtime-gate.ps1", scripts / "runtime-gate.ps1")
@@ -427,7 +428,8 @@ $root = $env:TEST_CELL_ROOT
         "$AgentRtPy = $env:TEST_PYTHON\n", encoding="utf-8"
     )
     env["TEST_PYTHON"] = str(
-        _fake_runtime(tmp_path, DEFAULT_FAKE_RUNTIME)
+        runtime_python if runtime_python is not None
+        else _fake_runtime(tmp_path, DEFAULT_FAKE_RUNTIME)
     )
     return scripts / "runtime-gate.ps1", env
 

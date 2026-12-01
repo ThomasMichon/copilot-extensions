@@ -104,6 +104,17 @@ def function(ext: str, name: str) -> str:
     return "".join(lines[start:end])
 
 
+def runtime_gate_function(name: str, *, path: Path | None = None) -> str:
+    """Keep the real failure-owner closure when extracting a partial gate."""
+    source = (path or SCRIPTS / "runtime-gate.ps1").read_text(encoding="utf-8")
+    bodies = []
+    for selected in dict.fromkeys(("Write-DispatchEntryError", "Exit-DispatchEntry", name)):
+        match = re.search(rf"(?ms)^function {re.escape(selected)}(?:\s|\().*?^\}}", source)
+        assert match, selected
+        bodies.append(match.group(0))
+    return "\n".join(bodies)
+
+
 def script(ext: str) -> str:
     names: tuple[str, ...]
     if ext == "ps1":

@@ -1,6 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+mcp_entry_fail() {
+    local code="$1" cause="${2:-runtime-selection-failed}"
+    local evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-mcp agent-mcp-runtime-gate "$cause" "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (MCP entry); inspect command-error discovery' >&2
+    fi
+    exit "$code"
+}
+mcp_entry_unhandled() {
+    local code="$1"
+    [[ $- != *e* ]] || mcp_entry_fail "$code" explicit-error
+}
+trap 'mcp_entry_unhandled "$?"' ERR
+
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
 
@@ -19,7 +37,7 @@ done
 PAYLOAD_ROOT="${AGENT_MCP_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
     printf '[agent-mcp] owning payload root is unavailable.\n' >&2
-    exit 126
+    mcp_entry_fail 126 entrypoint-unavailable
 }
 
 SCRIPT_DIR="$PAYLOAD_ROOT/scripts"
@@ -84,7 +102,7 @@ admit_runtime_python() (
 )
 
 run_runtime() {
-    AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || exit 126
+    AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || mcp_entry_fail 126 python-unavailable
     export AGENT_MCP_HOME="$RUNTIME_ROOT"
     if [[ -n "$MARKETPLACE_ROOT" ]]; then
         export AGENT_MCP_MARKETPLACE_ROOT="$MARKETPLACE_ROOT"
@@ -99,13 +117,17 @@ run_runtime() {
     if [[ "$READINESS_PROBE" == 1 ]]; then
         exec "$AGENT_RT_PY" -I -B -X utf8 "$PAYLOAD_ROOT/scripts/versioned_runtime_probe.py" --plugin agent-mcp --module agent_mcp -- "$@"
     fi
+    if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
+        exec "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run agent-mcp agent-mcp-runtime agent_mcp -- "$@"
+    fi
+    printf '[agent-mcp] command evidence support unavailable; original command continues.\n' >&2
     exec "$AGENT_RT_PY" -m agent_mcp "$@"
 }
 
 [[ -f "$MODE_RUNNER" && -f "$JSON_QUERY" && -f "$RUNTIME_RESOLVER" &&
    -f "$INSTALLER" ]] || {
     printf '[agent-mcp] installation-context runtime support is unavailable.\n' >&2
-    exit 126
+    mcp_entry_fail 126 entrypoint-unavailable
 }
 
 RUNTIME_ROOT="$LEGACY_ROOT"
@@ -132,7 +154,7 @@ set -e
 if [[ "$RESOLUTION_RC" -ne 0 ]]; then
     printf '[agent-mcp] installation context could not be resolved: %s\n' \
         "$RESOLUTION" >&2
-    exit 126
+    mcp_entry_fail 126
 fi
 
 RESOLUTION_STATUS="$(json_get "$RESOLUTION" "$(json_path status)" 2>/dev/null || true)"
@@ -149,7 +171,7 @@ if [[ "$RESOLUTION_STATUS" == ready &&
       "$DESIRED_MODE" == legacy ]]; then
     if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
         printf '[agent-mcp] requested installation context is not active.\n' >&2
-        exit 126
+        mcp_entry_fail 126
     fi
 elif [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" &&
         "$RESOLUTION_STATUS" == provenance-blocked &&
@@ -165,7 +187,7 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
     CONTEXT="$(json_get "$RESOLUTION" "$(json_path context)" 2>/dev/null || true)"
     if [[ -z "$RUNTIME_ROOT" || -z "$CONTEXT" ]]; then
         printf '[agent-mcp] active installation context is incomplete.\n' >&2
-        exit 126
+        mcp_entry_fail 126
     fi
     MARKETPLACE_ROOT="$(dirname -- "$PAYLOAD_ROOT")"
     VALIDATION_DURABLE_HOME="$CONTEXT"
@@ -180,19 +202,19 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
             --expected-payload-root "$PAYLOAD_ROOT"
     )" || {
         printf '[agent-mcp] installation context validation failed.\n' >&2
-        exit 126
+        mcp_entry_fail 126
     }
     VALIDATED_INSTALL_GENERATION="$(
         json_get "$VALIDATION" "$(json_path generation)" 2>/dev/null || true
     )"
     [[ "$VALIDATED_INSTALL_GENERATION" == "$INSTALL_GENERATION" ]] || {
         printf '[agent-mcp] installation context generation does not match governance.\n' >&2
-        exit 126
+        mcp_entry_fail 126
     }
 else
     printf '[agent-mcp] installation context blocks invocation: status=%s reason=%s.\n' \
         "${RESOLUTION_STATUS:-invalid}" "${RESOLUTION_REASON:-invalid}" >&2
-    exit 126
+    mcp_entry_fail 126
 fi
 
 resolve_runtime
@@ -202,7 +224,7 @@ fi
 
 if [[ -n "${AGENT_MCP_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-mcp] runtime not provisioned (AGENT_MCP_NO_SELFPROVISION set).\n' >&2
-    exit 1
+    mcp_entry_fail 1
 fi
 
 mkdir -p "$RUNTIME_ROOT"
@@ -261,7 +283,7 @@ if [[ "$PROVISION_EXIT" -ne 0 ]]; then
     printf 'failed rc=%s %s\n' "$PROVISION_EXIT" "$(date -u +%FT%TZ 2>/dev/null)" > "$STATUS_PATH" 2>/dev/null || true
     printf '[agent-mcp] provisioning FAILED. See the log above; retry, or run: bash "%s" provision --install-dir "%s"\n' \
         "$INSTALLER" "$RUNTIME_ROOT" >&2
-    exit "$PROVISION_EXIT"
+    mcp_entry_fail "$PROVISION_EXIT" bootstrap-failed
 fi
 
 resolve_runtime
@@ -276,4 +298,4 @@ _unlock_provision
 trap - EXIT INT TERM
 printf 'failed rc=1 %s\n' "$(date -u +%FT%TZ 2>/dev/null)" > "$STATUS_PATH" 2>/dev/null || true
 printf '[agent-mcp] provisioning reported success but no runtime slot resolved.\n' >&2
-exit 1
+mcp_entry_fail 1 bootstrap-failed

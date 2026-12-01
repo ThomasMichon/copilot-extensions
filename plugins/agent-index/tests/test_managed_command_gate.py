@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import cast
 
 import pytest
 
@@ -47,6 +48,8 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
     prepared_helper: tuple[Path, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     record_property: Callable[[str, object], None],
+    materialized: bool = False,
+    temporary_home_alias: bool = False,
 ) -> None:
     if (host == "bash" and os.name == "nt") or (host == "powershell" and os.name != "nt"):
         pytest.skip("This control requires the addressed native shell")
@@ -61,9 +64,30 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
         assert find_prepared_helper() == prepared_helper
     gate, env = _fixture(
         tmp_path, "bash" if host == "bash" else "pwsh", native_configuration_owner=False,
+        runtime_python=application_python,
     )
     _configure_repository_role(tmp_path, env, "client")
     scripts = gate.parent
+    evidence_owner = runpy.run_path(
+        str(PLUGIN.parents[1] / "libs/payload-invocation/command_evidence.py"),
+    )
+    build_archive = cast(Callable[[Path], bytes], evidence_owner["archive"])
+    build_native = cast(Callable[[Path], dict[str, bytes]], evidence_owner["native_files"])
+    archive = scripts / "command-errors.pyz"
+    archive.write_bytes(build_archive(PLUGIN.parents[1]))
+    for name, content in build_native(PLUGIN.parents[1]).items():
+        target = scripts / "command-errors" / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(content)
+    if temporary_home_alias:
+        alias = tmp_path / "temporary-home-alias"
+        alias.symlink_to(Path(env["HOME"]), target_is_directory=True)
+        env["HOME"] = str(alias)
+    # Native custody rejects logical aliases such as macOS /var -> /private/var.
+    # Address the fixture-owned homes physically; production checks stay strict.
+    for name in ("HOME", "USERPROFILE"):
+        env[name] = str(Path(env[name]).resolve(strict=True))
+    Path(env["HOME"]).chmod(0o700)
     outputs = runpy.run_path(str(PLUGIN.parents[1] / "libs/payload-invocation/bootstrap_python.py"))[
         "expected_files"
     ](
@@ -72,6 +96,19 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
     )
     for path, content in outputs.items():
         path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    if materialized:
+        repo = PLUGIN.parents[1]
+        previous = sys.path[:]
+        try:
+            sys.path.insert(0, str(repo / "tools"))
+            owner = runpy.run_path(str(repo / "tools/materialize_installer_engine.py"))
+            for source, target in owner["derived_file_pairs"](
+                repo, scripts.parent.parent, copied_consumer=(PLUGIN, scripts.parent),
+            ):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+        finally:
+            sys.path[:] = previous
     suffix = "sh" if host == "bash" else "ps1"
     provider = scripts / "_bootstrap_python" / f"bootstrap-uv.{suffix}"
     invocation = '    exec "$@"\n' if host == "bash" else "    $result = & $InvokeCaptured @options\n"
@@ -163,7 +200,8 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
     tools.mkdir()
     for name in ("bash", "dirname", "basename", "wc", "cat", "git", "id", "cut",
                  "awk", "sed", "grep", "tr", "date", "head", "sort", "find",
-                 "mktemp", "mkfifo", "sleep", "rm", "rmdir", "getent", "mkdir", "flock", "dscl"):
+                 "mktemp", "mkfifo", "sleep", "rm", "rmdir", "getent", "mkdir", "flock", "dscl",
+                 "stat", "tail", "mv"):
         binary = shutil.which(name)
         if binary and os.name != "nt":
             (tools / name).symlink_to(binary)
@@ -257,7 +295,8 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
         quoted = ["'" + value.replace("'", "''") + "'" for value in arguments]
         harness = tmp_path / "invoke.ps1"
         harness.write_text(
-            ("$PSNativeCommandArgumentPassing='Legacy'\n" if scenario == "current" else "")
+            ("$PSNativeCommandArgumentPassing='Standard'\n" if host == "powershell" else
+             "$PSNativeCommandArgumentPassing='Legacy'\n" if scenario == "current" else "")
             + "$invocation=@(" + ",".join(quoted) + ")\n"
             + "& '" + str(gate).replace("'", "''") + "' @invocation\n"
             "exit $LASTEXITCODE\n", encoding="utf-8-sig",
@@ -289,13 +328,14 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
         assert not Path(env["AMBIENT_MARKER"]).exists(), result.stdout + result.stderr
         assert Path(env["INSTALLER_MARKER"]).exists() is (scenario == "provisioned"), result.stdout + result.stderr
         assert not list(empty.iterdir())
+        if successful:
+            assert result.returncode == 23, result.stdout + result.stderr
         if not successful:
             assert result.returncode != 0 and not result.stdout, result.stdout + result.stderr
             assert not Path(env["ORIGIN_MARKER"]).exists(), result.stdout + result.stderr
             if scenario in {"missing-provider", "missing-capture", "admission-missing-uv"}:
                 assert result.returncode == 126, result.stderr
             continue
-        assert result.returncode == 23, result.stdout + result.stderr
         details = json.loads(result.stdout)
         assert details == {
             "executable": str(python), "prefix": str(slot), "version": [3, 10, 20],
@@ -311,6 +351,36 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
             ) * (_cycle + 1)
         if scenario == "readiness":
             assert not list(slot.rglob("*.pyc"))
+    if scenario in {"current", "missing-selector", "missing-provider"}:
+        reader_env = {key: value for key, value in env.items() if key not in {"PYTHONPATH", "PYTHONHOME"}}
+        readback = subprocess.run(
+            [str(bootstrap), "-I", "-B", str(archive), "recent"],
+            env=reader_env, capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert readback.returncode == 0, readback.stderr
+        assert "foreground input" not in readback.stdout and 'quote\\"value' not in readback.stdout
+        records = cast(list[dict[str, object]], json.loads(readback.stdout)["records"])
+        native_supported = (
+            host == "bash" and sys.platform == "linux"
+            or host != "bash" and os.name == "nt"
+        )
+        if scenario == "current" or native_supported:
+            expected_cause = (
+                "nonzero-exit" if scenario == "current" else
+                "explicit-error" if host == "bash" else
+                "entrypoint-unavailable" if scenario == "missing-selector" else "python-unavailable"
+            )
+            matching = [
+                row for row in records
+                if row["command"] == "agent-index" and row["code"] == expected_cause
+            ]
+            diagnostic = result.stdout + result.stderr + readback.stdout + readback.stderr
+            assert len(matching) == len(samples), diagnostic
+            assert len({row["correlation_id"] for row in matching}) == len(samples), diagnostic
+        else:
+            assert not records, readback.stdout
+            assert "command evidence unavailable" in result.stderr, result.stderr
     if scenario == "namespaced":
         assert json.loads(validation.read_text(encoding="utf-8")) == {
             "executable": str(bootstrap), "isolated": 1,
@@ -322,3 +392,30 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
         "uv_invocations": len(uv_calls), "bootstrap_uv_lookups": uv_calls.count(bootstrap_lookup),
         "application_uv_lookups": uv_calls.count(application_lookup),
     }))
+
+
+@pytest.mark.parametrize("host", ["bash", "pwsh", "powershell"])
+@pytest.mark.parametrize("scenario", ["current", "readiness", "missing-provider", "missing-capture"])
+def test_materialized_command_gate_retains_prepared_bindings(
+    tmp_path: Path, host: str, scenario: str, application_python: Path,
+    prepared_helper: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+) -> None:
+    test_command_gate_retains_prepared_bindings_without_ambient_fallback(
+        tmp_path, host, scenario, application_python, prepared_helper, monkeypatch,
+        record_property, materialized=True,
+    )
+
+
+@pytest.mark.parametrize("materialized", [False, True], ids=["raw", "materialized"])
+def test_posix_physical_home_preserves_command_evidence(
+    tmp_path: Path, materialized: bool, application_python: Path,
+    prepared_helper: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+) -> None:
+    if os.name == "nt":
+        pytest.skip("This control uses a POSIX temporary-home symlink")
+    test_command_gate_retains_prepared_bindings_without_ambient_fallback(
+        tmp_path, "bash", "current", application_python, prepared_helper, monkeypatch,
+        record_property, materialized=materialized, temporary_home_alias=True,
+    )

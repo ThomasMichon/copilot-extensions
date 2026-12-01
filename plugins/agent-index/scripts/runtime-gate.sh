@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # Dependency-light lifecycle gate for the agent-index payload and installed shim.
 set -u
+index_entry_finished() {
+    local code="$1" evidence="${BASH_SOURCE[0]%/*}/command-errors/command-errors.sh"
+    [[ "$code" -ne 0 ]] || return 0
+    if [[ -f "$evidence" ]] && . "$evidence" &&
+        declare -F command_error_write >/dev/null &&
+        command_error_write agent-index agent-index-runtime-gate explicit-error "$code"; then
+        :
+    else
+        printf '%s\n' 'command evidence unavailable (Index entry); inspect command-error discovery' >&2
+    fi
+}
+# The native gate is not errexit-based; capture refusals and unhandled shell
+# failures at exit without changing its conditional/provisioning semantics.
+trap 'index_entry_finished "$?"' EXIT
+
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME AGENT_INDEX_RUNTIME_VERSION
 
@@ -406,6 +421,8 @@ _configured_role() {
 _admit_runtime_python() (
     local expected="$1" provider="$SCRIPT_DIR/_bootstrap_python/bootstrap-uv.sh"
     local capture="$SCRIPT_DIR/native_capture.sh" uv
+    # The outer gate retains its recorder; capture owns this subshell's EXIT.
+    trap - EXIT
     # Release only this subshell's copies; the caller and provision lock retain theirs.
     exec 5>&- 6>&- 7>&- 8>&- 9>&-
     if [ ! -f "$capture" ]; then
@@ -738,6 +755,14 @@ _restore_setup_role() {
     SETUP_ROLE_TEMPORARY=0
 }
 
+_run_runtime() {
+    if [ -f "$SCRIPT_DIR/command-errors.pyz" ]; then
+        exec "$AGENT_RT_PY" -I -X utf8 "$SCRIPT_DIR/command-errors.pyz" run agent-index agent-index-runtime agent_index -- "$@"
+    fi
+    printf '[agent-index] command evidence support unavailable; original command continues.\n' >&2
+    exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"
+}
+
 _resolve_ready_runtime
 ROLE="$(_configured_role)"
 role_code=$?
@@ -747,7 +772,7 @@ RUNTIME_STATE="$(_runtime_state)"
 
 case "$COMMAND" in
     --version|version)
-        if [ -n "${AGENT_RT_PY:-}" ]; then exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"; fi
+        if [ -n "${AGENT_RT_PY:-}" ]; then _run_runtime "$@"; fi
         _version
         exit 0
         ;;
@@ -760,7 +785,7 @@ case "$COMMAND" in
             fi
             exit 0
         fi
-        exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"
+        _run_runtime "$@"
         ;;
     installer-readiness)
         if [ -n "${AGENT_RT_PY:-}" ]; then
@@ -782,7 +807,7 @@ case "$COMMAND" in
             esac
             exit 0
         fi
-        if [ -n "${AGENT_RT_PY:-}" ]; then exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"; fi
+        if [ -n "${AGENT_RT_PY:-}" ]; then _run_runtime "$@"; fi
         case " $* " in
             *" --json "*) printf '%s\n' '{"role":"'"$ROLE"'","setup_required":false,"state":"ready"}' ;;
             *) printf '%s\n' "$ROLE" ;;
@@ -824,7 +849,7 @@ if [ -z "${AGENT_RT_PY:-}" ]; then
 fi
 
 if [ "$COMMAND" = setup ]; then
-    SETUP_OUTPUT="$("$AGENT_RT_PY" -I -X utf8 -m agent_index "$@")"
+    SETUP_OUTPUT="$(_run_runtime "$@")"
     SETUP_RC=$?
     _restore_setup_role
     [ -n "$SETUP_OUTPUT" ] && printf '%s\n' "$SETUP_OUTPUT"
@@ -832,4 +857,4 @@ if [ "$COMMAND" = setup ]; then
     exit 0
 fi
 
-exec "$AGENT_RT_PY" -I -X utf8 -m agent_index "$@"
+_run_runtime "$@"
