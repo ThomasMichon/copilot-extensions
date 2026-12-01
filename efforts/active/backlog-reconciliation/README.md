@@ -522,6 +522,15 @@ the non-public approval conversation.
 
 ## Plan
 
+The [specific retained-gap audit and retry correction](journal/2026/11.30-specific-retained-gaps-and-retry-correction.md)
+give 33 generically labelled rows attributable issue-specific evidence in
+an additive typed overlay, without changing historical rows or reading held
+sources. The genuinely edited #15154 discussion now identifies OPEN #15164
+as its proposed fix; merge, Main availability and hosted validation remain.
+The retained complete count is 574 OPEN. All sixteen primary gates remain
+OPEN pending their actual acceptance, including the whole-frame
+assessment-or-gap audit; no issue update, closure or final unit occurs.
+
 The [parent-gate evidence map and two owned lifecycle requests](journal/2026/11.30-parent-gates-and-two-owned-lifecycle-requests.md)
 distinguish substantial settled evidence from the sixteen remaining campaign
 gates. Whole qualified #15178/#15179 remain useful unfinished work under
