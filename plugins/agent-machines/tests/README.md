@@ -21,8 +21,12 @@ Missing UV, provider and capture controls refuse before importing the applicatio
 or calling the installer. Repeated samples and exact UV lookups are recorded
 without changing the selected slot or payload.
 
-`python-selection-native.yml` qualifies 26 controls per native shell on Linux,
-macOS, Windows PowerShell, PowerShell Core and Windows Git Bash. It rejects skips and requires
+`python-selection-native.yml` qualifies 36 controls per native shell on Linux
+and macOS, and the same packet without the POSIX signal case on Windows
+PowerShell, PowerShell Core and Windows Git Bash. On Windows, the eight retained
+command-evidence, zero-report and pipeline controls run intact in the separate
+`machines-command-evidence-windows` job so the 26 remaining controls keep the
+admission job within its eight-minute limit. It rejects skips and requires
 both samples for successful entries. This packet is not default unit CI.
 `test_health_job_payload.py` separately retains real health-capability refusal
 and rollback checks; `test_configuration_payload_readonly.py` retains cold

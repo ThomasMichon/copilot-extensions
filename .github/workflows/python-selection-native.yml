@@ -2884,7 +2884,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_ready_source.py --allow-explicit-tiers
-          -k "${{ env.MACHINES_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not signal' || '' }}"
+          -k "${{ env.MACHINES_QUALIFICATION_SHELL }}${{ runner.os == 'Windows' && ' and not (signal or evidence or zero-report or pipeline)' || '' }}"
           --junit-dir qualification-evidence/machines-ready
       - name: Require all Machines controls and repeated reports without skips
         env:
@@ -2893,7 +2893,7 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/machines-ready').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          expected=34 if os.environ['RUNNER_OS']=='Windows' else 36;
+          expected=26 if os.environ['RUNNER_OS']=='Windows' else 36;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
@@ -2901,8 +2901,8 @@ jobs:
           assert len(reports)==expected and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
           scenarios={'module','configuration','health-run','health-prepare','health-job',
           'installer-readiness','invocation-contract','lkg','newest','namespaced',
-          'missing-uv','missing-provider','missing-capture','old-evidence','unsafe-evidence',
-          'zero-report','pipeline'} | ({'signal'} if os.environ['RUNNER_OS']!='Windows' else set());
+          'missing-uv','missing-provider','missing-capture'} | ({'old-evidence','unsafe-evidence',
+          'zero-report','pipeline','signal'} if os.environ['RUNNER_OS']!='Windows' else set());
           assert {(r['materialized'],r['scenario']) for r in reports}==
           {(m,s) for m in (False,True) for s in scenarios};
           assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
@@ -3055,6 +3055,45 @@ jobs:
           expected=8 if os.name=='nt' else 4;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+
+  machines-command-evidence-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [powershell, pwsh, bash]
+    env:
+      MACHINES_QUALIFICATION_SHELL: ${{ matrix.host }}
+    timeout-minutes: 8
+    steps:
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - name: Qualify retained Machines command evidence, zero-report and pipeline controls
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_machines_ready_source.py --allow-explicit-tiers
+          -k "${{ env.MACHINES_QUALIFICATION_SHELL }} and (evidence or zero-report or pipeline)"
+          --junit-dir qualification-evidence/machines-command-evidence
+      - name: Require every Windows command evidence control without skips
+        env:
+          QUALIFIED_SHELL: ${{ env.MACHINES_QUALIFICATION_SHELL }}
+        run: >-
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/machines-command-evidence').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==8 and len({c.attrib['name'] for c in cases})==8;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='machines_command_admission'];
+          assert len(reports)==8 and {r['shell'] for r in reports}=={os.environ['QUALIFIED_SHELL']};
+          assert {(r['materialized'],r['scenario']) for r in reports}==
+          {(m,s) for m in (False,True) for s in ('old-evidence','unsafe-evidence','zero-report','pipeline')};
+          assert all(r['network']=='disabled' and r['runtime_python']=='3.10.20'
+          and len(r['samples_seconds'])==2 and r['uv_calls']==2
+          and all(v>0 for v in r['samples_seconds']) for r in reports);
+          print(json.dumps({'machines_command_admission':reports},sort_keys=True))"
 
   machines-ready-admission-linux:
     runs-on: ubuntu-latest
