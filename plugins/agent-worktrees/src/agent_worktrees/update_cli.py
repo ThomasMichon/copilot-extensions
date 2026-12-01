@@ -240,20 +240,10 @@ def manager_handoff(args: argparse.Namespace) -> int | None:
             if invocation_context is not None:
                 os.environ[update_context_env] = str(invocation_context)
             try:
-                project = cfg.active_project()
-                flags = _core_helper("_update_flags", _update_flags)(args)
-                if project and flags in ([], ["--no-project-controller"]):
-                    from . import manager_recovery
-
-                    try:
-                        manager_recovery.prepare_project_manager_release(mgr, project)
-                    except (OSError, RuntimeError, ValueError) as error:
-                        output.err(str(error))
-                        return 1
                 return _exec_worktree_manager(
                     mgr,
-                    project,
-                    subcommand=["update", *flags],
+                    cfg.active_project(),
+                    subcommand=["update", *_core_helper("_update_flags", _update_flags)(args)],
                 )
             finally:
                 if previous_context is None:

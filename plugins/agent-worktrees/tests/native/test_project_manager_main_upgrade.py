@@ -19,7 +19,7 @@ INDEX = "8fdf3531e47cb051220888bb7fee69d14053441ea734aea1fa39b0f950f8c81a"
 BUNDLE = "08856b36ab62604bba86f0ad6930b9f1556e63ff3a3aa44623dac2c34f801c33"
 
 
-def test_retained_manager_installs_independently_admitted_main(tmp_path, monkeypatch):
+def test_retained_manager_installs_independently_admitted_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     variables = ("MANAGER_TEST_RELEASE_DIRECTORY", "MANAGER_TEST_SOURCE_REPOSITORY", "MANAGER_TEST_RETAINED_SLOT")
     if not all(os.environ.get(key) for key in variables):
         pytest.skip("requires the retained Manager slot and published historical release fixtures")
