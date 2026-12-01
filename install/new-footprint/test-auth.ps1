@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+function Test-BootstrapAuth {
 $bootstrap = Join-Path $PSScriptRoot 'bootstrap.ps1'
 $caller = Join-Path $PSScriptRoot 'invoke-ssh.ps1'
 $env:SSH_CONNECTION = 'test'
@@ -41,7 +42,35 @@ function ssh {
         ($args -join ' ') -match 'fixture-value' -or $args -notcontains 'StrictHostKeyChecking=yes') {
         throw 'Credential not confined to verified SSH stdin'
     }
+    $scriptText = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(($args[-1] -split ' ')[-1]))
+    if ($scriptText -notmatch "FromBase64String\('([A-Za-z0-9+/=]+)'\)") { throw 'Missing remote options' }
+    $options = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1])))
+    if ($expectOptIn) {
+        if ($options.ForceNewFootprint -ne $true) { throw 'Explicit target opt-in was not forwarded' }
+    } elseif ($options.PSObject.Properties['ForceNewFootprint']) { throw 'Unexpected target opt-in' }
     $global:LASTEXITCODE = 0
 }
+$expectOptIn = $false
 & $caller -Target fixture -TokenProvider { 'fixture-value' } -BootstrapRevision ('a' * 40) `
     -Repo example/harness -KnowledgeRepo example/knowledge -SrcRoot example -Root example -Stage
+$expectOptIn = $true
+& $caller -Target fixture -TokenProvider { 'fixture-value' } -BootstrapRevision ('a' * 40) `
+    -Repo example/harness -KnowledgeRepo example/knowledge -SrcRoot example -Root example -Stage -ForceNewFootprint
+}
+
+$profileKey = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { 'USERPROFILE' } else { 'HOME' }
+$priorProfile = [Environment]::GetEnvironmentVariable($profileKey)
+$fixture = Join-Path ([IO.Path]::GetTempPath()) ('ce-auth-' + [guid]::NewGuid().ToString('N'))
+$policyDir = Join-Path $fixture '.copilot-extensions'
+$policy = Join-Path $policyDir 'install-footprint'
+try {
+    [IO.Directory]::CreateDirectory($policyDir) | Out-Null
+    [IO.File]::WriteAllText($policy, "new`n", [Text.Encoding]::ASCII)
+    [Environment]::SetEnvironmentVariable($profileKey, $fixture)
+    Test-BootstrapAuth
+} finally {
+    [Environment]::SetEnvironmentVariable($profileKey, $priorProfile)
+    [IO.File]::Delete($policy)
+    [IO.Directory]::Delete($policyDir)
+    [IO.Directory]::Delete($fixture)
+}

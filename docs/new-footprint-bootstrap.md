@@ -1,12 +1,11 @@
 # New-footprint machine onboarding (in development)
 
-This entry is separate from the current Worktree Manager bootstrap. The
-commands below describe the intended interface; **no released installer is
-available at these paths yet**.
+This entry is separate from the legacy Worktree Manager bootstrap. Use a
+bootstrap revision that supports the footprint opt-in described below.
 
 ```bash
 url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
-curl -fsSL "$url" | bash -s -- --srcroot "$HOME/src" --repo example/harness
+curl -fsSL "$url" | bash -s -- --force-new-footprint --srcroot "$HOME/src" --repo example/harness
 ```
 
 `bash -s` reads the script from standard input. To pass the harness by
@@ -15,8 +14,35 @@ An assignment on the `curl` side is not visible to Bash.
 
 ```powershell
 $url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'
-& ([scriptblock]::Create((Invoke-RestMethod $url))) -SrcRoot "$HOME\src" -Repo 'example/harness'
+& ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'example/harness'
 ```
+
+**User footprint selection.** The shared selector is
+`~/.copilot-extensions/install-footprint`, relative to the user profile
+(`USERPROFILE` on Windows, `HOME` on POSIX), **not** to the working repository,
+`--root` or source root. Its complete content is the case-sensitive ASCII
+word `legacy` or `new`, with an optional final LF or CRLF. Missing means
+`legacy`. It is independent of the existing `installation-mode.json` policy
+for marketplace cells and of the suite's `registry/footprint.json` receipt.
+Neither of those is permission to use this new bootstrap.
+
+On ordinary invocation, including `--stage`, a missing selector or `legacy`
+stops the bootstrap before repository access, tool acquisition, registration
+or installation. It writes nothing. To opt in explicitly, pass
+`--force-new-footprint` (Bash) or `-ForceNewFootprint` (PowerShell).
+The bootstrap creates or atomically updates the selector to `new` **before**
+continuing normally. Omit the flag on later runs. An already-enabled selector
+is not rewritten; an invalid, unreadable or linked selector is an error, not
+implicit opt-in. A later install failure does not undo the operator's choice.
+`-ForceNewFootprint` on `invoke-ssh.ps1` selects this behavior **on the target**.
+The flag does not force any install check, start a service, migrate data, or
+set a marketplace shim.
+
+This change gates the **new bootstrap**. Individual legacy tools and active
+services are not automatically switched by creating the file. The intended
+app contract is to resolve this same selector at a new invocation/start;
+selecting a different footprint is not a request to kill or migrate an
+already-running process.
 
 On a fresh machine, omitting the harness selects Manager alone from current
 remote `main`. With a harness, bootstrap first discovers existing new-footprint

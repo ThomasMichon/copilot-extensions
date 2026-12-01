@@ -488,7 +488,8 @@ def test_agent_charters_drive_resolution_with_light_touch() -> None:
     charter = " ".join(_read(SKILL / "assets" / "CHARTER.md").split())
     assert "(references/agent-charters.md)" in skill
     assert "**Handle exploratory agents with a light touch**" in skill
-    assert "Once an agent is set to work with a goal, stay on its case" in skill
+    assert "Once an agent is set to work with a goal, actively drive it and stay on its case" in skill
+    assert "set its goal with the operator first" in skill
     for requirement in (
         "**The agent's own charter is authoritative; the monitor's copy is a "
         "summary.**",
@@ -684,7 +685,8 @@ def test_fleet_targets_worktrees_with_path_to_finalization() -> None:
         "Keep every agent active",
         "never finalizes, abandons or edits another owner's records",
         "Only an indefinite charter is exempt",
-        "establish a goal or to conclude the exploration",
+        "The monitor does not interfere with exploration",
+        "establish a goal with the operator",
     ):
         assert term in text, term
     assert "with an established goal" not in " ".join(skill_raw.split())
