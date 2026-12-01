@@ -128,6 +128,14 @@ unchanged; no version was selected, no legacy directory was created, and no
 monitor was started. This is setup evidence, not service readiness, clean
 shutdown, recovery, or a retry of the failed released build.
 
+Two Worktrees stores need separate recovery evidence; neither is a cache
+or another installable app:
+
+| Record owner | Recovery criterion (open) |
+|---|---|
+| [Temporary repository edit grants](../../../plugins/agent-worktrees/src/agent_worktrees/allow_edits.py) in the selected registry | Returning A must not restore a grant that expired or was revoked on B. Missing or uncertain grant state must not authorize edits. |
+| [Repository creation attempts](../../../plugins/agent-worktrees/src/agent_worktrees/knowledge_creation_receipts.py) in project state | Preserve the receipt identity, last acknowledged stage and unknown outcomes across selection. Reading a receipt must not repeat creation or protection or imply permission to adopt the repository. |
+
 **First app-owned fix: Worktrees.** The incoming CLI was selected, but the
 published `application_publication()` required the original marketplace's
 payload path before starting the monitor. The result was

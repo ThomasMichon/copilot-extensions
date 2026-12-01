@@ -5,6 +5,7 @@ import importlib
 from pathlib import Path
 import shutil
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,6 +72,32 @@ def test_legacy_or_source_checkout_keeps_its_registry(tmp_path: Path, monkeypatc
     monkeypatch.setattr(sys, "prefix", str(tmp_path / ".venv"))
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     assert registry_paths.registry_root(tmp_path / "legacy") == tmp_path / "legacy"
+
+
+@pytest.mark.parametrize("layout", ["standalone", "legacy", "not-enabled"])
+def test_picker_fast_entry_uses_monitor_namespace(
+    copied_slot: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, layout: str,
+) -> None:
+    from agent_worktrees import picker_fast_entry
+
+    suite, slot, selector = copied_slot
+    expected = slot.parent.parent
+    if layout == "legacy":
+        monkeypatch.setattr(sys, "prefix", str(suite / "legacy-venv"))
+        monkeypatch.setenv("AGENT_HOME", str(suite))
+        expected = suite / ".agent-worktrees"
+    elif layout == "standalone":
+        selector.write_bytes(b"new")
+    monkeypatch.delenv("WORKTREE_MANAGER_ENGINE_CMD", raising=False)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    requests: list[tuple[Path, str]] = []
+
+    def request(root: Path, project: str) -> None:
+        requests.append((root, project))
+
+    monkeypatch.setattr(picker_fast_entry, "_request", request)
+    assert picker_fast_entry.dispatch(["--project", "sample"]) is None
+    assert requests == ([] if layout == "not-enabled" else [(expected, "sample")])
 
 
 def test_setup_uses_only_app_scoped_commands_and_receipts(copied_slot: tuple[Path, Path, Path]) -> None:
