@@ -1,4 +1,4 @@
-"""SSH registry fallback uses the actual prepared interpreter and bundled reader."""
+"""Standalone registry fallbacks use prepared Python and the bundled reader."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -29,6 +29,9 @@ SCENARIOS = (
 
 
 def _program(seed: Seed, shell: str, library: str) -> str:
+    plugin = json.loads((seed.scripts.parent / "plugin.json").read_text())["name"]
+    bridge = plugin == "agent-bridge"
+    title = "Bridge" if bridge else "Ssh"
     if shell == "bash":
         descriptors = "".join(
             f"exec {fd}>{_quote(seed.root.parent / ('registry-fd-' + str(fd)), shell)}\n"
@@ -41,6 +44,7 @@ def _program(seed: Seed, shell: str, library: str) -> str:
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
             f"SCRIPT_DIR={_quote(seed.scripts, shell)}\n"
             f"PLUGIN_DIR={_quote(seed.scripts.parent, shell)}\nACTION=inspect\n"
+            f"INSTALL_DIR={_quote(seed.root, shell)}\n"
             "_fail() { printf '%s\\n' \"$1\" >&2; }\n"
             + "\n".join(_function(seed, shell, name) for name in (
                 "_bootstrap_python", "_resolve_vendored_lib",
@@ -63,7 +67,9 @@ def _program(seed: Seed, shell: str, library: str) -> str:
         f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
         f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
         f"$PluginDir={_quote(seed.scripts.parent, shell)}\n"
-        "$WheelProfile=''\n$Action='inspect'\n$script:SshInstallerSelection=$null\n"
+        "$WheelProfile=''\n$Action='inspect'\n$script:driverPython=$null\n"
+        f"$script:{title}InstallerSelection=$null\n"
+        f"$InstallDir={_quote(seed.root, shell)}\n"
         + "\n".join(_function(seed, shell, name) for name in (
             "Get-BootstrapPython", "Resolve-VendoredLib",
         )) + "\n"
@@ -77,7 +83,7 @@ def _program(seed: Seed, shell: str, library: str) -> str:
 
 @pytest.mark.parametrize("shell", support.HOSTS)
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
-@pytest.mark.parametrize("seed", ("agent-ssh",), indirect=True)
+@pytest.mark.parametrize("seed", ("agent-ssh", "agent-bridge"), indirect=True)
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_registry_fallback(
     seed: Seed, shell: str, materialized: bool, scenario: str,
@@ -180,6 +186,8 @@ def test_registry_fallback(
     assert not any("python install" in call for call in calls), calls
     if scenario in {"vendored", "checkout", "source-qualified", "missing-reader", "partial-reader", "no-registry"}:
         assert not calls, calls
+    elif seed.scripts.parent.name == "agent-bridge" and scenario != "missing-uv":
+        assert sum("python find " in call for call in calls) == 1, calls
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     if shell == "bash":
         assert not (seed.root.parent / "registry-startup-ran").exists()
@@ -192,7 +200,8 @@ def test_registry_fallback(
     assert {str(p): p.read_bytes() for p in seed.root.rglob("*") if p.is_file()} == before_runtime
     assert not list(home.rglob("__pycache__"))
     record_property("ssh_installer_registry", json.dumps({
+        "plugin": seed.scripts.parent.name,
         "shell": shell, "materialized": materialized, "scenario": scenario,
         "network": "disabled", "helper_python": "3.11.18", "ambient_calls": 0,
-        "seconds": elapsed,
+        "seconds": elapsed, "uv_calls": len(calls),
     }))

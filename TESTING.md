@@ -1,6 +1,7 @@
 # Testing copilot-extensions
 
-Tests: [Containers](plugins/agent-containers/tests/README.md),
+Tests: [Bridge](plugins/agent-bridge/tests/README.md),
+[Containers](plugins/agent-containers/tests/README.md),
 [SSH](plugins/agent-ssh/tests/README.md), [Logger](plugins/agent-logger/tests/README.md),
 [Machines](plugins/agent-machines/tests/README.md).
 

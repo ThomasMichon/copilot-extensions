@@ -1,0 +1,13 @@
+{
+  "comment": "Include prepared Bridge dependency-registry reader support in shared installer materialization.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
