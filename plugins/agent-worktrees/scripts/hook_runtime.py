@@ -280,7 +280,12 @@ def guidance_target(home: Path, session_id: str) -> Path | None:
         return None
     copilot_root.mkdir(parents=True, exist_ok=True)
     if is_link_or_reparse(copilot_root):
-        return None
+        # A relocated Copilot home (~/.copilot as a junction or symlink) is
+        # trusted like the home that holds it, and Copilot itself follows it.
+        # Every deeper session component must still be a real directory.
+        copilot_root = copilot_root.resolve(strict=True)
+        if not copilot_root.is_dir() or is_link_or_reparse(copilot_root):
+            return None
     unresolved_state_root = copilot_root / "session-state"
     unresolved_state_root.mkdir(exist_ok=True)
     if is_link_or_reparse(unresolved_state_root):
