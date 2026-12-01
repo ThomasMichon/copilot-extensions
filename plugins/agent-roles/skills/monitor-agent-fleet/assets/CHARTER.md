@@ -64,12 +64,13 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
   Done state: <recurring fleet charter: every target reads FINAL or ACTIVE,
     or none remain; held, not ended: keep every agent active and answer
     in-charter form prompts. See references/path-to-finalization.md>
-  Path to finalization: <recorded per non-indefinite target with a goal in
-    the fleet register: remaining acceptance, next step, owner, blocker,
+  Path to finalization: <recorded for every non-indefinite target in the
+    fleet register: remaining acceptance, next step, owner, blocker,
     ending complete or park; park only after open PRs, effort transfer to a
-    named owner and resource obligations are settled; exploratory targets
-    stay inventoried without completion pressure; executed by the target's
-    own head agent>
+    named owner and resource obligations are settled; an exploratory target
+    also has a path (next step: establish a goal or conclude), with no
+    completion pressure while engaged with the operator; executed by the
+    target's own head agent>
   Dormant resume order: <aggregate-goal priority, then work others wait on,
     then age; host CPU/memory limits; under the recovery or
     head-reactivation grant>

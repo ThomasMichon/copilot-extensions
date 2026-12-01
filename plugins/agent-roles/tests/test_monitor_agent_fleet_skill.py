@@ -683,8 +683,11 @@ def test_fleet_targets_worktrees_with_path_to_finalization() -> None:
         "every target reads FINAL or ACTIVE",
         "Keep every agent active",
         "never finalizes, abandons or edits another owner's records",
+        "Only an indefinite charter is exempt",
+        "establish a goal or to conclude the exploration",
     ):
         assert term in text, term
+    assert "with an established goal" not in " ".join(skill_raw.split())
     register = flat(SKILL / "references" / "fleet-register.md")
     assert "Path to finalization" in register and "`unobserved`" in register
     charter = flat(SKILL / "assets" / "CHARTER.md")
