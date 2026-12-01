@@ -3013,17 +3013,17 @@ jobs:
           assert len(cases)==3 and len({c.attrib['name'] for c in cases})==3;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Qualify prepared-only legacy removal with real finite ownership
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        if: runner.os != 'Windows'
         env:
           UNINSTALL_SELECTOR: ${{ runner.os == 'Windows' && 'pwsh or powershell' || 'bash' }}
-        run: >-
+        run: &machines-prepared-uninstall-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_uninstall_bootstrap_source.py --allow-explicit-tiers
           -k "${{ env.UNINSTALL_SELECTOR }}"
           --junit-dir qualification-evidence/machines-uninstall-bootstrap
       - name: Require real removal, durable preservation and refusal without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-prepared-uninstall-verifier >-
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-uninstall-bootstrap').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
@@ -3040,14 +3040,14 @@ jobs:
           and len(r['samples_seconds'])==2 and all(v>0 for v in r['samples_seconds']) for r in reports);
           print(json.dumps({'machines_uninstall_bootstrap':reports},sort_keys=True))"
       - name: Retain original idle removal and all six custody refusal controls
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-retained-uninstall-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_legacy_uninstall_source.py --allow-explicit-tiers
           --junit-dir qualification-evidence/machines-retained-removal
       - name: Require retained removal and custody assertions without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-retained-uninstall-verifier >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-retained-removal').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
@@ -3055,22 +3055,55 @@ jobs:
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - name: Retain activated-runtime metadata shadow and broken-candidate controls
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        if: runner.os != 'Windows'
         env:
           METADATA_SELECTOR: ${{ runner.os == 'Windows' && 'agent-machines' || 'agent-machines and not test_windows_legacy_uninstall' }}
-        run: >-
+        run: &machines-uninstall-metadata-controls >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_machines_uninstall_metadata_source.py --allow-explicit-tiers
           -k "${{ env.METADATA_SELECTOR }}" --junit-dir qualification-evidence/machines-uninstall-metadata
       - name: Require each supported Machines metadata selection case without skips
-        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
-        run: >-
+        if: runner.os != 'Windows'
+        run: &machines-uninstall-metadata-verifier >-
           python -c "import os; from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/machines-uninstall-metadata').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           expected=8 if os.name=='nt' else 4;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+
+  machines-removal-admission-windows:
+    runs-on: windows-latest
+    env:
+      MACHINES_QUALIFICATION_SHELL: bash
+    timeout-minutes: 8
+    steps:
+      - *command-native-checkout
+      - *command-native-python
+      - *command-native-uv
+      - *command-native-interpreters
+      - name: Qualify prepared-only legacy removal with real finite ownership
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        env:
+          UNINSTALL_SELECTOR: ${{ runner.os == 'Windows' && 'pwsh or powershell' || 'bash' }}
+        run: *machines-prepared-uninstall-controls
+      - name: Require real removal, durable preservation and refusal without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-prepared-uninstall-verifier
+      - name: Retain original idle removal and all six custody refusal controls
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-retained-uninstall-controls
+      - name: Require retained removal and custody assertions without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-retained-uninstall-verifier
+      - name: Retain activated-runtime metadata shadow and broken-candidate controls
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        env:
+          METADATA_SELECTOR: ${{ runner.os == 'Windows' && 'agent-machines' || 'agent-machines and not test_windows_legacy_uninstall' }}
+        run: *machines-uninstall-metadata-controls
+      - name: Require each supported Machines metadata selection case without skips
+        if: runner.os != 'Windows' || env.MACHINES_QUALIFICATION_SHELL == 'bash'
+        run: *machines-uninstall-metadata-verifier
 
   command-evidence-windows:
     runs-on: windows-latest
