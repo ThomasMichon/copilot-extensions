@@ -93,11 +93,30 @@ expansion. This is source sequencing, not proof of installed reader adoption
 or authority for installation, service changes or queue replay.
 
 - **Kind:** completion
-- **Now:** qualify the implemented common active/fleet listing, truthful native
-  activity, environment coverage and independent registered control. Preserve
-  exclusions, cancellation ownership and compatible legacy listing behavior.
-  Complete current-source review and validation, then normal Main release and
-  owner-coordinated consumer proof. The
+- **Now:** correct the real managed-ACP completed-result content-origin gap
+  through the existing Bridge source owner and normal source gates. Retained-owner
+  adoption of the active/fleet release passes. A new disposable ACP conversation
+  resolves by managed ID, native ID and workspace handle to one common row.
+  New keyed echoes complete before and after a confirmed same-native resume.
+  The common bounded read still refuses the completed result because its native
+  content origin is unconfirmed. Preserve that failing consumer, ordinary
+  durable-queue semantics and independent native-transport enrollment; do not
+  relabel older history or manufacture native acceptance from queue admission.
+  The dedicated CLI lane, complete lifecycle and fleet acceptance remain open.
+  The existing runtime owner ends and later confirms conclusion of the new
+  native conversation. Its workspace and session-resource claim remain active
+  after normal finalization and tracking-writer failures. That creator retains
+  cleanup custody; do not replay uncertain operations or allocate another lane
+  to avoid the unresolved disposition.
+  Normal promotion
+  `46602707764` succeeds and Main #15196 merges as `854a591346ae`, Bridge
+  `0.9.605-dev1`, pinning the reviewed #15183 development source
+  `3b3604a8b13b`. All 21 released content paths match. The complete
+  11,507-node admission, 604 targets, source bindings, 300-second budget and
+  disabled production stop writer remain intact. This is source release,
+  not installed adoption or root completion. Preserve all exclusions, consumer identity
+  and existing scope limits. Complete the remaining lifecycle and root gates,
+  not only this listing slice. The
   [implementation journal](journal/2026/11.30-acp-hosting-and-admission.md#active-fleet-consolidation-amendment)
   retains the qualification history. No installed activity migration or root
   completion is claimed. The released
@@ -845,17 +864,20 @@ source repair, unknown-message replay or cleanup of another owner's resources.
 Source implementation and contained consumer qualification landed in #14034.
 Installed fleet adoption is not claimed.
 
-- [ ] Consolidate ordinary discovery on `list --active --fleet --json`, with one
+- [x] Consolidate ordinary discovery on `list --active --fleet --json`, with one
   conversation representation across CLI, ACP and venue-backed hosts; deprecate
   `live-sessions` through a documented, compatible alias transition.
-- [ ] Derive active status from the Copilot process currently serving the exact
+- [x] Derive active status from the Copilot process currently serving the exact
   native conversation. Refuse activity credit from an orphaned extension,
   replaced session or stale managed frontend, and retain unknown evidence.
-- [ ] Expand declared-fleet listing through the existing venue/provider owners,
+- [x] Expand declared-fleet listing through the existing venue/provider owners,
   including CDEs, with independent freshness, explicit unavailable coverage and
   configured exclusions; do not treat unreachable hosts as zero conversations.
-- [ ] Reconcile status and inactive reasons with the existing lifecycle and JSON
+- [x] Reconcile status and inactive reasons with the existing lifecycle and JSON
   contracts, then prove current and prior consumers before migrating the default.
+  Source implementation and contained qualification merge in #15183 as
+  `3b3604a8b13b`. Normal Main release, owner-coordinated adoption and actual
+  fleet-conversation acceptance remain in Phase 5 and the Validation Plan.
 - [x] Implement the canonical bridge projection over existing owner records:
   one current or last-assigned conversation per worktree, including dormant
   session-backed worktrees and live anchors, without requiring registration.
@@ -1096,14 +1118,14 @@ Installed fleet adoption is not claimed.
 
 ## Validation Plan
 
-- [ ] Realistic source/process fixtures show no active phantom after a Copilot
+- [x] Realistic source/process fixtures show no active phantom after a Copilot
   process changes native sessions while its extension survives. Stopped, failed,
   replaced and exited conversations retain truthful non-active or unknown evidence.
 - [ ] The actual `list --active --fleet --json` parser/process/API flow joins CLI,
   ACP and venue-backed conversations without duplicates, preserves configured
   exclusions and reports CDE/provider failures and null/malformed source rows
   explicitly rather than claiming empty complete coverage.
-- [ ] The deprecated `live-sessions` alias and existing list/inspection consumers
+- [x] The deprecated `live-sessions` alias and existing list/inspection consumers
   retain their documented compatibility during the reviewed transition.
 - [x] A real sender and target prove queue admission, target idle observation,
   exact submission and eventual model-facing consumption without fresh-key replay.
@@ -1122,9 +1144,9 @@ Installed fleet adoption is not claimed.
   archived history require explicit lookup; missing paths remain honest.
 - [ ] Explicit project and repository entry points agree with CWD scope;
   machine/namespace/status/live filters preserve evidence and disambiguation.
-- [ ] Listing and inspection allocate no workspace, start/resume no conversation,
+- [x] Listing and inspection allocate no workspace, start/resume no conversation,
   enroll no receiver and perform no per-row transcript scan or service recovery.
-- [ ] Current/prior CLI and provider fixtures preserve supported syntax, JSON
+- [x] Current/prior CLI and provider fixtures preserve supported syntax, JSON
   meaning, effects, capability refusal and documented rollback behavior.
 - [ ] New worktree gets a new session; resume reaches the original session;
   pending legacy handoff never resurrects its predecessor.
@@ -1134,8 +1156,10 @@ Installed fleet adoption is not claimed.
   history; unrelated owners and original message IDs remain intact.
 - [ ] Anchor allocation and both break-glass exceptions enforce repository
   eligibility and current custody before effects.
-- [ ] Focused unit/Node tests, Python lint/typing, install-contract and required
+- [x] Focused unit/Node tests, Python lint/typing, install-contract and required
   source CI pass for the exact published source.
+  #15183 qualifies all 11,507 admitted units, 18 changed Python files on both
+  analysis targets and both native consumer jobs. No Node code changes.
 - [ ] Real parser/process/API consumers and practical fresh-state/clean-room
   controls pass; record any unavailable live external lane without claiming it.
 - [ ] Reviewed source is merged and released; no unapproved local rollout or

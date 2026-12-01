@@ -5,11 +5,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from .models import DelegatedResultSnapshot, ResultField, ResultFidelity, ResultIncrement
+from .native_content_origin import has_completed_origin
+from .result_identity import ResultIdentityChangedError
 from .result_snapshot import (
     DEFAULT_MAX_ITEMS,
     DEFAULT_MAX_TEXT_CHARS,
     build_owned_result_snapshot as legacy_snapshot,
     build_represented_result_snapshot as legacy_represented_snapshot,
+    _latest_result,
+    _TextBudget,
 )
 from .result_tokens import ResultHistoryChangedError
 from .runtime_custody import RuntimeCustodyError
@@ -98,7 +102,12 @@ def build_owned_result_snapshot(
         except RuntimeCustodyError:
             handoff = {}
         consumer = handoff.get("consumer")
-        if (
+        if row is not None and has_completed_origin(row, snapshot.identity.native_session_id):
+            latest, _ = _latest_result(
+                db, session.session_id, _TextBudget(max(128, snapshot.limits.max_text_chars // 2)),
+                captured_row=row,
+            )
+        elif (
             not isinstance(consumer, dict)
             or not snapshot.identity.native_session_id
             or consumer.get("native_session_id") != snapshot.identity.native_session_id
@@ -136,4 +145,6 @@ def build_owned_result_snapshot(
         for key in ("text", "stop_reason")
         if isinstance(value, dict) and isinstance(text := value.get(key), str)
     )
+    if session.acp_session_id != snapshot.identity.native_session_id:
+        raise ResultIdentityChangedError("bridge_observation_identity_changed")
     return snapshot

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from .native_keyed_admission import KeyedNativePrompt
     from .native_send_admission import NativeSendPrompt
     from .native_turn_transport import NativeTurnAttempt
+    from .native_content_origin import NativeContentSource
     from .runtime_custody import RuntimeAdmission, RuntimeInstallation
     from .turn_custody import NativeTurnConsumer
 
@@ -265,11 +266,17 @@ class _SessionPromptMixin:
                 "turn_index": turn_index,
             })
 
+        from .native_content_origin import capture_source
+
+        content_source = capture_source(session)
         # Run the prompt as a background task
-        session._prompt_task = asyncio.create_task(
-            self._run_prompt(session, turn_index, prompt) if native_attempt is None
-            else self._run_prompt(session, turn_index, prompt, native_attempt=native_attempt)
-        )
+        if native_attempt is not None:
+            prompt_task = self._run_prompt(session, turn_index, prompt, native_attempt=native_attempt)
+        elif content_source is not None:
+            prompt_task = self._run_prompt(session, turn_index, prompt, content_source=content_source)
+        else:
+            prompt_task = self._run_prompt(session, turn_index, prompt)
+        session._prompt_task = asyncio.create_task(prompt_task)
 
         # The child is now busy: tell its session host it is NOT reapable so a
         # front lost mid-turn never self-reaps a running turn (#51).
@@ -572,6 +579,7 @@ class _SessionPromptMixin:
     async def _run_prompt(
         self, session: Session, turn_index: int, prompt: str, *,
         native_attempt: NativeTurnAttempt | None = None,
+        content_source: NativeContentSource | None = None,
     ) -> None:
         """Background task: send prompt via ACP and persist the result."""
         self = cast("SessionManager", self)
@@ -581,6 +589,11 @@ class _SessionPromptMixin:
             from .managed_stop_state import begin_prompt, record_completion
 
             consumer = session.client if native_attempt is None else native_attempt.owner.client
+            source_matches = (
+                content_source is not None
+                and content_source.matches(session)
+                and self._sessions.get(session.session_id) is session
+            )
             begin_prompt(consumer)
             result = await (
                 consumer.send_prompt(prompt) if native_attempt is None
@@ -589,15 +602,37 @@ class _SessionPromptMixin:
             if session.client is consumer:
                 record_completion(consumer)
 
+            from .native_content_origin import completed_origin
+
+            completed_at = time.time()
+            response_text = result.get("response_text", "")
+            stop_reason = result.get("stop_reason")
+            origin = None
+            if (
+                source_matches
+                and content_source is not None
+                and content_source.matches(session)
+                and self._sessions.get(session.session_id) is session
+                and not result.get("error")
+                and isinstance(response_text, str)
+                and (stop_reason is None or isinstance(stop_reason, str))
+                and not str(stop_reason).lower().startswith(("error", "cancel", "interrupted"))
+            ):
+                origin = completed_origin(
+                    session_id=session.session_id, turn_index=turn_index,
+                    native_session_id=content_source.native_session_id,
+                    response_text=response_text, stop_reason=stop_reason, completed_at=completed_at,
+                )
             # Persist completed turn
             self._db.update_turn(
                 session.session_id,
                 turn_index,
-                response_text=result.get("response_text", ""),
+                response_text=response_text,
                 thought_text=result.get("thought_text", ""),
-                stop_reason=result.get("stop_reason"),
+                stop_reason=stop_reason,
                 tool_calls_json=json.dumps(result.get("tool_calls", [])),
-                completed_at=time.time(),
+                completed_at=completed_at,
+                native_content_origin_json=origin,
             )
             from .cold_outages import provider_result
 

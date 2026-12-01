@@ -23,6 +23,7 @@ on:
       - "plugins/agent-bridge/tests/test_worktree_native_resume.py"
       - "plugins/agent-bridge/tests/test_retained_metadata_recovery.py"
       - "plugins/agent-bridge/tests/test_native_bound_prompt.py"
+      - "plugins/agent-bridge/tests/test_native_result_snapshot.py"
       - "plugins/agent-bridge/tests/test_remote_result_snapshot.py"
       - "plugins/agent-bridge/tests/test_bridge_observation_cli.py"
       - "plugins/agent-bridge/tests/test_session_selection.py"
@@ -81,6 +82,7 @@ jobs:
             --test-file tests/test_bridge_send_cli.py `
             --test-file tests/test_bridge_remote_send_cli.py `
             --test-file tests/test_native_bound_prompt.py `
+            --test-file tests/test_native_result_snapshot.py `
             --test-file tests/test_remote_result_snapshot.py `
             --test-file tests/test_bridge_observation_cli.py `
             --test-file tests/test_remote_native_prompt.py `
@@ -204,6 +206,7 @@ jobs:
             --test-file tests/test_bridge_send_cli.py `
             --test-file tests/test_bridge_remote_send_cli.py `
             --test-file tests/test_native_bound_prompt.py `
+            --test-file tests/test_native_result_snapshot.py `
             --test-file tests/test_remote_result_snapshot.py `
             --test-file tests/test_bridge_observation_cli.py `
             --test-file tests/test_remote_native_prompt.py `

@@ -204,9 +204,10 @@ def _pending_input(session: Session, budget: _TextBudget) -> ResultField:
 
 
 def _latest_result(
-    db: Database, session_id: str, budget: _TextBudget
+    db: Database, session_id: str, budget: _TextBudget, *,
+    captured_row: dict[str, Any] | None = None,
 ) -> tuple[ResultField, str | None]:
-    row = db.get_latest_completed_turn(session_id)
+    row = captured_row if captured_row is not None else db.get_latest_completed_turn(session_id)
     if row is None:
         return (
             ResultField(
