@@ -285,8 +285,9 @@ def _ci_group(template: str, event: str, ref: str, run: int, attempt: int) -> st
 
 
 def test_retry_leaves_newer_pr_run_pending() -> None:
-    ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
-    events = ci.get("on", ci.get(True))["pull_request"]
+    ci = source_workflow(ROOT, "ci.yml")
+    triggers = next(value for key, value in ci.items() if key in ("on", True))
+    events = triggers["pull_request"]
     assert {"synchronize", "edited"} <= set(events["types"])
     assert "dev" not in events["branches-ignore"]
     template = ci["concurrency"]["group"]
@@ -304,7 +305,7 @@ def test_retry_leaves_newer_pr_run_pending() -> None:
 
 @pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
 def test_non_pr_retries_keep_the_ref_group(event: str) -> None:
-    ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
+    ci = source_workflow(ROOT, "ci.yml")
     ref = "refs/heads/dev"
     for attempt in (1, 2):
         assert _ci_group(ci["concurrency"]["group"], event, ref, 100, attempt) == f"ci-CI-{ref}"
