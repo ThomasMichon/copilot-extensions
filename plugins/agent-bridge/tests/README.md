@@ -14,7 +14,7 @@ tools/run-tests payload-invocation --test-file tests/test_bridge_installer_paths
 Select `powershell` or `pwsh` on native Windows. The path-gated workflow keeps
 these controls in their own eight-minute job packet, without adding them to
 the retained command-readiness budget. It requires all **48 helper controls
-per POSIX host**, **26 per Windows host**, and **20 POSIX path controls** without
+per POSIX host**, **26 per Windows host**, and **28 POSIX path controls** without
 skips. Windows additionally proves both real checkout-stamp layouts after
 making their fixture sources unavailable, and both closed-wheel/native-driver
 bindings with UV absent and no replacement selection.
@@ -40,6 +40,8 @@ without requiring a Python prerequisite. The actual entry assignment also
 preserves trailing newlines in the working directory or selected root.
 Relative roots resolved from `/` retain the same spelling and installation
 identity as their absolute equivalent, without manufacturing a `//` prefix.
+Home and named-user expansion retain that same identity when the selected home
+is `/` or ends in redundant separators.
 
 Native skips are not passes. These are isolated source fixtures, not a
 production install, service/startup migration, network acquisition or installed

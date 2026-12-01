@@ -230,10 +230,11 @@ _scoped_identity_suffix() {
 _normalize_install_dir() {
     # Root identity is needed before Python or its UV prerequisite can be prepared.
     local raw="$1" user entry name password uid gid gecos home shell part rest prefix="/" normalized index working
-    if [[ "$raw" == "~" ]]; then
-        raw="$HOME"
-    elif [[ "$raw" == "~/"* ]]; then
-        raw="$HOME/${raw#\~/}"
+    local expand_home=false
+    if [[ "$raw" == "~" || "$raw" == "~/"* ]]; then
+        home="$HOME"
+        rest="${raw:1}"
+        expand_home=true
     elif [[ "$raw" == "~"* ]]; then
         user="${raw#\~}"
         user="${user%%/*}"
@@ -246,7 +247,15 @@ _normalize_install_dir() {
         elif command -v dscacheutil >/dev/null 2>&1; then
             home="$(dscacheutil -q user -a name "$user" 2>/dev/null | sed -n 's/^dir: //p')"
         fi
-        [[ -z "$home" ]] || raw="$home${raw:$((${#user} + 1))}"
+        if [[ -n "$home" ]]; then
+            rest="${raw:$((${#user} + 1))}"
+            expand_home=true
+        fi
+    fi
+    if [[ "$expand_home" == true ]]; then
+        while [[ "$home" == */ ]]; do home="${home%/}"; done
+        raw="${home}${rest}"
+        [[ -n "$raw" ]] || raw="/"
     fi
     case "$raw" in
         /*) ;;

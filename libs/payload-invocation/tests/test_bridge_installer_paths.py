@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[3]
     "home", "home-child", "known-user", "unknown-user", "quote", "backslash", "newline",
     "cwd-newline", "cwd-double-newline", "cwd-newline-empty", "argument-trailing-newline",
     "cwd-root", "cwd-root-empty", "cwd-root-parent",
+    "home-root", "home-root-empty", "home-root-bare", "home-root-double",
+    "home-trailing-separators", "known-user-root", "known-user-root-empty", "known-user-root-bare",
 ))
 def test_bridge_install_path_never_uses_ambient_python(
     tmp_path: Path, case: str, record_property: Callable[[str, object], None],
@@ -44,6 +46,11 @@ def test_bridge_install_path_never_uses_ambient_python(
         "cwd-root": str(tmp_path).lstrip("/") + "/state",
         "cwd-root-empty": "",
         "cwd-root-parent": "../" + str(tmp_path).lstrip("/") + "/state",
+        "home-root": "~/state", "home-root-empty": "~/", "home-root-bare": "~",
+        "home-root-double": "~/state", "home-trailing-separators": "~/state",
+        "known-user-root": "~bridge-fixture-root-user/state",
+        "known-user-root-empty": "~bridge-fixture-root-user/",
+        "known-user-root-bare": "~bridge-fixture-root-user",
     }
     value = values[case]
     source = (ROOT / "plugins/agent-bridge/scripts/install.sh").read_text()
@@ -61,8 +68,16 @@ def test_bridge_install_path_never_uses_ambient_python(
         poison.write_text('#!/bin/sh\nprintf called > "$AMBIENT_MARKER"\nexit 91\n')
         poison.chmod(0o700)
     for name in ("getent", "dscacheutil", "sed"):
+        if name == "getent" and case.startswith("known-user-root"):
+            continue
         if executable := shutil.which(name):
             (tools / name).symlink_to(executable)
+    if case.startswith("known-user-root"):
+        lookup = tools / "getent"
+        lookup.write_text(
+            "#!/bin/sh\nprintf '%s\\n' 'bridge-fixture-root-user:x:123:123:fixture:/:/bin/sh'\n"
+        )
+        lookup.chmod(0o700)
     environment = {key: item for key, item in os.environ.items() if key not in {"BASH_ENV", "ENV"}}
     environment.update(PATH=str(tools), AMBIENT_MARKER=str(marker))
     cwd = tmp_path
@@ -71,7 +86,16 @@ def test_bridge_install_path_never_uses_ambient_python(
     elif case.startswith("cwd-"):
         cwd = tmp_path / ("line\n\n" if case == "cwd-double-newline" else "line\n")
         cwd.mkdir()
-    expected = os.path.normpath(os.path.join(str(cwd.resolve()), os.path.expanduser(value)))
+    expanded = os.path.expanduser(value)
+    if case.startswith("home-root"):
+        environment["HOME"] = "//" if case == "home-root-double" else "/"
+        expanded = "/state" if value.endswith("state") else "/"
+    elif case == "home-trailing-separators":
+        environment["HOME"] = str(tmp_path / "home") + "///"
+        expanded = str(tmp_path / "home/state")
+    elif case.startswith("known-user-root"):
+        expanded = "/state" if value.endswith("state") else "/"
+    expected = os.path.normpath(os.path.join(str(cwd.resolve()), expanded))
     result = subprocess.run(
         [bash, "--noprofile", "--norc", "-c",
          "set -eu\n" + function.group() + '\nINSTALL_DIR="$1"\nSCRIPT_DIR="$2"\n'
