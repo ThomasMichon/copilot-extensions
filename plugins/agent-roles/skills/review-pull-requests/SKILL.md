@@ -189,11 +189,13 @@ full gate for invalid lineage, uncertain coverage or escalation. Compatible
 official retained-head authority may avoid duplicate reviews only when the
 target's actual policy permits it.
 
-Start a round only on a qualifying trigger: an author push or author input
-(reply, edit, reopen or explicit re-review request). A clean rebase or base
-advance carries the standing verdict forward and never blocks it; CI results
-and other PRs are not review inputs. A charter may opt in to overlapping base
-changes or check/policy changes as triggers. **Never republish an identical
+Start a round only on a qualifying trigger: a substantive head change by any
+contributor or author input (reply, edit, reopen or explicit re-review
+request). A proven clean rebase carries the standing verdict forward; target
+advance never blocks it, and uncertain equivalence or dependency impact gets
+the justified delta or full gate. CI results and other PRs are not review
+inputs; required checks are a separate merge gate. A charter may opt in to
+overlapping base changes or check/policy changes as triggers. **Never republish an identical
 verdict on an unchanged head without new input**; a timer, watch renewal,
 unrelated merge or restart is not new input. Cap rounds without new
 author input per PR, then report the loop once and stop. A watch timeout is a

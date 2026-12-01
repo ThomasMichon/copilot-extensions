@@ -52,17 +52,26 @@ and unknown intervals rather than inventing a latency diagnosis.
 
 ## Start a round only on a qualifying trigger
 
-A new review round requires author input: a new head pushed by the author, or
-an author reply, edit, reopen or explicit re-review request. A timer tick,
-watch renewal, another PR's merge, CI results, a coordinator pass or a reviewer
-restart is not new input. Review the PR's content, not its CI status or the
-state of other PRs.
+A new review round requires new input: a substantive change to the PR head,
+whoever pushed it, or an author reply, edit, reopen or explicit re-review
+request. A timer tick, watch renewal, another PR's merge, CI results, a
+coordinator pass or a reviewer restart is not new input. Review the PR's
+content, not its CI status or the state of other PRs.
 
-By default, base movement does not start a round. A clean rebase or target
-advance carries the standing verdict to the new head and never blocks or
-withholds a verdict; a genuine conflict returns the PR to its author. A charter
-may opt in to overlapping base movement or relevant changes in required checks
-or review policy as additional triggers; record that choice in the charter.
+By default, base movement alone does not start a round, and target advance
+never blocks or withholds a verdict; a genuine conflict returns the PR to its
+author. A **proven** clean rebase (lineage and patch/tree equivalence with
+unaffected dependencies, as in [Maintainer mode](maintainer-mode.md)) carries
+the standing verdict to the new head without a new round. When equivalence or
+dependency impact is uncertain, review the justified delta or run the full
+gate. A charter may opt in to overlapping base movement or relevant changes in
+required checks or review policy as additional triggers; record that choice in
+the charter.
+
+Required checks are a merge gate, not a review input. Report a pending or
+failed required check as a merge-gate blocker naming its owner; do not issue
+or hold a change-requesting verdict solely for check state, so a later passing
+check needs no new review round.
 
 Without a trigger the standing verdict stands. **Never republish an identical
 verdict on an unchanged head without new input.** Before publishing, compare
@@ -70,12 +79,14 @@ the intended verdict and findings with the reviewer's latest official verdict
 on the same head; when they match and nothing new arrived, record the round as
 unchanged and post nothing. Any qualifying trigger prompts reassessment of a
 standing change request; clear it only when its blocking findings are resolved
-under repository policy, such as a required check that now passes.
+under repository policy.
 
 When only the base moves, check for conflicts. Without an opt-in base trigger,
 retain the verdict where the target's actual policy permits retained review
-authority; when policy dismisses it, re-stamp the same verdict on the new head
-without repeating the analysis. With an opt-in base trigger, check whether the
+authority and the rebase is proven clean; when policy dismisses it, re-stamp
+the same verdict on the new head without repeating the analysis. If
+equivalence or affected dependencies are uncertain, review the justified delta
+or run the full gate instead. With an opt-in base trigger, check whether the
 base delta touches the PR's changed files, their direct dependencies or its
 required checks. Review only an overlapping delta. Do not re-review every
 open PR after each merge.
@@ -122,8 +133,7 @@ per-PR short watches.
 A change-requesting verdict names each required change, its evidence and the
 owner of the next action. The PR then leaves the active lane until a qualifying
 trigger; the reviewer never authors the fix. When the author must supply a
-missing input, such as a description, a required check or a conflict
-resolution, publish a decisive verdict under the reviewer identity that names
+missing source input, such as a description or a conflict resolution, publish a decisive verdict under the reviewer identity that names
 it, where repository policy allows, rather than a non-verdict comment from a
 different identity. Coordinator-side gaps, such as authority or an adapter,
 remain holds or escalations under the coordination reference.
