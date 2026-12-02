@@ -180,4 +180,17 @@ def resolve_registration(
         ):
             return None
         return _compose(row, bridge)
-    return db.resolve_live_session(handle, now=now, qualified_peer=qualified_peer)
+    row = db.resolve_live_session(handle, now=now, qualified_peer=qualified_peer)
+    if row is None and address is not None and _owner_source_unread(state):
+        raise BridgeSelectionError(503, "owner_source_unavailable")
+    return row
+
+
+def _owner_source_unread(state: Any) -> bool:
+    """An on-demand owner cache that has never completed a read is not absence."""
+    cache = getattr(state, "worktree_discovery_cache", None)
+    refresh = getattr(cache, "_refresh", None)
+    return (
+        cache is not None and refresh is not None
+        and not refresh.initialized and not cache.get_all()
+    )

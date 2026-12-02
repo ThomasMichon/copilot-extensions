@@ -1,0 +1,151 @@
+"""Coordinator command-line matching and install-home scoped reaping."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from agent_dispatch.reap import (
+    CoordProc,
+    coordinator_install_dir,
+    is_coordinator_cmdline,
+    reap_superseded_coordinators,
+)
+
+_MARKER = "agent_dispatch_install_dir="
+
+
+def test_matches_when_install_option_names_agent_dispatch_directory() -> None:
+    # Windows launches add -X agent_dispatch_install_dir=<root>; a Manager-owned
+    # root ends in "agent-dispatch" and must not be mistaken for the program.
+    assert is_coordinator_cmdline(
+        r"C:\py\python.exe -X agent_dispatch_install_dir=C:\h\apps\agent-dispatch "
+        "-m agent_dispatch serve --host 127.0.0.1"
+    )
+    assert not is_coordinator_cmdline(
+        r"C:\py\python.exe -X agent_dispatch_install_dir=C:\h\apps\agent-dispatch "
+        "-m agent_dispatch supervise serve"
+    )
+
+
+@pytest.mark.parametrize("cmdline", [
+    # Another module whose own arguments mention the coordinator.
+    r"python.exe -X agent_dispatch_install_dir=C:\h\apps\agent-dispatch "
+    "-m unrelated agent_dispatch serve",
+    "python -m unrelated agent_dispatch serve",
+    # Inline code, alone or inside a short-option cluster.
+    "python -c pass agent_dispatch serve",
+    "python -cpass agent_dispatch serve",
+    "python -Bc pass agent_dispatch serve",
+    "python -X agent_dispatch_install_dir=/h -c pass -m agent_dispatch serve",
+    # An unrelated script, and a subcommand that is not the first positional.
+    "python /x/other.py agent_dispatch serve",
+    "python -m agent_dispatch --verbose serve",
+    "python -m agent_dispatch.__main__ serve",
+    "python -m",
+])
+def test_rejects_commands_that_only_mention_the_coordinator(cmdline: str) -> None:
+    assert not is_coordinator_cmdline(cmdline)
+
+
+@pytest.mark.parametrize("cmdline", [
+    "python -magent_dispatch serve",
+    "python -B -I -m agent_dispatch serve --passive",
+    "python -W ignore -Xutf8 --check-hash-based-pycs never -m agent_dispatch serve",
+    "/usr/bin/python3 /home/u/.local/bin/agent-dispatch serve --port 1",
+])
+def test_accepts_exact_coordinator_launches(cmdline: str) -> None:
+    assert is_coordinator_cmdline(cmdline)
+
+
+def test_install_marker_is_read_only_from_interpreter_options() -> None:
+    assert coordinator_install_dir(
+        "python -X agent_dispatch_install_dir=/h/a -m agent_dispatch serve"
+    ) == "/h/a"
+    assert coordinator_install_dir(
+        "python -Xagent_dispatch_install_dir=/h/a -m agent_dispatch serve"
+    ) == "/h/a"
+    assert coordinator_install_dir(
+        "python -m agent_dispatch serve -X agent_dispatch_install_dir=/h/a"
+    ) is None
+    assert coordinator_install_dir(
+        "python -X agent_dispatch_install_dir=/h/a -m unrelated agent_dispatch serve"
+    ) is None
+
+
+def _marked(python: Path, home: Path, pid: int) -> CoordProc:
+    return CoordProc(
+        pid, f'"{python}" -X "{_MARKER}{home}" -m agent_dispatch serve --port {pid}',
+    )
+
+
+def test_reap_never_selects_another_install_homes_coordinators(tmp_path: Path) -> None:
+    home_a, home_b = tmp_path / "a" / "agent-dispatch", tmp_path / "b" / "agent-dispatch"
+    python = tmp_path / "py" / "python.exe"
+    procs = [
+        _marked(python, home_a, 10),  # home A active
+        _marked(python, home_a, 11),  # home A straggler
+        _marked(python, home_b, 20),  # home B active
+        _marked(python, home_b, 21),  # home B straggler: B's own cutover owns it
+        CoordProc(30, f'"{home_b / "bin" / "python"}" -m agent_dispatch serve'),
+        CoordProc(40, f'"{python}" -X "{_MARKER}relative" -m agent_dispatch serve'),
+    ]
+    killed: list[int] = []
+
+    def terminate(pid: int) -> bool:
+        killed.append(pid)
+        return True
+
+    result = reap_superseded_coordinators(
+        keep_pids={10}, list_procs=lambda: procs, terminate=terminate, home=home_a,
+    )
+
+    assert killed == [11]
+    assert result.reaped == [11]
+
+
+def test_reap_defaults_to_this_process_install_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home_a, home_b = tmp_path / "a", tmp_path / "b"
+    python = tmp_path / "python.exe"
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(home_a))
+    procs = [_marked(python, home_a, 10), _marked(python, home_a, 11),
+             _marked(python, home_b, 20)]
+    killed: list[int] = []
+
+    def terminate(pid: int) -> bool:
+        killed.append(pid)
+        return True
+
+    reap_superseded_coordinators(keep_pids={10}, list_procs=lambda: procs, terminate=terminate)
+
+    assert killed == [11]
+
+
+def test_scoped_home_never_reaps_an_unmarked_coordinator_from_another_home(
+    tmp_path: Path,
+) -> None:
+    legacy = tmp_path / "user" / ".agent-dispatch"
+    legacy_python = legacy / "versions" / "1" / "python"
+    procs = [
+        CoordProc(10, f'"{legacy_python}" -m agent_dispatch serve'),
+        CoordProc(11, f'"{legacy_python}" -m agent_dispatch serve --passive'),
+    ]
+    killed: list[int] = []
+
+    def terminate(pid: int) -> bool:
+        killed.append(pid)
+        return True
+
+    reap_superseded_coordinators(
+        keep_pids={99}, list_procs=lambda: procs, terminate=terminate,
+        home=tmp_path / "manager" / "agent-dispatch",
+    )
+    assert killed == []
+
+    reap_superseded_coordinators(
+        keep_pids={10}, list_procs=lambda: procs, terminate=terminate, home=legacy,
+    )
+    assert killed == [11]
