@@ -1062,12 +1062,14 @@ def replace_systemctl_adapter(adapter: Path) -> None:
     (adapter / "systemctl").chmod(0o700)
 
 
-def dispatch_effect_adapter(payload: Path, env: dict[str, str]) -> Path:
+def dispatch_effect_adapter(payload: Path, env: dict[str, str], area: Path) -> Path:
     """Isolate OS registration and the installer's otherwise auto-starting health probe."""
     fixtures = Path(__file__).parent / "fixtures"
     if os.name == "nt":
-        adapter = Path(env["PSModulePath"]) / "ScheduledTasks"
-        adapter.mkdir()
+        module_root = area / "powershell-modules"
+        env["PSModulePath"] = str(module_root)
+        adapter = module_root / "ScheduledTasks"
+        adapter.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(fixtures / "dispatch-scheduled-tasks.psm1", adapter / "ScheduledTasks.psm1")
     else:
         adapter = Path(env["PATH"])
@@ -1173,7 +1175,7 @@ def dispatch_native_setup(
                 "root": str(installation), "local": {"windows_scheduled_task": "enabled"},
             },
         }), encoding="utf-8")
-    adapter = dispatch_effect_adapter(payload, env)
+    adapter = dispatch_effect_adapter(payload, env, area)
     before = {path: path.read_bytes() for path in payload.rglob("*") if path.is_file()}
     root = installation.parent / ".copilot-extensions/update-driver"
     diagnostic = diagnostic_for(root, area)
@@ -1184,13 +1186,33 @@ def dispatch_native_setup(
 
 
 def test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive(
-    materialized_dispatch: OwningPayload, area: Path,
+    materialized_dispatch: OwningPayload, area: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import io
 
+    original_environment = cold_environment
+
+    def environment(
+        installation: Path, project: Path, scratch: Path, *,
+        python_prerequisite: bool = True,
+    ) -> dict[str, str]:
+        value = original_environment(
+            installation, project, scratch, python_prerequisite=python_prerequisite,
+        )
+        if os.name == "nt":
+            value["PSModulePath"] = os.pathsep.join((
+                str(area / "ambient-one"), str(area / "ambient-two"),
+            ))
+        return value
+
+    monkeypatch.setattr(sys.modules[__name__], "cold_environment", environment)
     assets = runpy.run_path(str(REPOSITORY / "tools/daemon_lifecycle_assets.py"))
     lifecycle_archive = cast(Callable[[Path], bytes], assets["lifecycle_archive"])
-    dispatch_native_setup(materialized_dispatch, area)
+    env, adapter, *_rest = dispatch_native_setup(materialized_dispatch, area)
+    if os.name == "nt":
+        assert adapter.parent == area / "powershell-modules"
+        assert env["PSModulePath"] == str(adapter.parent)
+        assert not (area / "ambient-one").exists() and not (area / "ambient-two").exists()
     with zipfile.ZipFile(io.BytesIO(lifecycle_archive(area / "foundation-source"))) as archive:
         assert {
             "agent_procutil/_daemon_instance_cli.py", "agent_procutil/_daemon_instance_store.py",
