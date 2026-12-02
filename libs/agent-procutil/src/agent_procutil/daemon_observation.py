@@ -4,8 +4,22 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import threading
+from collections.abc import Callable
 
 from .daemon_instances import DaemonInstanceReceipt, inspect_instances
+
+
+class InspectionCache:
+    """Caller-owned memo of unchanged records; it never authorizes record effects.
+
+    Unselected records are remembered only by their file key, so a long-lived
+    observer re-reads only new or replaced registrations.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, tuple[tuple[int, int, int], dict[str, str] | None]]] = {}
 
 
 def publish_file_observation(
@@ -35,12 +49,18 @@ def publish_file_observation(
 
 def observe_instances(
     registry_root: Path | None = None, *, service: str | None = None,
+    keep: Callable[[dict[str, str]], bool] | None = None,
+    cache: InspectionCache | None = None,
 ) -> list[dict[str, str]]:
-    """Read registrations and observe birth identity without signaling or cleanup."""
+    """Read registrations and observe birth identity without signaling or cleanup.
+
+    ``keep`` selects valid records before identity observation; ``cache`` lets a
+    long-lived caller skip re-reading registrations whose files are unchanged.
+    """
     from ._daemon_instance_identity import identity_state
 
     observed = []
-    for record in inspect_instances(registry_root):
+    for record in inspect_instances(registry_root, keep=keep, cache=cache):
         if (
             service is not None and record.get("service") != service
             and record.get("reason") != "invalid-record"

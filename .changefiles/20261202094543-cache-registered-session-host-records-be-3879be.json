@@ -1,0 +1,9 @@
+{
+  "comment": "Cache registered Session Host records between inventory reads",
+  "changes": [
+    {
+      "plugin": "libs/copilot-driver-core",
+      "type": "dev"
+    }
+  ]
+}

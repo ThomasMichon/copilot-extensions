@@ -44,9 +44,12 @@ def host(
     calls = []
 
     def inspect(root: Path | None, **kwargs: Any) -> list[dict[str, str]]:
-        calls.append(kwargs)
+        calls.append({"service": kwargs.get("service")})
+        assert kwargs.get("cache") is not None
         selected = kwargs.get("service")
-        return [record] if selected is None or record["service"] == selected else []
+        keep = kwargs.get("keep") or (lambda value: True)
+        selected_record = selected is None or record["service"] == selected
+        return [record] if selected_record and keep(record) else []
 
     monkeypatch.setattr(inventory, "observe_instances", inspect)
     monkeypatch.setattr(inventory, "process_start_time", lambda pid: "original-birth")
