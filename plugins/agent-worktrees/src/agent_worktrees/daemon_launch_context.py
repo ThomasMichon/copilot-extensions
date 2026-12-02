@@ -74,13 +74,13 @@ def windowless(python: str, select: Callable[[str], str]) -> str:
 def build(
     inherited: Mapping[str, str], *, refresh: bool, fresh: FreshReader, git: GitReader,
     auth_excluded: Collection[str], scoped: Sequence[str], paths: Sequence[str],
-    keep_profile_env: bool = False,
+    app_slot: Callable[[], object | None] = lambda: None,
 ) -> dict[str, str]:
     """Apply the caller's current case-insensitive selectors and exclusions.
 
     The resident retains installation context and plugin-root selectors:
-    dropping them can redirect a cell to the legacy runtime root. When
-    ``keep_profile_env`` is set (an application-slot resident), a refresh
+    dropping them can redirect a cell to the legacy runtime root. A refresh
+    consults ``app_slot``; when it reports an application slot, the resident
     also keeps the profile whose footprint selection admitted it, rather
     than re-reading another profile's selector.
     Session IDs and credential exclusions apply after fresh OS data and
@@ -91,6 +91,7 @@ def build(
     env = dict(inherited)
     if refresh:
         prefixes = ("AGENT_", "COPILOT_", "PSMUX_", "TMUX_", "UV_", "PYTHON")
+        keep_profile_env = app_slot() is not None
         overrides = {
             key: value for key, value in env.items()
             if key.upper().startswith(prefixes)

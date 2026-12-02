@@ -170,13 +170,21 @@ def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
     def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
         return {**other, **overrides}
 
-    def launch(*, keep: bool) -> dict[str, str]:
-        return build(inherited, refresh=True, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
-                     auth_excluded=(), scoped=(), paths=(), keep_profile_env=keep)
+    def launch(*, slot: object | None, refresh: bool = True) -> dict[str, str]:
+        def probe() -> object | None:
+            probes.append(slot)
+            return slot
 
-    kept, refreshed = launch(keep=True), launch(keep=False)
+        return build(inherited, refresh=refresh, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
+                     auth_excluded=(), scoped=(), paths=(), app_slot=probe)
+
+    probes: list[object | None] = []
+    kept, refreshed = launch(slot=tmp_path / "slot"), launch(slot=None)
     assert {key: kept[key] for key in keys} == selected
     assert {key: refreshed[key] for key in keys} == other
+    probes.clear()
+    launch(slot=tmp_path / "slot", refresh=False)
+    assert probes == []
 
 
 def test_contained_daemon_never_replaces_sandbox_roots(
