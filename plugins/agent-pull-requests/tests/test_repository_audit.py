@@ -196,3 +196,16 @@ def test_audit_author_cites_review_evidence_and_ignores_self_review(tmp_path: Pa
     ]
     plain = setup(tmp_path / "plain", activity=False)
     assert _author(plain)["reason"] == "reviews-incomplete"
+
+
+def test_audit_author_refuses_facts_retained_across_a_failed_refresh(tmp_path: Path) -> None:
+    selected = setup(tmp_path)
+    assert _author(selected, reviews=[APPROVED_HEAD], **GREEN)["action"] == "merge_consent"
+    identity, projection = selected[2], selected[3]
+    projection.apply_facts(
+        {identity.key: {"outcome": "complete", "numbers": [7], "pages": 1, "error": ""}},
+        {(identity.key, identity.repo, 7): None}, expires_at=10000,
+    )
+    result = request(selected, "audit", number=7)["pull"]
+    assert result["error"] == "snapshot_unavailable"
+    assert (result["author"]["action"], result["author"]["reason"]) == ("unknown", "observation-error")

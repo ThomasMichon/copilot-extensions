@@ -49,6 +49,9 @@ def next_action(pull: dict[str, Any]) -> dict[str, Any]:
     facts, activity, observed_at = pull["facts"], pull.get("activity"), pull["observed_at"]
     if facts is None:
         return _result("unknown", "facts-unavailable", actor=None)
+    if pull["error"]:
+        # The retained facts predate a failed refresh; do not act on them.
+        return _result("unknown", "observation-error", actor=None)
     author = facts["author"] if isinstance(facts["author"], str) and facts["author"].strip() else None
     if facts["merged"]:
         return _result("none", "merged", actor=author)

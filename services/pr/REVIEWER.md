@@ -88,8 +88,8 @@ Actions are `none` (merged or closed), `rebase` (conflict), `mark_ready`
 `await_review`, `await_checks` and `merge_consent` (approved on the current
 head with checks complete). Each reviewer's latest standing verdict counts;
 comments, pending and dismissed reviews and the author's own reviews do not.
-Missing review coverage, author or ordering evidence reports `unknown` with a
-reason, never a guessed action. The capability lists the supported
+Missing review coverage, author or ordering evidence, or a failed latest
+refresh, reports `unknown` with a reason, never a guessed action. The capability lists the supported
 `perspectives`; per-actor dispatcher groupings are a later slice.
 
 ## Evidence and action ownership
