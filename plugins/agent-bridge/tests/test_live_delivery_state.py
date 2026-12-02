@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
+from typing import Any, cast
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 import pytest
 
 from agent_bridge import __main__ as cli
 from agent_bridge.client import BridgeClient, BridgeClientError
+from agent_bridge.db import Database
 from agent_bridge.live_delivery_client import send_and_wait
 from agent_bridge.live_delivery_state import DeliveryStateObservation, LiveDeliveryState, OBSERVATION_TTL
+from agent_bridge.live_message_models import SendMessageRequest, SendMessageResult
 from agent_bridge.live_message_receipts import record_consumption
 from agent_bridge.live_representation import LiveEventStore
 from agent_bridge.routes import live_delivery_state, live_sessions
 
 
 @pytest.fixture
-def delivery_api(tmp_db):
+def delivery_api(tmp_db: Database) -> TestClient:
     app = FastAPI()
     app.state.db = tmp_db
     app.state.live_event_store = LiveEventStore()
@@ -27,7 +31,7 @@ def delivery_api(tmp_db):
     app.include_router(live_sessions.router)
     app.include_router(live_delivery_state.router)
     @app.get("/health")
-    def health():
+    def health() -> dict[str, Any]:
         return {"protocol_version": 52, "capabilities": {"live_delivery_observation": 1}}
     tmp_db.register_live_session(
         "live-1", machine=None, cwd=None, worktree_id="wt-1", repo=None,
@@ -36,23 +40,25 @@ def delivery_api(tmp_db):
     return TestClient(app)
 
 
-def _publish(api, **extra):
+def _publish(api: TestClient, **extra: Any) -> None:
     response = api.post("/api/v1/live-sessions/live-1/delivery-state", json={
         "pid": 123, "process_started_at": 100.0, "generation": "observer-1", **extra,
     })
     assert response.status_code == 200, response.text
 
 
-def _send(api, **extra):
+def _send(api: TestClient, **extra: Any) -> dict[str, Any]:
     response = api.post("/api/v1/live-sessions/live-1/delivery", json={
         "message": {"sender": "peer", "body": "update", "idempotency_key": "operation-1"},
         "timeout": 0.0, **extra,
     })
     assert response.status_code == 200, response.text
-    return response.json()
+    return cast(dict[str, Any], response.json())
 
 
-def test_accepted_behind_question_is_explicit_not_failed_and_keyed_retry_is_one_row(delivery_api, tmp_db):
+def test_accepted_behind_question_is_explicit_not_failed_and_keyed_retry_is_one_row(
+    delivery_api: TestClient, tmp_db: Database,
+) -> None:
     _publish(delivery_api, pending=["question"])
     result = _send(delivery_api)
     observation = result["delivery_observation"]
@@ -69,15 +75,17 @@ def test_accepted_behind_question_is_explicit_not_failed_and_keyed_retry_is_one_
     assert after["outcome"] == "timeout" and after["attention"]["state"] == "ready"
 
 
-def test_consumption_releases_wait_without_turn_end_or_reply(delivery_api, tmp_db):
+def test_consumption_releases_wait_without_turn_end_or_reply(
+    delivery_api: TestClient, tmp_db: Database,
+) -> None:
     mid = _send(delivery_api)["message_id"]
     event = {"type": "user.message", "data": {
         "source": "agent-bridge",
         "transformedContent": f'<agent-message msg-id="{mid}">update</agent-message>',
     }}
-    errors = []
+    errors: list[Exception] = []
 
-    def consume():
+    def consume() -> None:
         try:
             time.sleep(0.05)
             record_consumption(tmp_db, "live-1", [event])
@@ -99,7 +107,9 @@ def test_consumption_releases_wait_without_turn_end_or_reply(delivery_api, tmp_d
     assert result["outcome"] == "consumed" and result["attention"]["state"] == "blocked"
 
 
-def test_missing_partial_stale_or_reincarnated_observer_is_unknown(delivery_api, tmp_db, monkeypatch):
+def test_missing_partial_stale_or_reincarnated_observer_is_unknown(
+    delivery_api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert _send(delivery_api)["delivery_observation"]["attention"]["state"] == "unknown"
     _publish(delivery_api)
     assert _send(delivery_api)["delivery_observation"]["attention"]["state"] == "unknown"
@@ -121,13 +131,16 @@ def test_missing_partial_stale_or_reincarnated_observer_is_unknown(delivery_api,
 
 @pytest.mark.parametrize("receipt_available", [False, True])
 def test_receipt_loss_after_admission_cannot_be_reported_as_refused(
-    delivery_api, tmp_db, monkeypatch, receipt_available,
-):
+    delivery_api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+    receipt_available: bool,
+) -> None:
     admit = live_sessions.post_live_message
 
-    async def retire_receipt(*args, **kwargs):
-        result = await admit(*args, **kwargs)
-        tmp_db.execute_write("DELETE FROM live_messages WHERE id=?", (result.message_id,))
+    async def retire_receipt(
+        session_id: str, body: SendMessageRequest, request: Request,
+    ) -> SendMessageResult:
+        result = await admit(session_id, body, request)
+        monkeypatch.setattr(tmp_db, "live_message_receipt", lambda *_args, **_kwargs: None)
         if not receipt_available:
             result.receipt = None
         return result
@@ -138,10 +151,13 @@ def test_receipt_loss_after_admission_cannot_be_reported_as_refused(
     assert result["delivery_observation"]["outcome"] == "unavailable"
     assert result["receipt_current"] is False
     assert (result["receipt"] is not None) is receipt_available
+    assert tmp_db.execute_read("SELECT id FROM live_messages WHERE id=?", (result["message_id"],))
 
 
 @pytest.mark.parametrize("timeout", [-1, 601, "NaN"])
-def test_invalid_wait_refuses_before_admission(delivery_api, tmp_db, timeout):
+def test_invalid_wait_refuses_before_admission(
+    delivery_api: TestClient, tmp_db: Database, timeout: int | str,
+) -> None:
     response = delivery_api.post("/api/v1/live-sessions/live-1/delivery", json={
         "message": {"sender": "peer", "body": "update"}, "timeout": timeout,
     })
@@ -153,7 +169,9 @@ def test_invalid_wait_refuses_before_admission(delivery_api, tmp_db, timeout):
     {"wait": True},
     {"plugin_readiness": {"owner": "bridge", "plugins": []}},
 ])
-def test_combined_reply_or_startup_wait_is_refused_before_admission(delivery_api, tmp_db, extra):
+def test_combined_reply_or_startup_wait_is_refused_before_admission(
+    delivery_api: TestClient, tmp_db: Database, extra: dict[str, Any],
+) -> None:
     response = delivery_api.post("/api/v1/live-sessions/live-1/delivery", json={
         "message": {"sender": "peer", "body": "update", **extra}, "timeout": 0,
     })
@@ -161,11 +179,11 @@ def test_combined_reply_or_startup_wait_is_refused_before_admission(delivery_api
     assert not tmp_db.list_pending_live_messages("live-1")
 
 
-def test_current_client_refuses_unsupported_provider_before_send():
+def test_current_client_refuses_unsupported_provider_before_send() -> None:
     class OldProvider:
         _base = "http://example.invalid"
 
-        def _request(self, *args, **kwargs):
+        def _request(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
             if args[:2] == ("GET", "/health"):
                 return {"protocol_version": 52, "capabilities": {}}
             pytest.fail("unsupported provider received an effect")
@@ -175,14 +193,16 @@ def test_current_client_refuses_unsupported_provider_before_send():
 
 
 @pytest.mark.parametrize("value", ["nan", "-1", "601"])
-def test_invalid_cli_timeout_is_parser_error_before_client_creation(value, monkeypatch):
+def test_invalid_cli_timeout_is_parser_error_before_client_creation(
+    value: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: pytest.fail("invalid CLI touched provider"))
     with pytest.raises(SystemExit) as exc:
         cli.main(["delivery-receipt", "live-1", "1", "--timeout", value])
     assert exc.value.code == 2
 
 
-def test_observation_rejects_duplicate_categories():
+def test_observation_rejects_duplicate_categories() -> None:
     state = LiveDeliveryState()
     with pytest.raises(ValueError, match="duplicate"):
         state.publish("live-1", DeliveryStateObservation(
@@ -191,20 +211,25 @@ def test_observation_rejects_duplicate_categories():
 
 
 def test_real_cli_parser_send_and_existing_receipt_share_one_http_ledger(
-    delivery_api, tmp_db, monkeypatch, capsys,
-):
+    delivery_api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import json
 
     class HttpClient(BridgeClient):
-        def __init__(self):
+        def __init__(self) -> None:
             super().__init__("http://fixture", "fixture", connect_grace=0)
 
-        def _request(self, method, path, body=None, *, params=None, _endpoint=None, **_kwargs):
+        def _request(
+            self, method: str, path: str, body: dict[str, Any] | None = None, *,
+            params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+            _endpoint: str | None = None, **_kwargs: Any,
+        ) -> dict[str, Any]:
             assert _endpoint in (None, self._base)
             response = delivery_api.request(method, path, json=body, params=params)
             if response.status_code >= 400:
                 raise BridgeClientError(response.status_code, response.json().get("detail"))
-            return response.json()
+            return cast(dict[str, Any], response.json())
 
     client = HttpClient()
     monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: client)
@@ -227,7 +252,9 @@ def test_real_cli_parser_send_and_existing_receipt_share_one_http_ledger(
     assert len(tmp_db.list_pending_live_messages("live-1")) == 1
 
 
-def test_module_cli_observes_over_loopback_without_starting_service(delivery_api, tmp_path):
+def test_module_cli_observes_over_loopback_without_starting_service(
+    delivery_api: TestClient, tmp_path: Path,
+) -> None:
     from agent_procutil import direct_python, no_window_kwargs
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import json
@@ -239,13 +266,13 @@ def test_module_cli_observes_over_loopback_without_starting_service(delivery_api
     _publish(delivery_api, pending=["question"])
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
+        def do_GET(self) -> None:
             self.forward("GET")
 
-        def do_POST(self):
+        def do_POST(self) -> None:
             self.forward("POST")
 
-        def forward(self, method):
+        def forward(self, method: str) -> None:
             raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             response = delivery_api.request(method, self.path, json=json.loads(raw) if raw else None)
             self.send_response(response.status_code)
@@ -253,7 +280,7 @@ def test_module_cli_observes_over_loopback_without_starting_service(delivery_api
             self.end_headers()
             self.wfile.write(response.content)
 
-        def log_message(self, *_args):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -284,7 +311,7 @@ def test_module_cli_observes_over_loopback_without_starting_service(delivery_api
     assert observed["outcome"] == "blocked" and observed["attention"]["reasons"] == ["question"]
 
 
-def test_extension_pending_snapshot_and_capability_wire():
+def test_extension_pending_snapshot_and_capability_wire() -> None:
     from agent_procutil import no_window_kwargs
     from pathlib import Path
     import re

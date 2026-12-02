@@ -1,0 +1,9 @@
+{
+  "comment": "Report native interrupt admission blockers in delivery receipts without changing input effects",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

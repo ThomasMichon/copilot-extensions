@@ -1,5 +1,7 @@
 """Versioned producer and actual Node/ASGI consumer contracts."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -19,6 +21,7 @@ from agent_bridge.inbox_custody import InboxConsumer
 from agent_bridge.live_backfill import HistoryBackfill, REPLAY_WAIT_SECONDS
 from agent_bridge.live_representation import LiveEventStore
 from agent_bridge.live_delivery_client import observe, send_and_wait
+from agent_bridge.live_delivery_state import DeliveryStateObservation
 from agent_bridge.send_outcome import live_outcome
 from agent_bridge.message_contracts import ensure_schema
 from test_live_inbox_runtime import (
@@ -31,11 +34,20 @@ Serving = tuple[FastAPI, TestClient, Database, InboxConsumer]
 consume: Callable[..., tuple[int, list[dict[str, Any]], list[str]]] = run_consumer
 
 
+def _ready_native_delivery(app: FastAPI, consumer: InboxConsumer) -> None:
+    assert consumer.pid is not None and consumer.process_started_at is not None
+    app.state.live_delivery_state.publish(consumer.session_id, DeliveryStateObservation(
+        pid=consumer.pid, process_started_at=consumer.process_started_at,
+        generation="native-observer", complete=True,
+    ))
+
+
 @pytest.mark.parametrize("outcome", ["sdk_accepted", "unknown"])
 def test_native_interrupt_waits_for_original_consumption_before_its_one_grant(
     serving: Serving, outcome: str,
 ) -> None:
-    _, client, db, consumer = serving
+    app, client, db, consumer = serving
+    _ready_native_delivery(app, consumer)
     body = native_enroll(client, replace(consumer, message_base=1))
     first = db.enqueue_live_message(consumer.session_id, "peer", "original", time.time())
     original = poll(client, body)
@@ -49,9 +61,19 @@ def test_native_interrupt_waits_for_original_consumption_before_its_one_grant(
     interrupted = poll(client, body)
     blocked = client.post(PREFIX + "/begin", json=attempt(body, interrupted))
     assert blocked.status_code == 409 and "no abort or replay" in blocked.text
+    observed = client.post(
+        f"/api/v1/live-sessions/native-a/messages/{interrupted['id']}/delivery", json={"timeout": 0},
+    ).json()
+    assert observed["outcome"] == "blocked"
+    assert observed["attention"]["reasons"] == ["prior_native_input"]
+    assert observed["receipt"]["stage"] == "admitted"
     before = db.live_message_handoff_receipt(consumer.session_id, interrupted["id"])
     assert before is not None and before["handoff_started_at"] is None
     assert client.post(PREFIX + "/outcome", json=report(body, original, "consumed")).status_code == 200
+    released = client.post(
+        f"/api/v1/live-sessions/native-a/messages/{interrupted['id']}/delivery", json={"timeout": 0},
+    ).json()
+    assert released["outcome"] == "timeout" and released["attention"]["state"] == "ready"
     assert client.post(PREFIX + "/begin", json=attempt(body, interrupted)).json() == {"begin": True}
     assert client.post(PREFIX + "/begin", json=attempt(body, interrupted)).json() == {"begin": False}
     consumed = db.live_message_receipt(consumer.session_id, first)
@@ -138,6 +160,13 @@ def test_native_control_cannot_start_after_installation_admission_closes(
             "code": "mode_change_started", "reason": "Original native mode control admitted.",
         })
     assert response.status_code == 409 and "closed" in response.text
+    if operation == "interrupt":
+        _ready_native_delivery(app, consumer)
+        observed = client.post(
+            f"/api/v1/live-sessions/native-a/messages/{message_id}/delivery", json={"timeout": 0},
+        ).json()
+        assert observed["outcome"] == "blocked"
+        assert observed["attention"]["reasons"] == ["native_control_admission"]
     retained = db.execute_read("SELECT * FROM live_messages WHERE id=?", (message_id,))[0]
     assert retained["handoff_started_at"] is None and retained["disposition_json"] is None
 
