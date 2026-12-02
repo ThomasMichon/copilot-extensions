@@ -1390,6 +1390,48 @@ async def test_failed_carrier_restart_returns_structured_503(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "reconnectable"),
+    [
+        (CarrierUnavailable("no carrier for peer", reconnectable=False), False),
+        (CarrierUnavailable("carrier starting", reconnectable=True), True),
+        (ConnectionRefusedError("ssh refused"), False),
+    ],
+)
+async def test_absent_carrier_is_route_failure_not_missing_session(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+    reconnectable: bool,
+) -> None:
+    class _Resolver:
+        def resolve_ssh_environment(self, _host: str) -> tuple[object, SimpleNamespace]:
+            return object(), SimpleNamespace(
+                alias="example-host",
+                user=None,
+                port=22,
+                shell="bash",
+                name="linux",
+            )
+
+    async def acquire(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise failure
+
+    monkeypatch.setattr(
+        "agent_bridge.carrier.acquire_remote_carrier", acquire
+    )
+    service = RemoteOperationService(cast(AgentResolver, _Resolver()), request_timeout=0.01)
+
+    with pytest.raises(RemoteBridgeError) as exc:
+        await service.session_status(
+            "example-host", "session-a", caller_id="consumer-a"
+        )
+
+    assert exc.value.status == 503
+    assert exc.value.code == "carrier_unavailable"
+    assert exc.value.reconnectable is reconnectable
+
+
+@pytest.mark.asyncio
 async def test_stalled_carrier_restart_returns_structured_504(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
