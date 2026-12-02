@@ -97,7 +97,7 @@ def audit(
         return result
     selected = next((pull for pull in pulls if pull["number"] == number), None)
     result["pull"] = {"number": number, "outcome": "not_observed"} if selected is None else {
-        "outcome": "observed", **_pull(selected), "author": author_action(selected["facts"]),
+        "outcome": "observed", **_pull(selected), "author": author_action(selected),
     }
     if reviewer is not None:
         from .repository_reviewer import projection

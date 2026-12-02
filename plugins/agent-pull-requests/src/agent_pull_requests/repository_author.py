@@ -4,37 +4,48 @@ from __future__ import annotations
 
 from typing import Any
 
+from .repository_activity import ReviewEvidence, review_evidence
+
 _CHANGES = frozenset(("REQUEST_CHANGES", "CHANGES_REQUESTED"))
-_IGNORED = frozenset(("PENDING", "REQUEST_REVIEW", "COMMENT", "COMMENTED"))
+_IGNORED = frozenset(("PENDING", "REQUEST_REVIEW"))
+_COMMENTS = frozenset(("COMMENT", "COMMENTED"))
+Standing = tuple[ReviewEvidence, dict[str, Any]]
 
 
-def _latest(reviews: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
-    """Latest standing verdict per reviewer, or ``None`` when order is unknowable."""
-    latest: dict[str, dict[str, Any]] = {}
+def _latest(
+    reviews: list[dict[str, Any]], author: str, observed_at: int,
+) -> dict[str, Standing] | None:
+    """Latest qualified standing verdict per reviewer, or ``None`` for unqualified evidence."""
+    latest: dict[str, Standing] = {}
     for row in reviews:
-        if row["state"] in _IGNORED or row.get("dismissed") is True:
+        if row["state"] in _IGNORED or row["dismissed"] is True:
             continue
-        user = row["user"]
-        if not isinstance(user, str) or not user.strip() or row.get("submitted_at") is None:
+        evidence = review_evidence(row, observed_at)
+        if evidence is None:
             return None
-        key = user.casefold()
-        if key not in latest or (row["submitted_at"], row["id"] or 0) > (
-            latest[key]["submitted_at"], latest[key]["id"] or 0,
+        key = row["user"].casefold()
+        if row["state"] in _COMMENTS or key == author.casefold():
+            continue
+        if key not in latest or (evidence.submitted_at, evidence.review_id) > (
+            latest[key][0].submitted_at, latest[key][0].review_id,
         ):
-            latest[key] = row
+            latest[key] = (evidence, row)
     return latest
 
 
-def _result(action: str, reason: str, *, actor: Any, evidence: list[dict[str, Any]] | None = None,
+def _result(action: str, reason: str, *, actor: Any, evidence: list[Standing] | None = None,
             ) -> dict[str, Any]:
     return {
         "action": action, "reason": reason, "actor": actor, "actor_role": "author",
-        "evidence": evidence or [],
+        "evidence": [{name: row[name] for name in ("id", "user", "state", "commit_id")}
+                     for _evidence, row in sorted(evidence or (), key=lambda item: (
+                         item[1]["user"].casefold(), item[0].review_id))],
     }
 
 
-def next_action(facts: dict[str, Any] | None) -> dict[str, Any]:
+def next_action(pull: dict[str, Any]) -> dict[str, Any]:
     """Derive the author's single next step from cached facts; never guess missing evidence."""
+    facts, activity, observed_at = pull["facts"], pull.get("activity"), pull["observed_at"]
     if facts is None:
         return _result("unknown", "facts-unavailable", actor=None)
     author = facts["author"] if isinstance(facts["author"], str) and facts["author"].strip() else None
@@ -48,32 +59,31 @@ def next_action(facts: dict[str, Any] | None) -> dict[str, Any]:
         return _result("rebase", "conflict", actor=author)
     if facts["draft"]:
         return _result("mark_ready", "draft", actor=author)
-    if facts.get("reviews_complete") is not True:
+    if facts.get("reviews_complete") is not True or activity is None or observed_at is None:
         return _result("unknown", "reviews-incomplete", actor=author)
-    latest = _latest([row for row in facts["reviews"]
-                      if not isinstance(row["user"], str) or row["user"].casefold() != author.casefold()])
+    latest = _latest(facts["reviews"], author, observed_at)
     if latest is None:
-        return _result("unknown", "review-order-unknown", actor=author)
+        return _result("unknown", "review-evidence-unavailable", actor=author)
     head = facts["head_sha"]
-
-    def cite(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [{name: row[name] for name in ("id", "user", "state", "commit_id")}
-                for row in sorted(rows, key=lambda row: (row["user"].casefold(), row["id"] or 0))]
-
-    changes = [row for row in latest.values() if row["state"] in _CHANGES]
-    current = [row for row in changes if row["commit_id"] == head]
+    standing = list(latest.values())
+    earlier = [item for item in standing if item[1]["commit_id"] != head]
+    # A different commit alone does not prove the review predates the cached
+    # head; require the cache to have observed it before this candidate.
+    if any(item[0].signature not in activity["candidate_reviews"] for item in earlier):
+        return _result("unknown", "review-order-unknown", actor=author)
+    changes = [item for item in standing if item[1]["state"] in _CHANGES]
+    current = [item for item in changes if item[1]["commit_id"] == head]
     if current:
-        return _result("address_review", "changes-requested-on-head", actor=author, evidence=cite(current))
+        return _result("address_review", "changes-requested-on-head", actor=author, evidence=current)
     if changes:
         return _result("re_request_review", "changes-requested-on-earlier-head", actor=author,
-                       evidence=cite(changes))
+                       evidence=changes)
     if facts["checks_state"] == "failure" or facts["check_failures"]:
         return _result("fix_checks", "checks-failed", actor=author)
-    approved = [row for row in latest.values() if row["state"] == "APPROVED" and row["commit_id"] == head]
+    approved = [item for item in standing if item[1]["state"] == "APPROVED" and item[1]["commit_id"] == head]
     if not approved:
-        stale = [row for row in latest.values() if row["state"] == "APPROVED"]
-        return _result("await_review", "approval-on-earlier-head" if stale else "no-verdict",
-                       actor=author, evidence=cite(stale))
+        return _result("await_review", "approval-on-earlier-head" if earlier else "no-verdict",
+                       actor=author, evidence=earlier)
     if facts["checks_complete"] is not True or facts["checks_state"] == "pending":
-        return _result("await_checks", "checks-pending", actor=author, evidence=cite(approved))
-    return _result("merge_consent", "approved-on-head", actor=author, evidence=cite(approved))
+        return _result("await_checks", "checks-pending", actor=author, evidence=approved)
+    return _result("merge_consent", "approved-on-head", actor=author, evidence=approved)

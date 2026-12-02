@@ -129,49 +129,64 @@ def test_audit_builds_the_reviewer_projection_once(
     assert [row["pr"] for row in result["reviewer"]["next_actions"]] == [40]
 
 
-def _author(selected: Any, **changes: Any) -> dict[str, Any]:
+def _author(selected: Any, before: list[dict[str, Any]] | None = None, **changes: Any) -> dict[str, Any]:
+    if before is not None:
+        observe(selected, head_sha=OLD, reviews=before)
     observe(selected, **changes)
     result: dict[str, Any] = request(selected, "audit", number=7)["pull"]["author"]
     return result
 
 
-@pytest.mark.parametrize(("changes", "action", "reason"), [
-    ({}, "await_review", "no-verdict"),
-    ({"merged": True, "pr_state": "closed"}, "none", "merged"),
-    ({"pr_state": "closed"}, "none", "closed-unmerged"),
-    ({"mergeable": False}, "rebase", "conflict"),
-    ({"draft": True}, "mark_ready", "draft"),
-    ({"reviews_complete": False}, "unknown", "reviews-incomplete"),
-    ({"author": " "}, "unknown", "author-unavailable"),
-    ({"reviews": [verdict(state="REQUEST_CHANGES", commit_id=HEAD)]}, "address_review",
-     "changes-requested-on-head"),
-    ({"reviews": [verdict(state="CHANGES_REQUESTED")]}, "re_request_review",
-     "changes-requested-on-earlier-head"),
-    ({"reviews": [verdict()]}, "await_review", "approval-on-earlier-head"),
-    ({"reviews": [verdict(commit_id=HEAD)], "checks_state": "pending"}, "await_checks", "checks-pending"),
-    ({"reviews": [verdict(commit_id=HEAD)], "checks_state": "failure"}, "fix_checks", "checks-failed"),
-    ({"reviews": [verdict(commit_id=HEAD)], "checks_state": "success", "checks_complete": True},
-     "merge_consent", "approved-on-head"),
-    ({"reviews": [verdict(state="REQUEST_CHANGES", commit_id=HEAD, submitted_at="1970-01-01T00:00:30Z"),
-                  verdict(id=10, commit_id=HEAD), verdict(id=11, state="COMMENT", commit_id=HEAD)],
-      "checks_state": "success", "checks_complete": True}, "merge_consent", "approved-on-head"),
-    ({"reviews": [verdict(state="REQUEST_CHANGES", commit_id=HEAD, dismissed=True)]}, "await_review",
-     "no-verdict"),
-    ({"reviews": [verdict(submitted_at=None)]}, "unknown", "review-order-unknown"),
+CHANGES_OLD = verdict(state="CHANGES_REQUESTED")
+CHANGES_HEAD = verdict(state="REQUEST_CHANGES", commit_id=HEAD)
+APPROVED_HEAD = verdict(id=10, commit_id=HEAD, submitted_at="1970-01-01T00:01:30Z")
+GREEN = {"checks_state": "success", "checks_complete": True}
+
+
+@pytest.mark.parametrize(("before", "changes", "action", "reason"), [
+    (None, {}, "await_review", "no-verdict"),
+    (None, {"merged": True, "pr_state": "closed"}, "none", "merged"),
+    (None, {"pr_state": "closed"}, "none", "closed-unmerged"),
+    (None, {"mergeable": False}, "rebase", "conflict"),
+    (None, {"draft": True}, "mark_ready", "draft"),
+    (None, {"reviews_complete": False}, "unknown", "reviews-incomplete"),
+    (None, {"author": " "}, "unknown", "author-unavailable"),
+    (None, {"reviews": [CHANGES_HEAD]}, "address_review", "changes-requested-on-head"),
+    ([CHANGES_OLD], {"reviews": [CHANGES_OLD]}, "re_request_review", "changes-requested-on-earlier-head"),
+    ([verdict()], {"reviews": [verdict()]}, "await_review", "approval-on-earlier-head"),
+    (None, {"reviews": [CHANGES_OLD]}, "unknown", "review-order-unknown"),
+    (None, {"reviews": [APPROVED_HEAD], "checks_state": "pending"}, "await_checks", "checks-pending"),
+    (None, {"reviews": [APPROVED_HEAD], "checks_state": "failure"}, "fix_checks", "checks-failed"),
+    (None, {"reviews": [APPROVED_HEAD], **GREEN}, "merge_consent", "approved-on-head"),
+    (None, {"reviews": [CHANGES_HEAD, APPROVED_HEAD, verdict(id=11, state="COMMENT", commit_id=HEAD,
+                                                             submitted_at="1970-01-01T00:01:40Z")],
+            **GREEN}, "merge_consent", "approved-on-head"),
+    # A later change request with sub-second precision must win over an
+    # earlier approval even though it sorts lower as a raw string.
+    (None, {"reviews": [verdict(id=10, commit_id=HEAD, submitted_at="1970-01-01T00:01:00Z"),
+                        verdict(id=11, state="REQUEST_CHANGES", commit_id=HEAD,
+                                submitted_at="1970-01-01T00:01:00.500Z")], **GREEN},
+     "address_review", "changes-requested-on-head"),
+    (None, {"reviews": [verdict(state="REQUEST_CHANGES", commit_id=HEAD, dismissed=True)]},
+     "await_review", "no-verdict"),
+    (None, {"reviews": [verdict(commit_id=HEAD, dismissed=None)], **GREEN},
+     "unknown", "review-evidence-unavailable"),
+    (None, {"reviews": [verdict(state="REQUEST_CHANGES", commit_id=None)]},
+     "unknown", "review-evidence-unavailable"),
+    (None, {"reviews": [verdict(commit_id=HEAD, submitted_at="")], **GREEN},
+     "unknown", "review-evidence-unavailable"),
+    (None, {"reviews": [verdict(submitted_at=None)]}, "unknown", "review-evidence-unavailable"),
 ])
 def test_audit_author_next_action(
-    tmp_path: Path, changes: dict[str, Any], action: str, reason: str,
+    tmp_path: Path, before: list[dict[str, Any]] | None, changes: dict[str, Any], action: str, reason: str,
 ) -> None:
-    result = _author(setup(tmp_path), **changes)
+    result = _author(setup(tmp_path), before, **changes)
     assert (result["action"], result["reason"], result["actor_role"]) == (action, reason, "author")
 
 
 def test_audit_author_cites_review_evidence_and_ignores_self_review(tmp_path: Path) -> None:
     selected = setup(tmp_path)
-    result = _author(selected, reviews=[
-        verdict(state="REQUEST_CHANGES", commit_id=HEAD),
-        verdict(id=12, user="author", commit_id=HEAD),
-    ])
+    result = _author(selected, reviews=[CHANGES_HEAD, verdict(id=12, user="author", commit_id=HEAD)])
     assert result["actor"] == "author"
     assert result["evidence"] == [
         {"id": 9, "user": "reviewer", "state": "REQUEST_CHANGES", "commit_id": HEAD},
