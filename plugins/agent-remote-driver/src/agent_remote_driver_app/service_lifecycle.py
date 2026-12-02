@@ -244,7 +244,12 @@ _WINDOWS_MAX_PATH = 260  # Win32 MAX_PATH; longer working directories cannot lau
 
 
 def _launch_directory(root: Path) -> str:
-    """Native process creation rejects extended-length working directories."""
+    """Return a working directory that native process creation accepts.
+
+    Strips a ``\\\\?\\`` or ``\\\\?\\UNC\\`` extended-length prefix. If the plain
+    spelling still reaches the Win32 MAX_PATH limit, falls back to the root's
+    drive or share anchor so the launch can proceed.
+    """
     value = str(root)
     if os.name != "nt":
         return value
