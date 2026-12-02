@@ -13,6 +13,7 @@ from agent_remote_driver.session_preferences import client_preferences
 from .acp_diagnostics import capture_acp_parse_errors, describe_truncated_child
 from .connect import ConnectError, ConnectStage
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
+from . import extension_approvals
 from .session_host_launch_custody import _SessionHostLaunchCustodyMixin
 from .session_host_reattach import _SessionHostReattachMixin
 
@@ -257,6 +258,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
 
             if permission_callback or recovery_operation is not None or permission_held(self._db, target):
                 client.auto_approve = False
+            notice: asyncio.Task[None] | None = None
+            owner: Any = None
+            diagnosis_cwd: str | None = None
             with capture_acp_parse_errors() as parse_errors:
                 try:
                     verify_launch_receipt(
@@ -280,6 +284,14 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     session_cwd = remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
+                    if remote_child_argv is None:
+                        diagnosis_cwd = session_cwd
+                        owner = self.get_session(session_id)
+                        if owner is not None:
+                            notice = asyncio.create_task(extension_approvals.notify_after(
+                                self._timeouts.session_new_notice, args, session_cwd, env,
+                                lambda text: setattr(owner, "launch_notice", text),
+                            ))
                     if load_session_id:
                         step_started = time.monotonic()
                         if recovery_operation is not None:
@@ -315,6 +327,13 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     # is not a silent [starting]->[stopped] (#1468). The child's
                     # stderr lives in the Session Host here (not this frontend), so
                     # the tail is empty -- the always-logged child stderr carries it.
+                    probable = None
+                    if diagnosis_cwd is not None:
+                        with contextlib.suppress(Exception):
+                            probable = await asyncio.to_thread(
+                                extension_approvals.diagnose, args, diagnosis_cwd, env,
+                            )
+                    cause = f" {probable}" if probable else ""
                     with contextlib.suppress(Exception):
                         on_acp_event("acp_launch_timeout", {
                             "stage": "LAUNCH_ACP",
@@ -322,19 +341,20 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                             "handshake_timeout_s": self._timeouts.session_start,
                             "session_new_timeout_s": self._timeouts.session_new,
                             "timing_ms": timing.step_map_ms(),
+                            "probable_cause": probable,
                         })
                     log.warning("ACP launch timing: result=timeout %s", timing.summary())
                     if recovery_operation is not None:
                         raise ConnectError(
                             ConnectStage.LAUNCH_ACP, "Retained native recovery timed out; "
-                            "Host and child custody remain held, inspect without replay",
+                            "Host and child custody remain held, inspect without replay." + cause,
                             retryable=False, cause=exc,
                         ) from exc
                     if acquisition_launch is not None:
                         acquisition_launch.retain_failed_start()
                         raise ConnectError(
                             ConnectStage.LAUNCH_ACP, "Original local startup timed out; "
-                            "Host and child custody remain held, do not retry",
+                            "Host and child custody remain held, do not retry." + cause,
                             retryable=False, cause=exc,
                         ) from exc
                     cleanup_confirmed = await self._rollback_failed_host_launch(
@@ -362,7 +382,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                         f"session/new {self._timeouts.session_new}s). A cold "
                         f"session/new on a large workspace may need a larger "
                         f"budget -- raise timeouts.session_new in "
-                        f"~/.agent-bridge/config.yaml and restart the daemon.",
+                        f"~/.agent-bridge/config.yaml and restart the daemon.{cause}",
                         retryable=False,
                         cause=exc,
                     ) from exc
@@ -402,6 +422,11 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                         )
                         raise ConnectionError(f"{exc} -- {truncation_note}") from exc
                     raise
+                finally:
+                    if notice is not None:
+                        notice.cancel()
+                    if owner is not None:
+                        owner.launch_notice = None
 
         record = (
             acquisition_launch._host_record if acquisition_launch is not None

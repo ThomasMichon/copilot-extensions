@@ -818,6 +818,9 @@ class Session:
         # `PROGRESS: key=value` lines (e.g. build=ok, commit=<sha>, pr=<id>) --
         # captured from agent_message text and surfaced in status (#46.3).
         self.progress: dict[str, str] = {}
+        # Read-only extension-approval diagnosis while ACP session/new waits
+        # past timeouts.session_new_notice; cleared when the wait ends.
+        self.launch_notice: str | None = None
         self._prompt_task: asyncio.Task | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._codespace_ownership_lock = asyncio.Lock()

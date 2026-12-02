@@ -562,6 +562,8 @@ def _cmd_session_status(args: argparse.Namespace) -> None:
         return
 
     print(f"  {sid}  ({st.get('name', '')})  [{st.get('status', '')}]")
+    if st.get("launch_notice"):
+        print(f"    Notice:  {st['launch_notice']}")
     print(f"    Agent:   {st.get('agent_name') or '(none)'}")
     if st.get("usage_model"):
         print(f"    Model:   {st['usage_model']}")

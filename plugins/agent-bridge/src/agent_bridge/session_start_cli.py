@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Any, cast
@@ -12,6 +15,45 @@ def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
+
+
+@contextmanager
+def _launch_notice_watch(client: Any, agent_name: str, caller_id: str | None) -> Iterator[None]:
+    """Print the daemon's read-only launch notice once while ``create`` blocks."""
+    stop = threading.Event()
+
+    def watch() -> None:
+        try:
+            delay = float(_core()._phased_timeouts().session_new_notice)
+        except Exception:
+            return
+        if delay <= 0 or stop.wait(delay):
+            return
+        while True:
+            try:
+                sessions = client.list_sessions()
+            except Exception:
+                sessions = []
+            for session in sessions:
+                mine = (
+                    session.get("caller_id") == caller_id if caller_id
+                    else session.get("agent_name") == agent_name
+                )
+                if mine and session.get("launch_notice") and not stop.is_set():
+                    print(
+                        f"[!] Session {session.get('session_id')} is still starting. "
+                        f"{session['launch_notice']}",
+                        file=sys.stderr, flush=True,
+                    )
+                    return
+            if stop.wait(5.0):
+                return
+
+    threading.Thread(target=watch, name="bridge-launch-notice", daemon=True).start()
+    try:
+        yield
+    finally:
+        stop.set()
 
 
 def _resolve_read_target(client: Any, target: str) -> tuple[str | None, str | None]:
@@ -359,20 +401,21 @@ def _start_agent_session(
         )
     print(f"[>] Starting session for agent '{agent_name}'...")
     try:
-        resp = client.start_session(
-            agent=agent_name,
-            charter=charter,
-            target_dir=target_dir,
-            caller_id=caller_id,
-            caller_session_id=caller_context.session_id,
-            sender_repo=sender_preference.project,
-            force_new=force_new,
-            caller_owner_ref=caller_owner_ref if is_remote_address(agent_name) else core._worktrees_get("owner-ref"),
-            worktree_id=worktree_id,
-            model=model,
-            effort=effort,
-            request_timeout=core._startup_request_timeout(),
-        )
+        with _launch_notice_watch(client, agent_name, caller_id):
+            resp = client.start_session(
+                agent=agent_name,
+                charter=charter,
+                target_dir=target_dir,
+                caller_id=caller_id,
+                caller_session_id=caller_context.session_id,
+                sender_repo=sender_preference.project,
+                force_new=force_new,
+                caller_owner_ref=caller_owner_ref if is_remote_address(agent_name) else core._worktrees_get("owner-ref"),
+                worktree_id=worktree_id,
+                model=model,
+                effort=effort,
+                request_timeout=core._startup_request_timeout(),
+            )
     except BridgeClientError as exc:
         if _render_head_guard_refusal(exc):
             sys.exit(core._SEND_BUSY_EXIT)
