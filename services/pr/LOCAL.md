@@ -214,6 +214,8 @@ not the expected-binding fields. Missing/prior support refuses; clients never
 fall back to one-shot watch, a state-file read or an ambient account.
 The separately selected [reviewer-action capability](REVIEWER.md) adds
 `next-actions` and finite local SSE subscriptions under this same envelope.
+Every continuing target also accepts the read-only
+[`audit` operation](REVIEWER.md#operator-audit).
 
 ### Original-request recovery
 

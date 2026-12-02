@@ -8,7 +8,9 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,9 +28,20 @@ from .worktrees_projection_index import (
 if TYPE_CHECKING:
     from .hook_facts_publication import HookFactsPublisher
     from .status_monitor_cutover import ControlServer
+    from .tracking import WorktreeRecord
 
 _Document = dict[str, Any]
 _Stream = Callable[[_Document, Callable[[], bool]], Iterator[_Document]]
+
+
+@dataclass
+class _RefreshScope:
+    path: str
+    thread_id: int
+    own_save: bool = False
+    changed: bool = False
+    verified: bool = False
+
 
 CONTRACT_VERSION = 1
 READ_ACTION = "worktrees-read"
@@ -173,6 +186,11 @@ class WorktreesRuntime:
         self._freshness_bound = float(freshness_bound)
         self._changed_paths: set[str] = set()
         self._changed_all = False
+        self._publication_epoch = 0
+        self._publication_writers = 0
+        self._refresh_scope: ContextVar[_RefreshScope | None] = ContextVar(
+            "roster_refresh_scope", default=None,
+        )
         # Changed projects awaiting a successful publication -> sweeps taken.
         self._changed_pending: dict[str, int] = {}
         self._wake = wake
@@ -235,6 +253,7 @@ class WorktreesRuntime:
                 raise
             with self._lock:
                 self._admitting = True
+                self._publication_epoch += 1
                 self._reason = "ready"
                 self._error = None
                 self._unready_demand.clear()
@@ -254,6 +273,7 @@ class WorktreesRuntime:
     def close_admission(self, reason: str = "draining") -> None:
         with self._lock:
             self._admitting = False
+            self._publication_epoch += 1
             self._reason = reason
             self._changed_pending.clear()
             self.refreshes.clear()
@@ -305,7 +325,15 @@ class WorktreesRuntime:
         return self.observations.status()
 
     def native_compute(self, kind: str, payload: _Document) -> _Document:
-        return self.native_observations.compute(kind, payload)
+        with self._lock:
+            self._publication_epoch += 1
+            self._publication_writers += 1
+        try:
+            return self.native_observations.compute(kind, payload)
+        finally:
+            with self._lock:
+                self._publication_epoch += 1
+                self._publication_writers -= 1
 
     def observation_counts(self, server: ControlServer) -> dict[str, int]:
         from .owner_observation_transport import FEED_ACTION, HISTORY_ACTION, READ_ACTION
@@ -533,11 +561,68 @@ class WorktreesRuntime:
         starts collecting the facts it will :meth:`publish`."""
         return self._now()
 
+    def publication_epoch(self) -> tuple[str, int]:
+        with self._lock:
+            return self.store.generation, self._publication_epoch
+
+    def invalidate_publication(self) -> None:
+        with self._lock:
+            self._publication_epoch += 1
+
+    @contextmanager
+    def refreshing_record(
+        self, path: str, *, record_path: Path | None = None,
+    ) -> Iterator[Callable[[], None]]:
+        from .tracking_save_notifications import observe_writes
+
+        scope = _RefreshScope(path, threading.get_ident())
+        token = self._refresh_scope.set(scope)
+
+        def saved(saved_path: Path, record: WorktreeRecord) -> None:
+            if record.worktree_path != path:
+                return
+            with self._lock:
+                if saved_path == record_path and threading.get_ident() == scope.thread_id:
+                    scope.own_save = True
+                else:
+                    self._publication_epoch += 1
+
+        def incorporated() -> None:
+            with self._lock:
+                scope.verified = True
+
+        unsubscribe = None
+        try:
+            unsubscribe = observe_writes(saved)
+            yield incorporated
+        except BaseException:
+            scope.verified = False
+            raise
+        finally:
+            if unsubscribe is not None:
+                unsubscribe()
+            self._refresh_scope.reset(token)
+            with self._lock:
+                if scope.changed and not scope.verified:
+                    self._publication_epoch += 1
+
+    @contextmanager
+    def publication_current(self, epoch: tuple[str, int]) -> Iterator[None]:
+        with self._lock:
+            if (
+                not self._admitting or self._publication_writers
+                or epoch != (self.store.generation, self._publication_epoch)
+            ):
+                raise ProjectionUnavailable("current-roster observation changed before publication")
+            yield
+
     def publish(
         self, project: str, rows: Iterable[_Document], *, observed_at: float,
         record_heads: dict[str, _Document] | None = None,
         collected_from: float | None = None,
         refresh_requests: Iterable[tuple[str, _Document]] = (),
+        publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
+        expected_epoch: tuple[str, int] | None = None,
     ) -> None:
         project = _identity(project, name="project")
         started = self._now()
@@ -547,26 +632,36 @@ class WorktreesRuntime:
             if type(collected_from) not in (int, float) or not math.isfinite(collected_from):
                 raise ValueError("collected_from must be a finite clock reading")
             started = min(started, collected_from)
-        with self._activation_lock:
-            with self._lock:
-                if not self._admitting:
-                    raise ProjectionUnavailable("current-roster publisher is not admitted")
+        with self._lock:
+            store = self.store
+            epoch = expected_epoch if expected_epoch is not None else (
+                store.generation, self._publication_epoch,
+            )
+        prepared = store.prepare(
+            project, (worktrees_reporting.publication_row(row) for row in rows),
+            observed_at=observed_at,
+        )
+        with ExitStack() as publication:
             try:
-                with self.observations.publication(project):
-                    self.store.publish(
-                        project, (worktrees_reporting.publication_row(row) for row in rows),
-                        observed_at=observed_at, authority_check=self._elected,
+                # Control transitions take state before activation. Retain activation
+                # through bookkeeping, but release state before serializing callbacks.
+                with publication_guard() if publication_guard is not None else nullcontext():
+                    publication.enter_context(self._activation_lock)
+                    publication.enter_context(self.observations.publication(project))
+                    with self.publication_current(epoch):
+                        if self.store is not store:
+                            raise ProjectionUnavailable("current-roster publisher changed")
+                        store.publish_prepared(prepared, authority_check=self._elected)
+                self.native_observations.accepted(project)
+                self.observations.accepted(project)
+                if self.hook_facts is not None:
+                    self.hook_facts.publish(
+                        project, store.read(project, contract_version=2),
+                        record_heads=record_heads,
                     )
-                    self.native_observations.accepted(project)
-                    self.observations.accepted(project)
-                    if self.hook_facts is not None:
-                        self.hook_facts.publish(
-                            project, self.store.read(project, contract_version=2),
-                            record_heads=record_heads,
-                        )
                 self.agendas.roster_changed(project)
             except ProjectionUnavailable as exc:
-                if self.store.superseded:
+                if store.superseded:
                     self.close_admission("superseded")
                     with self._lock:
                         self._error = str(exc)
@@ -580,8 +675,8 @@ class WorktreesRuntime:
                 self._unready_demand.discard(project)
                 self._refreshed[project] = started
                 self._changed_pending.pop(project, None)
-                if refresh_requests:
-                    self.refreshes.complete(project, refresh_requests, read=self.read_publication)
+            if refresh_requests:
+                self.refreshes.complete(project, refresh_requests, read=self.read_publication)
         self.feed.changed(project)
 
     def note_changed(self, path: str | None) -> None:
@@ -596,6 +691,16 @@ class WorktreesRuntime:
             if not self._admitting:
                 return
             key = None if path is None else str(path)
+            scope = self._refresh_scope.get()
+            if (
+                scope is not None and key == scope.path
+                and threading.get_ident() == scope.thread_id
+                and scope.own_save and not scope.verified
+            ):
+                scope.own_save = False
+                scope.changed = True
+            else:
+                self._publication_epoch += 1
             # Only a new distinct path past capacity overflows; duplicates are no-ops.
             if key is None or (
                 key not in self._changed_paths

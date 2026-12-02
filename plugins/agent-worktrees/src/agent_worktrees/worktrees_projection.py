@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -242,6 +242,17 @@ class _Publication:
         return result
 
 
+@dataclass(frozen=True)
+class _PreparedPublication:
+    writer_id: str
+    project: str
+    previous: _Publication | None
+    publication: _Publication
+    changed: dict[str, str]
+    observation_rows: list[tuple[str, str, str]]
+    reuse_index: bool
+
+
 class WorktreesProjection:
     """One resident publisher, atomic current roster replacement, no read compute."""
 
@@ -319,7 +330,15 @@ class WorktreesProjection:
     def publish(
         self, project: str, rows: Iterable[dict[str, Any]], *, observed_at: float,
         authority_check: Callable[[], bool] | None = None,
+        publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
+        prepared = self.prepare(project, rows, observed_at=observed_at)
+        with publication_guard() if publication_guard is not None else nullcontext():
+            self.publish_prepared(prepared, authority_check=authority_check)
+
+    def prepare(
+        self, project: str, rows: Iterable[dict[str, Any]], *, observed_at: float,
+    ) -> _PreparedPublication:
         project = _identity(project, name="project")
         if (
             type(observed_at) not in (int, float)
@@ -327,6 +346,10 @@ class WorktreesProjection:
             or not math.isfinite(observed_at) or observed_at < 0
         ):
             raise ProjectionError("invalid projection observation timestamp")
+        with self._publication_lock:
+            if self._closed:
+                raise ProjectionUnavailable("projection publisher is closed")
+            previous = self._projects.get(project)
         encoded: dict[str, str] = {}
         raw_rows: dict[str, dict[str, Any]] = {}
         semantic_rows: dict[str, str] = {}
@@ -349,101 +372,135 @@ class WorktreesProjection:
         index_key = tuple(tuple(row.get(field) for field in (
             "id", "status", "platform", "codename", "checkout_present",
         )) for row in identities)
-        with self._writer_lock:
-            if self._closed:
-                raise ProjectionUnavailable("projection publisher is closed")
-            previous = self._projects.get(project)
-            index = previous.index if (
-                previous is not None and previous.index_key == index_key
-            ) else None
-            reuse_index = index is not None
-            if index is None:
-                index = SelectionIndex(identities)
-            revision = previous.revision + 1 if previous is not None else 1
-            facts: dict[str, dict[str, Any]] = {}
-            versions: dict[str, int] = {}
-            changed = {}
-            for wid, payload in encoded.items():
-                row = raw_rows[wid]
-                old_payload = None if previous is None else previous.rows.get(wid)
-                same = (
-                    old_payload is not None and previous is not None
-                    and previous.semantic_rows is not None
-                    and previous.semantic_rows[wid] == semantic_rows[wid]
-                )
-                if same:
-                    assert previous is not None and previous.semantic_revisions is not None
-                    versions[wid] = previous.semantic_revisions[wid]
-                else:
-                    versions[wid] = revision
-                wire_row = (
-                    {"platform": self.wire_platform, **row}
-                    if self.wire_platform is not None else row
-                )
-                _encode_row(wire_row)
-                observations.validate_wire_row({
-                    **observations.semantic_row(wire_row), "semantic_revision": versions[wid],
-                })
-                facts[wid] = observations.observation(
-                    row, revision,
-                    None if previous is None or previous.observations is None
-                    else previous.observations.get(wid),
-                )
-                if same:
-                    assert old_payload is not None
-                    encoded[wid] = old_payload
-                else:
-                    changed[wid] = payload
-            publication = _Publication(
-                self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
-                facts, versions, semantic_rows, self.wire_platform,
+        index = previous.index if (
+            previous is not None and previous.index_key == index_key
+        ) else None
+        reuse_index = index is not None
+        if index is None:
+            index = SelectionIndex(identities)
+        revision = previous.revision + 1 if previous is not None else 1
+        facts: dict[str, dict[str, Any]] = {}
+        versions: dict[str, int] = {}
+        changed = {}
+        for wid, payload in encoded.items():
+            row = raw_rows[wid]
+            old_payload = None if previous is None else previous.rows.get(wid)
+            same = (
+                old_payload is not None and previous is not None
+                and previous.semantic_rows is not None
+                and previous.semantic_rows[wid] == semantic_rows[wid]
             )
+            if same:
+                assert previous is not None and previous.semantic_revisions is not None
+                versions[wid] = previous.semantic_revisions[wid]
+            else:
+                versions[wid] = revision
+            wire_row = (
+                {"platform": self.wire_platform, **row}
+                if self.wire_platform is not None else row
+            )
+            _encode_row(wire_row)
+            observations.validate_wire_row({
+                **observations.semantic_row(wire_row), "semantic_revision": versions[wid],
+            })
+            facts[wid] = observations.observation(
+                row, revision,
+                None if previous is None or previous.observations is None
+                else previous.observations.get(wid),
+            )
+            if same:
+                assert old_payload is not None
+                encoded[wid] = old_payload
+            else:
+                changed[wid] = payload
+        publication = _Publication(
+            self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
+            facts, versions, semantic_rows, self.wire_platform,
+        )
+        observation_rows = [
+            (project, wid, json.dumps({
+                "semantic_revision": versions[wid], **facts[wid],
+            }, separators=(",", ":")))
+            for wid in encoded
+        ]
+        return _PreparedPublication(
+            self._writer_id, project, previous, publication, changed,
+            observation_rows, reuse_index,
+        )
+
+    def publish_prepared(
+        self, prepared: _PreparedPublication, *,
+        authority_check: Callable[[], bool] | None = None,
+    ) -> None:
+        publication = prepared.publication
+        with self._writer_lock:
+            with self._publication_lock:
+                if self._closed:
+                    raise ProjectionUnavailable("projection publisher is closed")
+                if (
+                    prepared.writer_id != self._writer_id
+                    or publication.generation != self.generation
+                    or self._projects.get(prepared.project) is not prepared.previous
+                ):
+                    raise ProjectionUnavailable("current roster changed before publication")
+            assert publication.index is not None
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
-                conn.execute("BEGIN IMMEDIATE")
-                if authority_check is not None and not authority_check():
-                    raise ProjectionUnavailable("projection publication is no longer elected")
-                self._claim(conn, None)
-                removed = (
-                    set(previous.rows) - encoded.keys() if previous is not None
-                    else {wid for (wid,) in conn.execute(
-                        "SELECT worktree_id FROM worktrees_projection_row WHERE project=?", (project,)
-                    )} - encoded.keys()
+                self._commit(
+                    conn, prepared.project, prepared.previous, publication.rows,
+                    prepared.changed, prepared.observation_rows, publication.index,
+                    prepared.reuse_index, publication.revision, publication.observed_at,
+                    authority_check,
                 )
-                for table in ("row", "observation"):
-                    conn.executemany(
-                        f"DELETE FROM worktrees_projection_{table} WHERE project=? AND worktree_id=?",
-                        ((project, wid) for wid in removed),
-                    )
-                conn.executemany(
-                    "INSERT INTO worktrees_projection_row VALUES (?, ?, ?) "
-                    "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
-                    ((project, wid, payload) for wid, payload in changed.items()),
-                )
-                conn.executemany(
-                    "INSERT INTO worktrees_projection_observation VALUES (?, ?, ?) "
-                    "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
-                    ((project, wid, json.dumps({
-                        "semantic_revision": versions[wid], **facts[wid],
-                    }, separators=(",", ":"))) for wid in encoded),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO worktrees_projection_observation_head VALUES (?, ?, ?)",
-                    (project, self.generation, revision),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO worktrees_projection_head VALUES (?, ?, ?, ?, ?, ?)",
-                    (project, NAMING_FREE_STORAGE_VERSION if self.wire_platform is not None
-                     else SCHEMA_VERSION, self.generation, revision,
-                     observed_at, len(encoded)),
-                )
-                if not reuse_index:
-                    index.persist(conn, project)
             self._activated = True
             with self._publication_lock:
-                self._projects[project] = publication
+                self._projects[prepared.project] = publication
+
+    def _commit(
+        self, conn: sqlite3.Connection, project: str, previous: _Publication | None,
+        encoded: dict[str, str], changed: dict[str, str],
+        observation_rows: list[tuple[str, str, str]], index: SelectionIndex, reuse_index: bool,
+        revision: int, observed_at: float, authority_check: Callable[[], bool] | None,
+    ) -> None:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
+        if authority_check is not None and not authority_check():
+            raise ProjectionUnavailable("projection publication is no longer elected")
+        self._claim(conn, None)
+        removed = (
+            set(previous.rows) - encoded.keys() if previous is not None
+            else {wid for (wid,) in conn.execute(
+                "SELECT worktree_id FROM worktrees_projection_row WHERE project=?", (project,)
+            )} - encoded.keys()
+        )
+        for table in ("row", "observation"):
+            conn.executemany(
+                f"DELETE FROM worktrees_projection_{table} WHERE project=? AND worktree_id=?",
+                ((project, wid) for wid in removed),
+            )
+        conn.executemany(
+            "INSERT INTO worktrees_projection_row VALUES (?, ?, ?) "
+            "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
+            ((project, wid, payload) for wid, payload in changed.items()),
+        )
+        conn.executemany(
+            "INSERT INTO worktrees_projection_observation VALUES (?, ?, ?) "
+            "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
+            observation_rows,
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO worktrees_projection_observation_head VALUES (?, ?, ?)",
+            (project, self.generation, revision),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO worktrees_projection_head VALUES (?, ?, ?, ?, ?, ?)",
+            (project, NAMING_FREE_STORAGE_VERSION if self.wire_platform is not None
+             else SCHEMA_VERSION, self.generation, revision,
+             observed_at, len(encoded)),
+        )
+        if not reuse_index:
+            index.persist(conn, project)
 
     def read(
         self, project: str, *, worktree_id: str | None = None, codename: str | None = None,

@@ -33,6 +33,8 @@ from machine_transport import normalize_machine_entries as _mt_normalize_machine
 from machine_transport import parse_machines_yaml_file as _mt_parse_machines_yaml_file  # noqa: F401 (acquisition seam)
 
 from . import config_acquisition
+from . import project_context
+from .project_context import project_scope as project_scope
 from . import machine_registry_acquisition
 from .machine_registry_acquisition import load_machines_yaml_report as load_machines_yaml_report
 from .config_acquisition import (
@@ -817,12 +819,14 @@ _ACTIVE_PROJECT: str | None = None
 def set_active_project(name: str | None) -> None:
     """Set the in-process active project (resolved from CWD or ``--project``)."""
     global _ACTIVE_PROJECT
-    _ACTIVE_PROJECT = name.strip() if name else None
+    value = name.strip() if name else None
+    if not project_context.select_scoped(value):
+        _ACTIVE_PROJECT = value
 
 
 def active_project() -> str | None:
     """Return the in-process active project name, or ``None`` if unresolved."""
-    return _ACTIVE_PROJECT
+    return project_context.active_project(_ACTIVE_PROJECT)
 
 
 def project_name() -> str:
@@ -836,7 +840,7 @@ def project_name() -> str:
     be resolved -- callers that must render without context (e.g. the ``repos``
     usage banner) catch it and fall back to the generic binstub name.
     """
-    name = (_ACTIVE_PROJECT or "").strip()
+    name = (active_project() or "").strip()
     if not name:
         raise RuntimeError(
             "No active project could be resolved. agent-worktrees discovers its "

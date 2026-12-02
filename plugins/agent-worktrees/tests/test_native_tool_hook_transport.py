@@ -63,7 +63,7 @@ def test_original_guards_execute_without_any_process(
 
 @pytest.mark.parametrize("engine", ["powershell.exe", "pwsh"])
 @pytest.mark.parametrize("kind", ["preToolUse", "postToolUse"])
-@pytest.mark.parametrize("case", ["warm", "large", "large-html", "cold", "unsupported", "closed", "invalid", "timeout"])
+@pytest.mark.parametrize("case", ["warm", "large", "large-html", "cold", "unsupported", "closed", "busy", "invalid", "timeout"])
 def test_command_entry_never_launches_python(
     tmp_path: Path, engine: str, kind: str, case: str,
     record_property: Any,
@@ -94,6 +94,10 @@ def test_command_entry_never_launches_python(
 
     def decide(operation: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
         seen.append((operation, payload))
+        if case == "busy":
+            from agent_worktrees.hook_ipc import HookUnavailable
+
+            raise HookUnavailable("state-lock-busy")
         if case in {"large", "large-html"}:
             def sibling(name: str) -> ModuleType:
                 if name in {"tool_call_forms.py", "hook_pre_policy.py", "hook_client.py"}:
@@ -196,6 +200,8 @@ def test_command_entry_never_launches_python(
             response = json.loads(result.stdout)
             assert "permissionDecision" not in response
             assert "not authorization" in response["additionalContext"]
+            if case == "busy":
+                assert "resident policy response (state-lock-busy)" in response["additionalContext"]
         else:
             assert "unconfirmed" in result.stderr
         if case in {"cold", "unsupported", "closed"}:

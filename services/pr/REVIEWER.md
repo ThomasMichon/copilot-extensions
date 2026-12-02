@@ -50,6 +50,36 @@ The projection fingerprint is not an event ID, delivery position, ACK or
 authority. A changed view requires restarting the query, not silently merging
 different positions or inventing a new continuing registration.
 
+## Operator audit
+
+Every continuing repository target also advertises `audit` with protocol
+`agent-pull-requests.repository-audit/v1`, `effects: none` and
+`forge_reads: false`. It is a read-only view of what the cache holds and
+concludes, for an operator audit pane. It never acquires, registers, delivers,
+acknowledges or claims anything:
+
+```text
+agent-pull-requests-service audit --socket /data/pr-cache/local.sock --namespace installation-a --target example-gitea --number 7 --reviewer reviewer-a
+```
+
+`POST /v1/repositories/TARGET/audit` takes optional `number`, `reviewer` and
+`max_age_seconds`. Every result has the repository identity, event cursor,
+retention floor, inventory status and member count. It also lists the calling
+consumer's own registrations, with an opaque registration hash, status, expiry,
+delivered/acknowledged positions, pending retained events and an explicit
+`gap` when acknowledgement is behind retention. Other consumers' registrations
+appear only as counts by status. Raw registration and request IDs are never
+returned.
+
+With `number`, the result adds that pull's observed record: membership,
+observation time, snapshot error, selected head/base/author/state facts,
+review summaries and the cached `candidate`/`conflict` causes. An unobserved
+number reports `not_observed` rather than an empty record. A `reviewer`
+requires `number` and the selected activity storage; it adds the same ranked
+`next_actions` rows and `unavailable` reasons for that pull that `next-actions`
+would return, with the page cursor. Author follow-up actions and per-actor
+dispatcher groupings are later slices.
+
 ## Evidence and action ownership
 
 Each result retains the full repository identity, reviewer, consumer, event

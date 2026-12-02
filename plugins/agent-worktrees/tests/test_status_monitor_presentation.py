@@ -790,7 +790,7 @@ def test_bulk_classification_yields_presentation_and_restores_project(
     assert [request["values"]["@aw_seg"] for request in requests] == [
         "first", "during-roster", "after-first",
     ]
-    assert cfg.active_project() == "roster"
+    assert cfg.active_project() is None
     clock[0] += 1000.0
     progress()
     assert len(requests) == 3
