@@ -318,6 +318,7 @@ def test_slow_fact_collection_counts_against_the_published_roster_age(tmp_path: 
     ("malformed-during-observation", False),
     ("lifecycle-changed", False),
     ("verification-read", False), ("subscriber-write", False), ("subscriber-other-record", False),
+    ("subscriber-opaque", False),
     *[(f"parse-{kind}-{phase}", False)
       for kind in ("yaml", "type", "key", "overflow")
       for phase in ("selection", "observation")],
@@ -530,7 +531,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
                 return read(path)
 
             monkeypatch.setattr(record_liveness_refresh, "_read", fail_verification)
-        elif failure in {"subscriber-write", "subscriber-other-record"}:
+        elif failure in {"subscriber-write", "subscriber-other-record", "subscriber-opaque"}:
             from agent_worktrees import tracking_save_notifications
 
             saved = False
@@ -543,7 +544,11 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
                 if failure == "subscriber-other-record":
                     path = paths[1]
                 current = tracking.load_record(path)
-                current.title = "Reentrant subscriber update"
+                if failure == "subscriber-opaque":
+                    current.execution_leg_opaque = True
+                    current.execution_leg_raw = {"version": 999, "state": "live"}
+                else:
+                    current.title = "Reentrant subscriber update"
                 tracking.save_record(current, path)
 
             unsubscribe = tracking_save_notifications.observe_writes(reentrant)
@@ -585,7 +590,8 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
 
             monkeypatch.setattr(owner, "publish", failed_publish)
         if failure in {
-            "verification-read", "subscriber-write", "subscriber-other-record", "lifecycle-changed",
+            "verification-read", "subscriber-write", "subscriber-other-record", "subscriber-opaque",
+            "lifecycle-changed",
         }:
             from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
 
@@ -608,6 +614,10 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
             elif failure == "subscriber-other-record":
                 assert current.title == record.title
                 assert tracking.load_record(paths[1]).title == "Reentrant subscriber update"
+            elif failure == "subscriber-opaque":
+                assert current.title == record.title
+                assert current.execution_leg_opaque is True
+                assert current.execution_leg_raw == {"version": 999, "state": "live"}
         elif failure == "ambiguous":
             assert producer.publish_active_project(owner, **options) == 2
             assert owner.handle(query)["error"]["code"] == "invalid-request"

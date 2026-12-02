@@ -3863,8 +3863,10 @@ observation. Its same-thread, same-record notification is delivered directly to
 the bound resident. A temporary save subscriber qualifies the exact YAML record,
 so another record sharing the checkout path cannot inherit its exemption.
 The exemption is provisional until the returned record
-is rechecked under its record lock after save subscribers finish. Failed
-reconciliation or a later subscriber write invalidates the observation. Other
+is rechecked under its record lock after save subscribers finish. Verification
+includes every dataclass field, including opaque persisted metadata
+excluded from ordinary record equality; only transient reporting context is ignored.
+Failed reconciliation or a later subscriber write invalidates the observation. Other
 records, other threads and changes after verification still invalidate it.
 
 Unavailable native policy replies can carry a bounded refusal reason, including

@@ -6,6 +6,7 @@ import contextlib
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
@@ -188,7 +189,11 @@ def _publish_active_project(
                         if updated is None:
                             raise ValueError("Selected record disappeared during point refresh")
                         with tracking._RecordLock(updated.yaml_path, require_sidecar=True):
-                            if read_refreshed(updated.yaml_path) != updated:
+                            persisted = read_refreshed(updated.yaml_path)
+                            if any(
+                                getattr(persisted, field.name) != getattr(updated, field.name)
+                                for field in fields(updated) if field.name != "_reporting_context"
+                            ):
                                 raise ValueError("Tracking changed after point-refresh verification")
                             incorporated()
                     record = updated
