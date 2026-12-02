@@ -682,10 +682,12 @@ class VaultService:
         if action == "handoff-export":
             # Drain-safe cutover (#743): hand the unlocked master secret to an
             # incoming generation, but ONLY over the owner-gated local transport
-            # (AF_UNIX / pipe). The response carries the plaintext master
+            # (AF_UNIX). The response carries the plaintext master
             # password(s) -- never log it, never serve it over loopback TCP.
             from .cutover import handoff_export_response
-            return handoff_export_response(self, transport=transport)
+            return handoff_export_response(
+                self, transport=transport, receiver_versions=request.get("auth_state_versions"),
+            )
 
         if action == "identity-key-setup":
             from .identity_key import IdentityKeyError, provision
@@ -1250,11 +1252,13 @@ def daemonize_windows(argv: list[str]) -> None:
 
 def _prepare_service(
     args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
+    password_ttl: int | None = None,
 ) -> VaultService:
     from .password_lifetime import configured_password_ttl
     from .service_logging import configure_logging
 
-    password_ttl = configured_password_ttl(PASSWORD_TTL)
+    if password_ttl is None:
+        password_ttl = configured_password_ttl(PASSWORD_TTL)
     configure_logging(log, str(LOG_FILE), verbose=args.verbose)
     service = VaultService()
     service.password_ttl = password_ttl
@@ -1275,11 +1279,13 @@ def _prepare_service(
 
 def _run_resident(
     args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
+    password_ttl: int | None = None,
 ) -> None:
     """Admit the actual resident before initialization and retain it through shutdown."""
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production"):
         service = _prepare_service(
             args, handoff_payload=handoff_payload, handoff_consumed=handoff_consumed,
+            password_ttl=password_ttl,
         )
         if args.foreground:
             print(
@@ -1353,8 +1359,11 @@ def main() -> None:
         print("Vault runtime generation already running or starting")
         return
 
+    from .password_lifetime import configured_password_ttl
+
+    password_ttl = configured_password_ttl(PASSWORD_TTL)
     if args.foreground:
-        _run_resident(args)
+        _run_resident(args, password_ttl=password_ttl)
         return
 
     handoff_payload = None
@@ -1381,6 +1390,7 @@ def main() -> None:
     elif daemonize_unix():
         _run_resident(
             args, handoff_payload=handoff_payload, handoff_consumed=True,
+            password_ttl=password_ttl,
         )
     else:
         time.sleep(0.3)

@@ -1267,7 +1267,7 @@ def test_installed_reader_resolves_owner_without_payload_or_source(tmp_path: Pat
             "launch.spawn_service(['--foreground'])\n"
             "assert captured['cwd'] == state\n"
             "os.chdir(state)\n"
-            "def probe(args):\n"
+            "def probe(args, **kwargs):\n"
             " assert Path.cwd() == state\n"
             " selected = config.resolve_context(strict=True)\n"
             " print(json.dumps({'enabled':configuration.runtime_enabled(), 'group':selected.group}))\n"

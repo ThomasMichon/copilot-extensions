@@ -96,16 +96,19 @@ def test_posix_resident_preserves_relative_native_selector(
 
     def detach() -> bool:
         monkeypatch.chdir(daemon_dir)
+        native_policy.write_text('{"password_ttl_seconds":false}', encoding="utf-8")
         return True
 
     ttls: list[int] = []
 
     def run(
         args: Namespace, *, handoff_payload: dict[str, object] | None, handoff_consumed: bool,
+        password_ttl: int,
     ) -> None:
         assert Path.cwd().resolve() == daemon_dir.resolve()
         vault = service._prepare_service(
             args, handoff_payload=handoff_payload, handoff_consumed=handoff_consumed,
+            password_ttl=password_ttl,
         )
         ttls.append(vault.password_ttl)
 
@@ -113,6 +116,32 @@ def test_posix_resident_preserves_relative_native_selector(
     monkeypatch.setattr(service, "_run_resident", run)
     service.main()
     assert ttls == [7200]
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("foreground", [False, True])
+@pytest.mark.parametrize("document", ['{"password_ttl_seconds":false}', "{"])
+def test_main_refuses_invalid_policy_before_handoff_or_detachment(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch,
+    windows: bool, foreground: bool, document: str,
+) -> None:
+    native_policy.write_text(document, encoding="utf-8")
+    argv = ["agent_vault.service", "--handoff-stdin"]
+    if foreground:
+        argv.append("--foreground")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(service, "IS_WINDOWS", windows)
+    monkeypatch.setattr(service_generation, "generation_running", lambda: False)
+
+    def unexpected(*_a: object, **_kw: object) -> None:
+        pytest.fail("invalid native policy consumed handoff or entered startup")
+
+    monkeypatch.setattr(cutover, "consume_pending_handoff", unexpected)
+    monkeypatch.setattr(service, "daemonize_unix", unexpected)
+    monkeypatch.setattr(service, "daemonize_windows", unexpected)
+    monkeypatch.setattr(service, "_run_resident", unexpected)
+    with pytest.raises((ValueError, RuntimeError), match="password_ttl_seconds|configuration"):
+        service.main()
 
 
 @pytest.mark.parametrize("override", ["-1", "0", "17"])

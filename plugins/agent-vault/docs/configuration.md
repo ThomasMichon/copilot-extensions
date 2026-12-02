@@ -139,8 +139,9 @@ An explicit `VAULT_PASSWORD_TTL` environment value takes precedence, retaining
 its existing integer and nonpositive/unbounded semantics. A malformed present
 native file or invalid native field still refuses rather than being ignored.
 
-The service captures this policy before initialization and handoff, for every
-startup path through the native resident owner. Changing the file affects a
+The service validates this policy before reading handoff or detaching and passes
+its snapshot to the resident. A Windows background re-exec validates its own
+snapshot before reading handoff. Changing the file affects a
 future service generation, not an already running process. This field is not a
 portable `.agent-vault.json`, extension or repository-machine preference;
 changing cwd or selecting a different repository cannot change it.
@@ -149,7 +150,12 @@ This is the absolute lifetime of cached master passwords from unlock, not
 daemon inactivity or protected credential-record lifetime. Requests and
 `--persistent` do not renew it, and an inherited handoff deadline remains a
 ceiling even if the successor selects a longer or unbounded policy. A legacy
-restart payload without the predecessor's deadline leaves the vault locked. See
+restart payload without the predecessor's deadline leaves the vault locked.
+The owner-gated `handoff-export` action requires the receiver's
+`auth_state_versions` to overlap version `1` before exporting passwords.
+An older rollback caller omits that declaration and receives a refusal, leaving
+the successor locked instead of silently extending password lifetime. Updated
+callers tolerate older donors; a payload without deadlines is not adopted. See
 [password/cache behavior](../README.md#locking-prompting-and-robustness) for status
 and expiry behavior.
 

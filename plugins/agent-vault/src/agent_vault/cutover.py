@@ -161,13 +161,16 @@ def apply_handoff_payload(service: VaultService, payload: object) -> int:
     return warmed
 
 
-def handoff_export_response(service: VaultService, *, transport: str) -> dict[str, Any]:
+def handoff_export_response(
+    service: VaultService, *, transport: str, receiver_versions: object = None,
+) -> dict[str, Any]:
     """Answer a ``handoff-export`` request, enforcing the owner-gated transport.
 
     Refused (``ok=False`` + ``refused=True``) unless the request arrived over an
     owner-gated local transport, so the master password never crosses an
     un-access-gated channel. On success returns the handoff payload under
     ``handoff`` (the caller applies it via :func:`apply_handoff_payload`).
+    The receiver must also declare expiration-preserving auth-state support.
     Busy credential custody returns a retryable refusal without copying state.
     """
     if transport not in OWNER_GATED_TRANSPORTS:
@@ -179,6 +182,12 @@ def handoff_export_response(service: VaultService, *, transport: str) -> dict[st
                 f"transport (got {transport!r}); the unlocked master secret is "
                 "never exposed over loopback TCP"
             ),
+        }
+    if negotiate_auth_state(receiver_versions) is None:
+        return {
+            "ok": False,
+            "refused": True,
+            "error": "handoff-export requires a receiver that preserves auth-state deadlines",
         }
     if not service._credential_lock.acquire(blocking=False):
         return {"ok": False, "retryable": True, "error": "service_busy"}
@@ -207,7 +216,10 @@ def request_handoff_from_running_daemon() -> dict[str, Any] | None:
     from .service import send_command  # local import: avoid a service<->cutover cycle
 
     try:
-        resp = send_command({"action": "handoff-export"})
+        resp = send_command({
+            "action": "handoff-export",
+            "auth_state_versions": list(AUTH_STATE_VERSIONS),
+        })
     except Exception:
         return None
     if not (isinstance(resp, dict) and resp.get("ok")):

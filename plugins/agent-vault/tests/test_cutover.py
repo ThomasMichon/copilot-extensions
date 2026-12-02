@@ -178,13 +178,17 @@ def test_handoff_export_allowed_over_owner_gated(tmp_path: Path) -> None:
     kpdb = str(tmp_path / "v.kdbx")
     svc = _unlocked_service(kpdb, "pw")
     # Only the AF_UNIX socket is a proven owner-gated transport today.
-    resp = cutover.handoff_export_response(svc, transport="unix")
+    resp = cutover.handoff_export_response(
+        svc, transport="unix", receiver_versions=[1],
+    )
     assert resp["ok"] is True
     assert resp["handoff"]["master_passwords"] == {kpdb: "pw"}
     # The named pipe is NOT trusted for the master-secret handoff until its DACL
     # is hardened -- refused, no secret leaked.
     for transport in ("pipe", "tcp", "unknown"):
-        refused = cutover.handoff_export_response(svc, transport=transport)
+        refused = cutover.handoff_export_response(
+            svc, transport=transport, receiver_versions=[1],
+        )
         assert refused["ok"] is False and refused["refused"] is True
         assert "handoff" not in refused
 
@@ -197,12 +201,39 @@ def test_handle_request_gates_handoff_export(tmp_path: Path) -> None:
     assert tcp["ok"] is False and tcp.get("refused") is True
     assert "handoff" not in tcp
     # Over the unix socket: served.
-    unix = svc.handle_request({"action": "handoff-export"}, transport="unix")
+    unix = svc.handle_request(
+        {"action": "handoff-export", "auth_state_versions": [1]}, transport="unix",
+    )
     assert unix["ok"] is True
     assert unix["handoff"]["master_passwords"] == {kpdb: "pw"}
     # Default transport (unknown) is refused -- fail closed.
     unknown = svc.handle_request({"action": "handoff-export"})
     assert unknown["ok"] is False and unknown.get("refused") is True
+
+
+@pytest.mark.parametrize("versions", [None, [], [True], ["1"], [2]])
+def test_legacy_receiver_cannot_receive_passwords_without_deadline_support(
+    expiring: ExpiringVault, versions: object,
+) -> None:
+    import json
+
+    vault, kpdb, _clock = expiring
+    vault.password_ttl = 120
+    request: dict[str, object] = {"action": "handoff-export"}
+    if versions is not None:
+        request["auth_state_versions"] = versions
+    response = json.loads(json.dumps(vault.handle_request(
+        json.loads(json.dumps(request)), transport="unix",
+    )))
+    assert response["ok"] is False and response["refused"] is True
+    assert "deadlines" in response["error"]
+    # A rollback reader ignores the deadline map and uses its old 3600s policy.
+    legacy = VaultService()
+    legacy.password_ttl = 3600
+    for database, password in response.get("handoff", {}).get("master_passwords", {}).items():
+        legacy.cli.set_password(database, password)
+        legacy._password_set_at[database] = vault._password_set_at[database]
+    assert not legacy.cli.has_password(kpdb)
 
 
 def test_legacy_export_refuses_busy_custody_without_copying_a_master(
@@ -223,7 +254,8 @@ def test_legacy_export_refuses_busy_custody_without_copying_a_master(
             clock[0] += 600
             response = workers.submit(
                 vault._handle_admitted_request,
-                {"action": "handoff-export", "kpdb": kpdb}, transport="unix",
+                {"action": "handoff-export", "kpdb": kpdb, "auth_state_versions": [1]},
+                transport="unix",
             ).result(timeout=1)
             assert response == {"ok": False, "retryable": True, "error": "service_busy"}
             assert "handoff" not in response
@@ -253,7 +285,8 @@ def test_snapshot_expiry_cannot_export_partial_or_expired_state(
         if protocol == "legacy":
             pending = workers.submit(
                 vault._handle_admitted_request,
-                {"action": "handoff-export", "kpdb": kpdb}, transport="unix",
+                {"action": "handoff-export", "kpdb": kpdb, "auth_state_versions": [1]},
+                transport="unix",
             )
         else:
             pending = workers.submit(cutover.build_auth_state, vault)
@@ -363,7 +396,7 @@ def test_request_handoff_sends_the_export_action(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr("agent_vault.service.send_command", _fake)
     cutover.request_handoff_from_running_daemon()
-    assert seen["request"] == {"action": "handoff-export"}
+    assert seen["request"] == {"action": "handoff-export", "auth_state_versions": [1]}
 
 
 # -- Installer -> not-yet-running new generation (env var / stdin) -----------
