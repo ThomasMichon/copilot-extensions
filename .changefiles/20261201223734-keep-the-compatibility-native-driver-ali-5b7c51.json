@@ -1,0 +1,9 @@
+{
+  "comment": "Keep the compatibility native driver aligned with addressed prepared-bootstrap request support.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
