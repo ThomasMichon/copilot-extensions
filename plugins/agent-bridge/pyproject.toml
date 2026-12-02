@@ -140,6 +140,8 @@ agent_bridge = [
     "receiving_assets/plugins/*/*.json",
     "receiving_assets/plugins/*/bin/*.mjs",
     "receiving_assets/plugins/*/extensions/*/*.mjs",
+    "receiving_assets/plugins/*/extensions/*/*.json",
+    "receiving_assets/plugins/*/extensions/*/*/*.mjs",
     "receiving_assets/plugins/*/src/*/*.py",
 ]
 

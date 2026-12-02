@@ -1,0 +1,9 @@
+{
+  "comment": "Ship Driver native-connector.json and core/headed receiving assets in the Bridge wheel so portable mux-command works",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
