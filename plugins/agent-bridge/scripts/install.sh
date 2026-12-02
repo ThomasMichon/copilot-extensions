@@ -1767,8 +1767,10 @@ _enter_install_lock() {
     # file description and outlives the short-lived Python process.
     local __py=""
     if [[ "${COPILOT_EXT_NO_PYFLOCK:-}" != "1" ]]; then
-        __py="$(_bootstrap_python)" || return 1
-        [[ -n "$__py" && -f "$__py" && -x "$__py" ]] || return 1
+        if ! __py="$(_bootstrap_python)" || [[ -z "$__py" || ! -f "$__py" || ! -x "$__py" ]]; then
+            _fail "Prepared bootstrap Python is unavailable or invalid; run explicit installer preparation before retrying no-flock locking"
+            return 1
+        fi
         { exec 8>"$INSTALL_DIR/.install.lock"; } 2>/dev/null || return 1
         local __prc=0
         "$__py" -I -B -c '

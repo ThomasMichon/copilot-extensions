@@ -59,12 +59,13 @@ def test_no_flock_missing_preparation_never_uses_ambient_or_pid_fallback(
         interpreter.chmod(0o644)
     elif prepared == "directory":
         interpreter.mkdir()
-    selection = (
-        "unset BRIDGE_BOOTSTRAP_PYTHON\n"
-        "_initialize_bridge_bootstrap() { echo INSPECT >> \"$EVENTS\"; return 17; }\n"
-        if prepared == "missing"
-        else f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(interpreter))}\n"
-    )
+    if prepared == "missing":
+        selection = (
+            "unset BRIDGE_BOOTSTRAP_PYTHON\n"
+            "_initialize_bridge_bootstrap() { echo INSPECT >> \"$EVENTS\"; return 17; }\n"
+        )
+    else:
+        selection = f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(interpreter))}\n"
     action = (
         _NO_AMBIENT
         + selection
@@ -75,6 +76,7 @@ def test_no_flock_missing_preparation_never_uses_ambient_or_pid_fallback(
     result = _run_sh(_sh_real_lock_harness(tmp_path, action))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "RC=1" in result.stdout, result.stdout + result.stderr
+    assert "run explicit installer preparation" in result.stderr, result.stderr
     _assert_no_ambient(tmp_path)
     assert "PID_FALLBACK" not in (tmp_path / "events.txt").read_text(encoding="utf-8")
     assert not (tmp_path / "install" / ".install.lock").exists()

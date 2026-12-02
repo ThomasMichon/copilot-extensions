@@ -109,8 +109,9 @@ separate; these controls do not claim installed adoption.
 
 `tests/test_install_lock_bootstrap.py` executes the actual no-flock lock owner
 with ambient Python traps. Its five controls cover prepared-interpreter selection,
-missing, non-executable or directory preparation refusing before lock mutation,
-and the existing PID fallback when the selected interpreter has no `fcntl`. The existing
+missing, non-executable or directory preparation refusing before lock mutation
+with an actionable preparation diagnostic, and the existing PID fallback when
+the selected interpreter has no `fcntl`. The existing
 `test_install_completed_slot_admission.py -k lock` controls retain descriptor,
 contention and fallback coverage.
 
