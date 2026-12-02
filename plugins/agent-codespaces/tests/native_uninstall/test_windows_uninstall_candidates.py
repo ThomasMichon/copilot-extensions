@@ -18,7 +18,6 @@ import pytest
 
 SOURCE = Path(__file__).resolve().parents[4]
 FILES = {
-    "agent-bridge": "uninstall-runtime.ps1",
     "agent-dispatch": "uninstall-runtime.ps1",
     "agent-index": "install.ps1",
     "agent-vault": "uninstall-runtime.ps1",
@@ -347,7 +346,7 @@ def test_supported_selection_runs_real_finite_metadata_cleanup_and_preserves_sta
 
 @pytest.mark.parametrize("shell", HOSTS)
 @pytest.mark.parametrize(
-    "plugin", ("agent-bridge", "agent-dispatch", "agent-index", "agent-vault")
+    "plugin", ("agent-dispatch", "agent-index", "agent-vault")
 )
 def test_actual_finite_admission_invoker_recovers_from_process_start_failure(
     tmp_path: Path,

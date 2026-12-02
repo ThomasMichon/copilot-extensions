@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import dataclasses
+import importlib.util
 import os
 import re
 import runpy
@@ -178,6 +180,17 @@ def _case(
         sys.path[:] = previous
     if prepare_uninstall_profile:
         profile_path = payload / "scripts" / "uninstall-profile.json"
+        if not profile_path.is_file():
+            spec = importlib.util.spec_from_file_location(
+                "_prepared_removal_profile", payload / "scripts/installer_engine_uninstall.py",
+            )
+            assert spec is not None and spec.loader is not None
+            engine = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = engine
+            spec.loader.exec_module(engine)
+            record = dataclasses.asdict(engine.profile_for(payload, plugin))
+            record["version"] = 1
+            profile_path.write_text(json.dumps(record), encoding="utf-8")
         profile = json.loads(profile_path.read_text())
         profile["module"] = "fixture_external_uninstall_" + plugin.replace("-", "_")
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
@@ -774,7 +787,9 @@ def prepared_uninstall_case(
         UV_CONFIG_FILE="missing-relative.toml", VIRTUAL_ENV=str(internal),
         PYTHONHOME="unrelated", PYTHONPATH="unrelated",
         AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
-        COPILOT_EXT_NO_FLOCK="1" if mode in ("no-flock", "remove-versioned") else "0",
+        COPILOT_EXT_NO_FLOCK="1" if mode == "no-flock" or (
+            mode == "remove-versioned" and plugin != "agent-bridge"
+        ) else "0",
         COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
     )
     if os.name == "nt" and plugin == "agent-pull-requests":

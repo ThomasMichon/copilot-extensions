@@ -70,6 +70,7 @@ on:
       - libs/payload-invocation/tests/test_ssh_installer_construction.py
       - libs/payload-invocation/tests/test_bridge_installer_construction.py
       - libs/payload-invocation/tests/test_bridge_installer_feed.py
+      - libs/payload-invocation/tests/test_bridge_prepared_uninstall.py
       - libs/payload-invocation/tests/test_ssh_installer_feed.py
       - libs/payload-invocation/tests/test_ssh_installer_registry.py
       - tools/installer_engine_ref.py
@@ -226,6 +227,9 @@ on:
       - plugins/agent-bridge/scripts/install.ps1
       - plugins/agent-bridge/scripts/installer-bootstrap.sh
       - plugins/agent-bridge/scripts/installer-bootstrap.ps1
+      - plugins/agent-bridge/scripts/uninstall-runtime.sh
+      - plugins/agent-bridge/scripts/uninstall-runtime.ps1
+      - plugins/agent-bridge/tests/test_uninstall_dry_run.py
       - libs/payload-invocation/tests/test_bridge_installer_paths.py
       - plugins/agent-bridge/scripts/bootstrap-uv.ps1
       - plugins/agent-bridge/scripts/bootstrap-uv.sh
@@ -3433,6 +3437,37 @@ jobs:
           for r in construction+feeds+preflight);
           print(json.dumps({'bridge_application_construction':construction,'bridge_feed_discovery':feeds,
           'bridge_feed_preflight':preflight},sort_keys=True))"
+
+      - name: Qualify Bridge prepared removal and prefix closure
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_bridge_prepared_uninstall.py --allow-explicit-tiers
+          -k "${{ env.BRIDGE_QUALIFICATION_SHELL }} and not addressed and not metadata"
+          --junit-dir qualification-evidence/bridge-removal/selection
+      - name: Qualify Bridge cached UV and runtime prefix refusal
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_bridge_prepared_uninstall.py --allow-explicit-tiers
+          -k "${{ env.BRIDGE_QUALIFICATION_SHELL }} and (addressed or metadata)"
+          --junit-dir qualification-evidence/bridge-removal/closure
+      - name: Qualify actual Bridge dry-run purge with prepared prerequisites
+        run: >-
+          python tools/run-plugin-tests.py agent-bridge
+          --test-file tests/test_uninstall_dry_run.py --allow-explicit-tiers
+          -k "${{ env.BRIDGE_QUALIFICATION_SHELL }}"
+          --junit-dir qualification-evidence/bridge-removal/preview
+      - name: Require every Bridge removal control without skips
+        run: >-
+          python -c "import json; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-removal').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==28 and len({c.attrib['name'] for c in cases})==28;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib.get('name')=='bridge_prepared_uninstall'];
+          assert len(reports)==16;
+          assert all(r['network']=='disabled' and r['ambient_calls']==0 for r in reports);
+          print(json.dumps({'bridge_prepared_removal':reports},sort_keys=True))"
 
   bridge-construction-admission-linux:
     runs-on: ubuntu-latest

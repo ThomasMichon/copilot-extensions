@@ -78,6 +78,10 @@ Native `uninstall` removes explicitly named runtime slots, snapshots, selectors,
 generated resolver files and deployment metadata, rather than treating the
 installation root as disposable. Configuration, databases, authentication,
 sessions, logs, route/PID receipts and unknown files are retained by default.
+Removal admission uses the prepared managed installer helper, including UV cached
+under the addressed installation's `tool` directory. It never acquires prerequisites
+or falls back to PATH Python; the executable and its prefix closure must remain
+outside the removed runtime. Missing prerequisites refuse removal, including dry-run.
 `--purge` / `-Purge` remains explicit and retains transaction coordination.
 Dry runs do not stop processes or remove files. Unattributed processes,
 foreign manifests, linked roots and live child transports refuse removal.
