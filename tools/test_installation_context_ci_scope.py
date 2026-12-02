@@ -2664,12 +2664,16 @@ def test_dispatch_recipes_keep_literal_native_runners_and_bounded_packets(
     assert execution_step["if"] == "runner.os != 'Windows' || matrix.packet.name != 'cold-original'"
     assert "env" not in execution_step
     execution = execution_step["run"]
-    assert execution.split() == [
-        "python", "tools/run-plugin-tests.py", "update-driver",
-        "--test-file", "tests/${{", "matrix.packet.file", "}}",
-        "-k", '"${{', "matrix.packet.select", '}}"',
-        "--test-timeout", "900", "--timeout", "1080",
-    ]
+    for packet in packets:
+        rendered = re.sub(
+            r"\$\{\{\s*matrix\.packet\.(file|select)\s*\}\}",
+            lambda match: packet[match.group(1)], execution,
+        )
+        assert shlex.split(rendered) == [
+            "python", "tools/run-plugin-tests.py", "update-driver",
+            "--test-file", "tests/" + packet["file"], "-k", packet["select"],
+            "--test-timeout", "900", "--timeout", "1080",
+        ]
     preparation = next(
         step for step in job["steps"]
         if step.get("name") == "Prepare the Windows original-caller lifetime packet"
@@ -2717,38 +2721,38 @@ root = Path.cwd()
 sys.path[:0] = [str(root / "libs" / name / "src") for name in
                ("update-driver", "agent-procutil", "single-instance-lease", "zdd")]
 import pytest
-from _pytest.mark import KeywordMatcher
-from _pytest.mark.expression import Expression
 packets = json.load(sys.stdin)
 class Collected:
     def pytest_collection_finish(self, session):
-        self.results = {
-            "inventory": {
-                name: [item.nodeid for item in session.items if item.path.name == name]
-                for name in ("test_first_use_dispatch.py", "test_first_use_bridge.py")
-            },
-        }
-        for platform, entries in packets.items():
-            self.results[platform] = {
-                packet["name"]: [
-                    item.nodeid for item in session.items
-                    if item.path.name == packet["file"]
-                    and Expression.compile(packet["select"]).evaluate(KeywordMatcher.from_item(item))
-                ]
-                for packet in entries
-            }
-collected = Collected()
+        self.results = [item.nodeid for item in session.items]
 output = io.StringIO()
-with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-    status = pytest.main([
+cache = {}
+def collect(name, expression=""):
+    key = (name, expression)
+    if key in cache:
+        return cache[key]
+    collected = Collected()
+    with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        status = pytest.main([
         "--collect-only", "-q", "--color=no", "-p", "no:cacheprovider", "-o", "addopts=",
-        "libs/update-driver/tests/test_first_use_dispatch.py",
-        "libs/update-driver/tests/test_first_use_bridge.py",
-    ], plugins=[collected])
-if status:
-    print(output.getvalue(), file=sys.stderr)
-    raise SystemExit(status)
-print(json.dumps(collected.results))
+        "--rootdir", str(root / "libs/update-driver"),
+        *(["-k", expression] if expression else []),
+        str(root / "libs/update-driver/tests" / name),
+        ], plugins=[collected])
+    if status:
+        print(output.getvalue(), file=sys.stderr)
+        raise SystemExit(status)
+    cache[key] = collected.results
+    return cache[key]
+results = {"inventory": {
+    name: collect(name) for name in ("test_first_use_dispatch.py", "test_first_use_bridge.py")
+}}
+for platform, entries in packets.items():
+    results[platform] = {
+        packet["name"]: collect(packet["file"], packet["select"])
+        for packet in entries
+    }
+print(json.dumps(results))
 """
     environment = {
         **os.environ, "PYTEST_ADDOPTS": "", "PYTHONDONTWRITEBYTECODE": "1",

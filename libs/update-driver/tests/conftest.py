@@ -203,25 +203,25 @@ def owning_pull_requests(owning_payload: Owning) -> Owning:
     for name in ("plugin.json", "payload-invocation.json", "pyproject.toml"):
         path = payload / name
         path.write_text(
-            path.read_text().replace("agent-vault", "agent-pull-requests").replace(
+            path.read_text(encoding="utf-8").replace("agent-vault", "agent-pull-requests").replace(
                 "AGENT_VAULT", "AGENT_PULL_REQUESTS",
             ),
             encoding="utf-8",
         )
     catalog = payload.parents[1] / ".github" / "plugin" / "marketplace.json"
     catalog.write_text(
-        catalog.read_text().replace("agent-vault", "agent-pull-requests"), encoding="utf-8",
+        catalog.read_text(encoding="utf-8").replace("agent-vault", "agent-pull-requests"), encoding="utf-8",
     )
     scripts = payload / "scripts"
     windows = scripts / "install.ps1"
-    windows.write_text(windows.read_text().replace(
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
         "[switch]$NoService", "[switch]$Unsupported"
     ).replace(
         "if ($Action", "if ($env:AGENT_PULL_REQUESTS_FORCE -or $env:AGENT_PULL_REQUESTS_ACTION "
         "-or $env:AGENT_PULL_REQUESTS_INSTALL_DIR) { exit 92 }\nif ($Action", 1,
     ).replace("[bool]$NoService", "[bool]$Unsupported"), encoding="utf-8")
     posix = scripts / "install.sh"
-    posix.write_text(posix.read_text().replace(
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
         "mkdir -p", '[[ -z "${AGENT_PULL_REQUESTS_FORCE:-}" && '
         '-z "${AGENT_PULL_REQUESTS_ACTION:-}" && -z "${AGENT_PULL_REQUESTS_INSTALL_DIR:-}" ]]\n'
         '[[ "$#" == 3 ]]\nmkdir -p', 1,
@@ -243,12 +243,12 @@ def owning_ssh(owning_pull_requests: Owning) -> Owning:
     for name in ("plugin.json", "payload-invocation.json", "pyproject.toml"):
         path = payload / name
         path.write_text(
-            path.read_text().replace("agent-pull-requests", "agent-ssh").replace(
+            path.read_text(encoding="utf-8").replace("agent-pull-requests", "agent-ssh").replace(
                 "AGENT_PULL_REQUESTS", "AGENT_SSH",
             ), encoding="utf-8",
         )
     path = payload / "payload-invocation.json"
-    manifest = json.loads(path.read_text())
+    manifest = json.loads(path.read_text(encoding="utf-8"))
     del manifest["provisionMode"]
     manifest.update(
         module="agent_ssh", legacyRuntimeRoot=".agent-ssh",
@@ -260,7 +260,7 @@ def owning_ssh(owning_pull_requests: Owning) -> Owning:
     path.write_text(json.dumps(manifest), encoding="utf-8")
     for name in ("install.ps1", "install.sh"):
         path = payload / "scripts" / name
-        path.write_text(path.read_text().replace(
+        path.write_text(path.read_text(encoding="utf-8").replace(
             "AGENT_PULL_REQUESTS", "AGENT_SSH",
         ).replace("AGENT_SSH_FORCE", "AGENT_SSH_DRY_RUN").replace(
             "AGENT_SSH_INSTALL_DIR", "AGENT_SSH_PAYLOAD_ROOT",
@@ -276,7 +276,7 @@ def owning_codespaces(owning_ssh: Owning) -> Owning:
                  "scripts/install.ps1", "scripts/install.sh"):
         path = payload / name
         path.write_text(
-            path.read_text().replace("agent-ssh", "agent-codespaces").replace(
+            path.read_text(encoding="utf-8").replace("agent-ssh", "agent-codespaces").replace(
                 "agent_ssh", "agent_codespaces",
             ).replace("AGENT_SSH", "AGENT_CODESPACES"),
             encoding="utf-8",
@@ -290,17 +290,17 @@ def owning_bridge(owning_codespaces: Owning) -> Owning:
     payload = Path(shutil.copytree(payload, payload.with_name("agent-bridge")))
     for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
         path = payload / name
-        path.write_text(path.read_text().replace(
+        path.write_text(path.read_text(encoding="utf-8").replace(
             "agent-codespaces", "agent-bridge",
         ).replace("agent_codespaces", "agent_bridge").replace(
             "AGENT_CODESPACES", "AGENT_BRIDGE",
         ), encoding="utf-8")
     windows = payload / "scripts/install.ps1"
-    windows.write_text(windows.read_text().replace(
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
         "@('provision', 'stamp')", "@('provision', 'stamp', 'install')",
     ), encoding="utf-8")
     posix = payload / "scripts/install.sh"
-    posix.write_text(posix.read_text().replace(
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
         '"$1" == provision || "$1" == stamp',
         '"$1" == provision || "$1" == stamp || "$1" == install',
     ), encoding="utf-8")
@@ -327,7 +327,7 @@ def owning_dispatch(owning_payload: OwningPayload) -> OwningPayload:
     payload = Path(shutil.copytree(payload, installed))
     for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
         path = payload / name
-        content = path.read_text()
+        content = path.read_text(encoding="utf-8")
         if not name.startswith("scripts/"):
             content = content.replace("agent-vault", "agent-dispatch").replace(
                 "agent_vault", "agent_dispatch",
@@ -343,7 +343,7 @@ def owning_dispatch(owning_payload: OwningPayload) -> OwningPayload:
                 "CONFIG_DIR", "INSTALL_DIR", "ROUTING_DIR", "RUN_DIR", "COMMAND_MODULE",
                 "INSTALLATION_CONFIG")
     windows = payload / "scripts/install.ps1"
-    windows.write_text(windows.read_text().replace(
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
         "[switch]$NoService", "[switch]$Unsupported",
     ).replace("[bool]$NoService", "[bool]$Unsupported").replace(
         "[IO.Directory]::CreateDirectory",
@@ -363,7 +363,7 @@ def owning_dispatch(owning_payload: OwningPayload) -> OwningPayload:
         "exit 7\n",
     ), encoding="utf-8")
     posix = payload / "scripts/install.sh"
-    posix.write_text(posix.read_text().replace(
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
         "mkdir -p", "[[ " + " && ".join(
             '-z "${AGENT_DISPATCH_' + key + ':-}"' for key in controls
         ) + " ]]\n[[ \"$#\" == 3 ]]\n"
@@ -407,20 +407,20 @@ def owning_logger(owning_codespaces: Owning) -> Owning:
     payload = Path(shutil.copytree(payload, payload.with_name("agent-logger")))
     for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
         path = payload / name
-        path.write_text(path.read_text().replace(
+        path.write_text(path.read_text(encoding="utf-8").replace(
             "agent-codespaces", "agent-logger",
         ).replace("agent_codespaces", "agent_logger").replace(
             "AGENT_CODESPACES", "AGENT_LOGGER",
         ), encoding="utf-8")
     windows = payload / "scripts/install.ps1"
-    windows.write_text(windows.read_text().replace(
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
         "@('provision', 'stamp')", "@('provision', 'stamp', 'install')",
     ).replace(
         "$env:UPDATE_DRIVER_WITNESS -or $env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE",
         "$env:UPDATE_DRIVER_WITNESS -or -not $env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE",
     ), encoding="utf-8")
     posix = payload / "scripts/install.sh"
-    posix.write_text(posix.read_text().replace(
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
         '"$1" == provision || "$1" == stamp', '"$1" == provision || "$1" == stamp || "$1" == install',
     ).replace(
         '-z "${COPILOT_EXTENSIONS_COMMAND_LIFECYCLE:-}"',
