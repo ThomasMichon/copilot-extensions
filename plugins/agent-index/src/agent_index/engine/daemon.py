@@ -216,8 +216,9 @@ def _pid_owner_home(home: Path) -> Path:
     """The root whose ``engine.pid`` names the running engine.
 
     A legacy engine started before the Manager engine was selected keeps its
-    PID in the legacy root; while the Manager root records no live engine, a
-    live legacy PID still identifies the engine this service reuses.
+    PID in the legacy root. While the Manager root records no live engine, the
+    legacy root is adopted only when the configured endpoint reports that
+    same PID, so a reused PID or another port's engine is never adopted.
     """
     pid = _read_pid(home)
     if pid is not None and _pid_alive(pid):
@@ -226,7 +227,15 @@ def _pid_owner_home(home: Path) -> Path:
         return home
     legacy = _legacy_engine_home()
     legacy_pid = _read_pid(legacy)
-    return legacy if legacy_pid is not None and _pid_alive(legacy_pid) else home
+    if legacy_pid is not None and _pid_alive(legacy_pid) and _endpoint_serves_pid(legacy_pid):
+        return legacy
+    return home
+
+
+def _endpoint_serves_pid(pid: int) -> bool:
+    """True if the configured engine endpoint reports it is served by ``pid``."""
+    host, port = engine_endpoint()
+    return health(host, port).get("pid") == pid
 
 
 def _pid_alive(pid: int) -> bool:
@@ -405,10 +414,13 @@ def start(
 
 def stop(home: Path | None = None) -> str:
     """Stop the persistent engine daemon (best-effort)."""
-    home = _pid_owner_home(home or engine_home())
+    requested = home or engine_home()
+    home = _pid_owner_home(requested)
     pid = _read_pid(home)
     if pid is None or not _pid_alive(pid):
         _pid_file(home).unlink(missing_ok=True)
+        return "not running"
+    if home != requested and not _endpoint_serves_pid(pid):
         return "not running"
     if os.name == "nt":
         subprocess.run(  # noqa: S603

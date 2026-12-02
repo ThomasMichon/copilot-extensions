@@ -266,7 +266,9 @@ def test_stop_and_status_find_live_legacy_engine_after_manager_selection(
     daemon._write_pid(4242, legacy)
     live = {4242}
     monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid in live)
-    monkeypatch.setattr(daemon, "health", lambda host, port: {"status": "ok"})
+    monkeypatch.setattr(
+        daemon, "health", lambda host, port: {"status": "ok", "pid": 4242} if live else {}
+    )
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: live.clear())
     monkeypatch.setattr(os, "kill", lambda _pid, _sig: live.clear())
     assert daemon.engine_home() == root
@@ -276,6 +278,45 @@ def test_stop_and_status_find_live_legacy_engine_after_manager_selection(
     assert daemon.stop() == "stopped (pid 4242)"
     assert not live and not daemon._pid_file(legacy).exists()
     assert daemon.stop() == "not running"
+
+
+@pytest.mark.parametrize("served", [{"status": "ok", "pid": 9999}, {"status": "unreachable"}])
+def test_legacy_pid_not_serving_endpoint_is_never_adopted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, served: dict[str, object],
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    killed: list[object] = []
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(daemon, "health", lambda host, port: served)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: killed.append(a))
+    monkeypatch.setattr(os, "kill", lambda *a: killed.append(a))
+    assert daemon.status()["pid"] is None
+    assert daemon.stop() == "not running"
+    assert not killed and daemon._pid_file(legacy).exists()
+
+
+def test_stop_revalidates_legacy_endpoint_before_terminating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    answers = iter([{"pid": 4242}, {"pid": 9999}])
+    killed: list[object] = []
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(daemon, "health", lambda host, port: next(answers))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: killed.append(a))
+    monkeypatch.setattr(os, "kill", lambda *a: killed.append(a))
+    assert daemon.stop() == "not running"
+    assert not killed and daemon._pid_file(legacy).exists()
 
 
 def test_explicit_engine_home_overrides_manager_slot(
