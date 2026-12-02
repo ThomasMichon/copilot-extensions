@@ -509,16 +509,17 @@ def test_launch_injects_persisted_model_effort_context_flags(
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text(
         json.dumps(
-            {"model": "claude-sonnet-5", "effortLevel": "medium", "contextTier": "long_context"}
+            {"model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context"}
         ),
         encoding="utf-8",
     )
     monkeypatch.setattr(getattr(launch_prefs, "Path"), "home", classmethod(lambda cls: home))
     cmd = m._build_launch_cmd(_config(), _args([]), "/w/wt")
     assert "--model" in cmd
-    assert cmd[cmd.index("--model") + 1] == "claude-sonnet-5"
+    assert cmd[cmd.index("--model") + 1] == "auto"
     assert "--reasoning-effort" in cmd
     assert cmd[cmd.index("--reasoning-effort") + 1] == "medium"
+    assert cmd[cmd.index("--fusion-tier") + 1] == "high"
     assert "--context" in cmd
     assert cmd[cmd.index("--context") + 1] == "long_context"
 
@@ -552,7 +553,7 @@ def test_resume_does_not_inject_ambient_model_or_effort(
     home = tmp_path / "home"
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text(json.dumps({
-        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
     }), encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     args = _args(arguments)
@@ -561,6 +562,7 @@ def test_resume_does_not_inject_ambient_model_or_effort(
     native = json.loads(cmd[cmd.index("-NativeArgumentsJson") + 1])["args"] \
         if "-NativeArgumentsJson" in cmd else cmd
     assert "--model" not in native and "--reasoning-effort" not in native
+    assert "--fusion-tier" not in native
     assert native[-2:] == ["--context", "long_context"]
 
 
@@ -608,7 +610,7 @@ def test_launch_skips_preference_flags_for_acp_sessions(
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text(
         json.dumps(
-            {"model": "claude-sonnet-5", "effortLevel": "medium", "contextTier": "long_context"}
+            {"model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context"}
         ),
         encoding="utf-8",
     )
@@ -616,6 +618,7 @@ def test_launch_skips_preference_flags_for_acp_sessions(
     cmd = m._build_launch_cmd(_config(), _args(["--acp", "--stdio"]), "/w/wt")
     assert "--model" not in cmd
     assert "--reasoning-effort" not in cmd
+    assert "--fusion-tier" not in cmd
     assert "--context" not in cmd
 
 
@@ -1916,13 +1919,17 @@ def test_pinned_resume_directory_survives_normalized_powershell_launch(
 
 @pytest.mark.skipif(os.name != "nt", reason="native PowerShell launch consumer")
 @pytest.mark.parametrize("recovery", [False, True])
-@pytest.mark.parametrize("override", [
-    [],
-    ["--model=fusion", "--auto-tier=intelligence"],
-    ["--model=claude-sonnet-5", "--reasoning-effort=high"],
+@pytest.mark.parametrize("resuming", [False, True])
+@pytest.mark.parametrize("override,fresh_defaults", [
+    ([], ["--model", "auto", "--reasoning-effort", "medium", "--fusion-tier", "high"]),
+    (["--fusion-tier=max"], ["--model", "auto", "--reasoning-effort", "medium"]),
+    (["--model=fusion", "--auto-tier=intelligence"],
+     ["--reasoning-effort", "medium", "--fusion-tier", "high"]),
+    (["--model=claude-sonnet-5", "--reasoning-effort=high"], ["--fusion-tier", "high"]),
 ])
-def test_resume_preferences_reach_the_native_consumer_without_ambient_overrides(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: bool, override: list[str],
+def test_preferences_reach_the_native_consumer_without_ambient_resume_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: bool, resuming: bool,
+    override: list[str], fresh_defaults: list[str],
 ) -> None:
     from agent_procutil import no_window_kwargs
     from agent_worktrees import installer
@@ -1940,7 +1947,7 @@ def test_resume_preferences_reach_the_native_consumer_without_ambient_overrides(
     home = tmp_path / "home"
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text(json.dumps({
-        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+        "model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
     }), encoding="utf-8")
     consumer = tmp_path / "consumer.ps1"
     consumer.write_text(
@@ -1957,9 +1964,11 @@ def test_resume_preferences_reach_the_native_consumer_without_ambient_overrides(
     )
     args = _args(override)
     args.recovery = recovery
-    command = with_resume(m._build_launch_cmd(
-        config, args, str(tmp_path), resume_session="retained-conversation",
-    ), "retained-conversation")
+    command = m._build_launch_cmd(
+        config, args, str(tmp_path), resume_session="retained-conversation" if resuming else None,
+    )
+    if resuming:
+        command = with_resume(command, "retained-conversation")
     command[0] = shell
     env = {
         **os.environ, "HOME": str(home), "USERPROFILE": str(home),
@@ -1975,7 +1984,8 @@ def test_resume_preferences_reach_the_native_consumer_without_ambient_overrides(
     received = json.loads(completed.stdout.splitlines()[-1])
     assert received["argv"] == [
         "-C", str(tmp_path), *override, "--allow-all", "--experimental",
-        "--context", "long_context", "--resume=retained-conversation",
+        *([] if resuming else fresh_defaults), "--context", "long_context",
+        *(["--resume=retained-conversation"] if resuming else []),
     ]
     assert Path(received["cwd"]) == tmp_path
 
