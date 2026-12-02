@@ -9,7 +9,8 @@ from pathlib import Path
 import sys
 import time
 
-from _admission_protocol import AlreadyRunningError, acquire
+from _admission_protocol import acquire
+from single_instance_lease import AlreadyRunningError
 from plugin_test_cache import ordinary_cache_root
 from plugin_test_containment import Limits, TestSandbox, isolated_environment, run_contained
 from plugin_test_resources import record_owner, runs_root, venv_root
