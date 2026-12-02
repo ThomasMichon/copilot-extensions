@@ -21,6 +21,8 @@ def _latest(
         if not isinstance(row, dict):
             return None
         user, state = row.get("user"), row.get("state")
+        if not isinstance(state, str):
+            return None
         if state in _IGNORED | _COMMENTS or row.get("dismissed") is True or (
             isinstance(user, str) and user.casefold() == author.casefold()
         ):

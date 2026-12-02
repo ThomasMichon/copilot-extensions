@@ -236,6 +236,7 @@ def _cached(**facts: Any) -> dict[str, Any]:
     (_cached(reviews=[{"id": 9, "commit_id": HEAD}]), "review-evidence-unavailable"),
     (_cached(reviews=[verdict(user=None)]), "review-evidence-unavailable"),
     (_cached(reviews=["malformed"]), "review-evidence-unavailable"),
+    (_cached(reviews=[verdict(state=["APPROVED"])]), "review-evidence-unavailable"),
     (_cached(reviews=[verdict()]), "review-order-unknown"),
 ])
 def test_author_degrades_malformed_cache_rows_to_unknown(pull: dict[str, Any], reason: str) -> None:
