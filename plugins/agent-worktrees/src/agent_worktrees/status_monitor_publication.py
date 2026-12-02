@@ -24,7 +24,7 @@ class _HookFacts(Protocol):
 
 class _HookFactSource(Protocol):
     @property
-    def hook_facts(self) -> _HookFacts: ...
+    def hook_facts(self) -> _HookFacts | None: ...
 
 
 _Classifier = TypeVar("_Classifier")
@@ -59,12 +59,15 @@ def lock_extra(
     if tracking_write_server is not None and published:
         extra.update(tracking_fields(tracking_write_server), **writer_capabilities())
     if published:
+        hook_facts = worktrees_runtime.hook_facts
+        if hook_facts is None:
+            raise ValueError("published monitor requires its hook-facts publisher")
         if configuration_ready:
             from .configuration_resident import discovery_fields
 
             extra.update(discovery_fields(control_port))
         extra.update(
-            hook_facts_version=2, hook_facts_generation=worktrees_runtime.hook_facts.generation,
+            hook_facts_version=2, hook_facts_generation=hook_facts.generation,
         )
         extra.update(worktree_status_runtime.lock_extra())
         extra.update(managed_mux_runtime.lock_extra())

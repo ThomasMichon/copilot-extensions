@@ -3842,6 +3842,43 @@ evaluation uses this caller value, never the resident's token; missing or invali
 values retain non-elevated restrictions. Standalone guard calls keep their existing
 process-token behavior.
 
+Roster collection and serialization use a context-local project selection and
+do not hold the resident's shared policy-admission lock. The authoritative
+projection acquires that lock only for its atomic database commit and in-memory
+publication, after JSON serialization and index/observation preparation.
+Commit takes policy state before activation, matching control transitions;
+activation remains held through post-commit bookkeeping after policy state is
+released. Preparation holds neither lock nor the projection writer lock, and
+commit rejects a changed prior publication or publisher. Under the lock it rechecks lifecycle
+priority, governance, elected ownership, resident generation and the observation
+epoch. Hook mutations, native tracking writes, change notifications and
+reactivation invalidate in-flight observations; an active native write also
+prevents publication. Explicitly read-only hook, batch and shell traffic leaves
+the epoch unchanged; unknown-scope mutations and lifecycle events still invalidate.
+A rejected observation retains the prior complete roster
+without renewing its freshness. Optional advisory hook files retain their
+separate publisher ownership and never authorize a policy decision.
+An explicit point refresh incorporates its own reconciled record into the
+observation. Its same-thread, same-record notification is delivered directly to
+the bound resident. A temporary save subscriber qualifies the exact YAML record,
+so another record sharing the checkout path cannot inherit its exemption.
+The exemption is provisional until the returned record
+is rechecked under its record lock after save subscribers finish. Verification
+includes every dataclass field, including opaque persisted metadata
+excluded from ordinary record equality; only transient reporting context is ignored.
+Failed reconciliation or a later subscriber write invalidates the observation. Other
+records, other threads and changes after verification still invalidate it.
+Point-refresh receipt reads and encoding also run outside the runtime and
+request locks. A short final request-identity check refuses to attach a prepared
+receipt after that request was cleared, replaced or rejected.
+
+Unavailable native policy replies can carry a bounded refusal reason, including
+`state-lock-busy`, `deadline-expired`, `lifecycle-priority`, `lifecycle-runway`
+or `governance-deferred`. The PowerShell pre-tool warning includes recognized
+reasons without converting an unavailable reply into permission. Older replies
+without a reason retain the generic warning; older clients can ignore the
+optional reason and still refuse the same unavailable result.
+
 Native frames do not establish the caller's GitHub account/host authority or a
 caller-owned external-observation scope. The original supersede guard still
 classifies close attempts and honors the forwarded switches, but its identity

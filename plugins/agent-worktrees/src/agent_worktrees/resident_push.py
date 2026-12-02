@@ -18,15 +18,16 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from typing import Any, cast
 
 _wake_event: threading.Event | None = None
-_segment_cache = None
+_segment_cache: Any = None
 _changed: Callable[[str | None], None] | None = None
 
 
 def bind(
-    wake_event: threading.Event, segment_cache,
+    wake_event: threading.Event, segment_cache: Any,
     changed: Callable[[str | None], None] | None = None,
 ) -> None:
     """Register this process's resident monitor state (called once, at
@@ -46,6 +47,14 @@ def reset() -> None:
     _wake_event = None
     _segment_cache = None
     _changed = None
+
+
+def notify_local(path: str | None) -> bool:
+    """Deliver to this process's bound owner without a loopback round trip."""
+    if _changed is None:
+        return False
+    notify(path)
+    return True
 
 
 def notify(path: str | None) -> None:
@@ -71,7 +80,7 @@ def notify(path: str | None) -> None:
         pass
 
 
-def notify_ended(registry: dict[str, str], sessions, live) -> None:
+def notify_ended(registry: dict[str, str], sessions: Iterable[str], live: Iterable[str]) -> None:
     """:func:`notify` each registered worktree whose mux session left ``live``.
 
     The sweep calls this before pruning ``sessions`` from ``registry``, so a
@@ -84,7 +93,9 @@ def notify_ended(registry: dict[str, str], sessions, live) -> None:
             notify(path)
 
 
-def changed_path_project(path: str, *, session_projects, segment_cache) -> str | None:
+def changed_path_project(
+    path: str, *, session_projects: dict[str, str], segment_cache: Any,
+) -> str | None:
     """Map a notified worktree path to its project without changing the active one.
 
     Uses only in-memory caches and the projects registry (no Git), so a state
@@ -102,7 +113,7 @@ def changed_path_project(path: str, *, session_projects, segment_cache) -> str |
     lookup = getattr(segment_cache, "project_for_observation_path", None)
     project = lookup(path) if lookup is not None else None
     if project:
-        return project
+        return cast(str, project)
     candidate = Path(path)
     anchors = [candidate]
     suffix = ".worktrees"
@@ -111,11 +122,13 @@ def changed_path_project(path: str, *, session_projects, segment_cache) -> str |
     for anchor in anchors:
         project = status_updater_cli._reverse_lookup_project(anchor)
         if project:
-            return project
+            return cast(str, project)
     return None
 
 
-def project_resolver(session_projects, segment_cache) -> Callable[[str], str | None]:
+def project_resolver(
+    session_projects: dict[str, str], segment_cache: Any,
+) -> Callable[[str], str | None]:
     """Resolver for ``WorktreesRuntime.take_changed_projects`` in the sweep loop.
 
     State-change events republish their project on the next sweep without
