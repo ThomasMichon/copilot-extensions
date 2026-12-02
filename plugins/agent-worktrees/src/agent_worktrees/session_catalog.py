@@ -463,8 +463,29 @@ class ResidentSessionReconciler:
             return
         from . import git_ops
         try:
+            # Only the default branch feeds upstream containment; never fetch
+            # every remote branch (or tags) on this periodic sweep.
+            head = git_ops.git(
+                "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD",
+                cwd=record.worktree_path, check=False, capture=True,
+            )
+            default_branch = (
+                str(getattr(head, "stdout", "") or "").strip().removeprefix("origin/")
+                if head.returncode == 0 else ""
+            )
+            if not default_branch:
+                default_branch = next((
+                    candidate for candidate in ("main", "master")
+                    if git_ops.git(
+                        "show-ref", "-q", "--verify", f"refs/remotes/origin/{candidate}",
+                        cwd=record.worktree_path, check=False, capture=True,
+                    ).returncode == 0
+                ), "")
+            if not default_branch:
+                return
             result = git_ops.git(
-                "fetch", "origin", "--quiet",
+                "fetch", "--quiet", "--no-tags", "origin",
+                f"+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}",
                 cwd=record.worktree_path, check=False, capture=True,
                 timeout=_REPO_FRESHNESS_FETCH_TIMEOUT_S,
             )

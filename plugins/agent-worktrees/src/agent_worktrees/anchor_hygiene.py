@@ -89,8 +89,12 @@ def _behind_upstream(anchor_str: str, *, fetch: bool) -> tuple[str, str, int]:
     upstream = up_r.stdout.strip()
 
     if fetch and "/" in upstream:
-        remote = upstream.split("/", 1)[0]
-        git_ops.git("fetch", "--quiet", remote, branch, cwd=anchor_str, check=False)
+        remote, upstream_branch = upstream.split("/", 1)
+        git_ops.git(
+            "fetch", "--quiet", "--no-tags", remote,
+            f"+refs/heads/{upstream_branch}:refs/remotes/{upstream}",
+            cwd=anchor_str, check=False,
+        )
 
     count_r = git_ops.git(
         "rev-list", "--count", f"HEAD..{upstream}", cwd=anchor_str, check=False,

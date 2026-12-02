@@ -59,7 +59,7 @@ use plain git.
 | `status`, `log`, `diff`, `show`, `branch -v` | **plain git** | read-only inspection; no shared state |
 | `add`, `commit`, `restore`, local `switch`, `rebase -i` **on your own worktree branch** | **plain git** | local history; disposable until it lands |
 | `stash` | **avoid -- see below** | the stash stack is **shared across every worktree of the same clone**, not scoped to yours |
-| `fetch` | **plain git** | read-only; updates remote-tracking refs only |
+| `fetch` | **plain git, named branches only** | read-only; see [Fetch narrowly](#fetch-narrowly) |
 | Advance the worktree onto the merged default ("pull forward") | helper: `<agent-worktrees catalog argv[0]> git sync` | wraps fetch + rebase; drops squash-merged commits without losing local work |
 | Create / update / push a **shared** feature branch | helper: `<agent-worktrees catalog argv[0]> git feature-branch ...` | wraps create + ff + push; a real remote branch many agents build on |
 | Merge a delegate's slice into the shared feature branch | helper: `<agent-worktrees catalog argv[0]> git merge-to-feature ...` | wraps rebase + ff + push; must be **ff-only** (no two-parent nodes) |
@@ -94,7 +94,7 @@ updated default branch, it flags `pull_forward_recommended: true` with a
 The flow is plain git you could run by hand:
 
 ```
-git fetch origin && git rebase origin/<default>     # the manual flow
+git fetch --no-tags origin <default> && git rebase origin/<default>     # the manual flow
 ```
 
 The turn-key helper does exactly that, plus the guards:
@@ -123,6 +123,19 @@ refuses rather than inferring a merge.
 This is the **review-gate continuation** for efforts: submit the effort PR ->
 it's reviewed + merged -> confirm via `pr-status` -> `git sync` -> build Phase
 work on top.
+
+## Fetch narrowly
+
+Name the branches you need and skip tags, e.g.
+`git fetch --no-tags origin <default> <your-branch>`. Never run a bare
+`git fetch`, `git fetch origin`, `git fetch --all`, `git remote update` or
+`--unshallow`: in a large repository they negotiate every remote branch and tag,
+and each worktree pays that again. Any branch you genuinely need (a reviewed PR
+branch, a release branch) is fine to fetch by name; narrow means named, not a
+fixed list. If the repo's `remote.origin.fetch` doesn't map that branch, fetch
+`+refs/heads/<b>:refs/remotes/origin/<b>` so `origin/<b>` updates. On clones
+shared by many worktrees, set `remote.origin.fetch` to the branches you work on
+and `remote.origin.tagOpt` to `--no-tags`.
 
 ## Safe rebase in a high-velocity repo: backup branch, then cherry-pick
 

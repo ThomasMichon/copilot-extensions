@@ -432,7 +432,10 @@ def _classify_git_state(
     # never masquerade as confirmed refreshed evidence for cleanup.
     fetch_failed = False
     if fetch:
-        fetch_r = _g("fetch", remote, default_branch, "--quiet")
+        fetch_r = _g(
+            "fetch", "--quiet", "--no-tags", remote,
+            f"+refs/heads/{default_branch}:refs/remotes/{remote}/{default_branch}",
+        )
         fetch_failed = fetch_r.returncode != 0
 
     # Dirty check
