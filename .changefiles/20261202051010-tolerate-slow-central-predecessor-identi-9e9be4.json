@@ -1,0 +1,9 @@
+{
+  "comment": "Tolerate slow central predecessor identity queries during cutover retirement and report fixed failure details",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

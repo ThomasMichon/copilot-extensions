@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import Iterator
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -138,6 +140,58 @@ def test_changed_authority_never_terminates_predecessor(
     outcome = retire_predecessor(root, old, new, make_client=client)
     assert outcome["exit_confirmed"] is False
     assert not any(isinstance(c, tuple) and c[0] == "terminate-central" for c in calls)
+    assert outcome["detail"] == {
+        "route": "central retirement ownership changed",
+        "birth": "central retirement ownership changed",
+        "role": "central predecessor identity is unavailable",
+        "unhealthy": "central successor is not ready",
+    }[change]
+
+
+def test_command_identity_tolerates_slow_queries_outside_routing_lock(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import central_retirement, service_process_cli
+
+    root, old, new, client, calls = generations
+    real_lock = routing.routing_lock
+
+    @contextlib.contextmanager
+    def lock(*args: Any, **kwargs: Any) -> Iterator[None]:
+        with real_lock(*args, **kwargs):
+            calls.append("lock")
+            yield
+            calls.append("unlock")
+
+    def identity(pid: int, timeout: float = 15.0) -> bool:
+        assert pid == old.pid
+        calls.append(("command", timeout))
+        return True
+
+    monkeypatch.setattr(routing, "routing_lock", lock)
+    monkeypatch.setattr(service_process_cli, "_pid_is_agent_bridge", identity)
+    outcome = central_retirement.retire_predecessor(root, old, new, make_client=client)
+    assert outcome == {"exit_confirmed": True, "forced": True}
+    commands = [c for c in calls if isinstance(c, tuple) and c[0] == "command"]
+    assert commands and all(c[1] >= 10.0 for c in commands)
+    locked = calls[calls.index("lock"):calls.index("unlock")]
+    assert not any(isinstance(c, tuple) and c[0] == "command" for c in locked)
+    assert ("terminate-central", 5.0) in locked
+
+
+def test_unexpected_failure_reason_omits_exception_text(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.central_retirement import retire_predecessor
+
+    root, old, new, client, _calls = generations
+
+    def broken(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(routing, "read_table", broken)
+    outcome = retire_predecessor(root, old, new, make_client=client)
+    assert outcome == {"exit_confirmed": False, "reason": "RuntimeError"}
 
 
 def test_reselection_during_native_exit_observation_preserves_predecessor(
