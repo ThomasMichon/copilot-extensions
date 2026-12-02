@@ -428,24 +428,28 @@ def source_data_owner(fixed: Path) -> int | None:
 
     if serve._HAS_AF_UNIX:
         darwin = sys.platform == "darwin"
-        if not darwin and not hasattr(_socket, "SO_PEERCRED"):
+        # Platform-only socket constants: absent ones refuse, never AttributeError.
+        unix_family: int | None = getattr(_socket, "AF_UNIX", None)
+        peer_credentials: int | None = (
+            None if darwin else getattr(_socket, "SO_PEERCRED", None)
+        )
+        if unix_family is None or (not darwin and peer_credentials is None):
             raise ControlError("Native Unix data-listener identity is unavailable")
-        with _socket.socket(cast(int, getattr(_socket, "AF_UNIX")), _socket.SOCK_STREAM) as peer:
+        with _socket.socket(unix_family, _socket.SOCK_STREAM) as peer:
             peer.settimeout(0.25)
             try:
                 peer.connect(str(fixed))
             except (FileNotFoundError, ConnectionRefusedError):
                 return None
             try:
-                if darwin:
+                if peer_credentials is None:
                     # Darwin sys/un.h: SOL_LOCAL=0, LOCAL_PEERPID=2. Unlike
                     # getpeereid(), this returns the connected peer's native PID.
                     identity = peer.getsockopt(0, 2, struct.calcsize("i"))
                     pid: int = struct.unpack("i", identity)[0]
                 else:
                     identity = peer.getsockopt(
-                        _socket.SOL_SOCKET, cast(int, getattr(_socket, "SO_PEERCRED")),
-                        struct.calcsize("3i"),
+                        _socket.SOL_SOCKET, peer_credentials, struct.calcsize("3i"),
                     )
                     pid = struct.unpack("3i", identity)[0]
             except (OSError, struct.error) as error:
