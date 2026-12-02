@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from typing import Any
 
 from agent_procutil import no_window_kwargs
 
@@ -67,7 +68,7 @@ class BridgeReceiving:
         self.policy_context = context
         receiving_marketplace(self.policy_context)
 
-    def run(self, argv, **kwargs):
+    def run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         """Shared venue helpers keep their semantics, but not a second peer choice."""
         arguments = [*self.prefix, *argv[1:]]
         environment = {**(kwargs.pop("env", None) or self.environment)}
@@ -93,7 +94,7 @@ class BridgeReceiving:
             raise ContextRefused("Selected Bridge installation context refused")
         return result
 
-    def request(self, arguments: list[str], payload: dict | None = None) -> dict:
+    def request(self, arguments: list[str], payload: dict[str, Any] | None = None) -> dict[str, Any]:
         result = self.run(
             ["agent-bridge", *arguments],
             input=json.dumps(payload) if payload is not None else None,
@@ -111,7 +112,7 @@ class BridgeReceiving:
             raise RuntimeError("Selected Bridge returned no receiving object")
         return value
 
-    def launch(self, request: dict) -> tuple[str, bytes]:
+    def launch(self, request: dict[str, Any]) -> tuple[str, bytes]:
         if request.get("ensure_mux") and self.capabilities["mux"].get("ensure_mux") != 1:
             raise RuntimeError("Selected Bridge cannot prepare the native mux prerequisite")
         if request.get("driven_by") and self.capabilities["mux"].get("driven_by") != 1:
