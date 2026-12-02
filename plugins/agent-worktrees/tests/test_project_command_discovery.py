@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import sys
+import threading
 import tracemalloc
 from pathlib import Path
 
@@ -166,3 +167,22 @@ def test_oversized_receipt_is_not_loaded_by_discovery(lb: Path) -> None:
     assert "demo" in found
     assert peak < 4 * 1024 * 1024
     assert inst._read_receipt("demo") is not None
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+def test_fifo_receipt_does_not_block_discovery(lb: Path) -> None:
+    inst._deploy_project_binstub("demo")
+    receipt_path = inst._receipt_path("demo")
+    receipt_path.unlink()
+    if sys.platform != "win32":
+        os.mkfifo(receipt_path)
+    result: dict[str, dict[str, list[Path]]] = {}
+    worker = threading.Thread(
+        target=lambda: result.update(found=discovery.discover()), daemon=True
+    )
+
+    worker.start()
+    worker.join(timeout=10)
+
+    assert not worker.is_alive()
+    assert "demo" in result["found"]

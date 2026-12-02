@@ -47,6 +47,28 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_BINARY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+
+
+def read_regular_bounded(path: Path, limit: int) -> bytes | None:
+    """Return up to ``limit`` bytes of a regular, unlinked file, else None.
+
+    The open never follows a final symlink or blocks on a FIFO, and the read is
+    capped, so a non-regular or oversized file is rejected without loading it.
+    ``OSError`` (including a missing file) propagates to the caller.
+    """
+    with os.fdopen(os.open(path, _READ_FLAGS), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        data = stream.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
 def read_candidate(path: Path) -> bytes | None:
     """Return the bytes of a file that could be a generated command, else None.
 
@@ -58,13 +80,7 @@ def read_candidate(path: Path) -> bytes | None:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STUB_BYTES:
             return None
-        flags = (
-            os.O_RDONLY
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-        )
-        with os.fdopen(os.open(path, flags), "rb") as stream:
+        with os.fdopen(os.open(path, _READ_FLAGS), "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 return None
             head = stream.read(4)

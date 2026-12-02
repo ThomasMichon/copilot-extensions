@@ -630,11 +630,13 @@ def _read_receipt(project: str, *, max_bytes: int | None = None) -> dict[str, An
         if max_bytes is None:
             text = path.read_text(encoding="utf-8")
         else:
-            with path.open("rb") as stream:
-                raw = stream.read(max_bytes + 1)
-            if len(raw) > max_bytes:
+            from .project_command_discovery import read_regular_bounded
+
+            raw = read_regular_bounded(path, max_bytes)
+            if raw is None:
                 raise BinstubOwnershipError(
-                    f"project command receipt exceeds {max_bytes} bytes for {project}: {path}"
+                    f"project command receipt is not a regular file of at most {max_bytes} bytes "
+                    f"for {project}: {path}"
                 )
             text = raw.decode("utf-8")
         data = json.loads(text)
