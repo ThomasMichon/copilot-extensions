@@ -67,6 +67,38 @@ def test_waiting_and_unavailable_authors_are_not_dispatch_recommendations(tmp_pa
     assert all(group["next_action"] is None for group in result["actors"])
 
 
+@pytest.mark.parametrize(("changes", "status", "reason"), [
+    ({}, "waiting", "draft"),
+    ({"mergeable": False}, "waiting", "draft"),
+    ({"pr_state": "closed"}, "none", "no-review-action"),
+    ({"merged": True}, "none", "no-review-action"),
+    ({"author": "REVIEWER"}, "none", "no-review-action"),
+    ({"author": ""}, "unavailable", "author-unavailable"),
+])
+def test_reviewer_draft_waiting_preserves_terminal_self_and_unavailable_outcomes(
+    tmp_path: Path, changes: dict[str, Any], status: str, reason: str,
+) -> None:
+    selected = setup(tmp_path)
+    observe(selected, draft=True, **changes)
+    result = request(selected, "worklists", role="reviewer", reviewer="reviewer")
+    row, = _items(result)
+    assert (row["status"], row["reason"]) == (status, reason)
+    assert result["counts"][status] == 1
+    assert result["next_action"] is None and result["actors"][0]["next_action"] is None
+
+
+def test_stale_draft_is_unavailable_even_with_fresh_complete_inventory(tmp_path: Path) -> None:
+    selected = setup(tmp_path)
+    observe(selected, number=7, members=(7, 8), draft=True)
+    selected[0][0] = 2800
+    observe(selected, number=8, members=(7, 8))
+    result = request(selected, "worklists", role="reviewer", reviewer="reviewer")
+    assert result["coverage"] == "complete"
+    stale = next(row for row in _items(result) if row["pr"] == 7)
+    assert (stale["status"], stale["reason"]) == ("unavailable", "evidence-incomplete-or-stale")
+    assert result["counts"] == {"actionable": 1, "waiting": 0, "unavailable": 1, "none": 0}
+
+
 def test_unknown_inventory_differs_from_complete_empty_inventory(tmp_path: Path) -> None:
     selected = setup(tmp_path)
     unknown = request(selected, "worklists", role="author")

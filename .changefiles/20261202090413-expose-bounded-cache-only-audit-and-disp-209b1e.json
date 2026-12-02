@@ -1,0 +1,9 @@
+{
+  "comment": "Expose bounded cache-only audit and dispatcher worklist reads through the local PR service and CLI.",
+  "changes": [
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}

@@ -90,11 +90,20 @@ def _reviewers(
         number = pull["number"]
         if number in selected:
             continue
-        status = "unavailable" if number in unavailable else "waiting" if number in author_work else "none"
+        facts = pull["facts"] or {}
+        author = facts.get("author")
+        draft = facts.get("draft") is True and facts.get("pr_state") == "open" and (
+            facts.get("merged") is False and isinstance(author, str)
+            and author.casefold() != reviewer.casefold()
+        )
+        waiting = number in author_work or draft
+        status = "unavailable" if number in unavailable else "waiting" if waiting else "none"
         pending.append(_row(pull, {
             "actor": reviewer, "actor_role": "reviewer", "status": status,
             "action": "unknown" if status == "unavailable" else "await_author" if status == "waiting" else "none",
-            "reason": unavailable.get(number, "author-action-required" if number in author_work else "no-review-action"),
+            "reason": unavailable.get(number, "author-action-required" if number in author_work else (
+                "draft" if draft else "no-review-action"
+            )),
         }))
     return pending
 
