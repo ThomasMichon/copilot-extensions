@@ -7,6 +7,9 @@ $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $script:preToolBoundary = 'entry'
 
 function Write-PreToolUnavailable([string]$Boundary) {
+    if ($script:nativePolicyRefusalReason) {
+        $Boundary += ' (' + $script:nativePolicyRefusalReason + ')'
+    }
     [Console]::Out.Write((@{ additionalContext = (
         '[agent-worktrees pre-tool] Boundary: ' + $Boundary + '. Effect: this component could not evaluate policy; missing evidence is not authorization. This hook did not execute the tool; independent policy decisions remain in force. Next: inspect the selected installation pre-tool files and existing repairing-worktrees guidance; use its catalog command read-only doctor only if available. Retry: do not repeat the tool solely for this warning; inspect its result first, and retry evaluation only after this boundary changes.'
     ) } | ConvertTo-Json -Compress))

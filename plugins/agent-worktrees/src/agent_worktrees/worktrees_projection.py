@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -319,6 +319,7 @@ class WorktreesProjection:
     def publish(
         self, project: str, rows: Iterable[dict[str, Any]], *, observed_at: float,
         authority_check: Callable[[], bool] | None = None,
+        publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         project = _identity(project, name="project")
         if (
@@ -398,52 +399,68 @@ class WorktreesProjection:
                 self.generation, revision, observed_at, len(encoded), encoded, index, index_key,
                 facts, versions, semantic_rows, self.wire_platform,
             )
+            observation_rows = [
+                (project, wid, json.dumps({
+                    "semantic_revision": versions[wid], **facts[wid],
+                }, separators=(",", ":")))
+                for wid in encoded
+            ]
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
-                conn.execute("BEGIN IMMEDIATE")
-                if authority_check is not None and not authority_check():
-                    raise ProjectionUnavailable("projection publication is no longer elected")
-                self._claim(conn, None)
-                removed = (
-                    set(previous.rows) - encoded.keys() if previous is not None
-                    else {wid for (wid,) in conn.execute(
-                        "SELECT worktree_id FROM worktrees_projection_row WHERE project=?", (project,)
-                    )} - encoded.keys()
-                )
-                for table in ("row", "observation"):
-                    conn.executemany(
-                        f"DELETE FROM worktrees_projection_{table} WHERE project=? AND worktree_id=?",
-                        ((project, wid) for wid in removed),
+            with publication_guard() if publication_guard is not None else nullcontext():
+                with closing(sqlite3.connect(self.db_path, timeout=1.0)) as conn, conn:
+                    self._commit(
+                        conn, project, previous, encoded, changed, observation_rows,
+                        index, reuse_index, revision, observed_at, authority_check,
                     )
-                conn.executemany(
-                    "INSERT INTO worktrees_projection_row VALUES (?, ?, ?) "
-                    "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
-                    ((project, wid, payload) for wid, payload in changed.items()),
-                )
-                conn.executemany(
-                    "INSERT INTO worktrees_projection_observation VALUES (?, ?, ?) "
-                    "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
-                    ((project, wid, json.dumps({
-                        "semantic_revision": versions[wid], **facts[wid],
-                    }, separators=(",", ":"))) for wid in encoded),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO worktrees_projection_observation_head VALUES (?, ?, ?)",
-                    (project, self.generation, revision),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO worktrees_projection_head VALUES (?, ?, ?, ?, ?, ?)",
-                    (project, NAMING_FREE_STORAGE_VERSION if self.wire_platform is not None
-                     else SCHEMA_VERSION, self.generation, revision,
-                     observed_at, len(encoded)),
-                )
-                if not reuse_index:
-                    index.persist(conn, project)
-            self._activated = True
-            with self._publication_lock:
-                self._projects[project] = publication
+                self._activated = True
+                with self._publication_lock:
+                    self._projects[project] = publication
+
+    def _commit(
+        self, conn: sqlite3.Connection, project: str, previous: _Publication | None,
+        encoded: dict[str, str], changed: dict[str, str],
+        observation_rows: list[tuple[str, str, str]], index: SelectionIndex, reuse_index: bool,
+        revision: int, observed_at: float, authority_check: Callable[[], bool] | None,
+    ) -> None:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA + INDEX_SCHEMA + observations.SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
+        if authority_check is not None and not authority_check():
+            raise ProjectionUnavailable("projection publication is no longer elected")
+        self._claim(conn, None)
+        removed = (
+            set(previous.rows) - encoded.keys() if previous is not None
+            else {wid for (wid,) in conn.execute(
+                "SELECT worktree_id FROM worktrees_projection_row WHERE project=?", (project,)
+            )} - encoded.keys()
+        )
+        for table in ("row", "observation"):
+            conn.executemany(
+                f"DELETE FROM worktrees_projection_{table} WHERE project=? AND worktree_id=?",
+                ((project, wid) for wid in removed),
+            )
+        conn.executemany(
+            "INSERT INTO worktrees_projection_row VALUES (?, ?, ?) "
+            "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
+            ((project, wid, payload) for wid, payload in changed.items()),
+        )
+        conn.executemany(
+            "INSERT INTO worktrees_projection_observation VALUES (?, ?, ?) "
+            "ON CONFLICT(project, worktree_id) DO UPDATE SET payload=excluded.payload",
+            observation_rows,
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO worktrees_projection_observation_head VALUES (?, ?, ?)",
+            (project, self.generation, revision),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO worktrees_projection_head VALUES (?, ?, ?, ?, ?, ?)",
+            (project, NAMING_FREE_STORAGE_VERSION if self.wire_platform is not None
+             else SCHEMA_VERSION, self.generation, revision,
+             observed_at, len(encoded)),
+        )
+        if not reuse_index:
+            index.persist(conn, project)
 
     def read(
         self, project: str, *, worktree_id: str | None = None, codename: str | None = None,

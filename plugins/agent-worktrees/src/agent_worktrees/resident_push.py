@@ -48,6 +48,14 @@ def reset() -> None:
     _changed = None
 
 
+def notify_local(path: str | None) -> bool:
+    """Deliver to this process's bound owner without a loopback round trip."""
+    if _changed is None:
+        return False
+    notify(path)
+    return True
+
+
 def notify(path: str | None) -> None:
     """Invalidate ``path``'s cached segment and wake the sweep loop early.
 

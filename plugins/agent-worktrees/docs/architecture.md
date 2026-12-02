@@ -3842,6 +3842,28 @@ evaluation uses this caller value, never the resident's token; missing or invali
 values retain non-elevated restrictions. Standalone guard calls keep their existing
 process-token behavior.
 
+Roster collection and serialization use a context-local project selection and
+do not hold the resident's shared policy-admission lock. The authoritative
+projection acquires that lock only for its atomic database commit and in-memory
+publication, after JSON serialization. Under the lock it rechecks lifecycle
+priority, governance, elected ownership, resident generation and the observation
+epoch. Hook mutations, native tracking writes, change notifications and
+reactivation invalidate in-flight observations; an active native write also
+prevents publication. A rejected observation retains the prior complete roster
+without renewing its freshness. Optional advisory hook files retain their
+separate publisher ownership and never authorize a policy decision.
+An explicit point refresh incorporates its own reconciled record into the
+observation. Its same-thread, same-record notification is delivered directly to
+the bound resident and does not invalidate that observation; other records,
+other threads and later changes still invalidate it.
+
+Unavailable native policy replies can carry a bounded refusal reason, including
+`state-lock-busy`, `deadline-expired`, `lifecycle-priority`, `lifecycle-runway`
+or `governance-deferred`. The PowerShell pre-tool warning includes recognized
+reasons without converting an unavailable reply into permission. Older replies
+without a reason retain the generic warning; older clients can ignore the
+optional reason and still refuse the same unavailable result.
+
 Native frames do not establish the caller's GitHub account/host authority or a
 caller-owned external-observation scope. The original supersede guard still
 classifies close attempts and honors the forwarded switches, but its identity

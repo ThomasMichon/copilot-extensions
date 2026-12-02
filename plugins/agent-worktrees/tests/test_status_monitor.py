@@ -1857,7 +1857,7 @@ def test_sweep_mux_failure_labels_all_published_and_initial_demanded_rosters(tmp
         ) == -1
         for project in ("one", "two"):
             result = owner.handle({**request, "project": project})
-            assert result["worktrees"] == [{"id": project}]
+            assert result["worktrees"] == [{"platform": m.cfg.detect_platform(), "id": project}]
             assert result["availability"] == {
                 "status": "stale", "reason": "mux-session enumeration unavailable",
             }
@@ -5629,6 +5629,161 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, mo
         "set the real wake_event the sweep loop waits on, not just satisfy "
         "the _kind_wakes_sweep predicate in isolation"
     )
+
+
+@pytest.mark.parametrize("phase", ["collection", "serialization"])
+def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatch, phase):
+    import socket
+
+    from agent_worktrees import allocation_link_runtime, hook_ipc, worktrees_producer
+    from agent_worktrees import status_monitor_cutover as smc
+    from agent_worktrees.worktrees_runtime import WorktreesRuntime
+
+    class Client:
+        def _load_sibling(self, _name):
+            return object()
+
+        def _managed_session_admitted(self, _payload):
+            return True
+
+    monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
+    monkeypatch.setattr(m, "_load_hook_client_module", Client)
+    monkeypatch.setattr(m.locks, "write_lock", lambda _path, extra=None: True)
+    monkeypatch.setattr(smc, "publish_route", lambda *a, **k: None)
+    _elect_monitor_for_one_iteration(monkeypatch)
+    monkeypatch.setattr(smc, "clear_route_if_owner", lambda pid: False)
+    monkeypatch.setattr(m, "_runtime_superseded", lambda **kw: False)
+    monkeypatch.setattr(m, "_monitor_sweep", lambda *a, **k: pytest.fail("unexpected sweep"))
+    monkeypatch.setattr(m.time, "sleep", lambda *a: None)
+
+    class Governance:
+        def recheck(self, checkpoint):
+            return {"status": "backoff" if checkpoint == "iteration-boundary" else "ready"}
+
+    monkeypatch.setattr(m.loop_governance_mod, "LoopGovernance", Governance)
+    locks, replies, errors, projects, runtimes = [], [], [], [], []
+    real_linker = allocation_link_runtime.AllocationLinkRuntime
+    for_monitor = WorktreesRuntime.for_monitor
+
+    def runtime(*args, **kwargs):
+        owner = for_monitor(*args, **kwargs)
+        runtimes.append(owner)
+        return owner
+
+    monkeypatch.setattr(WorktreesRuntime, "for_monitor", runtime)
+
+    def linker(*args, **kwargs):
+        locks.append(kwargs["context_lock"])
+        return real_linker(*args, **kwargs)
+
+    monkeypatch.setattr(allocation_link_runtime, "AllocationLinkRuntime", linker)
+    entered, release = threading.Event(), threading.Event()
+
+    def stall():
+        entered.set()
+        assert release.wait(2), "policy request did not release roster collection"
+        projects.append(m.cfg.project_name())
+
+    def collect(*args):
+        if phase == "collection":
+            stall()
+        return []
+
+    def materialize(*args, **kwargs):
+        if phase == "serialization":
+            stall()
+        return []
+
+    monkeypatch.setattr(worktrees_producer.tracking, "list_records", collect)
+    monkeypatch.setattr(worktrees_producer, "materialize", materialize)
+    monkeypatch.setattr(worktrees_producer.sessions, "scan_sessions_fast", lambda _: m.sessions.SessionContext())
+    monkeypatch.setattr(worktrees_producer.sessions, "mux_status_many", lambda _: {})
+    monkeypatch.setattr(worktrees_producer.reclaim, "bare_orphan_worktree_ids", lambda: set())
+    monkeypatch.setattr(worktrees_producer.reclaim, "live_bridge_worktrees", lambda: set())
+    monkeypatch.setattr(m, "_classify_records_live", lambda *a, **k: {})
+    config_path = m.cfg.project_dir("roster-project") / "config.yaml"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps({
+        "repos": {"roster-project": {"anchor": str(tmp_path), "default_branch": "main"}},
+    }))
+
+    def policy(*args, **kwargs):
+        m.cfg.set_active_project("hook-project")
+        return {"permissionDecision": "deny", "permissionDecisionReason": "fixture guard"}
+
+    monkeypatch.setattr(m, "_resident_hook_decision", policy)
+
+    class Server(hook_ipc.HookIpcServer):
+        def start(self):
+            super().start()
+            owner = runtimes[0]
+
+            def observe():
+                try:
+                    worktrees_producer.publish_project_rosters(
+                        ["roster-project"], interval=5, project_lock=locks[0],
+                        lifecycle_priority=None, governance=None, segment_cache=None,
+                        config_cache_for_project=None, warm_list_cache=lambda **kw: None,
+                        roster_publisher=lambda: worktrees_producer.publish_active_project(
+                            owner, publication_lock=locks[0],
+                        ),
+                    )
+                except Exception as error:
+                    errors.append(error)
+
+            worker = threading.Thread(target=observe)
+            worker.start()
+            try:
+                assert entered.wait(2), "roster did not reach the held phase"
+                with socket.create_connection(self.server.server_address, timeout=1) as conn:
+                    conn.sendall(json.dumps({
+                        "version": 1, "token": self.token, "kind": "preToolUse",
+                        "payload": {}, "deadline": time.time() + 0.5,
+                    }).encode() + b"\n")
+                    with conn.makefile("rb") as stream:
+                        replies.append(json.loads(stream.readline(65536)))
+            finally:
+                release.set()
+                worker.join(2)
+                assert not worker.is_alive(), "roster worker did not settle"
+                assert owner.store.read("roster-project")["worktrees"] == []
+
+    monkeypatch.setattr(hook_ipc, "HookIpcServer", Server)
+    assert m.cmd_status_monitor(argparse.Namespace(interval=5)) == 0
+    assert not errors
+    assert projects == ["roster-project"]
+    assert len(replies) == 1
+    assert replies[0]["result"]["permissionDecision"] == "deny"
+    assert "fallback" not in replies[0]
+
+
+@pytest.mark.parametrize("failure", ["deadline", "lifecycle", "busy", "runway"])
+def test_policy_admission_preserves_specific_refusal_and_lock_custody(failure):
+    from agent_worktrees.hook_ipc import HookUnavailable
+    from agent_worktrees.resident_hook_admission import acquire_policy_lock
+
+    lock, priority = threading.Lock(), threading.Event()
+    if failure == "busy":
+        lock.acquire()
+    if failure == "lifecycle":
+        priority.set()
+    expected = {
+        "deadline": "deadline-expired", "lifecycle": "lifecycle-priority",
+        "busy": "state-lock-busy", "runway": "lifecycle-runway",
+    }
+    try:
+        with pytest.raises(HookUnavailable) as caught:
+            acquire_policy_lock(
+                "sessionStart" if failure == "runway" else "preToolUse",
+                time.time() + (-1 if failure == "deadline" else 0.5),
+                lock, priority, 1.0,
+                timeout=m._resident_hook_lock_timeout, should_yield=m._resident_hook_should_yield,
+            )
+        assert caught.value.reason == expected[failure]
+        assert lock.locked() is (failure == "busy")
+    finally:
+        if lock.locked():
+            lock.release()
 
 
 @pytest.mark.parametrize("invalidated", [False, True])

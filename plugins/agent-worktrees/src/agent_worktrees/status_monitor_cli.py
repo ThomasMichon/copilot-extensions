@@ -21,6 +21,7 @@ from .status_monitor_roster_demand import scheduled_roster_projects
 from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
 from .checkout_hydration_resident import DehydrationMaintenance
+from .resident_hook_admission import ROSTER_MUTATIONS, acquire_policy_lock
 
 if TYPE_CHECKING:
     from single_instance_lease import SingleInstance
@@ -89,7 +90,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     from .status_monitor_retirement import drain_observations, prune_retired_surfaces, surface_busy
     from .worktrees_runtime import READ_ACTION, WorktreesRuntime
     from .worktrees_projection_index import ProjectionError, ProjectionUnavailable
-    from .worktrees_producer import publish_active_project
+    from .worktrees_producer import publish_active_project, recheck_publication
     from .allocation_link_runtime import AllocationLinkRuntime
     from .hook_ipc import HookIpcServer, HookUnavailable
 
@@ -296,7 +297,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
         if admission_closed and core.git_ops._windows_observation():
             if kind == "snapshot":
                 return {"segment": segment_cache.pending_segment_for_path(core._hook_payload_cwd(payload))}
-            raise HookUnavailable
+            raise HookUnavailable("admission-closed")
         if kind == "snapshot" and core.git_ops._windows_observation():
             cached = segment_cache.get_cached(core._hook_payload_cwd(payload))
             if cached is not None:
@@ -313,19 +314,15 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     return {}
                 lifecycle_count += 1
                 lifecycle_priority.set()
-        remaining = deadline - time.time()
-        lock_timeout = resident_hook_lock_timeout(kind, remaining)
         try:
-            if (
-                remaining <= 0
-                or resident_hook_should_yield(kind, lifecycle_priority)
-                or not state_lock.acquire(timeout=lock_timeout)
-            ):
-                raise HookUnavailable
+            acquire_policy_lock(
+                kind, deadline, state_lock, lifecycle_priority, resident_lifecycle_runway,
+                timeout=resident_hook_lock_timeout, should_yield=resident_hook_should_yield,
+            )
             try:
-                if is_lifecycle and deadline - time.time() < resident_lifecycle_runway:
-                    raise HookUnavailable
                 core._status_monitor_recheck(governance, "pre-mutation:hook-response")
+                if kind in ROSTER_MUTATIONS:
+                    worktrees_runtime.invalidate_publication()
                 result = core._resident_hook_decision(
                     kind,
                     payload,
@@ -352,7 +349,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 f"{exc.result.get('reason')} ({exc.result.get('status')})",
                 file=sys.stderr,
             )
-            raise HookUnavailable from exc
+            raise HookUnavailable("governance-deferred") from exc
         finally:
             if is_lifecycle:
                 with lifecycle_count_lock:
@@ -899,6 +896,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         content_recheck=lambda: core._status_monitor_recheck(
                             governance, "pre-mutation:render-status",
                         ),
+                        publication_lock=state_lock,
+                        publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
                     ),
                     roster_failure=worktrees_runtime.producer_failed,

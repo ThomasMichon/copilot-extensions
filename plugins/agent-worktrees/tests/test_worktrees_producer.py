@@ -16,6 +16,107 @@ from agent_worktrees.worktrees_runtime import CONTRACT_VERSION, WorktreesRuntime
 from agent_worktrees.hook_facts_publication import HookFactsPublisher
 
 
+@pytest.mark.parametrize("change", [
+    "mutation", "push", "reactivation", "closed", "native-write",
+    "refresh-other-record", "refresh-other-thread", "refresh-finished",
+])
+def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path, monkeypatch, change):
+    from agent_worktrees.worktrees_projection import ProjectionUnavailable
+
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    owner.publish("project", [{"id": "before"}], observed_at=1.0)
+    monkeypatch.setattr(producer.cfg, "project_name", lambda: "project")
+    monkeypatch.setattr(producer.cfg, "load_config", lambda *a, **k: SimpleNamespace(
+        default_repo=SimpleNamespace(anchor=str(tmp_path)),
+    ))
+
+    def records(*args):
+        if change == "mutation":
+            owner.invalidate_publication()
+        elif change == "push":
+            owner.note_changed(str(tmp_path))
+        elif change == "reactivation":
+            owner.activate()
+        elif change == "closed":
+            owner.close_admission()
+        elif change.startswith("refresh-"):
+            import threading
+
+            path = str(tmp_path)
+            with owner.refreshing_record(path):
+                if change == "refresh-other-record":
+                    owner.note_changed(str(tmp_path / "other"))
+                elif change == "refresh-other-thread":
+                    worker = threading.Thread(target=owner.note_changed, args=(path,))
+                    worker.start()
+                    worker.join(1)
+                    assert not worker.is_alive()
+            if change == "refresh-finished":
+                owner.note_changed(path)
+        return []
+
+    monkeypatch.setattr(tracking, "list_records", records)
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _: sessions.SessionContext())
+    monkeypatch.setattr(sessions, "mux_status_many", lambda _: {})
+    monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
+    monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
+    try:
+        def publish():
+            with pytest.raises(ProjectionUnavailable, match="changed before publication|not admitted"):
+                producer.publish_active_project(owner)
+
+        if change == "native-write":
+            monkeypatch.setattr(owner.native_observations, "compute", lambda *a: publish())
+            owner.native_compute("trackingWrite", {})
+        else:
+            publish()
+        assert owner.store.read("project")["worktrees"][0]["id"] == "before"
+    finally:
+        owner.shutdown()
+
+
+def test_publication_guard_covers_commit_not_json_serialization(tmp_path, monkeypatch):
+    import contextlib
+
+    from agent_worktrees import worktrees_projection as projection
+
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    held = False
+    serialized, commits = [], []
+    encode = projection.json.dumps
+    commit = owner.store._commit
+
+    def serialize(*args, **kwargs):
+        assert not held, "roster serialization held mutation admission"
+        serialized.append(True)
+        return encode(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def guard():
+        nonlocal held
+        held = True
+        try:
+            yield
+        finally:
+            held = False
+
+    def write(*args, **kwargs):
+        assert held, "publication escaped the final admission guard"
+        commits.append(True)
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(projection.json, "dumps", serialize)
+    monkeypatch.setattr(owner.store, "_commit", write)
+    try:
+        owner.publish("project", [{"id": "one"}], observed_at=1.0, publication_guard=guard)
+        assert serialized and commits == [True] and not held
+        assert owner.store.read("project")["worktrees"][0]["id"] == "one"
+    finally:
+        owner.shutdown()
+
+
 def test_unavailable_windows_mux_does_not_hide_real_git_facts(tmp_path, monkeypatch):
     from agent_procutil import no_window_kwargs
 
@@ -270,6 +371,12 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
     })
     owner = WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
+    from agent_worktrees import hook_ipc, resident_push
+
+    monkeypatch.setattr(resident_push, "_changed", owner.note_changed)
+    monkeypatch.setattr(hook_ipc, "send_best_effort", lambda *a, **k: pytest.fail(
+        "resident point refresh sent its own change notification over loopback",
+    ))
     options = {}
     if parse_failure and failure.endswith("-selection"):
         def corrupt_after_selection(_project, selected):

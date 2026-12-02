@@ -1,0 +1,9 @@
+{
+  "comment": "Keep policy admission responsive during roster collection and serialization; reject invalidated publications and report native refusal reasons.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

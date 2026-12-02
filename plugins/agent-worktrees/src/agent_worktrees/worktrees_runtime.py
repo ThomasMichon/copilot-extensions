@@ -8,7 +8,8 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing
+from contextlib import AbstractContextManager, closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -173,6 +174,9 @@ class WorktreesRuntime:
         self._freshness_bound = float(freshness_bound)
         self._changed_paths: set[str] = set()
         self._changed_all = False
+        self._publication_epoch = 0
+        self._publication_writers = 0
+        self._refresh_path: ContextVar[str | None] = ContextVar("roster_refresh_path", default=None)
         # Changed projects awaiting a successful publication -> sweeps taken.
         self._changed_pending: dict[str, int] = {}
         self._wake = wake
@@ -235,6 +239,7 @@ class WorktreesRuntime:
                 raise
             with self._lock:
                 self._admitting = True
+                self._publication_epoch += 1
                 self._reason = "ready"
                 self._error = None
                 self._unready_demand.clear()
@@ -254,6 +259,7 @@ class WorktreesRuntime:
     def close_admission(self, reason: str = "draining") -> None:
         with self._lock:
             self._admitting = False
+            self._publication_epoch += 1
             self._reason = reason
             self._changed_pending.clear()
             self.refreshes.clear()
@@ -305,7 +311,15 @@ class WorktreesRuntime:
         return self.observations.status()
 
     def native_compute(self, kind: str, payload: _Document) -> _Document:
-        return self.native_observations.compute(kind, payload)
+        with self._lock:
+            self._publication_epoch += 1
+            self._publication_writers += 1
+        try:
+            return self.native_observations.compute(kind, payload)
+        finally:
+            with self._lock:
+                self._publication_epoch += 1
+                self._publication_writers -= 1
 
     def observation_counts(self, server: ControlServer) -> dict[str, int]:
         from .owner_observation_transport import FEED_ACTION, HISTORY_ACTION, READ_ACTION
@@ -533,11 +547,38 @@ class WorktreesRuntime:
         starts collecting the facts it will :meth:`publish`."""
         return self._now()
 
+    def publication_epoch(self) -> tuple[str, int]:
+        with self._lock:
+            return self.store.generation, self._publication_epoch
+
+    def invalidate_publication(self) -> None:
+        with self._lock:
+            self._publication_epoch += 1
+
+    @contextmanager
+    def refreshing_record(self, path: str) -> Iterator[None]:
+        token = self._refresh_path.set(path)
+        try:
+            yield
+        finally:
+            self._refresh_path.reset(token)
+
+    @contextmanager
+    def publication_current(self, epoch: tuple[str, int]) -> Iterator[None]:
+        with self._lock:
+            if (
+                not self._admitting or self._publication_writers
+                or epoch != (self.store.generation, self._publication_epoch)
+            ):
+                raise ProjectionUnavailable("current-roster observation changed before publication")
+            yield
+
     def publish(
         self, project: str, rows: Iterable[_Document], *, observed_at: float,
         record_heads: dict[str, _Document] | None = None,
         collected_from: float | None = None,
         refresh_requests: Iterable[tuple[str, _Document]] = (),
+        publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
     ) -> None:
         project = _identity(project, name="project")
         started = self._now()
@@ -556,6 +597,7 @@ class WorktreesRuntime:
                     self.store.publish(
                         project, (worktrees_reporting.publication_row(row) for row in rows),
                         observed_at=observed_at, authority_check=self._elected,
+                        publication_guard=publication_guard,
                     )
                     self.native_observations.accepted(project)
                     self.observations.accepted(project)
@@ -596,6 +638,8 @@ class WorktreesRuntime:
             if not self._admitting:
                 return
             key = None if path is None else str(path)
+            if key is None or key != self._refresh_path.get():
+                self._publication_epoch += 1
             # Only a new distinct path past capacity overflows; duplicates are no-ops.
             if key is None or (
                 key not in self._changed_paths
