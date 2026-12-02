@@ -68,21 +68,21 @@ PUSH_TIMEOUT_OVERRIDE_HINT = (
 
 def push_failure_detail(result: object) -> str:
     """Best-effort failure detail for PushResult-like objects."""
-    detail = getattr(result, "failure_detail", "")
-    if isinstance(detail, str) and detail:
-        return detail
-    parts = []
-    stdout = str(getattr(result, "stdout", "") or "").strip()
     stderr = str(getattr(result, "stderr", "") or "").strip()
-    if stdout:
-        parts.append(f"git (stdout): {stdout}")
-    if stderr:
-        parts.append(f"git (stderr): {stderr}")
+    detail = getattr(result, "failure_detail", "")
+    if not (isinstance(detail, str) and detail):
+        parts = []
+        stdout = str(getattr(result, "stdout", "") or "").strip()
+        if stdout:
+            parts.append(f"git (stdout): {stdout}")
+        if stderr:
+            parts.append(f"git (stderr): {stderr}")
+        detail = ("\n" + "\n".join(parts)) if parts else ""
     # push_timeout.message() names only stall causes; point slow but valid
     # hooks at the existing bound override.
     if stderr.startswith("git push timed out after "):
-        parts.append(PUSH_TIMEOUT_OVERRIDE_HINT)
-    return ("\n" + "\n".join(parts)) if parts else ""
+        detail += "\n" + PUSH_TIMEOUT_OVERRIDE_HINT
+    return detail
 
 
 def create_pr_history_action(
