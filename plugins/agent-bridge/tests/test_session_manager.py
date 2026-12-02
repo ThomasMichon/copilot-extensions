@@ -2507,6 +2507,85 @@ class TestRemoteForwardRelaySupervision:
         assert manager._relays["s1"] == [self._Relay.instances[0]]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback", [False, True])
+    async def test_rebuilt_codespace_forwards_share_verified_account(
+        self, tmp_db, tmp_path, monkeypatch, fallback,
+    ):
+        from agent_bridge.session_host import codespace_transport
+        from agent_bridge.session_host import endpoints as endpoints_mod
+
+        monkeypatch.setenv("GH_TOKEN", "ambient-token")
+        monkeypatch.setenv("GITHUB_TOKEN", "other-ambient-token")
+        endpoint = self._endpoint(["9857:127.0.0.1:9857"])
+        endpoint["codespace"] = "example-target"
+        original = json.loads(json.dumps(endpoint))
+        available = subprocess.CompletedProcess(
+            [], 0, json.dumps({"name": "example-target", "state": "Available"}), "",
+        )
+        responses = []
+        if fallback:
+            responses.extend([
+                subprocess.CompletedProcess([], 1, "", "gh: denied (HTTP 404)"),
+                subprocess.CompletedProcess(
+                    [], 0, "Logged in to github.com account owning-account\n", "",
+                ),
+                subprocess.CompletedProcess([], 0, "owner-token\n", ""),
+            ])
+        run_gh = Mock(side_effect=[*responses, available, available])
+        monkeypatch.setattr(codespace_transport.subprocess, "run", run_gh)
+        proc = SimpleNamespace(
+            communicate=AsyncMock(return_value=(b"OK\n", b"")), returncode=0,
+        )
+        create_ssh = AsyncMock(return_value=proc)
+        monkeypatch.setattr(endpoints_mod, "create_ssh_subprocess", create_ssh)
+        manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+        rec = SimpleNamespace(session_id="s1", boundary="codespace", endpoint=endpoint)
+
+        await manager._ensure_forward(rec, require_relay_ready=True, refresh_relays=True)
+
+        config = self._Forward.instances[0].config
+        relay = self._Relay.instances[0]
+        assert relay.config is config
+        expected_token = "owner-token" if fallback else "ambient-token"
+        assert config.process_env["GH_TOKEN"] == expected_token
+        assert await relay.serving_probe() is True
+        assert await relay.kw["reconnect_gate"]() is True
+        assert all(call.kwargs["config"] is config for call in create_ssh.await_args_list)
+        assert create_ssh.await_count == 2
+        assert run_gh.call_args.kwargs["env"]["GH_TOKEN"] == expected_token
+        assert len(run_gh.call_args_list) == len(responses) + 2
+        assert rec.endpoint == original
+        serialized = endpoints_mod.endpoint_from_ssh_config(
+            config, 51000, 49555, kind="codespace",
+        )
+        assert "process_env" not in json.dumps(serialized)
+        assert expected_token not in json.dumps(serialized)
+
+    @pytest.mark.asyncio
+    async def test_rebuild_refuses_unknown_account_before_replacing_relay(
+        self, tmp_db, tmp_path, monkeypatch,
+    ):
+        from agent_bridge.session_host.codespace_transport import CodeSpaceTransport
+
+        monkeypatch.setattr(
+            CodeSpaceTransport, "resolve_auth_env",
+            AsyncMock(side_effect=RuntimeError("account access is unknown")),
+        )
+        endpoint = self._endpoint(["9857:127.0.0.1:9857"])
+        endpoint["codespace"] = "example-target"
+        manager = SessionManager(tmp_db, session_host_state_dir=str(tmp_path))
+        prior_relay = self._Relay(None, 9857)
+        manager._relays["s1"] = [prior_relay]
+        rec = SimpleNamespace(session_id="s1", boundary="codespace", endpoint=endpoint)
+
+        with pytest.raises(RuntimeError, match="account access is unknown"):
+            await manager._ensure_forward(rec, refresh_relays=True)
+
+        assert self._Forward.instances == []
+        assert prior_relay.stopped == 0
+        assert manager._relays["s1"] == [prior_relay]
+
+    @pytest.mark.asyncio
     async def test_ensure_forward_leaves_live_relay_on_front_reattach(
         self, tmp_db, tmp_path,
     ):
@@ -2579,7 +2658,7 @@ class TestRemoteForwardRelaySupervision:
 
         probe_budgets = []
 
-        def probe_factory(_endpoint, *, fail_open=True, timeout=60.0):
+        def probe_factory(_endpoint, *, config=None, fail_open=True, timeout=60.0):
             probe_budgets.append((fail_open, timeout))
             return lambda _port: ready_probe
 
@@ -2632,7 +2711,7 @@ class TestRemoteForwardRelaySupervision:
         monkeypatch.setattr(
             endpoints_mod,
             "endpoint_serving_probe_factory",
-            lambda _endpoint, fail_open=True, timeout=60.0: lambda _port: AsyncMock(
+            lambda _endpoint, config=None, fail_open=True, timeout=60.0: lambda _port: AsyncMock(
                 return_value=True
             ),
         )

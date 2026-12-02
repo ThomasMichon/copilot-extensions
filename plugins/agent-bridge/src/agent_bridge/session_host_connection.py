@@ -17,6 +17,8 @@ from .session_host_launch_custody import _SessionHostLaunchCustodyMixin
 from .session_host_reattach import _SessionHostReattachMixin
 
 if TYPE_CHECKING:
+    from ssh_manager import SSHConfig
+
     from .acp_client import AcpClient
     from .local_launch_owner import LocalLaunchOwner
     from .local_launch_preparation import PreparedLocalLaunch
@@ -450,14 +452,19 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         endpoint = getattr(rec, "endpoint", None) or {}
         if boundary == "local" or not endpoint:
             return
-        from .session_host.endpoints import forward_from_endpoint
+        from .session_host.endpoints import (
+            forward_from_endpoint,
+            resolve_ssh_config_from_endpoint,
+        )
 
         existing = self._forwards.get(rec.session_id)
         try:
+            config = None
             if existing is not None:
                 local_port = await existing.refresh()
             else:
-                fwd = forward_from_endpoint(endpoint)
+                config = await resolve_ssh_config_from_endpoint(endpoint)
+                fwd = forward_from_endpoint(endpoint, config=config)
                 try:
                     local_port = await fwd.establish()
                 except asyncio.CancelledError:
@@ -482,12 +489,14 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 await self._replace_relays_from_endpoint(
                     rec.session_id,
                     endpoint,
+                    config=config,
                     require_ready=require_relay_ready,
                 )
             else:
                 await self._ensure_relays_from_endpoint(
                     rec.session_id,
                     endpoint,
+                    config=config,
                 )
         except asyncio.CancelledError:
             raise
@@ -498,7 +507,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             )
             raise
 
-    async def _ensure_relays_from_endpoint(self, session_id: str, endpoint: dict[str, Any]) -> None:
+    async def _ensure_relays_from_endpoint(
+        self, session_id: str, endpoint: dict[str, Any], *, config: SSHConfig | None = None,
+    ) -> None:
         """Start endpoint-declared relay supervisors if this daemon owns none.
 
         The relay is independent of frontend reattach. When a live daemon already
@@ -513,13 +524,14 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         existing = self._relays.get(session_id) or []
         if existing and all(getattr(relay, "is_alive", True) for relay in existing):
             return
-        await self._replace_relays_from_endpoint(session_id, endpoint)
+        await self._replace_relays_from_endpoint(session_id, endpoint, config=config)
 
     async def _replace_relays_from_endpoint(
         self,
         session_id: str,
         endpoint: dict[str, Any],
         *,
+        config: SSHConfig | None = None,
         require_ready: bool = False,
     ) -> None:
         """Stop any prior relay owner and start supervisors from ``endpoint``."""
@@ -530,6 +542,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             endpoint_serving_probe_factory,
             relay_forwards_from_endpoint,
             relay_ports_from_reverse_forwards,
+            resolve_ssh_config_from_endpoint,
             wait_for_relay_serving,
         )
 
@@ -539,13 +552,16 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 raise ValueError("Credential relay has no live host port")
             return port
 
+        if config is None:
+            config = await resolve_ssh_config_from_endpoint(endpoint)
         await self._stop_relays(session_id)
         reverse_forwards = list(endpoint.get("reverse_forwards") or [])
         relays = relay_forwards_from_endpoint(
             endpoint,
+            config=config,
             host_port_resolver=live_relay_port,
             serving_probe_for_port=endpoint_serving_probe_factory(
-                endpoint, timeout=self._timeouts.session_host_ready,
+                endpoint, config=config, timeout=self._timeouts.session_host_ready,
             ),
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse_forwards)
@@ -556,6 +572,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             )
         strict_probe_for_port = endpoint_serving_probe_factory(
             endpoint,
+            config=config,
             fail_open=False,
             timeout=self._timeouts.session_host_ready,
         )
@@ -745,9 +762,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
 
     async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         self = cast("SessionManager", self)
-        from ssh_manager import ConnectionManager, SSHConfig
+        from ssh_manager import ConnectionManager
 
-        from .session_host.endpoints import ssh_config_from_endpoint
+        from .session_host.endpoints import resolve_ssh_config_from_endpoint
 
         class _StaticSource:
             def __init__(self, cfg: SSHConfig) -> None:
@@ -759,11 +776,11 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             def refresh(self) -> SSHConfig:
                 return self._cfg
 
-        cfg = ssh_config_from_endpoint(endpoint)
-        host = cfg.host_alias
         mgr = None
         confirmed_dead = False
         try:
+            cfg = await resolve_ssh_config_from_endpoint(endpoint)
+            host = cfg.host_alias
             mgr = ConnectionManager()
             await mgr.ensure_connected(host, _StaticSource(cfg), [])
             # Kill the host's whole PROCESS GROUP, not just the host pid. The

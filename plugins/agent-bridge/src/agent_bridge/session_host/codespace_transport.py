@@ -125,6 +125,12 @@ class CodeSpaceTransport:
         """Read the exact target without SSH, scoped to an account that can see it."""
         return await asyncio.to_thread(self._read_state) == "Available"
 
+    async def resolve_auth_env(self) -> dict[str, str]:
+        """Resolve exact-target access and retain credentials only in memory."""
+        await asyncio.to_thread(self._read_state)
+        env = self._source.gh_env
+        return dict(env if env is not None else os.environ)
+
     async def reconnect_allowed(self) -> bool:
         """Credential-relay reconnect gate: may an SSH reconnect run now?
 
