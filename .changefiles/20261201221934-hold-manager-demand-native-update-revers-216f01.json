@@ -1,0 +1,9 @@
+{
+  "comment": "Hold real consumer demand on the outgoing and incoming Manager daemons during the native update-reverse lane so cold staging cannot outlast the idle linger",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}

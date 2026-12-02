@@ -788,35 +788,40 @@ def test_actual_prepared_manager_full_setup_and_source_unavailable_repeat(
             assert not updated.slot.exists()
             assert (application.root / "current-version").read_text().strip() == application.version
             manifest.write_bytes(original_manifest)
-            staged = invoke(secondary, [*arguments, "--stage"])
-            assert staged.returncode == 0, (staged.stdout, staged.stderr)
-            assert updated.slot.is_dir()
-            assert (application.root / "current-version").read_text().strip() == application.version
-            assert mux_daemon_cutover._health_check(
-                repeated_endpoint.client_host, repeated_endpoint.port, root=application.root,
-                generation=application.version,
-            )
+            # Cold staging can outlast the idle linger; hold real consumer demand on A.
+            with _manager_subscriber(repeated_endpoint, application.root):
+                staged = invoke(secondary, [*arguments, "--stage"])
+                assert staged.returncode == 0, (staged.stdout, staged.stderr)
+                assert updated.slot.is_dir()
+                assert (application.root / "current-version").read_text().strip() == application.version
+                assert mux_daemon_cutover._health_check(
+                    repeated_endpoint.client_host, repeated_endpoint.port, root=application.root,
+                    generation=application.version,
+                )
             incoming_pid: int | None = None
             incoming_code: dict[str, tuple[bytes, int]] | None = None
-            for attempt in range(2):
-                advanced = invoke(secondary, arguments)
-                assert advanced.returncode == 0, (advanced.stdout, advanced.stderr)
-                selected = mux_daemon_cutover.routed_endpoint(application.root)
-                assert selected is not None and selected.version == updated.version
-                assert selected.pid is not None
-                if attempt:
-                    assert selected.pid == incoming_pid
-                    assert incoming_code is not None
-                    _assert_code_unchanged(updated.slot, incoming_code)
-                else:
-                    incoming_code = _code_snapshot(updated.slot)
-                incoming_pid = selected.pid
-                assert mux_daemon_cutover._health_check(
-                    selected.client_host, selected.port, root=application.root,
-                    generation=updated.version,
-                )
-                assert (application.root / "current-version").read_text().strip() == updated.version
-                assert state.read_bytes() == b'{"preserve":true}\n'
+            with ExitStack() as incoming_demand:
+                for attempt in range(2):
+                    advanced = invoke(secondary, arguments)
+                    assert advanced.returncode == 0, (advanced.stdout, advanced.stderr)
+                    selected = mux_daemon_cutover.routed_endpoint(application.root)
+                    assert selected is not None and selected.version == updated.version
+                    assert selected.pid is not None
+                    if attempt:
+                        assert selected.pid == incoming_pid
+                        assert incoming_code is not None
+                        _assert_code_unchanged(updated.slot, incoming_code)
+                    else:
+                        incoming_code = _code_snapshot(updated.slot)
+                    incoming_pid = selected.pid
+                    assert mux_daemon_cutover._health_check(
+                        selected.client_host, selected.port, root=application.root,
+                        generation=updated.version,
+                    )
+                    if not attempt:
+                        incoming_demand.enter_context(_manager_subscriber(selected, application.root))
+                    assert (application.root / "current-version").read_text().strip() == updated.version
+                    assert state.read_bytes() == b'{"preserve":true}\n'
             reverse = invoke(secondary, [
                 str(tmp_path / "concealed-incoming"), "--apps-root", str(application.root.parent),
                 "--apply", "--timeout", str(max(1, deadline - time.monotonic())),
