@@ -240,6 +240,21 @@ def _require_finite_start(started: float | None) -> None:
         raise HTTPException(status_code=422, detail="process_started_at must be a finite timestamp")
 
 
+def _note_served(request: Request, now: float, *session_ids: str) -> None:
+    """Record live sessions whose register/heartbeat this daemon handled.
+
+    The live-session table is shared by every daemon generation; a superseded
+    daemon's self-retire gate counts only registrations it served (#15233).
+    """
+    state = request.app.state
+    served = getattr(state, "served_live_sessions", None)
+    if not isinstance(served, dict):
+        served = state.served_live_sessions = {}
+    for sid in session_ids:
+        if sid:
+            served[str(sid)] = now
+
+
 @router.post("", response_model=LiveSessionInfo)
 async def register_live_session(
     body: RegisterLiveSessionRequest, request: Request
@@ -285,6 +300,7 @@ async def register_live_session(
     row = db.get_live_session(body.session_id)
     if row is None:  # pragma: no cover -- write-then-read on the same connection
         raise HTTPException(status_code=500, detail="registration not persisted")
+    _note_served(request, now, body.session_id, row["session_id"])
     store = getattr(request.app.state, "live_event_store", None)
     if store is not None:
         for alias_id in db.live_session_aliases_to(row["session_id"]):

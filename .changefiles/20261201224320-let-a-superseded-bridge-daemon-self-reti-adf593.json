@@ -1,0 +1,9 @@
+{
+  "comment": "Let a superseded Bridge daemon self-retire when only successor-served live CLI registrations remain.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
