@@ -46,7 +46,10 @@ def inspect(
     """Read without following aliases, moving a cursor, or changing custody."""
     row = db.live_message_inspection(session_id, message_id, max_body_chars)
     if row is None:
-        raise LookupError("no message with this id was admitted to this exact session")
+        raise LookupError(
+            "no retained message evidence for this id in this exact session; "
+            "this does not show that the message was not admitted"
+        )
     body = row["body"]
     control = body is None
     returned = 0 if control else len(body)

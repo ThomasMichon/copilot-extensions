@@ -362,6 +362,7 @@ def test_message_inspection_preserves_original_target_but_never_follows_alias(
         refused = api.get(f"/api/v1/live-sessions/{sid}/messages/{mid}/inspection")
         assert refused.status_code == 404, refused.text
         assert "native-after" not in refused.text
+        assert "does not show that the message was not admitted" in refused.json()["detail"]
 
 
 def test_same_process_rename_preserves_receipt_consumption_and_idempotency(
@@ -1122,7 +1123,7 @@ def test_inspection_cli_receipt_failure_is_not_absence() -> None:
 
     class Client:
         def get_live_message_inspection(self, sid: str, mid: int, **kwargs: Any) -> dict[str, object]:
-            raise BridgeClientError(404, "not admitted to this exact session")
+            raise BridgeClientError(404, "no retained message evidence")
 
         def get_live_message_receipt(self, sid: str, mid: int) -> dict[str, object]:
             raise BridgeClientError(503, "receipt store unavailable")
