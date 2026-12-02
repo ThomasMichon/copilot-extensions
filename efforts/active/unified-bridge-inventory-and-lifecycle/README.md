@@ -1019,9 +1019,16 @@ limits and holds remain unchanged.
   as proof that every queued-input stall is resolved.
 - [ ] Repeat the real consumer flow through an authorized validation lane and
   record any installed-adoption boundary separately from source completion.
-- [ ] Reconcile the observed idle steering failure with current receiver source;
+- [x] Reconcile the observed idle steering failure with current receiver source;
   qualify any required correction without replaying the original messages or
   treating a manual wake as native delivery evidence.
+  The 0.9.503 receiver's single native lane, history-only consumption match
+  and non-offered head hold explain the signature. #13862, #13883 and #14038
+  address them and are released from Bridge `0.9.518-dev1`; #13770 was
+  already in the failing receiver. The
+  required correction is installed adoption on that receiver; its actual cause
+  remains unconfirmed
+  ([record](journal/2026/12.02-idle-steering-reconcile.md)).
 
 ### Phase 2 - Prove one truthful bridge inventory
 
@@ -1084,9 +1091,12 @@ Installed fleet adoption is not claimed.
 - [ ] Reconcile the failed qualified live-address return with current resolution;
   preserve explicit source failures, conflicting scope and exact native binding.
   Current resolution succeeds after the on-demand owner source is read. The
-  earlier failure reported that unread source as `session_not_found`; a source
-  correction that reports it as 503 `owner_source_unavailable` is in review
-  ([record](journal/2026/12.02-qualified-address-owner-source.md)).
+  earlier failure reported that unread source as `session_not_found`. Source
+  #15260 reports it as 503 `owner_source_unavailable` and is merged into `dev`
+  as `fbe8e27c08`
+  ([merge record](journal/2026/12.02-qualified-address-owner-source.md#review-and-merge)).
+  Main promotion, installed consumers and whether to read the owner source at
+  start remain open.
 - [ ] Align legacy live handles, automatic peer return and scoped session
   observation with the canonical owner identity when registration omits scope;
   preserve explicit conflicts, native identity and independent liveness, without
@@ -1369,6 +1379,8 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-12-02](journal/2026/12.02-idle-steering-reconcile.md) - Idle steering failure reconciled with current receiver source; installed adoption qualified.
+- [2026-12-02](journal/2026/12.02-qualified-address-owner-source.md) - Qualified live-address return, unread owner-source correction and merge.
 - [2026-12-01](journal/2026/12.01-message-inspection.md) - Bounded original-message inspection, retained source corrections, merge and release.
 - [2026-11-30](journal/2026/11.30-acp-hosting-and-admission.md) - Failed dedicated ACP run, deadline disposition and retained-hosting/admission correction.
 - [2026-11-30](journal/2026/11.30-registry-read-stall.md) - Registry-read stall correction, source merge and pending owner-led revalidation.
