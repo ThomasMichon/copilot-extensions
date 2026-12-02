@@ -168,6 +168,40 @@ includes stopping local authorization and requesting issuer revocation where
 supported; unsupported issuer operations are reported honestly, not fabricated.
 No claim of instantaneous remote revocation during a partition is made.
 
+### Durable intake and recovery proposal
+
+For the first local P1 slice, reuse the existing `agent-vault` service as the
+sole transaction owner. Prove the contract with an isolated store, a fake
+provider and synthetic credential custody. The CLI submits, observes and
+requests explicit actions; it does not persist or drive the transaction.
+
+- **Accept and reconcile.** Bind the intake identity to the authenticated
+  consumer and normalized access request. Commit the request and its consumer
+  attachment before acknowledging acceptance. After a lost reply, the same
+  authorized intake returns the original request rather than opening another
+  provider attempt. Refuse reuse with different bindings. An unavailable
+  acceptance record is unknown, not permission to submit under a new identity.
+- **Fence and recover.** Persist attempt ownership before dispatching a provider
+  operation. Following restart, reject a result from a superseded attempt.
+  Reconcile ambiguous provider outcomes through an attributable provider lookup
+  when supported; otherwise retain unknown without replay. Provider completion
+  is not consumer readiness. Persist a scoped, nonauthorizing reference to the
+  result if needed; the ledger does not hold a credential or bearer handle.
+- **Preserve existing data.** Distinguish a known first initialization from
+  missing expected state. If expected state is missing, unreadable or has an
+  unsupported format, refuse new acceptance without replacing it with an empty
+  store. An incompatible receiving service cannot take writer ownership.
+
+The proposed local client contract does not assign a new relay implementation.
+Relay R2 still owns source selection and availability. R3 can submit or observe
+through the reviewed Vault boundary, with independent Vault admission and
+support declared by the selected running service before use. Transport
+acknowledgement never establishes durable intake. R3 keeps its existing
+owner; R4 distribution and P8 adopter handover keep their own gates. Replacing
+an existing transaction engine eventually requires transferring authority and
+reconciling retained requests, not leaving it behind a permanent forwarding
+adapter. No transfer or rollout is part of this proposal.
+
 ## Presentation and cancellation
 
 Reuse Manager's contributed summary/view/action and progress presentation, not

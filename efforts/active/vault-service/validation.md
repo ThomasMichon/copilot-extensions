@@ -53,6 +53,15 @@ For V2/V5, cancellation of one shared consumer must leave a continuing consumer'
 need alive; cancellation acknowledgement cannot falsely prove an external
 browser/native effect stopped.
 
+For the [proposed P1 durable intake](architecture.md#durable-intake-and-recovery-proposal),
+exercise the actual isolated service and client. Lose the reply after the commit,
+restart the service, and verify that the same authorized input observes the
+original request while changed bindings are refused. Interrupt a fake provider
+attempt after dispatch; check a reconciled outcome, a still-unknown outcome
+without repeat dispatch, and a late result from a superseded attempt. Refuse a
+missing expected, unreadable or incompatible store without creating replacement
+state or invoking the provider. Run these controls without a relay or UI.
+
 ## Inherited finite provider/transport cases
 
 These detailed cases support the ROOT's U3979-V3 through V7; they neither
