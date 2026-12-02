@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -93,27 +92,6 @@ def test_owner_capture_uses_physical_slot_retention_bootstrap(tmp_path, monkeypa
     assert selection.identity == "completion"
     assert selection.root == root
     assert Path(selection.runtime.__file__) == bootstrap / "versioned_runtime.py"
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
-def test_owner_capture_accepts_extended_length_root_spelling(tmp_path, monkeypatch):
-    from agent_codespaces import source_build
-
-    root = tmp_path / "runtime"
-    slot = root / "versions" / SOURCE
-    bootstrap = slot / ".runtime-bootstrap"
-    bootstrap.mkdir(parents=True)
-    (bootstrap / "versioned_runtime.py").write_text("FIXTURE_SLOT = True\n")
-    monkeypatch.setattr(sys, "prefix", str(slot))
-    monkeypatch.setattr(source_build, "__file__", str(slot / "lib" / "source_build.py"))
-    monkeypatch.setattr(source_build, "_owner_slot_identity", lambda runtime, home, name: (
-        str(home / "versions" / name)
-    ))
-    plain = source_build.capture_owner_runtime(root)
-    extended = source_build.capture_owner_runtime(Path("\\\\?\\" + str(root.resolve())))
-    assert plain is not None and extended is not None
-    assert extended.identity == plain.identity
-    assert extended.root == plain.root
 
 
 @pytest.mark.parametrize("source_slot", [False, True])

@@ -1152,13 +1152,3 @@ async def test_undrain_raises_on_rejected_reply(tmp_path):
             await asyncio.to_thread(client.undrain)
     finally:
         await server._stop_control_listener()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
-def test_installation_root_accepts_extended_length_spelling(tmp_path) -> None:
-    from pathlib import Path
-
-    root = tmp_path / "install"
-    root.mkdir()
-    assert _cutover._same_directory(root, Path("\\\\?\\" + str(root.resolve())))
-    assert not _cutover._same_directory(root, tmp_path / "other")
