@@ -1,0 +1,9 @@
+{
+  "comment": "Synchronize the canonical standalone build helper for global Driver connector resources.",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "dev"
+    }
+  ]
+}
