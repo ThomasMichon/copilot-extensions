@@ -208,7 +208,9 @@ def test_dependency_command_resolves_materialized_bare_anchor(
     tmp_path, monkeypatch, trusted, enabled, expected,
 ):
     repo = _repo_with_directory_marketplace(tmp_path, enabled=enabled)
-    subprocess.run(["git", "-C", str(repo), "config", "core.bare", "true"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "core.bare", "true"], check=True, **no_window_kwargs(),
+    )
     machines = _write_machines(repo)
     home = _copilot(tmp_path / "home", trusted=[repo] if trusted else [])
     monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
@@ -237,7 +239,9 @@ def test_dependency_command_resolves_materialized_bare_anchor(
 
 def test_bare_anchor_lookup_does_not_promote_git_metadata(tmp_path):
     repo = _repo_with_directory_marketplace(tmp_path)
-    subprocess.run(["git", "-C", str(repo), "config", "core.bare", "true"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "core.bare", "true"], check=True, **no_window_kwargs(),
+    )
     home = _copilot(tmp_path / "home", trusted=[repo])
     with pytest.raises(d.DriverError, match="not found"):
         d.find_module(DRIVER, repo / ".git", home=home, payload_root=lambda: None)
