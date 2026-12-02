@@ -140,7 +140,7 @@ def _author(selected: Any, before: list[dict[str, Any]] | None = None, **changes
 CHANGES_OLD = verdict(state="CHANGES_REQUESTED")
 CHANGES_HEAD = verdict(state="REQUEST_CHANGES", commit_id=HEAD)
 APPROVED_HEAD = verdict(id=10, commit_id=HEAD, submitted_at="1970-01-01T00:01:30Z")
-GREEN = {"checks_state": "success", "checks_complete": True}
+GREEN: dict[str, Any] = {"checks_state": "success", "checks_complete": True}
 
 
 @pytest.mark.parametrize(("before", "changes", "action", "reason"), [
