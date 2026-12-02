@@ -952,10 +952,9 @@ _active_port() {
     # is no routing table (fresh install / pinned-port deployment) so callers fall back to $PORT.
     local aj="$INSTALL_DIR/active.json"
     [[ -f "$aj" ]] || return 1
-    local py="$VENV_DIR/bin/python"
-    [[ -x "$py" ]] || py="$(command -v python3 || command -v python || true)"
-    [[ -n "$py" ]] || return 1
-    "$py" - "$aj" <<'PYEOF' 2>/dev/null
+    local py=""
+    py="$(_route_python)" || return 1
+    "$py" -I -B - "$aj" <<'PYEOF' 2>/dev/null
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -978,7 +977,7 @@ _active_is_forward() {
     local aj="$INSTALL_DIR/active.json" py=""
     [[ -f "$aj" ]] || return 1
     py="$(_route_python)" || return 0
-    "$py" - "$aj" <<'PYEOF' 2>/dev/null
+    "$py" -I -B - "$aj" <<'PYEOF' 2>/dev/null
 import json, sys
 try:
     a = json.load(open(sys.argv[1])).get("active") or {}
@@ -994,15 +993,13 @@ PYEOF
 }
 
 _route_python() {
-    # An interpreter that can read active.json, resolved like the rest of this
-    # installer: the managed runtime (_rt_python), then the current venv link
-    # or PATH python (_bootstrap_python), then PATH directly. These guards run
-    # before this run's slot exists, so $VENV_DIR alone is not enough.
+    # Route inspection must not depend on a healthy incumbent application slot.
     local py=""
-    py="$(_rt_python 2>/dev/null)" && [[ -x "$py" ]] && { printf '%s' "$py"; return 0; }
-    py="$(_bootstrap_python 2>/dev/null)" && [[ -n "$py" ]] && { printf '%s' "$py"; return 0; }
-    py="$(command -v python3 || command -v python || true)"
-    [[ -n "$py" ]] || return 1
+    py="$(_bootstrap_python)" || return 1
+    if [[ ! -f "$py" || ! -x "$py" ]]; then
+        _fail "Bridge route inspection requires prepared managed Python; run explicit installer preparation"
+        return 1
+    fi
     printf '%s' "$py"
 }
 
@@ -1010,7 +1007,7 @@ _active_signature() {
     local aj="$INSTALL_DIR/active.json" py=""
     [[ -f "$aj" ]] || return 1
     py="$(_route_python)" || return 1
-    "$py" - "$aj" <<'PYEOF' 2>/dev/null
+    "$py" -I -B - "$aj" <<'PYEOF' 2>/dev/null
 import json, sys
 try:
     a = json.load(open(sys.argv[1])).get("active") or {}
@@ -1063,7 +1060,7 @@ _pinned_base_url() {
         return 0
     fi
     py="$(_route_python)" || return 1
-    "$py" -c 'import json, sys
+    "$py" -I -B -c 'import json, sys
 a = json.loads(sys.argv[1])
 port = int(a["port"])
 bind = a.get("bind") or "127.0.0.1"
@@ -1109,11 +1106,9 @@ _active_host() {
     local aj="$INSTALL_DIR/active.json"
     local host="" py=""
     if [[ -f "$aj" ]]; then
-        py="$VENV_DIR/bin/python"
-        [[ -x "$py" ]] || py="$(command -v python3 || command -v python || true)"
-        if [[ -n "$py" ]]; then
+        if py="$(_route_python)"; then
             host="$(
-                "$py" - "$aj" 2>/dev/null <<'PYEOF'
+                "$py" -I -B - "$aj" 2>/dev/null <<'PYEOF'
 import json, re, sys
 try:
     active = json.load(open(sys.argv[1])).get("active") or {}

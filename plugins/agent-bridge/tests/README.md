@@ -121,3 +121,22 @@ No new required-unit admission, lock protocol or installed-host qualification
 is introduced. Explicit install/update/provision already prepare the managed
 helper before entering the lock; missing preparation is not a reason to run
 ambient Python or silently select the weaker fallback.
+
+## POSIX routing-reader interpreter selection
+
+`payload-invocation`'s `tests/test_bridge_routing_bootstrap.py` executes the
+actual port, host, forward, predecessor-signature and pinned-drain readers
+against fixture-owned routing tables in raw and materialized layouts. The
+prepared bootstrap is independent of the incumbent application slot and
+ambient Python; inherited Python selectors cannot affect its isolated reads.
+Missing or invalid preparation retains fail-closed forwarding, while host,
+absent/malformed route and legacy-forward fallbacks retain their existing
+semantics. No route or application state is rewritten.
+
+The existing Ubuntu/macOS Bridge bootstrap packets require all 28 cases and
+reports without skips within the unchanged eight-minute budget. Prepare
+CPython 3.11.18 before offline execution and pass the managed store through
+`UV_PYTHON_INSTALL_DIR` when the test runner isolates home directories.
+`test_forwarded_route.py -k install_sh` retains the separate lifecycle
+race/revalidation controls. These source fixtures are not installed-service,
+live-delivery or whole-adoption acceptance.
