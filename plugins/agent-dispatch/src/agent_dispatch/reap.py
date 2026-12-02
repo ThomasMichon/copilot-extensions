@@ -111,7 +111,18 @@ def is_coordinator_cmdline(cmdline: str) -> bool:
         toks = shlex.split(cmdline, posix=(os.name != "nt"))
     except ValueError:
         toks = cmdline.split()
+    # Interpreter options never name the program: ``-X <key>=<root>`` can end
+    # in an ``agent-dispatch`` installation directory.
+    skip = False
     for i in range(len(toks) - 1):
+        if skip:
+            skip = False
+            continue
+        if toks[i] in ("-X", "-W"):
+            skip = True
+            continue
+        if toks[i].startswith("-"):
+            continue
         if _basename(toks[i]) in _COORD_NAMES:
             return toks[i + 1] == "serve"
     return False
