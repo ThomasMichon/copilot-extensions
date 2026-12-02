@@ -970,12 +970,12 @@ repos:
       windows: "otools\\bin\\OpenEnlistment.bat"
 ```
 
-### Persisted model/effort/context preference at launch
+### Persisted model/effort/Fusion/context preference at launch
 
 Fresh-conversation launches built by `_build_launch_cmd` append `--model`,
-`--reasoning-effort`, and `--context`
+`--reasoning-effort`, `--fusion-tier`, and `--context`
 flags derived from the persisted `~/.copilot/settings.json` keys `model`,
-`effortLevel`, and `contextTier` — whichever of the three are present and
+`effortLevel`, `fusionTier`, and `contextTier` — whichever are present and
 non-empty. This exists because Copilot CLI has been observed to ignore its
 own persisted settings values at startup, honoring only an explicit CLI flag
 or a mid-session `/model` change; without this, a machine's intended default
@@ -985,8 +985,10 @@ that settings file). The settings file may contain `//` line comments
 (JSON-with-comments); the reader tolerates them rather than silently
 dropping every preference on a strict-JSON parse failure.
 
+The launcher passes the configured Fusion tier through unchanged. It does not choose a tier or verify the CLI's orchestration behavior. Set `fusionTier` only for a Copilot CLI that accepts `--fusion-tier`; the flag is not present in every CLI's help. Removing the setting disables its injection without changing the other preferences.
+
 Resume, including recovery, embodiment and restart of an existing conversation,
-does not inject ambient `model` or `effortLevel` defaults. Copilot retains the
+does not inject ambient `model`, `effortLevel`, or `fusionTier` defaults. Copilot retains the
 conversation's own model selection, including Fusion routing/tier or named-model
 reasoning effort. Fusion tier is not reasoning effort. Context remains an
 independent launch preference and still uses `contextTier` when not overridden.
@@ -994,13 +996,13 @@ The resume target is selected before preference injection. Embodiment refuses a
 fresh/resume transition during preparation rather than launching a command with
 the wrong preference policy.
 
-An explicit `--model`, `--reasoning-effort`, or `--context` already present
+An explicit `--model`, `--reasoning-effort`, `--fusion-tier`, or `--context` already present
 *anywhere* in the assembled launch command — a configured `launch` template,
 `copilot_args`, or a backend profile's `copilot_args` — always wins; this
 never duplicates or overrides it, bare or `=`-form. No
-`~/.copilot/settings.json`, or none of the three keys set, means no flags are
+`~/.copilot/settings.json`, or none of these keys set, means no flags are
 injected; the launch falls back to Copilot's own default resolution.
-Launch reads those defaults without restoring or rewriting global settings.
+Launch reads those defaults without restoring or rewriting global settings. On a managed machine, the file is the applied output of `agent-machines`, not a fresh desired-state resolution; unapplied configuration changes or local drift can therefore affect the launch.
 Settings changes belong to explicit machine setup/restore or configured
 background maintenance, not per-worktree or per-session startup. Folder pretrust
 is independent and remains enabled.
@@ -1029,7 +1031,7 @@ all resolve `profile=None` unless the caller passes an explicit `--profile
 universal default the way the persisted-settings mechanism above does — see
 [ThomasMichon/copilot-extensions#4849](https://github.com/ThomasMichon/copilot-extensions/issues/4849).
 Until that lands, prefer the persisted `~/.copilot/settings.json`
-`model`/`effortLevel`/`contextTier` mechanism above for a default that must
+`model`/`effortLevel`/`fusionTier`/`contextTier` mechanism above for a default that must
 survive every launch path; reach for a named `copilot_profiles` entry plus an
 explicit `--profile` when a specific call site needs it (e.g. a different
 backend/provider per profile, not just a model string).

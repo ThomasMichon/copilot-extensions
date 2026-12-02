@@ -1,0 +1,9 @@
+{
+  "comment": "Forward the persisted Fusion tier to fresh Copilot launches while preserving explicit flags and saved conversation settings.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
