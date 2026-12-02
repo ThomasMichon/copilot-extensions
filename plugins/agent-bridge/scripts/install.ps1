@@ -1477,14 +1477,65 @@ function Get-SignedBasePython {
 }
 
 function New-SignedVenv {
-    return [bool](New-SignedVenvShared `
-        -VenvDir $VenvDir `
-        -VenvPython $VenvPython `
-        -PythonVersion '3.11' `
-        -UvCommand 'uv' `
-        -RequireSignedBase ($env:OS -eq 'Windows_NT') `
-        -AllowExisting $true `
-        -WithoutPip)
+    if (-not $script:BridgeInstallerSelection) { Initialize-BridgeBootstrap -Operation Inspect }
+    . (Join-Path (Get-BridgeInstallerSupport) 'bootstrap-uv.ps1')
+    $environment = Get-UvBootstrapEnvironment
+    $environment.UV_CONFIG_FILE = $null
+    $environment.UV_NO_CONFIG = '1'
+    $previous = @{}
+    try {
+        foreach ($name in $environment.Keys) {
+            $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $environment[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $environment[$name], 'Process')
+            }
+        }
+        return [bool](New-SignedVenvShared `
+            -VenvDir $VenvDir `
+            -VenvPython $VenvPython `
+            -PythonVersion '3.11' `
+            -UvCommand $script:BridgeInstallerSelection.Uv `
+            -RequireSignedBase ($env:OS -eq 'Windows_NT') `
+            -AllowExisting $true `
+            -WithoutPip)
+    } finally {
+        foreach ($name in $previous.Keys) {
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
+        }
+    }
+}
+
+function Ensure-UvIndex {
+    if ($WheelProfile -or $env:UV_DEFAULT_INDEX -or $env:UV_INDEX_URL) { return }
+    $helper = Join-Path (Get-BridgeInstallerSupport) 'installer_pip_index.py'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw 'The index reader is not prepared; use the owning source-preparation flow.'
+    }
+    if (-not $script:BridgeInstallerSelection) { Initialize-BridgeBootstrap -Operation Inspect }
+    $python = Get-BootstrapPython
+    if (-not $python) { throw 'The index reader requires prepared uv-managed bootstrap Python' }
+    $sitePrefix = ''
+    if ($env:VIRTUAL_ENV -and (Test-Path -LiteralPath (Join-Path $env:VIRTUAL_ENV 'pyvenv.cfg'))) {
+        $sitePrefix = $env:VIRTUAL_ENV
+    } elseif ($env:CONDA_PREFIX -and (Test-Path -LiteralPath (Join-Path $env:CONDA_PREFIX 'conda-meta') -PathType Container)) {
+        $sitePrefix = $env:CONDA_PREFIX
+    }
+    $readerArguments = @('-I', '-B', '-X', 'utf8', $helper,
+        '--uv', $script:BridgeInstallerSelection.Uv, '--json')
+    if ($sitePrefix) { $readerArguments += @('--site-prefix', $sitePrefix) }
+    $result = Invoke-NativeCapture { & $python @readerArguments }
+    if ($result.ExitCode -ne 0) { throw "Package index configuration reader failed: $($result.Output)" }
+    $idx = if ($result.Output) { $result.Output | ConvertFrom-Json } else { '' }
+    if ($idx) {
+        $env:UV_DEFAULT_INDEX = $idx
+        Write-Step 'uv index derived from pip config (governed-feed bridge)'
+    }
 }
 
 # #1643: venue providers (agent-codespaces / agent-containers) are PURE
@@ -2706,7 +2757,7 @@ function Materialize-SnapshotInstallerEngine {
     $support = Get-BridgeInstallerSupport
     foreach ($name in @(
         'bootstrap-uv.sh', 'bootstrap-uv.ps1', 'installer-instance-python-version.txt',
-        'bootstrap-capture.ps1', 'bootstrap-capture.exe'
+        'bootstrap-capture.ps1', 'bootstrap-capture.exe', 'installer_pip_index.py'
     )) {
         $source = Join-Path $support $name
         $destination = Join-Path $scriptsDir $name
@@ -2984,9 +3035,6 @@ function Invoke-Install {
     if (-not (Ensure-Uv)) { exit 1 }
     Initialize-BridgeBootstrapPython
 
-    # Check for migration from old installer
-    if (-not $NoService) { Invoke-MigrationCheck }
-
     # Strict same-content no-op (ce#776/#777): if the target version is already
     # the active slot AND healthy with matching content, do NOT rebuild it -- the
     # slot IS the running daemon's live venv, and overwriting it in place is the
@@ -3044,6 +3092,8 @@ function Invoke-Install {
     }
     [void](Invoke-VersionedSlotClean -PayloadHash $payloadHash)
     $admission = if ($script:RuntimeConstructionReuse) { 'reuse' } else { 'construct' }
+    if ($admission -ne 'reuse') { Ensure-UvIndex }
+    if (-not $NoService) { Invoke-MigrationCheck }
 
     # Create directories
     foreach ($dir in @($InstallDir, $LocalBin)) {
@@ -3950,6 +4000,8 @@ function Invoke-Update {
     }
     [void](Invoke-VersionedSlotClean -PayloadHash $payloadHash)
     $admission = if ($script:RuntimeConstructionReuse) { 'reuse' } else { 'construct' }
+
+    if ($admission -ne 'reuse') { Ensure-UvIndex }
 
     # Mark the live-service update lifecycle as in-progress (ce#5066) so a
     # local liveness watchdog never force-restarts a daemon that is
