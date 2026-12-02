@@ -21,6 +21,9 @@ MODULES = {
     "first-use": "test_first_use_genesis.py",
     "vault-command": "test_first_use_vault_command.py",
     "vault-bootstrap": "test_first_use_vault_bootstrap.py",
+    "dispatch-original": (
+        "test_first_use_dispatch.py::test_actual_dispatch_original_provision_survives_caller_loss"
+    ),
 }
 
 
@@ -49,7 +52,7 @@ def _run_packet(module: str, python: Path) -> int:
         environment["UPDATE_DRIVER_NATIVE_FOUNDATION_GENESIS"] = "1"
         environment["UPDATE_DRIVER_NATIVE_LIFETIME"] = "1"
         environment.pop("UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME", None)
-        if module in {"vault-command", "vault-bootstrap"}:
+        if module in {"vault-command", "vault-bootstrap", "dispatch-original"}:
             environment["UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME"] = "1"
         tests = ROOT / "libs" / "update-driver" / "tests"
         try:
@@ -57,7 +60,8 @@ def _run_packet(module: str, python: Path) -> int:
                 [
                     str(python), "-m", "pytest", "-q",
                     "--basetemp", str(sandbox / "t"),
-                    "-o", f"cache_dir={sandbox / 'pytest-cache'}", "--timeout=1200",
+                    "-o", f"cache_dir={sandbox / 'pytest-cache'}",
+                    "--timeout=900" if module == "dispatch-original" else "--timeout=1200",
                     str(tests / selected), str(tests / "test_native_lifetime.py"),
                 ],
                 cwd=tests.parent, env=environment, sandbox=sandbox,

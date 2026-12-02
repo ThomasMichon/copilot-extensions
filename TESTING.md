@@ -7133,6 +7133,16 @@ qualification credit. All original assertions, custody and time limits remain.
 Only the existing Windows `cold-original` cell also supplies pytest's
 `faulthandler_timeout=60` with `faulthandler_exit_on_timeout=false`. The standard
 runner preserves these diagnostic options without disabling ordinary capture.
+That cell prepares the ordinary environment by collection, then executes its
+exact caller-loss node through `qualify_foundation_lifetime.py dispatch-original`.
+The existing native owner admits the disposable Windows venue, owns the daemon
+lease and cleanup, and retains its restrictive-Job and ordinary-child negative
+controls. Only this admitted positive case removes contained mode through the
+existing service-lifetime adapter and requests a breakaway-permitting caller
+Job. Ordinary contained invocations skip this Windows acceptance case; they
+cannot establish production survival. Other recipe cells remain contained.
+The native packet retains a 900-second aggregate including cleanup and a
+900-second item limit. The Windows matrix runs at most five cells concurrently.
 The one-shot whole-protocol dump can expose a capture-restoration or finalizer
 stack; sixty seconds is an observation point, not a test deadline or process exit.
 Other cells receive no additional pytest options and all portfolio bounds remain.

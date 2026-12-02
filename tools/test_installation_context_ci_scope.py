@@ -1997,6 +1997,10 @@ def test_windows_cold_foundation_modules_have_independent_aggregate_budgets() ->
     ("first-use", "test_first_use_genesis.py"),
     ("vault-command", "test_first_use_vault_command.py"),
     ("vault-bootstrap", "test_first_use_vault_bootstrap.py"),
+    (
+        "dispatch-original",
+        "test_first_use_dispatch.py::test_actual_dispatch_original_provision_survives_caller_loss",
+    ),
 ])
 @pytest.mark.parametrize("cleanup_raises", [False, True])
 @pytest.mark.parametrize("cleanup_overrun", [False, True])
@@ -2090,8 +2094,9 @@ def test_explicit_foundation_lifetime_retains_negative_controls_and_failure(
     assert observed["limits"].wall_seconds == (180 if stack_diagnostics else 900)
     assert observed["env"]["UPDATE_DRIVER_NATIVE_LIFETIME"] == "1"
     assert observed["env"].get("UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME") == (
-        "1" if selection in {"vault-command", "vault-bootstrap"} else None
+        "1" if selection in {"vault-command", "vault-bootstrap", "dispatch-original"} else None
     )
+    assert ("--timeout=900" if selection == "dispatch-original" else "--timeout=1200") in observed["arguments"]
 
 
 def test_native_foundation_busy_environment_refuses_before_interpreter_inspection(
@@ -2563,6 +2568,8 @@ def test_dispatch_recipes_keep_literal_native_runners_and_bounded_packets(
         )
     assert job["env"] == expected_environment
     assert job["strategy"]["fail-fast"] is False
+    if platform == "windows":
+        assert job["strategy"]["max-parallel"] == 5
     assert set(job["strategy"]["matrix"]) == {"packet"}
     packets = job["strategy"]["matrix"]["packet"]
     assert len(packets) == 12
@@ -2604,7 +2611,11 @@ def test_dispatch_recipes_keep_literal_native_runners_and_bounded_packets(
     }
     checkout = next(step for step in job["steps"] if step.get("uses") == "actions/checkout@v4")
     assert checkout["with"]["persist-credentials"] is False
-    execution_step, = [step for step in job["steps"] if "run" in step]
+    execution_step = next(
+        step for step in job["steps"]
+        if step.get("name") == "Qualify one bounded Dispatch recipe packet"
+    )
+    assert execution_step["if"] == "runner.os != 'Windows' || matrix.packet.name != 'cold-original'"
     assert "env" not in execution_step
     execution = execution_step["run"]
     assert execution.split() == [
@@ -2613,6 +2624,21 @@ def test_dispatch_recipes_keep_literal_native_runners_and_bounded_packets(
         "-k", '"${{', "matrix.packet.select", '}}"',
         "--test-timeout", "900", "--timeout", "1080",
     ]
+    preparation = next(
+        step for step in job["steps"]
+        if step.get("name") == "Prepare the Windows original-caller lifetime packet"
+    )
+    native = next(
+        step for step in job["steps"]
+        if step.get("name") == "Qualify Windows original-caller lifetime under its native owner"
+    )
+    assert preparation["if"] == native["if"] == (
+        "runner.os == 'Windows' && matrix.packet.name == 'cold-original'"
+    )
+    assert preparation["shell"] == "pwsh"
+    assert "$env:AGENT_SCRATCH_ROOT = $env:RUNNER_TEMP" in preparation["run"]
+    assert "-k original_provision --collect-only" in preparation["run"]
+    assert native["run"] == "python tools/qualify_foundation_lifetime.py dispatch-original"
     required = yaml.safe_load((HERE.parent / ".github/workflows/ci.yml").read_text())
     assert name not in required["jobs"]
 

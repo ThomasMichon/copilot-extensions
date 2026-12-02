@@ -36,7 +36,11 @@ from test_first_use_bridge import (
 from test_first_use_bridge_command import diagnostic_for as _diagnostic_for
 from test_first_use_genesis import observe as _observe
 from test_first_use_pull_requests_command import command_for as _command_for
-from test_first_use_vault import cold_environment as _cold_environment, native_genesis
+from test_first_use_vault import (
+    cold_environment as _cold_environment,
+    default_service_environment as _default_service_environment,
+    native_genesis,
+)
 from test_first_use_vault_bootstrap import receipt_completed_count as _receipt_completed_count
 
 OwningPayload = tuple[Path, Path, Path]
@@ -55,6 +59,7 @@ class NativeRecipeRunner(Protocol):
     def start(
         self, command: list[str], *, env: dict[str, str], cwd: Path, root: Path,
         diagnostic: Diagnostic, contain_caller: bool = False,
+        allow_caller_breakaway: bool = False,
     ) -> tuple[subprocess.Popen[bytes], Path]: ...
 
     def run(
@@ -74,6 +79,9 @@ diagnostic_for = cast(Callable[[Path, Path], Diagnostic], _diagnostic_for)
 observe = cast(Callable[[Callable[[], bool], float, Diagnostic], None], _observe)
 command_for = cast(Callable[[Path], list[str]], _command_for)
 cold_environment = cast(Callable[[Path, Path, Path], dict[str, str]], _cold_environment)
+default_service_environment = cast(
+    Callable[[dict[str, str]], dict[str, str]], _default_service_environment,
+)
 receipt_completed_count = cast(Callable[[Path, int, Path], bool], _receipt_completed_count)
 
 
@@ -911,17 +919,14 @@ def test_dispatch_native_installer_admission_joins_original_queue(
 ) -> None:
     payload, installation, project = materialized_dispatch
     scripts = payload / "scripts"
-    (scripts / "installer-engine.ps1").write_text(
-        "function Ensure-Uv { param([string]$InstallRoot)\n"
-        "return (Get-Command python -CommandType Application).Source\n}\n",
-        encoding="utf-8",
-    )
     (scripts / "install.ps1").write_text(
         "param([string]$Action,[string]$InstallDir)\n$ErrorActionPreference = 'Stop'\n"
         "if (-not $env:UPDATE_DRIVER_WITNESS) { throw 'missing native participant handoff' }\n"
         ". (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')\n"
+        "$bootstrap = Get-Command python -CommandType Application | Select-Object -First 1\n"
         "$result = Enter-NativeInstallerDriver -Payload (Split-Path $PSScriptRoot) "
-        "-Root $InstallDir -Plugin agent-dispatch -Action $Action\n"
+        "-Root $InstallDir -Plugin agent-dispatch -Action $Action "
+        "-BootstrapPython $bootstrap.Source\n"
         "if (-not $result.Participant -or $result.ExitCode -ne 0) {\n"
         "  throw 'native installer admission did not join the original request'\n}\n"
         "[IO.File]::WriteAllText((Join-Path $InstallDir 'native-admitted'), $Action)\n"
@@ -1100,6 +1105,25 @@ def test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive(
         } <= set(archive.namelist())
 
 
+@pytest.mark.parametrize("environment", [
+    {},
+    {"COPILOT_EXTENSIONS_TEST_CONTAINED": "1"},
+    {
+        "COPILOT_EXTENSIONS_TEST_CONTAINED": "1",
+        "COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT": "fixture-native-lease",
+    },
+])
+def test_dispatch_caller_breakaway_refuses_without_native_lifetime_owner(
+    area: Path, native_recipe_runner: NativeRecipeRunner, environment: dict[str, str],
+) -> None:
+    with pytest.raises(RuntimeError, match="native lifetime owner's daemon lease"):
+        native_recipe_runner.start(
+            [], env=environment, cwd=area, root=area / "unused",
+            diagnostic=lambda: "", contain_caller=True, allow_caller_breakaway=True,
+        )
+    assert not list(area.glob("native-recipe-*"))
+
+
 def assert_dispatch_consumers(
     payload: Path, installation: Path, project: Path, env: dict[str, str],
 ) -> None:
@@ -1129,6 +1153,10 @@ def assert_dispatch_consumers(
 
 
 @native_genesis
+@pytest.mark.skipif(
+    os.name == "nt" and os.environ.get("UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME") != "1",
+    reason="Windows caller-loss acceptance requires the explicit native lifetime owner",
+)
 def test_actual_dispatch_original_provision_survives_caller_loss(
     materialized_dispatch: OwningPayload, area: Path,
     native_recipe_runner: NativeRecipeRunner, native_window_observation: None,
@@ -1138,10 +1166,12 @@ def test_actual_dispatch_original_provision_survives_caller_loss(
     payload, installation, project = materialized_dispatch
     phase("setup-start")
     env, adapter, before, root, diagnostic, command = dispatch_native_setup(materialized_dispatch, area)
+    env = default_service_environment(env)
     phase("setup-ready")
     phase("caller-start")
     caller, _log = native_recipe_runner.start(
         command, env=env, cwd=project, root=root, diagnostic=diagnostic, contain_caller=True,
+        allow_caller_breakaway=os.name == "nt",
     )
     phase("caller-acknowledged")
     phase("foundation-wait")

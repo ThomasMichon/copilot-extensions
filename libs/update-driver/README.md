@@ -1173,7 +1173,9 @@ live custody witness through the real native installer driver rather than
 submitting a second request.
 The manual `dispatch-recipes` portfolio qualifies real cold construction and
 installed module/distribution/help consumers, original caller Job/group loss,
-and synthetic isolated task/unit effects. The Windows source-only health/deploy
+and synthetic isolated task/unit effects. Windows original-caller survival uses
+the existing explicit native-lifetime owner and its daemon lease, cleanup and
+negative controls, not an ordinary contained caller Job. The Windows source-only health/deploy
 protocol is adapted before acceptance, never after immutable completion;
 it does not prove live coordinator serving. Ordinary command/bootstrap
 publishers, selected snapshots, explicit installers, scoped publication,
