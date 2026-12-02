@@ -317,7 +317,7 @@ def test_slow_fact_collection_counts_against_the_published_roster_age(tmp_path: 
     ("partial-registry", False), ("numeric-id", False),
     ("malformed-during-observation", False),
     ("lifecycle-changed", False),
-    ("verification-read", False), ("subscriber-write", False),
+    ("verification-read", False), ("subscriber-write", False), ("subscriber-other-record", False),
     *[(f"parse-{kind}-{phase}", False)
       for kind in ("yaml", "type", "key", "overflow")
       for phase in ("selection", "observation")],
@@ -352,6 +352,8 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps({"repos": {"project": {"anchor": str(checkout)}}}))
     records: list[Any] = [record]
+    if failure == "subscriber-other-record":
+        records.append(replace(record, worktree_id="two", creation_nonce="other-incarnation"))
     if failure == "ambiguous":
         records.append(replace(record, worktree_id="two-one", creation_nonce="second-incarnation"))
     elif collision:
@@ -528,7 +530,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
                 return read(path)
 
             monkeypatch.setattr(record_liveness_refresh, "_read", fail_verification)
-        elif failure == "subscriber-write":
+        elif failure in {"subscriber-write", "subscriber-other-record"}:
             from agent_worktrees import tracking_save_notifications
 
             saved = False
@@ -538,6 +540,8 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
                 if saved:
                     return
                 saved = True
+                if failure == "subscriber-other-record":
+                    path = paths[1]
                 current = tracking.load_record(path)
                 current.title = "Reentrant subscriber update"
                 tracking.save_record(current, path)
@@ -580,7 +584,9 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
                 raise OSError("publication failed")
 
             monkeypatch.setattr(owner, "publish", failed_publish)
-        if failure in {"verification-read", "subscriber-write", "lifecycle-changed"}:
+        if failure in {
+            "verification-read", "subscriber-write", "subscriber-other-record", "lifecycle-changed",
+        }:
             from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
 
             with pytest.raises(ProjectionUnavailable, match="changed before publication"):
@@ -588,15 +594,20 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
             assert owner.store.read("project") == previous
             assert owner._refreshed == previous_freshness
             rejected = owner.handle(query)
-            assert rejected["error"]["code"] == "refresh-unavailable"
+            assert rejected["error"]["code"] == (
+                "unready" if failure == "subscriber-other-record" else "refresh-unavailable"
+            )
             assert "point_refresh" not in rejected
-            assert owner.refreshes.pending("project") == ()
+            assert bool(owner.refreshes.pending("project")) is (failure == "subscriber-other-record")
             current = tracking.load_record(selected_path)
             assert current.bound_live is (failure == "lifecycle-changed")
             if failure == "lifecycle-changed":
                 assert selected_path.read_bytes() == initial_bytes
             if failure == "subscriber-write":
                 assert current.title == "Reentrant subscriber update"
+            elif failure == "subscriber-other-record":
+                assert current.title == record.title
+                assert tracking.load_record(paths[1]).title == "Reentrant subscriber update"
         elif failure == "ambiguous":
             assert producer.publish_active_project(owner, **options) == 2
             assert owner.handle(query)["error"]["code"] == "invalid-request"

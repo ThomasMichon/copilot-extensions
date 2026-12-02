@@ -181,7 +181,9 @@ def _publish_active_project(
                         managed_mux_cache.get(project, record.worktree_id)
                         if managed_mux_cache is not None else None
                     )
-                    with runtime.refreshing_record(record.worktree_path) as incorporated:
+                    with runtime.refreshing_record(
+                        record.worktree_path, record_path=record.yaml_path,
+                    ) as incorporated:
                         updated = _refresh_list_record(record, strict=True)
                         if updated is None:
                             raise ValueError("Selected record disappeared during point refresh")

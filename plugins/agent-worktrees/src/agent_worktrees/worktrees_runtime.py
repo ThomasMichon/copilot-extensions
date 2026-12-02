@@ -28,6 +28,7 @@ from .worktrees_projection_index import (
 if TYPE_CHECKING:
     from .hook_facts_publication import HookFactsPublisher
     from .status_monitor_cutover import ControlServer
+    from .tracking import WorktreeRecord
 
 _Document = dict[str, Any]
 _Stream = Callable[[_Document, Callable[[], bool]], Iterator[_Document]]
@@ -37,6 +38,7 @@ _Stream = Callable[[_Document, Callable[[], bool]], Iterator[_Document]]
 class _RefreshScope:
     path: str
     thread_id: int
+    own_save: bool = False
     changed: bool = False
     verified: bool = False
 
@@ -568,20 +570,37 @@ class WorktreesRuntime:
             self._publication_epoch += 1
 
     @contextmanager
-    def refreshing_record(self, path: str) -> Iterator[Callable[[], None]]:
+    def refreshing_record(
+        self, path: str, *, record_path: Path | None = None,
+    ) -> Iterator[Callable[[], None]]:
+        from .tracking_save_notifications import observe_writes
+
         scope = _RefreshScope(path, threading.get_ident())
         token = self._refresh_scope.set(scope)
+
+        def saved(saved_path: Path, record: WorktreeRecord) -> None:
+            if record.worktree_path != path:
+                return
+            with self._lock:
+                if saved_path == record_path and threading.get_ident() == scope.thread_id:
+                    scope.own_save = True
+                else:
+                    self._publication_epoch += 1
 
         def incorporated() -> None:
             with self._lock:
                 scope.verified = True
 
+        unsubscribe = None
         try:
+            unsubscribe = observe_writes(saved)
             yield incorporated
         except BaseException:
             scope.verified = False
             raise
         finally:
+            if unsubscribe is not None:
+                unsubscribe()
             self._refresh_scope.reset(token)
             with self._lock:
                 if scope.changed and not scope.verified:
@@ -675,8 +694,10 @@ class WorktreesRuntime:
             scope = self._refresh_scope.get()
             if (
                 scope is not None and key == scope.path
-                and threading.get_ident() == scope.thread_id and not scope.verified
+                and threading.get_ident() == scope.thread_id
+                and scope.own_save and not scope.verified
             ):
+                scope.own_save = False
                 scope.changed = True
             else:
                 self._publication_epoch += 1

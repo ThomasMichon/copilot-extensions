@@ -3860,7 +3860,9 @@ without renewing its freshness. Optional advisory hook files retain their
 separate publisher ownership and never authorize a policy decision.
 An explicit point refresh incorporates its own reconciled record into the
 observation. Its same-thread, same-record notification is delivered directly to
-the bound resident, but its exemption is provisional until the returned record
+the bound resident. A temporary save subscriber qualifies the exact YAML record,
+so another record sharing the checkout path cannot inherit its exemption.
+The exemption is provisional until the returned record
 is rechecked under its record lock after save subscribers finish. Failed
 reconciliation or a later subscriber write invalidates the observation. Other
 records, other threads and changes after verification still invalidate it.
