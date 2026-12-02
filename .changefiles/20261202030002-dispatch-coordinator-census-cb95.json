@@ -1,0 +1,1 @@
+{"changes":[{"type":"patch","plugin":"agent-dispatch"}],"comment":"Recognize the coordinator process when its Windows install-directory option names an agent-dispatch application root, match only exact coordinator launches, and reap only coordinators of the caller's own install home."}
