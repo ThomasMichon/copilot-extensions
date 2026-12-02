@@ -10,7 +10,7 @@ import uuid
 
 from .db_core import LIVE_SESSION_STALE_SECONDS
 from .inbox_custody import InboxConsumer, handoff_stage, observed_time, original_handoff
-from .live_message_schema import PREDICATE, require_schema
+from .live_message_schema import INTERRUPT_PREDICATE, PREDICATE, require_schema
 from . import retained_attempts
 from .runtime_custody import RuntimeAdmission, RuntimeCustodyError, encode
 
@@ -131,8 +131,7 @@ def _interrupt_has_pending_input(
 ) -> bool:
     return conn.execute(
         "SELECT 1 FROM live_messages WHERE session_id=? AND id!=? "
-        "AND handoff_started_at IS NOT NULL AND consumed_at IS NULL "
-        "AND disposition_json IS NULL LIMIT 1",
+        f"AND {INTERRUPT_PREDICATE} LIMIT 1",
         (session_id, message_id),
     ).fetchone() is not None
 

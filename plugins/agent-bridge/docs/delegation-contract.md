@@ -183,6 +183,9 @@ reuse the effect owner's checks without starting a handoff, calling the SDK,
 aborting, replaying input or changing a receipt. A fresh extension snapshot
 cannot override those fences. Observing consumption or restoring admission
 through its existing owner can clear them; reading the receipt cannot.
+Owning writable schema preparation supplies a partial index for the same
+unconsumed-handoff predicate, keeping settled history out of each lookup.
+This derived index adds no table columns or schema-version requirement.
 Older providers can lack these additional diagnoses. Neither `ready` nor an
 SDK-accepted receipt alone proves model-facing consumption or grants an effect.
 
