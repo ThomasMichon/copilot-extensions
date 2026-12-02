@@ -28,7 +28,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from . import _worktrees, mesh, mesh_refresh
 
@@ -65,7 +65,7 @@ class Driver:
         return f"{self.plugin}:{self.module}"
 
 
-def make_result(state: str, detail: str, auth_requests: list | None = None) -> dict[str, Any]:
+def make_result(state: str, detail: str, auth_requests: list[Any] | None = None) -> dict[str, Any]:
     return {
         "schema": RESULT_SCHEMA,
         "version": RESULT_VERSION,
@@ -76,7 +76,7 @@ def make_result(state: str, detail: str, auth_requests: list | None = None) -> d
 
 
 def exit_code(result: dict[str, Any]) -> int:
-    return STATE_EXIT.get(result.get("state"), 1)
+    return STATE_EXIT.get(cast(str, result.get("state")), 1)
 
 
 # --- topology ---------------------------------------------------------------
@@ -133,7 +133,7 @@ def load_machines(path: Path) -> dict[str, Any]:
         doc = mesh._load(path, strict=True)
     except (OSError, ValueError, UnicodeError) as exc:
         raise DriverError(str(exc)) from exc
-    return doc["machines"]
+    return cast(dict[str, Any], doc["machines"])
 
 
 def select_local_machine(
@@ -394,12 +394,12 @@ def find_module(
         root = payload_root()
         tiers.append([root] if root is not None else [])
     repo_root = _git_toplevel(cwd)
-    trusted = bool(repo_root) and repository_trusted(repo_root, home)
+    trusted = repo_root is not None and repository_trusted(repo_root, home)
     untrusted_repo = bool(repo_root) and not trusted
-    activation = _Activation(home, _repo_settings(repo_root) if trusted else (None, None))
+    activation = _Activation(home, _repo_settings(repo_root) if trusted and repo_root is not None else (None, None))
     disabled: list[str] = []
     directory: list[Path] = []
-    if trusted:
+    if trusted and repo_root is not None:
         for market, root in _directory_marketplace_roots(repo_root, driver.plugin):
             identity = f"{driver.plugin}@{market}"
             if activation.explicit(identity) is True:
@@ -656,7 +656,9 @@ def bounded_runner(argv: list[str], *, timeout: float, cwd: str) -> Any:
     )
 
 
-def run_entrypoint(inv: Invocation, *, runner=bounded_runner, windows: bool | None = None) -> dict[str, Any]:
+def run_entrypoint(
+    inv: Invocation, *, runner: Callable[..., Any] = bounded_runner, windows: bool | None = None,
+) -> dict[str, Any]:
     is_windows = os.name == "nt" if windows is None else windows
     args = ["--machine", inv.machine, "--machines", str(inv.machines_file)]
     if inv.apply:
@@ -688,17 +690,20 @@ def run_entrypoint(inv: Invocation, *, runner=bounded_runner, windows: bool | No
     return result
 
 
-def _stderr_target() -> Any:
+def _stderr_target() -> int:
     for stream in (sys.stderr, sys.__stderr__):
+        if stream is None:
+            continue
         try:
-            return stream.fileno()
+            return cast(int, stream.fileno())
         except (AttributeError, ValueError, OSError):
             continue
     return subprocess.DEVNULL
 
 
 def run_auth_command(
-    command: list[str], module_dir: Path, *, runner=subprocess.run, windows: bool | None = None
+    command: list[str], module_dir: Path, *, runner: Callable[..., Any] = subprocess.run,
+    windows: bool | None = None,
 ) -> int:
     """Run an operator auth command attached to the console.
 
@@ -710,7 +715,7 @@ def run_auth_command(
     try:
         head = resolve_auth_executable(command[0], module_dir, windows=is_windows)
         argv = script_argv(head, command[1:], windows=is_windows)
-        return runner(argv, check=False, cwd=str(module_dir), stdout=_stderr_target()).returncode
+        return cast(int, runner(argv, check=False, cwd=str(module_dir), stdout=_stderr_target()).returncode)
     except DriverError as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 126
@@ -740,7 +745,7 @@ class Request:
 def run(
     req: Request,
     *,
-    runner=bounded_runner,
+    runner: Callable[..., Any] = bounded_runner,
     auth_runner: Callable[[list[str]], int] | None = None,
     hostname: str | None = None,
     console: Callable[[], bool] = _console_attached,
