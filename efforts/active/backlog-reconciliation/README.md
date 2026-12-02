@@ -6079,11 +6079,19 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [canonical citation audit and author-correction proposal](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+  support twelve historical campaign explanations, distinguish three
+  owner-terminal observations and identify #9323's unsupported retirement
+  of another contributor's unfinished request. Reopening and withdrawal of
+  its single historical credit remain conditional on review and actual
+  effect verification; planned #9295 receiving is preserved, not fulfillment.
+  The new fifty-six canonical-citation leads are not the older fifty-six
+  marker-index gaps, and neither index proves universal unmarked coverage.
   The [two qualified arrivals and Bridge source correspondence](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
   retain #15261's unmerged startup-policy contract and compare both #15268
   clauses with actual #15269 delivery, current source and focused regression
-  text. The latter is a conditional source-completion candidate, not an
-  executed final unit or native result; both issues remain OPEN. The complete
+  text. The later permitted final metadata unit was spent without an issue
+  effect; both issues remain OPEN, with no native or rollout claim. The complete
   paired 12:47:20 PST census is unchanged at 597 whole open, 278 original and
   319 inflow, with no arrival, departure or new closure credit.
   The [twelve further other-contributor corrections](journal/2026/12.02-other-contributor-retirements-corrected.md)
@@ -7841,6 +7849,11 @@ incumbent parent check state remains unchanged.
   original cohort, live open count, oldest unreviewed issue and inflow.
 - [ ] Every campaign closure has an audited public explanation, concrete
   evidence and verified provider state; uncertainty remains open.
+  The [finite canonical-citation audit](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+  separates twelve supported explanations from three owner-terminal
+  observations and #9323's proposed other-contributor correction. Its
+  original/discussion and actual receiving comparisons do not reset source
+  holds or establish complete unmarked coverage.
   The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
   and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
   support 151 existing explanations, not new closures or product acceptance.
@@ -7861,6 +7874,10 @@ incumbent parent check state remains unchanged.
 - [ ] Each use of the standing completion-check approval retains the actual
   issue, complete roster and PR review/check metadata results and its conditional
   disposition, without resetting body/source allowances or other owners' holds.
+  The [Bridge source assessment](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md#actual-final-assessment-no-issue-effect)
+  records one spent unit, the separately qualified automation report and no
+  issue effect. An agent's all-threads-resolved precaution is not silently
+  promoted into an original acceptance condition or a renewed verification.
   The [bounded retained-record audit](journal/2026/11.26-scope-boundaries-and-current-roster.md#bounded-retained-verification-audit)
   distinguishes candidate verification, continuation and disposition records;
   its recording merged in #14856, while historical coverage and class
