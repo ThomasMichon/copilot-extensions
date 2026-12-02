@@ -9029,10 +9029,6 @@ candidate to select the `update-reverse` case as well. That case requires a
 distinct generated version and exercises rejected input followed by corrected
 installation, incoming staging without selection, actual installed-consumer
 update/repeat, compatible reverse selection and live generation-specific health.
-Cold incoming staging can outlast Manager's idle linger, so an authenticated
-subscriber holds real consumer demand on the outgoing daemon through staging,
-and another holds the incoming daemon through its same-PID repeat. Neither
-spans a cutover, and normal idle shutdown is not suppressed.
 An omitted second footprint skips that case, not an update pass.
 
 Set `MANAGER_UPDATE_REPOSITORY` to an owned local fixture repository with
