@@ -15,6 +15,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2] / "plugins/agent-bridge/src/agent_bridge"
 
 
+class ClientError(Exception):
+    def __init__(self, status: int, detail: str) -> None:
+        self.status = status
+        self.detail = detail
+        super().__init__(detail)
+
+
 def load(monkeypatch: pytest.MonkeyPatch, name: str, filename: str) -> ModuleType:
     spec = importlib.util.spec_from_file_location(name, ROOT / filename)
     assert spec and spec.loader
@@ -67,7 +74,7 @@ def reader(monkeypatch: pytest.MonkeyPatch, represented: bool) -> tuple[ModuleTy
     load(monkeypatch, package_name + ".bridge_observation_cli", "bridge_observation_cli.py")
     load(monkeypatch, package_name + ".protocol", "protocol.py")
     errors = ModuleType(package_name + ".client")
-    monkeypatch.setattr(errors, "BridgeClientError", ValueError, raising=False)
+    monkeypatch.setattr(errors, "BridgeClientError", ClientError, raising=False)
     monkeypatch.setattr(errors, "BridgeConnectionError", ConnectionError, raising=False)
     monkeypatch.setitem(sys.modules, errors.__name__, errors)
     module = load(monkeypatch, package_name + ".session_streaming_cli", "session_streaming_cli.py")
@@ -117,8 +124,60 @@ def test_represented_read_never_discovers_cursor_owner(
     assert client.ensure == [False]
     if message_id is not None:
         assert payload["message_receipt"]["stage"] == "consumed"
+        assert payload["message_body"]["availability"] == "unsupported_by_daemon"
     else:
         assert "message_receipt" not in payload
+
+
+@pytest.mark.parametrize(
+    "target,inspection_id",
+    [("worktree-1", "native-1"), ("retired-alias", "retired-alias")],
+    ids=["worktree", "retired-alias"],
+)
+def test_message_read_uses_resolver_inspection_identity(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    target: str, inspection_id: str,
+) -> None:
+    module, client = reader(monkeypatch, represented=True)
+
+    def resolve(value: str) -> dict[str, str]:
+        assert value == target
+        return {
+            "session_id": "native-1", "message_inspection_session_id": inspection_id,
+        }
+
+    def inspect(value: str, message_id: int, *, max_body_chars: int) -> dict[str, Any]:
+        assert (value, message_id, max_body_chars) == (inspection_id, 7, 256)
+        return {
+            "session_id": value, "message_id": message_id, "body": "original instruction",
+            "availability": "available", "receipt": {"stage": "sdk_accepted"},
+        }
+
+    monkeypatch.setattr(client, "resolve_live_result_target", resolve)
+    monkeypatch.setattr(client, "get_live_message_inspection", inspect, raising=False)
+    module._cmd_read(argparse.Namespace(
+        session_id=target, bridge=None, caller=None, json=True, message_id=7, max_text_chars=256,
+    ))
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["message_body"]["session_id"] == inspection_id
+    assert payload["message_body"]["body"] == "original instruction"
+    assert payload["message_receipt"]["stage"] == "sdk_accepted"
+    assert client.ensure == [False]
+    assert client.callers == []
+
+
+def test_message_read_refuses_daemon_without_receipts_before_lookup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    module, client = reader(monkeypatch, represented=False)
+    with pytest.raises(SystemExit) as refused:
+        module._cmd_read(argparse.Namespace(
+            session_id="native-1", bridge=None, caller=None, json=True, message_id=7,
+        ))
+    assert refused.value.code == 2
+    assert "requires a daemon with live-message receipt support" in capsys.readouterr().err
+    assert client.ensure == [False]
+    assert client.callers == []
 
 
 @pytest.mark.parametrize("caller", [None, "explicit-reader"])

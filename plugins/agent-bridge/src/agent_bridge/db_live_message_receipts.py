@@ -7,6 +7,7 @@ from typing import Any
 
 from .db_live_session_aliases import CANONICAL_SESSION_SQL as _CANON, MESSAGE_TARGET_SQL
 from .inbox_custody import handoff_stage, original_handoff
+from .live_message_inspection import MAX_INSPECTION_BODY_CHARS
 from .runtime_custody import RuntimeCustodyError, nonblank, positive
 from .db_operations import DatabaseOperations
 
@@ -15,6 +16,45 @@ _HANDOFF_COLUMNS = (
     "runtime_custody_json,handoff_started_at,outcome,disposition_json,producer_target_json"
 )
 MAX_RECOVERY_MESSAGE_ID = (1 << 63) - 1
+_RECEIPT_COLUMNS = (
+    "session_id, id AS message_id, created_at AS admitted_at, "
+    "delivered_at AS sdk_accepted_at, consumed_at, disposition_json, "
+    "CASE WHEN producer_target_json IS NOT NULL AND handoff_json IS NULL "
+    "AND delivered_at IS NULL AND consumed_at IS NULL AND disposition_json IS NULL "
+    "THEN CASE WHEN claimed_at IS NOT NULL THEN 'legacy_delivery_unconfirmed' "
+    "ELSE 'awaiting_consumer' END END AS queue_reason"
+)
+
+
+def _receipt_row(source: sqlite3.Row) -> dict[str, Any]:
+    from .message_contracts import receipt_disposition
+
+    row = {
+        key: source[key] for key in (
+            "session_id", "message_id", "admitted_at", "sdk_accepted_at", "consumed_at",
+            "queue_reason",
+        )
+    }
+    row["stage"] = (
+        "consumed" if row["consumed_at"] is not None else
+        "sdk_accepted" if row["sdk_accepted_at"] is not None else "admitted"
+    )
+    receipt_disposition(row, source["disposition_json"])
+    if row["queue_reason"] is None:
+        row.pop("queue_reason")
+    return row
+
+
+_UTF8_CONTINUATION_BYTES = bytes(range(0x80, 0xC0))
+
+
+def _body_character_count(conn: sqlite3.Connection, message_id: int) -> int:
+    # SQLite text length stops at NUL. Read the stored bytes once and count UTF-8
+    # leading bytes in one linear pass; per-chunk substr() re-reads the whole body.
+    body = conn.execute(
+        "SELECT CAST(body AS BLOB) FROM live_messages WHERE id=?", (message_id,),
+    ).fetchone()[0]
+    return len(bytes(body or b"").translate(None, _UTF8_CONTINUATION_BYTES))
 
 
 def _handoff_receipt(row: sqlite3.Row) -> dict[str, Any]:
@@ -72,30 +112,51 @@ class _LiveMessageReceiptsMixin(DatabaseOperations):
     def live_message_receipt(self, session_id: str, message_id: int) -> dict[str, Any] | None:
         """Return the retained admission and delivery evidence for one message."""
         rows = self.execute_read(
-            "SELECT session_id, id AS message_id, created_at AS admitted_at, "
-            "delivered_at AS sdk_accepted_at, consumed_at, disposition_json, "
-            "CASE WHEN producer_target_json IS NOT NULL AND handoff_json IS NULL "
-            "AND delivered_at IS NULL AND consumed_at IS NULL AND disposition_json IS NULL "
-            "THEN CASE WHEN claimed_at IS NOT NULL THEN 'legacy_delivery_unconfirmed' "
-            "ELSE 'awaiting_consumer' END END AS queue_reason FROM live_messages "
+            f"SELECT {_RECEIPT_COLUMNS} FROM live_messages "
             f"WHERE (session_id={MESSAGE_TARGET_SQL} OR "
             "json_extract(producer_target_json,'$.session_id')=?) AND id=?",
             (session_id, session_id, session_id, session_id, message_id),
         )
-        if not rows:
-            return None
-        row = dict(rows[0])
-        row["stage"] = (
-            "consumed" if row["consumed_at"] is not None else
-            "sdk_accepted" if row["sdk_accepted_at"] is not None else "admitted"
-        )
-        raw = row.pop("disposition_json")
-        from .message_contracts import receipt_disposition
+        return _receipt_row(rows[0]) if rows else None
 
-        receipt_disposition(row, raw)
-        if row["queue_reason"] is None:
-            row.pop("queue_reason")
-        return row
+    def live_message_inspection(
+        self, session_id: str, message_id: int, max_body_chars: int,
+    ) -> dict[str, Any] | None:
+        """Read one admitted row's bounded body; no aliases, cursor or writes."""
+        nonblank(session_id)
+        positive(message_id)
+        if message_id > MAX_RECOVERY_MESSAGE_ID:
+            raise RuntimeCustodyError("Message inspection id exceeds SQLite's integer range")
+        if type(max_body_chars) is not int or not 1 <= max_body_chars <= MAX_INSPECTION_BODY_CHARS:
+            raise RuntimeCustodyError(
+                f"Message inspection requires max_body_chars between 1 and {MAX_INSPECTION_BODY_CHARS}"
+            )
+        with self._runtime_transaction(write=False) as conn:
+            row = conn.execute(
+                f"SELECT {_RECEIPT_COLUMNS}, substr(sender,1,256) AS sender, "
+                "substr(kind,1,128) AS kind, delivery, "
+                "CASE WHEN kind LIKE 'control:%' THEN NULL ELSE length(body) END AS body_chars, "
+                "CASE WHEN kind LIKE 'control:%' THEN 0 ELSE instr(body,char(0)) END AS body_nul, "
+                "CASE WHEN kind LIKE 'control:%' THEN NULL "
+                "ELSE coalesce(substr(CAST(body AS BLOB),1,?),x'') END AS body "
+                "FROM live_messages WHERE id=? AND "
+                "(session_id=? OR json_extract(producer_target_json,'$.session_id')=?)",
+                (max_body_chars * 4, message_id, session_id, session_id),
+            ).fetchone()
+            if row is None:
+                return None
+            body = row["body"]
+            body_chars = row["body_chars"]
+            if row["body_nul"]:
+                body_chars = _body_character_count(conn, message_id)
+            # SQLite text operations stop at NUL; decode the bounded byte prefix instead.
+            if body is not None:
+                body = body.decode("utf-8", errors="ignore")[:max_body_chars]
+        return {
+            "sender": row["sender"], "kind": row["kind"], "delivery": row["delivery"],
+            "body": body, "body_chars": body_chars,
+            "receipt": _receipt_row(row),
+        }
 
     def consume_live_message(self, session_id: str, message_id: int, now: float) -> int:
         """Record consumption once, independently of the SDK-send acknowledgement."""
