@@ -321,7 +321,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             )
             try:
                 core._status_monitor_recheck(governance, "pre-mutation:hook-response")
-                if kind in ROSTER_MUTATIONS:
+                targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
+                if kind in ROSTER_MUTATIONS and targets != []:
                     worktrees_runtime.invalidate_publication()
                 result = core._resident_hook_decision(
                     kind,
@@ -332,7 +333,6 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     provisioning_start_event=provisioning_start_event,
                 )
                 lifecycle_completed = True
-                targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
                 if _kind_wakes_sweep(kind, targets):
                     # Mutations and explicit wake kinds bypass the backstop.
                     # Read-only calls do not wake recomputation.

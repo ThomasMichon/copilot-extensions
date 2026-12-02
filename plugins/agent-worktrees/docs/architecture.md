@@ -3853,7 +3853,9 @@ commit rejects a changed prior publication or publisher. Under the lock it reche
 priority, governance, elected ownership, resident generation and the observation
 epoch. Hook mutations, native tracking writes, change notifications and
 reactivation invalidate in-flight observations; an active native write also
-prevents publication. A rejected observation retains the prior complete roster
+prevents publication. Explicitly read-only hook, batch and shell traffic leaves
+the epoch unchanged; unknown-scope mutations and lifecycle events still invalidate.
+A rejected observation retains the prior complete roster
 without renewing its freshness. Optional advisory hook files retain their
 separate publisher ownership and never authorize a policy decision.
 An explicit point refresh incorporates its own reconciled record into the

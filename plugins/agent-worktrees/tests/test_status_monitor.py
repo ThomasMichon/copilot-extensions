@@ -5645,15 +5645,24 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path: Pa
 
 
 @pytest.mark.parametrize("phase", ["collection", "serialization"])
-def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: Any) -> None:
+@pytest.mark.parametrize("traffic", [
+    "pre", "post-read", "batch-read", "mixed-read", "shell-read", "post-write", "shell-unknown",
+])
+def test_slow_roster_does_not_starve_real_pretool_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: Any, traffic: str,
+) -> None:
     import socket
 
     from agent_worktrees import allocation_link_runtime, hook_ipc, worktrees_producer
     from agent_worktrees import status_monitor_cutover as smc
     from agent_worktrees.worktrees_runtime import WorktreesRuntime
 
+    original_client = m._load_hook_client_module()
+
     class Client:
-        def _load_sibling(self: Any, _name: Any) -> Any:
+        def _load_sibling(self: Any, name: Any) -> Any:
+            if name in {"tool_call_forms.py", "statelessness_guard.py", "anchor_write_guard.py"}:
+                return original_client._load_sibling(name)
             return object()
 
         def _managed_session_admitted(self: Any, _payload: Any) -> Any:
@@ -5727,9 +5736,45 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path: Path, monk
     monkeypatch.setattr(m, "_resident_hook_decision", policy)
 
     class Server(hook_ipc.HookIpcServer):
+        handler_settled = threading.Event()
+
+        def _on_request_finished(self: Any) -> None:
+            super()._on_request_finished()
+            self.handler_settled.set()
+
         def start(self: Any) -> Any:
+            try:
+                self._start_and_probe()
+            except Exception as error:
+                errors.append(error)
+                raise
+
+        def _start_and_probe(self: Any) -> None:
             super().start()
             owner = runtimes[0]
+            owner.publish("roster-project", [{"id": "prior"}], observed_at=1.0)
+            refreshed = owner._refreshed["roster-project"]
+            invalidates = traffic in {"post-write", "shell-unknown"}
+            native = traffic in {"batch-read", "mixed-read", "shell-read", "shell-unknown"}
+            kind = {
+                "pre": "preToolUse", "post-read": "postToolUse", "post-write": "postToolUse",
+                "batch-read": "nativeToolBatchMutation", "mixed-read": "mixedToolBatchMutation",
+                "shell-read": "shellToolMutation", "shell-unknown": "shellToolMutation",
+            }[traffic]
+            payload: dict[str, Any] = {"cwd": str(tmp_path), "toolName": "view"}
+            if traffic == "post-write":
+                payload.update(toolName="edit", toolArgs={"path": "one"})
+            elif traffic in {"batch-read", "mixed-read"}:
+                payload["toolCalls"] = [{"name": "view", "args": {"path": "one"}}]
+                if traffic == "mixed-read":
+                    payload["toolCalls"].append({
+                        "name": "powershell", "args": {"command": "git status"},
+                    })
+            elif traffic in {"shell-read", "shell-unknown"}:
+                payload.update(
+                    toolName="powershell",
+                    toolArgs={"command": "git status"} if traffic == "shell-read" else {},
+                )
 
             def observe() -> Any:
                 try:
@@ -5750,24 +5795,36 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path: Path, monk
                 assert entered.wait(2), "roster did not reach the held phase"
                 with socket.create_connection(cast(tuple[str, int], self.server.server_address), timeout=1) as conn:
                     conn.sendall(json.dumps({
-                        "version": 1, "token": self.token, "kind": "preToolUse",
-                        "payload": {}, "deadline": time.time() + 0.5,
+                        "version": 1, "token": self.token, "kind": kind,
+                        "hook_generation": self.generation,
+                        "payload": payload, "deadline": time.time() + 0.5,
                     }).encode() + b"\n")
-                    with conn.makefile("rb") as stream:
-                        replies.append(json.loads(stream.readline(65536)))
+                    if native:
+                        assert conn.recv(1) == b""
+                    else:
+                        with conn.makefile("rb") as stream:
+                            replies.append(json.loads(stream.readline(65536)))
+                assert self.handler_settled.wait(1), "hook handler did not settle"
             finally:
                 release.set()
                 worker.join(2)
                 assert not worker.is_alive(), "roster worker did not settle"
-                assert owner.store.read("roster-project")["worktrees"] == []
+                rows = owner.store.read("roster-project")["worktrees"]
+                assert [row["id"] for row in rows] == (["prior"] if invalidates else [])
+                if invalidates:
+                    assert owner._refreshed["roster-project"] == refreshed
+                    assert "changed before publication" in owner._publication_errors["roster-project"]
 
     monkeypatch.setattr(hook_ipc, "HookIpcServer", Server)
     assert m.cmd_status_monitor(argparse.Namespace(interval=5)) == 0
     assert not errors
     assert projects == ["roster-project"]
-    assert len(replies) == 1
-    assert replies[0]["result"]["permissionDecision"] == "deny"
-    assert "fallback" not in replies[0]
+    if traffic in {"pre", "post-read", "post-write"}:
+        assert len(replies) == 1
+        assert replies[0]["result"]["permissionDecision"] == "deny"
+        assert "fallback" not in replies[0]
+    else:
+        assert replies == []
 
 
 @pytest.mark.parametrize("failure", ["deadline", "lifecycle", "busy", "runway"])
