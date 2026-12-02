@@ -74,6 +74,14 @@ result, reach for the helper; if only you and your local branch see it, just run
 git.** The helper never does anything you couldn't do by hand -- it just does the
 invariant-bearing steps the same way every time.
 
+## One fetcher per shared object store
+
+On a machine with more than one checkout or worktree of the same repository,
+one scheduled low-priority job fetches into the shared object store, and the
+checkouts use its remote-tracking refs. Checkouts do not fetch from the remote
+themselves; when one needs a newer ref sooner, it asks that job, which joins
+concurrent requests into one fetch.
+
 ## Pull forward -- build on top of a merged PR
 
 After a PR merges (especially a **squash** merge), the worktree branch still

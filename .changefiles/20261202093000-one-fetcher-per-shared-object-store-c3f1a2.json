@@ -1,0 +1,9 @@
+{
+  "comment": "git-collaboration: one scheduled fetcher per shared object store; checkouts ask it instead of fetching from the remote.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
