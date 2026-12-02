@@ -80,7 +80,7 @@ def _executable(path: Path, text: str) -> None:
 
 def _run_harness(
     tmp_path: Path, uv_stub_body: str, extra_script: str, delays_file: Path
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     harness = tmp_path / "harness.sh"
     harness.write_text(
         "#!/bin/sh\nset -eu\n"
@@ -107,6 +107,7 @@ _warn() { echo "WARN: $*" >&2; }
     # can assert the actual schedule, not just the retry count.
     _executable(fake_bin / "sleep", f'#!/bin/sh\necho "$1" >> "{delays_file}"\nexit 0\n')
     env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+    assert _BASH is not None
     return subprocess.run(
         [_BASH, str(harness)],
         capture_output=True,
@@ -258,6 +259,7 @@ echo "OUT:$out"
         encoding="utf-8",
     )
     harness.chmod(0o755)
+    assert _BASH is not None
     result = subprocess.run(
         [_BASH, str(harness)],
         capture_output=True,
