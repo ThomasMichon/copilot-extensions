@@ -48,8 +48,8 @@ is `/` or ends in redundant separators.
 
 Native skips are not passes. These are isolated source fixtures, not a
 production install, service/startup migration, network acquisition or installed
-adoption. Remaining constructor/feed and removal producers retain
-their separate work and owners.
+adoption. Remaining removal and declared-project producers retain their separate
+work and owners.
 
 When PowerShell Core is already available on POSIX,
 `test_bridge_bootstrap_pwsh_posix.py` reuses six inspection/source/snapshot
@@ -77,3 +77,29 @@ limits. Bridge's detached snapshot control also executes registry discovery
 after its original source tree becomes unavailable, proving bundled parser and
 capture closure rather than only checking copied filenames. These fixture-owned
 controls do not install or operate a production service.
+
+## Application construction and package feeds
+
+`tests/test_bridge_installer_construction.py` in `payload-invocation` executes
+the actual install, versioned update and legacy repair construction sections.
+Each native shell has 12 raw/materialized controls with distinct prepared
+bootstrap/application requirements, poisoned ambient selectors, missing managed
+preparation and repeated successful construction. PowerShell's shared constructor
+retains signed-base/OS policy, and environment restoration is checked on success
+and exception through `tests/test_logger_installer_construction.py`.
+
+The shared `tests/test_logger_installer_feed.py` matrix selects `agent-bridge`
+for 30 actual admission/package-call controls per shell: caller/payload and
+explicit UV configuration, pip environment/file/site precedence, relative paths,
+malformed or missing support, and completed-slot reuse with invalid configuration.
+The package caller's working directory is unchanged; neither ambient pip nor
+ambient Python runs. The detached Windows snapshot executes this feed path after
+the original checkout is unavailable.
+Four update-admission controls reject invalid feed configuration before the
+service-transition boundary while leaving completed-slot reuse independent.
+
+The native workflow gives these controls their own eight-minute packet on
+Ubuntu/macOS Bash and both Windows shells. It requires every case/report without
+skips. Optional POSIX PowerShell compatibility checks are local fixture checks,
+not Windows acceptance. Source-removal/no-flock ingress and the wider producer
+inventory remain separate; these controls do not claim installed adoption.

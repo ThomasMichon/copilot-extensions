@@ -489,6 +489,7 @@ def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
         "installer-bootstrap.sh", "installer-bootstrap.ps1", "bootstrap-uv.sh", "bootstrap-uv.ps1",
         "installer-instance-python-version.txt", "bootstrap-capture.ps1", "bootstrap-capture.exe",
         "native_owned.sh", "native_capture.sh",
+        "installer_pip_index.py",
         "resolve_effective_config.py", "config_schema.py", "config_yaml.py",
     ):
         assert (snapshot / "scripts" / name).is_file(), name
@@ -518,6 +519,29 @@ def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
     )
     assert registry_result.returncode == 0, registry_result.stdout + registry_result.stderr
     assert Path(registry_result.stdout.strip()).samefile(library)
+    from test_bridge_installer_feed import feed_program
+    detached_seed = replace(seed, scripts=snapshot / "scripts", support=snapshot / "scripts")
+    feed_probe = snapshot / "scripts/feed-probe.ps1"
+    feed_probe.write_text(feed_program(detached_seed, shell, False), encoding="utf-8")
+    feed_env = {
+        key: value for key, value in seed.env.items()
+        if not key.startswith("PIP_") and key not in ("UV_CONFIG_FILE", "UV_INDEX_URL", "UV_DEFAULT_INDEX")
+    }
+    feed_proof = seed.root.parent / "snapshot-feed.txt"
+    feed_cwd = seed.root.parent / "snapshot-feed-cwd.txt"
+    feed_env.update(
+        PIP_INDEX_URL="https://snapshot.example.invalid/simple",
+        FEED_INSTALL_PROOF=str(feed_proof), FEED_INSTALL_CWD=str(feed_cwd),
+    )
+    feed_result = subprocess.run(
+        [support._host(shell), "-NoProfile", "-File", str(feed_probe)],
+        capture_output=True, text=True, encoding="utf-8", env=feed_env,
+        cwd=seed.root.parent, timeout=40, creationflags=support.FLAGS,
+    )
+    assert feed_result.returncode == 0, feed_result.stdout + feed_result.stderr
+    assert feed_result.stdout.strip() == "https://snapshot.example.invalid/simple"
+    assert "snapshot.example.invalid" in feed_proof.read_text()
+    assert Path(feed_cwd.read_text()).samefile(seed.root.parent)
     assert all((seed.root / name).read_bytes() == value for name, value in before.items())
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("codespaces_installer_seed", json.dumps({

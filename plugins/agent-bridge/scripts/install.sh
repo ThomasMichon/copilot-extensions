@@ -548,17 +548,19 @@ _venv_healthy() {
     [[ -x "$1/bin/python" && -f "$1/pyvenv.cfg" ]]
 }
 
-_uv_venv_resilient() {
-    local venv_dir="$1"; shift
-    local out rc
-    out="$(invoke_uv_venv_resilient uv "$venv_dir" "$@")"; rc=$?
-    if [[ $rc -eq 0 ]]; then
-        printf '%s\n' "$out"
-        return 0
-    fi
-    printf '%s\n' "$out" >&2
-    return "$rc"
-}
+_create_application_venv() (
+    local support
+    [[ -n "${BRIDGE_INSTALLER_UV:-}" ]] || _initialize_bridge_bootstrap Inspect || return
+    support="$(_bridge_installer_support)" || return
+    . "$support/bootstrap-uv.sh" || return
+    unset UV_CONFIG_FILE BASH_ENV ENV
+    export UV_NO_CONFIG=1
+    invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
+        . "$1/installer-engine.sh" || exit
+        _warn() { printf "%s\n" "$1" >&2; }
+        new_signed_venv "$2" "$3" 3.11
+    ' bridge-application-construction "$support" "$BRIDGE_INSTALLER_UV" "$VENV_DIR"
+)
 
 # === install-contract:v3 versioned-venv helpers (agent-bridge) ===
 _versioned_activate() {
@@ -1565,23 +1567,23 @@ _ensure_uv() {
     return 1
 }
 
-# Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked):
-# uv does not read pip.conf, so derive index-url from pip config / the pip.conf
-# files and export it. No-op where pip has no index (e.g. pristine -- the index
-# then arrives via env / the clean-room fixture).
 _ensure_uv_index() {
     [[ -n "${UV_INDEX_URL:-}${UV_DEFAULT_INDEX:-}" ]] && return 0
-    local idx=""
-    if command -v pip &>/dev/null; then idx="$(pip config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]] && command -v pip3 &>/dev/null; then idx="$(pip3 config get global.index-url 2>/dev/null | tr -d '[:space:]' || true)"; fi
-    if [[ -z "$idx" ]]; then
-        local f
-        for f in "${PIP_CONFIG_FILE:-}" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf /etc/xdg/pip/pip.conf; do
-            [[ -n "$f" && -f "$f" ]] || continue
-            idx="$(sed -n 's/^[[:space:]]*index-url[[:space:]]*=[[:space:]]*//p' "$f" | head -n1 | tr -d '[:space:]')"
-            [[ -n "$idx" ]] && break
-        done
+    local support py idx site_prefix=""
+    support="$(_bridge_installer_support)" || return
+    [[ -f "$support/installer_pip_index.py" ]] || {
+        _fail 'The index reader is not prepared; use the owning source-preparation flow.'
+        return 1
+    }
+    if [[ -n "${VIRTUAL_ENV:-}" && -f "$VIRTUAL_ENV/pyvenv.cfg" ]]; then
+        site_prefix="$VIRTUAL_ENV"
+    elif [[ -n "${CONDA_PREFIX:-}" && -d "$CONDA_PREFIX/conda-meta" ]]; then
+        site_prefix="$CONDA_PREFIX"
     fi
+    [[ -n "${BRIDGE_INSTALLER_UV:-}" ]] || _initialize_bridge_bootstrap Inspect || return
+    py="$(_bootstrap_python)" || return
+    idx="$("$py" -I -B -X utf8 "$support/installer_pip_index.py" \
+        --uv "$BRIDGE_INSTALLER_UV" --site-prefix "$site_prefix" </dev/null)" || return
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
 
@@ -1884,6 +1886,7 @@ _install_slot_build() {
     # #935: toss an INCOMPLETE prior slot first so we never `uv venv
     # --allow-existing` over a half-built corpse (the current/active slot is
     # never tossed). No-op in legacy mode.
+    _ensure_uv_index || return
     # Create venv via uv
     if ! _venv_healthy "$VENV_DIR"; then
         if [[ -x "$VENV_DIR/bin/python" ]]; then
@@ -1891,11 +1894,9 @@ _install_slot_build() {
             rm -rf "$VENV_DIR"
         fi
         _step "Creating venv via uv..."
-        if ! _uv_venv_resilient "$VENV_DIR" --python 3.11 --allow-existing; then
-            if ! _uv_venv_resilient "$VENV_DIR" --allow-existing; then
-                _fail "Failed to create venv at $VENV_DIR"
-                exit 1
-            fi
+        if ! _create_application_venv; then
+            _fail "Failed to create venv at $VENV_DIR"
+            exit 1
         fi
         _ok "Venv created"
     else
@@ -2020,9 +2021,8 @@ _install_slot_build() {
 do_install() {
     _step "agent-bridge install"
 
-    # Prerequisite: uv (self-acquired if absent) + governed-feed index
+    # Prerequisite: uv (self-acquired if absent).
     _ensure_uv || exit 1
-    _ensure_uv_index
 
     _migration_check
 
@@ -2635,9 +2635,7 @@ _update_core() {
         fi
         if ! _venv_healthy "$VENV_DIR"; then
             _step "Building runtime slot versions/$SRC_VERSION..."
-            if ! _uv_venv_resilient "$VENV_DIR" --python 3.11 --allow-existing; then
-                _uv_venv_resilient "$VENV_DIR" --allow-existing || { _fail "Venv build failed (versions/$SRC_VERSION)"; return 1; }
-            fi
+            _create_application_venv || { _fail "Venv build failed (versions/$SRC_VERSION)"; return 1; }
             _ok "Built runtime slot versions/$SRC_VERSION"
         fi
     elif ! _venv_healthy "$VENV_DIR"; then
@@ -2647,9 +2645,7 @@ _update_core() {
             _fail "agent-bridge not installed. Run: install.sh install"
             return 1
         fi
-        if ! _uv_venv_resilient "$VENV_DIR" --python 3.11 --allow-existing; then
-            _uv_venv_resilient "$VENV_DIR" --allow-existing || { _fail "Venv repair failed"; return 1; }
-        fi
+        _create_application_venv || { _fail "Venv repair failed"; return 1; }
         _ok "Venv repaired"
     fi
 
@@ -2844,9 +2840,8 @@ _lifecycle_finish() {
 do_update() {
     _step "agent-bridge update"
 
-    # Prerequisite: uv (self-acquired if absent) + governed-feed index
+    # Prerequisite: uv (self-acquired if absent).
     _ensure_uv || exit 1
-    _ensure_uv_index
 
     # Refuse a downgrade from a stale checkout before touching the live daemon
     # (#1790). Runs first so a rejected update never drains/stops the service.
@@ -2869,6 +2864,7 @@ do_update() {
         _write_deploy_manifest
         return 0
     fi
+    [[ "${SLOT_ADMISSION:-}" == reuse ]] || _ensure_uv_index || return
 
     local active_forward=false
     if _active_is_forward; then
