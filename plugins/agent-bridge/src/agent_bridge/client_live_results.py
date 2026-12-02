@@ -39,6 +39,24 @@ class LiveResultsClientMixin:
             "GET", f"/api/v1/live-sessions/{session_id}/messages/{message_id}/receipt"
         ) or {}
 
+    def get_live_message_inspection(
+        self: LiveResultsClient, session_id: str, message_id: int,
+        *, max_body_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """GET one exact bounded body plus receipt; 426 before sending if unsupported."""
+        from .live_message_inspection import (
+            LIVE_MESSAGE_INSPECTION_CAPABILITY, LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
+        )
+        return protocol_floored_request(
+            self, LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
+            capabilities={
+                LIVE_MESSAGE_INSPECTION_CAPABILITY: LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
+            },
+        )(
+            "GET", f"/api/v1/live-sessions/{session_id}/messages/{message_id}/inspection",
+            params={"max_body_chars": max_body_chars} if max_body_chars is not None else None,
+        ) or {}
+
     def _require_represented_result_snapshots(self: LiveResultsClient) -> None:
         from .client import BridgeClientError
         if not self.daemon_supports(REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION, refresh=True):

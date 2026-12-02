@@ -73,6 +73,7 @@ from ..result_snapshot import (
 )
 from .sessions import _sse_event_stream
 from .live_message_receipts import router as receipt_router
+from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
 
@@ -141,18 +142,7 @@ def _result_history(request: Request, session_id: str) -> tuple[EventLog | None,
 
 
 def _resolve_registration(db: Database, ref: str) -> dict[str, Any] | None:
-    exact = db.get_live_session(ref)
-    if exact is not None:
-        return exact
-    ownership = db.get_worktree_ownership(ref)
-    if ownership:
-        owned = db.get_session(ownership.get("session_id") or "")
-        if owned is not None and owned.get("status") in {"running", "idle"}:
-            return None
-    session_id = db.current_represented_session_for_worktree(
-        ref, now=time.time()
-    )
-    return db.get_live_session(session_id) if session_id else None
+    return resolve_registration_target(db, ref)[0]
 
 
 def _live_liveness(row: dict[str, Any], *, now: float | None = None) -> str | None:
@@ -409,15 +399,17 @@ async def resolve_live_session(handle: str, request: Request, qualified_peer: bo
     return _to_info(row)
 
 
-@router.get("/result-target", response_model=LiveSessionInfo)
-def resolve_live_result_target(handle: str, request: Request) -> LiveSessionInfo:
+@router.get("/result-target", response_model=LiveResultTarget)
+def resolve_live_result_target(handle: str, request: Request) -> LiveResultTarget:
     """Resolve an exact session or readable live/wedged worktree target."""
-    row = _resolve_registration(_db(request), handle)
+    row, inspection_id = resolve_registration_target(_db(request), handle)
     if row is None:
         raise HTTPException(
             status_code=404, detail="no represented result target for handle"
         )
-    return _to_info(row)
+    return LiveResultTarget(
+        **_to_info(row).model_dump(), message_inspection_session_id=inspection_id,
+    )
 
 
 @router.get("/{session_id}", response_model=LiveSessionInfo)

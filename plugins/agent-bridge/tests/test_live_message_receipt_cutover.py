@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import email.message
 import io
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from agent_bridge.client import BridgeClient, BridgeClientError, BridgeConnectionError
+from agent_bridge.client_protocol_floor import hold_protocol_floor as _hold_protocol_floor
 from agent_bridge.client_protocol_floor import protocol_floored_request
 from agent_bridge.protocol import (
     HTTP_PROTOCOL_VERSION,
     LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
     REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION,
 )
-from agent_bridge.session_targeting_cli import _hold_protocol_floor
+from agent_bridge.session_streaming_cli import _cmd_read, _cmd_result
 
 
 class _Response(io.BytesIO):
@@ -33,13 +36,15 @@ class _Response(io.BytesIO):
     (True, HTTP_PROTOCOL_VERSION + 1),
     (True, 1),
 ])
-def test_protocol_fence_rechecks_range_before_each_attempt(monkeypatch, cutover, minimum):
+def test_protocol_fence_rechecks_range_before_each_attempt(
+    monkeypatch: pytest.MonkeyPatch, cutover: bool, minimum: int,
+) -> None:
     base, replacement = "http://127.0.0.1:57585", "http://127.0.0.1:47000"
     client = BridgeClient(base, "test", connect_grace=2, reresolve=lambda: replacement)
     replaced = False
-    posted = []
+    posted: list[str] = []
 
-    def transport(req, timeout=None):
+    def transport(req: urllib.request.Request, timeout: float | None = None) -> _Response:
         nonlocal replaced
         if req.full_url.endswith("/health"):
             return _Response({
@@ -92,10 +97,12 @@ def test_reply_wait_reprobes_the_maximum_floor_before_retry(
             if refusal == "connection-refused":
                 raise urllib.error.URLError(ConnectionRefusedError("retired"))
             raise urllib.error.HTTPError(
-                req.full_url, 503, "unavailable", {},
+                req.full_url, 503, "unavailable", email.message.Message(),
                 io.BytesIO(json.dumps({"detail": refusal}).encode()),
             )
-        if json.loads(req.data).get("wait"):
+        data = req.data
+        assert isinstance(data, bytes)
+        if json.loads(data).get("wait"):
             pytest.fail("must not send a reply-wait POST below the negotiated floor")
         return _Response({"message_id": 7, "replied": False})
 
@@ -152,7 +159,9 @@ def test_reply_wait_can_retry_a_supported_replacement_without_gating_legacy_send
             healths.append(req.full_url)
             return _Response({"protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION})
         posted.append(req.full_url)
-        payload = json.loads(req.data)
+        data = req.data
+        assert isinstance(data, bytes)
+        payload = json.loads(data)
         assert bool(payload.get("wait")) is wait
         if req.full_url.startswith(old_base):
             raise urllib.error.URLError(ConnectionRefusedError("retired"))
@@ -244,7 +253,7 @@ def test_result_history_merging_retries_only_after_a_fresh_floor(
         resources.append(req.full_url)
         if len(resources) == 1:
             raise urllib.error.HTTPError(
-                req.full_url, 503, "unavailable", {},
+                req.full_url, 503, "unavailable", email.message.Message(),
                 io.BytesIO(json.dumps({"detail": "represented history is merging"}).encode()),
             )
         assert replacement_protocol == 7
@@ -252,11 +261,12 @@ def test_result_history_merging_retries_only_after_a_fresh_floor(
 
     monkeypatch.setattr("agent_bridge.client.urllib.request.urlopen", transport)
     monkeypatch.setattr("agent_bridge.client_protocol_floor.time.sleep", lambda _seconds: None)
-    action = {
+    actions: dict[str, Callable[[], dict[str, Any]]] = {
         "snapshot": lambda: client.get_live_result_snapshot("live-1"),
         "detail": lambda: client.expand_live_result_ref("live-1", "opaque"),
         "resolver": lambda: client.resolve_live_result_target("live-1"),
-    }[read]
+    }
+    action = actions[read]
     if replacement_protocol < 7:
         with pytest.raises(BridgeClientError) as error:
             action()
@@ -265,6 +275,42 @@ def test_result_history_merging_retries_only_after_a_fresh_floor(
         assert action()["session_id"] == "live-1"
         assert len(resources) == 2
     assert len(healths) == 3
+
+
+@pytest.mark.parametrize("replacement_supports_inspection", [False, True])
+def test_message_inspection_rechecks_capability_on_the_replacement_daemon(
+    monkeypatch: pytest.MonkeyPatch, replacement_supports_inspection: bool,
+) -> None:
+    original, replacement = "http://127.0.0.1:57585", "http://127.0.0.1:47000"
+    client = BridgeClient(original, "test", connect_grace=2, reresolve=lambda: replacement)
+    reads: list[str] = []
+
+    def transport(req: urllib.request.Request, timeout: float | None = None) -> _Response:
+        on_replacement = req.full_url.startswith(replacement)
+        if req.full_url.endswith("/health"):
+            return _Response({
+                "protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
+                "capabilities": {
+                    "live_message_inspection": int(not on_replacement or replacement_supports_inspection),
+                },
+            })
+        reads.append(req.full_url)
+        assert req.get_method() == "GET"
+        assert req.full_url.endswith("/live-1/messages/7/inspection?max_body_chars=256")
+        if not on_replacement:
+            raise urllib.error.URLError(ConnectionRefusedError("retired"))
+        return _Response({"body": "original"})
+
+    monkeypatch.setattr("agent_bridge.client.urllib.request.urlopen", transport)
+    monkeypatch.setattr("agent_bridge.client_protocol_floor.time.sleep", lambda _seconds: None)
+    if replacement_supports_inspection:
+        assert client.get_live_message_inspection("live-1", 7, max_body_chars=256)["body"] == "original"
+        assert len(reads) == 2 and reads[1].startswith(replacement)
+    else:
+        with pytest.raises(BridgeClientError) as error:
+            client.get_live_message_inspection("live-1", 7, max_body_chars=256)
+        assert error.value.status == 426
+        assert len(reads) == 1 and reads[0].startswith(original)
 
 
 @pytest.mark.parametrize("replacement", ["new-url", "same-url", "pinned"])
@@ -288,7 +334,7 @@ def test_result_target_downgrade_cannot_turn_a_missing_endpoint_into_acp_fallbac
             healths.append(req.full_url)
             return _Response({"protocol_version": 7 if len(healths) == 1 else 6})
         resources.append(req.full_url)
-        raise urllib.error.HTTPError(req.full_url, 404, "missing", {}, io.BytesIO(b"{}"))
+        raise urllib.error.HTTPError(req.full_url, 404, "missing", email.message.Message(), io.BytesIO(b"{}"))
 
     monkeypatch.setattr("agent_bridge.client.urllib.request.urlopen", transport)
     monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: client)
@@ -296,16 +342,16 @@ def test_result_target_downgrade_cannot_turn_a_missing_endpoint_into_acp_fallbac
     monkeypatch.setattr(cli, "_resolve_read_target", lambda *_args: pytest.fail("no ACP read fallback"))
     monkeypatch.setattr(client, "get_result_snapshot", lambda *_args, **_kwargs: pytest.fail("no ACP result fallback"))
     if command == "result":
-        with pytest.raises(SystemExit) as error:
-            cli._cmd_result(argparse.Namespace(session_ref="live-1", expand=None))
-        assert error.value.code == 1
+        with pytest.raises(SystemExit) as exit_error:
+            _cmd_result(argparse.Namespace(session_ref="live-1", expand=None))
+        assert exit_error.value.code == 1
     else:
-        with pytest.raises(BridgeClientError) as error:
+        with pytest.raises(BridgeClientError) as client_error:
             if command == "read":
-                cli._cmd_read(argparse.Namespace(session_id="live-1"))
+                _cmd_read(argparse.Namespace(session_id="live-1"))
             else:
                 client.resolve_live_result_target("live-1")
-        assert error.value.status == 426
+        assert client_error.value.status == 426
     assert resources == [] and len(healths) == 2
 
 
@@ -324,7 +370,7 @@ def test_history_merging_retry_is_bounded_and_never_repeats_a_post(
             return _Response({"protocol_version": 7})
         resources.append(req.full_url)
         raise urllib.error.HTTPError(
-            req.full_url, 503, "unavailable", {},
+            req.full_url, 503, "unavailable", email.message.Message(),
             io.BytesIO(json.dumps({"detail": "represented history is merging"}).encode()),
         )
 
@@ -372,7 +418,7 @@ def test_supported_result_retry_invalidates_cached_capabilities_before_discovery
             if refusal == "connection-refused":
                 raise urllib.error.URLError(ConnectionRefusedError("retired"))
             raise urllib.error.HTTPError(
-                req.full_url, 503, "unavailable", {},
+                req.full_url, 503, "unavailable", email.message.Message(),
                 io.BytesIO(json.dumps({"detail": refusal}).encode()),
             )
         return _Response({"session_id": "live-1"})
@@ -418,7 +464,9 @@ def test_cached_negative_capability_is_refreshed_before_rejecting_an_upgrade(
         if path.endswith("/result-target"):
             return _Response({"session_id": "live-1"})
         if path.endswith("/messages"):
-            assert json.loads(req.data)["wait"] is True
+            data = req.data
+            assert isinstance(data, bytes)
+            assert json.loads(data)["wait"] is True
             return _Response({"message_id": 7})
         return _Response({"message_id": 7, "identity": {"snapshot_session_id": "live-1"}})
 
@@ -429,15 +477,15 @@ def test_cached_negative_capability_is_refreshed_before_rejecting_an_upgrade(
     monkeypatch.setattr(client, "get_result_snapshot", lambda *_args, **_kwargs: pytest.fail("no ACP result fallback"))
     assert client.daemon_supports(floor) is False
     current[0] = floor
-    actions = {
+    actions: dict[str, Callable[[], object]] = {
         "receipt": lambda: client.get_live_message_receipt("live-1", 7),
         "wait": lambda: client.send_live_message("live-1", sender="peer", body="continue",
                                                wait=True, wait_timeout=0),
         "snapshot": lambda: client.get_live_result_snapshot("live-1"),
         "detail": lambda: client.expand_live_result_ref("live-1", "opaque"),
         "resolver": lambda: client.resolve_live_result_target("live-1"),
-        "read": lambda: cli._cmd_read(argparse.Namespace(session_id="live-1", json=True)),
-        "result": lambda: cli._cmd_result(argparse.Namespace(
+        "read": lambda: _cmd_read(argparse.Namespace(session_id="live-1", json=True)),
+        "result": lambda: _cmd_result(argparse.Namespace(
             session_ref="live-1", expand=None, position=None,
             max_items=None, max_text_chars=None, json=True,
         )),

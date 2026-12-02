@@ -60,7 +60,7 @@ delegated-agent facade.
 | Hand off context | `handoff` | `POST .../handoff` | A successor session is created and linked |
 | Rebuild a damaged relay log | No CLI verb; the watchdog may trigger it internally | Authenticated `POST .../resync` | Event log is rebuilt from downstream replay and delivery cursors reset |
 | Message a represented interactive session | `send <live-handle>`; optional `--wait-reply` | `POST /api/v1/live-sessions/{id}/messages` | Immediate admission receipt; SDK acceptance and consumption are distinct; optional bounded post-consumption reply evidence requires HTTP protocol 39 |
-| Observe a busy represented peer | `read <live-handle> --message-id N --json` | `GET .../result` plus `GET .../messages/{id}/receipt` | Bounded activity, pending inbox metadata, recent output, and a cursor-neutral message receipt (HTTP protocol 39) |
+| Observe a busy represented peer | `read <live-handle> --message-id N --json` | `GET .../result` plus `GET .../messages/{id}/inspection` when supported, otherwise `GET .../messages/{id}/receipt` | Bounded activity, pending inbox metadata, recent output and the original message with its unchanged receipt; body inspection requires `live_message_inspection: 1` |
 | Wait for represented delivery, not turn end | `send <live-handle> --wait --wait-timeout 120` | `POST .../delivery`, capability `live_delivery_observation: 1` | Exact consumption, fresh pending question/permission/mute observation, or accepted timeout; no reply required |
 | Re-observe the same delivery | `delivery-receipt <original-session-id> <message-id> [--timeout 120]` | `POST .../messages/{id}/delivery`, same capability | Receipt plus current delivery attention without another prompt or cursor movement |
 | Admit an exact live CLI prompt | `send <exact-session-id> --live-exact` with the exact expected session, key, sender and stdin prompt | `POST .../messages/keyed-exact/v1`, capability `live_keyed_receipt: 1` | Original live inbox receipt; no alias, ACP, queue or native replacement |
@@ -80,6 +80,52 @@ gate before selecting the legacy hosted surface; a cached positive still enters
 the fresh resolver guard, so downgrade refusal does not become an ACP fallback.
 A synthetic admission receipt whose evidence is no longer current does not advertise a
 message-specific receipt read; the CLI instead offers session-state inspection.
+
+### Original admitted-message inspection
+
+`read SESSION --message-id N` adds `message_body` alongside the existing
+`message_receipt`. The body is the original admitted input, not a reply or
+proof that the receiver understood it. The authenticated
+`GET /api/v1/live-sessions/SESSION/messages/N/inspection` route requires
+`live_message_inspection: 1` on a daemon supporting HTTP protocol 39 or later.
+The client checks the serving endpoint's capability before each attempt,
+including a retry after cutover. This is additive; receipt-only callers and
+the receipt endpoint retain their existing contract.
+
+The route matches the stored session or the immutable original admission
+target. It does not follow session aliases. A wrong session/message pair
+returns 404. Control bodies are withheld. Other bodies return an attributed
+prefix, original character count, returned character count and truncation flag.
+The default body limit is 4,000 characters, with an explicit range of 1 through
+20,000. The CLI's `--max-text-chars` also bounds this body independently of the
+result snapshot. Inspection neither acknowledges nor submits input, moves a
+cursor, changes lifecycle state, nor enrolls a receiver.
+
+The result-target resolver returns `message_inspection_session_id` with the
+snapshot target. A worktree handle pins both reads to the selected session;
+an original session alias keeps its original inspection identity even when
+the result snapshot resolves to a successor. The CLI uses that single
+resolution, not a second registration lookup. Without the additive resolver
+field, it retains the caller's original target rather than guessing an alias.
+
+An older provider retains the receipt-only CLI read and reports
+`message_body.availability: unsupported_by_daemon`; an exact inspection miss
+reports `not_found_for_exact_session`. Neither result means the body is empty
+or the message was not admitted. Other provider failures remain errors rather
+than becoming receipt-only success. Existing receipt lookup may retain alias
+semantics; a receipt alone is not evidence that a different session owns the
+original body. When the body read misses, the CLI looks up the receipt under
+the original inspection identity first and then under the represented session.
+A 404 from both reports `message_receipt: null`; any other receipt failure
+remains an error.
+
+The message-specific read also works after the live registration is gone.
+The CLI then uses the caller's exact target as both the inspection and receipt
+identity and reports `live_registration: not_found`. A daemon without
+live-message receipt support refuses before any lookup. The command exits 1
+when it finds neither a retained receipt nor an available or withheld body.
+Session-state output (activity, pending inbox and recent output) is not part of
+this retained-evidence read.
 
 Explicit [native-send settlement](native-send-settlement.md) uses the original
 journal and a persistent original-key exclusion through a negotiated front door.
