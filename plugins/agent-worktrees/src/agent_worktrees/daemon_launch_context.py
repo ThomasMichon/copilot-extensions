@@ -79,9 +79,10 @@ def build(
     """Apply the caller's current case-insensitive selectors and exclusions.
 
     The resident retains installation context and plugin-root selectors:
-    dropping them can redirect a cell to the legacy runtime root. An
-    application-slot resident also retains the profile whose footprint
-    selection admitted it, rather than re-reading another profile's selector.
+    dropping them can redirect a cell to the legacy runtime root. When
+    ``keep_profile_env`` is set (an application-slot resident), a refresh
+    also keeps the profile whose footprint selection admitted it, rather
+    than re-reading another profile's selector.
     Session IDs and credential exclusions apply after fresh OS data and
     overrides merge.
     One-operation configuration reports never become resident context.
