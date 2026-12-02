@@ -1,11 +1,14 @@
 """Durable, persistent embedding-engine daemon management.
 
 The engine runs as a long-lived, **warm** daemon from a **durable venv**
-(``AGENT_INDEX_ENGINE_HOME``, default ``~/.agent-index/engine``) that lives
-**outside** the versioned service runtime -- so a routine service version cutover
-never rebuilds the model stack or restarts the engine (effort
-agent-index-engine-daemon; vision §warm-durable-engine). The light, torch-free
-service runs in ``external`` engine mode and only *talks* to this daemon.
+that lives **outside** the versioned service runtime -- so a routine service
+version cutover never rebuilds the model stack or restarts the engine (effort
+agent-index-engine-daemon; vision §warm-durable-engine). The engine root is an
+explicit ``AGENT_INDEX_ENGINE_HOME``; else, when this app runs from a Manager
+version slot, the sibling ``agent-index-engine`` application once Manager has
+recorded its active slot; else the legacy ``~/.agent-index/engine``. The light,
+torch-free service runs in ``external`` engine mode and only *talks* to this
+daemon.
 
 This module manages the daemon's lifecycle **cross-platform**: resolve the durable
 venv's interpreter, start the engine detached + persistent, probe ``/health``, and
@@ -61,21 +64,71 @@ class EngineRuntimeAdmissionError(RuntimeError):
         )
 
 
+ENGINE_APPLICATION = "agent-index-engine"
+_ENGINE_SELECTORS = ("current-version", "last-known-good")
+
+
+def _has_engine_selector(root: Path) -> bool:
+    return any((root / name).exists() or (root / name).is_symlink() for name in _ENGINE_SELECTORS)
+
+
+def _own_application_slot() -> Path | None:
+    """This process's Manager version slot, when it runs from ``versions/<v>/.venv``."""
+    prefix = Path(os.path.abspath(sys.prefix))
+    slot = prefix.parent
+    if prefix.name != ".venv" or slot.parent.name != "versions":
+        return None
+    return slot if (slot / "application.json").is_file() else None
+
+
+def manager_engine_home() -> Path | None:
+    """The Manager-owned engine root beside this app, once it has a recorded selection.
+
+    Manager installs every application under one apps root as
+    ``<apps>/<name>/versions/<version>``; the engine is the sibling
+    ``<apps>/agent-index-engine``. Only a root whose ``current-version`` or
+    ``last-known-good`` selector exists counts as recorded.
+    """
+    slot = _own_application_slot()
+    if slot is None:
+        return None
+    root = slot.parent.parent.parent / ENGINE_APPLICATION
+    return root if _has_engine_selector(root) else None
+
+
 def engine_home() -> Path:
-    """Lexical absolute durable engine root, never a dereferenced filesystem alias."""
+    """Lexical absolute durable engine root, never a dereferenced filesystem alias.
+
+    An explicit ``AGENT_INDEX_ENGINE_HOME`` wins; otherwise a Manager-recorded
+    sibling engine application; otherwise the legacy durable root.
+    """
+    explicit = os.environ.get("AGENT_INDEX_ENGINE_HOME")
+    if explicit is None:
+        managed = manager_engine_home()
+        if managed is not None:
+            return managed
     _default = "~/.agent-index/engine"  # marketplace-isolation: allow legacy-compatibility
-    return Path(os.path.abspath(Path(
-        os.environ.get("AGENT_INDEX_ENGINE_HOME", _default)
-    ).expanduser()))
+    return Path(os.path.abspath(Path(explicit if explicit is not None else _default).expanduser()))
+
+
+def _engine_resolver_source(home: Path) -> Path:
+    """The engine root's staged resolver, else this Manager slot's own bootstrap copy."""
+    helper = home / "versioned_runtime.py"
+    if helper.is_file():
+        return helper
+    slot = _own_application_slot()
+    if slot is not None:
+        bootstrap = slot / ".runtime-bootstrap" / "versioned_runtime.py"
+        if bootstrap.is_file() and not bootstrap.is_symlink():
+            return bootstrap
+    return helper
 
 
 def engine_venv_python(home: Path | None = None) -> Path:
     """Resolve a completed engine slot, retaining pre-migration legacy engines."""
     home = home or engine_home()
-    helper = home / "versioned_runtime.py"
-    if any((home / name).exists() or (home / name).is_symlink() for name in (
-        "current-version", "last-known-good",
-    )):
+    if _has_engine_selector(home):
+        helper = _engine_resolver_source(home)
         spec = importlib.util.spec_from_file_location("_agent_index_engine_runtime", helper)
         if spec is None or spec.loader is None:
             raise FileNotFoundError("Durable engine runtime resolver is unavailable")

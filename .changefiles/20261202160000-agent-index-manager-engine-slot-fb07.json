@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve the index engine from the Manager-recorded agent-index-engine application slot when agent-index runs as a Manager-installed application, keeping the legacy engine home as the fallback.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}

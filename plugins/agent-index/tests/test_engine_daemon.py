@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import importlib.util
 import subprocess
+import sys
 import time
 
 import pytest
@@ -197,6 +198,80 @@ def test_first_engine_migration_uses_published_selector(tmp_path: Path, selector
     (tmp_path / selector).write_text("2.0.0\n")
     assert daemon.engine_venv_python(tmp_path) == candidate
     assert legacy.read_bytes() == b"legacy"
+
+
+def _manager_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An apps root whose running agent-index slot carries Manager's bootstrap resolver."""
+    apps = tmp_path / "apps"
+    slot = apps / "agent-index/versions/1.0.0"
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir(parents=True)
+    (slot / ".venv").mkdir()
+    (slot / "application.json").write_text(json.dumps({"name": "agent-index"}))
+    _stage_engine_resolver(bootstrap)
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
+    monkeypatch.delenv("AGENT_INDEX_ENGINE_HOME", raising=False)
+    return apps
+
+
+def _manager_engine_slot(root: Path, version: str) -> Path:
+    slot = root / "versions" / version
+    py = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"")
+    (slot / ".install-complete.json").write_text(json.dumps({
+        "version": version, "completed_at": "2026-12-01T00:00:00Z",
+        "pid": 1, "payload_hash": "b" * 64,
+    }))
+    (root / "current-version").write_text(version + "\n")
+    return py
+
+
+def test_manager_recorded_engine_slot_is_preferred(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    root = apps / daemon.ENGINE_APPLICATION
+    selected = _manager_engine_slot(root, "0.1.0")
+    monkeypatch.setattr(daemon, "health", lambda host, port: {"status": "unreachable"})
+    assert not (root / "versioned_runtime.py").exists()
+    assert daemon.engine_home() == root
+    assert daemon.engine_venv_python() == selected
+    report = daemon.status()
+    assert report["engine_home"] == str(root)
+    assert report["venv_python"] == str(selected)
+    assert report["provisioned"] is True
+
+
+def test_explicit_engine_home_overrides_manager_slot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOME", str(tmp_path / "explicit"))
+    assert daemon.engine_home() == tmp_path / "explicit"
+
+
+def test_unrecorded_manager_engine_falls_back_to_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    (apps / daemon.ENGINE_APPLICATION / "versions/0.1.0").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    assert daemon.manager_engine_home() is None
+    assert daemon.engine_home() == tmp_path / "home/.agent-index/engine"
+
+
+def test_missing_manager_and_legacy_engine_keeps_provisioning_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _manager_apps(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr(daemon, "is_healthy", lambda host, port: False)
+    with pytest.raises(FileNotFoundError, match="durable engine venv not found"):
+        daemon.start()
 
 
 def test_engine_endpoint_env(monkeypatch: pytest.MonkeyPatch) -> None:
