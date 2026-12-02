@@ -166,6 +166,8 @@ def select_local_machine(
 
 
 def _git_toplevel(cwd: Path) -> Path | None:
+    """Resolve a checkout or its materialized bare anchor without foreign selectors."""
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     try:
         from agent_procutil import no_window_kwargs
 
@@ -178,14 +180,34 @@ def _git_toplevel(cwd: Path) -> Path | None:
             stdin=subprocess.DEVNULL,
             # Inherited GIT_DIR/GIT_WORK_TREE would override -C and select
             # another repository's marketplaces.
-            env={key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")},
+            env=environment,
+            **no_window_kwargs(),
+        )
+        if done.returncode == 0 and done.stdout.strip():
+            return Path(done.stdout.strip())
+        # Managed bare anchors can retain project files beside .git. They
+        # have no Git work tree, but their own trusted settings still apply.
+        bare = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--is-bare-repository", "--absolute-git-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+            env=environment,
             **no_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if done.returncode != 0 or not done.stdout.strip():
+    fields = bare.stdout.strip().splitlines()
+    if bare.returncode != 0 or len(fields) != 2 or fields[0] != "true":
         return None
-    return Path(done.stdout.strip())
+    git_dir = Path(fields[1]).resolve()
+    root = git_dir.parent
+    selected = cwd.resolve()
+    if git_dir.name != ".git" or not _within(selected, root) or _within(selected, git_dir):
+        return None
+    return root
 
 
 def _read_json(path: Path) -> Any:

@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from agent_procutil import no_window_kwargs
 
 from agent_ssh import __main__ as cli
 from agent_ssh import driver as d
@@ -196,6 +198,49 @@ def test_find_module_directory_marketplace(tmp_path, manifest):
     found = d.find_module(DRIVER, repo, home=home, payload_root=lambda: None)
     sub = "providers/example" if manifest else "example-provider"
     assert found == (repo / "plugins-src" / sub / "transports" / "example" / "module.yaml").resolve()
+
+
+@pytest.mark.parametrize(
+    "trusted,enabled,expected",
+    [(True, True, "ready"), (False, True, "failed"), (True, False, "failed")],
+)
+def test_dependency_command_resolves_materialized_bare_anchor(
+    tmp_path, monkeypatch, trusted, enabled, expected,
+):
+    repo = _repo_with_directory_marketplace(tmp_path, enabled=enabled)
+    subprocess.run(["git", "-C", str(repo), "config", "core.bare", "true"], check=True)
+    machines = _write_machines(repo)
+    home = _copilot(tmp_path / "home", trusted=[repo] if trusted else [])
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "foreign" / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "foreign"))
+
+    completed = subprocess.run([
+        sys.executable, "-m", "agent_ssh", "driver-dependencies", "--project-root", str(repo),
+        "--machines", str(machines), "--apply", "--json",
+    ], capture_output=True, text=True, timeout=30, **no_window_kwargs())
+    result = json.loads(completed.stdout)
+    assert result["state"] == expected
+    assert completed.returncode == (0 if expected == "ready" else 1)
+    if not trusted:
+        assert "not a trusted Copilot folder" in result["detail"]
+    elif not enabled:
+        assert "disabled" in result["detail"]
+    else:
+        from agent_ssh.driver_dependencies import selected_dependencies
+
+        module = repo / "plugins-src" / "providers" / "example" / "transports" / "example" / "module.yaml"
+        with module.open("a", encoding="utf-8") as stream:
+            stream.write("runtimeDependencies: [example-provider/runtime]\n")
+        assert selected_dependencies(repo, machines) == ("example-provider/runtime",)
+
+
+def test_bare_anchor_lookup_does_not_promote_git_metadata(tmp_path):
+    repo = _repo_with_directory_marketplace(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "config", "core.bare", "true"], check=True)
+    home = _copilot(tmp_path / "home", trusted=[repo])
+    with pytest.raises(d.DriverError, match="not found"):
+        d.find_module(DRIVER, repo / ".git", home=home, payload_root=lambda: None)
 
 
 def test_directory_marketplace_wins_over_installed_copy(tmp_path):

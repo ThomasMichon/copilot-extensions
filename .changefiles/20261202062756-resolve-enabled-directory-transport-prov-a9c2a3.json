@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve enabled directory transport providers from trusted materialized bare anchors",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}
