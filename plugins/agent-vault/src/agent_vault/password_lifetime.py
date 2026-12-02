@@ -20,9 +20,11 @@ def configured_password_ttl(default: int) -> int:
     from .config import load_global_config
 
     data = load_global_config(strict=True)
-    value = data.get("password_ttl_seconds", default)
-    if type(value) is not int or value < 0:
-        raise ValueError("password_ttl_seconds must be a nonnegative integer")
+    value = default
+    if "password_ttl_seconds" in data:
+        value = data["password_ttl_seconds"]
+        if type(value) is not int or value < 0:
+            raise ValueError("password_ttl_seconds must be a nonnegative integer")
     override = os.environ.get("VAULT_PASSWORD_TTL")
     if override is not None:
         try:

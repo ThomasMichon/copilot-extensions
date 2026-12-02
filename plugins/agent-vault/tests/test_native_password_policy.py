@@ -78,6 +78,16 @@ def test_missing_native_policy_preserves_generic_default(native_policy: Path) ->
     assert prepare().password_ttl == 3600
 
 
+@pytest.mark.parametrize("override", ["-1", "0", "17"])
+def test_startup_environment_without_native_policy_keeps_override(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch, override: str,
+) -> None:
+    # Mirrors an override present before import, so the module fallback already matches it.
+    monkeypatch.setenv("VAULT_PASSWORD_TTL", override)
+    monkeypatch.setattr(service, "PASSWORD_TTL", int(override))
+    assert prepare().password_ttl == int(override)
+
+
 @pytest.mark.parametrize("override", ["17", "0", "-1"])
 def test_explicit_environment_wins_over_native_policy(
     native_policy: Path, monkeypatch: pytest.MonkeyPatch, override: str,
