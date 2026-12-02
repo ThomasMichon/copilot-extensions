@@ -56,6 +56,16 @@ def pr_branch_non_fast_forward_hint(*, retry_command: str) -> str:
     )
 
 
+PUSH_TIMEOUT_OVERRIDE_HINT = (
+    "If the repository's pre-push hook legitimately needs longer (for example "
+    "on a busy host), raise the per-attempt bound with "
+    "'pr.push_timeout_seconds' (for example 600) in the repository's "
+    ".copilot-extensions/agent-worktrees/config.yaml, or in the machine-local "
+    "'repos.<name>.pr' block. A timeout still kills the whole push/hook "
+    "process tree."
+)
+
+
 def push_failure_detail(result: object) -> str:
     """Best-effort failure detail for PushResult-like objects."""
     detail = getattr(result, "failure_detail", "")
@@ -68,6 +78,10 @@ def push_failure_detail(result: object) -> str:
         parts.append(f"git (stdout): {stdout}")
     if stderr:
         parts.append(f"git (stderr): {stderr}")
+    # push_timeout.message() names only stall causes; point slow but valid
+    # hooks at the existing bound override.
+    if stderr.startswith("git push timed out after "):
+        parts.append(PUSH_TIMEOUT_OVERRIDE_HINT)
     return ("\n" + "\n".join(parts)) if parts else ""
 
 
