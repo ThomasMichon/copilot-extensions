@@ -16,6 +16,7 @@ from test_codespaces_installer_bootstrap import (
 from test_bridge_installer_construction import test_bridge_application_construction as _construction_case
 from test_bridge_installer_feed import test_bridge_feed_precedes_service_transition as _preflight_case
 from test_logger_installer_feed import test_logger_feed_discovery as _feed_case
+from test_bridge_prepared_uninstall import native_removal_driver_case
 
 pytestmark = [
     pytest.mark.portfolio_tier("T2"), pytest.mark.effect("process"),
@@ -66,3 +67,13 @@ def test_bridge_pwsh_posix_construction_compatibility(
             seed, shell, materialized, "install" if scenario == "unprepared" else scenario,
             "unprepared" if scenario == "unprepared" else "build", record_property,
         )
+
+
+@pytest.mark.parametrize("shell", ("pwsh",))
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+@pytest.mark.parametrize("scenario", ("missing-uv", "cached-uv", "stalled-driver-selection"))
+def test_bridge_pwsh_posix_driver_capture_compatibility(
+    seed: Seed, shell: str, materialized: bool, scenario: str,
+) -> None:
+    native_removal_driver_case(seed, shell, materialized, scenario, actual_entry=False)

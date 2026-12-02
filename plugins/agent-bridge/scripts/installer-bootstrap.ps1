@@ -40,7 +40,8 @@ function Get-BridgeInstallerSupport {
 function Initialize-BridgeBootstrap {
     param(
         [ValidateSet('Inspect', 'Prepare')][string]$Operation = 'Inspect',
-        [ValidateRange(1, 2147483647)][int]$TimeoutMilliseconds = 480000
+        [ValidateRange(1, 2147483647)][int]$TimeoutMilliseconds = 480000,
+        [scriptblock]$InvokeSelected
     )
     $support = Get-BridgeInstallerSupport
     . (Join-Path $support 'bootstrap-uv.ps1')
@@ -79,4 +80,5 @@ function Initialize-BridgeBootstrap {
     if ($probe.ExitCode -ne 0) { throw 'Managed installer Python does not satisfy the helper requirement.' }
     $script:BridgeInstallerSelection = $selection
     $env:PATH = (Split-Path -Parent $uv) + [IO.Path]::PathSeparator + $env:PATH
+    if ($InvokeSelected) { & $InvokeSelected $selection $support $capture }
 }

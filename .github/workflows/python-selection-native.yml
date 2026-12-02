@@ -3468,7 +3468,7 @@ jobs:
           python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-removal').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          expected=28 if os.environ['BRIDGE_QUALIFICATION_SHELL']=='bash' else 32;
+          expected=28 if os.environ['BRIDGE_QUALIFICATION_SHELL']=='bash' else 34;
           assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')

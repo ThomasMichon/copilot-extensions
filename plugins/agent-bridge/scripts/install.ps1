@@ -160,13 +160,18 @@ if ($env:OS -eq 'Windows_NT' -and
     try {
         if ($Action -eq 'uninstall') {
             . (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
-            Initialize-BridgeBootstrap -Operation Inspect -TimeoutMilliseconds 30000
-            $bootstrapOptions.BootstrapDirectory = Get-BridgeInstallerSupport
+            $driverEntry = Initialize-BridgeBootstrap -Operation Inspect -TimeoutMilliseconds 30000 -InvokeSelected {
+                param($selection, $support, $capture)
+                Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
+                    -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
+                    -BootstrapDirectory $support -BootstrapCapture $capture
+            }
+        } else {
+            $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
+                -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
+                -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+                @bootstrapOptions
         }
-        $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
-            -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
-            -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
-            @bootstrapOptions
     } finally {
         $env:PATH = $driverPath
     }

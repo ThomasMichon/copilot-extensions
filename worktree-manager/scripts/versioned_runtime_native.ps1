@@ -155,7 +155,8 @@ function Enter-NativeInstallerDriver {
         [string]$WheelPython,
         [string]$WheelUv,
         [string]$BootstrapPython,
-        [string]$BootstrapDirectory = $PSScriptRoot
+        [string]$BootstrapDirectory = $PSScriptRoot,
+        [scriptblock]$BootstrapCapture
     )
     if ($BootstrapPython -and (
         $Action -notin @('install', 'update', 'provision') -or
@@ -169,7 +170,7 @@ function Enter-NativeInstallerDriver {
         elseif ($BootstrapPython) { $BootstrapPython }
         else {
             Resolve-NativeBootstrapPython -Action $Action -Root $Root `
-                -BootstrapDirectory $BootstrapDirectory
+                -BootstrapDirectory $BootstrapDirectory -InvokeCaptured $BootstrapCapture
         }
     if (-not $python) { throw 'Native install and uninstall require the prepared uv-managed bootstrap Python; removal requires it outside the runtime' }
     $arguments = @('-I', '-S', '-B', '-X', 'utf8',
