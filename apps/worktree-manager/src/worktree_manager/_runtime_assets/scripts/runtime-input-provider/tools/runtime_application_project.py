@@ -27,10 +27,12 @@ _START_CALLBACKS = {
     "agent-bridge", "agent-codespaces", "agent-containers",
     "agent-dispatch", "agent-dispatch-service", "agent-index",
     "agent-pull-requests", "agent-vault", "agent-index-engine",
-    "agent-index-service", "agent-ssh-service", "agent-chat-service",
+    "agent-index-service", "agent-ssh-service",
 }
 _NO_CALLBACKS = {
     "agent-logger", "agent-machines", "agent-ssh", "budget-guidance", "fleet-manager", "agent-remote-driver",
+    "agent-pull-requests-service",
+    "agent-chat-service",
 }
 
 
@@ -73,7 +75,7 @@ def install_callbacks(
         return list(declaration["setup"]), list(declaration["start"])
     if name == "worktree-manager":
         return [], []
-    if name in {"agent-mcp", "agent-worktrees", "agent-pull-requests-service"} or (
+    if name in {"agent-mcp", "agent-worktrees"} or (
         name == "fleet-manager" and "gateway-host" in extras
     ):
         return ["__source-setup"], ["__source-start"]
