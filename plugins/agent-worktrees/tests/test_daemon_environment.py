@@ -162,9 +162,10 @@ def test_fresh_daemon_retains_only_selected_gh_directory(
 def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
     from agent_worktrees.daemon_launch_context import build
 
-    selected = str(tmp_path / "selected-profile")
-    inherited = {"USERPROFILE": selected, "HOME": selected, "PATH": "fixture"}
-    other = {"USERPROFILE": str(tmp_path / "os-profile"), "HOME": str(tmp_path / "os-profile")}
+    keys = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")
+    selected = {key: str(tmp_path / "selected-profile" / key) for key in keys}
+    other = {key: str(tmp_path / "os-profile" / key) for key in keys}
+    inherited = {**selected, "PATH": "fixture"}
 
     def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
         return {**other, **overrides}
@@ -173,8 +174,9 @@ def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
         return build(inherited, refresh=True, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
                      auth_excluded=(), scoped=(), paths=(), profile=profile)
 
-    assert launch(profile=True)["USERPROFILE"] == selected
-    assert launch(profile=False)["USERPROFILE"] == other["USERPROFILE"]
+    kept, refreshed = launch(profile=True), launch(profile=False)
+    assert {key: kept[key] for key in keys} == selected
+    assert {key: refreshed[key] for key in keys} == other
 
 
 def test_contained_daemon_never_replaces_sandbox_roots(

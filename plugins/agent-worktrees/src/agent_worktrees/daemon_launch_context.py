@@ -80,8 +80,8 @@ def build(
     dropping them can redirect a cell to the legacy runtime root. An
     application-slot resident also retains the profile whose footprint
     selection admitted it, rather than re-reading another profile's selector.
-    Session IDs
-    and credential exclusions apply after fresh OS data and overrides merge.
+    Session IDs and credential exclusions apply after fresh OS data and
+    overrides merge.
     One-operation configuration reports never become resident context.
     Path-valued selectors are anchored before changing the child's cwd.
     """
