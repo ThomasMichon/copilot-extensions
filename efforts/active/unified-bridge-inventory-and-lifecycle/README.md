@@ -1077,7 +1077,10 @@ Installed fleet adoption is not claimed.
   explicit prior-provider limitations and the shared output bounds.
   Source #15241 is merged into `dev` as `b232570536`
   ([merge record](journal/2026/12.01-message-inspection.md#review-and-merge)).
-  Main promotion, released-content verification and installed consumers remain.
+  Its 18 released content paths match Main `bb46f21de412`, Bridge
+  `0.9.612-dev1`, after promotion `46854033657` and #15251
+  ([release record](journal/2026/12.01-message-inspection.md#release)).
+  Installed consumers remain.
 - [ ] Reconcile the failed qualified live-address return with current resolution;
   preserve explicit source failures, conflicting scope and exact native binding.
 - [ ] Align legacy live handles, automatic peer return and scoped session
@@ -1294,7 +1297,8 @@ Installed fleet adoption is not claimed.
   truthful receipt state without submission, acknowledgement, cursor movement,
   alias following or a native lifecycle effect.
   Merged source #15241 proves this with a real module-CLI subprocess against
-  the Bridge application. The released runtime and installed consumers remain.
+  the Bridge application. It is released in Main `bb46f21de412`, Bridge
+  `0.9.612-dev1`. Installed consumers remain.
 - [x] Realistic source/process fixtures show no active phantom after a Copilot
   process changes native sessions while its extension survives. Stopped, failed,
   replaced and exited conversations retain truthful non-active or unknown evidence.
@@ -1361,7 +1365,7 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
-- [2026-12-01](journal/2026/12.01-message-inspection.md) - Bounded original-message inspection, retained source corrections and merge.
+- [2026-12-01](journal/2026/12.01-message-inspection.md) - Bounded original-message inspection, retained source corrections, merge and release.
 - [2026-11-30](journal/2026/11.30-acp-hosting-and-admission.md) - Failed dedicated ACP run, deadline disposition and retained-hosting/admission correction.
 - [2026-11-30](journal/2026/11.30-registry-read-stall.md) - Registry-read stall correction, source merge and pending owner-led revalidation.
 - [2026-11-29](journal/2026/11.29-passive-scoped-inventory.md) - Passive cold-cache counterexample and exact native identity correction.
