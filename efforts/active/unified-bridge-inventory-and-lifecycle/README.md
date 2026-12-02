@@ -1354,10 +1354,15 @@ Installed fleet adoption is not claimed.
   history; unrelated owners and original message IDs remain intact.
 - [ ] Anchor allocation and both break-glass exceptions enforce repository
   eligibility and current custody before effects.
-- [ ] Reconcile five ordinary-inbox alias and retirement test expectations with
+- [x] Reconcile five ordinary-inbox alias and retirement test expectations with
   the retained-input contract through the existing inbox owner. Preserve distinct
   legacy-row coverage and original native receipt ownership; do not weaken the
   implementation or required CI to make those assertions pass.
+  #15241 keeps retained receipts on their admitting session and runs the four
+  affected rename and retirement tests in retained and legacy modes. The
+  direct legacy-row retirement test keeps its assertions. At `dev`
+  `b4aff8aaf8`, the receipt, cutover and result-snapshot files pass all 295
+  tests.
 - [x] Focused unit/Node tests, Python lint/typing, install-contract and required
   source CI pass for the exact published source.
   #15183 qualifies all 11,507 admitted units, 18 changed Python files on both
