@@ -1,0 +1,9 @@
+{
+  "comment": "Add bounded, cursor-neutral inspection of an admitted live message's original body (read --message-id), keep retained receipts on their original session, and compare only naming fields when topology profiles repeat a reporter machine.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

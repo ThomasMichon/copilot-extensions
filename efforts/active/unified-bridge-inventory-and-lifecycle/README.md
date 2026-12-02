@@ -1356,6 +1356,7 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-12-01](journal/2026/12.01-message-inspection.md) - Bounded original-message inspection and retained source corrections.
 - [2026-11-30](journal/2026/11.30-acp-hosting-and-admission.md) - Failed dedicated ACP run, deadline disposition and retained-hosting/admission correction.
 - [2026-11-30](journal/2026/11.30-registry-read-stall.md) - Registry-read stall correction, source merge and pending owner-led revalidation.
 - [2026-11-29](journal/2026/11.29-passive-scoped-inventory.md) - Passive cold-cache counterexample and exact native identity correction.

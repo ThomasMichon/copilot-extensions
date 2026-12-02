@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -38,7 +38,18 @@ def _machine_entries(path: Path) -> dict[str, MachineEntry]:
     )
 
 
-def current_context(cfg: ServiceConfig, hostname: str, environment: str) -> dict:
+def _naming_identity(entry: MachineEntry) -> tuple[object, ...]:
+    # Project-specific connection settings and display metadata do not name a reporter.
+    return (
+        entry.key, entry.hostname, entry.alias, entry.execution_platform, entry.physical_host,
+        tuple(sorted(entry.compatibility_aliases)),
+        tuple(sorted(
+            ((profile.name, profile.alias) for profile in entry.ssh_environments), key=repr,
+        )),
+    )
+
+
+def current_context(cfg: ServiceConfig, hostname: str, environment: str) -> dict[str, Any]:
     """Resolve current reporter observations without a persisted naming cache."""
     entries: dict[str, MachineEntry] = {}
     paths = {
@@ -47,7 +58,7 @@ def current_context(cfg: ServiceConfig, hostname: str, environment: str) -> dict
     }
     for path in sorted(paths):
         for key, entry in _machine_entries(path).items():
-            if key in entries and entries[key] != entry:
+            if key in entries and _naming_identity(entries[key]) != _naming_identity(entry):
                 raise ValueError("conflicting machine definitions across topology profiles")
             entries[key] = entry
     context = resolve_local_execution_context(
@@ -61,7 +72,7 @@ def execution_context(
     request: Request,
     hostname: Annotated[str, Query(min_length=1, max_length=255)],
     environment: Literal["windows", "wsl", "linux"],
-) -> dict:
+) -> dict[str, Any]:
     """Return naming facts for the authenticated reporter, not mutation authority."""
     try:
         return current_context(request.app.state.config, hostname, environment)
