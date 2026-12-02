@@ -53,3 +53,15 @@ def test_owner_capture_refuses_relative_root_spelling(
     monkeypatch.chdir(tmp_path)
     assert source_build.capture_owner_runtime(root) is not None
     assert source_build.capture_owner_runtime(Path("runtime")) is None
+
+
+def test_owner_root_comparison_refuses_unresolvable_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_codespaces import source_build
+
+    def symlink_loop(self: Path, strict: bool = False) -> Path:
+        raise RuntimeError(f"Symlink loop from {self!r}")
+
+    monkeypatch.setattr(Path, "resolve", symlink_loop)
+    assert not source_build._same_root(tmp_path, tmp_path)

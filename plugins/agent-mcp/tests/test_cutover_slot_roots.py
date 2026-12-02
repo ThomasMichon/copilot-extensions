@@ -26,3 +26,15 @@ def test_installation_root_refuses_relative_spelling(
     monkeypatch.chdir(tmp_path)
     assert not _cutover._same_directory(Path("install"), root)
     assert not _cutover._same_directory(root, Path("install"))
+
+
+def test_installation_root_refuses_unresolvable_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def symlink_loop(self: Path, strict: bool = False) -> Path:
+        raise RuntimeError(f"Symlink loop from {self!r}")
+
+    root = tmp_path / "install"
+    root.mkdir()
+    monkeypatch.setattr(Path, "resolve", symlink_loop)
+    assert not _cutover._same_directory(root, root)

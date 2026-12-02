@@ -92,7 +92,7 @@ def _same_root(first: Path, second: Path) -> bool:
         return False
     try:
         return first.resolve() == second.resolve() or os.path.samefile(first, second)
-    except OSError:
+    except (OSError, RuntimeError):  # resolve() raises RuntimeError on symlink loops before 3.13
         return False
 
 
