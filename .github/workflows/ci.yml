@@ -16,7 +16,8 @@ on:
     - dev
   workflow_dispatch: {}
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # A PR retry must not replace a newer pending run for the same ref.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt > 1 && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
 permissions:
   contents: read
