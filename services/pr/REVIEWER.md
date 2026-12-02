@@ -81,7 +81,7 @@ would return, with the page cursor.
 
 An observed pull also carries `author`: the author's single next action
 derived from the cached facts alone, with `action`, `reason`, `actor`,
-`actor_role: author` and the cited review `evidence` (id, user, state, commit).
+`actor_role: author` and the cited review `evidence` (`id`, `user`, `state`, `commit_id`).
 Actions are `none` (merged or closed), `rebase` (conflict), `mark_ready`
 (draft), `address_review` (changes requested on the current head),
 `re_request_review` (changes requested only on an earlier head), `fix_checks`,

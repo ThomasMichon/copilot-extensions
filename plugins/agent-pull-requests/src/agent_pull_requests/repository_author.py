@@ -79,7 +79,7 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
     # A different commit alone does not prove the review predates the cached
     # head; require the cache to have observed it before this candidate.
     candidates = activity.get("candidate_reviews")
-    if earlier and not isinstance(candidates, list | tuple | set | frozenset):
+    if earlier and not isinstance(candidates, (list, tuple, set, frozenset)):
         return _result("unknown", "review-order-unknown", actor=author)
     if any(item[0].signature not in candidates for item in earlier):
         return _result("unknown", "review-order-unknown", actor=author)
