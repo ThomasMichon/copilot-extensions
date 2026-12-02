@@ -125,6 +125,10 @@ silently dropping the reply fields. An unavailable qualified peer is never
 interpreted as an agent to create: restore its registration or resume its
 existing session through the normal owner flow. An offline address does not
 promise that a message was queued for a future successor.
+After a Bridge start, an on-demand owner source that has not been read yet
+refuses a `live:` address with 503 `owner_source_unavailable`, not
+`session_not_found`. The lookup does not start the read; a worktree inventory
+request such as `agent-bridge show` does. Retry after that read completes.
 If the caller's qualified identity is still unresolved, the remote call can
 return its waited reply, but omits an automatic local-only side-channel address
 rather than letting another bridge interpret the caller's worktree handle as

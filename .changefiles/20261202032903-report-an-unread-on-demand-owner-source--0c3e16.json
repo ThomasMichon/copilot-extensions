@@ -1,0 +1,9 @@
+{
+  "comment": "Report an unread on-demand owner source explicitly (503 owner_source_unavailable) instead of a not-found qualified live peer address after Bridge start.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

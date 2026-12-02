@@ -1083,6 +1083,10 @@ Installed fleet adoption is not claimed.
   Installed consumers remain.
 - [ ] Reconcile the failed qualified live-address return with current resolution;
   preserve explicit source failures, conflicting scope and exact native binding.
+  Current resolution succeeds after the on-demand owner source is read. The
+  earlier failure reported that unread source as `session_not_found`; a source
+  correction that reports it as 503 `owner_source_unavailable` is in review
+  ([record](journal/2026/12.02-qualified-address-owner-source.md)).
 - [ ] Align legacy live handles, automatic peer return and scoped session
   observation with the canonical owner identity when registration omits scope;
   preserve explicit conflicts, native identity and independent liveness, without
