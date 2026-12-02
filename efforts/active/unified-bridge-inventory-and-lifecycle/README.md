@@ -1075,6 +1075,9 @@ Installed fleet adoption is not claimed.
 - [ ] Qualify bounded original-message body inspection for an exact message ID,
   preserving native identity, receipt history, existing observation semantics,
   explicit prior-provider limitations and the shared output bounds.
+  Source #15241 is merged into `dev` as `b232570536`
+  ([merge record](journal/2026/12.01-message-inspection.md#review-and-merge)).
+  Main promotion, released-content verification and installed consumers remain.
 - [ ] Reconcile the failed qualified live-address return with current resolution;
   preserve explicit source failures, conflicting scope and exact native binding.
 - [ ] Align legacy live handles, automatic peer return and scoped session
@@ -1290,6 +1293,8 @@ Installed fleet adoption is not claimed.
 - [ ] Exact admitted-message inspection returns the original bounded body and
   truthful receipt state without submission, acknowledgement, cursor movement,
   alias following or a native lifecycle effect.
+  Merged source #15241 proves this with a real module-CLI subprocess against
+  the Bridge application. The released runtime and installed consumers remain.
 - [x] Realistic source/process fixtures show no active phantom after a Copilot
   process changes native sessions while its extension survives. Stopped, failed,
   replaced and exited conversations retain truthful non-active or unknown evidence.
@@ -1356,7 +1361,7 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
-- [2026-12-01](journal/2026/12.01-message-inspection.md) - Bounded original-message inspection and retained source corrections.
+- [2026-12-01](journal/2026/12.01-message-inspection.md) - Bounded original-message inspection, retained source corrections and merge.
 - [2026-11-30](journal/2026/11.30-acp-hosting-and-admission.md) - Failed dedicated ACP run, deadline disposition and retained-hosting/admission correction.
 - [2026-11-30](journal/2026/11.30-registry-read-stall.md) - Registry-read stall correction, source merge and pending owner-led revalidation.
 - [2026-11-29](journal/2026/11.29-passive-scoped-inventory.md) - Passive cold-cache counterexample and exact native identity correction.
