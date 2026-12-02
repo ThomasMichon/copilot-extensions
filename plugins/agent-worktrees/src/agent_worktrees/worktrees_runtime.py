@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -579,6 +579,7 @@ class WorktreesRuntime:
         collected_from: float | None = None,
         refresh_requests: Iterable[tuple[str, _Document]] = (),
         publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
+        expected_epoch: tuple[str, int] | None = None,
     ) -> None:
         project = _identity(project, name="project")
         started = self._now()
@@ -588,27 +589,36 @@ class WorktreesRuntime:
             if type(collected_from) not in (int, float) or not math.isfinite(collected_from):
                 raise ValueError("collected_from must be a finite clock reading")
             started = min(started, collected_from)
-        with self._activation_lock:
-            with self._lock:
-                if not self._admitting:
-                    raise ProjectionUnavailable("current-roster publisher is not admitted")
+        with self._lock:
+            store = self.store
+            epoch = expected_epoch if expected_epoch is not None else (
+                store.generation, self._publication_epoch,
+            )
+        prepared = store.prepare(
+            project, (worktrees_reporting.publication_row(row) for row in rows),
+            observed_at=observed_at,
+        )
+        with ExitStack() as publication:
             try:
-                with self.observations.publication(project):
-                    self.store.publish(
-                        project, (worktrees_reporting.publication_row(row) for row in rows),
-                        observed_at=observed_at, authority_check=self._elected,
-                        publication_guard=publication_guard,
+                # Control transitions take state before activation. Retain activation
+                # through bookkeeping, but release state before serializing callbacks.
+                with publication_guard() if publication_guard is not None else nullcontext():
+                    publication.enter_context(self._activation_lock)
+                    publication.enter_context(self.observations.publication(project))
+                    with self.publication_current(epoch):
+                        if self.store is not store:
+                            raise ProjectionUnavailable("current-roster publisher changed")
+                        store.publish_prepared(prepared, authority_check=self._elected)
+                self.native_observations.accepted(project)
+                self.observations.accepted(project)
+                if self.hook_facts is not None:
+                    self.hook_facts.publish(
+                        project, store.read(project, contract_version=2),
+                        record_heads=record_heads,
                     )
-                    self.native_observations.accepted(project)
-                    self.observations.accepted(project)
-                    if self.hook_facts is not None:
-                        self.hook_facts.publish(
-                            project, self.store.read(project, contract_version=2),
-                            record_heads=record_heads,
-                        )
                 self.agendas.roster_changed(project)
             except ProjectionUnavailable as exc:
-                if self.store.superseded:
+                if store.superseded:
                     self.close_admission("superseded")
                     with self._lock:
                         self._error = str(exc)

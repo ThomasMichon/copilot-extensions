@@ -3845,7 +3845,11 @@ process-token behavior.
 Roster collection and serialization use a context-local project selection and
 do not hold the resident's shared policy-admission lock. The authoritative
 projection acquires that lock only for its atomic database commit and in-memory
-publication, after JSON serialization. Under the lock it rechecks lifecycle
+publication, after JSON serialization and index/observation preparation.
+Commit takes policy state before activation, matching control transitions;
+activation remains held through post-commit bookkeeping after policy state is
+released. Preparation holds neither lock nor the projection writer lock, and
+commit rejects a changed prior publication or publisher. Under the lock it rechecks lifecycle
 priority, governance, elected ownership, resident generation and the observation
 epoch. Hook mutations, native tracking writes, change notifications and
 reactivation invalidate in-flight observations; an active native write also

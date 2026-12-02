@@ -95,14 +95,14 @@ def publish_active_project(
         with publication_lock if publication_lock is not None else contextlib.nullcontext():
             if publication_recheck is not None:
                 publication_recheck()
-            with runtime.publication_current(epoch):
-                yield
+            yield
 
     def publish() -> int:
         return _publish_active_project(
             runtime, project, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
             on_progress=on_progress, content_paths=content_paths,
             publication_guard=commit,
+            expected_epoch=epoch,
         )
 
     try:
@@ -135,6 +135,7 @@ def _publish_active_project(
     managed_mux_cache: Any = None, on_progress: Callable[[], None] | None = None,
     content_paths: set[str] | None = None,
     publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
+    expected_epoch: tuple[str, int] | None = None,
 ) -> int:
     from . import __main__ as core, worktrees_reporting
 
@@ -273,6 +274,7 @@ def _publish_active_project(
             project, rows, observed_at=observed_at, collected_from=collected_from,
             refresh_requests=refresh_requests,
             publication_guard=publication_guard,
+            expected_epoch=expected_epoch,
             record_heads={
                 record.worktree_id: {
                     "creation_nonce": record.creation_nonce,

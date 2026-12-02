@@ -123,6 +123,96 @@ def test_publication_guard_covers_commit_not_json_serialization(tmp_path: Path, 
         owner.shutdown()
 
 
+def test_reactivation_during_serialization_finishes_and_fences_old_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import threading
+
+    from agent_worktrees import worktrees_projection as projection
+    from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
+
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    owner.publish("project", [{"id": "before"}], observed_at=1.0)
+    state = threading.Lock()
+    serializing, resume, reactivated = threading.Event(), threading.Event(), threading.Event()
+    failures: list[Exception] = []
+    encode = projection._encode_row
+
+    def slow_encode(row: dict[str, Any]) -> tuple[str, str]:
+        serializing.set()
+        assert resume.wait(3), "test did not release serialization"
+        return encode(row)
+
+    @contextlib.contextmanager
+    def guard() -> Any:
+        assert state.acquire(timeout=3), "publication inverted state/activation lock order"
+        try:
+            yield
+        finally:
+            state.release()
+
+    def publish() -> None:
+        try:
+            owner.publish(
+                "project", [{"id": "late"}], observed_at=2.0, publication_guard=guard,
+            )
+        except Exception as error:
+            failures.append(error)
+
+    def reactivate() -> None:
+        with state:
+            owner.activate()
+        reactivated.set()
+
+    monkeypatch.setattr(projection, "_encode_row", slow_encode)
+    publisher = threading.Thread(target=publish)
+    controller = threading.Thread(target=reactivate)
+    publisher.start()
+    try:
+        assert serializing.wait(3)
+        controller.start()
+        assert reactivated.wait(2), "reactivation waited for roster serialization"
+    finally:
+        resume.set()
+        publisher.join(4)
+        if controller.ident is not None:
+            controller.join(4)
+        assert not publisher.is_alive() and not controller.is_alive()
+        owner.shutdown()
+    assert len(failures) == 1 and isinstance(failures[0], ProjectionUnavailable)
+    assert "changed before publication" in str(failures[0])
+    assert owner._refreshed == {}
+    assert projection.read_advisory(owner.store.db_path, "project")["worktrees"][0]["id"] == "before"
+
+
+@pytest.mark.parametrize("change", ["publish", "close", "takeover"])
+def test_prepared_publication_cannot_overwrite_a_changed_owner_or_roster(
+    tmp_path: Path, change: str,
+) -> None:
+    from agent_worktrees.worktrees_projection import WorktreesProjection, read_advisory
+    from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
+
+    store = WorktreesProjection(tmp_path / "current.sqlite3")
+    store.publish("project", [{"id": "before"}], observed_at=1.0)
+    prepared = store.prepare("project", [{"id": "late"}], observed_at=2.0)
+    expected = "before"
+    if change == "close":
+        store.close()
+    elif change == "publish":
+        store.publish("project", [{"id": "newer"}], observed_at=3.0)
+        expected = "newer"
+    else:
+        replacement = WorktreesProjection(store.db_path)
+        replacement.activate(expected_generation=store.generation)
+        replacement.publish("project", [{"id": "replacement"}], observed_at=3.0)
+        expected = "replacement"
+    with pytest.raises(ProjectionUnavailable):
+        store.publish_prepared(prepared)
+    assert read_advisory(store.db_path, "project")["worktrees"][0]["id"] == expected
+
+
 def test_unavailable_windows_mux_does_not_hide_real_git_facts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_procutil import no_window_kwargs
 
@@ -786,7 +876,7 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
             def fail_publish(*args: Any, **kwargs: Any) -> Any:
                 raise error
 
-            monkeypatch.setattr(owner.store, "publish", fail_publish)
+            monkeypatch.setattr(owner.store, "publish_prepared", fail_publish)
             with pytest.raises(failure) as raised:
                 producer.publish_active_project(owner)
             assert raised.value is error
