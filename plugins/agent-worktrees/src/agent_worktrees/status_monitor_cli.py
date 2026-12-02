@@ -606,21 +606,21 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
         if action == receipt_control.ACTION:
             return cast(dict[str, Any], receipts.handle(payload))
         if action in {"agenda-read", "agenda-publish"}:
-            return cast(dict[str, Any], worktrees_runtime.agenda_handle(action, payload))
+            return worktrees_runtime.agenda_handle(action, payload)
         if action in {OBSERVATION_READ_ACTION, OBSERVATION_HISTORY_ACTION}:
             if not handover.read_admitted():
                 worktrees_runtime.close_admission("superseded")
-            return cast(dict[str, Any], (
+            return (
                 worktrees_runtime.observation_history(payload)
                 if action == OBSERVATION_HISTORY_ACTION
                 else worktrees_runtime.observation_read(payload)
-            ))
+            )
         if action == "picker-bootstrap":
-            return cast(dict[str, Any], worktrees_runtime.picker_bootstrap(payload))
+            return worktrees_runtime.picker_bootstrap(payload)
         if action == READ_ACTION:
             if not handover.read_admitted():
                 worktrees_runtime.close_admission("superseded")
-            return cast(dict[str, Any], worktrees_runtime.handle(payload))
+            return worktrees_runtime.handle(payload)
         if action == repository_map.READ_ACTION:
             if not handover.read_admitted():
                 repositories_runtime.close_admission("superseded")

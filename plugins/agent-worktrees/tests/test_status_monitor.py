@@ -11,12 +11,17 @@ real mux.
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any, Callable, cast
+
 import argparse
 import json
 import os
 import threading
 import time
 import types
+import sys
+from importlib import import_module
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -24,15 +29,21 @@ import agent_procutil
 import pytest
 import single_instance_lease
 
-from agent_worktrees import __main__ as m
+from agent_worktrees import config as cfg, status_monitor_recovery_contract as guarded_recovery
+from agent_worktrees.config_cache import ConfigCacheSession
+from work_coalescing_singleton import CoalescingServer
+from zdd import breadcrumb
 from agent_worktrees import output
 from agent_worktrees import session_catalog
 from agent_worktrees import status_monitor_reap_stale
 from agent_worktrees import status_monitor_runtime
 from agent_worktrees import worktree_identity
 
+# Conftest loads this lazy-dispatched, monkeypatchable command surface at runtime.
+m = import_module("agent_worktrees.__main__")
 
-def test_status_monitor_registered():
+
+def test_status_monitor_registered() -> None:
     assert m.COMMAND_MAP["status-monitor"] is m.cmd_status_monitor
     assert m._WORKTREE_VERBS["status-monitor"] == "status-monitor"
     # main() must not try to resolve a project for it (it resolves per-session),
@@ -41,7 +52,7 @@ def test_status_monitor_registered():
     assert "status-monitor" in m._LAUNCHER_REAP_VETOES
 
 
-def test_status_monitor_exits_immediately_when_lease_already_held(monkeypatch, tmp_path):
+def test_status_monitor_exits_immediately_when_lease_already_held(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The atomic exclusivity gate must run BEFORE the existing lock-file
     liveness check, and losing the race must return before any lock-file
     write or further setup -- a losing caller exits in microseconds instead
@@ -49,14 +60,14 @@ def test_status_monitor_exits_immediately_when_lease_already_held(monkeypatch, t
     re-check happens to notice a sibling."""
 
     class _AlwaysHeld:
-        def __init__(self, *_a, **_kw) -> None:
+        def __init__(self: Any, *_a: Any, **_kw: Any) -> None:
             pass
 
-        def acquire(self) -> None:
+        def acquire(self: Any) -> None:
             raise single_instance_lease.AlreadyRunningError(tmp_path / "status-monitor.lock", 999)
 
     monkeypatch.setattr(single_instance_lease, "SingleInstance", _AlwaysHeld)
-    write_calls: list = []
+    write_calls: list[Any] = []
     monkeypatch.setattr(m.locks, "write_lock", lambda *a, **kw: write_calls.append((a, kw)))
 
     args = argparse.Namespace(interval=15, passive=False, control_port=None)
@@ -64,31 +75,31 @@ def test_status_monitor_exits_immediately_when_lease_already_held(monkeypatch, t
     assert write_calls == [], "must return before the lock-file write, not just before the main loop"
 
 
-def test_status_monitor_proceeds_when_lease_is_won(monkeypatch, tmp_path):
+def test_status_monitor_proceeds_when_lease_is_won(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The inverse: winning the atomic gate must not itself block the
     existing lock-file publish (so other tooling -- the status bar, a
     sibling's supersession check -- still sees this monitor's metadata)."""
-    acquired: list = []
+    acquired: list[Any] = []
 
     class _AlwaysWins:
-        def __init__(self, *_a, **_kw) -> None:
+        def __init__(self: Any, *_a: Any, **_kw: Any) -> None:
             pass
 
-        def acquire(self) -> None:
+        def acquire(self: Any) -> None:
             acquired.append(True)
 
-        def release(self) -> None:
+        def release(self: Any) -> None:
             pass
 
     monkeypatch.setattr(single_instance_lease, "SingleInstance", _AlwaysWins)
-    write_calls: list = []
-    monkeypatch.setattr(m.locks, "write_lock", lambda *a, **kw: write_calls.append((a, kw)) or True)
+    write_calls: list[Any] = []
+    monkeypatch.setattr(m.locks, "write_lock", lambda *a, **kw: cast(Callable[..., Any], write_calls.append)((a, kw)) or True)
     # No OTHER monitor owns the lock-file side either, so `_other_current_
     # monitor` is False and we reach the write.
     monkeypatch.setattr(m.locks, "read_lock", lambda *a, **kw: None)
     monkeypatch.setattr(m.locks, "lock_is_live", lambda *a, **kw: False)
 
-    def _raise_to_exit_before_the_loop(*_a, **_kw):
+    def _raise_to_exit_before_the_loop(*_a: Any, **_kw: Any) -> Any:
         raise RuntimeError("reached the resident loop -- test stops here by design")
 
     # `session_catalog.ResidentSessionReconciler` is the first real
@@ -107,25 +118,25 @@ def test_status_monitor_proceeds_when_lease_is_won(monkeypatch, tmp_path):
     assert write_calls[0][0][0] == m._monitor_lock_path(), "wrote the real monitor lock path"
 
 
-def test_status_monitor_passive_mode_skips_the_lease_entirely(monkeypatch):
+def test_status_monitor_passive_mode_skips_the_lease_entirely(monkeypatch: pytest.MonkeyPatch) -> None:
     """Passive mode never competes for ownership (matches the pre-existing
     `_other_current_monitor` early return for `passive_mode`) -- it must not
     even attempt to acquire the lease."""
     from agent_worktrees import status_monitor_cutover
 
-    constructed: list = []
+    constructed: list[Any] = []
 
     class _Tracking:
-        def __init__(self, *a, **kw) -> None:
+        def __init__(self: Any, *a: Any, **kw: Any) -> None:
             constructed.append((a, kw))
 
-        def acquire(self) -> None:
+        def acquire(self: Any) -> None:
             raise AssertionError("passive mode must never acquire the lease")
 
     monkeypatch.setattr(single_instance_lease, "SingleInstance", _Tracking)
     monkeypatch.setattr(status_monitor_cutover, "SingleInstance", _Tracking)
 
-    def _raise_to_exit_before_the_loop(*_a, **_kw):
+    def _raise_to_exit_before_the_loop(*_a: Any, **_kw: Any) -> Any:
         raise RuntimeError("reached the resident loop -- test stops here by design")
 
     monkeypatch.setattr(session_catalog, "ResidentSessionReconciler", _raise_to_exit_before_the_loop)
@@ -138,7 +149,7 @@ def test_status_monitor_passive_mode_skips_the_lease_entirely(monkeypatch):
     assert constructed == [], "passive mode must not construct a SingleInstance at all"
 
 
-def test_status_monitor_lease_does_not_collide_with_metadata_file(tmp_path):
+def test_status_monitor_lease_does_not_collide_with_metadata_file(tmp_path: Path) -> None:
     """Real-interaction regression for a High-severity review finding
     (PR #5412): the ownership lease and the pre-existing metadata lock file
     must be genuinely separate files. `SingleInstance.acquire()` writes its
@@ -183,7 +194,7 @@ def test_status_monitor_lease_does_not_collide_with_metadata_file(tmp_path):
         lease.release()
 
 
-def test_status_monitor_aborts_startup_when_publication_write_fails(monkeypatch):
+def test_status_monitor_aborts_startup_when_publication_write_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression for a High-severity review finding (PR #5412):
     `locks.write_lock()` is best-effort and returns ``False`` (never
     raises) on an I/O failure. Continuing anyway after a failed publish
@@ -194,13 +205,13 @@ def test_status_monitor_aborts_startup_when_publication_write_fails(monkeypatch)
     released: list[str] = []
 
     class _TrackRelease:
-        def __init__(self, *_a, lock_name=None, **_kw) -> None:
+        def __init__(self: Any, *_a: Any, lock_name: Any=None, **_kw: Any) -> None:
             self._lock_name = lock_name
 
-        def acquire(self) -> None:
+        def acquire(self: Any) -> None:
             pass
 
-        def release(self) -> None:
+        def release(self: Any) -> None:
             released.append(self._lock_name)
 
     monkeypatch.setattr(single_instance_lease, "SingleInstance", _TrackRelease)
@@ -215,14 +226,14 @@ def test_status_monitor_aborts_startup_when_publication_write_fails(monkeypatch)
     )
 
 
-def test_resident_lifecycle_requests_wait_for_their_deadline():
+def test_resident_lifecycle_requests_wait_for_their_deadline() -> None:
     assert m._resident_hook_lock_timeout("sessionStart", 4.75) == 3.75
     assert m._resident_hook_lock_timeout("sessionStart", 0.75) == 0.0
     assert m._resident_hook_lock_timeout("preToolUse", 1.75) == 0.05
     assert m._resident_hook_lock_timeout("postToolUse", 0.02) == 0.02
 
 
-def test_ordinary_hooks_yield_to_waiting_lifecycle_request():
+def test_ordinary_hooks_yield_to_waiting_lifecycle_request() -> None:
     priority = types.SimpleNamespace(is_set=lambda: True)
 
     assert m._resident_hook_should_yield("preToolUse", priority) is True
@@ -230,15 +241,15 @@ def test_ordinary_hooks_yield_to_waiting_lifecycle_request():
     assert m._resident_hook_should_yield("sessionStart", priority) is False
 
 
-def test_identical_resident_lifecycle_requests_coalesce():
-    payload = {
+def test_identical_resident_lifecycle_requests_coalesce() -> None:
+    payload: dict[Any, Any] = {
         "sessionId": "session-1",
         "cwd": str(m.Path.cwd()),
         "source": "resume",
         "timestamp": 1_800_000_000.25,
         "_agentWorktrees": {"pluginVersion": "1.5.3-dev759"},
     }
-    claims = {}
+    claims: dict[Any, Any] = {}
 
     launch_key, claimed = m._claim_resident_lifecycle(payload, claims, now=10.0)
     duplicate_key, duplicate_claimed = m._claim_resident_lifecycle(payload, claims, now=10.0)
@@ -249,16 +260,16 @@ def test_identical_resident_lifecycle_requests_coalesce():
     assert duplicate_claimed is False
 
 
-def test_distinct_resident_lifecycle_requests_do_not_coalesce():
-    first = {
+def test_distinct_resident_lifecycle_requests_do_not_coalesce() -> None:
+    first: dict[Any, Any] = {
         "sessionId": "session-1",
         "cwd": str(m.Path.cwd()),
         "source": "resume",
         "timestamp": 1_800_000_000.25,
         "_agentWorktrees": {"pluginVersion": "1.5.3-dev759"},
     }
-    second = {**first, "timestamp": 1_800_000_000.5}
-    claims = {}
+    second: dict[Any, Any] = {**first, "timestamp": 1_800_000_000.5}
+    claims: dict[Any, Any] = {}
 
     first_key, first_claimed = m._claim_resident_lifecycle(first, claims, now=10.0)
     second_key, second_claimed = m._claim_resident_lifecycle(second, claims, now=10.0)
@@ -268,8 +279,8 @@ def test_distinct_resident_lifecycle_requests_do_not_coalesce():
     assert second_claimed is True
 
 
-def test_completed_resident_lifecycle_claim_expires():
-    payload = {
+def test_completed_resident_lifecycle_claim_expires() -> None:
+    payload: dict[Any, Any] = {
         "sessionId": "session-1",
         "cwd": str(m.Path.cwd()),
         "source": "resume",
@@ -277,7 +288,7 @@ def test_completed_resident_lifecycle_claim_expires():
         "_agentWorktrees": {"pluginVersion": "1.5.3-dev759"},
     }
     launch_key = m._session_lifecycle_launch_key(payload, "1.5.3-dev759")
-    claims = {launch_key: 20.0}
+    claims: dict[Any, Any] = {launch_key: 20.0}
 
     duplicate_key, duplicate_claimed = m._claim_resident_lifecycle(payload, claims, now=19.0)
     retried_key, retried_claimed = m._claim_resident_lifecycle(payload, claims, now=20.0)
@@ -288,26 +299,26 @@ def test_completed_resident_lifecycle_claim_expires():
     assert retried_claimed is True
 
 
-def test_completed_resident_lifecycle_claim_is_retained():
-    claims = {"launch-key": float("inf")}
+def test_completed_resident_lifecycle_claim_is_retained() -> None:
+    claims: dict[Any, Any] = {"launch-key": float("inf")}
 
     m._release_resident_lifecycle("launch-key", claims, completed=True, now=10.0)
 
     assert claims == {"launch-key": 10.0 + m._RESIDENT_LIFECYCLE_DEDUPE_S}
 
 
-def test_failed_resident_lifecycle_claim_is_released():
-    claims = {"launch-key": float("inf")}
+def test_failed_resident_lifecycle_claim_is_released() -> None:
+    claims: dict[Any, Any] = {"launch-key": float("inf")}
 
     m._release_resident_lifecycle("launch-key", claims, completed=False, now=10.0)
 
     assert claims == {}
 
 
-def test_monitor_yields_to_waiting_lifecycle_request(monkeypatch):
+def test_monitor_yields_to_waiting_lifecycle_request(monkeypatch: pytest.MonkeyPatch) -> None:
     states = iter((True, True, False))
     priority = types.SimpleNamespace(is_set=lambda: next(states))
-    sleeps = []
+    sleeps: list[Any] = []
     monkeypatch.setattr(m.time, "sleep", sleeps.append)
 
     m._wait_for_lifecycle_priority(priority)
@@ -315,27 +326,27 @@ def test_monitor_yields_to_waiting_lifecycle_request(monkeypatch):
     assert sleeps == [0.01, 0.01]
 
 
-def test_reconcile_sessions_registered():
+def test_reconcile_sessions_registered() -> None:
     assert m.COMMAND_MAP["reconcile-sessions"] is m.cmd_reconcile_sessions
     assert m._WORKTREE_VERBS["reconcile-sessions"] == "reconcile-sessions"
     assert "reconcile-sessions" in m._NO_PROJECT_COMMANDS
 
 
-def test_reconcile_sessions_emits_one_bounded_pass(monkeypatch):
-    captured: dict = {}
+def test_reconcile_sessions_emits_one_bounded_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[Any, Any] = {}
 
     class _Reconciler:
-        def __init__(self, **kwargs):
+        def __init__(self: Any, **kwargs: Any) -> None:
             captured["budgets"] = kwargs
 
-        def observe_mux(self, names):
+        def observe_mux(self: Any, names: Any) -> Any:
             captured["mux"] = names
 
         @property
-        def has_mux_observation(self):
+        def has_mux_observation(self: Any) -> Any:
             return "mux" in captured
 
-        def step(self):
+        def step(self: Any) -> Any:
             return {"projection_written": 1}
 
     monkeypatch.setattr(
@@ -386,18 +397,18 @@ def test_reconcile_sessions_emits_one_bounded_pass(monkeypatch):
         ("off", False),
     ],
 )
-def test_enabled_env(monkeypatch, val, expected):
+def test_enabled_env(monkeypatch: pytest.MonkeyPatch, val: Any, expected: Any) -> None:
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", val)
     assert m._status_monitor_enabled() is expected
 
 
-def test_enabled_env_unset(monkeypatch):
+def test_enabled_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     """Default-on: absent the env var, the monitor is enabled (opt-out)."""
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     assert m._status_monitor_enabled() is True
 
 
-def test_env_override_has_no_effect_outside_the_test_harness(monkeypatch):
+def test_env_override_has_no_effect_outside_the_test_harness(monkeypatch: pytest.MonkeyPatch) -> None:
     """The real guarantee this flag exists to provide: a value that would
     disable the monitor under the test harness must have NO effect once
     ``PYTEST_CURRENT_TEST`` is absent -- i.e. in a real operator session.
@@ -411,7 +422,7 @@ def test_env_override_has_no_effect_outside_the_test_harness(monkeypatch):
     )
 
 
-def test_env_override_still_works_under_the_test_harness(monkeypatch):
+def test_env_override_still_works_under_the_test_harness(monkeypatch: pytest.MonkeyPatch) -> None:
     """The companion guarantee: the SAME env var must still work exactly as
     before for test isolation, as long as ``PYTEST_CURRENT_TEST`` is set --
     which pytest sets automatically for every test, so this is the normal
@@ -421,7 +432,7 @@ def test_env_override_still_works_under_the_test_harness(monkeypatch):
     assert m._status_monitor_enabled() is False
 
 
-def test_registry_roundtrip(tmp_path, monkeypatch):
+def test_registry_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: tmp_path / "reg")
     assert m._register_session_for_monitor("wt-a", "/w/a") is True
     assert m._register_session_for_monitor("wt-b", "/w/b") is True
@@ -434,7 +445,7 @@ def test_registry_roundtrip(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "bad", ["../evil", "wt-../../x", "/abs/path", "wt-a/b", "wt-a\\b", "notwt"]
 )
-def test_registry_rejects_unsafe_session(tmp_path, monkeypatch, bad):
+def test_registry_rejects_unsafe_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
     """``--session`` is untrusted: a traversal / absolute / non-wt name must be
     rejected (never escape the registry dir), so it writes nothing."""
     reg = tmp_path / "reg"
@@ -445,17 +456,17 @@ def test_registry_rejects_unsafe_session(tmp_path, monkeypatch, bad):
         assert list(reg.iterdir()) == []
 
 
-def _capture_set(monkeypatch):
+def _capture_set(monkeypatch: pytest.MonkeyPatch) -> Any:
     calls: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
         m,
         "_monitor_mux_set",
-        lambda mux_bin, sess, opt, val: calls.append((sess, opt, val)) or True,
+        lambda mux_bin, sess, opt, val: cast(Callable[..., Any], calls.append)((sess, opt, val)) or True,
     )
     return calls
 
 
-def test_sweep_serves_live_registered_and_prunes_gone(tmp_path, monkeypatch):
+def test_sweep_serves_live_registered_and_prunes_gone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -486,14 +497,14 @@ def test_sweep_serves_live_registered_and_prunes_gone(tmp_path, monkeypatch):
     assert not any(s in ("wt-gone", "other") for s, _, _ in calls)
 
 
-def test_sweep_reuses_project_config_cache_for_served_sessions(tmp_path, monkeypatch):
+def test_sweep_reuses_project_config_cache_for_served_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
     m._register_session_for_monitor("wt-b", "/w/b", session_incarnation="$1:100")
     monkeypatch.setattr(m, "_monitor_list_sessions", lambda mux_bin: {"wt-a": (1, "$1:100"), "wt-b": (1, "$1:100")})
 
-    def _activate(path, *, force=False):
+    def _activate(path: Any, *, force: Any=False) -> Any:
         m.cfg.set_active_project("proj")
 
     monkeypatch.setattr(m, "_activate_project_for_path", _activate)
@@ -503,29 +514,28 @@ def test_sweep_reuses_project_config_cache_for_served_sessions(tmp_path, monkeyp
     monkeypatch.setattr(m.tracking, "list_records", lambda *a, **k: [])
     calls = _capture_set(monkeypatch)
 
-    loads = {"n": 0}
+    loads: dict[Any, Any] = {"n": 0}
 
-    def _load_config_once(*args, **kwargs):
+    def _load_config_once(*args: Any, **kwargs: Any) -> Any:
         loads["n"] += 1
         return types.SimpleNamespace(machine="host")
 
-    def _render_segment(*args, **kwargs):
+    def _render_segment(*args: Any, **kwargs: Any) -> Any:
         m.cfg.load_config(include_control_plane_related_pr=False)
         return "SEG"
 
-    cache_sessions: dict[str, m.cfg.ConfigCacheSession] = {}
+    cache_sessions: dict[str, ConfigCacheSession] = {}
 
-    def _cache_for_project(project: str):
-        return cache_sessions.setdefault(project, m.cfg.ConfigCacheSession(ttl=60))
+    def _cache_for_project(project: str) -> Any:
+        return cache_sessions.setdefault(project, ConfigCacheSession(ttl=60))
 
     monkeypatch.setattr(m.cfg, "_load_config_uncached", _load_config_once)
     monkeypatch.setattr(m, "_render_status_segment", _render_segment)
-    from agent_worktrees import config_cache
 
-    clock = {"t": 1000.0}
-    monkeypatch.setattr(config_cache.time, "monotonic", lambda: clock["t"])
+    clock: dict[Any, Any] = {"t": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: clock["t"])
 
-    def _sweep():
+    def _sweep() -> Any:
         return m._monitor_sweep(
             "tmux", "TOK", "PFX", set(), config_cache_for_project=_cache_for_project,
         )
@@ -544,7 +554,7 @@ def test_sweep_reuses_project_config_cache_for_served_sessions(tmp_path, monkeyp
     assert loads["n"] == 2
 
 
-def test_sweep_unions_managed_mux_cache_into_served_sessions(tmp_path, monkeypatch):
+def test_sweep_unions_managed_mux_cache_into_served_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Step 4: Manager-owned sessions join the served set via the managed-mux
     cache, so reconciliation sees the same union the writer loop serves."""
     from agent_worktrees import mux_link
@@ -569,12 +579,12 @@ def test_sweep_unions_managed_mux_cache_into_served_sessions(tmp_path, monkeypat
     calls = _capture_set(monkeypatch)
     observed: list[set[str]] = []
     pane_observed: list[tuple[str, str]] = []
-    pushed = []
+    pushed: list[Any] = []
     monkeypatch.setattr(m.tracking, "find_worktree_id_by_cwd", lambda *a, **k: "wt-manager-owned")
     monkeypatch.setattr(
         m,
         "_publish_managed_session_status",
-        lambda **kwargs: pushed.append(kwargs)
+        lambda **kwargs: cast(Callable[..., Any], pushed.append)(kwargs)
         or (
             {"handled": True, "applied": True, "context_published": True}
             if kwargs["session_name"] == "wt-manager-owned"
@@ -616,7 +626,7 @@ def test_sweep_unions_managed_mux_cache_into_served_sessions(tmp_path, monkeypat
     assert not any(sess == "wt-manager-owned" for sess, _, _ in calls)
 
 
-def test_sweep_without_managed_mux_cache_observes_only_the_direct_scan(tmp_path, monkeypatch):
+def test_sweep_without_managed_mux_cache_observes_only_the_direct_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -632,7 +642,7 @@ def test_sweep_without_managed_mux_cache_observes_only_the_direct_scan(tmp_path,
     assert observed == [{"wt-a"}]  # unchanged when managed_mux_cache is None
 
 
-def test_sweep_reports_vanished_mux_sessions_for_roster_republish(tmp_path, monkeypatch):
+def test_sweep_reports_vanished_mux_sessions_for_roster_republish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -658,7 +668,7 @@ def test_sweep_reports_vanished_mux_sessions_for_roster_republish(tmp_path, monk
     assert ended == []  # a live session never reports; a pruned one reports once
 
 
-def test_sweep_routes_manager_owned_status_through_mux_status_v1(tmp_path, monkeypatch):
+def test_sweep_routes_manager_owned_status_through_mux_status_v1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import mux_link
 
     reg = tmp_path / "reg"
@@ -680,11 +690,11 @@ def test_sweep_routes_manager_owned_status_through_mux_status_v1(tmp_path, monke
     monkeypatch.setattr(m, "_render_status_segment", lambda *a, **k: "SEG")
     monkeypatch.setattr(m.tracking, "find_worktree_id_by_cwd", lambda *a, **k: "wt-a")
     direct_calls = _capture_set(monkeypatch)
-    pushed = []
+    pushed: list[Any] = []
     monkeypatch.setattr(
         m,
         "_publish_managed_session_status",
-        lambda **kwargs: pushed.append(kwargs) or {"handled": True, "applied": True, "context_published": True},
+        lambda **kwargs: cast(Callable[..., Any], pushed.append)(kwargs) or {"handled": True, "applied": True, "context_published": True},
         raising=False,
     )
 
@@ -723,7 +733,7 @@ def test_sweep_routes_manager_owned_status_through_mux_status_v1(tmp_path, monke
     assert "wt-a" in ctx_done
 
 
-def test_sweep_prunes_manager_owned_registry_entries_from_the_unmanaged_lane(tmp_path, monkeypatch):
+def test_sweep_prunes_manager_owned_registry_entries_from_the_unmanaged_lane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     from agent_worktrees import mux_link
 
@@ -735,11 +745,11 @@ def test_sweep_prunes_manager_owned_registry_entries_from_the_unmanaged_lane(tmp
         "_monitor_mux_set",
         lambda *args, **kwargs: pytest.fail("manager-owned sessions must not fall back to direct mux writes"),
     )
-    pushed = []
+    pushed: list[Any] = []
     monkeypatch.setattr(
         m,
         "_publish_managed_session_status",
-        lambda **kwargs: pushed.append(kwargs) or {"handled": True, "applied": True, "context_published": True},
+        lambda **kwargs: cast(Callable[..., Any], pushed.append)(kwargs) or {"handled": True, "applied": True, "context_published": True},
         raising=False,
     )
     cache = mux_link.ManagedMuxCache()
@@ -776,7 +786,7 @@ def test_sweep_prunes_manager_owned_registry_entries_from_the_unmanaged_lane(tmp
     assert pushed[0]["session_name"] == "wt-managed"
 
 
-def test_sweep_treats_stale_managed_cache_entries_as_unmanaged_again(tmp_path, monkeypatch):
+def test_sweep_treats_stale_managed_cache_entries_as_unmanaged_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A cache entry older than the freshness window no longer proves
     Manager ownership, so the direct lane resumes instead of freezing."""
     from agent_worktrees import mux_link
@@ -826,7 +836,7 @@ def test_sweep_treats_stale_managed_cache_entries_as_unmanaged_again(tmp_path, m
     assert ("wt-a", "@aw_updater", "TOK") in direct_calls
 
 
-def test_sweep_keeps_unmanaged_sessions_on_the_direct_writer_path(tmp_path, monkeypatch):
+def test_sweep_keeps_unmanaged_sessions_on_the_direct_writer_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Zero-provider fallback: unmanaged sessions stay on the direct writer."""
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
@@ -860,7 +870,7 @@ def test_sweep_keeps_unmanaged_sessions_on_the_direct_writer_path(tmp_path, monk
     assert ("wt-a", "@aw_seg", "SEG") in direct_calls
 
 
-def test_sweep_serves_manager_owned_sessions_without_direct_mux_scan(tmp_path, monkeypatch):
+def test_sweep_serves_manager_owned_sessions_without_direct_mux_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Step 4: Manager-owned sessions remain visible to session-catalog and
     pane-reaper observers even when their source is only the managed cache."""
     from agent_worktrees import mux_link
@@ -919,7 +929,7 @@ def test_sweep_serves_manager_owned_sessions_without_direct_mux_scan(tmp_path, m
     assert pane_observed == [("wt-manager-owned", "/w/managed")]
 
 
-def test_sweep_invalidates_managed_cache_only_incarnation(tmp_path, monkeypatch):
+def test_sweep_invalidates_managed_cache_only_incarnation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import mux_link
 
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: tmp_path / "reg")
@@ -936,11 +946,11 @@ def test_sweep_invalidates_managed_cache_only_incarnation(tmp_path, monkeypatch)
     monkeypatch.setattr(m, "_render_status_context", lambda *a, **k: "CTX")
     monkeypatch.setattr(m, "_render_status_segment", lambda *a, **k: "SEG")
     monkeypatch.setattr(m.tracking, "find_worktree_id_by_cwd", lambda *a, **k: "wt-manager-owned")
-    published_snapshots = []
+    published_snapshots: list[Any] = []
     monkeypatch.setattr(
         m,
         "_publish_managed_session_status",
-        lambda **kwargs: published_snapshots.append(dict(kwargs["published"]))
+        lambda **kwargs: cast(Callable[..., Any], published_snapshots.append)(dict(kwargs["published"]))
         or {"handled": True, "applied": True, "context_published": True},
         raising=False,
     )
@@ -957,12 +967,12 @@ def test_sweep_invalidates_managed_cache_only_incarnation(tmp_path, monkeypatch)
             "live": True,
         }
     )
-    ctx_done = {"wt-manager-owned"}
-    published = {
+    ctx_done: set[Any] = {"wt-manager-owned"}
+    published: dict[Any, Any] = {
         ("wt-manager-owned", "@aw_ctx"): "stale-ctx",
         ("wt-manager-owned", "@aw_seg"): "stale-seg",
     }
-    incarnations = {"wt-manager-owned": "sess:1"}
+    incarnations: dict[Any, Any] = {"wt-manager-owned": "sess:1"}
 
     served = m._monitor_sweep(
         None,
@@ -980,7 +990,7 @@ def test_sweep_invalidates_managed_cache_only_incarnation(tmp_path, monkeypatch)
     assert incarnations["wt-manager-owned"] == "sess:2"
 
 
-def test_sweep_uses_direct_incarnation_when_managed_entry_omits_it(tmp_path, monkeypatch):
+def test_sweep_uses_direct_incarnation_when_managed_entry_omits_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import mux_link
 
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: tmp_path / "reg")
@@ -998,11 +1008,11 @@ def test_sweep_uses_direct_incarnation_when_managed_entry_omits_it(tmp_path, mon
     monkeypatch.setattr(m, "_render_status_context", lambda *a, **k: "CTX")
     monkeypatch.setattr(m, "_render_status_segment", lambda *a, **k: "SEG")
     monkeypatch.setattr(m.tracking, "find_worktree_id_by_cwd", lambda *a, **k: "wt-manager-owned")
-    published_snapshots = []
+    published_snapshots: list[Any] = []
     monkeypatch.setattr(
         m,
         "_publish_managed_session_status",
-        lambda **kwargs: published_snapshots.append(dict(kwargs["published"]))
+        lambda **kwargs: cast(Callable[..., Any], published_snapshots.append)(dict(kwargs["published"]))
         or {"handled": True, "applied": True, "context_published": True},
         raising=False,
     )
@@ -1018,12 +1028,12 @@ def test_sweep_uses_direct_incarnation_when_managed_entry_omits_it(tmp_path, mon
             "live": True,
         }
     )
-    ctx_done = {"wt-manager-owned"}
-    published = {
+    ctx_done: set[Any] = {"wt-manager-owned"}
+    published: dict[Any, Any] = {
         ("wt-manager-owned", "@aw_ctx"): "stale-ctx",
         ("wt-manager-owned", "@aw_seg"): "stale-seg",
     }
-    incarnations = {"wt-manager-owned": "sess:1"}
+    incarnations: dict[Any, Any] = {"wt-manager-owned": "sess:1"}
 
     served = m._monitor_sweep(
         "tmux",
@@ -1040,7 +1050,7 @@ def test_sweep_uses_direct_incarnation_when_managed_entry_omits_it(tmp_path, mon
     assert incarnations["wt-manager-owned"] == "sess:2"
 
 
-def test_sweep_prefers_live_managed_entry_when_session_names_collide(tmp_path, monkeypatch):
+def test_sweep_prefers_live_managed_entry_when_session_names_collide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import mux_link
 
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: tmp_path / "reg")
@@ -1057,11 +1067,11 @@ def test_sweep_prefers_live_managed_entry_when_session_names_collide(tmp_path, m
     monkeypatch.setattr(m, "_render_status_context", lambda *a, **k: "CTX")
     monkeypatch.setattr(m, "_render_status_segment", lambda *a, **k: "SEG")
     monkeypatch.setattr(m.tracking, "find_worktree_id_by_cwd", lambda path, **_k: "wt-live" if path == "/w/live" else "wt-dead")
-    pushed = []
+    pushed: list[Any] = []
     monkeypatch.setattr(
         m,
         "_publish_managed_session_status",
-        lambda **kwargs: pushed.append((kwargs["project"], kwargs["path"], kwargs["session_name"]))
+        lambda **kwargs: cast(Callable[..., Any], pushed.append)((kwargs["project"], kwargs["path"], kwargs["session_name"]))
         or {"handled": True, "applied": True, "context_published": True},
         raising=False,
     )
@@ -1087,7 +1097,7 @@ def test_sweep_prefers_live_managed_entry_when_session_names_collide(tmp_path, m
             "live": False,
         }
     )
-    pane_observed = []
+    pane_observed: list[Any] = []
 
     served = m._monitor_sweep(
         None,
@@ -1103,7 +1113,7 @@ def test_sweep_prefers_live_managed_entry_when_session_names_collide(tmp_path, m
     assert pushed == [("proj-live", "/w/live", "wt-shared")]
 
 
-def test_sweep_ctx_rendered_once(tmp_path, monkeypatch):
+def test_sweep_ctx_rendered_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -1123,7 +1133,7 @@ def test_sweep_ctx_rendered_once(tmp_path, monkeypatch):
     assert len(seg_sets) == 2  # disposition: every pass
 
 
-def test_sweep_reuses_segment_and_skips_unchanged_mux_values(tmp_path, monkeypatch):
+def test_sweep_reuses_segment_and_skips_unchanged_mux_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m.git_ops, "_windows_observation", lambda: False)
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
@@ -1137,13 +1147,13 @@ def test_sweep_reuses_segment_and_skips_unchanged_mux_values(tmp_path, monkeypat
     class Cache:
         count = 0
 
-        def get(self, path):
+        def get(self: Any, path: Any) -> Any:
             self.count += 1
             return "SEG"
 
     cache = Cache()
-    published = {}
-    ctx_done = set()
+    published: dict[Any, Any] = {}
+    ctx_done: set[Any] = set()
     m._monitor_sweep("tmux", "T", "P", ctx_done, segment_cache=cache, published=published)
     m._monitor_sweep("tmux", "T", "P", ctx_done, segment_cache=cache, published=published)
 
@@ -1151,7 +1161,7 @@ def test_sweep_reuses_segment_and_skips_unchanged_mux_values(tmp_path, monkeypat
     assert [call for call in calls if call[1] == "@aw_seg"] == [("wt-a", "@aw_seg", "SEG")]
 
 
-def test_sweep_reuses_session_project_resolution(tmp_path, monkeypatch):
+def test_sweep_reuses_session_project_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m.git_ops, "_windows_observation", lambda: False)
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
@@ -1160,21 +1170,21 @@ def test_sweep_reuses_session_project_resolution(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "_render_status_context", lambda *a, **k: "CTX")
     monkeypatch.setattr(m, "_warm_list_cache_for_active_project", lambda **kw: 0)
     monkeypatch.setattr(m, "_monitor_mux_set", lambda *a, **k: True)
-    activations = []
+    activations: list[Any] = []
 
-    def activate(path, *, force):
+    def activate(path: Any, *, force: Any) -> Any:
         activations.append((path, force))
         m.cfg.set_active_project("repo-a")
 
     monkeypatch.setattr(m, "_activate_project_for_path", activate)
 
     class Cache:
-        def get(self, path):
+        def get(self: Any, path: Any) -> Any:
             assert m.cfg.active_project() == "repo-a"
             return "SEG"
 
     prior = m.cfg.active_project()
-    projects = {}
+    projects: dict[Any, Any] = {}
     try:
         m._monitor_sweep("tmux", "T", "P", set(), segment_cache=Cache(), session_projects=projects)
         m._monitor_sweep("tmux", "T", "P", set(), segment_cache=Cache(), session_projects=projects)
@@ -1185,7 +1195,7 @@ def test_sweep_reuses_session_project_resolution(tmp_path, monkeypatch):
     assert projects == {m.os.path.normcase(m.os.path.realpath("/w/a")): "repo-a"}
 
 
-def test_sweep_skips_invalid_paths_when_pruning_project_cache(tmp_path, monkeypatch):
+def test_sweep_skips_invalid_paths_when_pruning_project_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     reg.mkdir()
     (reg / "wt-a").write_text("bad\0path", encoding="utf-8")
@@ -1193,7 +1203,7 @@ def test_sweep_skips_invalid_paths_when_pruning_project_cache(tmp_path, monkeypa
     monkeypatch.setattr(m, "_monitor_list_sessions", lambda mux_bin: {"wt-a": (1, "$1:100")})
     monkeypatch.setattr(m, "_monitor_mux_set", lambda *a, **k: True)
     monkeypatch.setattr(m, "_warm_list_cache_for_active_project", lambda **kw: 0)
-    projects = {"stale": "repo-a"}
+    projects: dict[Any, Any] = {"stale": "repo-a"}
 
     assert (
         m._monitor_sweep(
@@ -1204,7 +1214,7 @@ def test_sweep_skips_invalid_paths_when_pruning_project_cache(tmp_path, monkeypa
     assert projects == {}
 
 
-def test_sweep_retries_failed_mux_publish(tmp_path, monkeypatch):
+def test_sweep_retries_failed_mux_publish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -1213,34 +1223,34 @@ def test_sweep_retries_failed_mux_publish(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "_render_status_context", lambda *a, **k: "CTX")
     monkeypatch.setattr(m, "_render_status_segment", lambda *a, **k: "SEG")
     monkeypatch.setattr(m, "_warm_list_cache_for_active_project", lambda **kw: 0)
-    attempts = []
+    attempts: list[Any] = []
 
-    def publish(mux, session, option, value):
+    def publish(mux: Any, session: Any, option: Any, value: Any) -> Any:
         attempts.append((session, option, value))
         return len(attempts) > 4
 
     monkeypatch.setattr(m, "_monitor_mux_set", publish)
-    published = {}
+    published: dict[Any, Any] = {}
     m._monitor_sweep("tmux", "T", "P", set(), published=published)
     assert published == {}
     m._monitor_sweep("tmux", "T", "P", set(), published=published)
     assert len(attempts) == 8
 
 
-def test_sweep_republishes_for_recreated_mux_session(tmp_path, monkeypatch):
+def test_sweep_republishes_for_recreated_mux_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
-    incarnation = ["$1:100"]
+    incarnation: list[Any] = ["$1:100"]
     monkeypatch.setattr(m, "_monitor_list_sessions", lambda mux_bin: {"wt-a": (1, incarnation[0])})
     monkeypatch.setattr(m, "_activate_project_for_path", lambda *a, **k: None)
     monkeypatch.setattr(m, "_render_status_context", lambda *a, **k: "CTX")
     monkeypatch.setattr(m, "_render_status_segment", lambda *a, **k: "SEG")
     monkeypatch.setattr(m, "_warm_list_cache_for_active_project", lambda **kw: 0)
     calls = _capture_set(monkeypatch)
-    published = {}
-    incarnations = {}
-    ctx_done = set()
+    published: dict[Any, Any] = {}
+    incarnations: dict[Any, Any] = {}
+    ctx_done: set[Any] = set()
 
     m._monitor_sweep("tmux", "T", "P", ctx_done, published=published, incarnations=incarnations)
     incarnation[0] = "$2:200"
@@ -1252,22 +1262,22 @@ def test_sweep_republishes_for_recreated_mux_session(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("bounded_windows", [False, True])
-def test_segment_cache_throttles_and_invalidates(monkeypatch, bounded_windows):
+def test_segment_cache_throttles_and_invalidates(monkeypatch: pytest.MonkeyPatch, bounded_windows: Any) -> None:
     monkeypatch.setattr(m.git_ops, "_windows_observation", lambda: bounded_windows)
     monkeypatch.setattr(m.cfg, "project_name",
                         lambda: "fixture" if bounded_windows else pytest.fail("legacy required project"))
-    renders = []
-    lookups = []
+    renders: list[Any] = []
+    lookups: list[Any] = []
     monkeypatch.setattr(
         m,
         "_find_record_for_path",
-        lambda path: lookups.append(path) or None,
+        lambda path: cast(Callable[..., Any], lookups.append)(path) or None,
     )
     monkeypatch.setattr(m, "_activate_project_for_path", lambda *a, **k: None)
     monkeypatch.setattr(
         m,
         "_render_status_segment",
-        lambda path, **kwargs: renders.append(path) or f"SEG-{len(renders)}",
+        lambda path, **kwargs: cast(Callable[..., Any], renders.append)(path) or f"SEG-{len(renders)}",
     )
     cache = m._StatusSegmentCache(ttl=60)
     assert cache.get("/w/a") == "SEG-1"
@@ -1279,22 +1289,22 @@ def test_segment_cache_throttles_and_invalidates(monkeypatch, bounded_windows):
 
 
 @pytest.mark.parametrize("bounded_windows", [False, True])
-def test_segment_cache_reuses_canonical_target_before_record_lookup(monkeypatch, bounded_windows):
+def test_segment_cache_reuses_canonical_target_before_record_lookup(monkeypatch: pytest.MonkeyPatch, bounded_windows: Any) -> None:
     monkeypatch.setattr(m.git_ops, "_windows_observation", lambda: bounded_windows)
     monkeypatch.setattr(m.cfg, "project_name",
                         lambda: "fixture" if bounded_windows else pytest.fail("legacy required project"))
-    lookups = []
-    renders = []
+    lookups: list[Any] = []
+    renders: list[Any] = []
     monkeypatch.setattr(
         m,
         "_find_record_for_path",
-        lambda path: lookups.append(path) or types.SimpleNamespace(worktree_path="/w/a"),
+        lambda path: cast(Callable[..., Any], lookups.append)(path) or types.SimpleNamespace(worktree_path="/w/a"),
     )
     monkeypatch.setattr(m, "_activate_project_for_path", lambda *a, **k: None)
     monkeypatch.setattr(
         m,
         "_render_status_segment",
-        lambda path, **kwargs: renders.append(path) or f"SEG-{len(renders)}",
+        lambda path, **kwargs: cast(Callable[..., Any], renders.append)(path) or f"SEG-{len(renders)}",
     )
     cache = m._StatusSegmentCache(ttl=60)
 
@@ -1310,7 +1320,7 @@ def test_segment_cache_reuses_canonical_target_before_record_lookup(monkeypatch,
 
 
 @pytest.mark.parametrize("bounded_windows", [False, True])
-def test_segment_cache_get_works_without_full_command_surface_loaded(monkeypatch, bounded_windows):
+def test_segment_cache_get_works_without_full_command_surface_loaded(monkeypatch: pytest.MonkeyPatch, bounded_windows: Any) -> None:
     """Real-bug regression (#4341): resident status-monitor's fast-dispatch
     path never calls `_load_full_command_surface()`, so the bare
     `_find_record_for_path`/`_render_status_segment` globals this method used
@@ -1337,13 +1347,13 @@ def test_segment_cache_get_works_without_full_command_surface_loaded(monkeypatch
 
 
 @pytest.mark.parametrize("bounded_windows", [False, True])
-def test_resident_pre_hook_does_not_acquire_project(monkeypatch, bounded_windows):
+def test_resident_pre_hook_does_not_acquire_project(monkeypatch: pytest.MonkeyPatch, bounded_windows: Any) -> None:
     monkeypatch.setattr(m.git_ops, "_windows_observation", lambda: bounded_windows)
     prior = m.cfg.active_project()
-    seen = []
+    seen: list[Any] = []
 
     class Policy:
-        def pre(self, payload):
+        def pre(self: Any, payload: Any) -> Any:
             seen.append(m.cfg.active_project())
             return {}
 
@@ -1367,7 +1377,7 @@ def test_resident_pre_hook_does_not_acquire_project(monkeypatch, bounded_windows
         m.cfg.set_active_project(prior)
 
 
-def test_hook_mutation_targets_are_target_aware():
+def test_hook_mutation_targets_are_target_aware() -> None:
     policy = m._ResidentHookPolicy(m._load_hook_client_module())
     assert policy.mutation_targets(
         {
@@ -1416,9 +1426,9 @@ def test_hook_mutation_targets_are_target_aware():
     ({"command": [], "cmd": "git commit -m test"}, True),
     ({"command": ["not-a-command"]}, True),
 ])
-def test_shell_mutation_reuses_argument_and_git_owners(args, mutates):
+def test_shell_mutation_reuses_argument_and_git_owners(args: Any, mutates: Any) -> None:
     policy = m._ResidentHookPolicy(m._load_hook_client_module())
-    seen = []
+    seen: list[Any] = []
     cache = types.SimpleNamespace(
         invalidate=lambda path: pytest.fail("shell targets remain conservative"),
         invalidate_all=lambda: seen.append("all"),
@@ -1434,7 +1444,7 @@ def test_shell_mutation_reuses_argument_and_git_owners(args, mutates):
     {"toolName": "edit"}, {"toolName": ["powershell"]}, {},
     {"toolName": "powershell", "toolCalls": []},
 ])
-def test_shell_mutation_rejects_wrong_tool_and_batch_before_effects(payload):
+def test_shell_mutation_rejects_wrong_tool_and_batch_before_effects(payload: Any) -> None:
     from agent_worktrees.hook_ipc import HookUnavailable
 
     with pytest.raises(HookUnavailable):
@@ -1449,7 +1459,7 @@ def test_shell_mutation_rejects_wrong_tool_and_batch_before_effects(payload):
     ("shell", "git status --short", False),
     ("cmd", "echo ${HOME}", False),
 ])
-def test_ambiguous_shell_aliases_retain_original_occurrence_semantics(tool, command, mutates):
+def test_ambiguous_shell_aliases_retain_original_occurrence_semantics(tool: Any, command: Any, mutates: Any) -> None:
     policy = m._ResidentHookPolicy(m._load_hook_client_module())
     assert policy.mutation_targets(
         {"toolName": tool, "toolArgs": {"command": command}},
@@ -1463,9 +1473,9 @@ def test_ambiguous_shell_aliases_retain_original_occurrence_semantics(tool, comm
     ("edit", '{"filePath":"one","target_file":"two"}', ["one", "two"]),
     ("edit", {"path": ["not-a-path"]}, []),
 ])
-def test_native_mutation_uses_all_original_write_targets(tmp_path, monkeypatch, tool, args, paths):
+def test_native_mutation_uses_all_original_write_targets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: Any, args: Any, paths: Any) -> None:
     policy = m._ResidentHookPolicy(m._load_hook_client_module())
-    seen = []
+    seen: list[Any] = []
     cache = types.SimpleNamespace(
         invalidate=lambda path: seen.append(path),
         invalidate_all=lambda: pytest.fail("known targets must not invalidate everything"),
@@ -1480,7 +1490,7 @@ def test_native_mutation_uses_all_original_write_targets(tmp_path, monkeypatch, 
     assert seen == ([str(tmp_path / path) for path in paths] if paths else [str(tmp_path)])
 
 
-def test_native_mutation_rejects_non_native_and_batches_before_effects():
+def test_native_mutation_rejects_non_native_and_batches_before_effects() -> None:
     from agent_worktrees.hook_ipc import HookUnavailable
 
     for payload in (
@@ -1499,7 +1509,7 @@ def test_native_mutation_rejects_non_native_and_batches_before_effects():
     [{"name": "edit"}, {"name": "view", "cwd": "other"}],
     [{"name": "edit"}] * 129,
 ])
-def test_native_batch_rejects_entire_unsupported_event_before_effects(calls):
+def test_native_batch_rejects_entire_unsupported_event_before_effects(calls: Any) -> None:
     from agent_worktrees.hook_ipc import HookUnavailable
 
     with pytest.raises(HookUnavailable):
@@ -1511,8 +1521,8 @@ def test_native_batch_rejects_entire_unsupported_event_before_effects(calls):
 
 
 @pytest.mark.parametrize("case", ["targets", "reads", "unknown", "overflow"])
-def test_native_batch_reuses_original_normalization_and_bounded_targets(tmp_path, case):
-    calls = [
+def test_native_batch_reuses_original_normalization_and_bounded_targets(tmp_path: Path, case: Any) -> None:
+    calls: list[Any] = [
         {"name": "view", "args": {"path": "not-a-write"}},
         {"name": "multi_edit", "args": {"edits": [{"path": "one"}, {"path": "two"}]}},
         {"name": "apply_patch", "args": "*** Update File: two\n*** Move to: three\n"},
@@ -1531,7 +1541,7 @@ def test_native_batch_reuses_original_normalization_and_bounded_targets(tmp_path
             {"name": "edit", "args": {"path": "overflow"}},
         ]
         expected = ["all"]
-    invalidated = []
+    invalidated: list[Any] = []
     cache = types.SimpleNamespace(
         invalidate=lambda path: invalidated.append(path),
         invalidate_all=lambda: invalidated.append("all"),
@@ -1547,8 +1557,8 @@ def test_native_batch_reuses_original_normalization_and_bounded_targets(tmp_path
 
 
 @pytest.mark.parametrize("case", ["targets", "reads", "shell-write", "unknown", "overflow"])
-def test_mixed_batch_reuses_original_normalization_and_classifiers(tmp_path, case):
-    calls = [
+def test_mixed_batch_reuses_original_normalization_and_classifiers(tmp_path: Path, case: Any) -> None:
+    calls: list[Any] = [
         {"name": "view", "args": {"path": "read-only"}},
         {"name": "powershell", "args": '{"command":"git --no-pager status --short"}'},
         {"name": "multi_edit", "args": {"edits": [{"path": "one"}, {"path": "two"}]}},
@@ -1559,12 +1569,13 @@ def test_mixed_batch_reuses_original_normalization_and_classifiers(tmp_path, cas
         calls = calls[:2]
         expected = []
     elif case in {"shell-write", "unknown"}:
-        calls[1]["args"] = {"command": "git pull --ff-only"} if case == "shell-write" else {"command": []}
+        command: Any = "git pull --ff-only" if case == "shell-write" else []
+        calls[1]["args"] = {"command": command}
         expected = ["all"]
     elif case == "overflow":
         calls[2]["args"] = {"files": [{"path": f"file-{i}"} for i in range(128)]}
         expected = ["all"]
-    invalidated = []
+    invalidated: list[Any] = []
     cache = types.SimpleNamespace(
         invalidate=lambda path: invalidated.append(path),
         invalidate_all=lambda: invalidated.append("all"),
@@ -1582,7 +1593,7 @@ def test_mixed_batch_reuses_original_normalization_and_classifiers(tmp_path, cas
     None, {"name": "unknown"}, {"name": ["powershell"]},
     {"name": "powershell", "cwd": "other"},
 ])
-def test_mixed_batch_validates_entire_event_before_classification(monkeypatch, tail):
+def test_mixed_batch_validates_entire_event_before_classification(monkeypatch: pytest.MonkeyPatch, tail: Any) -> None:
     from agent_worktrees.hook_ipc import HookUnavailable
 
     policy = m._ResidentHookPolicy(m._load_hook_client_module())
@@ -1596,20 +1607,21 @@ def test_mixed_batch_validates_entire_event_before_classification(monkeypatch, t
 
 
 @pytest.mark.parametrize("tool", ["edit", "powershell"])
-def test_legacy_post_batch_metadata_preserves_outer_mutation_and_advice(tmp_path, monkeypatch, tool):
+def test_legacy_post_batch_metadata_preserves_outer_mutation_and_advice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: Any) -> None:
     policy = m._ResidentHookPolicy(m._load_hook_client_module())
-    payload = {
+    payload: dict[Any, Any] = {
         "cwd": str(tmp_path), "toolName": tool,
         "toolArgs": {"path": "one"} if tool == "edit" else {"command": "git commit -m test"},
         "toolCalls": [{"name": "powershell"}, None],
     }
-    invalidated, advised = [], []
+    invalidated: list[Any] = []
+    advised: list[Any] = []
     cache = types.SimpleNamespace(
         activate_hook_project=lambda *args: None,
         invalidate=lambda path: invalidated.append(path),
         invalidate_all=lambda: invalidated.append("all"),
     )
-    monkeypatch.setattr(policy, "post", lambda event, deadline: advised.append(event) or {
+    monkeypatch.setattr(policy, "post", lambda event, deadline: cast(Callable[..., Any], advised.append)(event) or {
         "additionalContext": "legacy advice",
     })
     monkeypatch.setattr(m, "_bind_nudge_decision", lambda *args, **kwargs: {})
@@ -1620,11 +1632,11 @@ def test_legacy_post_batch_metadata_preserves_outer_mutation_and_advice(tmp_path
     assert invalidated == ([str(tmp_path / "one")] if tool == "edit" else ["all"])
 
 
-def test_anchor_policy_cache_reloads_when_registry_changes(tmp_path, monkeypatch):
+def test_anchor_policy_cache_reloads_when_registry_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     registry = tmp_path / "repos.yaml"
     registry.write_text("one", encoding="utf-8")
     selected_root = tmp_path / "selected"
-    seen_roots = []
+    seen_roots: list[Any] = []
     monkeypatch.setattr(
         "agent_worktrees.registry_paths.registry_root",
         lambda: selected_root,
@@ -1634,19 +1646,19 @@ def test_anchor_policy_cache_reloads_when_registry_changes(tmp_path, monkeypatch
         calls = 0
 
         @staticmethod
-        def _repos_yaml(root):
+        def _repos_yaml(root: Any) -> Any:
             seen_roots.append(root)
             return registry
 
         @classmethod
-        def load_worktree_anchors(cls, root):
+        def load_worktree_anchors(cls: Any, root: Any) -> Any:
             seen_roots.append(root)
             cls.calls += 1
             return [{"name": str(cls.calls), "path": "/repo"}]
 
     class Client:
         @staticmethod
-        def _load_sibling(name):
+        def _load_sibling(name: Any) -> Any:
             return Anchor
 
     policy = m._ResidentHookPolicy(Client())
@@ -1657,7 +1669,7 @@ def test_anchor_policy_cache_reloads_when_registry_changes(tmp_path, monkeypatch
     assert seen_roots and set(seen_roots) == {selected_root}
 
 
-def test_load_hook_client_module_prefers_selected_runtime_bin(tmp_path, monkeypatch):
+def test_load_hook_client_module_prefers_selected_runtime_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = tmp_path / "cell-runtime"
     target = runtime / "bin" / "hook_client.py"
     target.parent.mkdir(parents=True)
@@ -1670,7 +1682,7 @@ def test_load_hook_client_module_prefers_selected_runtime_bin(tmp_path, monkeypa
     assert module.SELECTED == "cell-runtime"
 
 
-def test_resident_agent_bridge_policy_denies_guarded_write(tmp_path, monkeypatch):
+def test_resident_agent_bridge_policy_denies_guarded_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import guarded_anchors, registry_paths
 
     control = tmp_path / "control"
@@ -1714,7 +1726,7 @@ def test_resident_agent_bridge_policy_denies_guarded_write(tmp_path, monkeypatch
     assert "agent-bridge send worker" in decision["permissionDecisionReason"]
 
 
-def test_sweep_warms_list_cache_once_per_project(tmp_path, monkeypatch):
+def test_sweep_warms_list_cache_once_per_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/p1/a", session_incarnation="$1:100")
@@ -1724,9 +1736,9 @@ def test_sweep_warms_list_cache_once_per_project(tmp_path, monkeypatch):
         m, "_monitor_list_sessions", lambda mux_bin: {"wt-a": (1, "$1:100"), "wt-b": (1, "$1:100"), "wt-c": (1, "$1:100")}
     )
 
-    project_by_path = {"/p1/a": "p1", "/p1/b": "p1", "/p2/c": "p2"}
+    project_by_path: dict[Any, Any] = {"/p1/a": "p1", "/p1/b": "p1", "/p2/c": "p2"}
 
-    def _activate(path, *, force):
+    def _activate(path: Any, *, force: Any) -> Any:
         m.cfg.set_active_project(project_by_path[path])
 
     warmed: list[str] = []
@@ -1734,7 +1746,7 @@ def test_sweep_warms_list_cache_once_per_project(tmp_path, monkeypatch):
     monkeypatch.setattr(
         m,
         "_warm_list_cache_for_active_project",
-        lambda **kw: warmed.append(m.cfg.project_name()) or 1,
+        lambda **kw: cast(Callable[..., Any], warmed.append)(m.cfg.project_name()) or 1,
     )
     monkeypatch.setattr(m, "_render_status_context", lambda *a, **k: "CTX")
     monkeypatch.setattr(m, "_render_status_segment", lambda *a, **k: "SEG")
@@ -1744,7 +1756,7 @@ def test_sweep_warms_list_cache_once_per_project(tmp_path, monkeypatch):
     assert sorted(warmed) == ["p1", "p2"]
 
 
-def test_sweep_publishes_each_served_session_to_pane_reconciler(tmp_path, monkeypatch):
+def test_sweep_publishes_each_served_session_to_pane_reconciler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -1770,14 +1782,14 @@ def test_sweep_publishes_each_served_session_to_pane_reconciler(tmp_path, monkey
     assert sorted(observed) == [("wt-a", "/w/a"), ("wt-b", "/w/b")]
 
 
-def test_sweep_picker_root_keeps_project_warm_without_sessions(tmp_path, monkeypatch):
+def test_sweep_picker_root_keeps_project_warm_without_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: tmp_path / "reg")
     monkeypatch.setattr(m, "_monitor_list_sessions", lambda mux_bin: {})
     warmed: list[str] = []
     monkeypatch.setattr(
         m,
         "_warm_list_cache_for_active_project",
-        lambda **kw: warmed.append(m.cfg.project_name()) or 1,
+        lambda **kw: cast(Callable[..., Any], warmed.append)(m.cfg.project_name()) or 1,
     )
 
     served = m._monitor_sweep("tmux", "T", "P", set(), picker_projects={"picker-project"})
@@ -1786,7 +1798,7 @@ def test_sweep_picker_root_keeps_project_warm_without_sessions(tmp_path, monkeyp
     assert warmed == ["picker-project"]
 
 
-def test_sweep_without_mux_preserves_registered_sessions(tmp_path, monkeypatch):
+def test_sweep_without_mux_preserves_registered_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a")
@@ -1796,7 +1808,7 @@ def test_sweep_without_mux_preserves_registered_sessions(tmp_path, monkeypatch):
     assert (reg / "wt-a").exists()
 
 
-def test_sweep_transient_mux_failure_holds(tmp_path, monkeypatch):
+def test_sweep_transient_mux_failure_holds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -1815,8 +1827,8 @@ def test_sweep_transient_mux_failure_holds(tmp_path, monkeypatch):
     ("", "one server could not be queried"),
 ])
 def test_sweep_incomplete_native_listing_preserves_registry_and_roster(
-    tmp_path, monkeypatch, stdout, stderr,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: Any, stderr: Any,
+) -> None:
     import subprocess
 
     reg = tmp_path / "reg"
@@ -1828,7 +1840,7 @@ def test_sweep_incomplete_native_listing_preserves_registry_and_roster(
         subprocess, "run",
         lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout, stderr),
     )
-    failures = []
+    failures: list[Any] = []
     assert m._monitor_sweep(
         "tmux", "T", "P", set(),
         roster_publisher=lambda: pytest.fail("partial observation published current rows"),
@@ -1838,14 +1850,14 @@ def test_sweep_incomplete_native_listing_preserves_registry_and_roster(
     assert failures
 
 
-def test_sweep_mux_failure_labels_all_published_and_initial_demanded_rosters(tmp_path, monkeypatch):
+def test_sweep_mux_failure_labels_all_published_and_initial_demanded_rosters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees.worktrees_runtime import WorktreesRuntime
 
     owner = WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     for project in ("one", "two"):
         owner.publish(project, [{"id": project}], observed_at=1)
-    request = {"contract_version": 1, "project": "cold"}
+    request: dict[Any, Any] = {"contract_version": 1, "project": "cold"}
     assert owner.handle(request)["error"]["code"] == "unready"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: tmp_path / "reg")
     monkeypatch.setattr(m, "_monitor_list_sessions", lambda _: None)
@@ -1868,8 +1880,8 @@ def test_sweep_mux_failure_labels_all_published_and_initial_demanded_rosters(tmp
 
 @pytest.mark.parametrize("present", [False, True])
 def test_psmux_sweep_publishes_independent_rosters_without_probing_or_pruning(
-    tmp_path, monkeypatch, present,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: Any,
+) -> None:
     import subprocess
     from agent_remote_driver import mux_observation
 
@@ -1879,11 +1891,11 @@ def test_psmux_sweep_publishes_independent_rosters_without_probing_or_pruning(
     monkeypatch.setattr(status_monitor_runtime, "_core_helper", lambda _name, local: local)
     monkeypatch.setattr(m, "_monitor_list_sessions", status_monitor_runtime._monitor_list_sessions)
     monkeypatch.setattr(mux_observation, "list_psmux", lambda: {
-        "wt-b": mux_observation.Observation("present", clients=2, incarnation="$2:101"),
+        "wt-b": getattr(mux_observation, "Observation")("present", clients=2, incarnation="$2:101"),
     } if present else None)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("passive PSMux execution"))
-    projects = []
-    catalogs = []
+    projects: list[Any] = []
+    catalogs: list[Any] = []
     assert m._monitor_sweep(
         "psmux", "T", "P", set(), picker_projects={"project"},
         catalog_observer=catalogs.append,
@@ -1895,12 +1907,12 @@ def test_psmux_sweep_publishes_independent_rosters_without_probing_or_pruning(
     assert (reg / "wt-a").read_text() == "/w/a"
 
 
-def test_psmux_sweep_isolates_project_publication_failure(tmp_path, monkeypatch, capsys):
+def test_psmux_sweep_isolates_project_publication_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: tmp_path)
     monkeypatch.setattr(m, "_monitor_list_sessions", lambda _: None)
-    projects = []
+    projects: list[Any] = []
 
-    def publish():
+    def publish() -> Any:
         project = m.cfg.project_name()
         projects.append(project)
         if project == "a-broken":
@@ -1914,7 +1926,7 @@ def test_psmux_sweep_isolates_project_publication_failure(tmp_path, monkeypatch,
     assert "a-broken" in capsys.readouterr().err
 
 
-def _wire_monitor_handoff_session(tmp_path, monkeypatch):
+def _wire_monitor_handoff_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -1962,10 +1974,10 @@ def _wire_monitor_handoff_session(tmp_path, monkeypatch):
         [{"token": "manual", "live_cutover": False}, {"token": "done", "successor": "session-2"}],
     ],
 )
-def test_monitor_pending_handoff_request_idle_skips_history(handoffs, monkeypatch):
+def test_monitor_pending_handoff_request_idle_skips_history(handoffs: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("an idle handoff queue must not read history, request files or claims")
 
     monkeypatch.setattr(m.activity, "read_events", forbidden)
@@ -1985,11 +1997,11 @@ def test_monitor_pending_handoff_request_idle_skips_history(handoffs, monkeypatc
     assert m._monitor_pending_handoff_request(record) is None
 
 
-def test_monitor_pending_handoff_request_returns_actionable_request(tmp_path, monkeypatch):
+def test_monitor_pending_handoff_request_returns_actionable_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [
@@ -2053,8 +2065,8 @@ def test_monitor_pending_handoff_request_returns_actionable_request(tmp_path, mo
 
 
 def test_monitor_pending_handoff_request_ignores_entry_without_live_cutover_armed(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A handoff recorded purely for lineage tracking (e.g. context-handoff's
     manual-mode consume backstop, or any other caller that records a handoff
     without intending an automatic spawn) must never be treated as an
@@ -2064,7 +2076,7 @@ def test_monitor_pending_handoff_request_ignores_entry_without_live_cutover_arme
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [
@@ -2079,7 +2091,7 @@ def test_monitor_pending_handoff_request_ignores_entry_without_live_cutover_arme
 
     monkeypatch.setattr(m.activity, "read_events", read_events)
 
-    def _fail_if_claimed(*a, **k):
+    def _fail_if_claimed(*a: Any, **k: Any) -> Any:
         raise AssertionError(
             "must never attempt a claim for a handoff not armed for live-cutover"
         )
@@ -2121,11 +2133,11 @@ def test_monitor_pending_handoff_request_ignores_entry_without_live_cutover_arme
     assert m._monitor_pending_handoff_request(record) is None
 
 
-def test_monitor_pending_handoff_request_skips_already_claimed(tmp_path, monkeypatch):
+def test_monitor_pending_handoff_request_skips_already_claimed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [
@@ -2174,7 +2186,7 @@ def test_monitor_pending_handoff_request_skips_already_claimed(tmp_path, monkeyp
     assert m._monitor_pending_handoff_request(record) is None
 
 
-def test_monitor_pending_handoff_request_tries_only_once_per_token(tmp_path, monkeypatch):
+def test_monitor_pending_handoff_request_tries_only_once_per_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A pending handoff already spawned once -- confirmed or not -- must never
     be spawned again. Before this fix, the picker only skipped a token once a
     ``candidate``/``successor`` was actually confirmed; a spawn attempt whose
@@ -2188,7 +2200,7 @@ def test_monitor_pending_handoff_request_tries_only_once_per_token(tmp_path, mon
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setattr(m.handoff_trace, "read_trace", lambda *a, **k: [])
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [
@@ -2206,7 +2218,7 @@ def test_monitor_pending_handoff_request_tries_only_once_per_token(tmp_path, mon
 
     monkeypatch.setattr(m.activity, "read_events", read_events)
 
-    def _fail_if_claimed(*a, **k):
+    def _fail_if_claimed(*a: Any, **k: Any) -> Any:
         raise AssertionError("must not re-claim a token already spawned once")
 
     monkeypatch.setattr(m, "_monitor_claim_handoff_cutover", _fail_if_claimed)
@@ -2245,8 +2257,8 @@ def test_monitor_pending_handoff_request_tries_only_once_per_token(tmp_path, mon
 
 
 def test_monitor_pending_handoff_request_counts_failed_spawn_as_attempted(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A spawn that failed outright (mux/pane-create error, no pane ever
     created) only ever logs ``handoff_successor_spawn_started`` +
     ``handoff_successor_spawn_failed`` -- ``handoff_cutover_spawn`` (the
@@ -2257,7 +2269,7 @@ def test_monitor_pending_handoff_request_counts_failed_spawn_as_attempted(
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setattr(m.handoff_trace, "read_trace", lambda *a, **k: [])
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [
@@ -2275,7 +2287,7 @@ def test_monitor_pending_handoff_request_counts_failed_spawn_as_attempted(
 
     monkeypatch.setattr(m.activity, "read_events", read_events)
 
-    def _fail_if_claimed(*a, **k):
+    def _fail_if_claimed(*a: Any, **k: Any) -> Any:
         raise AssertionError("must not re-claim a token whose spawn already failed")
 
     monkeypatch.setattr(m, "_monitor_claim_handoff_cutover", _fail_if_claimed)
@@ -2307,7 +2319,7 @@ def test_monitor_pending_handoff_request_counts_failed_spawn_as_attempted(
     assert m._monitor_pending_handoff_request(record) is None
 
 
-def _spawned_nothing_world(monkeypatch, tmp_path, *, attempts, spawned_nothing=True, trace=()):
+def _spawned_nothing_world(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, attempts: Any, spawned_nothing: Any=True, trace: Any=()) -> Any:
     """``attempts`` started+failed spawn pairs for handoff-1 (each failure
     carrying ``spawned_nothing``), plus any ``trace`` duplicates; returns the
     record and the list the claim stub appends to."""
@@ -2320,7 +2332,7 @@ def _spawned_nothing_world(monkeypatch, tmp_path, *, attempts, spawned_nothing=T
     failed = [{"event": "handoff_successor_spawn_failed", "handoff_token": "handoff-1", "ts": f"t{i}",
                "spawned_nothing": spawned_nothing} for i in range(attempts)]
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [{"handoff_id": "handoff-1", "session_id": "session-1",
@@ -2332,9 +2344,9 @@ def _spawned_nothing_world(monkeypatch, tmp_path, *, attempts, spawned_nothing=T
         return []
 
     monkeypatch.setattr(m.activity, "read_events", read_events)
-    claims: list[dict] = []
+    claims: list[dict[Any, Any]] = []
 
-    def claim(request):
+    def claim(request: Any) -> Any:
         claims.append(request)
         return {"ok": True, "claimed": True, "path": "claim.json"}
 
@@ -2349,7 +2361,7 @@ def _spawned_nothing_world(monkeypatch, tmp_path, *, attempts, spawned_nothing=T
     return record, claims
 
 
-def test_monitor_retries_a_handoff_whose_spawn_created_nothing(tmp_path, monkeypatch):
+def test_monitor_retries_a_handoff_whose_spawn_created_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A spawn that failed before any pane or process existed (a launcher
     missing mid-update) has no successor to stack on, and the predecessor has
     already stopped: the handoff is retried rather than stranded."""
@@ -2358,7 +2370,7 @@ def test_monitor_retries_a_handoff_whose_spawn_created_nothing(tmp_path, monkeyp
     assert request is not None and request["token"] == "handoff-1" and len(claims) == 1
 
 
-def test_monitor_stops_retrying_a_spawn_that_created_nothing_after_the_cap(tmp_path, monkeypatch):
+def test_monitor_stops_retrying_a_spawn_that_created_nothing_after_the_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import sessions_pane_retire
 
     record, claims = _spawned_nothing_world(
@@ -2366,15 +2378,15 @@ def test_monitor_stops_retrying_a_spawn_that_created_nothing_after_the_cap(tmp_p
     assert m._monitor_pending_handoff_request(record) is None and claims == []
 
 
-def test_monitor_never_retries_a_failed_spawn_that_may_have_opened_a_pane(tmp_path, monkeypatch):
+def test_monitor_never_retries_a_failed_spawn_that_may_have_opened_a_pane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     record, claims = _spawned_nothing_world(monkeypatch, tmp_path, attempts=1, spawned_nothing=False)
     assert m._monitor_pending_handoff_request(record) is None and claims == []
 
 
-def test_monitor_counts_an_attempt_in_both_stores_once(tmp_path, monkeypatch):
+def test_monitor_counts_an_attempt_in_both_stores_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The durable trace and the rolling log hold the same events: one attempt
     recorded in both is still one attempt, so the token is still retried."""
-    trace = [
+    trace: list[Any] = [
         {"event": "handoff_successor_spawn_started", "handoff_token": "handoff-1", "ts": "t0"},
         {"event": "handoff_successor_spawn_failed", "handoff_token": "handoff-1", "ts": "t0",
          "spawned_nothing": True},
@@ -2384,8 +2396,8 @@ def test_monitor_counts_an_attempt_in_both_stores_once(tmp_path, monkeypatch):
 
 
 def test_monitor_pending_handoff_request_honors_durable_trace_after_log_eviction(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The rolling ``activity.jsonl`` log is bounded (age + a 64-event read
     cap); a token whose spawn attempt aged out of it must still be caught via
     the durable per-project trace store, exactly like
@@ -2405,7 +2417,7 @@ def test_monitor_pending_handoff_request_honors_durable_trace_after_log_eviction
         }],
     )
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [
@@ -2419,7 +2431,7 @@ def test_monitor_pending_handoff_request_honors_durable_trace_after_log_eviction
 
     monkeypatch.setattr(m.activity, "read_events", read_events)
 
-    def _fail_if_claimed(*a, **k):
+    def _fail_if_claimed(*a: Any, **k: Any) -> Any:
         raise AssertionError(
             "must not re-claim a token whose only attempted-record is the "
             "durable trace store"
@@ -2454,13 +2466,13 @@ def test_monitor_pending_handoff_request_honors_durable_trace_after_log_eviction
     assert m._monitor_pending_handoff_request(record) is None
 
 
-def test_monitor_claim_handoff_cutover_acquires_fresh_claim(tmp_path, monkeypatch):
+def test_monitor_claim_handoff_cutover_acquires_fresh_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
-    logged = []
+    logged: list[Any] = []
     monkeypatch.setattr(m.activity, "log_event", lambda *a, **k: logged.append((a, k)))
     monkeypatch.setattr(m.locks, "process_start_time", lambda pid: "live-start")
 
-    request = {
+    request: dict[Any, Any] = {
         "token": "handoff-1",
         "worktree_id": "a",
         "predecessor_session_id": "session-1",
@@ -2480,13 +2492,13 @@ def test_monitor_claim_handoff_cutover_acquires_fresh_claim(tmp_path, monkeypatc
     assert logged[0][1]["outcome"] == "acquired"
 
 
-def test_monitor_claim_handoff_cutover_keeps_live_claim(tmp_path, monkeypatch):
+def test_monitor_claim_handoff_cutover_keeps_live_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
-    logged = []
+    logged: list[Any] = []
     monkeypatch.setattr(m.activity, "log_event", lambda *a, **k: logged.append((a, k)))
     monkeypatch.setattr(m.locks, "process_start_time", lambda pid: "live-start")
 
-    request = {
+    request: dict[Any, Any] = {
         "token": "handoff-1",
         "worktree_id": "a",
         "predecessor_session_id": "session-1",
@@ -2509,9 +2521,9 @@ def test_monitor_claim_handoff_cutover_keeps_live_claim(tmp_path, monkeypatch):
     assert logged[1][1]["outcome"] == "already-claimed"
 
 
-def test_monitor_claim_handoff_cutover_reclaims_dead_pid_claim(tmp_path, monkeypatch):
+def test_monitor_claim_handoff_cutover_reclaims_dead_pid_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
-    logged = []
+    logged: list[Any] = []
     monkeypatch.setattr(m.activity, "log_event", lambda *a, **k: logged.append((a, k)))
     monkeypatch.setattr(
         m.locks,
@@ -2559,10 +2571,10 @@ def test_monitor_claim_handoff_cutover_reclaims_dead_pid_claim(tmp_path, monkeyp
     assert logged[-1][1]["prior_pid"] == 777
 
 
-def test_monitor_claim_handoff_cutover_reclaims_expired_live_pid_claim(tmp_path, monkeypatch):
+def test_monitor_claim_handoff_cutover_reclaims_expired_live_pid_claim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR_HANDOFF_CLAIM_STALE_SECONDS", "60")
-    logged = []
+    logged: list[Any] = []
     monkeypatch.setattr(m.activity, "log_event", lambda *a, **k: logged.append((a, k)))
     monkeypatch.setattr(m.locks, "pid_alive", lambda pid: True)
     monkeypatch.setattr(
@@ -2604,20 +2616,20 @@ def test_monitor_claim_handoff_cutover_reclaims_expired_live_pid_claim(tmp_path,
     assert logged[-1][1]["stale_age_seconds"] >= 600
 
 
-def test_reclaim_does_not_overwrite_a_newer_live_claim_when_restoring(tmp_path):
+def test_reclaim_does_not_overwrite_a_newer_live_claim_when_restoring(tmp_path: Path) -> None:
     """If the displaced content doesn't match what the staleness check
     actually inspected (a third contender republished a genuinely live claim
     at `path` in the interim), restoring must never clobber that live claim
     -- even when something *else* has since occupied `path` a second time
     before the restore itself runs."""
     path = tmp_path / "handoff-1.json"
-    stale_claim = {"pid": 777, "token": "handoff-1"}
+    stale_claim: dict[Any, Any] = {"pid": 777, "token": "handoff-1"}
     path.write_text(json.dumps(stale_claim), encoding="utf-8")
 
     real_replace = os.replace
-    newer_claim = {"pid": 999, "token": "handoff-1", "created_at": "now"}
+    newer_claim: dict[Any, Any] = {"pid": 999, "token": "handoff-1", "created_at": "now"}
 
-    def replace_then_reoccupy(src, dst):
+    def replace_then_reoccupy(src: Any, dst: Any) -> Any:
         real_replace(src, dst)
         # Simulate a third contender publishing a brand-new live claim at
         # `path` in the exact window between our os.replace and our
@@ -2635,14 +2647,14 @@ def test_reclaim_does_not_overwrite_a_newer_live_claim_when_restoring(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8")) == newer_claim
 
 
-def test_reclaim_fails_closed_when_unreadable_claim_was_actually_live(tmp_path):
+def test_reclaim_fails_closed_when_unreadable_claim_was_actually_live(tmp_path: Path) -> None:
     """A staleness check that found an unreadable/torn file (claim=None,
     reason=age-expired via file mtime) must not let a reclaimer treat a
     *now-readable, valid* claim at the same path as a match -- someone else
     published a genuinely live claim there, not the torn file originally
     assessed."""
     path = tmp_path / "handoff-1.json"
-    live_claim = {"pid": 999, "token": "handoff-1"}
+    live_claim: dict[Any, Any] = {"pid": 999, "token": "handoff-1"}
     path.write_text(json.dumps(live_claim), encoding="utf-8")
 
     ok, reclaimed, error = m._monitor_reclaim_stale_handoff_cutover_claim(
@@ -2654,11 +2666,11 @@ def test_reclaim_fails_closed_when_unreadable_claim_was_actually_live(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8")) == live_claim
 
 
-def test_reclaim_proceeds_when_displaced_content_matches_expected(tmp_path):
+def test_reclaim_proceeds_when_displaced_content_matches_expected(tmp_path: Path) -> None:
     """The ordinary, non-racing path: the displaced content matches exactly
     what the staleness check inspected -- reclaim proceeds and publishes."""
     path = tmp_path / "handoff-1.json"
-    stale_claim = {"pid": 777, "token": "handoff-1"}
+    stale_claim: dict[Any, Any] = {"pid": 777, "token": "handoff-1"}
     path.write_text(json.dumps(stale_claim), encoding="utf-8")
 
     ok, reclaimed, error = m._monitor_reclaim_stale_handoff_cutover_claim(
@@ -2670,7 +2682,7 @@ def test_reclaim_proceeds_when_displaced_content_matches_expected(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8")) == {"pid": 111, "token": "handoff-1"}
 
 
-def test_monitor_claim_handoff_cutover_stale_reclaim_is_single_winner(tmp_path, monkeypatch):
+def test_monitor_claim_handoff_cutover_stale_reclaim_is_single_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR_HANDOFF_CLAIM_STALE_SECONDS", "1")
     monkeypatch.setattr(m.activity, "log_event", lambda *a, **k: None)
@@ -2706,21 +2718,21 @@ def test_monitor_claim_handoff_cutover_stale_reclaim_is_single_winner(tmp_path, 
     barrier = threading.Barrier(2)
     original = m._monitor_handoff_claim_staleness
 
-    def synchronized_staleness(path, claim=None):
+    def synchronized_staleness(path: Any, claim: Any=None) -> Any:
         info = original(path, claim)
         if info.get("stale"):
             barrier.wait(timeout=5)
         return info
 
     monkeypatch.setattr(m, "_monitor_handoff_claim_staleness", synchronized_staleness)
-    request = {
+    request: dict[Any, Any] = {
         "token": "handoff-1",
         "worktree_id": "a",
         "predecessor_session_id": "session-1",
     }
-    results = []
+    results: list[Any] = []
 
-    def worker():
+    def worker() -> Any:
         results.append(m._monitor_claim_handoff_cutover(request))
 
     first = threading.Thread(target=worker)
@@ -2736,12 +2748,12 @@ def test_monitor_claim_handoff_cutover_stale_reclaim_is_single_winner(tmp_path, 
     assert payload["pid"] == m.os.getpid()
 
 
-def test_sweep_does_not_retry_after_verification_timeout(tmp_path, monkeypatch):
+def test_sweep_does_not_retry_after_verification_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     _wire_monitor_handoff_session(tmp_path, monkeypatch)
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_requested":
             return [
@@ -2765,9 +2777,9 @@ def test_sweep_does_not_retry_after_verification_timeout(tmp_path, monkeypatch):
             "consumed": False,
         },
     )
-    triggered = []
+    triggered: list[Any] = []
 
-    def trigger(item):
+    def trigger(item: Any) -> Any:
         assert m.Path(item["claim_path"]).exists()
         triggered.append(item)
         return 4, {"ok": False, "candidate_status": "session-association-timeout"}
@@ -2784,12 +2796,12 @@ def test_sweep_does_not_retry_after_verification_timeout(tmp_path, monkeypatch):
 
 
 def test_monitor_pending_handoff_predecessor_retire_uses_logged_predecessor_binding(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     monkeypatch.setattr(m.handoff_trace, "read_trace", lambda *a, **k: [])
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_cutover_spawn":
             return [{
@@ -2839,8 +2851,8 @@ def test_monitor_pending_handoff_predecessor_retire_uses_logged_predecessor_bind
 
 
 def test_monitor_pending_handoff_predecessor_retire_retries_after_failed_attempt(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A retire attempt that failed (e.g. "left-running" on an identity
     mismatch) must stay retryable -- only a genuinely successful retirement
     ("gone") counts as handled. Before this fix, ANY logged
@@ -2849,7 +2861,7 @@ def test_monitor_pending_handoff_predecessor_retire_retries_after_failed_attempt
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     monkeypatch.setattr(m.handoff_trace, "read_trace", lambda *a, **k: [])
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_cutover_spawn":
             return [{
@@ -2893,12 +2905,12 @@ def test_monitor_pending_handoff_predecessor_retire_retries_after_failed_attempt
 
 
 def test_monitor_pending_handoff_predecessor_retire_skips_after_success(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     monkeypatch.setattr(m.handoff_trace, "read_trace", lambda *a, **k: [])
 
-    def read_events(**kwargs):
+    def read_events(**kwargs: Any) -> Any:
         event = kwargs.get("event")
         if event == "handoff_cutover_spawn":
             return [{
@@ -2937,10 +2949,10 @@ def test_monitor_pending_handoff_predecessor_retire_skips_after_success(
     assert m._monitor_pending_handoff_predecessor_retire(record) is None
 
 
-def test_monitor_trigger_handoff_cutover_retires_confirmed_successor(monkeypatch):
-    captured_binding_call = {}
+def test_monitor_trigger_handoff_cutover_retires_confirmed_successor(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_binding_call: dict[Any, Any] = {}
 
-    def binding(sid, *, expected_session_name=None):
+    def binding(sid: Any, *, expected_session_name: Any=None) -> Any:
         captured_binding_call["sid"] = sid
         captured_binding_call["expected_session_name"] = expected_session_name
         return {
@@ -2952,9 +2964,9 @@ def test_monitor_trigger_handoff_cutover_retires_confirmed_successor(monkeypatch
 
     monkeypatch.setattr(m.sessions, "mux_binding_for_session", binding)
     monkeypatch.setattr(m.sessions, "mux_session_name", lambda wt_id: f"wt-{wt_id}")
-    captured = {}
+    captured: dict[Any, Any] = {}
 
-    def spawn(args):
+    def spawn(args: Any) -> Any:
         captured["spawn"] = args
         return 0, {
             "ok": True,
@@ -2964,7 +2976,7 @@ def test_monitor_trigger_handoff_cutover_retires_confirmed_successor(monkeypatch
             "candidate_session": "successor-1",
         }
 
-    def retire(request):
+    def retire(request: Any) -> Any:
         captured["retire"] = request
         return 0, {"ok": True}
 
@@ -3004,8 +3016,8 @@ def test_monitor_trigger_handoff_cutover_retires_confirmed_successor(monkeypatch
 
 
 def test_monitor_trigger_handoff_cutover_trusts_fresh_binding_over_bad_hint(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Regression (#handoff-cutover-lifecycle-journal): a caller-supplied
     ``predecessor_pid`` hint (historically context-handoff's own Node
     extension-host pid, never the actual `copilot` process) must NOT gate
@@ -3025,11 +3037,11 @@ def test_monitor_trigger_handoff_cutover_trusts_fresh_binding_over_bad_hint(
         },
     )
     monkeypatch.setattr(m.sessions, "mux_session_name", lambda wt_id: f"wt-{wt_id}")
-    captured = {}
+    captured: dict[Any, Any] = {}
     monkeypatch.setattr(
         m,
         "_handoff_cutover_spawn_result",
-        lambda args: (captured.__setitem__("spawn", args), (0, {"ok": True}))[1],
+        lambda args: (cast(Callable[..., Any], captured.__setitem__)("spawn", args), (0, {"ok": True}))[1],
     )
 
     m._monitor_trigger_handoff_cutover(
@@ -3051,8 +3063,8 @@ def test_monitor_trigger_handoff_cutover_trusts_fresh_binding_over_bad_hint(
 
 
 def test_monitor_retire_handoff_predecessor_preserves_identity_guard(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda raw: raw)
     monkeypatch.setattr(m.sessions, "mux_session_for_pane", lambda pane: "wt-a")
     monkeypatch.setattr(
@@ -3089,10 +3101,10 @@ def test_monitor_retire_handoff_predecessor_preserves_identity_guard(
     assert result["method"] == "process-identity-mismatch"
 
 
-def test_sweep_triggers_pending_handoff_cutover_once(tmp_path, monkeypatch):
+def test_sweep_triggers_pending_handoff_cutover_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     _wire_monitor_handoff_session(tmp_path, monkeypatch)
-    request = {
+    request: dict[Any, Any] = {
         "token": "handoff-1",
         "seed": "HANDOFF_SEED",
         "worktree_id": "a",
@@ -3100,7 +3112,7 @@ def test_sweep_triggers_pending_handoff_cutover_once(tmp_path, monkeypatch):
         "session_state_path": r"C:\state\handoff-request.json",
         "storage": "file",
     }
-    triggered = []
+    triggered: list[Any] = []
 
     monkeypatch.setattr(m, "_monitor_pending_handoff_request", lambda record: request)
     monkeypatch.setattr(
@@ -3113,7 +3125,7 @@ def test_sweep_triggers_pending_handoff_cutover_once(tmp_path, monkeypatch):
     assert triggered == [request]
 
 
-def test_sweep_triggers_pending_handoff_cutover_for_dormant_record(tmp_path, monkeypatch):
+def test_sweep_triggers_pending_handoff_cutover_for_dormant_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
@@ -3161,10 +3173,10 @@ def test_sweep_triggers_pending_handoff_cutover_for_dormant_record(tmp_path, mon
     )
     monkeypatch.setattr(m.tracking, "list_records", lambda path: [dormant])
     _capture_set(monkeypatch)
-    triggered = []
-    mux_checked = []
+    triggered: list[Any] = []
+    mux_checked: list[Any] = []
 
-    def pending(record):
+    def pending(record: Any) -> Any:
         if getattr(record, "worktree_id", None) == "dormant":
             return {
                 "token": "handoff-1",
@@ -3186,7 +3198,7 @@ def test_sweep_triggers_pending_handoff_cutover_for_dormant_record(tmp_path, mon
         lambda item: triggered.append(item),
     )
 
-    def has_mux_session(worktree_id):
+    def has_mux_session(worktree_id: Any) -> Any:
         # A dormant worktree missed by this tick's served-pane pass can still
         # have a genuinely live mux session -- that is what this test is
         # exercising -- so report it as live.
@@ -3209,7 +3221,7 @@ def test_sweep_triggers_pending_handoff_cutover_for_dormant_record(tmp_path, mon
     assert "dormant" in mux_checked
 
 
-def test_sweep_skips_pending_handoff_cutover_when_not_actually_in_mux(tmp_path, monkeypatch):
+def test_sweep_skips_pending_handoff_cutover_when_not_actually_in_mux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A pending handoff on a worktree with no live mux session must never
     trigger live cutover choreography, even though its ledger still carries
     pending-handoff state (#handoff-cutover-head-misalignment follow-up)."""
@@ -3249,7 +3261,7 @@ def test_sweep_skips_pending_handoff_cutover_when_not_actually_in_mux(tmp_path, 
     )
     monkeypatch.setattr(m.tracking, "list_records", lambda path: [truly_dormant])
     _capture_set(monkeypatch)
-    triggered = []
+    triggered: list[Any] = []
 
     monkeypatch.setattr(
         m,
@@ -3282,7 +3294,7 @@ def test_sweep_skips_pending_handoff_cutover_when_not_actually_in_mux(tmp_path, 
     assert triggered == []
 
 
-def test_sweep_never_scans_dormant_handoffs_without_a_mux_binary(tmp_path, monkeypatch):
+def test_sweep_never_scans_dormant_handoffs_without_a_mux_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Without a mux binary at all, the dormant-worktree scan must not run --
     mirroring the served-pane pass's own ``if mux_bin:`` gate."""
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
@@ -3298,7 +3310,7 @@ def test_sweep_never_scans_dormant_handoffs_without_a_mux_binary(tmp_path, monke
         m, "_activate_project_for_path", lambda *a, **k: m.cfg.set_active_project("repo-a")
     )
 
-    def list_records_should_not_be_called(path):
+    def list_records_should_not_be_called(path: Any) -> Any:
         raise AssertionError("dormant-worktree scan must not run without a mux binary")
 
     monkeypatch.setattr(m.tracking, "list_records", list_records_should_not_be_called)
@@ -3311,14 +3323,14 @@ def test_sweep_never_scans_dormant_handoffs_without_a_mux_binary(tmp_path, monke
         m.cfg.set_active_project(prior)
 
 
-def test_sweep_does_not_double_trigger_same_pending_handoff(tmp_path, monkeypatch):
+def test_sweep_does_not_double_trigger_same_pending_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     _wire_monitor_handoff_session(tmp_path, monkeypatch)
-    request = {"token": "handoff-1"}
-    triggered = []
-    seen = {"done": False}
+    request: dict[Any, Any] = {"token": "handoff-1"}
+    triggered: list[Any] = []
+    seen: dict[Any, Any] = {"done": False}
 
-    def pending(record):
+    def pending(record: Any) -> Any:
         if seen["done"]:
             return None
         return request
@@ -3327,7 +3339,7 @@ def test_sweep_does_not_double_trigger_same_pending_handoff(tmp_path, monkeypatc
     monkeypatch.setattr(
         m,
         "_monitor_trigger_handoff_cutover",
-        lambda item: triggered.append(item) or seen.__setitem__("done", True),
+        lambda item: cast(Callable[..., Any], triggered.append)(item) or cast(Callable[..., Any], seen.__setitem__)("done", True),
     )
 
     assert m._monitor_sweep("tmux", "T", "P", set()) == 1
@@ -3335,7 +3347,7 @@ def test_sweep_does_not_double_trigger_same_pending_handoff(tmp_path, monkeypatc
     assert triggered == [request]
 
 
-def test_sweep_leaves_sessions_without_pending_handoff_untouched(tmp_path, monkeypatch):
+def test_sweep_leaves_sessions_without_pending_handoff_untouched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
@@ -3355,7 +3367,7 @@ def test_sweep_leaves_sessions_without_pending_handoff_untouched(tmp_path, monke
         ),
     )
     _capture_set(monkeypatch)
-    spawned = []
+    spawned: list[Any] = []
     monkeypatch.setattr(
         m,
         "_monitor_pending_handoff_request",
@@ -3371,7 +3383,7 @@ def test_sweep_leaves_sessions_without_pending_handoff_untouched(tmp_path, monke
     assert spawned == []
 
 
-def test_sweep_monitor_opt_out_skips_proactive_handoff_cutover(tmp_path, monkeypatch):
+def test_sweep_monitor_opt_out_skips_proactive_handoff_cutover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", "0")
     _wire_monitor_handoff_session(tmp_path, monkeypatch)
     monkeypatch.setattr(
@@ -3380,7 +3392,7 @@ def test_sweep_monitor_opt_out_skips_proactive_handoff_cutover(tmp_path, monkeyp
         lambda record: None,
     )
     _capture_set(monkeypatch)
-    spawned = []
+    spawned: list[Any] = []
     monkeypatch.setattr(
         m,
         "_monitor_trigger_handoff_cutover",
@@ -3391,7 +3403,7 @@ def test_sweep_monitor_opt_out_skips_proactive_handoff_cutover(tmp_path, monkeyp
     assert spawned == []
 
 
-def test_ensure_monitor_noop_when_live(tmp_path, monkeypatch):
+def test_ensure_monitor_noop_when_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A live, current-runtime monitor lock suppresses a duplicate spawn."""
     from agent_worktrees import locks
 
@@ -3411,7 +3423,7 @@ def test_ensure_monitor_noop_when_live(tmp_path, monkeypatch):
     assert len(spawned) == 1  # spawned when absent
 
 
-def test_ensure_replaces_muxless_owner_when_mux_is_available(tmp_path, monkeypatch):
+def test_ensure_replaces_muxless_owner_when_mux_is_available(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import locks
     import shutil
 
@@ -3423,13 +3435,13 @@ def test_ensure_replaces_muxless_owner_when_mux_is_available(tmp_path, monkeypat
     )
     monkeypatch.setattr(shutil, "which", lambda name: "psmux" if name == "psmux" else None)
     spawned: list[list[str]] = []
-    monkeypatch.setattr(m, "_spawn_detached", lambda argv: spawned.append(argv) or True)
+    monkeypatch.setattr(m, "_spawn_detached", lambda argv: cast(Callable[..., Any], spawned.append)(argv) or True)
 
     assert m._ensure_status_monitor() is True
     assert len(spawned) == 1
 
 
-def test_status_updater_delegates_when_enabled(monkeypatch):
+def test_status_updater_delegates_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """With the monitor opted in, the per-session updater registers + ensures the
     monitor and returns without running its own loop."""
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", "1")
@@ -3438,9 +3450,9 @@ def test_status_updater_delegates_when_enabled(monkeypatch):
     monkeypatch.setattr(
         m,
         "_register_session_for_monitor",
-        lambda sess, path: registered.append((sess, path)) or True,
+        lambda sess, path: cast(Callable[..., Any], registered.append)((sess, path)) or True,
     )
-    monkeypatch.setattr(m, "_ensure_status_monitor", lambda: ensured.append(True) or True)
+    monkeypatch.setattr(m, "_ensure_status_monitor", lambda: cast(Callable[..., Any], ensured.append)(True) or True)
     # If it fell through to the real loop it would call _render_status_segment;
     # make that explode so a regression is loud.
     monkeypatch.setattr(m, "_render_status_segment", _boom)
@@ -3453,7 +3465,7 @@ def test_status_updater_delegates_when_enabled(monkeypatch):
     assert ensured == [True]
 
 
-def test_status_updater_falls_back_when_monitor_cannot_start(monkeypatch):
+def test_status_updater_falls_back_when_monitor_cannot_start(monkeypatch: pytest.MonkeyPatch) -> None:
     """If the monitor can't be ensured, the per-session updater must still run --
     a session is never left without a status bar (a-la-carte inline fallback)."""
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", "1")
@@ -3462,9 +3474,9 @@ def test_status_updater_falls_back_when_monitor_cannot_start(monkeypatch):
     monkeypatch.setattr(m, "_activate_project_for_path", lambda *a, **k: None)
     # Prove we REACHED the per-session loop (did not early-return via the monitor
     # path) by short-circuiting it at its first self-retire check.
-    reached = []
+    reached: list[Any] = []
     monkeypatch.setattr(
-        m, "_runtime_superseded", lambda *a, **k: bool(reached.append(True)) or True
+        m, "_runtime_superseded", lambda *a, **k: bool(cast(Callable[..., Any], reached.append)(True)) or True
     )
 
     rc = m.cmd_status_updater(
@@ -3474,7 +3486,7 @@ def test_status_updater_falls_back_when_monitor_cannot_start(monkeypatch):
     assert reached  # fell through into the per-session loop
 
 
-def test_activate_force_clears_prior_project_on_unresolved(monkeypatch):
+def test_activate_force_clears_prior_project_on_unresolved(monkeypatch: pytest.MonkeyPatch) -> None:
     """Under force, an unresolved path must NOT leave a prior session's project
     active (else the monitor renders one session with another's context)."""
     from agent_worktrees import config as cfg
@@ -3492,7 +3504,7 @@ def test_activate_force_clears_prior_project_on_unresolved(monkeypatch):
         cfg.set_active_project(None)
 
 
-def _boom(*a, **k):  # pragma: no cover - only fires on regression
+def _boom(*a: Any, **k: Any) -> Any:  # pragma: no cover - only fires on regression
     raise AssertionError("per-session loop ran despite monitor being enabled")
 
 
@@ -3504,7 +3516,7 @@ def _boom(*a, **k):  # pragma: no cover - only fires on regression
 # ---------------------------------------------------------------------------
 
 
-def _write_valid_slot(tmp_path, version: str = "1.0.0-dev1", *, sub=("Scripts", "python.exe")):
+def _write_valid_slot(tmp_path: Path, version: str = "1.0.0-dev1", *, sub: Any=("Scripts", "python.exe")) -> Any:
     """Create a realistic ``versions/<version>/<sub>`` interpreter plus its
     matching ``.install-complete.json`` completion marker, so
     ``current_runtime_python()``'s marker validation succeeds. Emits the
@@ -3525,8 +3537,8 @@ def _write_valid_slot(tmp_path, version: str = "1.0.0-dev1", *, sub=("Scripts", 
 
 
 def test_ensure_status_monitor_spawns_with_the_current_runtime_interpreter_not_sys_executable(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """Regression: a caller running from an OLD slot's sys.executable (a
     long-delayed status-monitor-reap-stale invocation whose own slot was
     superseded mid-delay) must still spawn the monitor with the CURRENT
@@ -3543,7 +3555,7 @@ def test_ensure_status_monitor_spawns_with_the_current_runtime_interpreter_not_s
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: current_python)
 
-    spawned = {"argv": None}
+    spawned: dict[Any, Any] = {"argv": None}
     monkeypatch.setattr(m, "_spawn_detached", lambda argv: spawned.update(argv=argv) or True)
 
     ok = m._ensure_status_monitor()
@@ -3554,8 +3566,8 @@ def test_ensure_status_monitor_spawns_with_the_current_runtime_interpreter_not_s
 
 
 def test_ensure_status_monitor_falls_back_to_sys_executable_when_no_slot_resolves(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """When cfg.venv_python() can't resolve any installed slot (an unusual
     environment with nothing installed at all), fall back to this
     process's own sys.executable rather than spawning a non-existent
@@ -3569,7 +3581,7 @@ def test_ensure_status_monitor_falls_back_to_sys_executable_when_no_slot_resolve
     from pathlib import Path
     monkeypatch.setattr(_cfg, "venv_python", lambda: Path("/does/not/exist/python"))
 
-    spawned = {"argv": None}
+    spawned: dict[Any, Any] = {"argv": None}
     monkeypatch.setattr(m, "_spawn_detached", lambda argv: spawned.update(argv=argv) or True)
 
     ok = m._ensure_status_monitor()
@@ -3585,32 +3597,32 @@ def test_ensure_status_monitor_falls_back_to_sys_executable_when_no_slot_resolve
 # ---------------------------------------------------------------------------
 
 
-def _wire_restart(monkeypatch, *, lock_data, live, superseded, spawn_ok=True):
+def _wire_restart(monkeypatch: pytest.MonkeyPatch, *, lock_data: Any, live: Any, superseded: Any, spawn_ok: Any=True) -> Any:
     """Stub the lock read/liveness/supersession/spawn/terminate seams."""
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: "/tmp/mon.lock")
     import agent_worktrees.locks as _locks
 
     monkeypatch.setattr(_locks, "read_lock", lambda p: lock_data)
     monkeypatch.setattr(_locks, "lock_is_live", lambda d: live)
-    removed = {"n": 0}
+    removed: dict[Any, Any] = {"n": 0}
 
-    def _rm(p):
+    def _rm(p: Any) -> Any:
         removed["n"] += 1
 
     monkeypatch.setattr(_locks, "remove_lock", _rm)
     monkeypatch.setattr(m, "_runtime_superseded", lambda **k: superseded)
-    spawned = {"argv": None}
+    spawned: dict[Any, Any] = {"argv": None}
 
-    def _spawn(argv):
+    def _spawn(argv: Any) -> Any:
         spawned["argv"] = argv
         return spawn_ok
 
     monkeypatch.setattr(m, "_spawn_detached", _spawn)
     import agent_worktrees.procs as _procs
 
-    reaped = {"pid": None}
+    reaped: dict[Any, Any] = {"pid": None}
 
-    def _term(pid):
+    def _term(pid: Any) -> Any:
         reaped["pid"] = pid
         return True
 
@@ -3621,7 +3633,7 @@ def _wire_restart(monkeypatch, *, lock_data, live, superseded, spawn_ok=True):
     return spawned, reaped, removed
 
 
-def test_restart_disabled_is_noop(monkeypatch):
+def test_restart_disabled_is_noop(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", "0")
     spawned, _r, _rm = _wire_restart(monkeypatch, lock_data=None, live=False, superseded=False)
     r = m._restart_status_monitor()
@@ -3630,7 +3642,7 @@ def test_restart_disabled_is_noop(monkeypatch):
     assert spawned["argv"] is None  # never spawned when opted out
 
 
-def test_restart_reaps_superseded_and_spawns(monkeypatch):
+def test_restart_reaps_superseded_and_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     spawned, reaped, removed = _wire_restart(
         monkeypatch, lock_data={"pid": 4242, "prefix": "/old/slot"}, live=True, superseded=True
@@ -3643,7 +3655,7 @@ def test_restart_reaps_superseded_and_spawns(monkeypatch):
     assert spawned["argv"][-1] == "status-monitor"  # current one spawned
 
 
-def test_restart_leaves_current_monitor_alone(monkeypatch):
+def test_restart_leaves_current_monitor_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     spawned, reaped, _rm = _wire_restart(
         monkeypatch, lock_data={"pid": 999, "prefix": "/cur/slot"}, live=True, superseded=False
@@ -3655,7 +3667,7 @@ def test_restart_leaves_current_monitor_alone(monkeypatch):
     assert spawned["argv"] is None
 
 
-def test_restart_clears_dead_lock_then_spawns(monkeypatch):
+def test_restart_clears_dead_lock_then_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     spawned, reaped, removed = _wire_restart(
         monkeypatch, lock_data={"pid": 1, "prefix": "/x"}, live=False, superseded=False
@@ -3667,7 +3679,7 @@ def test_restart_clears_dead_lock_then_spawns(monkeypatch):
     assert spawned["argv"][-1] == "status-monitor"
 
 
-def test_restart_explicit_candidate_interpreter_preserves_bootstrap_identity(monkeypatch):
+def test_restart_explicit_candidate_interpreter_preserves_bootstrap_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     import agent_worktrees.status_monitor_runtime as runtime
 
@@ -3692,8 +3704,8 @@ def test_restart_explicit_candidate_interpreter_preserves_bootstrap_identity(mon
     ],
 )
 def test_cmd_restart_exit_status(
-    monkeypatch, capsys, disabled, already_current, spawn_ok, expected_rc, summary,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], disabled: Any, already_current: Any, spawn_ok: Any, expected_rc: Any, summary: Any,
+) -> None:
     if disabled:
         monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", "0")
     else:
@@ -3721,7 +3733,7 @@ def test_cmd_restart_exit_status(
 # ---------------------------------------------------------------------------
 
 
-def test_restart_reports_stale_runtime_reaped_alongside_monitor_reap(monkeypatch):
+def test_restart_reports_stale_runtime_reaped_alongside_monitor_reap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     _wire_restart(
         monkeypatch, lock_data={"pid": 4242, "prefix": "/old/slot"}, live=True, superseded=True
@@ -3736,7 +3748,7 @@ def test_restart_reports_stale_runtime_reaped_alongside_monitor_reap(monkeypatch
     assert r["reaped"] == 4242  # the monitor's own lock-pid reap still runs too
 
 
-def test_restart_sweeps_stale_runtime_even_when_monitor_already_current(monkeypatch):
+def test_restart_sweeps_stale_runtime_even_when_monitor_already_current(monkeypatch: pytest.MonkeyPatch) -> None:
     # The general sweep is independent of the singleton monitor's own state --
     # a wedged one-shot verb invocation can exist on an old slot even when the
     # CURRENT monitor already owns the host.
@@ -3754,7 +3766,7 @@ def test_restart_sweeps_stale_runtime_even_when_monitor_already_current(monkeypa
     assert r["stale_runtime_reaped"] == [111]
 
 
-def test_cmd_restart_reports_stale_runtime_reap_count(monkeypatch, capsys):
+def test_cmd_restart_reports_stale_runtime_reap_count(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.delenv("AGENT_WORKTREES_STATUS_MONITOR", raising=False)
     _wire_restart(monkeypatch, lock_data=None, live=False, superseded=False)
     import agent_worktrees.stale_runtime_reap as _srr
@@ -3779,7 +3791,7 @@ def test_cmd_restart_reports_stale_runtime_reap_count(monkeypatch, capsys):
 # ---------------------------------------------------------------------------
 
 
-def test_current_runtime_python_prefers_the_resolved_current_slot(monkeypatch, tmp_path):
+def test_current_runtime_python_prefers_the_resolved_current_slot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     current_python = _write_valid_slot(tmp_path)
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: current_python)
@@ -3787,7 +3799,7 @@ def test_current_runtime_python_prefers_the_resolved_current_slot(monkeypatch, t
     assert status_monitor_reap_stale.current_runtime_python() == str(current_python)
 
 
-def test_current_runtime_python_validates_the_outer_application_slot(monkeypatch, tmp_path):
+def test_current_runtime_python_validates_the_outer_application_slot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from agent_worktrees import config, status_monitor_reap_stale
 
     current_python = _write_valid_slot(tmp_path, sub=(".venv", "Scripts", "python.exe"))
@@ -3795,17 +3807,17 @@ def test_current_runtime_python_validates_the_outer_application_slot(monkeypatch
     assert status_monitor_reap_stale.current_runtime_python() == str(current_python)
 
 
-def test_current_runtime_python_falls_back_to_sys_executable(monkeypatch):
+def test_current_runtime_python_falls_back_to_sys_executable(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import config as _cfg
     from pathlib import Path
     monkeypatch.setattr(_cfg, "venv_python", lambda: Path("/does/not/exist/python"))
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
 def test_current_runtime_python_rejects_a_slot_with_no_completion_marker(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """venv_python() itself accepts any existing interpreter unconditionally
     -- a stale/corrupt current-version pointer, or a slot directory
     mid-install with no completion marker at all, must not be trusted as a
@@ -3818,12 +3830,12 @@ def test_current_runtime_python_rejects_a_slot_with_no_completion_marker(
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: python_path)
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
 def test_current_runtime_python_rejects_a_marker_naming_a_different_version(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """A completion marker that names a DIFFERENT version than its own slot
     directory (a stale marker copied/left over from a prior slot) must not
     validate that slot either."""
@@ -3839,17 +3851,17 @@ def test_current_runtime_python_rejects_a_marker_naming_a_different_version(
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: python_path)
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
-def _write_marker(slot, marker_text: str) -> None:
+def _write_marker(slot: Any, marker_text: str) -> None:
     slot.mkdir(parents=True, exist_ok=True)
     (slot / ".install-complete.json").write_text(marker_text, encoding="utf-8")
 
 
 def test_current_runtime_python_rejects_a_marker_missing_required_fields(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """A marker with a matching version but missing completed_at/pid (the
     canonical schema's other two required fields, scripts/versioned_runtime.py's
     validate_marker()) must not validate -- a truncated or partially-written
@@ -3863,12 +3875,12 @@ def test_current_runtime_python_rejects_a_marker_missing_required_fields(
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: python_path)
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
 def test_current_runtime_python_rejects_a_marker_with_extra_unknown_keys(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """The canonical schema rejects any key outside
     version/completed_at/pid/payload_hash -- an extra/unknown key signals a
     marker that doesn't match the canonical writer's own output and must
@@ -3885,12 +3897,12 @@ def test_current_runtime_python_rejects_a_marker_with_extra_unknown_keys(
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: python_path)
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
 def test_current_runtime_python_rejects_a_marker_with_duplicate_json_fields(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """A marker with a duplicate JSON field (a truncated/concatenated write)
     must not validate, matching scripts/versioned_runtime.py's own
     _load_unique_json() duplicate-field rejection."""
@@ -3906,12 +3918,12 @@ def test_current_runtime_python_rejects_a_marker_with_duplicate_json_fields(
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: python_path)
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
 def test_current_runtime_python_rejects_a_marker_with_a_negative_pid(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """pid must be a non-negative integer per the canonical schema -- a
     negative or non-integer pid (e.g. a bool, which Python's int supertype
     would otherwise let slip through an isinstance(x, int) check) must not
@@ -3927,12 +3939,12 @@ def test_current_runtime_python_rejects_a_marker_with_a_negative_pid(
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: python_path)
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
 def test_current_runtime_python_accepts_a_marker_with_optional_payload_hash(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """payload_hash is the ONE optional key the canonical schema allows
     beyond the three required fields -- a marker carrying it must still
     validate."""
@@ -3952,8 +3964,8 @@ def test_current_runtime_python_accepts_a_marker_with_optional_payload_hash(
 
 
 def test_current_runtime_python_does_not_fall_back_to_a_sibling_slot(
-    monkeypatch, tmp_path,
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """When the resolved current-version slot's own marker doesn't
     validate, fall back DIRECTLY to sys.executable -- never scan for a
     different, validated sibling slot, even when one exists right next to
@@ -3974,13 +3986,13 @@ def test_current_runtime_python_does_not_fall_back_to_a_sibling_slot(
     from agent_worktrees import config as _cfg
     monkeypatch.setattr(_cfg, "venv_python", lambda: bad_python)
 
-    assert status_monitor_reap_stale.current_runtime_python() == status_monitor_reap_stale.sys.executable
+    assert status_monitor_reap_stale.current_runtime_python() == sys.executable
 
 
-def test_schedule_delayed_daemon_health_reap_spawns_reap_stale_with_delay(monkeypatch):
-    spawned = {"argv": None}
+def test_schedule_delayed_daemon_health_reap_spawns_reap_stale_with_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawned: dict[Any, Any] = {"argv": None}
 
-    def _spawn(argv):
+    def _spawn(argv: Any) -> Any:
         spawned["argv"] = argv
         return True
 
@@ -3992,8 +4004,8 @@ def test_schedule_delayed_daemon_health_reap_spawns_reap_stale_with_delay(monkey
     assert spawned["argv"][-3:] == ["status-monitor-reap-stale", "--delay-seconds", "42.5"]
 
 
-def test_schedule_delayed_daemon_health_reap_uses_default_delay(monkeypatch):
-    spawned = {"argv": None}
+def test_schedule_delayed_daemon_health_reap_uses_default_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawned: dict[Any, Any] = {"argv": None}
     monkeypatch.setattr(m, "_spawn_detached", lambda argv: spawned.update(argv=argv) or True)
 
     status_monitor_reap_stale.schedule_delayed_daemon_health_reap()
@@ -4002,8 +4014,8 @@ def test_schedule_delayed_daemon_health_reap_uses_default_delay(monkeypatch):
     assert float(spawned["argv"][-1]) == status_monitor_reap_stale.DEFAULT_DELAY_SECONDS
 
 
-def test_schedule_delayed_daemon_health_reap_never_raises(monkeypatch):
-    def _boom(argv):
+def test_schedule_delayed_daemon_health_reap_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(argv: Any) -> Any:
         raise OSError("no fork slots")
 
     monkeypatch.setattr(m, "_spawn_detached", _boom)
@@ -4011,13 +4023,13 @@ def test_schedule_delayed_daemon_health_reap_never_raises(monkeypatch):
     assert status_monitor_reap_stale.schedule_delayed_daemon_health_reap() is False
 
 
-def test_cmd_reap_stale_sleeps_then_applies_daemon_health(monkeypatch, capsys):
-    slept = {"seconds": None}
-    monkeypatch.setattr(status_monitor_reap_stale.time, "sleep", lambda s: slept.update(seconds=s))
+def test_cmd_reap_stale_sleeps_then_applies_daemon_health(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    slept: dict[Any, Any] = {"seconds": None}
+    monkeypatch.setattr(time, "sleep", lambda s: slept.update(seconds=s))
 
-    applied = {"calls": 0}
+    applied: dict[Any, Any] = {"calls": 0}
 
-    def _fake_doctor_report(*, apply):
+    def _fake_doctor_report(*, apply: Any) -> Any:
         applied["calls"] += 1
         assert apply is True
         return {"findings": [{"kind": "duplicate_resident"}]}
@@ -4035,8 +4047,8 @@ def test_cmd_reap_stale_sleeps_then_applies_daemon_health(monkeypatch, capsys):
     assert "1 finding(s)" in capsys.readouterr().out
 
 
-def test_cmd_reap_stale_is_a_clean_no_op_when_nothing_to_repair(monkeypatch, capsys):
-    monkeypatch.setattr(status_monitor_reap_stale.time, "sleep", lambda s: None)
+def test_cmd_reap_stale_is_a_clean_no_op_when_nothing_to_repair(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(time, "sleep", lambda s: None)
     from agent_worktrees import daemon_health
     monkeypatch.setattr(daemon_health, "doctor_report", lambda *, apply: {"findings": []})
 
@@ -4048,16 +4060,16 @@ def test_cmd_reap_stale_is_a_clean_no_op_when_nothing_to_repair(monkeypatch, cap
     assert "0 finding(s)" in capsys.readouterr().out
 
 
-def test_cmd_reap_stale_never_raises_on_repair_failure(monkeypatch, capsys):
+def test_cmd_reap_stale_never_raises_on_repair_failure(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """A repair-pass failure only means the duplicate-termination half
     didn't run -- it establishes nothing about whether a monitor is
     actually live. The zero-candidate recheck-and-ensure must still run
     afterward (it probes liveness independently and reports its own
     failures safely), or a repair exception would skip healing the exact
     zero-monitor state this command exists for."""
-    monkeypatch.setattr(status_monitor_reap_stale.time, "sleep", lambda s: None)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
 
-    def _boom(*, apply):
+    def _boom(*, apply: Any) -> Any:
         raise RuntimeError("routing dir unreadable")
 
     from agent_worktrees import daemon_health
@@ -4065,7 +4077,7 @@ def test_cmd_reap_stale_never_raises_on_repair_failure(monkeypatch, capsys):
     monkeypatch.setattr(daemon_health, "_candidates", lambda: [])
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
     _patch_cutover_lock(monkeypatch, acquirable=True)
-    ensured = {"calls": 0}
+    ensured: dict[Any, Any] = {"calls": 0}
     monkeypatch.setattr(
         status_monitor_runtime, "_ensure_status_monitor",
         lambda: ensured.update(calls=ensured["calls"] + 1) or True,
@@ -4080,7 +4092,7 @@ def test_cmd_reap_stale_never_raises_on_repair_failure(monkeypatch, capsys):
     assert ensured["calls"] == 1  # still continued to the ensure step
 
 
-def _patch_cutover_lock(monkeypatch, *, acquirable: bool):
+def _patch_cutover_lock(monkeypatch: pytest.MonkeyPatch, *, acquirable: bool) -> Any:
     """Stub ``status_monitor_cutover._acquire_cutover_lock`` so tests can
     simulate the lock being free (``acquirable=True``, returns a fake lease
     with a no-op ``release()``) or already held by a genuine concurrent
@@ -4090,13 +4102,13 @@ def _patch_cutover_lock(monkeypatch, *, acquirable: bool):
     from pathlib import Path
     from single_instance_lease import AlreadyRunningError
 
-    released = {"n": 0}
+    released: dict[Any, Any] = {"n": 0}
 
     class _FakeLease:
-        def release(self):
+        def release(self: Any) -> Any:
             released["n"] += 1
 
-    def _acquire(lock_root, *, timeout_s=0.0, poll_s=0.2):
+    def _acquire(lock_root: Any, *, timeout_s: Any=0.0, poll_s: Any=0.2) -> Any:
         if acquirable:
             return _FakeLease()
         raise AlreadyRunningError(Path(lock_root) / "cutover.lock", 4242)
@@ -4105,7 +4117,7 @@ def _patch_cutover_lock(monkeypatch, *, acquirable: bool):
     return released
 
 
-def test_ensure_monitor_helper_never_raises_when_lease_release_itself_fails(monkeypatch):
+def test_ensure_monitor_helper_never_raises_when_lease_release_itself_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """The helper's own contract is "never raises" (it runs inside a
     detached, delayed repair process with no one to observe an exception)
     -- a lease.release() failure in its own finally must not escape and
@@ -4119,7 +4131,7 @@ def test_ensure_monitor_helper_never_raises_when_lease_release_itself_fails(monk
     monkeypatch.setattr(status_monitor_runtime, "_ensure_status_monitor", lambda: True)
 
     class _RaisingReleaseLease:
-        def release(self):
+        def release(self: Any) -> Any:
             raise OSError("lock file vanished mid-release")
 
     monkeypatch.setattr(smc, "_acquire_cutover_lock", lambda lock_root, **k: _RaisingReleaseLease())
@@ -4129,19 +4141,19 @@ def test_ensure_monitor_helper_never_raises_when_lease_release_itself_fails(monk
     assert outcome == "ensured"  # the real work still completed and was reported
 
 
-def test_cmd_reap_stale_ensures_a_monitor_when_zero_candidates_survive(monkeypatch, capsys):
+def test_cmd_reap_stale_ensures_a_monitor_when_zero_candidates_survive(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The repair pass only audits/terminates EXISTING live candidates -- a
     rollback that left ZERO live monitors (the other documented ambiguous
     outcome, copilot-extensions#5453) must not stay down forever just
     because there was nothing for the identity-bound repair to terminate."""
-    monkeypatch.setattr(status_monitor_reap_stale.time, "sleep", lambda s: None)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
     from agent_worktrees import daemon_health
     monkeypatch.setattr(daemon_health, "doctor_report", lambda *, apply: {"findings": []})
     monkeypatch.setattr(daemon_health, "_candidates", lambda: [])
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
     released = _patch_cutover_lock(monkeypatch, acquirable=True)
 
-    ensured = {"calls": 0}
+    ensured: dict[Any, Any] = {"calls": 0}
     monkeypatch.setattr(
         status_monitor_runtime, "_ensure_status_monitor",
         lambda: ensured.update(calls=ensured["calls"] + 1) or True,
@@ -4157,10 +4169,10 @@ def test_cmd_reap_stale_ensures_a_monitor_when_zero_candidates_survive(monkeypat
     assert "ensured" in capsys.readouterr().out
 
 
-def test_cmd_reap_stale_does_not_ensure_when_a_candidate_already_survives(monkeypatch):
+def test_cmd_reap_stale_does_not_ensure_when_a_candidate_already_survives(monkeypatch: pytest.MonkeyPatch) -> None:
     """A clean repair leaving a live candidate must NOT trigger an extra
     ensure-monitor spawn -- that would risk a duplicate."""
-    monkeypatch.setattr(status_monitor_reap_stale.time, "sleep", lambda s: None)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
     from agent_worktrees import daemon_health
     monkeypatch.setattr(
         daemon_health, "doctor_report",
@@ -4170,7 +4182,7 @@ def test_cmd_reap_stale_does_not_ensure_when_a_candidate_already_survives(monkey
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
     _patch_cutover_lock(monkeypatch, acquirable=True)
 
-    ensured = {"calls": 0}
+    ensured: dict[Any, Any] = {"calls": 0}
     monkeypatch.setattr(
         status_monitor_runtime, "_ensure_status_monitor",
         lambda: ensured.update(calls=ensured["calls"] + 1) or True,
@@ -4184,24 +4196,24 @@ def test_cmd_reap_stale_does_not_ensure_when_a_candidate_already_survives(monkey
     assert ensured["calls"] == 0
 
 
-def test_cmd_reap_stale_does_not_ensure_while_a_cutover_is_in_progress(monkeypatch):
+def test_cmd_reap_stale_does_not_ensure_while_a_cutover_is_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:
     """A genuinely concurrent cutover (lock already held elsewhere) must be
     left entirely alone -- that attempt owns ensuring a monitor exists once
     it finishes, and racing it here (even a re-check) could start a
     duplicate right as it promotes its own successor. The non-blocking
     acquire attempt is the whole point: never wait on it, just back off."""
     from agent_worktrees import daemon_health
-    monkeypatch.setattr(status_monitor_reap_stale.time, "sleep", lambda s: None)
+    monkeypatch.setattr(time, "sleep", lambda s: None)
     monkeypatch.setattr(daemon_health, "doctor_report", lambda *, apply: {"findings": []})
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
-    candidates_called = {"n": 0}
+    candidates_called: dict[Any, Any] = {"n": 0}
     monkeypatch.setattr(
         daemon_health, "_candidates",
         lambda: (candidates_called.update(n=candidates_called["n"] + 1), [])[1],
     )
     _patch_cutover_lock(monkeypatch, acquirable=False)
 
-    ensured = {"calls": 0}
+    ensured: dict[Any, Any] = {"calls": 0}
     monkeypatch.setattr(
         status_monitor_runtime, "_ensure_status_monitor",
         lambda: ensured.update(calls=ensured["calls"] + 1) or True,
@@ -4222,15 +4234,15 @@ def test_cmd_reap_stale_does_not_ensure_while_a_cutover_is_in_progress(monkeypat
     assert outcome == "skipped-cutover-busy"
 
 
-def test_cmd_reap_stale_ensure_failure_is_non_fatal(monkeypatch, capsys):
-    monkeypatch.setattr(status_monitor_reap_stale.time, "sleep", lambda s: None)
+def test_cmd_reap_stale_ensure_failure_is_non_fatal(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(time, "sleep", lambda s: None)
     from agent_worktrees import daemon_health
     monkeypatch.setattr(daemon_health, "doctor_report", lambda *, apply: {"findings": []})
     monkeypatch.setattr(daemon_health, "_candidates", lambda: [])
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
     _patch_cutover_lock(monkeypatch, acquirable=True)
 
-    def _boom():
+    def _boom() -> Any:
         raise OSError("no fork slots")
 
     monkeypatch.setattr(status_monitor_runtime, "_ensure_status_monitor", _boom)
@@ -4243,7 +4255,7 @@ def test_cmd_reap_stale_ensure_failure_is_non_fatal(monkeypatch, capsys):
     assert "non-fatal" in capsys.readouterr().out
 
 
-def test_ensure_monitor_helper_skips_entirely_when_status_monitor_disabled(monkeypatch):
+def test_ensure_monitor_helper_skips_entirely_when_status_monitor_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """``_ensure_status_monitor()`` assumes its callers already checked
     ``_status_monitor_enabled()`` -- it does not re-check itself, so an
     operator who opted the resident monitor out
@@ -4252,9 +4264,9 @@ def test_ensure_monitor_helper_skips_entirely_when_status_monitor_disabled(monke
     the cutover lock."""
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: False)
 
-    lock_attempted = {"n": 0}
+    lock_attempted: dict[Any, Any] = {"n": 0}
 
-    def _boom(lock_root, *, timeout_s=0.0, poll_s=0.2):
+    def _boom(lock_root: Any, *, timeout_s: Any=0.0, poll_s: Any=0.2) -> Any:
         lock_attempted["n"] += 1
         raise AssertionError("must not attempt the cutover lock when disabled")
 
@@ -4272,8 +4284,8 @@ def test_ensure_monitor_helper_skips_entirely_when_status_monitor_disabled(monke
 
 
 def test_ensure_monitor_helper_works_on_darwin_despite_repair_support_being_off(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Identity-bound termination of a DUPLICATE daemon is unsupported on
     macOS (``daemon_health._context()`` sets ``repair_supported=False``
     there, a pre-existing, broader zdd.diagnostics/daemon_health
@@ -4282,7 +4294,7 @@ def test_ensure_monitor_helper_works_on_darwin_despite_repair_support_being_off(
     (``_ensure_status_monitor()`` never depends on identity-bound
     termination) and must still work there."""
     from agent_worktrees import daemon_health
-    monkeypatch.setattr(status_monitor_reap_stale.sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(daemon_health, "_candidates", lambda: [])
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
     _patch_cutover_lock(monkeypatch, acquirable=True)
@@ -4293,7 +4305,7 @@ def test_ensure_monitor_helper_works_on_darwin_despite_repair_support_being_off(
     assert outcome == "ensured"
 
 
-def test_ensure_monitor_helper_reports_an_ordinary_spawn_failure(monkeypatch):
+def test_ensure_monitor_helper_reports_an_ordinary_spawn_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """``_ensure_status_monitor()`` reports an ORDINARY spawn failure (e.g.
     ``Popen`` failing) by returning ``False``, not by raising -- the helper
     must not ignore that return value and report success anyway, which
@@ -4311,8 +4323,8 @@ def test_ensure_monitor_helper_reports_an_ordinary_spawn_failure(monkeypatch):
 
 
 def test_ensure_monitor_helper_never_calls_doctor_report_while_holding_the_lock(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The recheck-and-ensure step must use the lock-free ``_candidates()``
     probe, never ``daemon_health.doctor_report()``/``apply_daemon_health()``
     -- both try to acquire this SAME cutover guard themselves (non-blocking,
@@ -4323,7 +4335,7 @@ def test_ensure_monitor_helper_never_calls_doctor_report_while_holding_the_lock(
     monkeypatch.setattr(daemon_health, "_candidates", lambda: [])
     monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
 
-    def _boom(*, apply):
+    def _boom(*, apply: Any) -> Any:
         raise AssertionError(
             "must not call doctor_report() while already holding the cutover lock"
         )
@@ -4337,7 +4349,7 @@ def test_ensure_monitor_helper_never_calls_doctor_report_while_holding_the_lock(
     assert outcome == "ensured"
 
 
-def test_delay_seconds_rejects_huge_finite_values():
+def test_delay_seconds_rejects_huge_finite_values() -> None:
     """A huge-but-finite float such as ``1e308`` is neither inf/nan nor
     negative, but ``time.sleep()`` still raises ``OverflowError`` for it on
     supported platforms -- argparse must reject it too, not just the
@@ -4349,13 +4361,13 @@ def test_delay_seconds_rejects_huge_finite_values():
         parser.parse_args(["status-monitor-reap-stale", "--delay-seconds", "1e308"])
 
 
-def test_cmd_reap_stale_falls_back_to_default_for_a_hand_built_huge_delay(monkeypatch):
+def test_cmd_reap_stale_falls_back_to_default_for_a_hand_built_huge_delay(monkeypatch: pytest.MonkeyPatch) -> None:
     """Defense-in-depth for a direct, non-argparse call (e.g. a hand-built
     Namespace) carrying a huge-but-finite delay that would otherwise raise
     OverflowError in time.sleep()."""
-    slept = {"seconds": None}
+    slept: dict[Any, Any] = {"seconds": None}
     monkeypatch.setattr(
-        status_monitor_reap_stale.time, "sleep", lambda s: slept.update(seconds=s)
+        time, "sleep", lambda s: slept.update(seconds=s)
     )
     from agent_worktrees import daemon_health
     monkeypatch.setattr(daemon_health, "doctor_report", lambda *, apply: {"findings": []})
@@ -4368,7 +4380,7 @@ def test_cmd_reap_stale_falls_back_to_default_for_a_hand_built_huge_delay(monkey
     assert slept["seconds"] == status_monitor_reap_stale.DEFAULT_DELAY_SECONDS
 
 
-def test_delay_seconds_rejects_non_finite_and_negative_values():
+def test_delay_seconds_rejects_non_finite_and_negative_values() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers()
     status_monitor_reap_stale.add_parsers(sub)
@@ -4378,16 +4390,16 @@ def test_delay_seconds_rejects_non_finite_and_negative_values():
 
 
 def test_cmd_reap_stale_falls_back_to_default_for_a_hand_built_non_finite_namespace(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """argparse already rejects non-finite/negative values for a real CLI
     invocation (see the test above); this guards the lower-level function
     itself against a direct, non-argparse call (e.g. a hand-built
     Namespace) with the same OverflowError/hang a raw inf/nan would
     otherwise cause in time.sleep()."""
-    slept = {"seconds": None}
+    slept: dict[Any, Any] = {"seconds": None}
     monkeypatch.setattr(
-        status_monitor_reap_stale.time, "sleep", lambda s: slept.update(seconds=s)
+        time, "sleep", lambda s: slept.update(seconds=s)
     )
     from agent_worktrees import daemon_health
     monkeypatch.setattr(daemon_health, "doctor_report", lambda *, apply: {"findings": []})
@@ -4400,7 +4412,7 @@ def test_cmd_reap_stale_falls_back_to_default_for_a_hand_built_non_finite_namesp
     assert slept["seconds"] == status_monitor_reap_stale.DEFAULT_DELAY_SECONDS
 
 
-def test_reap_stale_registered_and_exposes_delay_flag():
+def test_reap_stale_registered_and_exposes_delay_flag() -> None:
     assert m.COMMAND_MAP["status-monitor-reap-stale"] is m.cmd_status_monitor_reap_stale
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers()
@@ -4409,14 +4421,14 @@ def test_reap_stale_registered_and_exposes_delay_flag():
     assert args.delay_seconds == 5.0
 
 
-def test_installer_after_update_schedules_async_reap_regardless_of_outcome(monkeypatch):
+def test_installer_after_update_schedules_async_reap_regardless_of_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
     """The installer seam (status_monitor_cutover.activate_after_update) must
     schedule the async backstop whenever it actually attempts a restart or
     cutover -- never only on success, since an ambiguous rollback is exactly
     the case this backstop exists for -- and must never block on it."""
     from agent_worktrees import status_monitor_cutover as smc
 
-    scheduled = {"n": 0}
+    scheduled: dict[Any, Any] = {"n": 0}
     monkeypatch.setattr(
         status_monitor_reap_stale, "schedule_delayed_daemon_health_reap",
         lambda *a, **k: scheduled.update(n=scheduled["n"] + 1),
@@ -4433,10 +4445,10 @@ def test_installer_after_update_schedules_async_reap_regardless_of_outcome(monke
     assert scheduled["n"] == 1
 
 
-def test_installer_after_update_does_not_schedule_when_disabled(monkeypatch):
+def test_installer_after_update_does_not_schedule_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import status_monitor_cutover as smc
 
-    scheduled = {"n": 0}
+    scheduled: dict[Any, Any] = {"n": 0}
     monkeypatch.setattr(
         status_monitor_reap_stale, "schedule_delayed_daemon_health_reap",
         lambda *a, **k: scheduled.update(n=scheduled["n"] + 1),
@@ -4449,13 +4461,13 @@ def test_installer_after_update_does_not_schedule_when_disabled(monkeypatch):
     assert scheduled["n"] == 0
 
 
-def test_installer_after_update_does_not_schedule_when_nothing_was_live(monkeypatch):
+def test_installer_after_update_does_not_schedule_when_nothing_was_live(monkeypatch: pytest.MonkeyPatch) -> None:
     """No prior monitor and no routed monitor: a genuine cold start with
     nothing to reconcile -- scheduling the backstop here would just be a
     wasted detached process for every ordinary first-ever activation."""
     from agent_worktrees import status_monitor_cutover as smc
 
-    scheduled = {"n": 0}
+    scheduled: dict[Any, Any] = {"n": 0}
     monkeypatch.setattr(
         status_monitor_reap_stale, "schedule_delayed_daemon_health_reap",
         lambda *a, **k: scheduled.update(n=scheduled["n"] + 1),
@@ -4470,8 +4482,8 @@ def test_installer_after_update_does_not_schedule_when_nothing_was_live(monkeypa
 
 
 def test_installer_after_update_schedules_even_on_an_unexpected_cutover_exception(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An unexpected exception escaping stale recovery, orchestration, or
     the lease release itself must still schedule the backstop -- the
     installer wrapper treats a raised exception from this whole function
@@ -4479,9 +4491,9 @@ def test_installer_after_update_schedules_even_on_an_unexpected_cutover_exceptio
     would leave an ambiguous daemon state unhealed, exactly the failure
     mode this backstop exists to cover."""
     from agent_worktrees import status_monitor_cutover as smc
-    monkeypatch.setattr(smc.guarded_recovery, "enabled", lambda: False)
+    monkeypatch.setattr(guarded_recovery, "enabled", lambda: False)
 
-    scheduled = {"n": 0}
+    scheduled: dict[Any, Any] = {"n": 0}
     monkeypatch.setattr(
         status_monitor_reap_stale, "schedule_delayed_daemon_health_reap",
         lambda *a, **k: scheduled.update(n=scheduled["n"] + 1),
@@ -4491,18 +4503,18 @@ def test_installer_after_update_schedules_even_on_an_unexpected_cutover_exceptio
     monkeypatch.setattr(smc, "_monitor_control_url_from_route", lambda: "http://x")
 
     class _FakeLease:
-        def release(self):
+        def release(self: Any) -> Any:
             pass
 
     monkeypatch.setattr(smc, "_acquire_cutover_lock", lambda lock_root: _FakeLease())
     monkeypatch.setattr(
-        smc.breadcrumb, "read_breadcrumb", lambda *a, **k: None,
+        breadcrumb, "read_breadcrumb", lambda *a, **k: None,
     )
 
-    def _boom(*a, **k):
+    def _boom(*a: Any, **k: Any) -> Any:
         raise RuntimeError("unexpected orchestration failure")
 
-    monkeypatch.setattr(smc.breadcrumb, "recover_stale_cutover", _boom)
+    monkeypatch.setattr(breadcrumb, "recover_stale_cutover", _boom)
 
     with pytest.raises(RuntimeError, match="unexpected orchestration failure"):
         smc.activate_after_update(monitor_was_live=True)
@@ -4511,16 +4523,16 @@ def test_installer_after_update_schedules_even_on_an_unexpected_cutover_exceptio
 
 
 def test_installer_after_update_schedules_even_when_lease_release_itself_raises(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A ``lease.release()`` failure must not itself skip scheduling the
     backstop -- the two must run in independent (nested) ``finally``
     blocks, not sequentially in the same one, or a release exception would
     propagate past the scheduler call and leave it never invoked."""
     from agent_worktrees import status_monitor_cutover as smc
-    monkeypatch.setattr(smc.guarded_recovery, "enabled", lambda: False)
+    monkeypatch.setattr(guarded_recovery, "enabled", lambda: False)
 
-    scheduled = {"n": 0}
+    scheduled: dict[Any, Any] = {"n": 0}
     monkeypatch.setattr(
         status_monitor_reap_stale, "schedule_delayed_daemon_health_reap",
         lambda *a, **k: scheduled.update(n=scheduled["n"] + 1),
@@ -4530,17 +4542,17 @@ def test_installer_after_update_schedules_even_when_lease_release_itself_raises(
     monkeypatch.setattr(smc, "_monitor_control_url_from_route", lambda: "http://x")
 
     class _RaisingReleaseLease:
-        def release(self):
+        def release(self: Any) -> Any:
             raise OSError("lock file vanished mid-release")
 
     monkeypatch.setattr(smc, "_acquire_cutover_lock", lambda lock_root: _RaisingReleaseLease())
-    monkeypatch.setattr(smc.breadcrumb, "read_breadcrumb", lambda *a, **k: None)
+    monkeypatch.setattr(breadcrumb, "read_breadcrumb", lambda *a, **k: None)
     monkeypatch.setattr(
-        smc.breadcrumb, "recover_stale_cutover", lambda *a, **k: {"recovered": False},
+        breadcrumb, "recover_stale_cutover", lambda *a, **k: {"recovered": False},
     )
     monkeypatch.setattr(smc, "_reap_abandoned_passive", lambda *a, **k: None)
 
-    def _boom_orchestrator(*a, **k):
+    def _boom_orchestrator(*a: Any, **k: Any) -> Any:
         raise RuntimeError("orchestrator never even got constructed")
 
     monkeypatch.setattr(smc, "CutoverOrchestrator", _boom_orchestrator)
@@ -4551,14 +4563,14 @@ def test_installer_after_update_schedules_even_when_lease_release_itself_raises(
     assert scheduled["n"] == 1
 
 
-def test_installers_invoke_monitor_cutover_after_activation():
+def test_installers_invoke_monitor_cutover_after_activation() -> None:
     # Graceful-cutover Phase 1 contract: BOTH runtime installers must invoke the
     # post-activation cutover helper, or a live status-monitor silently regresses
     # to a hard restart / frozen bars path. Pin it so an installer refactor can't
     # drop it.
     from pathlib import Path
 
-    scripts = Path(m.__file__).resolve().parents[2] / "scripts"
+    scripts = Path(cast(str, m.__file__)).resolve().parents[2] / "scripts"
     for name in ("install.ps1", "install.sh"):
         text = (scripts / name).read_text("utf-8")
         assert "status_monitor_cutover" in text, (
@@ -4567,7 +4579,7 @@ def test_installers_invoke_monitor_cutover_after_activation():
         )
 
 
-def _elect_monitor_for_one_iteration(monkeypatch):
+def _elect_monitor_for_one_iteration(monkeypatch: pytest.MonkeyPatch) -> Any:
     from agent_worktrees import runtime_monitor_identity, self_retire, status_monitor_cutover as smc
 
     retired = iter([False, True, True])
@@ -4579,7 +4591,7 @@ def _elect_monitor_for_one_iteration(monkeypatch):
     )
 
 
-def _repository_map_ready(handle, request):
+def _repository_map_ready(handle: Any, request: Any) -> Any:
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         result = handle("repos-map-read", request)
@@ -4591,8 +4603,8 @@ def _repository_map_ready(handle, request):
 
 @pytest.mark.parametrize("first_failure", ["sqlite", "election", "persistent"])
 def test_status_monitor_does_not_acknowledge_failed_authority_and_retries_before_sweep(
-    tmp_path, monkeypatch, first_failure,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_failure: Any,
+) -> None:
     import sqlite3
 
     from agent_worktrees import self_retire, status_monitor_cutover as smc
@@ -4602,7 +4614,7 @@ def test_status_monitor_does_not_acknowledge_failed_authority_and_retries_before
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setattr(m, "_load_hook_client_module", lambda: None)
     monkeypatch.setattr(m.locks, "write_lock", lambda _path, extra=None: True)
-    elected = [first_failure != "election"]
+    elected: list[Any] = [first_failure != "election"]
     monkeypatch.setattr(smc, "active_generation_for_pid", lambda pid: 42 if elected[0] else None)
     monkeypatch.setattr("agent_worktrees.runtime_monitor_identity.publish_lock", lambda *a, **k: True)
     monkeypatch.setattr(smc, "clear_route_if_owner", lambda pid: False)
@@ -4614,41 +4626,41 @@ def test_status_monitor_does_not_acknowledge_failed_authority_and_retries_before
         lambda: type("Governance", (), {"recheck": lambda self, checkpoint: {"status": "ready"}})(),
     )
     activate = WorktreesProjection.activate
-    attempts = []
+    attempts: list[Any] = []
 
-    def fail_once(store, **kwargs):
+    def fail_once(store: Any, **kwargs: Any) -> Any:
         attempts.append(store.generation)
         if first_failure == "persistent" or (len(attempts) == 1 and first_failure == "sqlite"):
             raise sqlite3.OperationalError("fixture authority locked")
         return activate(store, **kwargs)
 
     monkeypatch.setattr(WorktreesProjection, "activate", fail_once)
-    replies = []
-    handles = []
+    replies: list[Any] = []
+    handles: list[Any] = []
 
     class Control:
         port = 12345
 
-        def __init__(self, handle, **kwargs):
+        def __init__(self: Any, handle: Any, **kwargs: Any) -> None:
             handles.append(handle)
 
-        def start(self):
+        def start(self: Any) -> Any:
             replies.append(handles[0]("promote", {}))
             health = handles[0]("health", {})
             assert health["published"] is False
             assert health["worktrees"]["status"] == ("unready" if not attempts else "unavailable")
             elected[0] = True
 
-        def current_read_count(self, action="worktrees-read"):
+        def current_read_count(self: Any, action: Any="worktrees-read") -> Any:
             return 0
 
-        def close(self):
+        def close(self: Any) -> Any:
             pass
 
     monkeypatch.setattr(smc, "ControlServer", Control)
-    swept = []
+    swept: list[Any] = []
 
-    def sweep(*args, **kwargs):
+    def sweep(*args: Any, **kwargs: Any) -> Any:
         assert len(attempts) == (1 if first_failure == "election" else 2)
         assert handles[0]("health", {})["worktrees"]["status"] == "ready"
         replies.append(handles[0]("promote", {}))
@@ -4657,9 +4669,9 @@ def test_status_monitor_does_not_acknowledge_failed_authority_and_retries_before
         return 1
 
     monkeypatch.setattr(m, "_monitor_sweep", sweep)
-    waits = []
+    waits: list[Any] = []
     if first_failure == "persistent":
-        def wait(event, interval):
+        def wait(event: Any, interval: Any) -> Any:
             waits.append(event.is_set())
             event.clear()
             if len(waits) == 2:
@@ -4679,8 +4691,8 @@ def test_status_monitor_does_not_acknowledge_failed_authority_and_retries_before
 
 
 def test_promotion_refuses_failed_discovery_without_advertising_ready_publication(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees import status_monitor_cutover as smc
 
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
@@ -4692,23 +4704,23 @@ def test_promotion_refuses_failed_discovery_without_advertising_ready_publicatio
     monkeypatch.setattr(
         m, "_monitor_sweep", lambda *a, **k: pytest.fail("failed promotion admitted a sweep"),
     )
-    replies = []
+    replies: list[Any] = []
 
     class Control:
         port = 12345
 
-        def __init__(self, handle, **kwargs):
+        def __init__(self: Any, handle: Any, **kwargs: Any) -> None:
             self.handle = handle
 
-        def start(self):
+        def start(self: Any) -> Any:
             replies.append(self.handle("promote", {}))
             assert self.handle("health", {})["published"] is False
             self.handle("shutdown", {})
 
-        def current_read_count(self, action="worktrees-read"):
+        def current_read_count(self: Any, action: Any="worktrees-read") -> Any:
             return 0
 
-        def close(self):
+        def close(self: Any) -> Any:
             pass
 
     monkeypatch.setattr(smc, "ControlServer", Control)
@@ -4716,7 +4728,7 @@ def test_promotion_refuses_failed_discovery_without_advertising_ready_publicatio
     assert replies == [{"adopted": False, "error": "monitor discovery publication refused"}]
 
 
-def test_guarded_undrain_reuses_native_routing_custody_in_actual_monitor(tmp_path, monkeypatch):
+def test_guarded_undrain_reuses_native_routing_custody_in_actual_monitor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import contextmanager
     from zdd import routing
     from agent_worktrees import status_monitor_cutover as smc
@@ -4736,11 +4748,11 @@ def test_guarded_undrain_reuses_native_routing_custody_in_actual_monitor(tmp_pat
     monkeypatch.setattr(smc, "clear_route_if_owner", lambda pid: False)
     monkeypatch.setattr(m, "_monitor_sweep", lambda *a, **k: pytest.fail("shutdown should precede sweep"))
     native_lock = routing._file_routing_lock
-    locked = {"value": False}
-    replies = []
+    locked: dict[Any, Any] = {"value": False}
+    replies: list[Any] = []
 
     @contextmanager
-    def file_lock(*args, **kwargs):
+    def file_lock(*args: Any, **kwargs: Any) -> Any:
         assert not locked["value"], "guarded undrain reacquired its held native routing lock"
         with native_lock(*args, **kwargs):
             locked["value"] = True
@@ -4754,10 +4766,10 @@ def test_guarded_undrain_reuses_native_routing_custody_in_actual_monitor(tmp_pat
     class Control:
         port = 12345
 
-        def __init__(self, handle, **kwargs):
+        def __init__(self: Any, handle: Any, **kwargs: Any) -> None:
             self.handle = handle
 
-        def start(self):
+        def start(self: Any) -> Any:
             route = routing.publish_active(
                 directory, bind="127.0.0.1", port=self.port, pid=os.getpid(),
                 process_start_time=m.locks.process_start_time(os.getpid()),
@@ -4765,6 +4777,7 @@ def test_guarded_undrain_reuses_native_routing_custody_in_actual_monitor(tmp_pat
             assert self.handle("promote", {}) == {"adopted": True}
             health = self.handle("health", {})
             self.handle("drain", {"timeout": 0.01, "poll": 0.01})
+            assert route.pid is not None and route.process_start_time is not None
             replies.append(self.handle(recovery.ACTION, {
                 "contractVersion": 1,
                 "expectedReceiver": recovery.ReceiverIdentity(
@@ -4774,10 +4787,10 @@ def test_guarded_undrain_reuses_native_routing_custody_in_actual_monitor(tmp_pat
             }))
             self.handle("shutdown", {})
 
-        def current_read_count(self, action="worktrees-read"):
+        def current_read_count(self: Any, action: Any="worktrees-read") -> Any:
             return 0
 
-        def close(self):
+        def close(self: Any) -> Any:
             pass
 
     monkeypatch.setattr(smc, "ControlServer", Control)
@@ -4786,15 +4799,15 @@ def test_guarded_undrain_reuses_native_routing_custody_in_actual_monitor(tmp_pat
 
 
 @pytest.mark.parametrize("late", ["demand", "retirement", "route"])
-def test_idle_exit_rechecks_new_conditions_after_acquiring_cutover_guard(tmp_path, monkeypatch, late):
+def test_idle_exit_rechecks_new_conditions_after_acquiring_cutover_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: Any) -> None:
     from zdd import lifecycle
 
     from agent_worktrees import monitor_roots, self_retire, status_monitor_cutover as smc
     from agent_worktrees import runtime_monitor_retirements as retirements
     from agent_worktrees.status_monitor_handover import MonitorHandover
 
-    state = {"acquired": False, "released": False, "generation": 42, "waits": 0}
-    handles = []
+    state: dict[Any, Any] = {"acquired": False, "released": False, "generation": 42, "waits": 0}
+    handles: list[Any] = []
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setattr(m, "_load_hook_client_module", lambda: None)
@@ -4812,12 +4825,12 @@ def test_idle_exit_rechecks_new_conditions_after_acquiring_cutover_guard(tmp_pat
     )
     monkeypatch.setattr(m.list_cache, "recent_demand_projects", lambda: set())
 
-    def refresh(self, **kwargs):
+    def refresh(self: Any, **kwargs: Any) -> Any:
         self.pending = state["acquired"] and late == "retirement"
 
     monkeypatch.setattr(retirements.ResidentRetirements, "refresh", refresh)
 
-    def acquire(self, directory):
+    def acquire(self: Any, directory: Any) -> Any:
         state["acquired"] = True
         if late == "route":
             state["generation"] = None
@@ -4828,21 +4841,21 @@ def test_idle_exit_rechecks_new_conditions_after_acquiring_cutover_guard(tmp_pat
     class Control:
         port = 12345
 
-        def __init__(self, handle, **kwargs):
+        def __init__(self: Any, handle: Any, **kwargs: Any) -> None:
             handles.append(handle)
 
-        def start(self):
+        def start(self: Any) -> Any:
             pass
 
-        def current_read_count(self, action="worktrees-read"):
+        def current_read_count(self: Any, action: Any="worktrees-read") -> Any:
             return 0
 
-        def close(self):
+        def close(self: Any) -> Any:
             pass
 
     monkeypatch.setattr(smc, "ControlServer", Control)
 
-    def wait(event, interval):
+    def wait(event: Any, interval: Any) -> Any:
         state["waits"] += 1
         if state["acquired"]:
             assert state["released"]
@@ -4868,18 +4881,18 @@ def test_idle_exit_rechecks_new_conditions_after_acquiring_cutover_guard(tmp_pat
     ("preToolUse", False), ("postToolUse", False), ("readHookDemand", False), ("readHookDemand", True),
     ("worktreeChanged", False), ("worktreeChanged", True),
 ])
-def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, monkeypatch, kind, idle_gap):
+def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: Any, idle_gap: Any) -> None:
     from zdd import lifecycle
 
     from agent_worktrees import hook_ipc, monitor_roots, resident_push, self_retire, status_monitor_cutover as smc
     from agent_worktrees import runtime_monitor_retirements as retirements
     from agent_worktrees.status_monitor_handover import MonitorHandover
 
-    clock = {"now": 0.0, "advanced": 0}
+    clock: dict[Any, Any] = {"now": 0.0, "advanced": 0}
     sweeps, servers, replies, changes = [], [], [], []
-    gap = {"guard": False, "injected": False}
+    gap: dict[Any, Any] = {"guard": False, "injected": False}
     entered, finished = threading.Event(), threading.Event()
-    late_callers = []
+    late_callers: list[Any] = []
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
@@ -4896,7 +4909,7 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
     monkeypatch.setattr(m.list_cache, "recent_demand_projects", lambda: set())
     monkeypatch.setattr(retirements.ResidentRetirements, "refresh",
                         lambda self, **kwargs: setattr(self, "pending", False))
-    def idle_guard(*args):
+    def idle_guard(*args: Any) -> Any:
         gap["guard"] = True
         return types.SimpleNamespace(release=lambda: gap.update(guard=False))
 
@@ -4904,22 +4917,22 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
     monkeypatch.setattr(m, "_resident_hook_decision", lambda *a, **k: {})
 
     class Policy:
-        def __init__(self, client):
+        def __init__(self: Any, client: Any) -> None:
             pass
 
-        def ready(self):
+        def ready(self: Any) -> Any:
             return True
 
-        def plugin_related_anchors(self):
+        def plugin_related_anchors(self: Any) -> Any:
             return []
 
-        def mutation_targets(self, payload):
+        def mutation_targets(self: Any, payload: Any) -> Any:
             return []
 
     monkeypatch.setattr(m, "_ResidentHookPolicy", Policy)
     endpoint = tmp_path / "hook-endpoint.json"
 
-    def dial(server):
+    def dial(server: Any) -> Any:
         if kind in {"readHookDemand", "worktreeChanged"}:
             import socket
 
@@ -4942,10 +4955,10 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
             time.sleep(.005)
 
     class Server(hook_ipc.HookIpcServer):
-        def __init__(self, decide, **kwargs):
+        def __init__(self: Any, decide: Any, **kwargs: Any) -> None:
             changed = kwargs.get("worktree_changed")
             if kind == "worktreeChanged":
-                def record_change(cwd):
+                def record_change(cwd: Any) -> Any:
                     changes.append(cwd)
                     if changed is not None:
                         changed(cwd)
@@ -4954,12 +4967,12 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
             self._clock = lambda: clock["now"]
             servers.append(self)
 
-        def start(self):
+        def start(self: Any) -> Any:
             super().start()
             endpoint.write_text(json.dumps(self.rendezvous()), encoding="utf-8")
             dial(self)
 
-        def _on_read_demand(self, request):
+        def _on_read_demand(self: Any, request: Any) -> Any:
             if gap["injected"]:
                 entered.set()
             try:
@@ -4968,7 +4981,7 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
                 if gap["injected"]:
                     finished.set()
 
-        def _on_worktree_changed(self, request):
+        def _on_worktree_changed(self: Any, request: Any) -> Any:
             if gap["injected"]:
                 entered.set()
             try:
@@ -4977,7 +4990,7 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
                 if gap["injected"]:
                     finished.set()
 
-        def has_recent_hook_demand(self):
+        def has_recent_hook_demand(self: Any) -> Any:
             recent = super().has_recent_hook_demand()
             if idle_gap and gap["guard"] and not recent and not gap["injected"]:
                 gap["injected"] = True
@@ -4993,26 +5006,26 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
     class Control:
         port = 12345
 
-        def __init__(self, handle, **kwargs):
+        def __init__(self: Any, handle: Any, **kwargs: Any) -> None:
             pass
 
-        def start(self):
+        def start(self: Any) -> Any:
             pass
 
-        def current_read_count(self, action="worktrees-read"):
+        def current_read_count(self: Any, action: Any="worktrees-read") -> Any:
             return 0
 
-        def close(self):
+        def close(self: Any) -> Any:
             pass
 
     monkeypatch.setattr(smc, "ControlServer", Control)
 
-    def sweep(*args, **kwargs):
+    def sweep(*args: Any, **kwargs: Any) -> Any:
         sweeps.append(clock["now"])
         swept_projects.append(set(kwargs["picker_projects"]))
         return 0
 
-    swept_projects = []
+    swept_projects: list[Any] = []
     monkeypatch.setattr(
         resident_push, "changed_path_project",
         lambda path, **_kw: "changed-project" if path == str(tmp_path) else None,
@@ -5020,7 +5033,7 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
     monkeypatch.setattr(m, "_monitor_sweep", sweep)
     deadline = None
 
-    def wait(event, interval):
+    def wait(event: Any, interval: Any) -> Any:
         nonlocal deadline
         if deadline is None:
             deadline = time.monotonic() + 5
@@ -5065,7 +5078,7 @@ def test_idle_exit_retains_recent_completed_tool_hooks_then_expires(tmp_path, mo
 
 
 @pytest.mark.parametrize("reopen", [None, "undrain", "promote"])
-def test_idle_exit_releases_installer_guard_while_late_accepted_read_drains(tmp_path, monkeypatch, reopen):
+def test_idle_exit_releases_installer_guard_while_late_accepted_read_drains(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reopen: Any) -> None:
     from zdd import lifecycle
 
     from agent_worktrees import monitor_roots, self_retire, status_monitor_cutover as smc
@@ -5074,7 +5087,7 @@ def test_idle_exit_releases_installer_guard_while_late_accepted_read_drains(tmp_
 
     directory = tmp_path / "status-monitor-routing"
     accepted, finish = threading.Event(), threading.Event()
-    state = {"closed": False, "waits": 0, "guard_available": False, "reopened": False, "superseded": False}
+    state: dict[Any, Any] = {"closed": False, "waits": 0, "guard_available": False, "reopened": False, "superseded": False}
     servers, clients, results = [], [], []
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
@@ -5095,8 +5108,8 @@ def test_idle_exit_releases_installer_guard_while_late_accepted_read_drains(tmp_
     )
     native_control = smc.ControlServer
 
-    def control(handle, **kwargs):
-        def held_read(action, payload):
+    def control(handle: Any, **kwargs: Any) -> Any:
+        def held_read(action: Any, payload: Any) -> Any:
             if action == "worktrees-read":
                 accepted.set()
                 assert finish.wait(3), "accepted request never drained"
@@ -5110,7 +5123,7 @@ def test_idle_exit_releases_installer_guard_while_late_accepted_read_drains(tmp_
     monkeypatch.setattr(smc, "ControlServer", control)
     close_admission = WorktreesRuntime.close_admission
 
-    def close_with_late_request(runtime, reason):
+    def close_with_late_request(runtime: Any, reason: Any) -> Any:
         if reason == "draining" and not state["closed"]:
             state["closed"] = True
             server = servers[0]
@@ -5128,7 +5141,7 @@ def test_idle_exit_releases_installer_guard_while_late_accepted_read_drains(tmp_
 
     monkeypatch.setattr(WorktreesRuntime, "close_admission", close_with_late_request)
 
-    def wait(event, interval):
+    def wait(event: Any, interval: Any) -> Any:
         state["waits"] += 1
         assert state["waits"] < 12, "monitor never retired after accepted work drained"
         if not state["closed"]:
@@ -5170,14 +5183,14 @@ def test_idle_exit_releases_installer_guard_while_late_accepted_read_drains(tmp_
             thread.join(timeout=3)
 
 
-def test_status_monitor_keeps_repository_map_available_until_handoff_is_ready(tmp_path, monkeypatch):
+def test_status_monitor_keeps_repository_map_available_until_handoff_is_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import self_retire, status_monitor_cutover as smc
 
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setattr(m, "_load_hook_client_module", lambda: None)
     monkeypatch.setattr(m.locks, "write_lock", lambda _path, extra=None: True)
-    elected = [42]
+    elected: list[Any] = [42]
     monkeypatch.setattr(smc, "active_generation_for_pid", lambda pid: elected[0])
     monkeypatch.setattr("agent_worktrees.runtime_monitor_identity.publish_lock", lambda *a, **k: True)
     monkeypatch.setattr(smc, "clear_route_if_owner", lambda pid: False)
@@ -5189,26 +5202,26 @@ def test_status_monitor_keeps_repository_map_available_until_handoff_is_ready(tm
         lambda: type("Governance", (), {"recheck": lambda self, checkpoint: {"status": "ready"}})(),
     )
     handles, generations = [], []
-    request = {"repository_map_version": 1, "scope": str(tmp_path.resolve())}
+    request: dict[Any, Any] = {"repository_map_version": 1, "scope": str(tmp_path.resolve())}
 
     class Control:
         port = 12345
 
-        def __init__(self, handle, **kwargs):
+        def __init__(self: Any, handle: Any, **kwargs: Any) -> None:
             handles.append(handle)
 
-        def start(self):
+        def start(self: Any) -> Any:
             assert handles[0]("promote", {})["adopted"]
 
-        def current_read_count(self, action="worktrees-read"):
+        def current_read_count(self: Any, action: Any="worktrees-read") -> Any:
             return 0
 
-        def close(self):
+        def close(self: Any) -> Any:
             assert handles[0]("repos-map-read", request)["ok"] is False
 
     monkeypatch.setattr(smc, "ControlServer", Control)
 
-    def sweep(*args, **kwargs):
+    def sweep(*args: Any, **kwargs: Any) -> Any:
         result = _repository_map_ready(handles[0], request)
         assert result["ok"], result
         generations.append(result["projection"]["generation"])
@@ -5232,8 +5245,8 @@ def test_status_monitor_keeps_repository_map_available_until_handoff_is_ready(tm
 
 @pytest.mark.parametrize("shutdown_mode", ["requested", "interrupted"])
 def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
-    tmp_path, monkeypatch, shutdown_mode,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shutdown_mode: Any,
+) -> None:
     from zdd import lifecycle
 
     from agent_worktrees import self_retire, status_monitor_cutover as smc
@@ -5243,7 +5256,7 @@ def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
     monkeypatch.setattr(m, "_aw_runtime_home", lambda: tmp_path)
     monkeypatch.setattr(m, "_load_hook_client_module", lambda: None)
     monkeypatch.setattr(m.locks, "write_lock", lambda _path, extra=None: True)
-    elected = [42]
+    elected: list[Any] = [42]
     monkeypatch.setattr(smc, "active_generation_for_pid", lambda pid: elected[0])
     monkeypatch.setattr("agent_worktrees.runtime_monitor_identity.publish_lock", lambda *a, **k: True)
     monkeypatch.setattr(smc, "clear_route_if_owner", lambda pid: False)
@@ -5253,13 +5266,13 @@ def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
         m.loop_governance_mod, "LoopGovernance",
         lambda: type("Governance", (), {"recheck": lambda self, checkpoint: {"status": "ready"}})(),
     )
-    handles = []
-    activations = []
-    closed = []
+    handles: list[Any] = []
+    activations: list[Any] = []
+    closed: list[Any] = []
     original_interrupt = KeyboardInterrupt("original monitor interruption")
     record = lifecycle.record
 
-    def interrupt_exit_log(directory, action, **kwargs):
+    def interrupt_exit_log(directory: Any, action: Any, **kwargs: Any) -> Any:
         if action == "monitor-exit":
             raise KeyboardInterrupt("diagnostic interruption")
         return record(directory, action, **kwargs)
@@ -5267,7 +5280,7 @@ def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
     monkeypatch.setattr(lifecycle, "record", interrupt_exit_log)
     activate = WorktreesRuntime.activate
 
-    def record_activate(owner):
+    def record_activate(owner: Any) -> Any:
         activations.append(True)
         return activate(owner)
 
@@ -5276,16 +5289,16 @@ def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
     class Control:
         port = 12345
 
-        def __init__(self, handle, **kwargs):
+        def __init__(self: Any, handle: Any, **kwargs: Any) -> None:
             handles.append(handle)
 
-        def start(self):
+        def start(self: Any) -> Any:
             assert handles[0]("promote", {})["adopted"]
 
-        def current_read_count(self, action="worktrees-read"):
+        def current_read_count(self: Any, action: Any="worktrees-read") -> Any:
             return int(len(waits) < 2)
 
-        def close(self):
+        def close(self: Any) -> Any:
             closed.append(True)
             elected[0] = None
             assert handles[0](
@@ -5300,16 +5313,16 @@ def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
     monkeypatch.setattr(smc, "ControlServer", Control)
 
     class Client:
-        def __init__(self, url):
+        def __init__(self: Any, url: Any) -> None:
             pass
 
-        def health(self):
+        def health(self: Any) -> Any:
             return handles[0]("health", {})
 
     monkeypatch.setattr(smc, "ControlClient", Client)
-    sweeps = []
+    sweeps: list[Any] = []
 
-    def sweep(*args, **kwargs):
+    def sweep(*args: Any, **kwargs: Any) -> Any:
         sweeps.append(True)
         repository_map = _repository_map_ready(
             handles[0], {"repository_map_version": 1, "scope": str(tmp_path.resolve())},
@@ -5328,9 +5341,9 @@ def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
         return 1
 
     monkeypatch.setattr(m, "_monitor_sweep", sweep)
-    waits = []
+    waits: list[Any] = []
 
-    def wait(*args, **kwargs):
+    def wait(*args: Any, **kwargs: Any) -> Any:
         waits.append(True)
         time.sleep(.01)
         if shutdown_mode == "interrupted":
@@ -5357,12 +5370,12 @@ def test_status_monitor_shutdown_cannot_recover_or_promote_admission(
 
 
 def test_status_monitor_expires_orphaned_pane_args_before_eligible_sweep(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agent_worktrees import sessions_pane_args
     from agent_worktrees import status_monitor_cutover as smc
 
-    monkeypatch.setattr(sessions_pane_args.config, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(cfg, "install_dir", lambda: tmp_path)
     root = tmp_path / "pane-args"
     root.mkdir()
     expired = root / "aw-pane-expired.json"
@@ -5381,18 +5394,18 @@ def test_status_monitor_expires_orphaned_pane_args_before_eligible_sweep(
     monkeypatch.setattr(m.status_monitor_cli, "_wake_interruptible_wait", lambda *a, **k: None)
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             return {"status": "ready"}
 
     monkeypatch.setattr(m.loop_governance_mod, "LoopGovernance", lambda: _Governance())
-    events = []
+    events: list[Any] = []
     real_expire = sessions_pane_args.sweep_mux_pane_args
 
-    def expire():
+    def expire() -> Any:
         events.append("expire")
         real_expire()
 
-    def sweep(*args, **kwargs):
+    def sweep(*args: Any, **kwargs: Any) -> Any:
         events.append("sweep")
         assert not expired.exists()
         assert pending.exists()
@@ -5405,18 +5418,18 @@ def test_status_monitor_expires_orphaned_pane_args_before_eligible_sweep(
 
 
 def test_status_monitor_backs_off_at_iteration_boundary_without_mutating(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agent_worktrees import status_monitor_cutover as smc
 
     lock = tmp_path / "status-monitor.lock"
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: lock)
     monkeypatch.setattr(m, "_load_hook_client_module", lambda: None)
-    writes: list[dict | None] = []
+    writes: list[dict[Any, Any] | None] = []
     monkeypatch.setattr(
         m.locks,
         "write_lock",
-        lambda _path, extra=None: writes.append(extra) or True,
+        lambda _path, extra=None: cast(Callable[..., Any], writes.append)(extra) or True,
     )
     monkeypatch.setattr(smc, "publish_route", lambda *a, **k: None)
     _elect_monitor_for_one_iteration(monkeypatch)
@@ -5433,7 +5446,7 @@ def test_status_monitor_backs_off_at_iteration_boundary_without_mutating(
     governance_calls: list[str] = []
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             governance_calls.append(checkpoint)
             return {"status": "backoff", "reason": "maintenance-active"}
 
@@ -5457,7 +5470,7 @@ def test_status_monitor_backs_off_at_iteration_boundary_without_mutating(
     "shell-bash-quoted-brace",
     "mixedToolBatchMutation", "mixed-unadmitted", "mixed-reads", "mixed-invalid",
 ])
-def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, monkeypatch, kind):
+def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: Any) -> None:
     """Wiring-level regression: a real ``handoffWake`` request, dialed through
     the actual loopback ``HookIpcServer`` (the same path ``hook_ipc.
     send_best_effort`` uses), must set the REAL ``wake_event`` the sweep loop
@@ -5475,12 +5488,12 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, mo
     original_client = m._load_hook_client_module()
 
     class _FakeHookClient:
-        def _load_sibling(self, name):
+        def _load_sibling(self: Any, name: Any) -> Any:
             if name in {"tool_call_forms.py", "statelessness_guard.py", "anchor_write_guard.py"}:
                 return original_client._load_sibling(name)
             return object()  # any non-None stub satisfies ready()'s check
 
-        def _managed_session_admitted(self, payload):
+        def _managed_session_admitted(self: Any, payload: Any) -> Any:
             return kind not in {"native-unadmitted", "batch-unadmitted", "shell-unadmitted", "mixed-unadmitted"}
 
     lock = tmp_path / "status-monitor.lock"
@@ -5500,7 +5513,7 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, mo
     monkeypatch.setattr(m.time, "sleep", lambda *_a, **_k: None)
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             # Only back off the main loop's own iteration-boundary check --
             # an in-flight hook request's own pre-mutation recheck must
             # still be admitted ("ready"), or the dial below is refused
@@ -5511,34 +5524,34 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, mo
 
     monkeypatch.setattr(m.loop_governance_mod, "LoopGovernance", lambda: _Governance())
 
-    bound = []
+    bound: list[Any] = []
     real_bind = resident_push.bind
 
-    def _spy_bind(wake_event, segment_cache, **kwargs):
+    def _spy_bind(wake_event: Any, segment_cache: Any, **kwargs: Any) -> Any:
         bound.append((wake_event, segment_cache))
         real_bind(wake_event, segment_cache, **kwargs)
 
     monkeypatch.setattr(resident_push, "bind", _spy_bind)
 
-    dial_results = []
-    wake_at_reply = []
-    start_errors = []
+    dial_results: list[Any] = []
+    wake_at_reply: list[Any] = []
+    start_errors: list[Any] = []
 
     class _DialingServer(hook_ipc.HookIpcServer):
         handler_settled = threading.Event()
 
-        def _on_request_finished(self) -> None:
+        def _on_request_finished(self: Any) -> None:
             super()._on_request_finished()
             self.handler_settled.set()
 
-        def start(self) -> None:
+        def start(self: Any) -> None:
             try:
                 self._start_and_dial()
             except Exception as error:
                 start_errors.append(repr(error))
                 raise
 
-        def _start_and_dial(self) -> None:
+        def _start_and_dial(self: Any) -> None:
             # Dial AFTER the real (single) start() production calls --
             # production's own _start_request_surfaces() does
             # `HookIpcServer(_decide); hook_server.start()`, so dialing
@@ -5559,7 +5572,7 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, mo
                 ))
             else:
                 batch = kind in {"nativeToolBatchMutation", "batch-unadmitted", "batch-reads"}
-                payload = {"toolName": "edit", "cwd": str(tmp_path), "toolArgs": {"path": "one"}}
+                payload: dict[Any, Any] = {"toolName": "edit", "cwd": str(tmp_path), "toolArgs": {"path": "one"}}
                 if batch:
                     payload = {"cwd": str(tmp_path), "toolCalls": [{
                         "name": "view" if kind == "batch-reads" else "edit",
@@ -5593,13 +5606,13 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, mo
                         payload.update(toolName="view")
                 if kind == "worktreeChanged":
                     payload = {"cwd": str(tmp_path)}
-                request = {
+                request: dict[Any, Any] = {
                     "version": 1, "token": self.token,
                     "kind": "worktreeChanged" if kind == "worktreeChanged" else "postToolUse" if legacy else "mixedToolBatchMutation" if mixed else "shellToolMutation" if shell else "nativeToolBatchMutation" if batch else "nativeToolMutation",
                     "hook_generation": self.generation, "deadline": time.time() + 1,
                     "payload": payload,
                 }
-                with socket.create_connection(self.server.server_address, timeout=1) as conn:
+                with socket.create_connection(cast(tuple[str, int], self.server.server_address), timeout=1) as conn:
                     conn.sendall(json.dumps(request).encode() + b"\n")
                     if legacy:
                         dial_results.append(json.loads(conn.makefile("rb").readline())["result"] == {})
@@ -5632,7 +5645,7 @@ def test_handoff_wake_kind_actually_wakes_the_running_monitor_sweep(tmp_path, mo
 
 
 @pytest.mark.parametrize("phase", ["collection", "serialization"])
-def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatch, phase):
+def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: Any) -> None:
     import socket
 
     from agent_worktrees import allocation_link_runtime, hook_ipc, worktrees_producer
@@ -5640,10 +5653,10 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatc
     from agent_worktrees.worktrees_runtime import WorktreesRuntime
 
     class Client:
-        def _load_sibling(self, _name):
+        def _load_sibling(self: Any, _name: Any) -> Any:
             return object()
 
-        def _managed_session_admitted(self, _payload):
+        def _managed_session_admitted(self: Any, _payload: Any) -> Any:
             return True
 
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
@@ -5657,7 +5670,7 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatc
     monkeypatch.setattr(m.time, "sleep", lambda *a: None)
 
     class Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             return {"status": "backoff" if checkpoint == "iteration-boundary" else "ready"}
 
     monkeypatch.setattr(m.loop_governance_mod, "LoopGovernance", Governance)
@@ -5665,41 +5678,41 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatc
     real_linker = allocation_link_runtime.AllocationLinkRuntime
     for_monitor = WorktreesRuntime.for_monitor
 
-    def runtime(*args, **kwargs):
+    def runtime(*args: Any, **kwargs: Any) -> Any:
         owner = for_monitor(*args, **kwargs)
         runtimes.append(owner)
         return owner
 
     monkeypatch.setattr(WorktreesRuntime, "for_monitor", runtime)
 
-    def linker(*args, **kwargs):
+    def linker(*args: Any, **kwargs: Any) -> Any:
         locks.append(kwargs["context_lock"])
         return real_linker(*args, **kwargs)
 
     monkeypatch.setattr(allocation_link_runtime, "AllocationLinkRuntime", linker)
     entered, release = threading.Event(), threading.Event()
 
-    def stall():
+    def stall() -> Any:
         entered.set()
         assert release.wait(2), "policy request did not release roster collection"
         projects.append(m.cfg.project_name())
 
-    def collect(*args):
+    def collect(*args: Any) -> Any:
         if phase == "collection":
             stall()
         return []
 
-    def materialize(*args, **kwargs):
+    def materialize(*args: Any, **kwargs: Any) -> Any:
         if phase == "serialization":
             stall()
         return []
 
-    monkeypatch.setattr(worktrees_producer.tracking, "list_records", collect)
+    monkeypatch.setattr(m.tracking, "list_records", collect)
     monkeypatch.setattr(worktrees_producer, "materialize", materialize)
-    monkeypatch.setattr(worktrees_producer.sessions, "scan_sessions_fast", lambda _: m.sessions.SessionContext())
-    monkeypatch.setattr(worktrees_producer.sessions, "mux_status_many", lambda _: {})
-    monkeypatch.setattr(worktrees_producer.reclaim, "bare_orphan_worktree_ids", lambda: set())
-    monkeypatch.setattr(worktrees_producer.reclaim, "live_bridge_worktrees", lambda: set())
+    monkeypatch.setattr(m.sessions, "scan_sessions_fast", lambda _: m.sessions.SessionContext())
+    monkeypatch.setattr(m.sessions, "mux_status_many", lambda _: {})
+    monkeypatch.setattr(m.reclaim, "bare_orphan_worktree_ids", lambda: set())
+    monkeypatch.setattr(m.reclaim, "live_bridge_worktrees", lambda: set())
     monkeypatch.setattr(m, "_classify_records_live", lambda *a, **k: {})
     config_path = m.cfg.project_dir("roster-project") / "config.yaml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5707,18 +5720,18 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatc
         "repos": {"roster-project": {"anchor": str(tmp_path), "default_branch": "main"}},
     }))
 
-    def policy(*args, **kwargs):
+    def policy(*args: Any, **kwargs: Any) -> Any:
         m.cfg.set_active_project("hook-project")
         return {"permissionDecision": "deny", "permissionDecisionReason": "fixture guard"}
 
     monkeypatch.setattr(m, "_resident_hook_decision", policy)
 
     class Server(hook_ipc.HookIpcServer):
-        def start(self):
+        def start(self: Any) -> Any:
             super().start()
             owner = runtimes[0]
 
-            def observe():
+            def observe() -> Any:
                 try:
                     worktrees_producer.publish_project_rosters(
                         ["roster-project"], interval=5, project_lock=locks[0],
@@ -5735,7 +5748,7 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatc
             worker.start()
             try:
                 assert entered.wait(2), "roster did not reach the held phase"
-                with socket.create_connection(self.server.server_address, timeout=1) as conn:
+                with socket.create_connection(cast(tuple[str, int], self.server.server_address), timeout=1) as conn:
                     conn.sendall(json.dumps({
                         "version": 1, "token": self.token, "kind": "preToolUse",
                         "payload": {}, "deadline": time.time() + 0.5,
@@ -5758,7 +5771,7 @@ def test_slow_roster_does_not_starve_real_pretool_admission(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("failure", ["deadline", "lifecycle", "busy", "runway"])
-def test_policy_admission_preserves_specific_refusal_and_lock_custody(failure):
+def test_policy_admission_preserves_specific_refusal_and_lock_custody(failure: Any) -> None:
     from agent_worktrees.hook_ipc import HookUnavailable
     from agent_worktrees.resident_hook_admission import acquire_policy_lock
 
@@ -5767,7 +5780,7 @@ def test_policy_admission_preserves_specific_refusal_and_lock_custody(failure):
         lock.acquire()
     if failure == "lifecycle":
         priority.set()
-    expected = {
+    expected: dict[Any, Any] = {
         "deadline": "deadline-expired", "lifecycle": "lifecycle-priority",
         "busy": "state-lock-busy", "runway": "lifecycle-runway",
     }
@@ -5787,14 +5800,14 @@ def test_policy_admission_preserves_specific_refusal_and_lock_custody(failure):
 
 
 @pytest.mark.parametrize("invalidated", [False, True])
-def test_fresh_snapshot_survives_busy_mutation_admission(tmp_path, monkeypatch, invalidated):
+def test_fresh_snapshot_survives_busy_mutation_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalidated: Any) -> None:
     import socket
 
     from agent_worktrees import allocation_link_runtime, hook_ipc, resident_push
     from agent_worktrees import status_monitor_cutover as smc
 
     class Client:
-        def _load_sibling(self, _name):
+        def _load_sibling(self: Any, _name: Any) -> Any:
             return object()
 
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
@@ -5809,7 +5822,7 @@ def test_fresh_snapshot_survives_busy_mutation_admission(tmp_path, monkeypatch, 
     monkeypatch.setattr(m.time, "sleep", lambda *a: None)
 
     class Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             return {"status": "backoff" if checkpoint == "iteration-boundary" else "ready"}
 
     monkeypatch.setattr(m.loop_governance_mod, "LoopGovernance", Governance)
@@ -5817,11 +5830,11 @@ def test_fresh_snapshot_survives_busy_mutation_admission(tmp_path, monkeypatch, 
     real_linker = allocation_link_runtime.AllocationLinkRuntime
     real_bind = resident_push.bind
 
-    def linker(*args, **kwargs):
+    def linker(*args: Any, **kwargs: Any) -> Any:
         locks.append(kwargs["context_lock"])
         return real_linker(*args, **kwargs)
 
-    def bind(wake, cache, **kwargs):
+    def bind(wake: Any, cache: Any, **kwargs: Any) -> Any:
         caches.append(cache)
         real_bind(wake, cache, **kwargs)
 
@@ -5830,7 +5843,7 @@ def test_fresh_snapshot_survives_busy_mutation_admission(tmp_path, monkeypatch, 
     path = str(tmp_path / "worktree")
 
     class Server(hook_ipc.HookIpcServer):
-        def start(self):
+        def start(self: Any) -> Any:
             super().start()
             cache = caches[0]
             key = cache._key(path)
@@ -5841,8 +5854,8 @@ def test_fresh_snapshot_survives_busy_mutation_admission(tmp_path, monkeypatch, 
             if invalidated:
                 cache.invalidate(path)
             try:
-                with locks[0], socket.create_connection(self.server.server_address, timeout=2) as conn:
-                    request = {
+                with locks[0], socket.create_connection(cast(tuple[str, int], self.server.server_address), timeout=2) as conn:
+                    request: dict[Any, Any] = {
                         "version": 1, "token": self.token, "kind": "snapshot",
                         "payload": {"cwd": path}, "deadline": time.time() + 2,
                     }
@@ -5864,7 +5877,7 @@ def test_fresh_snapshot_survives_busy_mutation_admission(tmp_path, monkeypatch, 
         assert "fallback" not in replies[0]
 
 
-def test_status_monitor_binds_and_unbinds_resident_push(tmp_path, monkeypatch):
+def test_status_monitor_binds_and_unbinds_resident_push(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """resident_push must be bound to THIS run's real wake-event/segment-cache
     at startup (so a `status_disposition_write` verb served in-process during
     this monitor's lifetime can push an immediate refresh instead of waiting
@@ -5892,23 +5905,23 @@ def test_status_monitor_binds_and_unbinds_resident_push(tmp_path, monkeypatch):
     monkeypatch.setattr(m.time, "sleep", lambda *_a, **_k: None)
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             return {"status": "backoff", "reason": "test-exit"}
 
     monkeypatch.setattr(m.loop_governance_mod, "LoopGovernance", lambda: _Governance())
 
-    bound = []
+    bound: list[Any] = []
     real_bind = resident_push.bind
 
-    def _spy_bind(wake_event, segment_cache, **kwargs):
+    def _spy_bind(wake_event: Any, segment_cache: Any, **kwargs: Any) -> Any:
         bound.append((wake_event, segment_cache))
         real_bind(wake_event, segment_cache, **kwargs)
 
     monkeypatch.setattr(resident_push, "bind", _spy_bind)
-    reset_calls = []
+    reset_calls: list[Any] = []
     real_reset = resident_push.reset
 
-    def _spy_reset():
+    def _spy_reset() -> Any:
         reset_calls.append(True)
         real_reset()
 
@@ -5928,8 +5941,8 @@ def test_status_monitor_binds_and_unbinds_resident_push(tmp_path, monkeypatch):
 
 
 def test_classify_daemon_started_published_in_lock_and_closed_on_exit(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Phase 4d (#2323): the resident monitor must actually start the
     classify-coalescing server, publish its rendezvous fields into the SAME
     lock write as the hook server's own fields, and close it on exit -- a
@@ -5946,11 +5959,11 @@ def test_classify_daemon_started_published_in_lock_and_closed_on_exit(
     lock = tmp_path / "status-monitor.lock"
     monkeypatch.setattr(m, "_monitor_lock_path", lambda: lock)
     monkeypatch.setattr(m, "_load_hook_client_module", lambda: None)
-    writes: list[dict | None] = []
+    writes: list[dict[Any, Any] | None] = []
     monkeypatch.setattr(
         m.locks,
         "write_lock",
-        lambda _path, extra=None: writes.append(extra) or True,
+        lambda _path, extra=None: cast(Callable[..., Any], writes.append)(extra) or True,
     )
     monkeypatch.setattr(smc, "publish_route", lambda *a, **k: None)
     _elect_monitor_for_one_iteration(monkeypatch)
@@ -5966,21 +5979,20 @@ def test_classify_daemon_started_published_in_lock_and_closed_on_exit(
     monkeypatch.setattr(m.time, "sleep", sleeps.append)
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             return {"status": "backoff", "reason": "test-exit"}
 
     monkeypatch.setattr(m.loop_governance_mod, "LoopGovernance", lambda: _Governance())
 
-    from agent_worktrees import classify_daemon
 
-    closed = {"n": 0}
-    real_close = classify_daemon.CoalescingServer.close
+    closed: dict[Any, Any] = {"n": 0}
+    real_close = CoalescingServer.close
 
-    def _spy_close(self):
+    def _spy_close(self: Any) -> Any:
         closed["n"] += 1
         real_close(self)
 
-    monkeypatch.setattr(classify_daemon.CoalescingServer, "close", _spy_close)
+    monkeypatch.setattr(CoalescingServer, "close", _spy_close)
 
     assert m.cmd_status_monitor(argparse.Namespace(interval=5)) == 0
 
@@ -5988,6 +6000,7 @@ def test_classify_daemon_started_published_in_lock_and_closed_on_exit(
     early_stamp, servers_stamp = writes
     # The very first write is the bare single-active ownership claim, made
     # before either server exists -- it never carries rendezvous fields.
+    assert isinstance(early_stamp, dict)
     assert "classify_endpoint" not in early_stamp
     assert "hook_endpoint" not in early_stamp
     assert "checkout_relocation_writer_generation" not in early_stamp
@@ -6011,8 +6024,8 @@ def test_classify_daemon_started_published_in_lock_and_closed_on_exit(
 
 
 def test_self_retire_softly_closes_admission_before_hard_closing_on_final_exit(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The single-shot-caller admission-discipline contract, wired end to
     end through the real resident monitor: once this daemon observes itself
     superseded (``self_retire.is_superseded``), ``_enter_drain_only_state``
@@ -6051,31 +6064,31 @@ def test_self_retire_softly_closes_admission_before_hard_closing_on_final_exit(
     monkeypatch.setattr(m.status_monitor_cli, "_wake_interruptible_wait", lambda *a, **k: None)
 
     events: list[tuple[str, str]] = []
-    classify_servers = []
-    closed_servers = []
+    classify_servers: list[Any] = []
+    closed_servers: list[Any] = []
     real_start = classify_daemon.start_server
-    real_close_admission = classify_daemon.CoalescingServer.close_admission
-    real_close = classify_daemon.CoalescingServer.close
+    real_close_admission = CoalescingServer.close_admission
+    real_close = CoalescingServer.close
 
-    def _record_start(*args, **kwargs):
+    def _record_start(*args: Any, **kwargs: Any) -> Any:
         server = real_start(*args, **kwargs)
         classify_servers.append(server)
         return server
 
-    def _spy_close_admission(self, reason="superseded"):
+    def _spy_close_admission(self: Any, reason: Any="superseded") -> Any:
         if self in classify_servers:
             events.append(("close_admission", reason))
         real_close_admission(self, reason)
 
-    def _spy_close(self):
+    def _spy_close(self: Any) -> Any:
         closed_servers.append(self)
         if self in classify_servers:
             events.append(("close", ""))
         real_close(self)
 
     monkeypatch.setattr(classify_daemon, "start_server", _record_start)
-    monkeypatch.setattr(classify_daemon.CoalescingServer, "close_admission", _spy_close_admission)
-    monkeypatch.setattr(classify_daemon.CoalescingServer, "close", _spy_close)
+    monkeypatch.setattr(CoalescingServer, "close_admission", _spy_close_admission)
+    monkeypatch.setattr(CoalescingServer, "close", _spy_close)
 
     assert m.cmd_status_monitor(argparse.Namespace(interval=2)) == 0
 
@@ -6093,8 +6106,8 @@ def test_self_retire_softly_closes_admission_before_hard_closing_on_final_exit(
 
 
 def test_sweep_rechecks_before_publish_and_retains_registered_session_on_generation_change(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(m.git_ops, "_windows_observation", lambda: False)
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
@@ -6107,13 +6120,13 @@ def test_sweep_rechecks_before_publish_and_retains_registered_session_on_generat
     monkeypatch.setattr(
         m,
         "_monitor_mux_set",
-        lambda mux_bin, sess, opt, val: mux_calls.append((sess, opt, val)) or True,
+        lambda mux_bin, sess, opt, val: cast(Callable[..., Any], mux_calls.append)((sess, opt, val)) or True,
     )
     segment_cache = type("Cache", (), {"get": staticmethod(lambda _path: "SEG")})()
     governance_calls: list[str] = []
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             governance_calls.append(checkpoint)
             return {"status": "revalidation-required", "reason": "generation-changed"}
 
@@ -6133,8 +6146,8 @@ def test_sweep_rechecks_before_publish_and_retains_registered_session_on_generat
 
 
 def test_sweep_rechecks_before_render_status_and_retains_registered_session(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -6150,7 +6163,7 @@ def test_sweep_rechecks_before_render_status_and_retains_registered_session(
     governance_calls: list[str] = []
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             governance_calls.append(checkpoint)
             return {"status": "revalidation-required", "reason": "generation-changed"}
 
@@ -6168,8 +6181,8 @@ def test_sweep_rechecks_before_render_status_and_retains_registered_session(
 
 
 def test_sweep_proceeds_when_iteration_and_pre_mutation_checks_stay_current(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reg = tmp_path / "reg"
     monkeypatch.setattr(m, "_monitor_registry_dir", lambda: reg)
     m._register_session_for_monitor("wt-a", "/w/a", session_incarnation="$1:100")
@@ -6183,7 +6196,7 @@ def test_sweep_proceeds_when_iteration_and_pre_mutation_checks_stay_current(
     governance_calls: list[str] = []
 
     class _Governance:
-        def recheck(self, checkpoint):
+        def recheck(self: Any, checkpoint: Any) -> Any:
             governance_calls.append(checkpoint)
             return {"status": "ready", "reason": "current", "baseline": {}}
 
@@ -6206,11 +6219,11 @@ def test_sweep_proceeds_when_iteration_and_pre_mutation_checks_stay_current(
 # --- windowless daemon spawn (the "headed status-monitor" DefTerm bug) --------
 
 
-def test_windowless_python_prefers_pythonw_on_windows(monkeypatch, tmp_path):
+def test_windowless_python_prefers_pythonw_on_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         agent_procutil,
         "os",
-        types.SimpleNamespace(**{**vars(agent_procutil.os), "name": "nt"}),
+        types.SimpleNamespace(**{**vars(os), "name": "nt"}),
     )
     (tmp_path / "python.exe").write_text("")
     pyw = tmp_path / "pythonw.exe"
@@ -6219,11 +6232,11 @@ def test_windowless_python_prefers_pythonw_on_windows(monkeypatch, tmp_path):
     assert m._windowless_python() == str(pyw)
 
 
-def test_windowless_python_falls_back_without_pythonw(monkeypatch, tmp_path):
+def test_windowless_python_falls_back_without_pythonw(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         agent_procutil,
         "os",
-        types.SimpleNamespace(**{**vars(agent_procutil.os), "name": "nt"}),
+        types.SimpleNamespace(**{**vars(os), "name": "nt"}),
     )
     py = tmp_path / "python.exe"
     py.write_text("")
@@ -6231,22 +6244,22 @@ def test_windowless_python_falls_back_without_pythonw(monkeypatch, tmp_path):
     assert m._windowless_python() == str(py)  # no pythonw sibling -> fall back
 
 
-def test_windowless_python_noop_off_windows(monkeypatch):
+def test_windowless_python_noop_off_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         agent_procutil,
         "os",
-        types.SimpleNamespace(**{**vars(agent_procutil.os), "name": "posix"}),
+        types.SimpleNamespace(**{**vars(os), "name": "posix"}),
     )
     monkeypatch.setattr(m.sys, "executable", "/usr/bin/python3")
     assert m._windowless_python() == "/usr/bin/python3"
 
 
-def test_spawn_detached_uses_console_python_windowless_daemon(monkeypatch):
+def test_spawn_detached_uses_console_python_windowless_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees.status_monitor_python import direct_monitor_python
 
-    seen: dict = {}
+    seen: dict[Any, Any] = {}
 
-    def _fake_popen(argv, **kwargs):
+    def _fake_popen(argv: Any, **kwargs: Any) -> Any:
         seen["argv"] = argv
         seen["kwargs"] = kwargs
         seen["env"] = kwargs["env"]
@@ -6273,8 +6286,8 @@ def test_spawn_detached_uses_console_python_windowless_daemon(monkeypatch):
 
 
 def test_spawn_detached_scrubs_session_id_and_roots_cwd_at_install_dir(
-    monkeypatch, tmp_path
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """A resident, host-wide daemon must not inherit the ephemeral session
     id or cwd of whichever CLI invocation happened to ensure it -- it
     outlives all of them. Its cwd is the stable install root
@@ -6288,9 +6301,9 @@ def test_spawn_detached_scrubs_session_id_and_roots_cwd_at_install_dir(
     mode -- stripping it would make a cell-spawned daemon resolve its OWN
     monitor lock/state under the legacy root instead of its cell's, even
     though its cwd was correctly cell-rooted at spawn time."""
-    seen: dict = {}
+    seen: dict[Any, Any] = {}
 
-    def _fake_popen(argv, **kwargs):
+    def _fake_popen(argv: Any, **kwargs: Any) -> Any:
         seen["kwargs"] = kwargs
         return object()
 
@@ -6316,14 +6329,14 @@ def test_spawn_detached_scrubs_session_id_and_roots_cwd_at_install_dir(
     assert seen["kwargs"]["cwd"] == str(install_root)
 
 
-def test_daemon_cwd_degrades_to_home_when_install_dir_is_unresolved(monkeypatch):
+def test_daemon_cwd_degrades_to_home_when_install_dir_is_unresolved(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import status_monitor_runtime as smr
 
     monkeypatch.setattr(m.cfg, "install_dir", lambda: (_ for _ in ()).throw(Exception("boom")))
     assert smr._daemon_cwd() == os.path.expanduser("~")
 
 
-def test_daemon_cwd_degrades_to_home_when_install_dir_does_not_exist(monkeypatch, tmp_path):
+def test_daemon_cwd_degrades_to_home_when_install_dir_does_not_exist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from agent_worktrees import status_monitor_runtime as smr
 
     missing = tmp_path / "not-installed"
@@ -6332,14 +6345,14 @@ def test_daemon_cwd_degrades_to_home_when_install_dir_does_not_exist(monkeypatch
 
 
 @pytest.mark.parametrize("path", ["resident", "passive"])
-def test_relative_agent_home_launches_from_the_callers_absolute_root(monkeypatch, tmp_path, path):
+def test_relative_agent_home_launches_from_the_callers_absolute_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, path: Any) -> None:
     """``spawn_daemon`` rejects a relative cwd, and the child re-reads
     ``AGENT_HOME`` from that cwd: both must name the caller's state root."""
     from agent_worktrees import status_monitor_cutover as smc
 
-    seen: dict = {}
+    seen: dict[Any, Any] = {}
 
-    def _fake_spawn(argv, **kwargs):
+    def _fake_spawn(argv: Any, **kwargs: Any) -> Any:
         seen.update(kwargs)
         return object()
 
@@ -6356,13 +6369,13 @@ def test_relative_agent_home_launches_from_the_callers_absolute_root(monkeypatch
     assert seen["env"]["AGENT_HOME"] == str(tmp_path / "state")
 
 
-def test_headless_child_guard_ors_no_window():
+def test_headless_child_guard_ors_no_window() -> None:
     from conftest import _headless_creationflags
 
     assert _headless_creationflags(0) & 0x08000000
 
 
-def test_headless_child_guard_respects_explicit_new_console():
+def test_headless_child_guard_respects_explicit_new_console() -> None:
     from conftest import _headless_creationflags
 
     flags = _headless_creationflags(0x00000010)
@@ -6378,10 +6391,10 @@ class TestWaitForTrackingWriteIdle:
     unit-testable without driving the full cmd_status_monitor lifecycle.
     """
 
-    def test_returns_immediately_when_never_busy(self):
+    def test_returns_immediately_when_never_busy(self: Any) -> None:
         from agent_worktrees import status_monitor_cli
 
-        sleeps = []
+        sleeps: list[Any] = []
         status_monitor_cli._wait_for_tracking_write_idle(
             lambda: False,
             now=lambda: 100.0,
@@ -6389,16 +6402,16 @@ class TestWaitForTrackingWriteIdle:
         )
         assert sleeps == []
 
-    def test_polls_until_busy_clears(self):
+    def test_polls_until_busy_clears(self: Any) -> None:
         from agent_worktrees import status_monitor_cli
 
-        busy_calls = {"n": 0}
+        busy_calls: dict[Any, Any] = {"n": 0}
 
-        def _busy():
+        def _busy() -> Any:
             busy_calls["n"] += 1
             return busy_calls["n"] < 3
 
-        sleeps = []
+        sleeps: list[Any] = []
         status_monitor_cli._wait_for_tracking_write_idle(
             _busy,
             grace_s=10.0,
@@ -6409,15 +6422,15 @@ class TestWaitForTrackingWriteIdle:
         assert busy_calls["n"] == 3
         assert sleeps == [0.1, 0.1]
 
-    def test_gives_up_at_the_grace_deadline_even_if_still_busy(self):
+    def test_gives_up_at_the_grace_deadline_even_if_still_busy(self: Any) -> None:
         from agent_worktrees import status_monitor_cli
 
-        clock = {"t": 100.0}
+        clock: dict[Any, Any] = {"t": 100.0}
 
-        def _now():
+        def _now() -> Any:
             return clock["t"]
 
-        def _sleep(interval):
+        def _sleep(interval: Any) -> Any:
             clock["t"] += interval
 
         status_monitor_cli._wait_for_tracking_write_idle(

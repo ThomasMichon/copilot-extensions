@@ -1,17 +1,24 @@
 """The resident enrolls existing facts once, without admitting growing ledgers."""
 
+from pathlib import Path
+from typing import Any, cast
+
 import json
 import sqlite3
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
 from agent_worktrees import __main__ as core
+from agent_worktrees import config as cfg, record_cache, push_timeout
 from agent_worktrees import git_ops, list_cli, mux_link, reclaim, sessions, tracking
+from agent_worktrees.mux_list_result import MuxObservationUnavailable
 from agent_worktrees import worktrees_producer as producer
 from agent_worktrees.record_io import read_record_mapping
+from agent_worktrees.tracking_lifecycle import _next_lifecycle_revision
 from agent_worktrees.worktrees_runtime import CONTRACT_VERSION, WorktreesRuntime
 from agent_worktrees.hook_facts_publication import HookFactsPublisher
 
@@ -20,18 +27,18 @@ from agent_worktrees.hook_facts_publication import HookFactsPublisher
     "mutation", "push", "reactivation", "closed", "native-write",
     "refresh-other-record", "refresh-other-thread", "refresh-finished",
 ])
-def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path, monkeypatch, change):
-    from agent_worktrees.worktrees_projection import ProjectionUnavailable
+def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any) -> None:
+    from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
 
     owner = WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     owner.publish("project", [{"id": "before"}], observed_at=1.0)
-    monkeypatch.setattr(producer.cfg, "project_name", lambda: "project")
-    monkeypatch.setattr(producer.cfg, "load_config", lambda *a, **k: SimpleNamespace(
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: SimpleNamespace(
         default_repo=SimpleNamespace(anchor=str(tmp_path)),
     ))
 
-    def records(*args):
+    def records(*args: Any) -> Any:
         if change == "mutation":
             owner.invalidate_publication()
         elif change == "push":
@@ -62,7 +69,7 @@ def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path, monk
     monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
     monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
     try:
-        def publish():
+        def publish() -> Any:
             with pytest.raises(ProjectionUnavailable, match="changed before publication|not admitted"):
                 producer.publish_active_project(owner)
 
@@ -76,25 +83,24 @@ def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path, monk
         owner.shutdown()
 
 
-def test_publication_guard_covers_commit_not_json_serialization(tmp_path, monkeypatch):
+def test_publication_guard_covers_commit_not_json_serialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import contextlib
 
-    from agent_worktrees import worktrees_projection as projection
 
     owner = WorktreesRuntime(tmp_path / "current.sqlite3")
     owner.activate()
     held = False
     serialized, commits = [], []
-    encode = projection.json.dumps
+    encode = json.dumps
     commit = owner.store._commit
 
-    def serialize(*args, **kwargs):
+    def serialize(*args: Any, **kwargs: Any) -> Any:
         assert not held, "roster serialization held mutation admission"
         serialized.append(True)
         return encode(*args, **kwargs)
 
     @contextlib.contextmanager
-    def guard():
+    def guard() -> Any:
         nonlocal held
         held = True
         try:
@@ -102,12 +108,12 @@ def test_publication_guard_covers_commit_not_json_serialization(tmp_path, monkey
         finally:
             held = False
 
-    def write(*args, **kwargs):
+    def write(*args: Any, **kwargs: Any) -> Any:
         assert held, "publication escaped the final admission guard"
         commits.append(True)
         return commit(*args, **kwargs)
 
-    monkeypatch.setattr(projection.json, "dumps", serialize)
+    monkeypatch.setattr(json, "dumps", serialize)
     monkeypatch.setattr(owner.store, "_commit", write)
     try:
         owner.publish("project", [{"id": "one"}], observed_at=1.0, publication_guard=guard)
@@ -117,13 +123,13 @@ def test_publication_guard_covers_commit_not_json_serialization(tmp_path, monkey
         owner.shutdown()
 
 
-def test_unavailable_windows_mux_does_not_hide_real_git_facts(tmp_path, monkeypatch):
+def test_unavailable_windows_mux_does_not_hide_real_git_facts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_procutil import no_window_kwargs
 
     checkout = tmp_path / "checkout"
     checkout.mkdir()
 
-    def git(*args):
+    def git(*args: Any) -> Any:
         subprocess.run(
             ["git", "-C", str(checkout), "-c", "user.name=Example",
              "-c", "user.email=example@example.invalid", *args],
@@ -144,8 +150,8 @@ def test_unavailable_windows_mux_does_not_hide_real_git_facts(tmp_path, monkeypa
         status="active", completed_at=None, sessions=[],
         mux_live=False, mux_live_at="2020-01-01T00:00:00",
     )
-    monkeypatch.setattr(producer.cfg, "project_name", lambda: "project")
-    config_path = producer.cfg.project_dir("project") / "config.yaml"
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    config_path = cfg.project_dir("project") / "config.yaml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps({
         "repos": {"project": {"anchor": str(checkout), "default_branch": "main"}},
@@ -168,18 +174,18 @@ def test_unavailable_windows_mux_does_not_hide_real_git_facts(tmp_path, monkeypa
         owner.shutdown()
 
 
-def test_slow_fact_collection_counts_against_the_published_roster_age(tmp_path, monkeypatch):
+def test_slow_fact_collection_counts_against_the_published_roster_age(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Facts collected before a stall are already that old when published: a
     stalled collection must not publish an empty roster as freshly current."""
-    clock = [100.0]
-    monkeypatch.setattr(producer.cfg, "project_name", lambda: "project")
-    config_path = producer.cfg.project_dir("project") / "config.yaml"
+    clock: list[Any] = [100.0]
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    config_path = cfg.project_dir("project") / "config.yaml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps({
         "repos": {"project": {"anchor": str(tmp_path), "default_branch": "main"}},
     }))
 
-    def _stalled_records(*_args, **_kwargs):
+    def _stalled_records(*_args: Any, **_kwargs: Any) -> Any:
         clock[0] += 120.0
         return []
 
@@ -219,8 +225,8 @@ def test_slow_fact_collection_counts_against_the_published_roster_age(tmp_path, 
       for phase in ("selection", "observation")],
 ])
 def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
-    tmp_path, monkeypatch, failure, managed,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Any, managed: Any,
+) -> None:
     from datetime import datetime
     from dataclasses import replace
     import threading
@@ -243,11 +249,11 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
         record.sessions = [tracking.SessionEntry(session_id="registered-session", started_at="")]
     elif failure in {"unindexed", "legacy-unindexed"}:
         record.sessions = None
-    monkeypatch.setattr(producer.cfg, "project_name", lambda: "project")
-    config_path = producer.cfg.project_dir("project") / "config.yaml"
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    config_path = cfg.project_dir("project") / "config.yaml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps({"repos": {"project": {"anchor": str(checkout)}}}))
-    records = [record]
+    records: list[Any] = [record]
     if failure == "ambiguous":
         records.append(replace(record, worktree_id="two-one", creation_nonce="second-incarnation"))
     elif collision:
@@ -261,12 +267,12 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
         if failure == "status-collision":
             record.status = "archived"
         elif failure == "platform-collision":
-            record.platform = "linux" if producer.cfg.detect_platform() != "linux" else "windows"
+            record.platform = "linux" if cfg.detect_platform() != "linux" else "windows"
             # Canonical writes replace this obsolete label with current reporting.
             selected_id = "one"
-    tracking_dir = producer.cfg.tracking_dir("project")
+    tracking_dir = cfg.tracking_dir("project")
     tracking_dir.mkdir(parents=True, exist_ok=True)
-    paths = []
+    paths: list[Any] = []
     for item in records:
         path = tracking_dir / (item.worktree_id + ".yaml")
         tracking.save_record(item, path)
@@ -275,7 +281,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
     initial_record_bytes = {path: path.read_bytes() for path in paths}
     selected_path = next(path for path in paths if path.stem == selected_id)
     selected_record = next(item for item in records if item.worktree_id == selected_id)
-    malformed = {
+    malformed: dict[Any, Any] = {
         "malformed-registry": {"session_id": "unobserved"},
         "malformed-entry": ["unobserved"],
         "malformed-id": [{"session_id": None}],
@@ -283,7 +289,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
         "numeric-id": [{"session_id": 17}],
     }
 
-    def corrupt_sessions(value):
+    def corrupt_sessions(value: Any) -> Any:
         nonlocal initial_bytes
 
         data = read_record_mapping(paths[0])
@@ -291,7 +297,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
         paths[0].write_text(json.dumps(data, default=str), encoding="utf-8")
         initial_bytes = paths[0].read_bytes()
 
-    def corrupt_record():
+    def corrupt_record() -> Any:
         nonlocal initial_bytes
 
         data = read_record_mapping(paths[0])
@@ -316,12 +322,12 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
     elif failure == "unreadable-record":
         import builtins
 
-        with tracking.record_cache._cache_lock:
-            tracking.record_cache._cache.pop(str(paths[0]), None)
+        with record_cache._cache_lock:
+            record_cache._cache.pop(str(paths[0]), None)
         original_open = builtins.open
-        denied_reads = []
+        denied_reads: list[Any] = []
 
-        def unavailable_record(file, *args, **kwargs):
+        def unavailable_record(file: Any, *args: Any, **kwargs: Any) -> Any:
             if str(file) == str(paths[0]):
                 denied_reads.append(file)
                 raise PermissionError("tracking record is unreadable")
@@ -330,9 +336,9 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
         monkeypatch.setattr(builtins, "open", unavailable_record)
     monkeypatch.setattr(tracking, "stamp_bound_live", lambda *a, **kw: None)
     monkeypatch.setattr(tracking, "stamp_mux_live", lambda *a, **kw: None)
-    bound_reads = []
+    bound_reads: list[Any] = []
 
-    def bound(**kwargs):
+    def bound(**kwargs: Any) -> Any:
         nonlocal initial_bytes
 
         bound_reads.append(kwargs)
@@ -342,25 +348,25 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
             corrupt_record()
         elif failure == "lifecycle-changed":
             changed = tracking.load_record(paths[0])
-            tracking._next_lifecycle_revision(changed)
+            _next_lifecycle_revision(changed)
             tracking.save_record(changed, paths[0])
             initial_bytes = paths[0].read_bytes()
         if failure == "bound":
             raise OSError("bound observation failed")
         if failure == "cleanup":
-            raise producer.push_timeout.ObservationCleanupError("owned process is not settled")
+            raise push_timeout.ObservationCleanupError("owned process is not settled")
         return []
 
     monkeypatch.setattr(reclaim, "resolve_bound_copilots", bound)
     monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
     monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda **_: set())
     monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _: sessions.SessionContext())
-    mux_reads = []
+    mux_reads: list[Any] = []
 
-    def mux(ids):
+    def mux(ids: Any) -> Any:
         mux_reads.append(ids)
         if failure == "later-mux" and len(mux_reads) > 1:
-            raise producer.MuxObservationUnavailable("publication mux observation failed")
+            raise MuxObservationUnavailable("publication mux observation failed")
         return {} if failure == "mux" else {
             selected_id: sessions.MuxInfo(exists=False, clients=0),
         }
@@ -377,9 +383,9 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
     monkeypatch.setattr(hook_ipc, "send_best_effort", lambda *a, **k: pytest.fail(
         "resident point refresh sent its own change notification over loopback",
     ))
-    options = {}
+    options: dict[Any, Any] = {}
     if parse_failure and failure.endswith("-selection"):
-        def corrupt_after_selection(_project, selected):
+        def corrupt_after_selection(_project: Any, selected: Any) -> Any:
             if selected:
                 corrupt_record()
 
@@ -392,15 +398,15 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
             "panes": [], "worktree_path": str(checkout),
         })
         options["managed_mux_cache"] = cache
-    query = {"contract_version": 1, "project": "project", "worktree_id": "one", "refresh_id": "a" * 32}
+    query: dict[Any, Any] = {"contract_version": 1, "project": "project", "worktree_id": "one", "refresh_id": "a" * 32}
     if failure == "ambiguous":
         query["worktree_id"] = "ne"
     elif collision:
-        query.update({
+        query.update(cast(dict[str, Any], {
             "status-collision": {"status_filter": "active"},
-            "platform-collision": {"platform_filter": producer.cfg.detect_platform()},
+            "platform-collision": {"platform_filter": cfg.detect_platform()},
             "checkout-collision": {"include_missing": False},
-        }[failure])
+        }[failure]))
     release, entered = threading.Event(), threading.Event()
     contender, contention_errors = None, []
     original_save = tracking.save_record
@@ -419,14 +425,14 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
             monkeypatch.setattr(sessions, "_session_state_dir", lambda: state)
             original_open = builtins.open
 
-            def unavailable(file, *args, **kwargs):
+            def unavailable(file: Any, *args: Any, **kwargs: Any) -> Any:
                 if str(file) == str(workspace):
                     raise PermissionError("workspace is unreadable")
                 return original_open(file, *args, **kwargs)
 
             monkeypatch.setattr(builtins, "open", unavailable)
         elif failure == "contended":
-            def occupy():
+            def occupy() -> Any:
                 try:
                     with tracking._RecordLock(paths[0], require_sidecar=True):
                         entered.set()
@@ -440,7 +446,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
         elif failure == "unpersisted":
             monkeypatch.setattr(tracking, "save_record", lambda *a, **kw: None)
         if failure == "publication":
-            def failed_publish(*a, **kw):
+            def failed_publish(*a: Any, **kw: Any) -> Any:
                 raise OSError("publication failed")
 
             monkeypatch.setattr(owner, "publish", failed_publish)
@@ -450,7 +456,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
             assert owner.handle({"contract_version": 1, "project": "project"})["ok"] is True
             assert owner.refreshes.pending("project") == ()
         elif failure in {"publication", "cleanup"}:
-            with pytest.raises((OSError, producer.push_timeout.ObservationCleanupError)):
+            with pytest.raises((OSError, push_timeout.ObservationCleanupError)):
                 producer.publish_active_project(owner, **options)
             assert owner.handle(query)["error"]["code"] == "unready"
             assert owner.refreshes.pending("project")
@@ -479,7 +485,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
                     contender.join(3)
                     assert not contender.is_alive() and not contention_errors
                 monkeypatch.setattr(tracking, "save_record", original_save)
-                retry = {**query, "refresh_id": "b" * 32}
+                retry: dict[Any, Any] = {**query, "refresh_id": "b" * 32}
                 assert owner.handle(retry)["error"]["code"] == "unready"
                 assert producer.publish_active_project(owner, **options) == len(records)
                 assert owner.handle(retry)["point_refresh"]["request_id"] == "b" * 32
@@ -531,14 +537,14 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
 
 
 @pytest.fixture
-def legacy_registry(tmp_path, monkeypatch):
+def legacy_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     checkout = tmp_path / "checkout"
     checkout.mkdir()
-    monkeypatch.setattr(producer.cfg, "project_name", lambda: "project")
-    config_path = producer.cfg.project_dir("project") / "config.yaml"
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    config_path = cfg.project_dir("project") / "config.yaml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps({"repos": {"project": {"anchor": str(checkout)}}}))
-    path = producer.cfg.tracking_dir("project") / "one.yaml"
+    path = cfg.tracking_dir("project") / "one.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     record = tracking.WorktreeRecord(
         worktree_id="one", branch="worktree/one", worktree_path=str(checkout),
@@ -558,20 +564,21 @@ def legacy_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(sessions, "mux_status_many", lambda _: {
         "one": sessions.MuxInfo(exists=False, clients=0),
     })
-    stamps = []
+    stamps: list[Any] = []
     monkeypatch.setattr(tracking, "stamp_bound_live", lambda *a, **kw: stamps.append(("bound", a)))
     monkeypatch.setattr(tracking, "stamp_mux_live", lambda *a, **kw: stamps.append(("mux", a)))
     return path, state, stamps
 
 
 @pytest.mark.parametrize("strict", [False, True])
-def test_legacy_backfill_ledger_survives_an_unrelated_stale_writer(legacy_registry, strict):
+def test_legacy_backfill_ledger_survives_an_unrelated_stale_writer(legacy_registry: Any, strict: Any) -> None:
     path, _state, _stamps = legacy_registry
     stale = tracking.load_record(path)
     original_revision = stale.lifecycle_revision
 
     list_cli._refresh_list_record(tracking.load_record(path), strict=strict)
     indexed = tracking.load_record(path)
+    assert indexed.sessions is not None
     assert [entry.session_id for entry in indexed.sessions] == ["discovered"]
     stale.title = "Unrelated edit"
     tracking.save_record(stale, path)
@@ -580,6 +587,7 @@ def test_legacy_backfill_ledger_survives_an_unrelated_stale_writer(legacy_regist
     assert [entry.session_id for entry in preserved.sessions or []] == ["discovered"]
     assert preserved.resolved_head_session == "discovered"
     assert preserved.lifecycle_revision == indexed.lifecycle_revision > original_revision
+    assert preserved.sessions is not None
     assert preserved.sessions[0].relation_revision == preserved.lifecycle_revision
     list_cli._refresh_list_record(preserved, strict=strict)
     assert tracking.load_record(path).lifecycle_revision == preserved.lifecycle_revision
@@ -587,14 +595,14 @@ def test_legacy_backfill_ledger_survives_an_unrelated_stale_writer(legacy_regist
 
 @pytest.mark.parametrize("winner", ["registration", "refresh", "incarnation"])
 def test_legacy_backfill_cannot_overwrite_interleaved_initialization(
-    legacy_registry, monkeypatch, winner,
-):
+    legacy_registry: Any, monkeypatch: pytest.MonkeyPatch, winner: Any,
+) -> None:
     path, state, stamps = legacy_registry
     stale = tracking.load_record(path)
     discover = sessions.backfill_sessions
-    committed = []
+    committed: list[Any] = []
 
-    def interleave(records):
+    def interleave(records: Any) -> Any:
         found = discover(records)
         if winner != "incarnation":
             entry = state / "winner"
@@ -616,7 +624,7 @@ def test_legacy_backfill_cannot_overwrite_interleaved_initialization(
                     for session_id in ids
                 ]
                 current.title = "Concurrent title"
-                tracking._next_lifecycle_revision(current, *ids)
+                _next_lifecycle_revision(current, *ids)
                 tracking.save_record(current, path)
             committed.append(path.read_bytes())
         return found
@@ -630,6 +638,7 @@ def test_legacy_backfill_cannot_overwrite_interleaved_initialization(
         assert not stamps
     else:
         expected = ["winner"] if winner == "registration" else ["discovered", "winner"]
+        assert current.sessions is not None and stale.sessions is not None
         assert [entry.session_id for entry in current.sessions] == expected
         assert [entry.session_id for entry in stale.sessions] == expected
         assert current.resolved_head_session == "winner"
@@ -646,12 +655,12 @@ def test_legacy_backfill_cannot_overwrite_interleaved_initialization(
         "managed-stale", "other-project", "managed-cleanup",
         "mux-unavailable", "managed-mux-unavailable"])
 def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
-    tmp_path, monkeypatch, failure, managed_state,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Any, managed_state: Any,
+) -> None:
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     (checkout / ".git").write_text("gitdir: fixture")
-    config_path = producer.cfg.project_dir("project") / "config.yaml"
+    config_path = cfg.project_dir("project") / "config.yaml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(
         json.dumps({"repos": {"project": {"anchor": str(checkout)}}}),
@@ -675,7 +684,7 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
         head_session="canonical-head",
         sessions=[tracking.SessionEntry("canonical-head", "2026-10-13T00:00:00")],
     )
-    monkeypatch.setattr(producer.cfg, "project_name", lambda: "project")
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
     monkeypatch.setattr(tracking, "list_records", lambda *a, **kw: [record])
     monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _: sessions.SessionContext(
         active_sessions={sessions._normalize_path(str(checkout)): ["canonical-head"]},
@@ -695,7 +704,7 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
         record.mux_live = True
         record.mux_live_at = "2026-10-13T00:00:00"
 
-        def unavailable(_):
+        def unavailable(_: Any) -> Any:
             raise MuxObservationUnavailable("passive observation unsupported")
 
         monkeypatch.setattr(sessions, "mux_status_many", unavailable)
@@ -708,16 +717,16 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
     )
     monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
     monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
-    project = producer.cfg.project_dir("project")
+    project = cfg.project_dir("project")
     (project / "worktrees").mkdir(exist_ok=True)
     publisher = HookFactsPublisher(tmp_path / "runtime", None, project_root=lambda _: project)
     owner = WorktreesRuntime(tmp_path / "current.sqlite3", hook_facts=publisher)
     owner.activate()
-    options = {}
+    options: dict[Any, Any] = {}
     if managed_state is not None:
         cache = mux_link.ManagedMuxCache()
         if managed_state == "stale":
-            monkeypatch.setattr(mux_link.time, "time", lambda: 1.0)
+            monkeypatch.setattr(time, "time", lambda: 1.0)
         cache.apply_observation({
             "project": "other" if managed_state == "other-project" else "project",
             "worktree_id": "one", "mux_session": "managed-one",
@@ -726,7 +735,7 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
         })
         if managed_state == "stale":
             monkeypatch.setattr(
-                mux_link.time, "time", lambda: 2.0 + mux_link.MAPPING_STALE_AFTER_SECONDS,
+                time, "time", lambda: 2.0 + mux_link.MAPPING_STALE_AFTER_SECONDS,
             )
         options["managed_mux_cache"] = cache
         if managed_state == "live-cleanup":
@@ -735,7 +744,7 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
                 observation_blocked=lambda _: False,
                 run_observation=lambda _project, _anchor, _session, observe: observe(),
             )
-    observed = []
+    observed: list[Any] = []
     assert producer.publish_active_project(
         owner, observe_records=lambda project, records: observed.append((project, records)),
         **options,
@@ -774,7 +783,7 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
                 if frame["type"] == "done":
                     break
 
-            def fail_publish(*args, **kwargs):
+            def fail_publish(*args: Any, **kwargs: Any) -> Any:
                 raise error
 
             monkeypatch.setattr(owner.store, "publish", fail_publish)
