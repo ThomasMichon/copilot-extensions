@@ -2,6 +2,10 @@
   "comment": "Install the PR service application without invoking setup and start callbacks its CLI does not implement.",
   "changes": [
     {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
       "plugin": "worktree-manager",
       "type": "patch"
     }
