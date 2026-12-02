@@ -108,19 +108,19 @@ def test_audit_inactive_registrations_count_only_deliverable_pending(tmp_path: P
 def test_audit_builds_the_reviewer_projection_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_pull_requests import repository_reviewer
+    from agent_pull_requests import attention
     selected = setup(tmp_path)
     members = tuple(range(1, 41))
     for number in members:
         observe(selected, number=number, members=members)
     calls: list[int] = []
-    rank = repository_reviewer.attention.rank
+    rank = attention.rank
 
     def counted(*args: Any, **kwargs: Any) -> Any:
         calls.append(1)
         return rank(*args, **kwargs)
 
-    monkeypatch.setattr(repository_reviewer.attention, "rank", counted)
+    monkeypatch.setattr(attention, "rank", counted)
 
     result = request(selected, "audit", number=40, reviewer="reviewer")
 
