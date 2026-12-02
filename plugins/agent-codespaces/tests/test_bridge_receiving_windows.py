@@ -38,6 +38,7 @@ exit 0
     )
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(bridge_receiving.worktrees, "validate_context", lambda: None)
+    monkeypatch.setattr(bridge_receiving, "_powershell_shim", lambda: str(peer))
     monkeypatch.setattr(bridge_receiving.shutil, "which", lambda name: str(peer))
     bridge = bridge_receiving.BridgeReceiving()
     request = {"literal": 'spaces "quotes" $(not-a-command); ending\\'}
@@ -51,3 +52,26 @@ exit 0
     )
     assert result.returncode == 0
     assert json.loads(result.stdout) == {"arguments": ["literal", *arguments], "input": "private stdin"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PATHEXT shim selection")
+def test_unmocked_path_selects_powershell_shim_beside_cmd(tmp_path, monkeypatch):
+    for name in ("agent-bridge.cmd", "agent-bridge.ps1"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(bridge_receiving.worktrees, "validate_context", lambda: None)
+    selected = []
+
+    class Stop(Exception):
+        pass
+
+    def stop(self, arguments, payload=None):
+        selected.append(self.prefix)
+        raise Stop
+
+    monkeypatch.setattr(bridge_receiving.BridgeReceiving, "request", stop)
+    with pytest.raises(Stop):
+        bridge_receiving.BridgeReceiving()
+    assert selected == [[str(tmp_path / "agent-bridge.ps1")]]

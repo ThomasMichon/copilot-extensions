@@ -15,6 +15,21 @@ from . import worktrees
 from ._peer_launch import ContextRefused, launch_prefix
 
 
+def _powershell_shim() -> str | None:
+    """Find the Bridge PowerShell shim by exact name.
+
+    PATHEXT normally omits .PS1, so ``shutil.which("agent-bridge.ps1")`` returns
+    None and the lookup would fall through to the refused .cmd shim.
+    """
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if entry:
+            candidate = Path(entry) / "agent-bridge.ps1"
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
 class BridgeReceiving:
     def __init__(self) -> None:
         own = worktrees.validate_context()
@@ -25,7 +40,7 @@ class BridgeReceiving:
                 os.environ["COPILOT_EXTENSIONS_CONTEXT"], "agent-bridge",
             )
         else:
-            binary = shutil.which("agent-bridge.ps1") if os.name == "nt" else None
+            binary = _powershell_shim() if os.name == "nt" else None
             binary = binary or shutil.which("agent-bridge")
             if not binary:
                 raise RuntimeError("The selected Bridge command is unavailable")

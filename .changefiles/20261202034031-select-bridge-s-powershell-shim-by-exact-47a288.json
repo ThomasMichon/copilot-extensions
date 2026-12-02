@@ -1,0 +1,9 @@
+{
+  "comment": "Select Bridge's PowerShell shim by exact PATH name on Windows so portable receiving does not refuse the .cmd shim when PATHEXT omits .PS1",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}
