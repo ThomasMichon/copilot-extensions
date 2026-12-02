@@ -522,6 +522,45 @@ def test_incoming_readiness_failure_is_not_reported_as_successful_cleanup(
     assert result.predecessor_cleanup == {"exit_confirmed": False}
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_designed_native_retirement_is_not_reported_as_recovery_failure(
+    generations: Generations, confirmed: bool,
+) -> None:
+    from zdd.cutover import CutoverOrchestrator
+
+    root, _, predecessor, _, _ = generations
+
+    class Client:
+        def health(self) -> dict[str, Any]:
+            return {"status": "ok"}
+
+        def drain(self, *, timeout: float, poll: float, force: bool) -> dict[str, Any]:
+            pytest.fail("no drain requested")
+
+        def undrain(self) -> dict[str, Any]:
+            pytest.fail("committed attempt cannot undrain")
+
+        def shutdown(self) -> dict[str, Any]:
+            pytest.fail("no unfenced shutdown")
+
+        def adopt_relay(self) -> dict[str, Any]:
+            return {"adopted": True}
+
+    orchestrator = CutoverOrchestrator(
+        root, bind="127.0.0.1", version="new",
+        spawn_passive=lambda _: SimpleNamespace(pid=303, poll=lambda: None),
+        health_check=lambda *_: True, make_client=lambda _: Client(),
+        pick_free_port=lambda: 41008, expected_old=predecessor, refuse_old=lambda _: None,
+        retire_failed_predecessor=lambda _: {"exit_confirmed": confirmed},
+        drain_predecessor=False, writer_reconciliation=False,
+    )
+    result = orchestrator.run()
+    outcome = "confirmed" if confirmed else "unconfirmed"
+    assert result.committed
+    assert f"predecessor retired by bounded native owner; retirement {outcome}" in result.steps
+    assert not any("recovery failed" in step for step in result.steps)
+
+
 @pytest.mark.asyncio
 async def test_selected_start_does_not_wait_forever_for_predecessor(
     generations: Generations, monkeypatch: pytest.MonkeyPatch,

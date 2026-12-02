@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import StreamingResponse
 
 from . import __version__
@@ -154,6 +154,7 @@ def register_status_routes(
             "task_recovery": RECOVERY_CONTRACT,
             "task_relevance": relevance_contract(control_token),
             "pool_starvation": 1,
+            "pool_starvation_exact_task": 1,
             "delegated_run_waiters": {
                 "protocol": "delegated_run_waiters/v1",
                 "coordinator_id": queue.run_waiter_coordinator_id(),
@@ -161,8 +162,12 @@ def register_status_routes(
         }
 
     @app.get("/pool-starvation")
-    def pool_starvation() -> dict[str, Any]:
-        return {"pools": queue.pool_starvation()}
+    def pool_starvation(
+        task_id: str | None = Query(default=None, min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        if task_id is None:
+            return {"pools": queue.pool_starvation()}
+        return {"task_id": task_id, "pools": queue.pool_starvation(task_id=task_id)}
 
     @app.get("/events")
     async def events_stream(ready_frame: bool = False) -> StreamingResponse:
