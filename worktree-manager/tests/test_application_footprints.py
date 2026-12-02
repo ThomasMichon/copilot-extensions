@@ -7,6 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, wait
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -174,6 +175,24 @@ def test_read_bound_holds_when_a_file_grows_after_stat(
         ValueError, match=r"application declaration exceeds its 16-byte bound \(more than 16 bytes read\)",
     ):
         footprints._read(record, limit=16, label="application declaration")
+
+
+def test_read_rejects_an_opened_handle_that_is_not_a_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = tmp_path / "application.json"
+    record.write_bytes(b"{}")
+    real_fstat = os.fstat
+
+    def directory_fstat(fd: int) -> os.stat_result:
+        fields = list(real_fstat(fd))
+        fields[0] = stat.S_IFDIR | 0o755
+        return os.stat_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", directory_fstat)
+        with pytest.raises(ValueError, match="application declaration must be a regular file"):
+            footprints._read(record, limit=16, label="application declaration")
 
 
 def test_retained_declarations_share_one_footprint_budget(

@@ -75,6 +75,8 @@ def _read(path: Path, *, limit: int, label: str) -> bytes:
     if info.st_size > limit:
         raise ValueError(f"{label} exceeds its {limit}-byte bound ({info.st_size} bytes): {path}")
     with path.open("rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"{label} must be a regular file: {path}")
         content = stream.read(limit + 1)
     if len(content) > limit:
         raise ValueError(
