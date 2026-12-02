@@ -1,0 +1,13 @@
+{
+  "comment": "Add the author-perspective next action to the read-only repository audit record.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}
