@@ -6079,6 +6079,11 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [third-party disposition correction](journal/2026/12.02-third-party-disposition-correction.md)
+  withdraws #8776's unsupported duplicate-tracking retirement and verifies
+  its reopening. Complete planned receiving did not fulfill that contributor's
+  request. The paired 01:27 PST census is 583 whole open; no new closure,
+  technical completion or release of custody is claimed.
   The [accepted source-reuse receiving](source-reuse-occurrences.md) preserves
   eleven independent OPEN technical cases under existing #7872 and records ten
   audited tracking retirements after complete actual intake and recurrence routing.
