@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import sys
 import tracemalloc
 from pathlib import Path
 
@@ -24,14 +25,14 @@ def _sparse(path: Path, head: bytes) -> Path:
 
 
 @pytest.fixture
-def lb(monkeypatch, tmp_path: Path) -> Path:
+def lb(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     monkeypatch.setattr(inst, "local_bin", lambda: bin_dir)
     return bin_dir
 
 
-def test_discovery_memory_is_bounded_with_large_foreign_files(lb: Path):
+def test_discovery_memory_is_bounded_with_large_foreign_files(lb: Path) -> None:
     inst._deploy_project_binstub("demo")
     _sparse(lb / "copilot", b"\x7fELF\x02\x01\x01")
     _sparse(lb / "copilot.bak", b"#!/bin/sh\n# agent-worktrees project binstub\n")
@@ -49,7 +50,7 @@ def test_discovery_memory_is_bounded_with_large_foreign_files(lb: Path):
     assert (lb / "copilot").stat().st_size == _LARGE
 
 
-def test_streaming_hash_is_bounded(tmp_path: Path):
+def test_streaming_hash_is_bounded(tmp_path: Path) -> None:
     big = _sparse(tmp_path / "big", b"\x7fELF")
     tracemalloc.start()
     try:
@@ -61,8 +62,10 @@ def test_streaming_hash_is_bounded(tmp_path: Path):
     assert peak < 4 * 1024 * 1024
 
 
-def test_foreign_files_are_not_nominated_and_survive_reconcile(monkeypatch, lb: Path):
-    snapshot = {"projects": {}}
+def test_foreign_files_are_not_nominated_and_survive_reconcile(
+    monkeypatch: pytest.MonkeyPatch, lb: Path
+) -> None:
+    snapshot: dict[str, dict[str, object]] = {"projects": {}}
     path = inst.projects_yaml_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('{"projects": {}}', encoding="utf-8")
@@ -84,22 +87,25 @@ def test_foreign_files_are_not_nominated_and_survive_reconcile(monkeypatch, lb: 
 
 @pytest.mark.skipif(not hasattr(os, "symlink") or platform.system() == "Windows",
                     reason="POSIX symlink semantics")
-def test_symlinks_and_non_regular_files_are_skipped(lb: Path, tmp_path: Path):
+def test_symlinks_and_non_regular_files_are_skipped(lb: Path, tmp_path: Path) -> None:
     inst._deploy_project_binstub("demo")
     (lb / "linked").symlink_to(lb / "demo")
     (lb / "subdir").mkdir()
-    os.mkfifo(lb / "pipe")
+    if sys.platform != "win32":
+        os.mkfifo(lb / "pipe")
 
     assert discovery.discover() == {"demo": [lb / "demo"]}
 
 
 @pytest.mark.parametrize("windows", [False, True])
 @pytest.mark.parametrize("family", ["current", "traced", "ambient"])
-def test_receiptless_rendered_stubs_are_recognized(monkeypatch, lb: Path, windows, family):
+def test_receiptless_rendered_stubs_are_recognized(
+    monkeypatch: pytest.MonkeyPatch, lb: Path, windows: bool, family: str
+) -> None:
     rendered = templates.render("demo", inst._payload_root(), windows=windows, family=family)
     for name, content in rendered.items():
         (lb / name).write_bytes(content.encode("utf-8"))
-    monkeypatch.setattr(inst.platform, "system", lambda: "Windows" if windows else "Linux")
+    monkeypatch.setattr(platform, "system", lambda: "Windows" if windows else "Linux")
 
     found = discovery.discover()
 
@@ -107,7 +113,7 @@ def test_receiptless_rendered_stubs_are_recognized(monkeypatch, lb: Path, window
     assert inst._read_receipt("demo") is None
 
 
-def test_receipt_hash_identifies_deployed_stub(monkeypatch, lb: Path):
+def test_receipt_hash_identifies_deployed_stub(monkeypatch: pytest.MonkeyPatch, lb: Path) -> None:
     inst._deploy_project_binstub("demo")
     path = inst._project_binstub_specs("demo")[0][0]
     data = path.read_bytes()
@@ -120,7 +126,7 @@ def test_receipt_hash_identifies_deployed_stub(monkeypatch, lb: Path):
 
 
 @pytest.mark.skipif(platform.system() == "Windows", reason="POSIX stub name")
-def test_legacy_signature_stub_from_older_payload_is_nominated(lb: Path):
+def test_legacy_signature_stub_from_older_payload_is_nominated(lb: Path) -> None:
     (lb / "legacy").write_text(
         "#!/usr/bin/env bash\nexec /old/payload/bin/payload/agent-worktrees "
         '--project legacy "$@"\n',

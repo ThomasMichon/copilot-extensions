@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import stat
 from pathlib import Path
 
@@ -113,7 +114,7 @@ def discover() -> dict[str, list[Path]]:
     lb = inst.local_bin()
     if not lb.is_dir():
         return {}
-    windows = inst.platform.system() == "Windows"
+    windows = platform.system() == "Windows"
     found: dict[str, list[Path]] = {}
     for path in lb.iterdir():
         if windows and path.suffix.lower() not in (".cmd", ".ps1"):
