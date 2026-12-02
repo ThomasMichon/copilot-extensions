@@ -8,16 +8,19 @@ model-facing submission receipt, and a timed post-tool content fallback that
 cannot duplicate a later SDK delivery. Drive the source fix through tests,
 review and merge in the layer that actually owns delivery.
 
-The immediate assigned source scope is complete machine-wide registration and
-session discovery: every worktree session, active anchor session across
-registered repositories, mux session and ACP Session Host must remain
-discoverable across Bridge restart/update and session resume. The ordinary
-sessions listing must include the complete listed-worktree inventory without
-inventing native conversations or liveness. Complete focused tests, a live
-catalog/worktree comparison, normal review, required CI and the repository's
-Maintainer self-merge flow, then return to the continuing Driver objective.
-This priority does not grant rollout or complete the broader receipt/fallback
-campaign.
+The machine-wide registration/catalog source scope is accepted in #13797.
+The runtime-prefixed retained-input correction and fixed receipt-match
+diagnostics are accepted in #13373. These source merges do not establish an
+installed rollout, native model-level acceptance, the timed content fallback,
+or completion of the broader receipt campaign.
+
+**Next:** identify an enforceable selected-runtime boundary for model-facing
+input and late-SDK arbitration. Keep the fallback unimplemented until it can
+prevent duplicate input before the model sees it; preserve original receipt IDs
+and unknown outcomes. Before a future live comparison, capture the exact
+selected consumer/provider versions from its owner-bound evidence; do not infer
+them from a later local package. Native/installed evidence and any separately
+owned provider decision remain open.
 
 - **Slug:** `bridge-queued-steering`
 - **Repo:** copilot-extensions
@@ -186,22 +189,29 @@ the checked source items do not claim installed acceptance.
 
 #### Machine-wide registration and complete catalog
 
-- [ ] Reconcile the actual registration failure through the existing native
+- [x] Reconcile the registration failure through the existing native
   producer, including missing startup identity, resume and service replacement.
   Preserve process/session identity, current ownership and explicit unavailable
   receiver state rather than treating a visible process as a functioning SDK.
-- [ ] Cover worktree and active anchor sessions across registered repositories,
+  Source-only acceptance: #13797; installed/native behavior remains open.
+- [x] Cover worktree and active anchor sessions across registered repositories,
   all mux sessions and independently launched ACP Session Hosts. Keep original
   component and installer owners; inventory must not create another controller.
-- [ ] Make ordinary session listing a superset of the listed-worktree inventory
+  Source-only acceptance: #13797; installed/native behavior remains open.
+- [x] Make ordinary session listing a superset of the listed-worktree inventory
   while retaining actual native IDs, source kinds, inactive inventory and unknown
   observations separately. Preserve supported legacy consumers and optional
-  provider operation across version skew.
-- [ ] Add focused restart/update/resume, multi-repository/anchor/mux/Host,
+  provider operation across version skew. Source-only acceptance: #13797.
+- [x] Add focused restart/update/resume, multi-repository/anchor/mux/Host,
   identity, unavailable-source and ordering controls. Run a read-only live
-  comparison on the selected machine: no listed worktree is omitted and the
-  Bridge catalog count is at least the listed-worktree count. Record executing
-  consumer/provider versions; no fabricated rows or model-acceptance claim.
+  source-CLI comparison: the 211 listed local workspaces across three registered
+  repositories were present in ordinary text and explicit catalog JSON. The
+  consumer was the source candidate with existing installed providers; this is
+  not an installed rollout or native model-acceptance claim. Source tests,
+  review and required CI are recorded in #13797.
+- [ ] Record exact selected consumer/provider versions for any future live
+  comparison from its owner-bound evidence; do not infer them from later local
+  package state.
 
 ### Phase 3 - Acceptance and closeout
 
@@ -251,6 +261,8 @@ is too late. Keep unavailable semantics explicit rather than claim exactly-once
 delivery from an SDK promise or a timer.
 
 ## Journal
+
+### [2026-12-01 - Receipt and registration source milestones](journal/2026/12.01-source-milestones.md)
 
 ### [2026-11-21 - History observation isolation source accepted](journal/2026/11.21-history-observation-isolation.md)
 
