@@ -21,6 +21,7 @@ from .app_worktree_cache import start_worktree_cache, stop_worktree_cache
 from .config import load_config, load_or_create_auth_token
 from .db import Database
 from .loop_governance import LoopGovernance
+from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
 from .transport import shutdown_ssh
 
@@ -51,22 +52,13 @@ def daemon_resolver(cfg: ServiceConfig) -> AgentResolver:
     return resolve(cfg)
 
 
-def _count_active_sessions(
-    mgr: SessionManager,
-    db: Database | None = None,
-    served: dict[str, float] | None = None,
-) -> int:
+def _count_active_sessions(mgr: SessionManager, db: LiveSessionSource | None = None) -> int:
     """Count work this daemon still owns or represents.
 
     Supersession self-retire uses this as its idleness gate. Count both
     manager-owned ACP sessions and still-live Session Hosts, plus fresh live-CLI
     registrations when a database is available. Stale live registrations are
     deliberately ignored; the live-session reaper reconciles those separately.
-
-    The database is shared by every daemon generation, so a superseded daemon
-    passes ``served`` (live-session id -> last register/heartbeat this process
-    handled) and counts only fresh registrations it served within the freshness
-    window. Registrations heartbeating through a successor never block its drain.
     """
     n = 0
     for s in mgr.list_sessions():
@@ -84,18 +76,7 @@ def _count_active_sessions(
         list_fresh = getattr(db, "list_fresh_live_sessions", None)
         if callable(list_fresh):
             try:
-                now = time.time()
-                fresh = list_fresh(now=now)
-                if served is not None:
-                    from .db_core import LIVE_SESSION_STALE_SECONDS
-
-                    seen = dict(served)
-                    fresh = [
-                        r for r in fresh
-                        if now - seen.get(str(r.get("session_id")), float("-inf"))
-                        <= LIVE_SESSION_STALE_SECONDS
-                    ]
-                n += len(fresh)
+                n += len(list_fresh(now=time.time()))
             except Exception:
                 log.debug(
                     "Self-retire live-session registration count failed",
@@ -906,9 +887,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             if my_gen is None:
                 return
             status.update(armed=True, generation=my_gen)
-            served = getattr(app.state, "served_live_sessions", None)
-            if not isinstance(served, dict):
-                served = app.state.served_live_sessions = {}
             while True:
                 await asyncio.sleep(_sr_poll)
                 if await _governance_backoff(
@@ -921,7 +899,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 try:
                     superseded, ready, why = await asyncio.to_thread(
                         retire_check, config_dir(), my_pid, my_gen,
-                        lambda: _count_active_sessions(mgr, db, served),
+                        lambda: _count_active_sessions(mgr, served_view(db)),
                     )
                     if superseded or getattr(app.state, "source_retire_drain", None):
                         handoff_ready = await source_self_retire_ready(app, my_gen)
