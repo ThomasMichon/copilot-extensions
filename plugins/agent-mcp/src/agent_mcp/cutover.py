@@ -511,6 +511,14 @@ def _require_selected(layout: tuple) -> None:
         raise ControlError("MCP callback slot is not the selected generation")
 
 
+def _same_directory(first: Path, second: Path) -> bool:
+    """Plain and ``\\\\?\\`` extended spellings name the same installation root."""
+    try:
+        return first.resolve() == second.resolve() or os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def _installed_slot(*, require_selected: bool = True) -> tuple:
     from importlib.metadata import PackageNotFoundError, version
 
@@ -523,7 +531,7 @@ def _installed_slot(*, require_selected: bool = True) -> tuple:
     if layout is None or not Path(__file__).resolve().is_relative_to(prefix.resolve()):
         raise ControlError("MCP callback is not running from its installed slot environment")
     declared_root = os.environ.get("AGENT_MCP_INSTALL_DIR")
-    if declared_root and Path(declared_root).resolve() != Path(layout[2]).resolve():
+    if declared_root and not _same_directory(Path(declared_root), Path(layout[2])):
         raise ControlError("MCP callback installation root differs from its physical slot")
     for parent in (prefix, *prefix.parents):
         info = parent.lstat()

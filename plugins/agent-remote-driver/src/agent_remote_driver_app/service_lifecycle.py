@@ -240,6 +240,18 @@ class StartupUncertain(RuntimeError):
         super().__init__("Driver service startup outcome requires its original instance")
 
 
+def _launch_directory(root: Path) -> str:
+    """Native process creation rejects extended-length working directories."""
+    value = str(root)
+    if os.name != "nt":
+        return value
+    if value.startswith("\\\\?\\UNC\\"):
+        value = "\\\\" + value[8:]
+    elif value.startswith("\\\\?\\"):
+        value = value[4:]
+    return str(Path(value).anchor) if len(value) >= 260 else value
+
+
 def start(binding: Any, *, deadline: float) -> ServiceEndpoint:
     """One idempotent ensure; an uncertain launch is never silently repeated."""
     with OperationLock(binding.root / "driver-service-start.lock"):
@@ -256,8 +268,7 @@ def start(binding: Any, *, deadline: float) -> ServiceEndpoint:
         process = spawn_daemon(
             [engine._native_retained_path(binding.python), "-I", "-S", "-B", str(bootstrap),
              "-m", "agent_remote_driver_app.service_lifecycle"],
-            cwd=binding.root.anchor if os.name == "nt" and len(str(binding.root)) >= 260
-            else binding.root,
+            cwd=_launch_directory(binding.root),
             log_path=binding.root / "logs" / "driver-service.log",
             env_overrides={ROOT_ENV: str(binding.root)},
             instance=DaemonInstanceSpec(SERVICE, binding.slot, Path(__file__)),
