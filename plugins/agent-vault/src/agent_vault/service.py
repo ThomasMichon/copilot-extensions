@@ -117,6 +117,7 @@ class VaultService:
         self._cache_observation_receiver = uuid4().hex
         self._default_kpdb: str | None = None
         self.ttl_override: int | None = None  # 0 = persistent (never expire)
+        self.password_ttl = PASSWORD_TTL
         self._unlock_lock = threading.Lock()  # prevents concurrent GUI prompts
         self._credential_lock = threading.RLock()
         self._unlock_failed_at: dict[str, float] = {}
@@ -318,7 +319,7 @@ class VaultService:
         return self.ttl <= 0
 
     def _password_expiration(self, kpdb: str, set_at: float) -> float | None:
-        deadline = set_at + PASSWORD_TTL if PASSWORD_TTL > 0 else None
+        deadline = set_at + self.password_ttl if self.password_ttl > 0 else None
         inherited = self._password_handoff_deadlines.get(kpdb)
         return (
             min(deadline, inherited) if deadline is not None and inherited is not None
@@ -436,7 +437,7 @@ class VaultService:
                     self, kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
                 )
                 log.info("CLI backend unlocked via provider %r (TTL %ds)%s",
-                         provider_name, PASSWORD_TTL, f" [{reason}]" if reason else "")
+                         provider_name, self.password_ttl, f" [{reason}]" if reason else "")
                 return True
 
             # Fail-fast: inline resolution (providers) did not unlock and the
@@ -504,7 +505,7 @@ class VaultService:
                         self, kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
                     )
                     log.info("CLI backend unlocked (TTL %ds)%s",
-                             PASSWORD_TTL, f" [{reason}]" if reason else "")
+                             self.password_ttl, f" [{reason}]" if reason else "")
                     return True
 
                 wrong_streak += 1
@@ -762,7 +763,7 @@ class VaultService:
             from .service_unlock import handle_unlock
 
             return handle_unlock(
-                self, request, kpdb, group, vault_name, reason, password_ttl=PASSWORD_TTL, logger=log,
+                self, request, kpdb, group, vault_name, reason, password_ttl=self.password_ttl, logger=log,
             )
 
         if action == "search":
@@ -1248,10 +1249,13 @@ def daemonize_windows(argv: list[str]) -> None:
 def _prepare_service(
     args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
 ) -> VaultService:
+    from .password_lifetime import configured_password_ttl
     from .service_logging import configure_logging
 
+    password_ttl = configured_password_ttl(PASSWORD_TTL)
     configure_logging(log, str(LOG_FILE), verbose=args.verbose)
     service = VaultService()
+    service.password_ttl = password_ttl
     if args.persistent:
         service.ttl_override = 0
         log.info("Persistent mode - inactivity timeout disabled")

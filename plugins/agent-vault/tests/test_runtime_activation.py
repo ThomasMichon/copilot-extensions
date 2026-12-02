@@ -285,6 +285,7 @@ def test_native_payload_configuration_root_keeps_caller_paths(tmp_path: Path, en
         *(["key-attachment-create-only-v1"] if os.name != "nt" else []),
         *(["key-attachment-exclusive-export-v1"] if os.name == "posix" else []),
         "service-cache-maintenance-v1",
+        "native-password-lifetime-policy-v1",
     ]
     assert not (runtime / "run").exists()
 
@@ -592,6 +593,7 @@ def test_native_user_shortcut_preserves_cold_scope_and_read_only_contract(tmp_pa
             *(["key-attachment-create-only-v1"] if os.name != "nt" else []),
             *(["key-attachment-exclusive-export-v1"] if os.name == "posix" else []),
             "service-cache-maintenance-v1",
+            "native-password-lifetime-policy-v1",
         ]
     if not prepared and dispatcher_aware and operation == "contract":
         assert json.loads(result.stdout)["runtime_prepared"] is False

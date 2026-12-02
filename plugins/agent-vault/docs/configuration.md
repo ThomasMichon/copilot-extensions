@@ -128,6 +128,30 @@ profile/completion evidence before reporting current. Explicit profile drift
 is refused before desired-state publication.
 See [native profile setup](../README.md#dependency-profiles).
 
+## Master-password lifetime startup policy
+
+The native machine JSON accepts `password_ttl_seconds`, a nonnegative integer.
+The executing runtime advertises `native-password-lifetime-policy-v1`; qualify
+that capability before adopting the field, not just its delivered payload.
+The default remains `3600`; `0` disables the local master-password deadline.
+Booleans, strings, null and negative native values refuse service startup.
+An explicit `VAULT_PASSWORD_TTL` environment value takes precedence, retaining
+its existing integer and nonpositive/unbounded semantics. A malformed present
+native file or invalid native field still refuses rather than being ignored.
+
+The service captures this policy before initialization and handoff, for every
+startup path through the native resident owner. Changing the file affects a
+future service generation, not an already running process. This field is not a
+portable `.agent-vault.json`, extension or repository-machine preference;
+changing cwd or selecting a different repository cannot change it.
+
+This is the absolute lifetime of cached master passwords from unlock, not
+daemon inactivity or protected credential-record lifetime. Requests and
+`--persistent` do not renew it, and an inherited handoff deadline remains a
+ceiling even if the successor selects a longer or unbounded policy. See
+[password/cache behavior](../README.md#locking-prompting-and-robustness) for status
+and expiry behavior.
+
 ## Windows scheduling is separate from activation
 
 The **global native settings file** (selected above) accepts

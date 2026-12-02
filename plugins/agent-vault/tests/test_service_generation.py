@@ -1007,7 +1007,7 @@ service.get_registry = lambda: SimpleNamespace(run_startup=lambda *args: None)
 vault = service.VaultService()
 vault.ttl_override = 0
 vault.cli.status = lambda *args: "not_found"
-service.PASSWORD_TTL = 300
+vault.password_ttl = 300
 if identity == "newer":
     kpdb = str(root / "fixture.kdbx")
     vault.cli.set_password(kpdb, "fixture-master")

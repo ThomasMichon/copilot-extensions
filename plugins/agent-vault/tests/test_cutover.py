@@ -86,7 +86,7 @@ def test_versioned_auth_handoff_preserves_expiration_across_policy_changes(
     kpdb = str(tmp_path / "v.kdbx")
     old = _unlocked_service(kpdb, "fixture-master")
     old._password_set_at[kpdb] = now - 100
-    monkeypatch.setattr(service, "PASSWORD_TTL", 300)
+    monkeypatch.setattr(old, "password_ttl", 300)
     payload = cutover.build_auth_state(old)
     assert payload["passwords"][kpdb]["expires_at"] == now + 200
     monkeypatch.setattr(service, "PASSWORD_TTL", incoming_ttl)
@@ -101,15 +101,13 @@ def test_versioned_auth_handoff_preserves_expiration_across_policy_changes(
 
 
 def test_versioned_auth_handoff_does_not_export_or_revive_expired_state(tmp_path, monkeypatch):
-    from agent_vault import service
-
     now = time.time()
     kpdb = str(tmp_path / "v.kdbx")
     old = _unlocked_service(kpdb, "fixture-master")
     old._password_set_at[kpdb] = now - 100
-    monkeypatch.setattr(service, "PASSWORD_TTL", 1)
+    monkeypatch.setattr(old, "password_ttl", 1)
     assert cutover.build_auth_state(old)["passwords"] == {}
-    monkeypatch.setattr(service, "PASSWORD_TTL", 300)
+    monkeypatch.setattr(old, "password_ttl", 300)
     payload = cutover.build_auth_state(old)
     monkeypatch.setattr(time, "time", lambda: now + 201)
     new = VaultService()

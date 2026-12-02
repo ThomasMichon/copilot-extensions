@@ -43,6 +43,7 @@ class Vault:
         self.cli = types.SimpleNamespace(status=lambda _: "fixture")
         self._cache_warm = service.CacheWarmQueue(self)
     def initialize(self):
+        assert self.password_ttl == 7200
         admitted("initialize")
     def _check_password_ttl(self):
         pass
@@ -178,8 +179,9 @@ def test_actual_main_has_one_resident_and_no_finished_setup_record(tmp_path, mod
     environment["COPILOT_EXTENSIONS_TEST_CONTAINED"] = "1"
     environment["VAULT_STARTUP_HARNESS"] = HARNESS
     environment["KPDB"] = str(tmp_path / "unconfigured.kdbx")
+    environment.pop("VAULT_PASSWORD_TTL", None)
     activation = tmp_path / "activation.json"
-    activation.write_text('{"enabled":true}', encoding="utf-8")
+    activation.write_text('{"enabled":true,"password_ttl_seconds":7200}', encoding="utf-8")
     environment["AGENT_VAULT_CONFIG"] = str(activation)
     result = subprocess.run(
         [
