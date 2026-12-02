@@ -4221,5 +4221,55 @@
     "new_final_units_or_issue_effects": 0,
     "resource_or_claim_changes": false,
     "all_prior_rows_frames_and_actual_holds_preserved": true
+  },
+  "later_five_arrivals_and_eight_owner_continuations": {
+    "narrative": "../journal/2026/12.01-current-arrivals-and-owner-continuations.md",
+    "observed_local": "2026-12-01T20:10:55.798582-08:00",
+    "whole_open": 578,
+    "original_cohort_open": 270,
+    "inflow_open": 308,
+    "complete_equal_issue_only_passes": 2,
+    "pages_per_complete_pass": [6, 6],
+    "equal_complete_roster_members": 15,
+    "all_excluded_creators_and_inflow_counted": true,
+    "pull_requests_excluded": true,
+    "current_open_numbers_basis": {
+      "previous_actual_numbers": "later_parent_gate_map_and_two_owned_lifecycle_requests.current_open_numbers_basis",
+      "add_actual_paired_arrivals": [15194, 15205, 15211, 15216, 15218],
+      "remove_actual_departures": [14036]
+    },
+    "new_issue_gap_columns": ["issue", "admission", "particular_unfinished_outcome_or_gap"],
+    "new_issue_gaps": [
+      [15194, "whole-qualified-original", "stream-native-PowerShell-object-pipelines-with-bounded-memory-preserving-preexecution-admission-and-exit-contract"],
+      [15205, "whole-qualified-original", "distinguish-unreachable-or-unsupported-peer-from-authoritative-session-absence-with-separate-regressions"],
+      [15211, "whole-qualified-original", "paired-Picker-and-bulk-cleanup-must-use-joint-harness-admission-preserve-engine-checks-and-expose-real-holds"],
+      [15216, "whole-qualified-original-and-sole-discussion", "designed-native-retirement-must-not-claim-recovery-failure-source15217-merged-release-and-live-cutover-witness-still-required"],
+      [15218, "metadata-only", "actual-repository-workflow-provenance-unestablished-title-and-body-unread-not-ranked"]
+    ],
+    "later_discussion_columns": ["issue", "qualified_new_comments", "preserved_gap_or_custody"],
+    "later_discussion_refinements": [
+      [54, [7321274741], "bounded-Vault-TCP-binding-discovery-claim-not-whole-native-transport-migration"],
+      [1734, [7328712192], "bounded-named-source-PR-operator-instruction-policy-proposal-not-enacted-policy-or-whole-reviewer-loop-completion"],
+      [1303, [7301859540], "settled-local-disposition-not-historical-holder-or-owning-release-proof-independent-suite-deadline-before-assertions"],
+      [12905, [7300935442, 7301896975, 7329417074, 7329604873], "attributed-source-and-promotion-milestones-not-matching-wheel-stage-service-readiness-shutdown-or-distinct-build-recovery-acceptance"],
+      [14304, [7334565236], "exact-task-read-only-starvation-diagnostic-owner-claim-not-allocation-or-whole-pool-lifecycle-completion"]
+    ],
+    "four_new_member_originals_and_one_discussion_wholly_read": true,
+    "eight_later_member_discussions_wholly_read": true,
+    "unchanged_retained_originals_and_older_discussions_not_reread": true,
+    "all_available_actor_edit_and_discussion_metadata_qualified_before_text": true,
+    "automation15218_producer_and_text_not_admitted": true,
+    "independently_verified_source15217_merge": "8393c77a3bbe281284f6d596d323f5fd0c007838",
+    "source15217_main_rollout_and_live_cutover_not_verified": true,
+    "external14036_departure_reason": "NOT_PLANNED",
+    "external14036_closed_local": "2026-12-01T10:54:44-08:00",
+    "campaign_dispositions_or_reduction_credit": 0,
+    "new_final_units_or_issue_effects": 0,
+    "new_product_test_native_execution_or_runtime_update": false,
+    "resource_or_claim_changes": false,
+    "all_prior_rows_frames_and_actual_holds_preserved": true,
+    "primary_plan_gates_open": 5,
+    "primary_global_validation_gates_open": 10,
+    "parent_effort_complete": false
   }
 }

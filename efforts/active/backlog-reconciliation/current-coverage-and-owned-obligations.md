@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [five arrivals and eight owner continuations](journal/2026/12.01-current-arrivals-and-owner-continuations.md)
+record a complete paired **578-OPEN** observation at 2026-12-01 20:10:55
+America/Los_Angeles: 270 original and 308 inflow. Four newly qualified whole
+member-authored requests remain useful and unfinished; the fifth arrival stays
+metadata-only pending actual automation provenance. The sole departure,
+#14036, is an external `NOT_PLANNED` closure with no campaign credit.
+#15216's verified Dev source merge does not satisfy its owner's released/live
+cutover gate. Eight later messages retain the existing transport, review,
+portfolio, installation and pool owners and their separate acceptance.
+No issue mutation, final unit, source/native execution or resource operation
+occurred; all fifteen remaining primary gates stay OPEN.
+
 The [whole-frame assessment-or-gap audit](journal/2026/11.30-whole-frame-assessment-or-gap-audit.md)
 and [exact evidence correspondence](graph/assessment-or-gap-current.json)
 account for all retained 574 identities: 568 eligible unfinished issues with
