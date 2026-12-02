@@ -17,6 +17,7 @@ RESPONSE_BYTES = 1_048_576
 OPERATIONS: dict[str, tuple[set[str], set[str]]] = {
     "query": (set(), {"after", "limit", "number"}),
     "next-actions": ({"reviewer"}, {"after", "limit", "cursor", "max_age_seconds"}),
+    "audit": (set(), {"number", "reviewer", "max_age_seconds"}),
     "subscribe": ({"request_id", "ttl"}, {"after", "not_after"}),
     "inspect-request": ({"request_id"}, set()),
     "inspect": ({"registration_id"}, set()),
@@ -111,6 +112,15 @@ class RepositorySubscriptions:
             return self.projection._transaction(
                 lambda state: page(
                     state, identity, consumer, now=int(self.store.clock()), **payload,
+                ),
+                **authority,
+            )
+        if operation == "audit":
+            from .repository_audit import audit
+            return self.projection._transaction(
+                lambda state: audit(
+                    state, identity, consumer, now=int(self.store.clock()),
+                    activity=bool(self.store.repository_activity), **payload,
                 ),
                 **authority,
             )
@@ -265,6 +275,8 @@ def contract(*, reviewer_actions: bool = False) -> dict[str, object]:
         "inspection": "inspect-request", "cutoff": "not_after",
         "clock": "unix-seconds", "expiry": "min-ttl-cutoff",
     }
+    from .repository_audit import capability as audit_capability
+    result["audit"] = audit_capability()
     if reviewer_actions:
         from .repository_reviewer import capability
         result["reviewer_actions"] = capability()
