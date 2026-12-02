@@ -175,12 +175,24 @@ question is absent; root idle establishes a complete observation. Partial
 observations can still positively report a pending request. Tool/model-turn
 completion alone does not clear unrelated pending input.
 
+For an unstarted interrupt owned by a compatible native inbox, the waiter also
+observes the existing admission fences. `prior_native_input` reports another
+started input whose consumption remains unconfirmed; `native_control_admission`
+reports unavailable control admission. These additive `blocked` reason codes
+reuse the effect owner's checks without starting a handoff, calling the SDK,
+aborting, replaying input or changing a receipt. A fresh extension snapshot
+cannot override those fences. Observing consumption or restoring admission
+through its existing owner can clear them; reading the receipt cannot.
+Older providers can lack these additional diagnoses. Neither `ready` nor an
+SDK-accepted receipt alone proves model-facing consumption or grants an effect.
+
 Publication uses the existing two-second inbox timer: meaningful changes
 publish on its next tick, unchanged snapshots refresh at most once per six
 seconds, and optional capability discovery is cached for 30 seconds. Event
 callbacks do bounded in-memory bookkeeping only; no transcript read, native
 RPC, subprocess or network I/O runs on the callback. A delivery waiter reads
-only its local exact receipt at most four times per second while attached.
+its local exact receipt and admission metadata at most four times per second
+while attached.
 It never waits on or polls remote transcript files.
 
 Accepted `blocked` and timeout results exit successfully and retain the original

@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..compatible_inbox import delivery_blocker
 from ..live_delivery_state import DeliveryStateObservation
 from ..live_message_models import SendMessageRequest
 from ..live_message_receipts import receipt
@@ -81,6 +82,19 @@ async def _observe(
         if fact["stage"] == "consumed":
             return {"receipt": fact, "outcome": "consumed", "attention": attention,
                     "evidence": "attributed_root_user_message"}
+        blocker = await asyncio.to_thread(
+            delivery_blocker, request.app.state.db, session_id, message_id,
+        )
+        if blocker is not None:
+            attention = {
+                "availability": "available", "state": "blocked",
+                "reasons": [*attention["reasons"], blocker],
+                "reason": (
+                    "native control admission is unavailable; original receipt is unchanged"
+                    if blocker == "native_control_admission"
+                    else "unconsumed native input blocks interrupt; no abort or replay"
+                ),
+            }
         if attention["state"] == "blocked":
             return {"receipt": fact, "outcome": "blocked", "attention": attention}
         if time.monotonic() >= deadline:

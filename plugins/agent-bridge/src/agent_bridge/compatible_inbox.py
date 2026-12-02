@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 import uuid
 
 from .db_core import LIVE_SESSION_STALE_SECONDS
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .db import Database
 
 BINDING = "compatible-inbox-v1"
+DeliveryBlocker = Literal["native_control_admission", "prior_native_input"]
 
 
 def receiver_identity(document: dict[str, Any]) -> dict[str, Any]:
@@ -123,6 +124,45 @@ def require_control_admission(
     if row is not None and row["runtime_custody_json"] is not None:
         original = RuntimeAdmission.parse(row["runtime_custody_json"])
         db._inbox_admission(conn, original.installation, original)
+
+
+def _interrupt_has_pending_input(
+    conn: sqlite3.Connection, session_id: str, message_id: int,
+) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM live_messages WHERE session_id=? AND id!=? "
+        "AND handoff_started_at IS NOT NULL AND consumed_at IS NULL "
+        "AND disposition_json IS NULL LIMIT 1",
+        (session_id, message_id),
+    ).fetchone() is not None
+
+
+def delivery_blocker(db: Database, session_id: str, message_id: int) -> DeliveryBlocker | None:
+    """Observe an unstarted native interrupt's existing admission fences."""
+    with db._runtime_transaction(write=False) as conn:
+        row = conn.execute(
+            "SELECT delivery,handoff_started_at,consumed_at,disposition_json,runtime_custody_json "
+            "FROM live_messages WHERE session_id=? AND id=?",
+            (session_id, message_id),
+        ).fetchone()
+        if (
+            row is None or row["delivery"] != "interrupt"
+            or row["handoff_started_at"] is not None or row["consumed_at"] is not None
+            or row["disposition_json"] is not None
+            or conn.execute(
+                "SELECT 1 FROM bridge_inbox_consumers "
+                "WHERE session_id=? AND installation=? AND current=1",
+                (session_id, BINDING),
+            ).fetchone() is None
+        ):
+            return None
+        try:
+            require_control_admission(db, conn, row)
+        except RuntimeCustodyError:
+            return "native_control_admission"
+        if _interrupt_has_pending_input(conn, session_id, message_id):
+            return "prior_native_input"
+    return None
 
 
 def retain_message(conn: sqlite3.Connection, message_id: int) -> None:
@@ -327,12 +367,9 @@ def begin(
             return False
         if row["delivery"] == "interrupt":
             require_control_admission(db, conn, row)
-        if row["delivery"] == "interrupt" and conn.execute(
-            "SELECT 1 FROM live_messages WHERE session_id=? AND id!=? "
-            "AND handoff_started_at IS NOT NULL AND consumed_at IS NULL "
-            "AND disposition_json IS NULL LIMIT 1",
-            (consumer.session_id, message_id),
-        ).fetchone() is not None:
+        if row["delivery"] == "interrupt" and _interrupt_has_pending_input(
+            conn, consumer.session_id, message_id,
+        ):
             raise RuntimeCustodyError("Interrupt waits for original native consumption; no abort or replay")
         conn.execute("UPDATE live_messages SET handoff_started_at=? WHERE id=?", (now, message_id))
         return True
