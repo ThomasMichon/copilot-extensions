@@ -124,16 +124,18 @@ def _dispatch_faulthandler_is_nonexiting(config: pytest.Config) -> bool:
 
 
 def test_dispatch_faulthandler_accepts_legacy_option_registry(
-    monkeypatch: pytest.MonkeyPatch, pytestconfig: pytest.Config,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     option = "faulthandler_exit_on_timeout"
-    with monkeypatch.context() as legacy:
-        legacy.delitem(pytestconfig._parser._inidict, option, raising=False)
-        legacy.delitem(pytestconfig._inicache, option, raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    config = pytest.Config.fromdictargs({}, ["--noconftest", "-p", "no:faulthandler"])
+    try:
         with pytest.raises(ValueError) as missing:
-            pytestconfig.getini(option)
+            config.getini(option)
         assert isinstance(missing.value.__cause__, KeyError)
-        assert _dispatch_faulthandler_is_nonexiting(pytestconfig) is True
+        assert _dispatch_faulthandler_is_nonexiting(config) is True
+    finally:
+        config._ensure_unconfigure()
 
 
 @pytest.mark.parametrize("value", ["false", "true", "invalid-boolean"])
@@ -142,10 +144,15 @@ def test_dispatch_faulthandler_preserves_registered_option_semantics(
 ) -> None:
     option = "faulthandler_exit_on_timeout"
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    config = pytest.Config.fromdictargs({}, ["--noconftest", "-o", f"{option}={value}"])
+    class FixtureOptions:
+        def pytest_addoption(self, parser: pytest.Parser) -> None:
+            parser.addini(option, "controlled exit option", type="bool", default=False)
+
+    config = pytest.Config.fromdictargs({}, [
+        "--noconftest", "-p", "no:faulthandler", "-o", f"{option}={value}",
+    ])
     try:
-        if option not in config._parser._inidict:
-            config._parser.addini(option, "controlled exit option", type="bool", default=False)
+        config.pluginmanager.register(FixtureOptions())
         if value == "invalid-boolean":
             with pytest.raises((ValueError, pytest.UsageError)):
                 _dispatch_faulthandler_is_nonexiting(config)

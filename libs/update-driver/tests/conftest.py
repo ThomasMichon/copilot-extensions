@@ -15,10 +15,8 @@ import pytest
 from update_driver.foundation_inputs import PACKAGES, SUPPORT
 from update_driver import first_use as provision
 
-OwningPayload = tuple[Path, Path, Path]
-
-
 Owning = tuple[Path, Path, Path]
+OwningPayload = Owning
 
 
 @pytest.fixture
