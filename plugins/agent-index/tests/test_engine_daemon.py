@@ -254,6 +254,30 @@ def test_selected_engine_without_resolver_fails_fast(
         daemon.engine_venv_python(root)
 
 
+def test_stop_and_status_find_live_legacy_engine_after_manager_selection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    root = apps / daemon.ENGINE_APPLICATION
+    _manager_engine_slot(root, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    live = {4242}
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid in live)
+    monkeypatch.setattr(daemon, "health", lambda host, port: {"status": "ok"})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: live.clear())
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: live.clear())
+    assert daemon.engine_home() == root
+    report = daemon.status()
+    assert report["engine_home"] == str(root)
+    assert (report["pid"], report["pid_alive"]) == (4242, True)
+    assert daemon.stop() == "stopped (pid 4242)"
+    assert not live and not daemon._pid_file(legacy).exists()
+    assert daemon.stop() == "not running"
+
+
 def test_explicit_engine_home_overrides_manager_slot(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

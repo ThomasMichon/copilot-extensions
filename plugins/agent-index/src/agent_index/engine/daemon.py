@@ -107,8 +107,12 @@ def engine_home() -> Path:
         managed = manager_engine_home()
         if managed is not None:
             return managed
+    return Path(os.path.abspath(Path(explicit).expanduser())) if explicit is not None else _legacy_engine_home()
+
+
+def _legacy_engine_home() -> Path:
     _default = "~/.agent-index/engine"  # marketplace-isolation: allow legacy-compatibility
-    return Path(os.path.abspath(Path(explicit if explicit is not None else _default).expanduser()))
+    return Path(os.path.abspath(Path(_default).expanduser()))
 
 
 def _engine_resolver_source(home: Path) -> Path:
@@ -206,6 +210,23 @@ def _read_pid(home: Path | None = None) -> int | None:
         return int(pf.read_text(encoding="ascii").strip())
     except (OSError, ValueError):
         return None
+
+
+def _pid_owner_home(home: Path) -> Path:
+    """The root whose ``engine.pid`` names the running engine.
+
+    A legacy engine started before the Manager engine was selected keeps its
+    PID in the legacy root; while the Manager root records no live engine, a
+    live legacy PID still identifies the engine this service reuses.
+    """
+    pid = _read_pid(home)
+    if pid is not None and _pid_alive(pid):
+        return home
+    if os.environ.get("AGENT_INDEX_ENGINE_HOME") is not None or home != manager_engine_home():
+        return home
+    legacy = _legacy_engine_home()
+    legacy_pid = _read_pid(legacy)
+    return legacy if legacy_pid is not None and _pid_alive(legacy_pid) else home
 
 
 def _pid_alive(pid: int) -> bool:
@@ -384,7 +405,7 @@ def start(
 
 def stop(home: Path | None = None) -> str:
     """Stop the persistent engine daemon (best-effort)."""
-    home = home or engine_home()
+    home = _pid_owner_home(home or engine_home())
     pid = _read_pid(home)
     if pid is None or not _pid_alive(pid):
         _pid_file(home).unlink(missing_ok=True)
@@ -407,7 +428,7 @@ def status(home: Path | None = None) -> dict[str, Any]:
     """Report the daemon's health, bound endpoint, pid, and durable venv presence."""
     home = home or engine_home()
     host, port = engine_endpoint()
-    pid = _read_pid(home)
+    pid = _read_pid(_pid_owner_home(home))
     observed = health(host, port)
     try:
         python = engine_venv_python(home)
