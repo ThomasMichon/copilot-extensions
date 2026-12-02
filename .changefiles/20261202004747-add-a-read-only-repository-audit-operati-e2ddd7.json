@@ -1,0 +1,13 @@
+{
+  "comment": "Add a read-only repository audit operation and client command for operator audit views.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    },
+    {
+      "plugin": "services/pr",
+      "type": "minor"
+    }
+  ]
+}
