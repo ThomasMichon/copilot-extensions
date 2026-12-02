@@ -58,28 +58,40 @@ def _ordinary(path: Path) -> Path:
     return path
 
 
-# Matches the installer's bound for the same declarations; a frozen wheel
-# binding for a large dependency closure can exceed 64 KiB. Planning retains
-# every declaration, so the whole footprint also has an aggregate budget.
+# footprint.json lists at most 64 small app records. Application declarations
+# match the installer's bound for the same files, since a frozen wheel binding
+# for a large dependency closure can exceed 64 KiB. Planning retains every
+# declaration, so the whole footprint also has an aggregate budget.
+_FOOTPRINT_LIMIT = 64 << 10
 _DECLARATION_LIMIT = 4 << 20
 _FOOTPRINT_DECLARATION_LIMIT = 16 << 20
 
 
-def _read(path: Path) -> bytes:
+def _read(path: Path, *, limit: int, label: str) -> bytes:
     _ordinary(path)
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
-        raise ValueError(f"application declaration must be a regular file: {path}")
-    if info.st_size > _DECLARATION_LIMIT:
-        raise ValueError(
-            f"application declaration exceeds its {_DECLARATION_LIMIT}-byte bound "
-            f"({info.st_size} bytes): {path}"
-        )
+        raise ValueError(f"{label} must be a regular file: {path}")
+    if info.st_size > limit:
+        raise ValueError(f"{label} exceeds its {limit}-byte bound ({info.st_size} bytes): {path}")
     with path.open("rb") as stream:
-        content = stream.read(_DECLARATION_LIMIT + 1)
-    if len(content) > _DECLARATION_LIMIT:
-        raise ValueError(f"application declaration exceeds its {_DECLARATION_LIMIT}-byte bound: {path}")
+        content = stream.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError(f"{label} exceeds its {limit}-byte bound: {path}")
     return content
+
+
+def _read_footprint(directory: Path) -> bytes:
+    return _read(
+        directory / "footprint.json", limit=_FOOTPRINT_LIMIT, label="application footprint",
+    )
+
+
+def _read_declaration(directory: Path) -> bytes:
+    return _read(
+        directory / "application.json", limit=_DECLARATION_LIMIT,
+        label="application declaration",
+    )
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -129,7 +141,7 @@ def plan(
     """Order explicit IPC dependency edges; never resolve or build packages."""
     footprint = _ordinary(footprint.absolute())
     apps_root = _ordinary(apps_root.absolute())
-    record = json.loads(_read(footprint / "footprint.json"), object_pairs_hook=_unique)
+    record = json.loads(_read_footprint(footprint), object_pairs_hook=_unique)
     if (
         not isinstance(record, dict) or set(record) != {"schema", "version", "apps"}
         or record["schema"] != "copilot-extensions.application-footprint"
@@ -161,7 +173,7 @@ def plan(
             raise ValueError("application source and installation paths must not overlap")
         if any(os.path.lexists(source / entry) for entry in (".venv", "state")):
             raise ValueError("application footprint must not contain a prepared environment or runtime state")
-        declaration = _read(source / "application.json")
+        declaration = _read_declaration(source)
         retained += len(declaration)
         if retained > _FOOTPRINT_DECLARATION_LIMIT:
             raise ValueError(
@@ -203,7 +215,7 @@ def plan(
 
 
 def _verify_copy(path: Path, application: Application) -> set[tuple[Path, bool]]:
-    if _read(path / "application.json") != application.declaration:
+    if _read_declaration(path) != application.declaration:
         raise ValueError(f"application declaration changed before setup: {application.name}")
     _verify_setup(path)
     return _verify_tree(path, application)
@@ -261,7 +273,7 @@ def select_generation(
         return application
     installed_inputs = _verify_tree(application.slot, application)
     try:
-        installed = _read(application.slot / "application.json")
+        installed = _read_declaration(application.slot)
     except (OSError, ValueError):
         installed = None
     if installed == application.declaration:
@@ -287,7 +299,7 @@ def select_generation(
 
 
 def _selection_key(footprint: Path, applications: tuple[Application, ...]) -> str:
-    digest = hashlib.sha256(_read(footprint / "footprint.json"))
+    digest = hashlib.sha256(_read_footprint(footprint))
     for application in applications:
         digest.update(application.name.encode("utf-8") + b"\0" + application.declaration)
     return "footprint:" + digest.hexdigest()

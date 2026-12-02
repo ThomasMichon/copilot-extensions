@@ -117,8 +117,12 @@ def test_root_environment_conflict_refuses_before_copy(tmp_path: Path) -> None:
 def _pad_declaration(source: Path, name: str, size: int) -> Path:
     declaration = source / "apps" / name / "application.json"
     record = json.loads(declaration.read_text(encoding="utf-8"))
-    record["construction"]["wheels"] = ["w" * 100] * (size // 104 + 1)
+    wheels: list[str] = []
+    record["construction"]["wheels"] = wheels
+    while len(json.dumps(record)) < size:
+        wheels.append("w" * 100)
     declaration.write_text(json.dumps(record), encoding="utf-8")
+    assert declaration.stat().st_size >= size
     return declaration
 
 
@@ -129,11 +133,22 @@ def test_declaration_bound_accepts_large_wheel_bindings(tmp_path: Path) -> None:
     assert [app.name for app in footprints.plan(source, tmp_path / "installed")] == ["example"]
     declaration = source / "apps" / "example" / "application.json"
     declaration.write_bytes(b" " * (footprints._DECLARATION_LIMIT + 1))
-    with pytest.raises(ValueError, match=f"{footprints._DECLARATION_LIMIT}-byte bound"):
+    with pytest.raises(
+        ValueError, match=f"application declaration exceeds its {footprints._DECLARATION_LIMIT}-byte bound",
+    ):
         footprints.plan(source, tmp_path / "installed")
     declaration.unlink()
     declaration.mkdir()
-    with pytest.raises(ValueError, match="must be a regular file"):
+    with pytest.raises(ValueError, match="application declaration must be a regular file"):
+        footprints.plan(source, tmp_path / "installed")
+
+
+def test_footprint_record_keeps_its_own_bound(tmp_path: Path) -> None:
+    source = application_set(tmp_path, [("example", "1.0", [])])
+    (source / "footprint.json").write_bytes(b" " * (footprints._FOOTPRINT_LIMIT + 1))
+    with pytest.raises(
+        ValueError, match=f"application footprint exceeds its {footprints._FOOTPRINT_LIMIT}-byte bound",
+    ):
         footprints.plan(source, tmp_path / "installed")
 
 
