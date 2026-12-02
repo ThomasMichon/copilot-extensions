@@ -7834,6 +7834,13 @@ incumbent parent check state remains unchanged.
   original cohort, live open count, oldest unreviewed issue and inflow.
 - [ ] Every campaign closure has an audited public explanation, concrete
   evidence and verified provider state; uncertainty remains open.
+  The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
+  and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
+  support 151 existing explanations, not new closures or product acceptance.
+  Fifty-six registered marker-index leads retain particular receiving,
+  secondary, metadata-only or unread-source gaps. The index does not prove
+  unmarked-closure completeness; all universal scope and verification
+  obligations remain open, with no issue effects or renewed final units.
 - [ ] Each newly researched or mutated issue, including a transfer target, has
   current collaborator-author eligibility or qualifies under the narrow
   fulfilled-third-party request rule or the approved repository-automation
