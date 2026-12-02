@@ -153,6 +153,37 @@ def test_fully_scoped_registration_without_cached_owner_keeps_legacy_resolution(
     assert represented.cache._refresh.task is None
 
 
+@pytest.mark.parametrize("qualified_peer", [False, True])
+def test_unread_on_demand_owner_source_is_explicit_for_peer_addresses(
+    represented: SimpleNamespace, qualified_peer: bool,
+) -> None:
+    represented.cache._cache.clear()
+    response = represented.client.get(
+        "/api/v1/live-sessions/resolve",
+        params={
+            "handle": "live:host-a:demo:workspace",
+            "qualified_peer": str(qualified_peer).lower(),
+        },
+    )
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == "owner_source_unavailable"
+    assert represented.cache._refresh.task is None
+    assert represented.client.get(
+        "/api/v1/live-sessions/resolve", params={"handle": "workspace"},
+    ).status_code == 404
+
+
+def test_read_empty_owner_source_keeps_peer_address_absence(represented: SimpleNamespace) -> None:
+    represented.cache._cache.clear()
+    represented.cache._refresh.initialized = True
+    response = represented.client.get(
+        "/api/v1/live-sessions/resolve",
+        params={"handle": "live:host-a:demo:workspace", "qualified_peer": "true"},
+    )
+    assert response.status_code == 404, response.text
+    assert represented.cache._refresh.task is None
+
+
 @pytest.mark.parametrize("change", ["native", "machine", "project", "worktree", "cwd", "ambiguous"])
 def test_conflicting_or_unbound_owner_never_grants_scoped_observation(represented: SimpleNamespace, change: str) -> None:
     entry = represented.cache._cache["inventory:demo"][0]

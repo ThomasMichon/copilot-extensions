@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-bridge"
-version = "0.9.612-dev1"
+version = "0.9.613-dev1"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"
@@ -140,6 +140,8 @@ agent_bridge = [
     "receiving_assets/plugins/*/*.json",
     "receiving_assets/plugins/*/bin/*.mjs",
     "receiving_assets/plugins/*/extensions/*/*.mjs",
+    "receiving_assets/plugins/*/extensions/*/*.json",
+    "receiving_assets/plugins/*/extensions/*/*/*.mjs",
     "receiving_assets/plugins/*/src/*/*.py",
 ]
 

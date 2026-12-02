@@ -26,8 +26,13 @@ Design:
 - **Precise matching.** Only the coordinator (``agent_dispatch serve``) is
   matched -- never the supervisor (``agent_dispatch supervise serve``), the
   scheduler (``agent_dispatch schedule serve``), a worker, or the ``_cutover``
-  helper itself. The subcommand token immediately after ``agent_dispatch`` /
-  ``agent-dispatch`` must be exactly ``serve``.
+  helper itself. Interpreter options are parsed: ``-m`` must name exactly
+  ``agent_dispatch``, ``-c`` never matches, and the first argument after the
+  module or ``agent-dispatch`` program must be exactly ``serve``.
+- **One install home.** Only coordinators of the caller's install home are
+  candidates (the ``-X agent_dispatch_install_dir`` marker, else an absolute
+  program inside that home), so a cutover in one Manager-owned home never
+  terminates another home's coordinator.
 - **Fail-soft.** Enumeration or termination failures are logged and swallowed;
   the reaper never raises into its caller (the queue must never fail to serve
   because a stray could not be reaped). It also refuses to act when it cannot
@@ -42,15 +47,20 @@ import shlex
 import signal
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
 
+from .install_paths import install_dir as runtime_install_dir, normalized_path
 from .procutil import no_window_kwargs, powershell_host
 
 log = logging.getLogger(__name__)
 
 _ENUM_TIMEOUT_S = 15.0
 _COORD_NAMES = ("agent_dispatch", "agent-dispatch")
+# Windows launches add ``-X agent_dispatch_install_dir=<root>`` (procutil).
+_INSTALL_MARKER = "agent_dispatch_install_dir"
 
 # SIGTERM is cooperative on POSIX: a stuck or uninterruptible-IO process can
 # ignore it forever, leaving :func:`terminate_pid`'s caller believing it
@@ -95,26 +105,146 @@ def _basename(token: str) -> str:
     return token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
 
 
+@dataclass(frozen=True)
+class _CoordinatorLaunch:
+    """A parsed coordinator command line."""
+
+    program: str
+    install_dir: str | None
+
+
+def _split_cmdline(cmdline: str) -> list[str]:
+    try:
+        toks = shlex.split(cmdline, posix=(os.name != "nt"))
+    except ValueError:
+        toks = cmdline.split()
+    # Windows (non-POSIX) splitting keeps the quotes around a quoted token.
+    return [tok.strip("\"'") for tok in toks]
+
+
+def _install_marker(option: str) -> str | None:
+    key, sep, value = option.partition("=")
+    return value if sep and key == _INSTALL_MARKER else None
+
+
+def _parse_coordinator(cmdline: str) -> _CoordinatorLaunch | None:
+    """Parse an exact ``agent_dispatch serve`` launch, else ``None``.
+
+    Accepted shapes, and nothing looser:
+
+    - ``<binstub agent_dispatch|agent-dispatch> serve ...``;
+    - ``<python> [interpreter options] -m agent_dispatch serve ...``;
+    - ``<python> [interpreter options] <script agent-dispatch> serve ...``
+      (a POSIX shebang binstub as shown by ``ps``).
+
+    The subcommand must be the first argument after the program. Interpreter
+    options are walked exactly: ``-X``/``-W``/``--check-hash-based-pycs``
+    consume their value, ``-c`` (inline code) and any other module reject, and
+    the first non-option token ends interpreter options. The
+    ``-X agent_dispatch_install_dir=<root>`` marker is captured only from
+    interpreter options, so program arguments can never spoof a home.
+    """
+    if not cmdline:
+        return None
+    toks = _split_cmdline(cmdline)
+    if not toks:
+        return None
+    program = toks[0]
+    if _basename(program) in _COORD_NAMES:
+        return _CoordinatorLaunch(program, None) if toks[1:2] == ["serve"] else None
+    install_dir: str | None = None
+    i = 1
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "--check-hash-based-pycs":
+            i += 2
+            continue
+        if tok == "--":
+            i += 1
+            break
+        if not tok.startswith("-") or tok == "-":
+            break
+        if tok.startswith("--"):
+            i += 1
+            continue
+        # A short-option cluster such as ``-BIm`` or ``-Xkey=value``.
+        j = 1
+        while j < len(tok):
+            flag = tok[j]
+            if flag == "c":
+                return None
+            if flag in ("m", "X", "W"):
+                attached = tok[j + 1:]
+                if attached:
+                    value: str | None = attached
+                    i += 1
+                else:
+                    value = toks[i + 1] if i + 1 < len(toks) else None
+                    i += 2
+                if value is None:
+                    return None
+                if flag == "m":
+                    if value != "agent_dispatch" or toks[i:i + 1] != ["serve"]:
+                        return None
+                    return _CoordinatorLaunch(program, install_dir)
+                if flag == "X":
+                    install_dir = _install_marker(value) or install_dir
+                break
+            j += 1
+        else:
+            i += 1
+    script = toks[i:i + 2]
+    if len(script) == 2 and _basename(script[0]) in _COORD_NAMES and script[1] == "serve":
+        return _CoordinatorLaunch(program, install_dir)
+    return None
+
+
 def is_coordinator_cmdline(cmdline: str) -> bool:
     """True when ``cmdline`` is an ``agent_dispatch serve`` coordinator.
 
     Matches the module form (``python -m agent_dispatch serve ...``) and the
     binstub form (``.../agent-dispatch serve ...``). Deliberately rejects the
     supervisor (``... agent_dispatch supervise serve``), the scheduler
-    (``... agent_dispatch schedule serve``), and the ``_cutover`` helper: the
-    token immediately after the ``agent_dispatch`` / ``agent-dispatch`` program
-    token must be exactly ``serve``.
+    (``... agent_dispatch schedule serve``), the ``_cutover`` helper, another
+    module or inline ``-c`` code that merely mentions ``agent_dispatch serve``:
+    see :func:`_parse_coordinator` for the exact accepted shapes.
     """
-    if not cmdline:
-        return False
+    return _parse_coordinator(cmdline) is not None
+
+
+def coordinator_install_dir(cmdline: str) -> str | None:
+    """The ``-X agent_dispatch_install_dir=<root>`` home of a coordinator, if marked."""
+    launch = _parse_coordinator(cmdline)
+    return launch.install_dir if launch is not None else None
+
+
+def _within(path: str, root: Path) -> bool:
     try:
-        toks = shlex.split(cmdline, posix=(os.name != "nt"))
-    except ValueError:
-        toks = cmdline.split()
-    for i in range(len(toks) - 1):
-        if _basename(toks[i]) in _COORD_NAMES:
-            return toks[i + 1] == "serve"
-    return False
+        candidate = normalized_path(Path(path))
+        base = normalized_path(root)
+        return os.path.commonpath([candidate, base]) == base
+    except (OSError, ValueError):
+        return False
+
+
+def is_foreign_home_coordinator(cmdline: str, home: Path) -> bool:
+    """True unless ``cmdline`` is a coordinator attributable to ``home``.
+
+    A marked launch belongs to exactly its declared absolute root. An unmarked
+    launch belongs to ``home`` only when its absolute program lives inside it;
+    an absolute program elsewhere (another install home, including the legacy
+    machine-global one) is foreign. A bare program name carries no home
+    evidence and keeps the historical host-wide treatment.
+    """
+    launch = _parse_coordinator(cmdline)
+    if launch is None:
+        return True
+    if launch.install_dir is not None:
+        return not (
+            os.path.isabs(launch.install_dir)
+            and normalized_path(Path(launch.install_dir)) == normalized_path(home)
+        )
+    return os.path.isabs(launch.program) and not _within(launch.program, home)
 
 
 def parse_ps_output(text: str) -> list[CoordProc]:
@@ -375,17 +505,25 @@ def terminate_pid(
 
 def reap_superseded_coordinators(
     *,
-    keep_pids,
-    list_procs=iter_coordinator_processes,
-    terminate=terminate_pid,
+    keep_pids: Iterable[int | None],
+    list_procs: Callable[[], list[CoordProc]] = iter_coordinator_processes,
+    terminate: Callable[[int], bool] = terminate_pid,
+    home: Path | None = None,
 ) -> ReapResult:
-    """Terminate every live coordinator except those in ``keep_pids``.
+    """Terminate every live coordinator of this install home except ``keep_pids``.
 
     ``keep_pids`` must include the authoritative active coordinator (the routing
     table's ``active`` pid) and this process. If it is empty the pass is a no-op
     (the reaper never terminates the sole coordinator when it cannot anchor on an
     active). Best-effort and fail-soft: returns a :class:`ReapResult`, never
     raises.
+
+    Enumeration is host-wide, but selection is scoped to ``home`` (default: this
+    process's install root): a coordinator not attributable to that home (see
+    :func:`is_foreign_home_coordinator`) is never selected, so
+    a cutover in one Manager-owned home cannot retire another home's active
+    coordinator. The default ``terminate`` rechecks identity against the same
+    home-scoped census immediately before signalling.
 
     Candidates are terminated **concurrently** (a small thread pool), not one
     at a time: ``terminate`` (``terminate_pid`` by default) can itself take up
@@ -403,14 +541,33 @@ def reap_superseded_coordinators(
         result.errors.append("no active pid to anchor on; reap skipped")
         log.debug("reap skipped: empty keep set")
         return result
+    root = runtime_install_dir() if home is None else home
     try:
-        procs = list_procs()
+        procs = [
+            p for p in list_procs() if not is_foreign_home_coordinator(p.cmdline, root)
+        ]
     except Exception as exc:  # best-effort: enumeration failure is non-fatal
         result.errors.append(f"enumeration failed: {exc}")
         return result
     pids = select_superseded_pids(procs, keep)
     if not pids:
         return result
+    if terminate is terminate_pid:
+        def home_census() -> list[CoordProc]:
+            return [
+                p for p in _iter_coordinator_processes_strict()
+                if not is_foreign_home_coordinator(p.cmdline, root)
+            ]
+
+        def terminate_in_home(pid: int) -> bool:
+            return terminate_pid(
+                pid,
+                confirmed_gone_or_reused=lambda candidate: _confirmed_gone_or_reused(
+                    candidate, list_procs=home_census,
+                ),
+            )
+
+        terminate = terminate_in_home
     from concurrent.futures import ThreadPoolExecutor
 
     workers = min(len(pids), _REAP_MAX_WORKERS)
@@ -428,11 +585,11 @@ def reap_superseded_coordinators(
 
 
 def reap_abandoned_passive_backstop(
-    config_dir,
+    config_dir: str | os.PathLike[str],
     *,
-    record: dict | None,
+    record: dict[str, Any] | None,
     grace_seconds: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Retire a passive daemon stranded by an abandoned cutover (#5195).
 
     Thin composition of :func:`zdd.breadcrumb.reap_abandoned_passive` with
@@ -460,15 +617,17 @@ def reap_abandoned_passive_backstop(
             from .cutover_process import is_windows, verified_pair
 
             if is_windows():
-                pair = verified_pair(int(active_pid), active.get("process_start_time"))
+                # A truthy ``active_pid`` was read from ``active``, so it is a dict.
+                active_entry = cast("dict[str, Any]", active)
+                pair = verified_pair(int(active_pid), active_entry.get("process_start_time"))
                 # zdd's breadcrumb records the original spawn PID before health;
                 # the promoted route instead names the verified serving child.
                 if recorded_pid in pair:
                     active_pid = recorded_pid
-        kwargs: dict = {}
+        kwargs: dict[str, Any] = {}
         if grace_seconds is not None:
             kwargs["grace_seconds"] = grace_seconds
-        def terminate_candidate(pid):
+        def terminate_candidate(pid: int) -> bool:
             from zdd.diagnostics import terminate_pid_if_identity
 
             result = terminate_pid_if_identity(

@@ -6,6 +6,7 @@ import sqlite3
 
 from agent_bridge.inbox_custody import schema_triggers
 from agent_bridge.inbox_consumer_schema import definitions
+from agent_bridge.live_message_schema import INTERRUPT_INDEX
 
 
 def restore_prior_inbox_guards(conn: sqlite3.Connection, *, version: int) -> None:
@@ -23,6 +24,7 @@ def restore_prior_inbox_guards(conn: sqlite3.Connection, *, version: int) -> Non
 
 def restore_v49_inbox(conn: sqlite3.Connection) -> None:
     """Reconstruct the last schema without durable producer metadata or guards."""
+    conn.execute(f"DROP INDEX IF EXISTS {INTERRUPT_INDEX}")
     for name in schema_triggers().keys() - schema_triggers(durable_messages=False).keys():
         conn.execute(f"DROP TRIGGER {name}")
     conn.execute("DROP TRIGGER live_messages_runtime_admission")
