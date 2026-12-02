@@ -380,13 +380,13 @@ def _install_command(
         str(root),
         *(["-DryRun"] if dry_run else []),
     ]
-    if payload.name == "agent-codespaces":
+    if payload.name in ("agent-codespaces", "agent-bridge"):
         wrapper = tmp_path / "native-install-caller.ps1"
         wrapper.write_text(
             "function Get-ScheduledTask { param($ErrorAction) }\n"
             f"& {_quote(payload / 'scripts' / 'install.ps1', shell)} "
             f"-Action uninstall -InstallDir {_quote(root, shell)} "
-            + ("-DryRun\n" if dry_run else "\n")
+            + ("-DryRun @args\n" if dry_run else "@args\n")
             + "exit $LASTEXITCODE\n",
             encoding="utf-8",
         )

@@ -49,6 +49,7 @@ def test_dry_run_purge_preserves_everything(
         assert "Kernel-bound native STOP requires Linux /proc and pidfds" in proc.stdout + proc.stderr
     else:
         assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "would purge" in proc.stdout.lower()
     assert "dry run" in proc.stdout.lower()
     assert internal.is_dir()
     assert {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
