@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-12-02 - Changed app-portfolio, Vault transaction and represented-delivery acceptance; no tracker mutations](journal/2026/12.02-changed-portfolio-and-delivery-boundaries.md)
+
 - [2026-12-02 - Unsupported third-party tracking retirement withdrawn, original request reopened and complete 583-open observation](journal/2026/12.02-third-party-disposition-correction.md)
 
 - [2026-11-30 - One audited TTY tracking retirement, two useful native/bootstrap requests and complete 574-open observation](journal/2026/11.30-three-arrivals-and-one-tty-receiving.md#actual-independent-not_planned-disposition)

@@ -1245,5 +1245,19 @@
   "new_final_units_or_issue_effects": 0,
   "resource_or_claim_changes": false,
   "ongoing_inflow_graph_and_final_observation_gates_remain": true,
-  "parent_effort_complete": false
+  "parent_effort_complete": false,
+  "later_three_changed_acceptance_boundaries": {
+    "narrative": "../journal/2026/12.02-changed-portfolio-and-delivery-boundaries.md",
+    "typed_frame": "current-coverage.json",
+    "issue_gap_overrides": {
+      "12905": "The latest whole-qualified discussion records broader app-portfolio conversion with isolated local-test-first sequencing. Preserve the remaining per-app failures, configuration-gated and queued cases, review/CI, distinct readiness/shutdown/state-recovery outcomes and existing custody. Owner-reported native/source milestones are not independently repeated or an execution grant to this campaign.",
+      "8729": "The new P0 clarification is review-only preparation for durable P1 transaction intake, unavailable-reply/store recovery and a separately owned relay handoff. Retain Vault/provider authority, stateless Manager, the R2-R4 reservation and independent production/native/federation/migration acceptance.",
+      "6394": "The new BT2 claim distinguishes represented idle/at-rest from actual background-tool waiting and queued input, SDK-accepted steer without consumption, and interrupt admission without SDK acceptance. Preserve the eight BT/eight BTV rows, actual BT4 owner decision, existing parallel owners and no-replay/no-restart/custody limits; no cause or completed repair is established."
+    },
+    "whole_current_originals_and_complete_discussions_read": true,
+    "new_complete_census_or_issue_effects": false,
+    "linked_held_source_copy_native_or_resource_admission": false,
+    "original_criterion_and_historical_observation_basis_unchanged": true,
+    "parent_effort_complete": false
+  }
 }
