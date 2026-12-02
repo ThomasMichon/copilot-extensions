@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh the cold-stamp source plan for the shared Dispatch recipe controls.",
+  "changes": [
+    {
+      "plugin": "budget-guidance",
+      "type": "patch"
+    }
+  ]
+}

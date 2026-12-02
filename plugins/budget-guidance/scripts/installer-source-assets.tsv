@@ -392,6 +392,8 @@ copy	libs/update-driver/tests/fixture_native_lifetime.py	libs/update-driver/test
 copy	libs/update-driver/tests/fixture_native_participant.ps1	libs/update-driver/tests/fixture_native_participant.ps1
 copy	libs/update-driver/tests/fixture_runner.py	libs/update-driver/tests/fixture_runner.py
 copy	libs/update-driver/tests/fixtures/bridge-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/bridge-scheduled-tasks.psm1
+copy	libs/update-driver/tests/fixtures/dispatch-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/dispatch-scheduled-tasks.psm1
+copy	libs/update-driver/tests/fixtures/dispatch-systemctl.sh	libs/update-driver/tests/fixtures/dispatch-systemctl.sh
 copy	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1
 copy	libs/update-driver/tests/test_authority.py	libs/update-driver/tests/test_authority.py
 copy	libs/update-driver/tests/test_core.py	libs/update-driver/tests/test_core.py
@@ -406,6 +408,7 @@ copy	libs/update-driver/tests/test_first_use_budget.py	libs/update-driver/tests/
 copy	libs/update-driver/tests/test_first_use_codespaces.py	libs/update-driver/tests/test_first_use_codespaces.py
 copy	libs/update-driver/tests/test_first_use_codespaces_bootstrap.py	libs/update-driver/tests/test_first_use_codespaces_bootstrap.py
 copy	libs/update-driver/tests/test_first_use_codespaces_checkout.py	libs/update-driver/tests/test_first_use_codespaces_checkout.py
+copy	libs/update-driver/tests/test_first_use_dispatch.py	libs/update-driver/tests/test_first_use_dispatch.py
 copy	libs/update-driver/tests/test_first_use_foreground.py	libs/update-driver/tests/test_first_use_foreground.py
 copy	libs/update-driver/tests/test_first_use_genesis.py	libs/update-driver/tests/test_first_use_genesis.py
 copy	libs/update-driver/tests/test_first_use_logger.py	libs/update-driver/tests/test_first_use_logger.py

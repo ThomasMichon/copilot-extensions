@@ -1229,10 +1229,22 @@ jobs:
         with:
           version: "0.12.6"
       - name: Qualify one bounded Dispatch recipe packet
+        if: runner.os != 'Windows' || matrix.packet.name != 'cold-original'
         run: >-
           python tools/run-plugin-tests.py update-driver
           --test-file tests/${{ matrix.packet.file }}
           -k "${{ matrix.packet.select }}" --test-timeout 900 --timeout 1080
+      - name: Prepare the Windows original-caller lifetime packet
+        if: runner.os == 'Windows' && matrix.packet.name == 'cold-original'
+        shell: pwsh
+        run: |
+          "AGENT_SCRATCH_ROOT=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          $env:AGENT_SCRATCH_ROOT = $env:RUNNER_TEMP
+          python tools/run-plugin-tests.py update-driver --test-file tests/test_first_use_dispatch.py -k original_provision --collect-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Qualify Windows original-caller lifetime under its native owner
+        if: runner.os == 'Windows' && matrix.packet.name == 'cold-original'
+        run: python tools/qualify_foundation_lifetime.py dispatch-original
   dispatch-recipes-windows:
     if: github.event_name == 'workflow_dispatch' && inputs.portfolio == 'dispatch-recipes'
     name: Dispatch recipes (Windows, ${{ matrix.packet.name }})
@@ -1240,6 +1252,7 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
         packet: *dispatch-recipe-packets
     env:

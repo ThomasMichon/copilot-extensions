@@ -401,9 +401,16 @@ def native_recipe_runner(area: Path) -> Iterator[SimpleNamespace]:
     def start(
         command: list[str], *, env: dict[str, str], cwd: Path, root: Path,
         diagnostic: Callable[[], str], contain_caller: bool = False,
+        allow_caller_breakaway: bool = False,
         stdin: Any = subprocess.DEVNULL, stdout: Any = None,
         acknowledgement_prefix: str = "[installation-driver] launch acknowledgement: ",
     ) -> tuple[subprocess.Popen[Any], Path]:
+        if allow_caller_breakaway and (
+            os.name != "nt" or not contain_caller
+            or env.get("COPILOT_EXTENSIONS_TEST_CONTAINED") == "1"
+            or not env.get("COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT")
+        ):
+            raise RuntimeError("caller breakaway requires the native lifetime owner's daemon lease")
         path = area / f"native-recipe-{len(calls)}.log"
         output = path.open("wb")
         arguments: dict[str, Any] = dict(
@@ -415,7 +422,7 @@ def native_recipe_runner(area: Path) -> Iterator[SimpleNamespace]:
         if contain_caller and os.name == "nt":
             from agent_procutil import spawn_sync_in_kill_on_close_job
             process, job = spawn_sync_in_kill_on_close_job(
-                command, require_job=True, allow_breakaway=False, **arguments,
+                command, require_job=True, allow_breakaway=allow_caller_breakaway, **arguments,
             )
             caller_jobs[process] = job
         else:
