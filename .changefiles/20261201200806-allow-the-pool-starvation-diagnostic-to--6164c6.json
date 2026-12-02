@@ -1,0 +1,9 @@
+{
+  "comment": "Allow the pool starvation diagnostic to report only pools matching an exact queued task.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

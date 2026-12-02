@@ -385,13 +385,17 @@ class QueuePoolCatalogMixin(QueuePoolCohortMixin):
             conn.execute("BEGIN")
             return self._pool_catalog_from_conn(conn, now=ts)
 
-    def pool_starvation(self, *, now: float | None = None) -> list[dict[str, Any]]:
-        """Inspection only: full pools held entirely by tasks that stopped progressing."""
+    def pool_starvation(
+        self, *, now: float | None = None, task_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Report starved pools, optionally scoped to one exact waiting task."""
         from .queue_pool_starvation import starved_pools
         ts = self._now(now)
         with self._connect() as conn:
             conn.execute("BEGIN")
-            return starved_pools(conn, self._pool_catalog_from_conn(conn, now=ts).definitions, now=ts)
+            return starved_pools(
+                conn, self._pool_catalog_from_conn(conn, now=ts).definitions, now=ts, task_id=task_id,
+            )
 
     def task_pool_assignment(self, task_id: str) -> PoolAssignment | None:
         """Inspect retained placement; this does not reserve or accept work."""

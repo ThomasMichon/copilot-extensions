@@ -69,6 +69,14 @@ on a remote target (an SSH read each; see `bridge` below).
   coordinator read (`GET /pool-starvation`), made only when a lane's `/health`
   advertises `pool_starvation: 1` and it can still finish inside the deadline;
   a skipped or failed read counts toward `uncertain`.
+  For attribution to one queued task, a coordinator that advertises
+  `pool_starvation_exact_task: 1` also accepts `GET /pool-starvation?task_id=<id>`.
+  It echoes the exact `task_id` beside `pools`; only matching pools for that
+  task's routing and retained assignment qualify. Each reported row counts only
+  that task and reports its queue age. Clients must treat a missing capability,
+  mismatched echo or failed read as unavailable, not use the unfiltered read
+  for task attribution. An empty list means no matching starved pool was
+  observed, not that the task is ready or all capacity is healthy.
 - **`bridge`** (built in, when agent-bridge is installed; otherwise `disabled`):
   sessions parked on the operator. Candidates are the bridge-managed sessions
   (`agent-bridge --json sessions`, not stopped or ended) and the live registered

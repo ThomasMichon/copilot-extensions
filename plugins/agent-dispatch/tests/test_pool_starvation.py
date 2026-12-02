@@ -58,6 +58,30 @@ def test_the_coordinator_advertises_and_serves_pool_starvation(q: TaskQueue) -> 
     assert [h["task_id"] for h in starved["holders"]] == [holder]
 
 
+def test_scoped_read_only_counts_the_exact_waiting_task(q: TaskQueue) -> None:
+    holder = held(q, suspend=True)
+    task(q)
+    waiting = task(q)
+    elsewhere = task(q, target_machine="host-b")
+    client = TestClient(create_app(q, token=None, enable_mcp=False, verification_interval=0))
+
+    assert client.get("/health").json()["pool_starvation_exact_task"] == 1
+    unfiltered = client.get("/pool-starvation").json()
+    assert set(unfiltered) == {"pools"}
+    assert unfiltered["pools"][0]["queued"] == 2
+    scoped = client.get("/pool-starvation", params={"task_id": waiting.id}).json()
+    assert scoped == {
+        "task_id": waiting.id,
+        "pools": [{**unfiltered["pools"][0], "queued": 1}],
+    }
+
+    for ineligible in (elsewhere.id, holder, waiting.id[:-1]):
+        assert client.get("/pool-starvation", params={"task_id": ineligible}).json() == {
+            "task_id": ineligible, "pools": [],
+        }
+    assert client.get("/pool-starvation?task_id=").status_code == 422
+
+
 def test_work_not_yet_due_is_not_waiting(q: TaskQueue) -> None:
     held(q, suspend=True)
     task(q, not_before=5000)
@@ -79,3 +103,7 @@ def test_work_retained_by_another_pool_does_not_wait_on_this_one(q: TaskQueue) -
             (retry.id, elsewhere),
         )
     assert q.pool_starvation(now=1000) == []
+    unrelated = task(q)
+    assert len(q.pool_starvation(now=1000)) == 1
+    assert q.pool_starvation(now=1000, task_id=retry.id) == []
+    assert len(q.pool_starvation(now=1000, task_id=unrelated.id)) == 1
