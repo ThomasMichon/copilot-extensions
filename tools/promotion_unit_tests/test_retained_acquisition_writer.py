@@ -51,6 +51,7 @@ def test_creation_cli_forwards_validated_writer_without_changing_creation(bounda
     module(
         "session_start_cli", _read_agent_inventory=lambda _client: {},
         _prepare_sender_preference=lambda *_args, **_kwargs: SimpleNamespace(project="example"),
+        _launch_wait_hint=nullcontext,
     )
     module(
         "session_targeting_cli", _companion_seed_prompt=lambda prompt: prompt,
