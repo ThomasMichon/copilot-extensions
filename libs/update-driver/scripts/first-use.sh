@@ -143,7 +143,8 @@ if [[ "$plugin" == agent-bridge || "$plugin" == agent-dispatch ]]; then
     done
     own_helpers=(repair-scheduled-task.ps1)
     if [[ "$plugin" == agent-dispatch ]]; then
-        own_helpers=(bootstrap-uv.ps1 bootstrap-uv.sh installer-instance-python-version.txt
+        own_helpers=(installer_provider_roots.py versioned_runtime_identity.py
+            bootstrap-uv.ps1 bootstrap-uv.sh installer-instance-python-version.txt
             installer_driver.py installer-instance-reconcile.ps1 installer-instance-reconcile.sh
             installer_instance_reconcile.py installer_engine_health.py installer_retained_content.py
             installer_source_build.py installer_source_wheel_cache.py

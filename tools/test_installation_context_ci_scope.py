@@ -17,7 +17,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import NoReturn, TypedDict
+from typing import Any, NoReturn, TypedDict
 
 import pytest
 import yaml
@@ -47,6 +47,46 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+
+
+def test_standard_manual_packet_preserves_nonexiting_faulthandler_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "dispatch_diagnostic_runner", HERE / "run-plugin-tests.py",
+    )
+    assert spec is not None and spec.loader is not None
+    runner = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, runner)
+    spec.loader.exec_module(runner)
+    plugin = tmp_path / "update-driver"
+    tests = plugin / "tests"
+    tests.mkdir(parents=True)
+    target = tests / "test_diagnostic.py"
+    target.write_text("def test_controlled(): pass\n", encoding="utf-8")
+    options = "-o faulthandler_timeout=60 -o faulthandler_exit_on_timeout=false"
+    monkeypatch.setenv("PYTEST_ADDOPTS", options)
+    monkeypatch.setattr(runner, "_plugin_dir", lambda _name: plugin)
+    monkeypatch.setattr(runner, "_ensure_venv", lambda *a, **k: Path(sys.executable))
+    calls: list[list[str]] = []
+
+    def execute(command: list[str], **kwargs: Any) -> int:
+        calls.append(command)
+        assert kwargs["env"]["PYTEST_ADDOPTS"] == options
+        assert kwargs["env"]["COPILOT_EXTENSIONS_TEST_CONTAINED"] == "1"
+        assert "--timeout=900" in command
+        assert "-s" not in command and not any(arg.startswith("--capture") for arg in command)
+        assert kwargs["limits"].wall_seconds <= 900
+        return 0
+
+    monkeypatch.setattr(runner, "run_contained", execute)
+    assert runner.run_plugin(
+        "update-driver", "unused", reinstall=False, kexpr="controlled",
+        test_files=(str(Path("tests") / target.name),), test_profile="standard",
+        limits=Limits(wall_seconds=1080), plugin_timeout=900,
+        test_timeout=900, max_files_per_subsuite=25,
+    ) == 0
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("outcome", ["passed", "failed", "skipped", "missing", "source-mismatch"])
@@ -2731,7 +2771,7 @@ def test_dispatch_recipes_collect_existing_and_new_controls_exactly_once(
         node for node in inventory
         if node.endswith("::test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive")
     }
-    assert len(prerequisites) == 12 and len(archive) == 1
+    assert len(prerequisites) == 16 and len(archive) == 1
     additions = {
         "python-refusals": {node for node in prerequisites if node.endswith("-python-api]")},
         "native-source-refusals": {node for node in prerequisites if node.endswith("-native-front]")},

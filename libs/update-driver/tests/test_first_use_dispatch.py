@@ -649,6 +649,7 @@ def test_dispatch_fixed_action_keeps_native_options_context_custody_and_result(
     "missing-gate-ps1", "missing-gate-sh", "missing-resolver-ps1", "missing-resolver-sh",
     "missing-retained", "missing-scheduling", "missing-driver", "missing-action-controls",
     "missing-bootstrap-ps1", "missing-bootstrap-sh", "missing-python-version",
+    "missing-provider-roots", "missing-runtime-identity",
     "installation-policy",
 ])
 def test_dispatch_refusal_precedes_acquisition_queue_and_publication(
@@ -711,6 +712,8 @@ def test_dispatch_refusal_precedes_acquisition_queue_and_publication(
             "missing-bootstrap-ps1": "bootstrap-uv.ps1",
             "missing-bootstrap-sh": "bootstrap-uv.sh",
             "missing-python-version": "installer-instance-python-version.txt",
+            "missing-provider-roots": "installer_provider_roots.py",
+            "missing-runtime-identity": "versioned_runtime_identity.py",
         }[reason]
         (payload / "scripts" / name).unlink()
     elif reason in {"dispatcher", "module", "provision-mode", "lifecycle", "catalog"}:
@@ -866,6 +869,7 @@ def materialized_dispatch(
     "scripts/action_controls.py",
     "scripts/bootstrap-uv.ps1", "scripts/bootstrap-uv.sh",
     "scripts/installer-instance-python-version.txt",
+    "scripts/installer_provider_roots.py", "scripts/versioned_runtime_identity.py",
 ])
 def test_dispatch_actual_installer_missing_prerequisite_refuses_before_acquisition(
     owning_dispatch: OwningPayload, area: Path, native: bool, missing: str,
