@@ -7,6 +7,16 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [two-arrival source correspondence](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
+qualifies both complete originals, retains #15261's unmerged startup-policy
+work and identifies #15268's finite source-completion candidate through actual
+#15269 delivery and current-file/regression inspection. Its separate final
+completion-check procedure has not run; both issues remain OPEN. The complete
+paired 12:47:20 America/Los_Angeles observation is still **597 OPEN**:
+278 original and 319 inflow, with no identity change since 05:51:59.
+No issue effect, completion-check renewal, native execution or custody change
+accompanies this result; all fifteen primary gates remain open.
+
 The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
 and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
 support 151 existing closure explanations: 32 COMPLETED and 119 NOT_PLANNED.
