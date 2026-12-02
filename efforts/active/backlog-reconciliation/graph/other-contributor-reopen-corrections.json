@@ -83,8 +83,8 @@
     [5650, "original", 6690739591, 7347194370, "issue", 5716, "Production-equivalent Windows venv host launch, frontend pipe EOF and real-host PID/lifecycle qualification"],
     [6752, "original", 6690934894, 7347307074, "issue", 6394, "Truthful unresolved non-live handle refusal OR legitimate explicit/registered-agent start without inventing a reported spawn"]
   ],
-  "restored_provider_state": "OPEN",
-  "restored_provider_state_reason": "REOPENED",
+  "restored_graphql_issue_state": "OPEN",
+  "restored_graphql_issue_state_reason": "REOPENED",
   "restored_originals_wholly_read": 12,
   "restored_existing_comments_wholly_read": 24,
   "complete_actor_editor_history_and_roster_qualification_before_text": true,
