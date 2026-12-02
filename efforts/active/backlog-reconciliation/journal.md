@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-12-02 - Canonical citation audit, twelve supported campaign explanations and proposed correction of another contributor's retirement](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+
 - [2026-12-02 - Two qualified arrivals, bounded Bridge source-completion candidate and unchanged complete 597-open observation](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
 
 - [2026-12-02 - 151 historical explanations supported, 56 finite-index leads unresolved and unread-source intake deviation retained](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)

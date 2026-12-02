@@ -66,7 +66,7 @@ def test_unbounded_policy_still_reports_and_obeys_inherited_deadline(
     unlocked: Unlocked, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vault, kpdb, clock = unlocked
-    monkeypatch.setattr(service, "PASSWORD_TTL", 0)
+    monkeypatch.setattr(vault, "password_ttl", 0)
     assert vault.handle_request({"action": "ping"})["password_lifetime"]["state"] == "unbounded"
     vault._password_handoff_deadlines[kpdb] = clock[0] + 30
     status = vault.handle_request({"action": "ping"})["password_lifetime"]

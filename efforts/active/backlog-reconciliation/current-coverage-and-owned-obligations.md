@@ -7,15 +7,24 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [two-arrival source correspondence](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
-qualifies both complete originals, retains #15261's unmerged startup-policy
-work and identifies #15268's finite source-completion candidate through actual
-#15269 delivery and current-file/regression inspection. Its separate final
-completion-check procedure has not run; both issues remain OPEN. The complete
-paired 12:47:20 America/Los_Angeles observation is still **597 OPEN**:
-278 original and 319 inflow, with no identity change since 05:51:59.
-No issue effect, completion-check renewal, native execution or custody change
-accompanies this result; all fifteen primary gates remain open.
+The [canonical citation audit and author-correction proposal](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+and [exact finite frame](graph/canonical-citation-audit-20261202.json) distinguish
+twelve supported campaign explanations, three owner-terminal observations and
+one unsupported other-contributor retirement. #9323 is proposed for reopening,
+not yet changed. Four positive-reference differences and twelve canonical
+citation cases were read whole; the remaining forty-four citation leads are
+separate from the older fifty-six marker-index gaps. Neither set is a new
+whole-open census or universal unmarked-closure proof.
+
+The [two-arrival source correspondence and later assessment](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
+retain #15261's unmerged startup-policy work and #15268's actual source
+correspondence. One permitted final metadata unit was spent without an issue
+effect; its unresolved assessment is not a new native/deployment requirement,
+proof of a new runtime failure or permission to replay the unit. Both issues
+remain OPEN. The complete paired 12:47:20 America/Los_Angeles observation is
+still **597 OPEN**, 278 original and 319 inflow, with no identity change since
+05:51:59. All fifteen primary gates, actual owners and source/copy/resource
+controls remain open or retained.
 
 The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
 and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
