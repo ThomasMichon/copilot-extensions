@@ -65,7 +65,10 @@ record before deciding anything is obsolete. A base interpreter path or two
 
 Optional/unconfigured services stay inactive. A complete inventory reports
 them as not applicable; it does not provision Vault, Index hosting, Manager
-maintenance or another capability merely to make every row green.
+maintenance or another capability merely to make every row green. Release
+preparation selects host-role dependencies only on explicit opt-in
+(`--index-host` for `agent-index`, `--chat-host` for `chat-service`);
+neither flag writes configuration, supplies credentials or starts a host.
 
 ### Adopted Manager package identity
 
