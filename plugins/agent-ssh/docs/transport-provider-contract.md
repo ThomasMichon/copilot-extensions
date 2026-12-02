@@ -221,6 +221,8 @@ candidates):
 A disabled candidate is never executed; when nothing else matches, the
 not-found error names the skipped disabled plugins.
 
+Directory lookup also supports a materialized bare project anchor: project files remain beside its `.git` directory, with `core.bare=true`. Git identifies that anchor; the same folder-trust, activation and source-path checks still apply. Lookup does not select another worktree or change Git configuration.
+
 `--module <path to module.yaml>` overrides discovery and is the explicit
 authorization path (the `module` name must still match the declaration).
 
