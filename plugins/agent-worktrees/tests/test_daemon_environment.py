@@ -165,16 +165,16 @@ def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
     keys = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")
     selected = {key: str(tmp_path / "selected-profile" / key) for key in keys}
     other = {key: str(tmp_path / "os-profile" / key) for key in keys}
-    inherited = {**selected, "PATH": "fixture"}
+    inherited = {**selected, "PATH": str(tmp_path / "empty-bin")}
 
     def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
         return {**other, **overrides}
 
-    def launch(*, profile: bool) -> dict[str, str]:
+    def launch(*, keep: bool) -> dict[str, str]:
         return build(inherited, refresh=True, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
-                     auth_excluded=(), scoped=(), paths=(), profile=profile)
+                     auth_excluded=(), scoped=(), paths=(), keep_profile_env=keep)
 
-    kept, refreshed = launch(profile=True), launch(profile=False)
+    kept, refreshed = launch(keep=True), launch(keep=False)
     assert {key: kept[key] for key in keys} == selected
     assert {key: refreshed[key] for key in keys} == other
 

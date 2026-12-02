@@ -612,7 +612,7 @@ def _daemon_environment() -> dict[str, str]:
     app_slot = app_footprint.current() is not None
     return daemon_launch_context.build(
         env, refresh=os.name == "nt" and not contained_test_mode(),
-        fresh=fresh_user_environment, git=resolve_git, profile=app_slot,
+        fresh=fresh_user_environment, git=resolve_git, keep_profile_env=app_slot,
         auth_excluded=status_updater_cli._BACKGROUND_AUTH_ENV_KEYS,
         scoped=_DAEMON_SESSION_SCOPED_ENV_KEYS, paths=_DAEMON_PATH_ENV_KEYS,
     )

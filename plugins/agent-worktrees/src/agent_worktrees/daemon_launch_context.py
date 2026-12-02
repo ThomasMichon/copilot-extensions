@@ -9,6 +9,8 @@ import shutil
 from typing import Protocol
 
 
+# The Windows fresh-environment refresh would otherwise replace these with the OS
+# account's values, re-pointing an app-slot resident at another profile's selection.
 _PROFILE_KEYS = frozenset({
     "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
 })
@@ -72,7 +74,7 @@ def windowless(python: str, select: Callable[[str], str]) -> str:
 def build(
     inherited: Mapping[str, str], *, refresh: bool, fresh: FreshReader, git: GitReader,
     auth_excluded: Collection[str], scoped: Sequence[str], paths: Sequence[str],
-    profile: bool = False,
+    keep_profile_env: bool = False,
 ) -> dict[str, str]:
     """Apply the caller's current case-insensitive selectors and exclusions.
 
@@ -95,7 +97,7 @@ def build(
                 "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "TMUX", "PSMUX", "WORKTREE_MANAGER_ROOT",
                 "GH_CONFIG_DIR", "GH_HOST",
             }
-            or (profile and key.upper() in _PROFILE_KEYS)
+            or (keep_profile_env and key.upper() in _PROFILE_KEYS)
         }
         _, mux = monitor_mux(env)
         if mux:
