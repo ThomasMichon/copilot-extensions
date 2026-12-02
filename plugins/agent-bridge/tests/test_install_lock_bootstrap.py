@@ -1,0 +1,93 @@
+"""The no-flock installer path uses only its prepared bootstrap interpreter."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+
+import pytest
+
+from test_install_completed_slot_admission import (
+    _bash,
+    _posix,
+    _run_sh,
+    _sh_quote,
+    _sh_real_lock_harness,
+)
+
+pytestmark = pytest.mark.skipif(
+    _bash() is None or os.name == "nt", reason="requires POSIX descriptor locking"
+)
+
+_NO_AMBIENT = """
+export COPILOT_EXT_NO_FLOCK=1 COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC=1
+unset COPILOT_EXT_NO_PYFLOCK
+__install_lock_fd=""
+__install_lock_link=""
+python3() { echo AMBIENT >> "$EVENTS"; return 99; }
+python() { echo AMBIENT >> "$EVENTS"; return 99; }
+"""
+
+
+def _assert_no_ambient(tmp_path: Path) -> None:
+    assert "AMBIENT" not in (tmp_path / "events.txt").read_text(encoding="utf-8")
+
+
+def test_no_flock_uses_prepared_interpreter_not_ambient_python(tmp_path: Path) -> None:
+    action = (
+        _NO_AMBIENT
+        + f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(sys.executable))}\n"
+        + "rc=0; _enter_install_lock || rc=$?\n"
+        + 'echo "RC=$rc FD=$__install_lock_fd"\n'
+        + '[[ ! -e "$INSTALL_DIR/.install.lock.pid" ]]\n'
+        + "_exit_install_lock\n"
+    )
+    result = _run_sh(_sh_real_lock_harness(tmp_path, action))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RC=0 FD=8" in result.stdout, result.stdout + result.stderr
+    _assert_no_ambient(tmp_path)
+
+
+@pytest.mark.parametrize("prepared", ["missing", "non-executable"])
+def test_no_flock_missing_preparation_never_uses_ambient_or_pid_fallback(
+    tmp_path: Path, prepared: str
+) -> None:
+    selection = (
+        "unset BRIDGE_BOOTSTRAP_PYTHON\n"
+        "_initialize_bridge_bootstrap() { echo INSPECT >> \"$EVENTS\"; return 17; }\n"
+        if prepared == "missing"
+        else f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(tmp_path / 'absent-python'))}\n"
+    )
+    action = (
+        _NO_AMBIENT
+        + selection
+        + 'ln() { echo PID_FALLBACK >> "$EVENTS"; return 99; }\n'
+        + "rc=0; _enter_install_lock || rc=$?\n"
+        + 'echo "RC=$rc"\n'
+    )
+    result = _run_sh(_sh_real_lock_harness(tmp_path, action))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RC=1" in result.stdout, result.stdout + result.stderr
+    _assert_no_ambient(tmp_path)
+    assert "PID_FALLBACK" not in (tmp_path / "events.txt").read_text(encoding="utf-8")
+    assert not (tmp_path / "install" / ".install.lock").exists()
+
+
+def test_no_flock_without_fcntl_retains_existing_pid_fallback(tmp_path: Path) -> None:
+    interpreter = tmp_path / "no-fcntl-python"
+    interpreter.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    interpreter.chmod(0o755)
+    action = (
+        _NO_AMBIENT
+        + f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(interpreter))}\n"
+        + "rc=0; _enter_install_lock || rc=$?\n"
+        + 'echo "RC=$rc"\n'
+        + '[[ -L "$INSTALL_DIR/.install.lock.pid" ]]\n'
+        + "_exit_install_lock\n"
+        + '[[ ! -e "$INSTALL_DIR/.install.lock.pid" ]]\n'
+    )
+    result = _run_sh(_sh_real_lock_harness(tmp_path, action))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RC=0" in result.stdout, result.stdout + result.stderr
+    _assert_no_ambient(tmp_path)

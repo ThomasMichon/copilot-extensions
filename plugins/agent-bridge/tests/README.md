@@ -102,5 +102,21 @@ independent.
 The native workflow gives these controls their own eight-minute packet on
 Ubuntu/macOS Bash and both Windows shells. It requires every case/report without
 skips. Optional POSIX PowerShell compatibility checks are local fixture checks,
-not Windows acceptance. Source-removal/no-flock ingress and the wider producer
-inventory remain separate; these controls do not claim installed adoption.
+not Windows acceptance. Source-removal and the wider producer inventory remain
+separate; these controls do not claim installed adoption.
+
+## POSIX no-flock interpreter selection
+
+`tests/test_install_lock_bootstrap.py` executes the actual no-flock lock owner
+with ambient Python traps. Its four controls cover prepared-interpreter selection,
+missing or non-executable preparation refusing before lock mutation, and the
+existing PID fallback when the selected interpreter has no `fcntl`. The existing
+`test_install_completed_slot_admission.py -k lock` controls retain descriptor,
+contention and fallback coverage.
+
+The existing Bridge bootstrap native packet runs all four selection controls
+without skips on Ubuntu and macOS, within its unchanged eight-minute limit.
+No new required-unit admission, lock protocol or installed-host qualification
+is introduced. Explicit install/update/provision already prepare the managed
+helper before entering the lock; missing preparation is not a reason to run
+ambient Python or silently select the weaker fallback.
