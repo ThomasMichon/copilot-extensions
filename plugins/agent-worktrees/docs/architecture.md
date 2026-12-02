@@ -3860,8 +3860,10 @@ without renewing its freshness. Optional advisory hook files retain their
 separate publisher ownership and never authorize a policy decision.
 An explicit point refresh incorporates its own reconciled record into the
 observation. Its same-thread, same-record notification is delivered directly to
-the bound resident and does not invalidate that observation; other records,
-other threads and later changes still invalidate it.
+the bound resident, but its exemption is provisional until the returned record
+is rechecked under its record lock after save subscribers finish. Failed
+reconciliation or a later subscriber write invalidates the observation. Other
+records, other threads and changes after verification still invalidate it.
 
 Unavailable native policy replies can carry a bounded refusal reason, including
 `state-lock-busy`, `deadline-expired`, `lifecycle-priority`, `lifecycle-runway`

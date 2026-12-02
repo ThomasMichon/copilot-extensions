@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,6 +31,15 @@ if TYPE_CHECKING:
 
 _Document = dict[str, Any]
 _Stream = Callable[[_Document, Callable[[], bool]], Iterator[_Document]]
+
+
+@dataclass
+class _RefreshScope:
+    path: str
+    thread_id: int
+    changed: bool = False
+    verified: bool = False
+
 
 CONTRACT_VERSION = 1
 READ_ACTION = "worktrees-read"
@@ -176,7 +186,9 @@ class WorktreesRuntime:
         self._changed_all = False
         self._publication_epoch = 0
         self._publication_writers = 0
-        self._refresh_path: ContextVar[str | None] = ContextVar("roster_refresh_path", default=None)
+        self._refresh_scope: ContextVar[_RefreshScope | None] = ContextVar(
+            "roster_refresh_scope", default=None,
+        )
         # Changed projects awaiting a successful publication -> sweeps taken.
         self._changed_pending: dict[str, int] = {}
         self._wake = wake
@@ -556,12 +568,24 @@ class WorktreesRuntime:
             self._publication_epoch += 1
 
     @contextmanager
-    def refreshing_record(self, path: str) -> Iterator[None]:
-        token = self._refresh_path.set(path)
+    def refreshing_record(self, path: str) -> Iterator[Callable[[], None]]:
+        scope = _RefreshScope(path, threading.get_ident())
+        token = self._refresh_scope.set(scope)
+
+        def incorporated() -> None:
+            with self._lock:
+                scope.verified = True
+
         try:
-            yield
+            yield incorporated
+        except BaseException:
+            scope.verified = False
+            raise
         finally:
-            self._refresh_path.reset(token)
+            self._refresh_scope.reset(token)
+            with self._lock:
+                if scope.changed and not scope.verified:
+                    self._publication_epoch += 1
 
     @contextmanager
     def publication_current(self, epoch: tuple[str, int]) -> Iterator[None]:
@@ -648,7 +672,13 @@ class WorktreesRuntime:
             if not self._admitting:
                 return
             key = None if path is None else str(path)
-            if key is None or key != self._refresh_path.get():
+            scope = self._refresh_scope.get()
+            if (
+                scope is not None and key == scope.path
+                and threading.get_ident() == scope.thread_id and not scope.verified
+            ):
+                scope.changed = True
+            else:
                 self._publication_epoch += 1
             # Only a new distinct path past capacity overflows; duplicates are no-ops.
             if key is None or (

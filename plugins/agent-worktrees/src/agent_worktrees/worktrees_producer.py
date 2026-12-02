@@ -6,6 +6,7 @@ import contextlib
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from . import config as cfg
@@ -149,8 +150,10 @@ def _publish_active_project(
     refreshed = set()
     if pending_refreshes:
         from .list_cli import _refresh_list_record
+        from .record_liveness_refresh import _read
         from .worktrees_refresh import record_identity
 
+        read_refreshed: Callable[[Path], tracking.WorktreeRecord] = _read
         positions = {record.worktree_id: index for index, record in enumerate(records)}
         selection_index = SelectionIndex(selection_row(record) for record in records)
         accepted_requests = []
@@ -178,10 +181,14 @@ def _publish_active_project(
                         managed_mux_cache.get(project, record.worktree_id)
                         if managed_mux_cache is not None else None
                     )
-                    with runtime.refreshing_record(record.worktree_path):
+                    with runtime.refreshing_record(record.worktree_path) as incorporated:
                         updated = _refresh_list_record(record, strict=True)
-                    if updated is None:
-                        raise ValueError("Selected record disappeared during point refresh")
+                        if updated is None:
+                            raise ValueError("Selected record disappeared during point refresh")
+                        with tracking._RecordLock(updated.yaml_path, require_sidecar=True):
+                            if read_refreshed(updated.yaml_path) != updated:
+                                raise ValueError("Tracking changed after point-refresh verification")
+                            incorporated()
                     record = updated
                     records[positions[record.worktree_id]] = record
                     if record.mux_live is False:

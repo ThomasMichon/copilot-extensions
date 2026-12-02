@@ -1,6 +1,7 @@
 """The resident enrolls existing facts once, without admitting growing ledgers."""
 
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, cast
 
 import json
@@ -26,6 +27,7 @@ from agent_worktrees.hook_facts_publication import HookFactsPublisher
 @pytest.mark.parametrize("change", [
     "mutation", "push", "reactivation", "closed", "native-write",
     "refresh-other-record", "refresh-other-thread", "refresh-finished",
+    "refresh-unverified", "refresh-after-verification",
 ])
 def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Any) -> None:
     from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
@@ -51,7 +53,7 @@ def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path: Path
             import threading
 
             path = str(tmp_path)
-            with owner.refreshing_record(path):
+            with owner.refreshing_record(path) as incorporated:
                 if change == "refresh-other-record":
                     owner.note_changed(str(tmp_path / "other"))
                 elif change == "refresh-other-thread":
@@ -59,6 +61,11 @@ def test_collection_epoch_cannot_publish_after_intervening_change(tmp_path: Path
                     worker.start()
                     worker.join(1)
                     assert not worker.is_alive()
+                elif change in {"refresh-unverified", "refresh-after-verification"}:
+                    owner.note_changed(path)
+                    if change == "refresh-after-verification":
+                        incorporated()
+                        owner.note_changed(path)
             if change == "refresh-finished":
                 owner.note_changed(path)
         return []
@@ -310,6 +317,7 @@ def test_slow_fact_collection_counts_against_the_published_roster_age(tmp_path: 
     ("partial-registry", False), ("numeric-id", False),
     ("malformed-during-observation", False),
     ("lifecycle-changed", False),
+    ("verification-read", False), ("subscriber-write", False),
     *[(f"parse-{kind}-{phase}", False)
       for kind in ("yaml", "type", "key", "overflow")
       for phase in ("selection", "observation")],
@@ -500,9 +508,41 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
     release, entered = threading.Event(), threading.Event()
     contender, contention_errors = None, []
     original_save = tracking.save_record
+    unsubscribe: Callable[[], None] = lambda: None
     try:
         owner.publish("project", [{"id": "one", "session_bound_live": True}], observed_at=1)
+        previous = owner.store.read("project")
+        previous_freshness = dict(owner._refreshed)
         assert owner.handle(query)["error"]["code"] == "unready"
+        if failure == "verification-read":
+            from agent_worktrees import record_liveness_refresh
+
+            read: Callable[[Path], tracking.WorktreeRecord] = record_liveness_refresh._read
+            reads = 0
+
+            def fail_verification(path: Any) -> Any:
+                nonlocal reads
+                reads += 1
+                if reads == 3:
+                    raise OSError("verification read failed after save")
+                return read(path)
+
+            monkeypatch.setattr(record_liveness_refresh, "_read", fail_verification)
+        elif failure == "subscriber-write":
+            from agent_worktrees import tracking_save_notifications
+
+            saved = False
+
+            def reentrant(path: Any, _snapshot: Any) -> None:
+                nonlocal saved
+                if saved:
+                    return
+                saved = True
+                current = tracking.load_record(path)
+                current.title = "Reentrant subscriber update"
+                tracking.save_record(current, path)
+
+            unsubscribe = tracking_save_notifications.observe_writes(reentrant)
         if failure == "unreadable-workspace":
             import builtins
 
@@ -540,7 +580,24 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
                 raise OSError("publication failed")
 
             monkeypatch.setattr(owner, "publish", failed_publish)
-        if failure == "ambiguous":
+        if failure in {"verification-read", "subscriber-write", "lifecycle-changed"}:
+            from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
+
+            with pytest.raises(ProjectionUnavailable, match="changed before publication"):
+                producer.publish_active_project(owner, **options)
+            assert owner.store.read("project") == previous
+            assert owner._refreshed == previous_freshness
+            rejected = owner.handle(query)
+            assert rejected["error"]["code"] == "refresh-unavailable"
+            assert "point_refresh" not in rejected
+            assert owner.refreshes.pending("project") == ()
+            current = tracking.load_record(selected_path)
+            assert current.bound_live is (failure == "lifecycle-changed")
+            if failure == "lifecycle-changed":
+                assert selected_path.read_bytes() == initial_bytes
+            if failure == "subscriber-write":
+                assert current.title == "Reentrant subscriber update"
+        elif failure == "ambiguous":
             assert producer.publish_active_project(owner, **options) == 2
             assert owner.handle(query)["error"]["code"] == "invalid-request"
             assert owner.handle({"contract_version": 1, "project": "project"})["ok"] is True
@@ -619,6 +676,7 @@ def test_requested_point_refresh_reconciles_bound_hint_before_acknowledgement(
              "strict": True},
         ] * calls
     finally:
+        unsubscribe()
         release.set()
         if contender is not None:
             contender.join(3)
