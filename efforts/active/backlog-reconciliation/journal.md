@@ -3,6 +3,10 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-12-02 - 151 historical explanations supported, 56 finite-index leads unresolved and unread-source intake deviation retained](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
+
+- [2026-12-02 - Twelve further unsupported other-contributor retirements withdrawn and complete 597-open observation](journal/2026/12.02-other-contributor-retirements-corrected.md)
+
 - [2026-12-02 - Changed app-portfolio, Vault transaction and represented-delivery acceptance; no tracker mutations](journal/2026/12.02-changed-portfolio-and-delivery-boundaries.md)
 
 - [2026-12-02 - Unsupported third-party tracking retirement withdrawn, original request reopened and complete 583-open observation](journal/2026/12.02-third-party-disposition-correction.md)

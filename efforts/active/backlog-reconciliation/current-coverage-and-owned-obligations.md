@@ -7,6 +7,16 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
+and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
+support 151 existing closure explanations: 32 COMPLETED and 119 NOT_PLANNED.
+There are no new issue effects or completion-check units. Fifty-six leads
+remain outside the registered exact audit union in the earlier marker
+index; this is neither all-campaign audit completeness nor a current open
+queue count. Particular receiving/copy gaps and the unread-source intake
+deviation remain explicit. All fifteen primary gates and actual owners,
+holds and spent procedures are preserved.
+
 The [twelve further other-contributor corrections](journal/2026/12.02-other-contributor-retirements-corrected.md)
 restore twelve requests whose duplicate-tracking retirements expressly left
 their work unfinished. Each exact disclosed correction and OPEN/REOPENED state
