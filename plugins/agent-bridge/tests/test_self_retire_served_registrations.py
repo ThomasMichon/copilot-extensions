@@ -51,3 +51,17 @@ def test_retire_gate_ignores_served_records_older_than_the_freshness_window() ->
 
     assert _count_active_sessions(_mgr(), served_view(cast(Any, db))) == 1
     assert served_view(None) is None
+
+
+def test_served_records_are_pruned_after_the_freshness_window() -> None:
+    db = SimpleNamespace(list_fresh_live_sessions=lambda *, now: [])
+    now = time.time()
+    note_served(db, now - 10_000, "aged")
+    note_served(db, now, "recent")
+    assert set(db._served_live_sessions) == {"recent"}
+
+    note_served(db, now - 10_000, "aged-again")
+    view = served_view(cast(Any, db))
+    assert view is not None
+    view.list_fresh_live_sessions(now=now)
+    assert set(db._served_live_sessions) == {"recent"}
