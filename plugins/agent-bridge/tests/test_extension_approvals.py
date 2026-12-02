@@ -73,8 +73,24 @@ def test_names_unapproved_session_start_extensions_for_main_repo_root(tmp_path: 
     assert "plugin:alpha:alpha, plugin:delta:delta" in message
     assert "beta" not in message and "gamma" not in message and "omega" not in message
     assert str(main) in message and ea.ISSUE_URL in message
-    assert "never grants" in message
+    assert "never grants" in message and "retry" not in message
     assert (home / "permissions-config.json").read_bytes() == before
+
+
+def test_worktree_native_envelope_and_commented_config_are_read(tmp_path: Path) -> None:
+    """Windows Worktrees launches carry the prepared plugin dirs inside -NativeArgumentsJson."""
+    _, worktree, home, _ = _layout(tmp_path)
+    staged = _plugin(tmp_path / "staged", "staged-only", "hook")
+    envelope = json.dumps({"args": ["--acp", "--stdio", "--plugin-dir", str(staged)], "extra": 1})
+    argv = ["pwsh", "-NoProfile", "-File", "default-setup.ps1", "-NativeArgumentsJson", envelope]
+    config = (home / "config.json").read_text(encoding="utf-8")
+    (home / "config.json").write_text("// Managed by Copilot\n// do not edit\n" + config, encoding="utf-8")
+
+    message = ea.diagnose(argv, worktree, {"COPILOT_HOME": str(home)})
+
+    assert message is not None
+    assert "plugin:staged-only:hook" in message and "plugin:delta:delta" in message
+    assert "plugin:alpha" not in message
 
 
 def test_no_diagnosis_when_all_approved_or_outside_a_repo(tmp_path: Path) -> None:
@@ -120,26 +136,99 @@ def test_notice_default_keeps_session_new_timeout() -> None:
     assert 0 < timeouts.session_new_notice < timeouts.session_new
 
 
-def test_create_prints_launch_notice_once_while_waiting(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setattr(cli, "_phased_timeouts", lambda: SimpleNamespace(session_new_notice=0.01))
-    client = SimpleNamespace(list_sessions=lambda: [
-        {"session_id": "other", "caller_id": "someone-else", "launch_notice": "not mine"},
-        {"session_id": "s1", "caller_id": "me", "launch_notice": "Probable cause: X"},
-    ])
+def _starting(session_id: str, caller_id: str, notice: str, *, age: float = 0.0,
+              worktree_id: str | None = None) -> dict[str, Any]:
+    from datetime import datetime, timezone
 
-    with _launch_notice_watch(client, "agent", "me"):
+    created = datetime.fromtimestamp(time.time() - age, tz=timezone.utc).isoformat()
+    return {"session_id": session_id, "caller_id": caller_id, "status": "starting",
+            "created_at": created.replace("+00:00", "Z"), "worktree_id": worktree_id,
+            "launch_notice": notice}
+
+
+def _watch(monkeypatch: pytest.MonkeyPatch, sessions: list[dict[str, Any]], **kwargs: Any) -> None:
+    monkeypatch.setattr(cli, "_phased_timeouts", lambda: SimpleNamespace(session_new_notice=0.01))
+    with _launch_notice_watch(SimpleNamespace(list_sessions=lambda: sessions), "agent", "me", **kwargs):
         time.sleep(0.3)
 
+
+def test_create_prints_only_a_notice_attributable_to_this_creation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _watch(monkeypatch, [
+        _starting("other", "someone-else", "not mine"),
+        _starting("older", "me", "earlier create", age=600),
+        _starting("s1", "me", "Probable cause: X"),
+    ])
     err = capsys.readouterr().err
     assert err.count("Probable cause: X") == 1
-    assert "s1" in err and "not mine" not in err
+    assert "s1" in err and "not mine" not in err and "earlier create" not in err
+
+
+def test_ambiguous_parallel_creates_print_no_repo_advice(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _watch(monkeypatch, [
+        _starting("a", "me", "Probable cause: repo A"),
+        _starting("b", "me", "Probable cause: repo B"),
+    ])
+    err = capsys.readouterr().err
+    assert err.count("[!]") == 1 and "Probable cause" not in err and "agent-bridge status" in err
+
+    _watch(monkeypatch, [
+        _starting("a", "me", "Probable cause: repo A", worktree_id="wt-a"),
+        _starting("b", "me", "Probable cause: repo B", worktree_id="wt-b"),
+    ], worktree_id="wt-b")
+    err = capsys.readouterr().err
+    assert "repo B" in err and "repo A" not in err
+
+
+def test_keyed_create_prints_notice_on_stderr_and_keeps_json_stdout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge import session_start_cli, session_targeting_cli, workspace_creation_cli
+
+    monkeypatch.setattr(cli, "_phased_timeouts", lambda: SimpleNamespace(session_new_notice=0.01))
+    monkeypatch.setattr(session_targeting_cli, "_hold_protocol_floor", lambda *_args: None)
+    monkeypatch.setattr(session_targeting_cli, "_resolve_prompt", lambda *_args, **_kw: None)
+    monkeypatch.setattr(session_targeting_cli, "_companion_seed_prompt", lambda prompt: prompt)
+    monkeypatch.setattr(session_start_cli, "_read_agent_inventory", lambda _client: [])
+    monkeypatch.setattr(session_start_cli, "_prepare_sender_preference",
+                        lambda *_args, **_kw: SimpleNamespace(project=None))
+    monkeypatch.setattr(cli, "_get_caller_session_id", lambda: None)
+    monkeypatch.setattr(cli, "_worktrees_get", lambda _key: None)
+    monkeypatch.setattr(cli, "_connection_identity", lambda _client, sid: {"session_id": sid})
+    monkeypatch.setattr(cli, "_startup_request_timeout", lambda: 60.0)
+
+    def start_session(**_kwargs: Any) -> dict[str, Any]:
+        time.sleep(0.3)
+        return {"session_id": "s1", "creation": {
+            "status": "complete", "native_session_id": "n1", "turn_index": 0,
+            "worktree": {"id": "wt", "path": "p"},
+        }}
+
+    client = SimpleNamespace(
+        start_session=start_session,
+        list_sessions=lambda: [_starting("s1", "me", "Probable cause: keyed", worktree_id="wt")],
+        get_session=lambda _sid: {"status": "idle", "turn_count": 0},
+    )
+    args = SimpleNamespace(
+        target="agent", worktree_id="wt", creation_key="key", json=True, session_id_file=None,
+        provider_instance=False, min_daemon_protocol=None, target_dir=None, charter=None,
+        model=None, effort=None,
+    )
+    workspace_creation_cli.create(cast(Any, args), client, caller_id="me")
+
+    out = capsys.readouterr()
+    assert json.loads(out.out)["session_id"] == "s1"
+    assert "Probable cause: keyed" in out.err
 
 
 @pytest.mark.asyncio
-async def test_local_session_new_wait_publishes_notice_and_timeout_names_cause(
+@pytest.mark.parametrize("branch", ["new", "load"])
+async def test_only_local_session_new_wait_publishes_notice_and_names_timeout_cause(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, permitted_provider_hosting: AsyncMock,
+    branch: str,
 ) -> None:
     from agent_bridge.connect import ConnectError, ConnectTracker
     from agent_bridge.db import Database
@@ -161,7 +250,7 @@ async def test_local_session_new_wait_publishes_notice_and_timeout_names_cause(
 
     acp_client = SimpleNamespace(
         mark_transport_lost=lambda *args: None, mark_host_child_exited=lambda *args: None,
-        start_streams=AsyncMock(), new_session=hang, load_session=AsyncMock(),
+        start_streams=AsyncMock(), new_session=hang, load_session=hang,
     )
     sock = SimpleNamespace(
         attach=AsyncMock(return_value=SimpleNamespace(preference_receipt=None)),
@@ -195,13 +284,18 @@ async def test_local_session_new_wait_publishes_notice_and_timeout_names_cause(
                 tracker=ConnectTracker(lambda *args: None, session_id="new"),
                 session_id="new", on_acp_event=lambda kind, data: events.append((kind, data)),
                 permission_callback=None, spawner=spawner, prepared_local_launch=cast(Any, prepared),
+                load_session_id="native-1" if branch == "load" else None,
             )
     finally:
         db.close()
 
-    assert seen and seen[0] and "plugin:alpha:alpha" in seen[0]
     assert owner.launch_notice is None
     message = str(raised.value)
-    assert "session/new 0.5s" in message and "Probable cause" in message and ea.ISSUE_URL in message
     timeout = next(data for kind, data in events if kind == "acp_launch_timeout")
+    if branch == "load":
+        assert seen == [None] and "Probable cause" not in message
+        assert timeout["probable_cause"] is None
+        return
+    assert seen and seen[0] and "plugin:alpha:alpha" in seen[0]
+    assert "session/new 0.5s" in message and "Probable cause" in message and ea.ISSUE_URL in message
     assert "plugin:delta:delta" in timeout["probable_cause"]

@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -99,14 +99,16 @@ def create(
     dispatch_origin: dict[str, Any] | None = None,
 ) -> None:
     from . import __main__ as core
+    from . import session_targeting_cli as targeting
     from .client import BridgeClientError
     from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION, WORKSPACE_CREATION_PROTOCOL_VERSION
-    from .session_start_cli import _prepare_sender_preference, _read_agent_inventory
+    from .session_start_cli import _launch_notice_watch, _prepare_sender_preference, _read_agent_inventory
     from .session_targeting_cli import (
-        _companion_seed_prompt, _hold_protocol_floor, _resolve_prompt,
-        _write_session_id_file,
+        _companion_seed_prompt, _resolve_prompt, _write_session_id_file,
     )
 
+    # Late-bound re-exports keep the existing monkeypatch seams.
+    _hold_protocol_floor = cast(Any, targeting)._hold_protocol_floor
     provider_instance = getattr(args, "provider_instance", False)
     _hold_protocol_floor(
         client, PROVIDER_CREATION_PROTOCOL_VERSION if provider_instance else WORKSPACE_CREATION_PROTOCOL_VERSION,
@@ -116,20 +118,24 @@ def create(
     inventory = _read_agent_inventory(client)
     preference = _prepare_sender_preference(client, args.target, agent_inventory=inventory)
     prompt = _companion_seed_prompt(_resolve_prompt(args, required=False))
-    result = client.start_session(
-        agent=args.target, caller_id=caller_id,
-        caller_session_id=core._get_caller_session_id(),
-        sender_repo=preference.project, caller_owner_ref=core._worktrees_get("owner-ref"),
-        worktree_id=getattr(args, "worktree_id", None),
-        target_dir=getattr(args, "target_dir", None),
-        charter=getattr(args, "charter", None), model=getattr(args, "model", None),
-        effort=getattr(args, "effort", None), force_new=True,
-        creation_key=args.creation_key, creation_prompt=prompt,
-        provider_instance=provider_instance,
-        request_timeout=core._startup_request_timeout(),
-        **({"worktree_writer": worktree_writer} if worktree_writer is not None else {}),
-        **({"dispatch_origin": dispatch_origin} if dispatch_origin is not None else {}),
-    )
+    # The notice goes to stderr so --json stdout stays one document.
+    with _launch_notice_watch(
+        client, args.target, caller_id, worktree_id=getattr(args, "worktree_id", None),
+    ):
+        result = client.start_session(
+            agent=args.target, caller_id=caller_id,
+            caller_session_id=core._get_caller_session_id(),
+            sender_repo=preference.project, caller_owner_ref=core._worktrees_get("owner-ref"),
+            worktree_id=getattr(args, "worktree_id", None),
+            target_dir=getattr(args, "target_dir", None),
+            charter=getattr(args, "charter", None), model=getattr(args, "model", None),
+            effort=getattr(args, "effort", None), force_new=True,
+            creation_key=args.creation_key, creation_prompt=prompt,
+            provider_instance=provider_instance,
+            request_timeout=core._startup_request_timeout(),
+            **({"worktree_writer": worktree_writer} if worktree_writer is not None else {}),
+            **({"dispatch_origin": dispatch_origin} if dispatch_origin is not None else {}),
+        )
     creation = result.get("creation")
     if not isinstance(creation, dict) or creation.get("status") != "complete":
         raise BridgeClientError(409, "bridge did not prove keyed embodiment; retain the original creation key")
@@ -137,7 +143,7 @@ def create(
     if path := getattr(args, "session_id_file", None):
         _write_session_id_file(path, session_id)
     if prompt:
-        core._submit_and_stream(
+        cast(Any, core)._submit_and_stream(
             client, args, session_id, prompt, caller_id=caller_id,
             submitted_result={**result, "turn_index": creation["turn_index"], "queued": False},
         )

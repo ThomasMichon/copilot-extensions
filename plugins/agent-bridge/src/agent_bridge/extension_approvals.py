@@ -18,13 +18,16 @@ import os
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
+from plugin_resolve.registration import strict_json
+
 log = logging.getLogger("agent-bridge")
 ISSUE_URL = "https://github.com/github/copilot-cli/issues/5640"
 
 
 def _read_json(path: Path) -> object:
+    """Tolerate the ``//`` header that managed Copilot config files may carry."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return strict_json(path, jsonc_header=True)
     except (OSError, ValueError):
         return None
 
@@ -38,10 +41,26 @@ def copilot_home(env: Mapping[str, str] | None = None) -> Path:
     return Path(home) if home else Path.home() / ".copilot"
 
 
-def launch_plugin_dirs(argv: Iterable[str], home: Path) -> list[Path]:
-    """``--plugin-dir`` arguments plus the user's enabled installed plugins."""
-    dirs: list[Path] = []
+def _launch_arguments(argv: Iterable[str]) -> list[str]:
+    """The final launch argv plus Copilot args carried in a Worktrees native envelope."""
     args = list(argv)
+    for index, arg in enumerate(args[:-1]):
+        if arg.casefold() != "-nativeargumentsjson":
+            continue
+        try:
+            envelope = json.loads(args[index + 1])
+        except ValueError:
+            continue
+        native = envelope.get("args") if isinstance(envelope, dict) else None
+        if isinstance(native, list):
+            args.extend(value for value in native if isinstance(value, str))
+    return args
+
+
+def launch_plugin_dirs(argv: Iterable[str], home: Path) -> list[Path]:
+    """The launch plan's ``--plugin-dir`` values plus the user's enabled installed plugins."""
+    dirs: list[Path] = []
+    args = _launch_arguments(argv)
     for index, arg in enumerate(args):
         if arg == "--plugin-dir" and index + 1 < len(args):
             dirs.append(Path(args[index + 1]))
@@ -128,8 +147,8 @@ def diagnose(argv: Iterable[str], cwd: str | Path, env: Mapping[str, str] | None
         "Probable cause: Copilot is waiting for approval to launch session-start "
         f"extension(s) {', '.join(missing)} in repo {root}; ACP sessions cannot show "
         f"that prompt ({ISSUE_URL}). Remedy: as this same user, open an interactive "
-        f"Copilot session in {root}, approve launching these extensions for this "
-        "location once, then retry. agent-bridge never grants these approvals."
+        f"Copilot session in {root} and approve launching these extensions for this "
+        "location once. agent-bridge never grants these approvals."
     )
 
 

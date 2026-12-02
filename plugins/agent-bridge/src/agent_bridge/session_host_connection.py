@@ -284,14 +284,6 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     session_cwd = remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
-                    if remote_child_argv is None:
-                        diagnosis_cwd = session_cwd
-                        owner = self.get_session(session_id)
-                        if owner is not None:
-                            notice = asyncio.create_task(extension_approvals.notify_after(
-                                self._timeouts.session_new_notice, args, session_cwd, env,
-                                lambda text: setattr(owner, "launch_notice", text),
-                            ))
                     if load_session_id:
                         step_started = time.monotonic()
                         if recovery_operation is not None:
@@ -310,6 +302,16 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                         timing.add("session_load_total", time.monotonic() - step_started)
                         acp_sid = load_session_id
                     else:
+                        # Only a fresh session/new is attributed to a pending
+                        # extension-launch approval (copilot-cli#5640).
+                        if remote_child_argv is None:
+                            diagnosis_cwd = session_cwd
+                            owner = self.get_session(session_id)
+                            if owner is not None:
+                                notice = asyncio.create_task(extension_approvals.notify_after(
+                                    self._timeouts.session_new_notice, args, session_cwd, env,
+                                    lambda text: setattr(owner, "launch_notice", text),
+                                ))
                         step_started = time.monotonic()
                         acp_sid = await step("native-session-new", asyncio.wait_for(
                             client.new_session(
