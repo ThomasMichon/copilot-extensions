@@ -1,0 +1,9 @@
+{
+  "comment": "Bound binstub discovery memory: skip symlinks, oversized and native-executable files in the user bin before reading, and stream command hashes in fixed chunks",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
