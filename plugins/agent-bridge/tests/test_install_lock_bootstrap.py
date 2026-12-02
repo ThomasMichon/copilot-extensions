@@ -80,10 +80,31 @@ def test_no_flock_missing_preparation_never_uses_ambient_or_pid_fallback(
 
 def test_no_flock_without_fcntl_retains_existing_pid_fallback(tmp_path: Path) -> None:
     interpreter = tmp_path / "no-fcntl-python"
-    interpreter.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+    block_fcntl = """
+import builtins
+import os
+import sys
+
+original_import = builtins.__import__
+def import_without_fcntl(name, *args, **kwargs):
+    if name == "fcntl":
+        with open(os.environ["EVENTS"], "a", encoding="utf-8") as events:
+            events.write("NO_FCNTL\\n")
+        raise ImportError("controlled fcntl absence")
+    return original_import(name, *args, **kwargs)
+
+builtins.__import__ = import_without_fcntl
+exec(sys.argv.pop(1))
+"""
+    interpreter.write_text(
+        f"#!/bin/sh\nexec {_sh_quote(_posix(sys.executable))} "
+        f'"$1" "$2" "$3" {_sh_quote(block_fcntl)} "$4" "$5"\n',
+        encoding="utf-8",
+    )
     interpreter.chmod(0o755)
     action = (
         _NO_AMBIENT
+        + "export EVENTS\n"
         + f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(interpreter))}\n"
         + "rc=0; _enter_install_lock || rc=$?\n"
         + 'echo "RC=$rc"\n'
@@ -94,4 +115,5 @@ def test_no_flock_without_fcntl_retains_existing_pid_fallback(tmp_path: Path) ->
     result = _run_sh(_sh_real_lock_harness(tmp_path, action))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "RC=0" in result.stdout, result.stdout + result.stderr
+    assert "NO_FCNTL" in (tmp_path / "events.txt").read_text(encoding="utf-8")
     _assert_no_ambient(tmp_path)
