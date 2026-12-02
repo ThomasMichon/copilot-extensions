@@ -154,7 +154,7 @@ def plan(
     applications: dict[str, Application] = {}
     commands: dict[str, str] = {}
     environments: set[str] = set()
-    retained = 0
+    retained_bytes = 0
     for row in record["apps"]:
         if (
             not isinstance(row, dict) or set(row) != {"name", "version", "dependencies"}
@@ -176,10 +176,11 @@ def plan(
         if any(os.path.lexists(source / entry) for entry in (".venv", "state")):
             raise ValueError("application footprint must not contain a prepared environment or runtime state")
         declaration = _read_declaration(source)
-        retained += len(declaration)
-        if retained > _FOOTPRINT_DECLARATION_LIMIT:
+        retained_bytes += len(declaration)
+        if retained_bytes > _FOOTPRINT_DECLARATION_LIMIT:
             raise ValueError(
                 f"application declarations exceed the {_FOOTPRINT_DECLARATION_LIMIT}-byte footprint budget"
+                f" ({retained_bytes} bytes retained through {name})"
             )
         app = json.loads(declaration, object_pairs_hook=_unique)
         _validate_declaration(app)

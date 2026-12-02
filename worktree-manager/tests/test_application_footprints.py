@@ -183,7 +183,7 @@ def test_retained_declarations_share_one_footprint_budget(
     size = _pad_declaration(source, "first", 4096).stat().st_size
     _pad_declaration(source, "second", 4096)
     monkeypatch.setattr(footprints, "_FOOTPRINT_DECLARATION_LIMIT", size + 1)
-    with pytest.raises(ValueError, match="footprint budget"):
+    with pytest.raises(ValueError, match=r"footprint budget \(\d+ bytes retained through second\)"):
         footprints.plan(source, tmp_path / "installed")
     assert not (tmp_path / "installed").exists()
 
