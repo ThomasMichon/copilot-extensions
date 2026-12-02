@@ -6,7 +6,7 @@ native Windows and Ubuntu. Its twelve packets per platform retain twenty-four
 jobs. Python/native refusal packets include actual-installer missing-prerequisite
 controls; recipe controls include the copied foundation's actual lifecycle
 archive. A real pytest collection/keyword-selection guard checks that each of
-these seven cases is selected exactly once per platform, preserving every
+these thirteen cases is selected exactly once per platform, preserving every
 previous packet selection. Source fixtures bind `COPILOT_HOME` to the same private
 profile containing their installed payload and marketplace declaration, retaining
 normal provenance validation even when the runner supplies another Copilot home.
@@ -29,6 +29,11 @@ Job. Ordinary contained invocations skip this Windows acceptance case; they
 cannot establish production survival. Other recipe cells remain contained.
 The native packet retains a 900-second aggregate including cleanup and a
 900-second item limit. The Windows matrix runs at most five cells concurrently.
+The cold caller exposes no host UV. After foundation completion, the Windows
+front passes the admitted operation's private UV directory and managed-Python
+store into the existing installer entry. The queued Dispatch request captures
+that PATH and UV-store/cache context so a different delayed worker cannot
+substitute its own bootstrap prerequisites.
 The one-shot whole-protocol dump can expose a capture-restoration or finalizer
 stack; sixty seconds is an observation point, not a test deadline or process exit.
 Other cells receive no additional pytest options and all portfolio bounds remain.

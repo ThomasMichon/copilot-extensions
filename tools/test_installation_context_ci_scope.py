@@ -2731,7 +2731,7 @@ def test_dispatch_recipes_collect_existing_and_new_controls_exactly_once(
         node for node in inventory
         if node.endswith("::test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive")
     }
-    assert len(prerequisites) == 6 and len(archive) == 1
+    assert len(prerequisites) == 12 and len(archive) == 1
     additions = {
         "python-refusals": {node for node in prerequisites if node.endswith("-python-api]")},
         "native-source-refusals": {node for node in prerequisites if node.endswith("-native-front]")},
