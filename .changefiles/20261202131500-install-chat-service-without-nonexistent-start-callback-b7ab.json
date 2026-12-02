@@ -1,0 +1,13 @@
+{
+  "comment": "Install the Chat service application without invoking a start callback its CLI does not implement.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
