@@ -14,7 +14,7 @@ import pytest
 from agent_pull_requests.watch_service import WatchService
 from agent_pull_requests.watch_replay_store import ReplayStore
 from agent_pull_requests_service.__main__ import main
-from agent_pull_requests_service.local_client import LocalClient
+from agent_pull_requests_service.local_client import LocalClient, LocalClientError
 from agent_pull_requests_service.local_config import LocalHostConfig, load_service_config
 
 if TYPE_CHECKING:
@@ -171,6 +171,45 @@ def test_reviewer_selection_refuses_event_only_page_cursor_support(
     with pytest.raises(ValueError, match="core/SDK unsupported"):
         load_service_config(path)
     assert not Path(value["root"]).exists() and not log.exists()
+
+
+@pytest.mark.parametrize("feature", ["absent", "other-protocol", "forge-reads", "current"])
+def test_audit_requires_the_running_peer_to_advertise_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature: str,
+) -> None:
+    audit: dict[str, Any] = {
+        "protocol": "agent-pull-requests.repository-audit/v1", "effects": "none", "forge_reads": False,
+    }
+    if feature == "other-protocol":
+        audit["protocol"] = "agent-pull-requests.repository-audit/v0"
+    elif feature == "forge-reads":
+        audit["forge_reads"] = True
+    selection: dict[str, Any] = {
+        "protocol": LocalClient.protocol, "namespace": "test", "repository_key": "key",
+        "continuing": True, "storage": LocalClient.storage,
+        "forge_writes": False, "task_emissions": False,
+    }
+    if feature != "absent":
+        selection["audit"] = audit
+    calls: list[tuple[str, str]] = []
+
+    def respond(
+        _self: LocalClient, method: str, operation: str, _value: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        calls.append((method, operation))
+        if method == "GET":
+            return selection
+        return {"repository_key": "key", "result": {"protocol": audit["protocol"]}}
+
+    monkeypatch.setattr(LocalClient, "_http", respond)
+    client = LocalClient(tmp_path / "socket", "test", "repo")
+    if feature == "current":
+        assert client.request("audit", {})["protocol"] == audit["protocol"]
+        assert calls == [("GET", "capabilities"), ("POST", "audit")]
+        return
+    with pytest.raises(LocalClientError, match="audit profile unsupported"):
+        client.request("audit", {})
+    assert calls == [("GET", "capabilities")]
 
 
 def test_actual_local_profile_adopts_and_queries_without_query_triggered_provider_reads(
