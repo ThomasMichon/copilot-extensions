@@ -20,6 +20,7 @@ from .db_live_session_aliases import (
 )
 from .db_live_controls import LiveControlsMixin
 from .runtime_custody import RuntimeAdmission, RuntimeCustodyError, admission_document
+from .served_live_sessions import note_served
 
 if TYPE_CHECKING:
     from .db import Database
@@ -95,12 +96,16 @@ class _LiveSessionsMixin(LiveControlsMixin):
         (alias insertion + predecessor deletion) commit in one transaction, so
         a concurrent deregistration can't strand a half-rolled-over successor.
         """
-        return register_live_session_atomic(
+        status = register_live_session_atomic(
             self, session_id, machine=machine, cwd=cwd, worktree_id=worktree_id,
             repo=repo, branch=branch, pid=pid, role=role, now=now, driven_by=driven_by,
             venue=venue, process_started_at=process_started_at,
             clear_targeting_metadata=clear_targeting_metadata,
         )
+        if status == "live":
+            row = self.get_live_session(session_id)
+            note_served(self, now, session_id, row["session_id"] if row else "")
+        return status
 
     def create_cli_mode_reservation(
         self, worktree_id: str, *, now: float, ttl_seconds: float = 300.0,

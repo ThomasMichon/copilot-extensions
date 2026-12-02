@@ -21,6 +21,7 @@ from .app_worktree_cache import start_worktree_cache, stop_worktree_cache
 from .config import load_config, load_or_create_auth_token
 from .db import Database
 from .loop_governance import LoopGovernance
+from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
 from .transport import shutdown_ssh
 
@@ -51,7 +52,7 @@ def daemon_resolver(cfg: ServiceConfig) -> AgentResolver:
     return resolve(cfg)
 
 
-def _count_active_sessions(mgr: SessionManager, db: Database | None = None) -> int:
+def _count_active_sessions(mgr: SessionManager, db: LiveSessionSource | None = None) -> int:
     """Count work this daemon still owns or represents.
 
     Supersession self-retire uses this as its idleness gate. Count both
@@ -468,7 +469,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             reattach_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reattach_task
-            if published_endpoint is not None:
+            if published_endpoint is not None and published_endpoint.pid is not None:
                 await asyncio.to_thread(
                     routing.restore_previous_if_owner,
                     config_dir(),
@@ -898,7 +899,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 try:
                     superseded, ready, why = await asyncio.to_thread(
                         retire_check, config_dir(), my_pid, my_gen,
-                        lambda: _count_active_sessions(mgr, db),
+                        lambda: _count_active_sessions(mgr, served_view(db)),
                     )
                     if superseded or getattr(app.state, "source_retire_drain", None):
                         handoff_ready = await source_self_retire_ready(app, my_gen)
