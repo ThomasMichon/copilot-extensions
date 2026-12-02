@@ -345,6 +345,22 @@ def test_tracked_pr_slug():
     assert tracked_pr_slug(pr(), "ext") is None                              # nothing to resolve by
     assert tracked_pr_slug(pr()) == ""                                       # nothing recorded
     assert tracked_pr_slug(pr(url="https://h/gitea/o/r/pulls/7"), "ext", "https://h/gitea") == "o/r"
+    ado = "https://dev.azure.com/org/Proj/_git/repo/pullrequest/7"
+    assert tracked_pr_slug(pr(repo="repo", url=ado)) == "Proj/repo"
+    assert tracked_pr_slug(pr(repo="repo", url="https://org.visualstudio.com/Proj/_git/repo/pullrequest/7")) == "Proj/repo"
+    assert tracked_pr_slug(pr(repo="repo", url=ado.replace("/7", "/9"))) is None  # another PR
+
+
+def test_authority_matches_legacy_and_current_azure_devops_hosts():
+    from agent_worktrees.finalize_open_pr_gate import _authority_matches
+
+    vs = "https://org.visualstudio.com/Proj/_git/repo/pullrequest/7"
+    dev = "https://dev.azure.com/org/Proj/_git/repo/pullrequest/7"
+    assert _authority_matches(dev, "https://org.visualstudio.com")
+    assert _authority_matches(vs, "https://dev.azure.com/org")
+    assert _authority_matches(vs, "https://org.visualstudio.com")
+    assert not _authority_matches(dev, "https://other.visualstudio.com")
+    assert not _authority_matches(vs, "https://dev.azure.com/other")
 
 
 def test_healing_the_active_pr_does_not_skip_the_next_one(tmp_path, monkeypatch):

@@ -1,0 +1,9 @@
+{
+  "comment": "finalize reads tracked Azure DevOps PRs: pullrequest URLs resolve to project/repo, and <org>.visualstudio.com matches dev.azure.com/<org>",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
