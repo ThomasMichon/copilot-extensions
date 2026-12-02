@@ -27,12 +27,14 @@ from . import cache_warm_selection
 from .credential_fields import canonical_field
 from . import __version__ as _PROCESS_VERSION
 from .config import (
+    CONFIG_ENV,
     DEFAULT_TCP_PORT as DEFAULT_TCP_PORT,
     ENDPOINT_ENV,
     IS_WINDOWS as IS_WINDOWS,
     LOG_FILE,
     PID_FILE as PID_FILE,
     SOCKET_PATH as SOCKET_PATH,
+    _global_config_path,
     load_config,
     normalize_entry,
     resolve_kpdb,
@@ -1360,6 +1362,8 @@ def main() -> None:
         from .cutover import consume_pending_handoff
 
         handoff_payload = consume_pending_handoff(environ=os.environ, stdin=sys.stdin)
+    if not IS_WINDOWS and os.environ.get(CONFIG_ENV):
+        os.environ[CONFIG_ENV] = str(_global_config_path())
     if IS_WINDOWS:
         try:
             if handoff_payload is not None:

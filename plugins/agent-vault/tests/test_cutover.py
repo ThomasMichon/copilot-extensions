@@ -143,8 +143,12 @@ def test_apply_is_defensive_against_malformed() -> None:
     assert cutover.apply_handoff_payload(svc, {"master_passwords": "nope"}) == 0
     assert cutover.apply_handoff_payload(svc, None) == 0
     # A malformed entry is skipped, a valid sibling still applies.
-    n = cutover.apply_handoff_payload(svc, {"master_passwords": {"": "x", "/a.kdbx": 5,
-                                                                 "/b.kdbx": "ok"}})
+    masters = {"": "x", "/a.kdbx": 5, "/b.kdbx": "ok"}
+    n = cutover.apply_handoff_payload(svc, {
+        "master_passwords": masters,
+        "password_set_at": dict.fromkeys(masters, time.time() - 1),
+        "password_expires_at": dict.fromkeys(masters),
+    })
     assert n == 1
     assert svc.cli.get_password("/b.kdbx") == "ok"
 
@@ -297,6 +301,7 @@ def test_legacy_adoption_is_atomic_against_housekeeping(
     payload = {
         "master_passwords": {kpdb: "fixture-new-master"},
         "password_set_at": {kpdb: clock[0]},
+        "password_expires_at": {kpdb: clock[0] + 600},
     }
     with ThreadPoolExecutor(max_workers=2) as workers:
         pending = workers.submit(cutover.apply_handoff_payload, vault, payload)

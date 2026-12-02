@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import json
+import sys
 import time
 from argparse import Namespace
 from pathlib import Path
 
 import pytest
 
-from agent_vault import config, cutover, extensions, service, service_logging
+from agent_vault import config, cutover, extensions, service, service_generation, service_logging
 from agent_vault.extensions import ExtensionRegistry
 
 
@@ -76,6 +78,41 @@ def test_native_startup_policy_survives_cwd_and_remains_absolute(
 
 def test_missing_native_policy_preserves_generic_default(native_policy: Path) -> None:
     assert prepare().password_ttl == 3600
+
+
+def test_posix_resident_preserves_relative_native_selector(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launch_dir = native_policy.parent
+    daemon_dir = launch_dir / "daemon"
+    daemon_dir.mkdir()
+    native_policy.write_text('{"password_ttl_seconds":7200}', encoding="utf-8")
+    (daemon_dir / native_policy.name).write_text('{"password_ttl_seconds":0}', encoding="utf-8")
+    monkeypatch.chdir(launch_dir)
+    monkeypatch.setenv(config.CONFIG_ENV, native_policy.name)
+    monkeypatch.setattr(sys, "argv", ["agent_vault.service"])
+    monkeypatch.setattr(service, "IS_WINDOWS", False)
+    monkeypatch.setattr(service_generation, "generation_running", lambda: False)
+
+    def detach() -> bool:
+        monkeypatch.chdir(daemon_dir)
+        return True
+
+    ttls: list[int] = []
+
+    def run(
+        args: Namespace, *, handoff_payload: dict[str, object] | None, handoff_consumed: bool,
+    ) -> None:
+        assert Path.cwd().resolve() == daemon_dir.resolve()
+        vault = service._prepare_service(
+            args, handoff_payload=handoff_payload, handoff_consumed=handoff_consumed,
+        )
+        ttls.append(vault.password_ttl)
+
+    monkeypatch.setattr(service, "daemonize_unix", detach)
+    monkeypatch.setattr(service, "_run_resident", run)
+    service.main()
+    assert ttls == [7200]
 
 
 @pytest.mark.parametrize("override", ["-1", "0", "17"])
@@ -153,3 +190,33 @@ def test_native_successor_policy_cannot_extend_inherited_password_deadline(
     clock[0] = 1121.0
     successor._check_password_ttl()
     assert not successor.cli.has_password(kpdb)
+
+
+@pytest.mark.parametrize("ttl", [0, 900])
+@pytest.mark.parametrize("drop_deadline", [False, True])
+def test_native_policy_on_restart_preserves_deadline_or_leaves_vault_locked(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch, ttl: int, drop_deadline: bool,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    native_policy.write_text('{"password_ttl_seconds":120}', encoding="utf-8")
+    predecessor = prepare()
+    kpdb = str(native_policy.parent / "fixture.kdbx")
+    predecessor.cli.set_password(kpdb, "fixture-master")
+    predecessor._password_set_at[kpdb] = clock[0]
+    clock[0] += 60
+    payload = cutover.build_handoff_payload(predecessor)
+    if drop_deadline:
+        payload.pop("password_expires_at", None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.delenv("AGENT_VAULT_HANDOFF_JSON", raising=False)
+    native_policy.write_text(json.dumps({"password_ttl_seconds": ttl}), encoding="utf-8")
+
+    successor = prepare(handoff=True)
+    assert successor.password_ttl == ttl
+    assert successor.cli.has_password(kpdb) is not drop_deadline
+    if not drop_deadline:
+        assert successor._password_expiration(kpdb, 1000.0) == 1120.0
+        clock[0] = 1120.0
+        successor._check_password_ttl()
+        assert not successor.cli.has_password(kpdb)

@@ -16,7 +16,8 @@ from __future__ import annotations
 import json
 import math
 import time
-from typing import TYPE_CHECKING
+from collections.abc import MutableMapping
+from typing import TYPE_CHECKING, Any, TextIO, TypeGuard
 
 if TYPE_CHECKING:  # avoid a runtime import cycle with service.py
     from .service import VaultService
@@ -46,14 +47,14 @@ def negotiate_auth_state(versions: object) -> int | None:
     return max(overlap) if overlap else None
 
 
-def _finite_time(value: object) -> bool:
+def _finite_time(value: object) -> TypeGuard[float]:
     try:
-        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+        return (type(value) is int or type(value) is float) and math.isfinite(value) and value >= 0
     except OverflowError:
         return False
 
 
-def build_auth_state(service: VaultService) -> dict:
+def build_auth_state(service: VaultService) -> dict[str, Any]:
     """Capture only unexpired unlocked masters, without resetting their clocks."""
     passwords = {}
     with service._credential_lock:
@@ -105,7 +106,7 @@ def apply_auth_state(service: VaultService, payload: object) -> int:
     return warmed
 
 
-def build_handoff_payload(service: VaultService) -> dict:
+def build_handoff_payload(service: VaultService) -> dict[str, Any]:
     """Serialize the minimal warm state the new generation needs to avoid re-unlock.
 
     Returns a plaintext-secret-bearing dict only for complete, unexpired clocks,
@@ -123,35 +124,35 @@ def build_handoff_payload(service: VaultService) -> dict:
         return {
             "master_passwords": {kpdb: entry["password"] for kpdb, entry in entries.items()},
             "password_set_at": {kpdb: entry["set_at"] for kpdb, entry in entries.items()},
+            "password_expires_at": {kpdb: entry["expires_at"] for kpdb, entry in entries.items()},
             "ttl_override": service.ttl_override,
         }
 
 
-def apply_handoff_payload(service: VaultService, payload: dict | None) -> int:
+def apply_handoff_payload(service: VaultService, payload: object) -> int:
     """Adopt a handoff payload into ``service``; return the number of vaults warmed.
 
     Idempotent and defensive: a ``None`` or otherwise malformed payload warms
-    nothing (returns ``0``). Restores each unlocked master password (so reads
-    succeed with no re-unlock) and its TTL clock, and adopts the ``ttl_override``
-    when present.
+    nothing (returns ``0``). Only restores passwords with a known predecessor
+    deadline, including an explicit unbounded deadline. The daemon inactivity
+    override can still be adopted independently.
     """
     if not isinstance(payload, dict):
         return 0
-    master_passwords = payload.get("master_passwords") or {}
-    set_at = payload.get("password_set_at") or {}
+    master_passwords = payload.get("master_passwords")
+    set_at = payload.get("password_set_at")
+    expires_at = payload.get("password_expires_at")
     warmed = 0
     with service._credential_lock:
-        if isinstance(master_passwords, dict):
-            for kpdb, pw in master_passwords.items():
-                if not (kpdb and isinstance(pw, str)):
-                    continue
-                service.cli.set_password(kpdb, pw)
-                ts = set_at.get(kpdb) if isinstance(set_at, dict) else None
-                service._password_set_at[kpdb] = (
-                    float(ts) if (isinstance(ts, (int, float))
-                                  and not isinstance(ts, bool)) else time.time()
-                )
-                warmed += 1
+        if isinstance(master_passwords, dict) and isinstance(set_at, dict) and isinstance(expires_at, dict):
+            warmed = apply_auth_state(service, {
+                "contract": AUTH_STATE_CONTRACT,
+                "version": AUTH_STATE_VERSIONS[0],
+                "passwords": {
+                    kpdb: {"password": pw, "set_at": set_at.get(kpdb), "expires_at": expires_at[kpdb]}
+                    for kpdb, pw in master_passwords.items() if kpdb in expires_at
+                },
+            })
         ttl_override = payload.get("ttl_override")
         # ttl_override is int|None with 0 meaning "persistent"; only adopt a real int
         # (not a bool) so a malformed payload can't corrupt the daemon's TTL policy.
@@ -160,7 +161,7 @@ def apply_handoff_payload(service: VaultService, payload: dict | None) -> int:
     return warmed
 
 
-def handoff_export_response(service: VaultService, *, transport: str) -> dict:
+def handoff_export_response(service: VaultService, *, transport: str) -> dict[str, Any]:
     """Answer a ``handoff-export`` request, enforcing the owner-gated transport.
 
     Refused (``ok=False`` + ``refused=True``) unless the request arrived over an
@@ -187,7 +188,7 @@ def handoff_export_response(service: VaultService, *, transport: str) -> dict:
         service._credential_lock.release()
 
 
-def request_handoff_from_running_daemon() -> dict | None:
+def request_handoff_from_running_daemon() -> dict[str, Any] | None:
     """Ask a currently-running daemon (if any) to export its unlocked state.
 
     Client-side half of the drain-safe cutover, invoked by the installer's
@@ -215,7 +216,9 @@ def request_handoff_from_running_daemon() -> dict | None:
     return handoff if isinstance(handoff, dict) else None
 
 
-def consume_pending_handoff(*, environ, stdin) -> dict | None:
+def consume_pending_handoff(
+    *, environ: MutableMapping[str, str], stdin: TextIO,
+) -> dict[str, Any] | None:
     """Read (and consume) a pending handoff payload for `--handoff-stdin`.
 
     Checks the ``AGENT_VAULT_HANDOFF_JSON`` env var first (the systemd-managed

@@ -148,7 +148,8 @@ changing cwd or selecting a different repository cannot change it.
 This is the absolute lifetime of cached master passwords from unlock, not
 daemon inactivity or protected credential-record lifetime. Requests and
 `--persistent` do not renew it, and an inherited handoff deadline remains a
-ceiling even if the successor selects a longer or unbounded policy. See
+ceiling even if the successor selects a longer or unbounded policy. A legacy
+restart payload without the predecessor's deadline leaves the vault locked. See
 [password/cache behavior](../README.md#locking-prompting-and-robustness) for status
 and expiry behavior.
 
