@@ -622,12 +622,22 @@ def _receipt_path(project: str) -> Path:
     return _command_arbitration_dir() / f"{key}.json"
 
 
-def _read_receipt(project: str) -> dict[str, Any] | None:
+def _read_receipt(project: str, *, max_bytes: int | None = None) -> dict[str, Any] | None:
     path = _receipt_path(project)
     if path.is_symlink():
         raise BinstubOwnershipError(f"project command receipt is linked for {project}: {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if max_bytes is None:
+            text = path.read_text(encoding="utf-8")
+        else:
+            with path.open("rb") as stream:
+                raw = stream.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise BinstubOwnershipError(
+                    f"project command receipt exceeds {max_bytes} bytes for {project}: {path}"
+                )
+            text = raw.decode("utf-8")
+        data = json.loads(text)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:

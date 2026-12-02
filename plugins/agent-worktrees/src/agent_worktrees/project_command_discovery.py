@@ -17,11 +17,16 @@ import platform
 import stat
 from pathlib import Path
 
+from . import config as cfg
 from . import project_command_templates as templates
 
 # Generated launchers (current and historical) are well under 4 KiB. Anything
 # larger cannot be one of ours and is never read.
 MAX_STUB_BYTES = 64 * 1024
+# Receipts hold stub hashes and, mid-transaction, base64 copies of a few
+# launchers; a larger one is not trusted for discovery and falls through to
+# the other recognition tiers instead of being loaded.
+MAX_RECEIPT_BYTES = 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
 _EXECUTABLE_MAGIC = (
     b"\x7fELF",  # ELF
@@ -75,7 +80,7 @@ def _matches_receipt(name: str, path: Path, data: bytes) -> bool:
     from . import installer as inst
 
     try:
-        receipt = inst._read_receipt(name)
+        receipt = inst._read_receipt(name, max_bytes=MAX_RECEIPT_BYTES)
     except inst.BinstubOwnershipError:
         return False
     expected = inst._stub_hash(receipt, path) if receipt else None
@@ -120,7 +125,7 @@ def discover() -> dict[str, list[Path]]:
         if windows and path.suffix.lower() not in (".cmd", ".ps1"):
             continue
         name = path.stem if windows else path.name
-        if inst.is_reserved_project_command(name):
+        if not cfg._PROJECT_NAME_RE.fullmatch(name) or inst.is_reserved_project_command(name):
             continue
         data = read_candidate(path)
         if data is None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import sys
@@ -133,3 +134,35 @@ def test_legacy_signature_stub_from_older_payload_is_nominated(lb: Path) -> None
         encoding="utf-8",
     )
     assert discovery.discover() == {"legacy": [lb / "legacy"]}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux allows non-UTF-8 names")
+def test_non_utf8_foreign_names_are_skipped(lb: Path) -> None:
+    inst._deploy_project_binstub("demo")
+    foreign = lb / os.fsdecode(b"foreign-\xff")
+    foreign.write_text("echo not ours\n", encoding="utf-8")
+
+    assert discovery.discover() == {"demo": [lb / "demo"]}
+    assert foreign.exists()
+
+
+def test_oversized_receipt_is_not_loaded_by_discovery(lb: Path) -> None:
+    inst._deploy_project_binstub("demo")
+    receipt_path = inst._receipt_path("demo")
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["padding"] = "x" * (8 * 1024 * 1024)
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    path = inst._project_binstub_specs("demo")[0][0]
+
+    tracemalloc.start()
+    try:
+        matched = discovery._matches_receipt("demo", path, path.read_bytes())
+        found = discovery.discover()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert not matched
+    assert "demo" in found
+    assert peak < 4 * 1024 * 1024
+    assert inst._read_receipt("demo") is not None
