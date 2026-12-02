@@ -1,0 +1,9 @@
+{
+  "comment": "Keep an app-slot status monitor on the profile that admitted it, so a new-footprint install in an isolated home does not read the real profile's opt-in",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

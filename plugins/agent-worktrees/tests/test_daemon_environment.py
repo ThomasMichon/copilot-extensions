@@ -159,6 +159,24 @@ def test_fresh_daemon_retains_only_selected_gh_directory(
     assert inherited["PATH"] == os.pathsep.join(("portable", "unrelated-stale-bin"))
 
 
+def test_app_slot_resident_keeps_its_admitting_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_worktrees.daemon_launch_context import build
+
+    selected = str(tmp_path / "selected-profile")
+    inherited = {"USERPROFILE": selected, "HOME": selected, "PATH": "fixture"}
+    other = {"USERPROFILE": str(tmp_path / "os-profile"), "HOME": str(tmp_path / "os-profile")}
+
+    def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
+        return {**other, **overrides}
+
+    common = dict(refresh=True, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
+                  auth_excluded=(), scoped=(), paths=())
+    assert build(inherited, profile=True, **common)["USERPROFILE"] == selected
+    assert build(inherited, **common)["USERPROFILE"] == other["USERPROFILE"]
+
+
 def test_contained_daemon_never_replaces_sandbox_roots(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

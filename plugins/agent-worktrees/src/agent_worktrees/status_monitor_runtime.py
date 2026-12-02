@@ -607,6 +607,7 @@ def _daemon_environment() -> dict[str, str]:
     from agent_procutil import contained_test_mode
     from plugin_resolve.environment import fresh_user_environment
     from plugin_resolve.git import resolve_git
+    from . import app_footprint
     from .daemon_launch_context import build
 
     return build(
@@ -614,6 +615,7 @@ def _daemon_environment() -> dict[str, str]:
         fresh=fresh_user_environment, git=resolve_git,
         auth_excluded=status_updater_cli._BACKGROUND_AUTH_ENV_KEYS,
         scoped=_DAEMON_SESSION_SCOPED_ENV_KEYS, paths=_DAEMON_PATH_ENV_KEYS,
+        profile=app_footprint.current() is not None,
     )
 
 

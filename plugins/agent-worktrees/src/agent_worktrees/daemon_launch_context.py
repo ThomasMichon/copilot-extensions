@@ -9,6 +9,9 @@ import shutil
 from typing import Protocol
 
 
+_PROFILE_KEYS = frozenset({"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA"})
+
+
 class FreshReader(Protocol):
     def __call__(self, *, overrides: Mapping[str, str]) -> dict[str, str]: ...
 
@@ -67,11 +70,15 @@ def windowless(python: str, select: Callable[[str], str]) -> str:
 def build(
     inherited: Mapping[str, str], *, refresh: bool, fresh: FreshReader, git: GitReader,
     auth_excluded: Collection[str], scoped: Sequence[str], paths: Sequence[str],
+    profile: bool = False,
 ) -> dict[str, str]:
     """Apply the caller's current case-insensitive selectors and exclusions.
 
     The resident retains installation context and plugin-root selectors:
-    dropping them can redirect a cell to the legacy runtime root. Session IDs
+    dropping them can redirect a cell to the legacy runtime root. An
+    application-slot resident also retains the profile whose footprint
+    selection admitted it, rather than re-reading another profile's selector.
+    Session IDs
     and credential exclusions apply after fresh OS data and overrides merge.
     One-operation configuration reports never become resident context.
     Path-valued selectors are anchored before changing the child's cwd.
@@ -86,6 +93,7 @@ def build(
                 "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "TMUX", "PSMUX", "WORKTREE_MANAGER_ROOT",
                 "GH_CONFIG_DIR", "GH_HOST",
             }
+            or profile and key.upper() in _PROFILE_KEYS
         }
         _, mux = monitor_mux(env)
         if mux:
