@@ -6079,6 +6079,13 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [two qualified arrivals and Bridge source correspondence](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
+  retain #15261's unmerged startup-policy contract and compare both #15268
+  clauses with actual #15269 delivery, current source and focused regression
+  text. The latter is a conditional source-completion candidate, not an
+  executed final unit or native result; both issues remain OPEN. The complete
+  paired 12:47:20 PST census is unchanged at 597 whole open, 278 original and
+  319 inflow, with no arrival, departure or new closure credit.
   The [twelve further other-contributor corrections](journal/2026/12.02-other-contributor-retirements-corrected.md)
   withdraw unsupported duplicate-tracking retirements and verify all twelve
   requests OPEN/REOPENED, with one exact disclosed explanation each and
