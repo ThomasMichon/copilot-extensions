@@ -1023,8 +1023,9 @@ limits and holds remain unchanged.
   qualify any required correction without replaying the original messages or
   treating a manual wake as native delivery evidence.
   The 0.9.503 receiver's single native lane, history-only consumption match
-  and non-offered head hold explain the signature. #13770, #13862, #13883 and
-  #14038 address them and are released from Bridge `0.9.518-dev1`. The
+  and non-offered head hold explain the signature. #13862, #13883 and #14038
+  address them and are released from Bridge `0.9.518-dev1`; #13770 was
+  already in the failing receiver. The
   required correction is installed adoption on that receiver; its actual cause
   remains unconfirmed
   ([record](journal/2026/12.02-idle-steering-reconcile.md)).
