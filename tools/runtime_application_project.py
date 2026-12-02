@@ -27,11 +27,12 @@ _START_CALLBACKS = {
     "agent-bridge", "agent-codespaces", "agent-containers",
     "agent-dispatch", "agent-dispatch-service", "agent-index",
     "agent-pull-requests", "agent-vault", "agent-index-engine",
-    "agent-index-service", "agent-ssh-service", "agent-chat-service",
+    "agent-index-service", "agent-ssh-service",
 }
 _NO_CALLBACKS = {
     "agent-logger", "agent-machines", "agent-ssh", "budget-guidance", "fleet-manager", "agent-remote-driver",
     "agent-pull-requests-service",
+    "agent-chat-service",
 }
 
 
