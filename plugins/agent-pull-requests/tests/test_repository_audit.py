@@ -78,6 +78,7 @@ def test_contract_declares_audit_capability() -> None:
         "protocol": "agent-pull-requests.repository-audit/v1", "operation": "audit",
         "forge_reads": False, "effects": "none",
         "registrations": "own-consumer-opaque;foreign-counts", "response_bytes": 1_048_576,
+        "perspectives": ["author", "reviewer"],
     }
 
 
@@ -126,3 +127,54 @@ def test_audit_builds_the_reviewer_projection_once(
 
     assert len(calls) == 1
     assert [row["pr"] for row in result["reviewer"]["next_actions"]] == [40]
+
+
+def _author(selected: Any, **changes: Any) -> dict[str, Any]:
+    observe(selected, **changes)
+    result: dict[str, Any] = request(selected, "audit", number=7)["pull"]["author"]
+    return result
+
+
+@pytest.mark.parametrize(("changes", "action", "reason"), [
+    ({}, "await_review", "no-verdict"),
+    ({"merged": True, "pr_state": "closed"}, "none", "merged"),
+    ({"pr_state": "closed"}, "none", "closed-unmerged"),
+    ({"mergeable": False}, "rebase", "conflict"),
+    ({"draft": True}, "mark_ready", "draft"),
+    ({"reviews_complete": False}, "unknown", "reviews-incomplete"),
+    ({"author": " "}, "unknown", "author-unavailable"),
+    ({"reviews": [verdict(state="REQUEST_CHANGES", commit_id=HEAD)]}, "address_review",
+     "changes-requested-on-head"),
+    ({"reviews": [verdict(state="CHANGES_REQUESTED")]}, "re_request_review",
+     "changes-requested-on-earlier-head"),
+    ({"reviews": [verdict()]}, "await_review", "approval-on-earlier-head"),
+    ({"reviews": [verdict(commit_id=HEAD)], "checks_state": "pending"}, "await_checks", "checks-pending"),
+    ({"reviews": [verdict(commit_id=HEAD)], "checks_state": "failure"}, "fix_checks", "checks-failed"),
+    ({"reviews": [verdict(commit_id=HEAD)], "checks_state": "success", "checks_complete": True},
+     "merge_consent", "approved-on-head"),
+    ({"reviews": [verdict(state="REQUEST_CHANGES", commit_id=HEAD, submitted_at="1970-01-01T00:00:30Z"),
+                  verdict(id=10, commit_id=HEAD), verdict(id=11, state="COMMENT", commit_id=HEAD)],
+      "checks_state": "success", "checks_complete": True}, "merge_consent", "approved-on-head"),
+    ({"reviews": [verdict(state="REQUEST_CHANGES", commit_id=HEAD, dismissed=True)]}, "await_review",
+     "no-verdict"),
+    ({"reviews": [verdict(submitted_at=None)]}, "unknown", "review-order-unknown"),
+])
+def test_audit_author_next_action(
+    tmp_path: Path, changes: dict[str, Any], action: str, reason: str,
+) -> None:
+    result = _author(setup(tmp_path), **changes)
+    assert (result["action"], result["reason"], result["actor_role"]) == (action, reason, "author")
+
+
+def test_audit_author_cites_review_evidence_and_ignores_self_review(tmp_path: Path) -> None:
+    selected = setup(tmp_path)
+    result = _author(selected, reviews=[
+        verdict(state="REQUEST_CHANGES", commit_id=HEAD),
+        verdict(id=12, user="author", commit_id=HEAD),
+    ])
+    assert result["actor"] == "author"
+    assert result["evidence"] == [
+        {"id": 9, "user": "reviewer", "state": "REQUEST_CHANGES", "commit_id": HEAD},
+    ]
+    plain = setup(tmp_path / "plain", activity=False)
+    assert _author(plain)["reason"] == "reviews-incomplete"

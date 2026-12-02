@@ -6,11 +6,15 @@ import hashlib
 import json
 from typing import Any
 
+from .repository_author import next_action as author_action
 from .repository_contract import RepositoryIdentity
 from .repository_subscriptions import RESPONSE_BYTES, _integer, _status
 
 PROTOCOL = "agent-pull-requests.repository-audit/v1"
-FACTS = ("head_sha", "base_sha", "author", "draft", "mergeable", "merged", "pr_state", "reviews_complete")
+FACTS = (
+    "head_sha", "base_sha", "author", "draft", "mergeable", "merged", "pr_state", "reviews_complete",
+    "checks_state", "checks_complete",
+)
 REVIEW = ("user", "state", "commit_id", "submitted_at", "dismissed")
 
 
@@ -19,6 +23,7 @@ def capability() -> dict[str, Any]:
     return {
         "protocol": PROTOCOL, "operation": "audit", "forge_reads": False, "effects": "none",
         "registrations": "own-consumer-opaque;foreign-counts", "response_bytes": RESPONSE_BYTES,
+        "perspectives": ["author", "reviewer"],
     }
 
 
@@ -92,7 +97,7 @@ def audit(
         return result
     selected = next((pull for pull in pulls if pull["number"] == number), None)
     result["pull"] = {"number": number, "outcome": "not_observed"} if selected is None else {
-        "outcome": "observed", **_pull(selected),
+        "outcome": "observed", **_pull(selected), "author": author_action(selected["facts"]),
     }
     if reviewer is not None:
         from .repository_reviewer import projection
