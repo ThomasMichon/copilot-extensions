@@ -43,6 +43,14 @@ current lookup clears advertised worktree targeting instead of retaining a
 previous machine name. Binding association and process-incarnation protections
 remain independent.
 
+Profiles can declare the same machine with different display text, readiness,
+capabilities or SSH connection settings. Those differences do not change reporter
+naming. Duplicate declarations must still agree on the machine key, hostname,
+alias, execution platform, physical family, compatibility aliases and SSH
+environment names/aliases. Profile order does not affect that comparison.
+After naming recovers, the next normal heartbeat restores targeting from the
+retained worktree/project association; no registry rewrite or restart is needed.
+
 An explicit configured hostname cannot be overridden by a matching logical
 key, alias or another platform's physical-family association. Legacy native/WSL
 profiles without SSH aliases remain valid naming declarations; this adapter

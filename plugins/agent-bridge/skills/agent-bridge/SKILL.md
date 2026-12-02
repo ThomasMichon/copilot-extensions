@@ -338,6 +338,17 @@ selector and delivery cursor. `--bridge` explicitly forces exact selection
 and refuses incompatible specialized options. See the
 [observation contract](../../docs/target-inventory.md#exact-local-conversation-observation).
 
+Use `read SESSION --message-id N --json` to inspect one original admitted live
+message and its receipt without moving a cursor or delivering it again.
+`message_body` contains the bounded input, not a reply or proof of understanding.
+The provider must advertise `live_message_inspection: 1`; older providers keep
+the receipt and report the body as `unsupported_by_daemon`. Exact inspection
+does not follow aliases to a later message. A miss reports
+`not_found_for_exact_session`, not non-admission. Control bodies are withheld.
+The body defaults to 4,000 characters; `--max-text-chars` also bounds it,
+up to 20,000. Read the truncation metadata before treating the returned prefix
+as complete. See [message inspection](../../docs/delegation-contract.md#original-admitted-message-inspection).
+
 Use `send ID "prompt"` to submit an ordinary prompt through the same
 exact local selector. It never ensures, resumes or replaces a conversation.
 The existing managed turn owner or registered inbox rechecks native identity

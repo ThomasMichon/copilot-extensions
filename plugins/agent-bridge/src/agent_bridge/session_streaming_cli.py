@@ -410,6 +410,31 @@ def _cmd_attention_wait(client: Any, args: argparse.Namespace, caller_id: str | 
         return
 
 
+def _message_inspection(
+    client: Any, target: str, represented_id: str, message_id: int,
+    max_text_chars: int | None,
+) -> dict[str, Any]:
+    """Exact original body plus receipt; older daemons keep the receipt-only read."""
+    from .client import BridgeClientError
+    inspect = getattr(client, "get_live_message_inspection", None)
+    try:
+        if inspect is None:
+            raise BridgeClientError(426, "this client cannot inspect message bodies")
+        data = dict(inspect(target, message_id, max_body_chars=max_text_chars))
+    except BridgeClientError as exc:
+        if exc.status not in (404, 426):
+            raise
+        availability = "unsupported_by_daemon" if exc.status == 426 else "not_found_for_exact_session"
+        return {
+            "message_receipt": client.get_live_message_receipt(represented_id, message_id),
+            "message_body": {
+                "session_id": target, "message_id": message_id,
+                "availability": availability, "reason": str(exc.detail),
+            },
+        }
+    return {"message_receipt": data.pop("receipt", None), "message_body": data}
+
+
 def _cmd_read(args: argparse.Namespace) -> None:
     from . import bridge_observation_cli
     from .client import BridgeClientError, BridgeConnectionError
@@ -444,9 +469,11 @@ def _cmd_read(args: argparse.Namespace) -> None:
         )
         message_id = getattr(args, "message_id", None)
         if message_id is not None:
-            payload["message_receipt"] = client.get_live_message_receipt(
-                represented["session_id"], message_id
-            )
+            payload.update(_message_inspection(
+                client, represented.get("message_inspection_session_id") or target,
+                represented["session_id"], message_id,
+                getattr(args, "max_text_chars", None),
+            ))
         if args.json:
             core._json_out(payload)
         else:
@@ -577,6 +604,27 @@ def _cmd_result(args: argparse.Namespace) -> None:
     _render_result_snapshot(payload, args.session_ref)
 
 
+def _render_message_body(body: dict[str, Any] | None) -> None:
+    if not body:
+        return
+    availability = body.get("availability")
+    if availability not in ("available", "withheld_control"):
+        print(f"    Message:   {availability} ({body.get('reason') or 'body unavailable'})")
+        return
+    print(f"    Message:   {body.get('sender')} [{body.get('kind')}, {body.get('delivery')}]")
+    if availability == "withheld_control":
+        print("      (control message body withheld)")
+        return
+    text = body.get("body") or ""
+    for line in text.splitlines() or [text]:
+        print(f"      {line}")
+    if body.get("truncated"):
+        print(
+            f"      (truncated: {body.get('returned_chars')} of {body.get('body_chars')} "
+            "characters; raise --max-text-chars to read more)"
+        )
+
+
 def _render_result_snapshot(payload: dict[str, Any], session_ref: str) -> None:
     identity = payload.get("identity") or {}
     state = payload.get("state") or {}
@@ -607,6 +655,7 @@ def _render_result_snapshot(payload: dict[str, Any], session_ref: str) -> None:
     print(f"    Inbox:     {json.dumps(inbox, ensure_ascii=False)}")
     if payload.get("message_receipt"):
         print(f"    Receipt:   {json.dumps(payload['message_receipt'], ensure_ascii=False)}")
+    _render_message_body(payload.get("message_body"))
 
     print(f"    Latest:    {latest.get('availability', 'unknown')}")
     latest_value = latest.get("value") or {}
@@ -662,9 +711,9 @@ def register_session_streaming_commands(sub: argparse._SubParsersAction[Any]) ->
     read_p.add_argument("--event", type=int, metavar="N", help="Random-access read of a single event id N. Does NOT move the delivery cursor.")
     read_p.add_argument("--tail", type=int, metavar="N", help="Random-access read of the last N events. Does NOT move the delivery cursor.")
     read_p.add_argument("--since", type=int, metavar="ID", help="Random-access read of events after event id ID (incremental only-new). Does NOT move the delivery cursor.")
-    read_p.add_argument("--message-id", type=int, help="Inspect this admitted live-message receipt alongside the bounded represented read")
+    read_p.add_argument("--message-id", type=int, help="Inspect this admitted live message's bounded original body and receipt alongside the bounded represented read; a session ID or retired alias is matched exactly, not followed to a successor")
     read_p.add_argument("--max-items", type=int, default=None, help="Represented read item bound (default 20, maximum 100)")
-    read_p.add_argument("--max-text-chars", type=int, default=None, help="Represented read text bound (default 6000, maximum 20000)")
+    read_p.add_argument("--max-text-chars", type=int, default=None, help="Represented read text bound (default 6000, maximum 20000); with --message-id it also bounds the message body (default 4000)")
     core._add_stream_args(read_p)
     bridge_observation_cli.register(read_p)
     read_p.set_defaults(func=_cmd_read)

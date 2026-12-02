@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -22,6 +23,7 @@ from agent_bridge.models import SendMessageRequest
 from agent_bridge.protocol import LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION
 from agent_bridge.routes import live_sessions
 from agent_bridge.send_outcome import run_send
+from agent_bridge.session_streaming_cli import _cmd_read
 from agent_bridge.session_targeting_cli import _deliver_to_live_session
 
 INVALID_REPLY_TIMEOUTS = [
@@ -30,8 +32,20 @@ INVALID_REPLY_TIMEOUTS = [
 ]
 
 
+def _receipt(db: Database, session_id: str, message_id: int) -> dict[str, Any]:
+    receipt = db.live_message_receipt(session_id, message_id)
+    assert receipt is not None
+    return receipt
+
+
+def _session(db: Database, session_id: str) -> dict[str, Any]:
+    session = db.get_live_session(session_id)
+    assert session is not None
+    return session
+
+
 @pytest.fixture
-def api(tmp_db):
+def api(tmp_db: Database) -> TestClient:
     app = FastAPI()
     app.state.db = tmp_db
     app.state.live_event_store = LiveEventStore()
@@ -44,15 +58,16 @@ def api(tmp_db):
     return TestClient(app)
 
 
-def _send(api, **extra):
+def _send(api: TestClient, **extra: object) -> dict[str, Any]:
     response = api.post("/api/v1/live-sessions/live-1/messages", json={
         "sender": "peer", "body": "update", "idempotency_key": "message-1", **extra,
     })
     assert response.status_code == 200, response.text
-    return response.json()
+    payload: dict[str, Any] = response.json()
+    return payload
 
 
-def _consumed(mid, **extra):
+def _consumed(mid: int, **extra: object) -> dict[str, Any]:
     return {
         "type": "user.message", "id": f"event-{mid}",
         "data": {
@@ -62,7 +77,24 @@ def _consumed(mid, **extra):
     }
 
 
-def test_busy_send_returns_admission_not_delivery_and_retry_preserves_id(api):
+@pytest.fixture(params=[False, True], ids=["retained", "legacy"])
+def legacy_admission(
+    request: pytest.FixtureRequest, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> bool:
+    if request.param:
+        original = tmp_db.enqueue_live_message_if_fresh
+
+        def enqueue(*args: Any, **kwargs: Any) -> tuple[int | None, str | None]:
+            # Exercise supported pre-retention rows through the legacy producer.
+            kwargs["enrolled_inbox"] = False
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(tmp_db, "enqueue_live_message_if_fresh", enqueue)
+    enabled: bool = request.param
+    return enabled
+
+
+def test_busy_send_returns_admission_not_delivery_and_retry_preserves_id(api: TestClient) -> None:
     started = time.monotonic()
     sent = _send(api)
     assert time.monotonic() - started < 1
@@ -72,7 +104,7 @@ def test_busy_send_returns_admission_not_delivery_and_retry_preserves_id(api):
     assert retry["duplicate"] and retry["receipt"] == sent["receipt"]
 
 
-def test_sdk_acceptance_does_not_mean_consumption(api, tmp_db):
+def test_sdk_acceptance_does_not_mean_consumption(api: TestClient, tmp_db: Database) -> None:
     sent = _send(api)
     mid = sent["message_id"]
     api.post("/api/v1/live-sessions/live-1/messages/ack", json={"ids": [mid]})
@@ -90,31 +122,35 @@ def test_sdk_acceptance_does_not_mean_consumption(api, tmp_db):
     assert next_id is None and reason == "session_busy"
 
 
-def test_consumption_before_ack_is_monotonic_and_nested_or_foreign_events_do_not_count(api, tmp_db):
+def test_consumption_before_ack_is_monotonic_and_nested_or_foreign_events_do_not_count(
+    api: TestClient, tmp_db: Database,
+) -> None:
     mid = _send(api)["message_id"]
     for extra in ({"agentId": "child"},):
         record_consumption(tmp_db, "live-1", [_consumed(mid, **extra)])
     foreign = _consumed(mid)
     foreign["data"]["source"] = "user"
     record_consumption(tmp_db, "live-1", [foreign])
-    assert tmp_db.live_message_receipt("live-1", mid)["stage"] == "admitted"
+    assert _receipt(tmp_db, "live-1", mid)["stage"] == "admitted"
     event = _consumed(mid)
     ingested = api.post("/api/v1/live-sessions/live-1/events", json={"events": [event]})
     assert ingested.status_code == 200, ingested.text
-    before = tmp_db.live_message_receipt("live-1", mid)
+    before = _receipt(tmp_db, "live-1", mid)
     assert before["stage"] == "consumed" and before["sdk_accepted_at"] is None
     assert api.get("/api/v1/live-sessions/live-1/messages").json()["messages"] == []
     tmp_db.update_live_turn_state("live-1", turn_state="idle", last_activity_at=time.time())
     api.post("/api/v1/live-sessions/live-1/messages/ack", json={"ids": [mid]})
-    assert tmp_db.get_live_session("live-1")["turn_state"] == "idle"
+    assert _session(tmp_db, "live-1")["turn_state"] == "idle"
     record_consumption(tmp_db, "live-1", [event])
-    after = tmp_db.live_message_receipt("live-1", mid)
+    after = _receipt(tmp_db, "live-1", mid)
     assert after["stage"] == "consumed" and after["consumed_at"] == before["consumed_at"]
     assert _send(api)["receipt"] == after
     assert api.get("/api/v1/live-sessions/wt-1/result").json()["state"]["pending_messages"]["value"] == []
 
 
-def test_mixed_ack_retry_does_not_mark_busy_for_an_older_unconsumed_acceptance(api, tmp_db):
+def test_mixed_ack_retry_does_not_mark_busy_for_an_older_unconsumed_acceptance(
+    api: TestClient, tmp_db: Database,
+) -> None:
     older = _send(api)["message_id"]
     assert tmp_db.ack_live_messages("live-1", [older], time.time() - 10) == 1
     current = tmp_db.enqueue_live_message("live-1", "peer", "current", time.time())
@@ -124,33 +160,37 @@ def test_mixed_ack_retry_does_not_mark_busy_for_an_older_unconsumed_acceptance(a
                         json={"ids": [older, current]})
     assert response.status_code == 200, response.text
     assert response.json()["acked"] == 1
-    assert tmp_db.get_live_session("live-1")["turn_state"] == "idle"
-    assert tmp_db.live_message_receipt("live-1", older)["stage"] == "sdk_accepted"
-    assert tmp_db.live_message_receipt("live-1", current)["stage"] == "consumed"
+    assert _session(tmp_db, "live-1")["turn_state"] == "idle"
+    assert _receipt(tmp_db, "live-1", older)["stage"] == "sdk_accepted"
+    assert _receipt(tmp_db, "live-1", current)["stage"] == "consumed"
 
 
-def test_consumption_batch_uses_one_observation_timestamp(api, tmp_db, monkeypatch):
+def test_consumption_batch_uses_one_observation_timestamp(
+    api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     first = _send(api)["message_id"]
     second = tmp_db.enqueue_live_message("live-1", "peer", "second", time.time())
-    calls = []
+    calls: list[None] = []
 
-    def clock():
+    def clock() -> float:
         calls.append(None)
         return 123.0 + len(calls)
 
     monkeypatch.setattr("agent_bridge.live_message_receipts.time.time", clock)
     record_consumption(tmp_db, "live-1", [_consumed(first), _consumed(second)])
     assert len(calls) == 1
-    assert tmp_db.live_message_receipt("live-1", first)["consumed_at"] == 124.0
-    assert tmp_db.live_message_receipt("live-1", second)["consumed_at"] == 124.0
+    assert _receipt(tmp_db, "live-1", first)["consumed_at"] == 124.0
+    assert _receipt(tmp_db, "live-1", second)["consumed_at"] == 124.0
 
 
 @pytest.mark.parametrize("delivery", ["queue", "steer", "interrupt"])
-def test_consumed_without_ack_settles_delivery_and_idle_admission(api, tmp_db, delivery):
+def test_consumed_without_ack_settles_delivery_and_idle_admission(
+    api: TestClient, tmp_db: Database, delivery: str,
+) -> None:
     mid = _send(api, delivery=delivery)["message_id"]
     assert api.get("/api/v1/live-sessions/live-1/messages").json()["messages"][0]["id"] == mid
     record_consumption(tmp_db, "live-1", [_consumed(mid)])
-    receipt = tmp_db.live_message_receipt("live-1", mid)
+    receipt = _receipt(tmp_db, "live-1", mid)
     assert receipt["stage"] == "consumed" and receipt["sdk_accepted_at"] is None
     assert api.get("/api/v1/live-sessions/live-1/messages").json()["messages"] == []
     assert _send(api, delivery=delivery)["receipt"] == receipt
@@ -168,7 +208,9 @@ def test_consumed_without_ack_settles_delivery_and_idle_admission(api, tmp_db, d
 
 
 @pytest.mark.parametrize("retirement", ["takeover", "expired", "wedged"])
-def test_consumed_without_ack_receipt_survives_pending_inbox_retirement(api, tmp_db, retirement):
+def test_consumed_without_ack_receipt_survives_pending_inbox_retirement(
+    api: TestClient, tmp_db: Database, retirement: str,
+) -> None:
     mid = _send(api)["message_id"]
     record_consumption(tmp_db, "live-1", [_consumed(mid)])
     before = tmp_db.live_message_receipt("live-1", mid)
@@ -187,7 +229,9 @@ def test_consumed_without_ack_receipt_survives_pending_inbox_retirement(api, tmp
     assert tmp_db.list_pending_live_messages("live-1") == []
 
 
-def test_receipt_is_session_scoped_and_inbox_read_is_bounded_cursor_neutral(api, tmp_db):
+def test_receipt_is_session_scoped_and_inbox_read_is_bounded_cursor_neutral(
+    api: TestClient, tmp_db: Database,
+) -> None:
     mid = _send(api)["message_id"]
     assert api.get(f"/api/v1/live-sessions/other/messages/{mid}/receipt").status_code == 404
     for index in range(3):
@@ -207,7 +251,122 @@ def test_receipt_is_session_scoped_and_inbox_read_is_bounded_cursor_neutral(api,
     assert body["state"]["liveness"] == "active"
 
 
-def test_same_process_rename_preserves_receipt_consumption_and_idempotency(api, tmp_db):
+@pytest.mark.parametrize("stage", ["admitted", "sdk_accepted", "consumed"])
+def test_message_inspection_reads_original_body_without_changing_receipt_or_inbox(
+    api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    original = "Original instruction\nnot a reply: \u2603"
+    mid = _send(api, body=original)["message_id"]
+    if stage == "sdk_accepted":
+        tmp_db.ack_live_messages("live-1", [mid], time.time())
+    elif stage == "consumed":
+        record_consumption(tmp_db, "live-1", [_consumed(mid)])
+    receipt = api.get(f"/api/v1/live-sessions/live-1/messages/{mid}/receipt").json()
+    before = [dict(row) for row in tmp_db.execute_read("SELECT * FROM live_messages")]
+    registration = tmp_db.get_live_session("live-1")
+
+    def refuse_write(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("message inspection must not write or move a cursor")
+
+    monkeypatch.setattr(tmp_db, "execute_write", refuse_write)
+    for _ in range(2):
+        response = api.get(f"/api/v1/live-sessions/live-1/messages/{mid}/inspection")
+        assert response.status_code == 200, response.text
+        inspected = response.json()
+        assert inspected["receipt"] == receipt
+        assert inspected["receipt"]["stage"] == stage
+        assert inspected["body"] == original
+        assert inspected["availability"] == "available"
+        assert (inspected["sender"], inspected["kind"], inspected["delivery"]) == (
+            "peer", "prompt", "steer",
+        )
+        assert inspected["returned_chars"] == inspected["body_chars"] == len(original)
+        assert not inspected["truncated"]
+    assert [dict(row) for row in tmp_db.execute_read("SELECT * FROM live_messages")] == before
+    assert tmp_db.get_live_session("live-1") == registration
+
+
+@pytest.mark.parametrize("limit", [None, 256, 20000])
+@pytest.mark.parametrize("original", [
+    pytest.param("line\n\u2603\x00\U0001f680" * 4000, id="embedded-nul"),
+    pytest.param("x" * 79999 + "\U0001f680\x00" + "\u2603" * 40000, id="split-utf8"),
+])
+def test_message_inspection_bounds_original_unicode_text(
+    api: TestClient, limit: int | None, original: str,
+) -> None:
+    mid = _send(api, body=original)["message_id"]
+    params: dict[str, int] = {} if limit is None else {"max_body_chars": limit}
+    response = api.get(
+        f"/api/v1/live-sessions/live-1/messages/{mid}/inspection", params=params,
+    )
+    assert response.status_code == 200, response.text
+    inspected = response.json()
+    expected_limit = 4000 if limit is None else limit
+    assert inspected["body"] == original[:expected_limit]
+    assert inspected["body_chars"] == len(original)
+    assert inspected["returned_chars"] == inspected["max_body_chars"] == expected_limit
+    assert inspected["truncated"]
+
+
+@pytest.mark.parametrize("kind", ["prompt", "control:stop"])
+def test_message_inspection_distinguishes_empty_body_from_withheld_control(
+    api: TestClient, tmp_db: Database, kind: str,
+) -> None:
+    mid = tmp_db.enqueue_live_message("live-1", "peer", "", time.time(), kind=kind)
+    response = api.get(f"/api/v1/live-sessions/live-1/messages/{mid}/inspection")
+    assert response.status_code == 200, response.text
+    inspected = response.json()
+    if kind == "prompt":
+        assert inspected["availability"] == "available"
+        assert inspected["body"] == "" and inspected["body_chars"] == 0
+    else:
+        assert inspected["availability"] == "withheld_control"
+        assert inspected["body"] is None and inspected["body_chars"] is None
+    assert inspected["returned_chars"] == 0 and not inspected["truncated"]
+
+
+@pytest.mark.parametrize("mid,limit", [(1, 0), (1, 20001), (0, 4000), (-1, 4000), (2**63, 4000)])
+def test_message_inspection_refuses_invalid_bounds(api: TestClient, mid: int, limit: int) -> None:
+    response = api.get(
+        f"/api/v1/live-sessions/live-1/messages/{mid}/inspection",
+        params={"max_body_chars": limit},
+    )
+    assert response.status_code == 422, response.text
+
+
+def test_message_inspection_preserves_original_target_but_never_follows_alias(
+    api: TestClient, tmp_db: Database,
+) -> None:
+    now = time.time()
+    for offset, sid in enumerate(("native-before", "native-after")):
+        tmp_db.register_live_session(
+            sid, machine="example-host", cwd="/example", worktree_id="wt-alias", repo=None,
+            branch=None, pid=77, role=None, now=now + offset, process_started_at=now - 10,
+        )
+        tmp_db.execute_write("UPDATE live_sessions SET cli_mode=1 WHERE session_id=?", (sid,))
+        response = api.post(f"/api/v1/live-sessions/{sid}/messages", json={
+            "sender": "peer", "body": sid, "idempotency_key": sid,
+        })
+        assert response.status_code == 200, response.text
+        if offset == 0:
+            original_id = response.json()["message_id"]
+        else:
+            successor_id = response.json()["message_id"]
+    assert tmp_db.resolve_live_session_id("native-before") == "native-after"
+    original = api.get(
+        f"/api/v1/live-sessions/native-before/messages/{original_id}/inspection",
+    )
+    assert original.status_code == 200, original.text
+    assert original.json()["body"] == "native-before"
+    for sid, mid in (("native-before", successor_id), ("live-1", original_id), ("wt-alias", successor_id)):
+        refused = api.get(f"/api/v1/live-sessions/{sid}/messages/{mid}/inspection")
+        assert refused.status_code == 404, refused.text
+        assert "native-after" not in refused.text
+
+
+def test_same_process_rename_preserves_receipt_consumption_and_idempotency(
+    api: TestClient, tmp_db: Database, legacy_admission: bool,
+) -> None:
     now = time.time()
     tmp_db.register_live_session(
         "alias-old", machine="example-host", cwd="/example", worktree_id="wt-alias", repo=None,
@@ -226,7 +385,7 @@ def test_same_process_rename_preserves_receipt_consumption_and_idempotency(api, 
     observed = api.get(f"/api/v1/live-sessions/alias-old/messages/{mid}/receipt")
     assert observed.status_code == 200, observed.text
     assert observed.json()["stage"] == "consumed"
-    assert observed.json()["session_id"] == "alias-new"
+    assert observed.json()["session_id"] == ("alias-new" if legacy_admission else "alias-old")
     assert api.get("/api/v1/live-sessions/alias-old/messages").json()["messages"] == []
     assert tmp_db.list_pending_live_messages("alias-new") == []
     retry = api.post("/api/v1/live-sessions/alias-old/messages", json={
@@ -236,7 +395,7 @@ def test_same_process_rename_preserves_receipt_consumption_and_idempotency(api, 
     assert retry["receipt"] == observed.json()
 
 
-def test_receipt_survives_database_reopen_and_v25_migration(tmp_path):
+def test_receipt_survives_database_reopen_and_v25_migration(tmp_path: Path) -> None:
     path = tmp_path / "old.db"
     with sqlite3.connect(path) as conn:
         conn.executescript(
@@ -266,7 +425,9 @@ def test_receipt_survives_database_reopen_and_v25_migration(tmp_path):
 
 
 @pytest.mark.parametrize("old_version", [25, 26])
-def test_migration_preserves_legacy_acceptance_without_inventing_pending_consumption(tmp_path, old_version):
+def test_migration_preserves_legacy_acceptance_without_inventing_pending_consumption(
+    tmp_path: Path, old_version: int,
+) -> None:
     path = tmp_path / "legacy.db"
     now = time.time()
     with sqlite3.connect(path) as conn:
@@ -284,9 +445,10 @@ def test_migration_preserves_legacy_acceptance_without_inventing_pending_consump
         if old_version == 25:
             conn.execute("ALTER TABLE live_messages DROP COLUMN consumed_at")
         conn.execute("UPDATE schema_version SET version=?", (old_version,))
+    assert legacy is not None
     db = Database(path)
     try:
-        before = db.live_message_receipt("live-1", legacy)
+        before = _receipt(db, "live-1", legacy)
         assert before["stage"] == "sdk_accepted" and before["consumed_at"] is None
         assert before["sdk_accepted_at"] == now
         assert db.inspect_live_inbox("live-1", 10) == []
@@ -309,13 +471,13 @@ def test_migration_preserves_legacy_acceptance_without_inventing_pending_consump
     db = Database(path)
     try:
         assert db.live_message_receipt("live-1", legacy) == before
-        assert db.live_message_receipt("live-1", current)["stage"] == "consumed"
+        assert _receipt(db, "live-1", current)["stage"] == "consumed"
     finally:
         db.close()
 
 
 @pytest.mark.asyncio
-async def test_reply_wait_ignores_unrelated_completion_nested_text_and_empty_tool_turn():
+async def test_reply_wait_ignores_unrelated_completion_nested_text_and_empty_tool_turn() -> None:
     log = EventLog()
     log.append("agent_message", {"text": "unrelated"})
     log.append("turn_complete", {"stop_reason": "end_turn"})
@@ -329,7 +491,7 @@ async def test_reply_wait_ignores_unrelated_completion_nested_text_and_empty_too
     assert reply["replied"] and reply["reply"] == "observed after consumption"
 
 
-def test_reply_timeout_does_not_change_admitted_message_or_trigger_retry(api):
+def test_reply_timeout_does_not_change_admitted_message_or_trigger_retry(api: TestClient) -> None:
     first = _send(api, wait=True, wait_timeout=0.01)
     assert not first["replied"] and first["receipt"]["stage"] == "admitted"
     retry = _send(api, wait=True, wait_timeout=10)
@@ -338,8 +500,9 @@ def test_reply_timeout_does_not_change_admitted_message_or_trigger_retry(api):
 
 
 @pytest.mark.parametrize("replied", [False, True])
-def test_same_process_rename_during_reply_wait_returns_current_identity(
+def test_same_process_rename_during_reply_wait_preserves_receipt_identity(
     api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, replied: bool,
+    legacy_admission: bool,
 ) -> None:
     now = time.time()
     tmp_db.register_live_session(
@@ -359,32 +522,38 @@ def test_same_process_rename_during_reply_wait_returns_current_identity(
 
     monkeypatch.setattr(live_sessions, "await_turn_reply", renamed)
     result = _send(api, wait=True, wait_timeout=0.1)
-    assert result["session_id"] == result["receipt"]["session_id"] == "live-renamed"
+    expected_id = "live-renamed" if legacy_admission else "live-1"
+    assert result["session_id"] == result["receipt"]["session_id"] == expected_id
     assert result["receipt_current"] and result["replied"] is replied
     retry = _send(api, wait=True)
     assert retry["duplicate"] and retry["message_id"] == result["message_id"]
-    assert retry["session_id"] == "live-renamed"
+    assert retry["session_id"] == expected_id
 
 
-def test_retirement_during_reply_wait_preserves_admission_and_reports_lost_evidence(api, tmp_db, monkeypatch):
-    async def retired(_log, **_kwargs):
+def test_retirement_during_reply_wait_distinguishes_retained_and_lost_evidence(
+    api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, legacy_admission: bool,
+) -> None:
+    async def retired(_log: EventLog, **_kwargs: object) -> dict[str, object]:
         tmp_db.deregister_live_session("live-1")
         return {"replied": False, "reply": None, "stop_reason": None}
 
     monkeypatch.setattr(live_sessions, "await_turn_reply", retired)
     result = _send(api, wait=True, wait_timeout=0.1)
     assert result["ok"] and result["receipt"]["stage"] == "admitted"
-    assert result["receipt_current"] is False
-    assert result["receipt_error"] == "live-message receipt is no longer retained"
+    assert result["receipt_current"] is not legacy_admission
+    assert result["receipt_error"] == (
+        "live-message receipt is no longer retained" if legacy_admission else None
+    )
 
 
 def test_retirement_between_admission_and_receipt_read_is_not_a_failed_send(
     api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    legacy_admission: bool,
 ) -> None:
     original = tmp_db.enqueue_live_message_if_fresh
 
-    def retired(*args, **kwargs):
+    def retired(*args: Any, **kwargs: Any) -> tuple[int | None, str | None]:
         admitted = original(*args, **kwargs)
         tmp_db.deregister_live_session("live-1")
         return admitted
@@ -393,8 +562,11 @@ def test_retirement_between_admission_and_receipt_read_is_not_a_failed_send(
     result = _send(api, wait=True, wait_timeout=10)
     assert result["ok"] and result["message_id"] > 0
     assert result["receipt"]["stage"] == "admitted"
-    assert result["receipt_current"] is False and result["receipt_error"]
-    assert api.get(f"/api/v1/live-sessions/live-1/messages/{result['message_id']}/receipt").status_code == 404
+    assert result["receipt_current"] is not legacy_admission
+    assert bool(result["receipt_error"]) is legacy_admission
+    assert api.get(
+        f"/api/v1/live-sessions/live-1/messages/{result['message_id']}/receipt",
+    ).status_code == (404 if legacy_admission else 200)
 
     class Client:
         def send_live_message(self, _session_id: str, **_kwargs: object) -> dict[str, object]:
@@ -407,21 +579,28 @@ def test_retirement_between_admission_and_receipt_read_is_not_a_failed_send(
     )
     output = capsys.readouterr()
     assert "receipt: admitted" in output.out
-    assert "observe: agent-bridge read live-1 --json" in output.out
-    assert "--message-id" not in output.out
-    assert "receipt observation is unavailable" in output.out
-    assert "receipt is no longer retained" in output.err
+    if legacy_admission:
+        assert "observe: agent-bridge read live-1 --json" in output.out
+        assert "--message-id" not in output.out
+        assert "receipt observation is unavailable" in output.out
+        assert "receipt is no longer retained" in output.err
+    else:
+        assert f"observe: agent-bridge read live-1 --message-id {result['message_id']} --json" in output.out
+        assert "receipt observation is unavailable" not in output.out
+        assert not output.err
 
 
 @pytest.mark.parametrize("timeout", [-1, 601, float("inf"), float("nan")])
-def test_reply_wait_timeout_is_finite_and_bounded(timeout):
+def test_reply_wait_timeout_is_finite_and_bounded(timeout: float) -> None:
     with pytest.raises(ValueError):
         SendMessageRequest(sender="peer", body="update", wait_timeout=timeout)
 
 
 @pytest.mark.parametrize("timeout", INVALID_REPLY_TIMEOUTS)
 @pytest.mark.parametrize("as_json", [False, True])
-def test_cli_invalid_reply_wait_refuses_before_delivery(monkeypatch, capsys, timeout, as_json):
+def test_cli_invalid_reply_wait_refuses_before_delivery(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], timeout: float, as_json: bool,
+) -> None:
     monkeypatch.setattr(cli, "_live_sender_label", lambda _args: pytest.fail("must not prepare delivery"))
     args = argparse.Namespace(
         json=as_json, target="live-1", no_wait=False, wait_reply=True, reply_timeout=timeout,
@@ -441,7 +620,9 @@ def test_cli_invalid_reply_wait_refuses_before_delivery(monkeypatch, capsys, tim
 
 
 @pytest.mark.parametrize("timeout", INVALID_REPLY_TIMEOUTS)
-def test_client_invalid_reply_wait_makes_no_transport_request(monkeypatch, timeout):
+def test_client_invalid_reply_wait_makes_no_transport_request(
+    monkeypatch: pytest.MonkeyPatch, timeout: float,
+) -> None:
     client = BridgeClient("http://127.0.0.1:1", "test")
     monkeypatch.setattr(client, "_request", lambda *_args, **_kwargs: pytest.fail("must not request"))
     with pytest.raises(BridgeClientError, match="finite number of seconds") as error:
@@ -450,36 +631,43 @@ def test_client_invalid_reply_wait_makes_no_transport_request(monkeypatch, timeo
 
 
 @pytest.mark.parametrize("timeout,effective", [(None, 120.0), (0.0, 0.0), (600.0, 600.0)])
-def test_client_reply_wait_uses_validated_bound_plus_transport_margin(monkeypatch, timeout, effective):
+def test_client_reply_wait_uses_validated_bound_plus_transport_margin(
+    monkeypatch: pytest.MonkeyPatch, timeout: float | None, effective: float,
+) -> None:
     client = BridgeClient("http://127.0.0.1:1", "test")
     monkeypatch.setattr(client, "daemon_supports", lambda version, **_kwargs: version == LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION)
-    calls = []
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
-    def request(*args, **kwargs):
+    def request(*args: Any, **kwargs: Any) -> dict[str, object]:
         calls.append((args, kwargs))
         return {"protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION} if args[:2] == ("GET", "/health") else {}
 
     monkeypatch.setattr(client, "_request", request)
     client.send_live_message("live-1", sender="peer", body="update", wait=True, wait_timeout=timeout)
-    request, options = calls[-1]
+    posted, options = calls[-1]
     assert [args[:2] for args, _kwargs in calls] == [
         ("GET", "/health"), ("POST", "/api/v1/live-sessions/live-1/messages"),
     ]
     assert all(options["allow_retry"] is False for _args, options in calls)
     assert options["request_timeout"] == effective + 15
-    assert request[2]["wait"] is True
+    assert posted[2]["wait"] is True
     if timeout is None:
-        assert "wait_timeout" not in request[2]
+        assert "wait_timeout" not in posted[2]
     else:
-        assert request[2]["wait_timeout"] == effective
+        assert posted[2]["wait_timeout"] == effective
 
 
-def test_receipt_only_send_does_not_use_ignored_reply_timeout(monkeypatch, capsys):
+def test_receipt_only_send_does_not_use_ignored_reply_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     client = BridgeClient("http://127.0.0.1:1", "test")
-    calls = []
-    monkeypatch.setattr(client, "_request", lambda *args, **kwargs: calls.append((args, kwargs)) or {
-        "message_id": 7, "receipt": {"stage": "admitted"},
-    })
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def request(*args: Any, **kwargs: Any) -> dict[str, object]:
+        calls.append((args, kwargs))
+        return {"message_id": 7, "receipt": {"stage": "admitted"}}
+
+    monkeypatch.setattr(client, "_request", request)
     monkeypatch.setattr(cli, "_live_sender_label", lambda _args: "peer")
     monkeypatch.setattr(cli, "_live_reply_to", lambda _args: None)
     args = argparse.Namespace(json=True, no_wait=False, wait_reply=False, reply_timeout=float("nan"))
@@ -556,9 +744,11 @@ def test_cli_legacy_reply_wait_reports_typed_refusal_without_sending(
 
 
 @pytest.mark.parametrize("stage,delivered", [("admitted", False), ("sdk_accepted", False), ("consumed", True)])
-def test_live_cli_defaults_to_receipt_and_explicit_wait_is_opt_in(monkeypatch, capsys, stage, delivered):
+def test_live_cli_defaults_to_receipt_and_explicit_wait_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stage: str, delivered: bool,
+) -> None:
     class Client:
-        def send_live_message(self, sid, **kwargs):
+        def send_live_message(self, sid: str, **kwargs: Any) -> dict[str, object]:
             self.wait = kwargs["wait"]
             return {"message_id": 7, "session_id": sid, "receipt": {"stage": stage}}
 
@@ -577,10 +767,13 @@ def test_live_cli_defaults_to_receipt_and_explicit_wait_is_opt_in(monkeypatch, c
 
 @pytest.mark.parametrize("receipt", [None, {}, {"stage": None}])
 @pytest.mark.parametrize("as_json", [False, True])
-def test_cli_missing_receipt_stage_does_not_invent_admission(monkeypatch, capsys, receipt, as_json):
+def test_cli_missing_receipt_stage_does_not_invent_admission(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    receipt: dict[str, object] | None, as_json: bool,
+) -> None:
     class Client:
-        def send_live_message(self, sid, **kwargs):
-            result = {"message_id": 7, "session_id": sid}
+        def send_live_message(self, sid: str, **kwargs: Any) -> dict[str, Any]:
+            result: dict[str, Any] = {"message_id": 7, "session_id": sid}
             if receipt is not None:
                 result["receipt"] = receipt
             return result
@@ -605,10 +798,10 @@ def test_cli_missing_receipt_stage_does_not_invent_admission(monkeypatch, capsys
 @pytest.mark.parametrize("stage", ["admitted", "sdk_accepted", "consumed"])
 @pytest.mark.parametrize("current", [None, False, True])
 def test_cli_observation_hint_uses_message_id_only_for_current_receipt_evidence(
-    monkeypatch, capsys, stage, current,
-):
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stage: str, current: bool | None,
+) -> None:
     class Client:
-        def send_live_message(self, sid, **kwargs):
+        def send_live_message(self, sid: str, **kwargs: Any) -> dict[str, object]:
             return {"message_id": 7, "session_id": sid, "receipt": {"stage": stage},
                     "receipt_current": current}
 
@@ -634,12 +827,16 @@ def test_cli_wait_output_distinguishes_duplicate_and_uses_current_identity(
 ) -> None:
     client = BridgeClient("http://127.0.0.1:1", "test")
     monkeypatch.setattr(client, "daemon_supports", lambda version, **_kwargs: version == LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION)
-    monkeypatch.setattr(client, "_request", lambda method, path, *_args, **_kwargs: (
-        {"protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION} if (method, path) == ("GET", "/health") else {
+
+    def request(method: str, path: str, *_args: object, **_kwargs: object) -> dict[str, object]:
+        if (method, path) == ("GET", "/health"):
+            return {"protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION}
+        return {
             "message_id": 7, "session_id": "live-renamed", "duplicate": duplicate,
             "receipt": {"stage": "admitted"}, "receipt_current": True, "replied": False,
         }
-    ))
+
+    monkeypatch.setattr(client, "_request", request)
     monkeypatch.setattr(cli, "_live_sender_label", lambda _args: "peer")
     monkeypatch.setattr(cli, "_live_reply_to", lambda _args: None)
     args = argparse.Namespace(
@@ -660,20 +857,22 @@ def test_cli_wait_output_distinguishes_duplicate_and_uses_current_identity(
 
 
 @pytest.mark.parametrize("tail", [0, 2, 100])
-def test_live_read_uses_bounded_result_not_acp_cursor(monkeypatch, capsys, tail):
+def test_live_read_uses_bounded_result_not_acp_cursor(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tail: int,
+) -> None:
     class Client:
-        def daemon_supports(self, _version):
+        def daemon_supports(self, _version: int) -> bool:
             return True
 
-        def resolve_live_result_target(self, _target):
+        def resolve_live_result_target(self, _target: str) -> dict[str, object]:
             return {"session_id": "live-1"}
 
-        def get_live_result_snapshot(self, target, **kwargs):
+        def get_live_result_snapshot(self, target: str, **kwargs: Any) -> dict[str, object]:
             assert target == "live-1"
             self.bounds = kwargs
             return {"identity": {"snapshot_session_id": "live-1"}, "state": {"liveness": "active"}}
 
-        def get_live_message_receipt(self, sid, mid):
+        def get_live_message_receipt(self, sid: str, mid: int) -> dict[str, object]:
             assert (sid, mid) == ("live-1", 7)
             return {"message_id": mid, "stage": "sdk_accepted"}
 
@@ -685,33 +884,36 @@ def test_live_read_uses_bounded_result_not_acp_cursor(monkeypatch, capsys, tail)
     monkeypatch.setattr(cli, "_get_client", read_client)
     args = argparse.Namespace(session_id="wt-1", caller=None, json=True, tail=tail,
                               message_id=7, max_text_chars=256)
-    cli._cmd_read(args)
+    _cmd_read(args)
     result = json.loads(capsys.readouterr().out)
     assert result["state"]["liveness"] == "active"
     assert result["message_receipt"]["stage"] == "sdk_accepted"
     assert client.bounds == {"max_items": tail, "max_text_chars": 256}
 
 
-@pytest.mark.parametrize("with_receipt", [False, True])
+@pytest.mark.parametrize("with_receipt,inspection", [(False, False), (True, False), (True, True)])
 def test_live_read_pins_snapshot_and_receipt_across_worktree_rollover(
     api: TestClient, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], with_receipt: bool,
+    capsys: pytest.CaptureFixture[str], with_receipt: bool, inspection: bool,
 ) -> None:
     mid = _send(api)["message_id"]
     client = BridgeClient("http://127.0.0.1:1", "test")
     monkeypatch.setattr(client, "daemon_supports", lambda _version, **_kwargs: True)
 
     def request(
-        method: str, path: str, *, params: dict[str, object] | None = None,
+        method: str, path: str, *, params: dict[str, Any] | None = None,
         allow_retry: bool = True, _endpoint: str | None = None,
     ) -> dict[str, object]:
         assert not allow_retry
         assert _endpoint == "http://127.0.0.1:1"
         if path == "/health":
-            return {"protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION}
+            return {
+                "protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
+                "capabilities": {"live_message_inspection": 1} if inspection else {},
+            }
         response = api.request(method, path, params=params)
         assert response.status_code == 200, response.text
-        payload = response.json()
+        payload: dict[str, object] = response.json()
         if path == "/api/v1/live-sessions/result-target":
             assert payload["session_id"] == "live-1"
             tmp_db.register_live_session(
@@ -724,7 +926,7 @@ def test_live_read_pins_snapshot_and_receipt_across_worktree_rollover(
 
     monkeypatch.setattr(client, "_request", request)
     monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: client)
-    cli._cmd_read(argparse.Namespace(
+    _cmd_read(argparse.Namespace(
         session_id="wt-1", caller=None, json=True, message_id=mid if with_receipt else None,
     ))
     result = json.loads(capsys.readouterr().out)
@@ -732,6 +934,11 @@ def test_live_read_pins_snapshot_and_receipt_across_worktree_rollover(
     if with_receipt:
         assert result["message_receipt"]["session_id"] == "live-1"
         assert result["message_receipt"]["message_id"] == mid
+        if inspection:
+            assert result["message_body"]["session_id"] == "live-1"
+            assert result["message_body"]["body"] == "update"
+        else:
+            assert result["message_body"]["availability"] == "unsupported_by_daemon"
     else:
         assert "message_receipt" not in result
 
@@ -751,7 +958,7 @@ def test_stopped_daemon_read_reports_unavailable_without_starting(
     monkeypatch.setattr(cli, "_ensure_daemon", lambda: starts.append("started"))
     args = argparse.Namespace(session_id="live-1", caller=None, json=True, message_id=message_id)
     with pytest.raises(SystemExit) as refused:
-        cli._cmd_read(args)
+        _cmd_read(args)
     assert refused.value.code == 1
     assert starts == []
     assert "Read evidence unavailable; the daemon was not started" in capsys.readouterr().err
@@ -781,14 +988,203 @@ def test_remote_observation_hint_names_hosting_machine(
 
 
 @pytest.mark.parametrize("name,value", [("max_items", 0), ("max_items", 101), ("max_text_chars", 255), ("max_text_chars", 20001)])
-def test_live_read_bounds_are_refused_not_silently_replaced(api, name, value):
+def test_live_read_bounds_are_refused_not_silently_replaced(api: TestClient, name: str, value: int) -> None:
     response = api.get("/api/v1/live-sessions/wt-1/result", params={name: value})
     assert response.status_code == 422
 
 
-def test_receipt_client_refuses_unsupported_daemon_without_request(monkeypatch):
+def test_receipt_client_refuses_unsupported_daemon_without_request(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient("http://127.0.0.1:1", "test")
     monkeypatch.setattr(client, "daemon_supports", lambda _version, **_kwargs: False)
     monkeypatch.setattr(client, "_request", lambda *_args, **_kwargs: pytest.fail("must not request"))
     with pytest.raises(BridgeClientError, match=f"protocol {LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION}"):
         client.get_live_message_receipt("live-1", 7)
+
+
+@pytest.mark.parametrize("capability", [None, 0, True, 1])
+def test_inspection_client_requires_capability_from_serving_daemon(
+    monkeypatch: pytest.MonkeyPatch, capability: int | bool | None,
+) -> None:
+    client = BridgeClient("http://127.0.0.1:1", "test")
+    calls: list[tuple[str, str]] = []
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, object]:
+        calls.append((method, path))
+        assert kwargs["allow_retry"] is False
+        if path == "/health":
+            return {
+                "protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
+                "capabilities": {"live_message_inspection": capability},
+            }
+        assert path == "/api/v1/live-sessions/live-1/messages/7/inspection"
+        assert kwargs["params"] == {"max_body_chars": 256}
+        return {"body": "original"}
+
+    monkeypatch.setattr(client, "_request", request)
+    if type(capability) is int and capability == 1:
+        assert client.get_live_message_inspection("live-1", 7, max_body_chars=256)["body"] == "original"
+        assert len(calls) == 2
+    else:
+        with pytest.raises(BridgeClientError, match="required capability live_message_inspection") as error:
+            client.get_live_message_inspection("live-1", 7, max_body_chars=256)
+        assert error.value.status == 426
+        assert calls == [("GET", "/health")]
+
+
+@pytest.mark.parametrize("status", [404, 426, 503])
+def test_inspection_cli_fallback_is_explicit_and_does_not_hide_other_errors(status: int) -> None:
+    from agent_bridge.session_streaming_cli import _message_inspection
+
+    class Client:
+        def get_live_message_inspection(self, sid: str, mid: int, **kwargs: Any) -> dict[str, object]:
+            assert (sid, mid) == ("retired-alias", 7)
+            raise BridgeClientError(status, "inspection unavailable")
+
+        def get_live_message_receipt(self, sid: str, mid: int) -> dict[str, object]:
+            assert status != 503, "an inspection failure must not silently fall back"
+            assert (sid, mid) == ("live-1", 7)
+            return {"message_id": mid, "stage": "sdk_accepted"}
+
+    if status == 503:
+        with pytest.raises(BridgeClientError):
+            _message_inspection(Client(), "retired-alias", "live-1", 7, None)
+    else:
+        result = _message_inspection(Client(), "retired-alias", "live-1", 7, None)
+        assert result["message_receipt"]["stage"] == "sdk_accepted"
+        assert result["message_body"]["session_id"] == "retired-alias"
+        assert result["message_body"]["availability"] == (
+            "unsupported_by_daemon" if status == 426 else "not_found_for_exact_session"
+        )
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_live_read_renders_original_message_and_receipt(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], as_json: bool,
+) -> None:
+    class Client:
+        def daemon_supports(self, _version: int) -> bool:
+            return True
+
+        def resolve_live_result_target(self, target: str) -> dict[str, object]:
+            assert target == "live-1"
+            return {"session_id": target}
+
+        def get_live_result_snapshot(self, target: str, **kwargs: Any) -> dict[str, object]:
+            return {"identity": {"snapshot_session_id": target}}
+
+        def get_live_message_inspection(self, sid: str, mid: int, *, max_body_chars: int) -> dict[str, object]:
+            assert (sid, mid, max_body_chars) == ("live-1", 7, 256)
+            return {
+                "session_id": sid, "message_id": mid, "sender": "peer", "kind": "prompt",
+                "delivery": "steer", "availability": "available", "body": "original\ninstruction",
+                "returned_chars": 20, "body_chars": 30, "max_body_chars": max_body_chars,
+                "truncated": True, "receipt": {"message_id": mid, "stage": "admitted"},
+            }
+
+    monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: Client())
+    _cmd_read(argparse.Namespace(
+        session_id="live-1", caller=None, json=as_json, message_id=7, max_text_chars=256,
+    ))
+    output = capsys.readouterr().out
+    if as_json:
+        result = json.loads(output)
+        assert result["message_body"]["body"] == "original\ninstruction"
+        assert result["message_receipt"]["stage"] == "admitted"
+    else:
+        assert "Message:   peer [prompt, steer]" in output
+        assert "      original\n      instruction\n" in output
+        assert "(truncated: 20 of 30 characters;" in output
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+def test_module_cli_reads_original_body_over_loopback_without_moving_state(
+    api: TestClient, tmp_db: Database, tmp_path: Path, as_json: bool,
+) -> None:
+    from agent_procutil import direct_python, no_window_kwargs
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    from agent_bridge.live_message_inspection import (
+        LIVE_MESSAGE_INSPECTION_CAPABILITY, LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
+    )
+
+    original = "Original instruction\nkeep \u2603 exact"
+    mid = _send(api, body=original)["message_id"]
+    tmp_db.ack_live_messages("live-1", [mid], time.time())
+    before = [dict(row) for row in tmp_db.execute_read("SELECT * FROM live_messages")]
+    registration = tmp_db.get_live_session("live-1")
+    requested: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested.append(self.path.split("?", 1)[0])
+            if self.path == "/health":
+                payload = json.dumps({
+                    "protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
+                    "capabilities": {
+                        LIVE_MESSAGE_INSPECTION_CAPABILITY: LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
+                    },
+                }).encode()
+                status = 200
+            else:
+                response = api.get(self.path)
+                payload, status = response.content, response.status_code
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self) -> None:
+            requested.append("POST " + self.path)
+            self.send_response(405)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever)
+    worker.start()
+    config = tmp_path / "cli-config"
+    config.mkdir()
+    (config / "auth.yaml").write_text("token: fixture-token\n", encoding="utf-8")
+    interpreter, interpreter_env = direct_python(sys.executable)
+    env = {
+        **os.environ, **interpreter_env, "PYTHONUTF8": "1",
+        "AGENT_BRIDGE_CONFIG_DIR": str(config), "AGENT_BRIDGE_NO_ENSURE": "1",
+        "AGENT_BRIDGE_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+    }
+    command = [interpreter, "-m", "agent_bridge"]
+    if as_json:
+        command.append("--json")
+    command += ["read", "wt-1", "--message-id", str(mid), "--max-text-chars", "256"]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8",
+            timeout=30, env=env, **no_window_kwargs(),
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert result.returncode == 0, result.stderr
+    assert f"/api/v1/live-sessions/live-1/messages/{mid}/inspection" in requested
+    assert not [path for path in requested if path.startswith("POST ")]
+    if as_json:
+        observed = json.loads(result.stdout)
+        assert observed["message_body"]["body"] == original
+        assert observed["message_body"]["session_id"] == "live-1"
+        assert observed["message_body"]["truncated"] is False
+        assert observed["message_receipt"]["message_id"] == mid
+        assert observed["message_receipt"]["stage"] == "sdk_accepted"
+    else:
+        assert "Message:   peer [prompt, steer]" in result.stdout
+        assert "      Original instruction\n      keep \u2603 exact\n" in result.stdout
+    assert [dict(row) for row in tmp_db.execute_read("SELECT * FROM live_messages")] == before
+    assert tmp_db.get_live_session("live-1") == registration

@@ -45,6 +45,9 @@ from ..native_send_settlement import CAPABILITY as NATIVE_SEND_SETTLEMENT_CAPABI
 from ..managed_messages import CAPABILITY as MANAGED_MESSAGES_CAPABILITY
 from ..client_worktree_exact_resume import CAPABILITY as WORKTREE_EXACT_RESUME_CAPABILITY
 from ..managed_exact_stop import CAPABILITY as MANAGED_EXACT_STOP_CAPABILITY
+from ..live_message_inspection import (
+    LIVE_MESSAGE_INSPECTION_CAPABILITY, LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
+)
 
 router = APIRouter()
 
@@ -122,6 +125,7 @@ async def health(request: Request) -> dict[str, Any]:
             "retained_delivery_reattempt": 1,
             "native_consumption_inbox": 1,
             "versioned_messages": 1,
+            LIVE_MESSAGE_INSPECTION_CAPABILITY: LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
         },
         "drain_contract": {"minimum": DRAIN_CONTRACT_VERSION, "maximum": DRAIN_CONTRACT_VERSION},
         "ssh_carriers": get_default_manager().carrier_diagnostics(),
