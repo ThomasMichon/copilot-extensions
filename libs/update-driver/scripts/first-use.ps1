@@ -405,19 +405,37 @@ $selected = [IO.File]::ReadAllText($selector).Trim()
 if ($selected -cne ('foundation-' + $progress.source_hash)) {
     throw 'Selected foundation differs from its completed construction.'
 }
-if ($plugin -ceq 'agent-dispatch') {
+function Set-DispatchFoundationEnvironment {
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][object]$Progress)
     $bootstrap = Join-Path $Root ('bootstrap\' + $progress.operation_id)
-    $ownedUv = Join-Path $bootstrap 'tool\uv.exe'
-    if ([IO.File]::Exists($ownedUv)) {
-        $null = [CopilotExtensions.NativeFoundationState]::CheckPath($ownedUv, $false, $false)
-        $env:PATH = [IO.Path]::GetDirectoryName($ownedUv) + ';' + $env:PATH
+    $prerequisitePath = Join-Path $bootstrap 'prerequisites.json'
+    $null = [CopilotExtensions.NativeFoundationState]::CheckPath($prerequisitePath, $false, $false)
+    if ((Get-Item -LiteralPath $prerequisitePath).Length -gt 4096) {
+        throw 'Oversized foundation prerequisite result.'
     }
+    $prerequisites = [IO.File]::ReadAllText($prerequisitePath) | ConvertFrom-Json
+    $fields = @($prerequisites.PSObject.Properties.Name | Sort-Object)
+    if (($fields -join ',') -cne 'operation_id,python,schema,source_hash,uv,version' -or
+        $prerequisites.schema -cne 'copilot-extensions.foundation-prerequisites' -or
+        $prerequisites.version -ne 1 -or
+        $prerequisites.operation_id -cne $progress.operation_id -or
+        $prerequisites.source_hash -cne $progress.source_hash -or
+        $prerequisites.python -cne (Join-Path $bootstrap 'venv\Scripts\python.exe') -or
+        $prerequisites.uv -isnot [string] -or
+        -not [IO.Path]::IsPathRooted($prerequisites.uv) -or
+        -not [IO.File]::Exists($prerequisites.uv)) {
+        throw 'Foundation prerequisites are unavailable or differ from the completed operation.'
+    }
+    $env:PATH = [IO.Path]::GetDirectoryName($prerequisites.uv) + ';' + $env:PATH
     $ownedPython = Join-Path $bootstrap 'python'
     if ([IO.Directory]::Exists($ownedPython)) {
         $null = [CopilotExtensions.NativeFoundationState]::CheckPath($ownedPython, $true, $false)
         $env:UV_PYTHON_INSTALL_DIR = $ownedPython
         $env:UV_CACHE_DIR = Join-Path $bootstrap 'cache'
     }
+}
+if ($plugin -ceq 'agent-dispatch') {
+    Set-DispatchFoundationEnvironment -Root $Root -Progress $progress
 }
 $slot = Join-Path $target ('versions\' + $selected)
 $python = Join-Path $slot 'Scripts\python.exe'

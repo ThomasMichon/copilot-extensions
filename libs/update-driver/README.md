@@ -1173,7 +1173,7 @@ values when absent on submission. Windows provisioning passes the original
 live custody witness through the real native installer driver rather than
 submitting a second request.
 The Windows first-use owner forwards its completed foundation operation's
-private UV directory and managed-Python store. PATH and UV-store/cache values
+recorded UV directory and private managed-Python store. PATH and UV-store/cache values
 remain bound to the queued submitter rather than a later worker.
 The manual [`dispatch-recipes` portfolio](docs/dispatch-recipes.md) qualifies real cold construction and
 installed module/distribution/help consumers, original caller Job/group loss,
