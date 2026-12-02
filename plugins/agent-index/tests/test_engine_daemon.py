@@ -243,6 +243,17 @@ def test_manager_recorded_engine_slot_is_preferred(
     assert report["provisioned"] is True
 
 
+def test_selected_engine_without_resolver_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    (apps / "agent-index/versions/1.0.0/.runtime-bootstrap/versioned_runtime.py").unlink()
+    root = apps / daemon.ENGINE_APPLICATION
+    _manager_engine_slot(root, "0.1.0")
+    with pytest.raises(FileNotFoundError, match="resolver is unavailable"):
+        daemon.engine_venv_python(root)
+
+
 def test_explicit_engine_home_overrides_manager_slot(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

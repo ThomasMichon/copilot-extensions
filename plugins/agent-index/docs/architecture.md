@@ -893,7 +893,7 @@ real windowless parent and refuses visible windows or foreground transitions.
 | zdd routing table | `~/.agent-index/active.json` | active service endpoint |
 | Legacy rendezvous | `~/.agent-index/run/endpoint.json` | fallback diagnostics |
 | Durable index/task data | `~/.agent-index/data/` | shared across service versions |
-| Durable engine runtime | Explicit `AGENT_INDEX_ENGINE_HOME`; else Manager's sibling `<apps>/agent-index-engine/versions/<version>` once its active slot is recorded; else legacy `~/.agent-index/engine/versions/<version-or-repair>` | independently selected, completed heavy embedding stack |
+| Durable engine runtime | Engine root: explicit `AGENT_INDEX_ENGINE_HOME`; else Manager's sibling `<apps>/agent-index-engine` once its `current-version` or `last-known-good` selector exists; else legacy `~/.agent-index/engine`. The selectors choose the active slot under `<root>/versions/<version>` | independently selected, completed heavy embedding stack |
 | Machine config | `~/.agent-index/config.yaml` or `AGENT_INDEX_CONFIG` | role, device, client endpoints |
 | Repo config | Checked-in defaults: `<repo>/.agent-index/config.yaml`; repo-local overlay: `<repo>/.copilot-extensions/agent-index/config.yaml` | corpus defaults, optional local indexer designation, and additive corpus overlays |
 

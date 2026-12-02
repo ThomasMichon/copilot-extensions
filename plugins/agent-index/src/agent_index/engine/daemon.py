@@ -129,6 +129,8 @@ def engine_venv_python(home: Path | None = None) -> Path:
     home = home or engine_home()
     if _has_engine_selector(home):
         helper = _engine_resolver_source(home)
+        if not helper.is_file():
+            raise FileNotFoundError("Durable engine runtime resolver is unavailable")
         spec = importlib.util.spec_from_file_location("_agent_index_engine_runtime", helper)
         if spec is None or spec.loader is None:
             raise FileNotFoundError("Durable engine runtime resolver is unavailable")
