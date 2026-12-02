@@ -1175,6 +1175,9 @@ submitting a second request.
 The Windows first-use owner forwards its completed foundation operation's
 recorded UV directory and private managed-Python store. PATH and UV-store/cache values
 remain bound to the queued submitter rather than a later worker.
+Installer smoke controls are unsupported by this fixed production recipe:
+all admission fronts refuse them, and accepted requests clear unrelated worker
+smoke controls before execution rather than reporting a smoke-only success.
 The manual [`dispatch-recipes` portfolio](docs/dispatch-recipes.md) qualifies real cold construction and
 installed module/distribution/help consumers, original caller Job/group loss,
 and synthetic isolated task/unit effects. Windows original-caller survival uses

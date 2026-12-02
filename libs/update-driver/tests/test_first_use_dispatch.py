@@ -658,6 +658,7 @@ def test_dispatch_fixed_action_keeps_native_options_context_custody_and_result(
     "missing-retained", "missing-scheduling", "missing-driver", "missing-action-controls",
     "missing-bootstrap-ps1", "missing-bootstrap-sh", "missing-python-version",
     "missing-provider-roots", "missing-runtime-identity",
+    "smoke", "smoke-sleep", "smoke-grandchild",
     "installation-policy",
 ])
 def test_dispatch_refusal_precedes_acquisition_queue_and_publication(
@@ -682,6 +683,12 @@ def test_dispatch_refusal_precedes_acquisition_queue_and_publication(
             "cell": "AGENT_DISPATCH_INSTALLATION_ID",
             "installation-policy": "AGENT_DISPATCH_INSTALLATION_CONFIG",
         }[reason], "foreign")
+    elif reason in {"smoke", "smoke-sleep", "smoke-grandchild"}:
+        monkeypatch.setenv({
+            "smoke": "COPILOT_PLUGIN_INSTALL_SMOKE",
+            "smoke-sleep": "COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP",
+            "smoke-grandchild": "COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD",
+        }[reason], "1")
     elif reason in {"managed", "malformed"}:
         module = primitive(payload)
         arguments = dict(payload_root=payload, plugin_id="agent-dispatch",
@@ -796,6 +803,24 @@ def test_dispatch_routing_controls_restore_submitter_before_worker_startup(
         controls if submitted else dict.fromkeys(controls)
     )
     assert not installation.exists()
+
+
+@pytest.mark.parametrize("action", ["stamp", "provision"])
+def test_dispatch_worker_smoke_controls_cannot_replace_the_recipe(
+    owning_dispatch: OwningPayload, area: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    payload, installation, project = owning_dispatch
+    for key in provision.DISPATCH_SMOKE_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    root = area / "queue"
+    accepted = provision.enqueue(payload, installation, project, root=root, installer_action=action)
+    for key in provision.DISPATCH_SMOKE_KEYS:
+        monkeypatch.setenv(key, "1")
+    drain(root=root)
+    result = _request(accepted.id, root)
+    assert result.state == "completed" and result.exit_code == 7, result.log_path.read_text()
+    assert (installation / "executed").read_text() == action
+    assert not (installation / "smoke.json").exists()
 
 
 @pytest.mark.parametrize("action", ["stamp", "provision"])

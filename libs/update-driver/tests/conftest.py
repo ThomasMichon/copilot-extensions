@@ -350,7 +350,10 @@ def owning_dispatch(owning_payload: OwningPayload) -> OwningPayload:
     ).replace("[bool]$NoService", "[bool]$Unsupported").replace(
         "[IO.Directory]::CreateDirectory",
         "if (" + " -or ".join("$env:AGENT_DISPATCH_" + key for key in controls) +
-        ") { exit 94 }\n[IO.Directory]::CreateDirectory", 1,
+        ") { exit 94 }\n"
+        "if ($env:COPILOT_PLUGIN_INSTALL_SMOKE -or $env:COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP -or "
+        "$env:COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD) { exit 95 }\n"
+        "[IO.Directory]::CreateDirectory", 1,
     ).replace(
         "exit 7\n",
         "[IO.File]::AppendAllText((Join-Path $InstallDir 'wsl-client-history'), "
@@ -365,7 +368,10 @@ def owning_dispatch(owning_payload: OwningPayload) -> OwningPayload:
     posix.write_text(posix.read_text().replace(
         "mkdir -p", "[[ " + " && ".join(
             '-z "${AGENT_DISPATCH_' + key + ':-}"' for key in controls
-        ) + " ]]\n[[ \"$#\" == 3 ]]\nmkdir -p", 1,
+        ) + " ]]\n[[ \"$#\" == 3 ]]\n"
+        '[[ -z "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" && '
+        '-z "${COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP:-}" && '
+        '-z "${COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD:-}" ]] || exit 95\nmkdir -p', 1,
     ).replace(
         "exit 7\n",
         'printf "[%s]\\n" "${AGENT_DISPATCH_WSL_WINDOWS_CLIENT:-}" >>"$3/wsl-client-history"\n'
