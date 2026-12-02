@@ -255,6 +255,8 @@ def _bare(**facts: Any) -> dict[str, Any]:
     (_bare(), "merge_consent", "approved-on-head"),
     (_bare(checks_complete=None), "await_checks", "checks-pending"),
     (_bare(head_sha=None), "unknown", "head-unavailable"),
+    (_bare(checks_state=None), "unknown", "checks-state-unknown"),
+    (_bare(checks_state=""), "unknown", "checks-state-unknown"),
     (_bare(reviews=None), "unknown", "reviews-incomplete"),
     (_bare(merged=None, draft=None, mergeable=None, pr_state=None), "merge_consent", "approved-on-head"),
     ({"observed_at": 100}, "unknown", "facts-unavailable"),

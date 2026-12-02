@@ -86,7 +86,7 @@ Actions are `none` (merged or closed), `rebase` (conflict), `mark_ready`
 (draft), `address_review` (changes requested on the current head),
 `re_request_review` (changes requested only on an earlier head), `fix_checks`,
 `await_review`, `await_checks` and `merge_consent` (approved on the current
-head with checks complete). Each reviewer's latest standing verdict counts;
+head with checks complete and explicitly successful). Each reviewer's latest standing verdict counts;
 comments, pending and dismissed reviews and the author's own reviews do not.
 Missing review coverage, author or ordering evidence, or a failed latest
 refresh, or an observation outside the `max_age_seconds` freshness window

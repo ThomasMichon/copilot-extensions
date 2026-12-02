@@ -28,6 +28,8 @@ def _latest(
         evidence = review_evidence(row, observed_at)
         if evidence is None:
             return None
+        if not isinstance(user, str):
+            return None
         key = user.casefold()
         if key not in latest or (evidence.submitted_at, evidence.review_id) > (
             latest[key][0].submitted_at, latest[key][0].review_id,
@@ -103,4 +105,6 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
                        actor=author, evidence=earlier)
     if facts.get("checks_complete") is not True or facts.get("checks_state") == "pending":
         return _result("await_checks", "checks-pending", actor=author, evidence=approved)
+    if facts.get("checks_state") != "success":
+        return _result("unknown", "checks-state-unknown", actor=author, evidence=approved)
     return _result("merge_consent", "approved-on-head", actor=author, evidence=approved)
