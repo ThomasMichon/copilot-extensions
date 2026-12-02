@@ -1,0 +1,9 @@
+{
+  "comment": "Guide implementation owners to test a real consumer path before broad hardening.",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}

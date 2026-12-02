@@ -12,6 +12,12 @@ evidence the next action should produce. A useful result can eliminate a
 hypothesis; it need not be a passing test. Age, tokens, passing schema checks,
 new journal entries and completed child PRs do not themselves advance the root.
 
+For an implementation assignment, try the smallest path through a real
+consumer before expanding the test matrix. Run it or show concrete evidence
+of where and why it cannot work. Do required safety checks, reproduce the
+problem when needed, and keep focused tests in that first pass. This orders
+the work; it does not waive CI, review or release gates.
+
 After the same failure recurs without relevant changed inputs or a changed
 experiment, diagnose the limiting stage with the smallest discriminating
 control instead of rerunning the same broad suite. Separate observer waits,
