@@ -58,15 +58,27 @@ def _ordinary(path: Path) -> Path:
     return path
 
 
+# Matches the installer's bound for the same declarations; a frozen wheel
+# binding for a large dependency closure can exceed 64 KiB. Planning retains
+# every declaration, so the whole footprint also has an aggregate budget.
+_DECLARATION_LIMIT = 4 << 20
+_FOOTPRINT_DECLARATION_LIMIT = 16 << 20
+
+
 def _read(path: Path) -> bytes:
     _ordinary(path)
     info = path.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
-        raise ValueError(f"application declaration must be a bounded ordinary file: {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"application declaration must be a regular file: {path}")
+    if info.st_size > _DECLARATION_LIMIT:
+        raise ValueError(
+            f"application declaration exceeds its {_DECLARATION_LIMIT}-byte bound "
+            f"({info.st_size} bytes): {path}"
+        )
     with path.open("rb") as stream:
-        content = stream.read(65537)
-    if len(content) > 65536:
-        raise ValueError(f"application declaration exceeds its byte bound: {path}")
+        content = stream.read(_DECLARATION_LIMIT + 1)
+    if len(content) > _DECLARATION_LIMIT:
+        raise ValueError(f"application declaration exceeds its {_DECLARATION_LIMIT}-byte bound: {path}")
     return content
 
 
@@ -128,6 +140,7 @@ def plan(
     applications: dict[str, Application] = {}
     commands: dict[str, str] = {}
     environments: set[str] = set()
+    retained = 0
     for row in record["apps"]:
         if (
             not isinstance(row, dict) or set(row) != {"name", "version", "dependencies"}
@@ -149,6 +162,11 @@ def plan(
         if any(os.path.lexists(source / entry) for entry in (".venv", "state")):
             raise ValueError("application footprint must not contain a prepared environment or runtime state")
         declaration = _read(source / "application.json")
+        retained += len(declaration)
+        if retained > _FOOTPRINT_DECLARATION_LIMIT:
+            raise ValueError(
+                f"application declarations exceed the {_FOOTPRINT_DECLARATION_LIMIT}-byte footprint budget"
+            )
         app = json.loads(declaration, object_pairs_hook=_unique)
         _validate_declaration(app)
         if (

@@ -297,6 +297,8 @@ def test_project_owned_callbacks_use_declared_arguments_without_a_central_app_na
     assert install_callbacks("agent-logger") == ([], [])
     assert install_callbacks("agent-pull-requests-service") == ([], [])
     assert install_callbacks("agent-chat-service") == ([], [])
+    for name in ("agent-index", "agent-index-service", "agent-index-engine"):
+        assert install_callbacks(name) == ([], [])
     assert install_callbacks("example-worker") == (None, None)
 
 
