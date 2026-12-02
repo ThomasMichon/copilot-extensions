@@ -1,6 +1,7 @@
 """Dispatch's fixed legacy recipes, separately from ordinary publisher adoption."""
 
 from collections.abc import Callable, Generator, Iterator
+from contextlib import nullcontext
 import base64
 import faulthandler
 import json
@@ -17,9 +18,6 @@ from typing import Protocol, cast
 import zipfile
 
 import pytest
-from _pytest.capture import CaptureManager
-from _pytest.faulthandler import fault_handler_stderr_fd_key
-from _pytest.terminal import TerminalReporter
 from packaging.version import Version
 
 from agent_procutil import no_window_kwargs
@@ -47,6 +45,12 @@ from test_first_use_vault_bootstrap import receipt_completed_count as _receipt_c
 OwningPayload = tuple[Path, Path, Path]
 Diagnostic = Callable[[], str]
 Phase = Callable[[str], None]
+
+
+class DiagnosticTerminal(Protocol):
+    def write_line(self, line: str) -> None: ...
+
+    def flush(self) -> None: ...
 
 
 class NativeCommand(Protocol):
@@ -123,52 +127,64 @@ def _dispatch_faulthandler_is_nonexiting(config: pytest.Config) -> bool:
         return True
 
 
-def test_dispatch_faulthandler_accepts_legacy_option_registry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    option = "faulthandler_exit_on_timeout"
-    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    config = pytest.Config.fromdictargs({}, ["--noconftest", "-p", "no:faulthandler"])
-    try:
-        with pytest.raises(ValueError) as missing:
-            config.getini(option)
-        assert isinstance(missing.value.__cause__, KeyError)
-        assert _dispatch_faulthandler_is_nonexiting(config) is True
-    finally:
-        config._ensure_unconfigure()
+def _assert_dispatch_faulthandler_option(area: Path, value: str | None) -> None:
+    target = area / "test_empty_option_probe.py"
+    target.write_text("", encoding="utf-8")
+    script = (
+        "import sys, pytest\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        "from test_first_use_dispatch import _dispatch_faulthandler_is_nonexiting\n"
+        f"value = {value!r}\n"
+        "option = 'faulthandler_exit_on_timeout'\n"
+        "class Options:\n"
+        "    def pytest_addoption(self, parser):\n"
+        "        if value is not None:\n"
+        "            parser.addini(option, 'controlled exit option', type='bool', default=False)\n"
+        "    def pytest_configure(self, config):\n"
+        "        if value is None:\n"
+        "            with pytest.raises(ValueError) as missing:\n"
+        "                config.getini(option)\n"
+        "            assert isinstance(missing.value.__cause__, KeyError)\n"
+        "            assert _dispatch_faulthandler_is_nonexiting(config) is True\n"
+        "        elif value == 'invalid-boolean':\n"
+        "            with pytest.raises((ValueError, pytest.UsageError)):\n"
+        "                _dispatch_faulthandler_is_nonexiting(config)\n"
+        "        else:\n"
+        "            assert _dispatch_faulthandler_is_nonexiting(config) is (value == 'false')\n"
+        "        print('dispatch-option-validated')\n"
+        "args = ['--noconftest', '-p', 'no:faulthandler', '-p', 'no:cacheprovider',\n"
+        f"        '-o', 'addopts=', '--collect-only', '-q', {str(target)!r}]\n"
+        "if value is not None:\n"
+        "    args.extend(['-o', option + '=' + value])\n"
+        "raise SystemExit(pytest.main(args, plugins=[Options()]))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script], cwd=area,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""},
+        capture_output=True, text=True, timeout=20, **no_window_kwargs(),
+    )
+    assert result.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, result.stdout + result.stderr
+    assert "dispatch-option-validated" in result.stdout
+
+
+def test_dispatch_faulthandler_accepts_legacy_option_registry(area: Path) -> None:
+    _assert_dispatch_faulthandler_option(area, None)
 
 
 @pytest.mark.parametrize("value", ["false", "true", "invalid-boolean"])
 def test_dispatch_faulthandler_preserves_registered_option_semantics(
-    monkeypatch: pytest.MonkeyPatch, value: str,
+    area: Path, value: str,
 ) -> None:
-    option = "faulthandler_exit_on_timeout"
-    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
-    class FixtureOptions:
-        def pytest_addoption(self, parser: pytest.Parser) -> None:
-            parser.addini(option, "controlled exit option", type="bool", default=False)
-
-    config = pytest.Config.fromdictargs({}, [
-        "--noconftest", "-p", "no:faulthandler", "-o", f"{option}={value}",
-    ])
-    try:
-        config.pluginmanager.register(FixtureOptions())
-        if value == "invalid-boolean":
-            with pytest.raises((ValueError, pytest.UsageError)):
-                _dispatch_faulthandler_is_nonexiting(config)
-        else:
-            assert _dispatch_faulthandler_is_nonexiting(config) is (value == "false")
-    finally:
-        config._ensure_unconfigure()
+    _assert_dispatch_faulthandler_option(area, value)
 
 
 def _render_dispatch_failed_call(item: pytest.Item, report: pytest.TestReport) -> None:
     try:
-        terminal = cast(TerminalReporter | None, item.config.pluginmanager.getplugin("terminalreporter"))
+        terminal = cast(DiagnosticTerminal | None, item.config.pluginmanager.getplugin("terminalreporter"))
         if terminal is None:
             return
         terminal.write_line("[dispatch-recipe-report] original failed call")
-        report.toterminal(terminal._tw)
+        terminal.write_line(report.longreprtext)
         terminal.flush()
     except BaseException:
         # Only the optional diagnostic copy is best-effort, never ordinary hook dispatch.
@@ -196,12 +212,18 @@ def test_dispatch_failure_trace_report_errors_are_best_effort(
             raise RuntimeError("controlled diagnostic failure")
 
     terminal = SimpleNamespace(
-        _tw=object(), write_line=lambda _line: step("header"), flush=lambda: step("flush"),
+        write_line=lambda line: step("header") if line else None, flush=lambda: step("flush"),
     )
     item = cast(pytest.Item, SimpleNamespace(config=SimpleNamespace(pluginmanager=SimpleNamespace(
         getplugin=lambda _name: None if stage == "missing" else terminal,
     ))))
-    report = cast(pytest.TestReport, SimpleNamespace(toterminal=lambda _writer: step("render")))
+    class Report:
+        @property
+        def longreprtext(self) -> str:
+            step("render")
+            return ""
+
+    report = cast(pytest.TestReport, Report())
     _render_dispatch_failed_call(item, report)
     stages = ["header", "render", "flush"]
     assert events == ([] if stage == "missing" else stages[:stages.index(stage) + 1])
@@ -231,9 +253,11 @@ def _register_dispatch_failure_trace(request: pytest.FixtureRequest, *, active: 
     timeout = float(config.getini("faulthandler_timeout") or 0)
     if timeout != 60 or not _dispatch_faulthandler_is_nonexiting(config):
         return
-    plugin = _DispatchColdFailureTrace(
-        cast(pytest.Item, request.node), timeout, config.stash[fault_handler_stderr_fd_key],
-    )
+    capture = cast(pytest.CaptureFixture[str], request.getfixturevalue("capfd"))
+    with capture.disabled():
+        stderr = os.dup(sys.stderr.fileno())
+    config.add_cleanup(lambda: os.close(stderr))
+    plugin = _DispatchColdFailureTrace(cast(pytest.Item, request.node), timeout, stderr)
     config.pluginmanager.register(plugin, "dispatch-cold-failure-trace")
     request.addfinalizer(lambda: config.pluginmanager.unregister(plugin))
 
@@ -298,14 +322,17 @@ def test_dispatch_failure_trace_registration_preserves_protocol_and_debugger_own
     timer_calls: list[str] = []
     events: list[str] = []
     finalizers: list[Callable[[], object]] = []
+    cleanup: list[Callable[[], object]] = []
     monkeypatch.setattr(faulthandler, "dump_traceback_later", lambda *a, **k: timer_calls.append("arm"))
     monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later", lambda: timer_calls.append("cancel"))
+    monkeypatch.setattr(os, "dup", lambda _fd: 7)
+    monkeypatch.setattr(os, "close", lambda _fd: events.append("close"))
     config = SimpleNamespace(
         getoption=lambda name, default=False: name == debugger,
         getini=lambda name: {
             "faulthandler_timeout": 60, "faulthandler_exit_on_timeout": False,
         }[name],
-        stash={fault_handler_stderr_fd_key: 7},
+        add_cleanup=cleanup.append,
         pluginmanager=SimpleNamespace(
             register=lambda *a: events.append("register"),
             unregister=lambda *a: events.append("unregister"),
@@ -313,6 +340,7 @@ def test_dispatch_failure_trace_registration_preserves_protocol_and_debugger_own
     )
     request = cast(pytest.FixtureRequest, SimpleNamespace(
         config=config, node=object(), addfinalizer=finalizers.append,
+        getfixturevalue=lambda _name: SimpleNamespace(disabled=nullcontext),
     ))
     _register_dispatch_failure_trace(request, active=False)
     assert events == []
@@ -321,10 +349,13 @@ def test_dispatch_failure_trace_registration_preserves_protocol_and_debugger_own
     for finalize in finalizers:
         finalize()
     assert events == ([] if debugger else ["register", "unregister"])
+    for close in cleanup:
+        close()
+    assert events == ([] if debugger else ["register", "unregister", "close"])
     assert timer_calls == []
 
 
-def _dispatch_phase_reporter(capture: CaptureManager, *, active: bool) -> Phase:
+def _dispatch_phase_reporter(capture: pytest.CaptureFixture[str] | None, *, active: bool) -> Phase:
     allowed = {
         "fixture-enter", "materialize-start", "materialize-ready", "body-enter", "body-exit",
         "setup-start", "setup-ready", "caller-start", "caller-acknowledged",
@@ -342,7 +373,8 @@ def _dispatch_phase_reporter(capture: CaptureManager, *, active: bool) -> Phase:
         if not active or phase in emitted:
             return
         emitted.add(phase)
-        with capture.global_and_fixture_disabled():
+        assert capture is not None
+        with capture.disabled():
             print(
                 f"[dispatch-recipe-phase] phase={phase} elapsed={time.monotonic() - started:.3f}s",
                 file=sys.stderr, flush=True,
@@ -353,10 +385,10 @@ def _dispatch_phase_reporter(capture: CaptureManager, *, active: bool) -> Phase:
 
 @pytest.fixture
 def dispatch_cold_phase(request: pytest.FixtureRequest) -> Phase:
-    capture = cast(CaptureManager, request.config.pluginmanager.getplugin("capturemanager"))
     active = os.name == "nt" and request.node.name == (
         "test_actual_dispatch_original_provision_survives_caller_loss"
     )
+    capture = cast(pytest.CaptureFixture[str], request.getfixturevalue("capfd")) if active else None
     _register_dispatch_failure_trace(request, active=active)
     phase = _dispatch_phase_reporter(
         capture, active=active,
@@ -399,7 +431,7 @@ def test_dispatch_diagnostic_phases_are_bounded_and_context_free(
     output = Output()
     monkeypatch.setattr(sys, "stderr", output)
     monkeypatch.setattr(time, "monotonic", lambda: 10.0)
-    capture = cast(CaptureManager, SimpleNamespace(global_and_fixture_disabled=disabled))
+    capture = cast(pytest.CaptureFixture[str], SimpleNamespace(disabled=disabled))
     phase = _dispatch_phase_reporter(capture, active=True)
     phase("receipt-wait")
     phase("receipt-wait")
@@ -436,6 +468,28 @@ def test_installed_fixture_provenance_uses_its_private_copilot_home(
     assert source["locator"]["marketplaceKey"] == "fixture-market"
     assert settings.read_bytes() == before and not installation.exists()
     assert list(foreign.iterdir()) == []
+
+
+def test_dispatch_cold_environment_excludes_shared_runner_tools(
+    owning_dispatch: OwningPayload, area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _payload, installation, project = owning_dispatch
+    foreign = area / "runner-tools"
+    foreign.mkdir()
+    for name in ("python", "python3", "uv"):
+        executable = foreign / (name + ".exe" if os.name == "nt" else name)
+        executable.write_text("fixture tool; never run", encoding="utf-8")
+        executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(foreign) + os.pathsep + os.environ.get("PATH", ""))
+    for key in ("UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR"):
+        monkeypatch.setenv(key, str(foreign / key))
+    environment = cold_environment(installation, project, area, python_prerequisite=False)
+    assert str(foreign) not in environment["PATH"].split(os.pathsep)
+    for name in ("python", "python3", "uv"):
+        assert shutil.which(name, path=environment["PATH"]) is None
+    for key in ("UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR"):
+        assert Path(environment[key]).parent == installation.parent
+        assert not (foreign / key).exists()
 
 
 @pytest.mark.portfolio_tier("T2")
@@ -537,7 +591,7 @@ def test_dispatch_faulthandler_preserves_failed_body_through_finite_finalizer(
         "        def broken_report(*args, **kwargs):\n"
         "            events.append('render-error')\n"
         "            raise RuntimeError('controlled diagnostic renderer failure')\n"
-        "        monkeypatch.setattr(pytest.TestReport, 'toterminal', broken_report)\n"
+        "        monkeypatch.setattr(pytest.TestReport, 'longreprtext', property(broken_report))\n"
         "    _register_dispatch_failure_trace(request, active=True)\n"
         "    yield\n"
         "    assert events[:2] == ['cancel', 'arm']\n"
@@ -1060,6 +1114,36 @@ def replace_systemctl_adapter(adapter: Path) -> None:
     (adapter / "systemctl").unlink(missing_ok=True)
     shutil.copyfile(Path(__file__).parent / "fixtures/dispatch-systemctl.sh", adapter / "systemctl")
     (adapter / "systemctl").chmod(0o700)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows synthetic task registration")
+def test_dispatch_task_fixture_enable_state_is_persisted(area: Path) -> None:
+    module = area / "ScheduledTasks.psm1"
+    shutil.copyfile(Path(__file__).parent / "fixtures/dispatch-scheduled-tasks.psm1", module)
+    (area / "agent-dispatch.json").write_text(json.dumps({
+        "TaskName": "agent-dispatch", "State": "Ready", "Settings": {"Enabled": True},
+    }), encoding="utf-8")
+    script = area / "task-controls.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "Import-Module $args[0] -Force -DisableNameChecking\n"
+        "$observed = @(foreach ($operation in @('Disable', 'Enable', 'Start', 'Stop')) {\n"
+        "    & \"$operation-ScheduledTask\" -TaskName 'agent-dispatch'\n"
+        "    $task = Get-ScheduledTask -TaskName 'agent-dispatch'\n"
+        "    @{ state = $task.State; enabled = $task.Settings.Enabled }\n"
+        "})\n"
+        "ConvertTo-Json -InputObject $observed -Compress\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [*command_for(script)[:-1], str(module)], cwd=area,
+        capture_output=True, text=True, timeout=20, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == [
+        {"state": "Disabled", "enabled": False}, {"state": "Ready", "enabled": True},
+        {"state": "Running", "enabled": True}, {"state": "Ready", "enabled": True},
+    ]
 
 
 def dispatch_effect_adapter(payload: Path, env: dict[str, str], area: Path) -> Path:
