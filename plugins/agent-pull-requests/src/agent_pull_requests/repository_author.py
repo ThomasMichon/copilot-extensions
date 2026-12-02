@@ -18,14 +18,15 @@ def _latest(
     """Latest qualified standing verdict per reviewer, or ``None`` for unqualified evidence."""
     latest: dict[str, Standing] = {}
     for row in reviews:
-        if row["state"] in _IGNORED or row["dismissed"] is True:
+        user = row["user"]
+        if row["state"] in _IGNORED | _COMMENTS or row["dismissed"] is True or (
+            isinstance(user, str) and user.casefold() == author.casefold()
+        ):
             continue
         evidence = review_evidence(row, observed_at)
         if evidence is None:
             return None
         key = row["user"].casefold()
-        if row["state"] in _COMMENTS or key == author.casefold():
-            continue
         if key not in latest or (evidence.submitted_at, evidence.review_id) > (
             latest[key][0].submitted_at, latest[key][0].review_id,
         ):

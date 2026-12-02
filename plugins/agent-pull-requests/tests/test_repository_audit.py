@@ -176,6 +176,9 @@ GREEN = {"checks_state": "success", "checks_complete": True}
     (None, {"reviews": [verdict(commit_id=HEAD, submitted_at="")], **GREEN},
      "unknown", "review-evidence-unavailable"),
     (None, {"reviews": [verdict(submitted_at=None)]}, "unknown", "review-evidence-unavailable"),
+    (None, {"reviews": [APPROVED_HEAD, verdict(id=11, state="COMMENT", commit_id=None),
+                        verdict(id=12, user="author", commit_id=None, submitted_at=None)], **GREEN},
+     "merge_consent", "approved-on-head"),
 ])
 def test_audit_author_next_action(
     tmp_path: Path, before: list[dict[str, Any]] | None, changes: dict[str, Any], action: str, reason: str,
