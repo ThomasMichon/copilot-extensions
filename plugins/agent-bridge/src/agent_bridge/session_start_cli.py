@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,70 +17,38 @@ def _core() -> ModuleType:
     return core
 
 
-def _created_at(session: dict[str, Any]) -> float | None:
-    from datetime import datetime
-
-    try:
-        return datetime.fromisoformat(str(session.get("created_at")).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
 @contextmanager
-def _launch_notice_watch(
-    client: Any, agent_name: str, caller_id: str | None, *, worktree_id: str | None = None,
-) -> Iterator[None]:
-    """Print the daemon's read-only launch notice once while ``create`` blocks.
+def _launch_wait_hint() -> Iterator[None]:
+    """Print one generic stderr hint if ``create`` still waits after ``session_new_notice``.
 
-    The request has no session id yet, so a notice is attributed to this
-    creation only when exactly one session started since this request matches
-    its caller (or agent) and worktree. Ambiguity prints no repository advice.
+    A local timer only: the request has no session id yet, so it names no repo or
+    extension. ``status <session>`` carries the exact per-repo diagnosis.
     """
-    stop = threading.Event()
-    started = time.time() - 2.0  # same-host clock; small skew margin
+    try:
+        delay = float(_core()._phased_timeouts().session_new_notice)
+    except Exception:
+        delay = 0.0
 
-    def candidates(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [
-            session for session in sessions
-            if session.get("status") in ("created", "starting")
-            and (session.get("caller_id") == caller_id if caller_id
-                 else session.get("agent_name") == agent_name)
-            and (worktree_id is None or session.get("worktree_id") == worktree_id)
-            and (_created_at(session) or 0.0) >= started
-        ]
+    def hint() -> None:
+        from .extension_approvals import ISSUE_URL
 
-    def watch() -> None:
-        try:
-            delay = float(_core()._phased_timeouts().session_new_notice)
-        except Exception:
-            return
-        if delay <= 0 or stop.wait(delay):
-            return
-        while True:
-            try:
-                mine = candidates(client.list_sessions())
-            except Exception:
-                mine = []
-            noticed = [session for session in mine if session.get("launch_notice")]
-            if noticed and not stop.is_set():
-                if len(mine) == 1:
-                    line = f"Session {mine[0].get('session_id')} is still starting. {mine[0]['launch_notice']}"
-                else:
-                    line = (
-                        "A session is still starting and may be waiting on a session-start "
-                        "extension approval; see `agent-bridge status <session>` for its diagnosis."
-                    )
-                print(f"[!] {line}", file=sys.stderr, flush=True)
-                return
-            if stop.wait(5.0):
-                return
+        print(
+            f"[!] Still waiting for Copilot to start the session ({delay:.0f}s). A common cause "
+            "is a session-start extension waiting for launch approval "
+            f"({ISSUE_URL}); run `agent-bridge status <session>` once it is listed "
+            "to see the exact extensions.",
+            file=sys.stderr, flush=True,
+        )
 
-    threading.Thread(target=watch, name="bridge-launch-notice", daemon=True).start()
+    timer = threading.Timer(delay, hint) if delay > 0 else None
+    if timer is not None:
+        timer.daemon = True
+        timer.start()
     try:
         yield
     finally:
-        stop.set()
-
+        if timer is not None:
+            timer.cancel()
 
 def _resolve_read_target(client: Any, target: str) -> tuple[str | None, str | None]:
     from .client import BridgeClientError
@@ -428,7 +395,7 @@ def _start_agent_session(
         )
     print(f"[>] Starting session for agent '{agent_name}'...")
     try:
-        with _launch_notice_watch(client, agent_name, caller_id, worktree_id=worktree_id):
+        with _launch_wait_hint():
             resp = client.start_session(
                 agent=agent_name,
                 charter=charter,

@@ -131,9 +131,6 @@ class SessionInfo(BaseModel):
     elevated: bool = False
     read_only: bool = False
     status: SessionStatus
-    # Read-only probable cause while a local ACP session/new waits on an
-    # unapproved session-start extension (github/copilot-cli#5640).
-    launch_notice: str | None = None
     pid: int | None = None
     turn_count: int = 0
     context_size: int | None = None
@@ -632,10 +629,10 @@ class PhasedTimeouts(BaseModel):
     )
     session_new_notice: float = Field(
         default=90.0,
-        description="Seconds a local session/new may wait before status and "
-        "create show a read-only diagnosis of session-start extensions lacking "
-        "a repo-level launch approval (github/copilot-cli#5640). Does not "
-        "shorten session_new; 0 disables the notice.",
+        description="Seconds after which create prints one generic stderr hint "
+        "and a waiting local session/new gives status a read-only diagnosis of "
+        "session-start extensions lacking a repo-level launch approval "
+        "(github/copilot-cli#5640). Does not shorten session_new; 0 disables.",
     )
     command: float = Field(
         default=1800.0,

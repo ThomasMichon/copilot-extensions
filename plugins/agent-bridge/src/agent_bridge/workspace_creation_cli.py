@@ -102,7 +102,7 @@ def create(
     from . import session_targeting_cli as targeting
     from .client import BridgeClientError
     from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION, WORKSPACE_CREATION_PROTOCOL_VERSION
-    from .session_start_cli import _launch_notice_watch, _prepare_sender_preference, _read_agent_inventory
+    from .session_start_cli import _launch_wait_hint, _prepare_sender_preference, _read_agent_inventory
     from .session_targeting_cli import (
         _companion_seed_prompt, _resolve_prompt, _write_session_id_file,
     )
@@ -118,10 +118,8 @@ def create(
     inventory = _read_agent_inventory(client)
     preference = _prepare_sender_preference(client, args.target, agent_inventory=inventory)
     prompt = _companion_seed_prompt(_resolve_prompt(args, required=False))
-    # The notice goes to stderr so --json stdout stays one document.
-    with _launch_notice_watch(
-        client, args.target, caller_id, worktree_id=getattr(args, "worktree_id", None),
-    ):
+    # The hint goes to stderr so --json stdout stays one document.
+    with _launch_wait_hint():
         result = client.start_session(
             agent=args.target, caller_id=caller_id,
             caller_session_id=core._get_caller_session_id(),

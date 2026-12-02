@@ -410,7 +410,6 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
             if manager is not None and s.target.type == "remote-acp" else None
         ),
         status=status,
-        launch_notice=getattr(s, "launch_notice", None),
         pid=s.pid,
         turn_count=s.turn_count,
         context_size=s.context_size,

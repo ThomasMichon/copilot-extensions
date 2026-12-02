@@ -18,6 +18,7 @@ import os
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 
+from plugin_resolve.payload import plugin_manifest
 from plugin_resolve.registration import strict_json
 
 log = logging.getLogger("agent-bridge")
@@ -57,15 +58,18 @@ def _launch_arguments(argv: Iterable[str]) -> list[str]:
     return args
 
 
-def launch_plugin_dirs(argv: Iterable[str], home: Path) -> list[Path]:
-    """The launch plan's ``--plugin-dir`` values plus the user's enabled installed plugins."""
+def launch_plugin_dirs(argv: Iterable[str], home: Path, launch_dir: str | Path) -> list[Path]:
+    """The launch plan's ``--plugin-dir`` values plus the user's enabled installed plugins.
+
+    Relative values are resolved against the child's launch directory, as Copilot does.
+    """
     dirs: list[Path] = []
     args = _launch_arguments(argv)
     for index, arg in enumerate(args):
         if arg == "--plugin-dir" and index + 1 < len(args):
-            dirs.append(Path(args[index + 1]))
+            dirs.append(Path(launch_dir) / args[index + 1])
         elif arg.startswith("--plugin-dir="):
-            dirs.append(Path(arg.split("=", 1)[1]))
+            dirs.append(Path(launch_dir) / arg.split("=", 1)[1])
     config = _read_json(home / "config.json")
     installed = config.get("installedPlugins") if isinstance(config, dict) else None
     for plugin in installed if isinstance(installed, list) else []:
@@ -78,8 +82,10 @@ def session_start_extensions(plugin_dirs: Iterable[Path]) -> list[str]:
     """``plugin:<plugin>:<extension>`` names of extensions without ``extension.json``."""
     names: list[str] = []
     for plugin_dir in plugin_dirs:
-        manifest = _read_json(plugin_dir / "plugin.json")
-        plugin = manifest.get("name") if isinstance(manifest, dict) else None
+        try:
+            plugin = plugin_manifest(plugin_dir).get("name")
+        except (OSError, ValueError):
+            plugin = None
         plugin = plugin if isinstance(plugin, str) and plugin else plugin_dir.name
         try:
             extensions = sorted(p for p in (plugin_dir / "extensions").iterdir() if p.is_dir())
@@ -130,7 +136,10 @@ def approved_extensions(home: Path, root: Path) -> set[str]:
     return approved
 
 
-def diagnose(argv: Iterable[str], cwd: str | Path, env: Mapping[str, str] | None = None) -> str | None:
+def diagnose(
+    argv: Iterable[str], cwd: str | Path, env: Mapping[str, str] | None = None,
+    launch_dir: str | Path | None = None,
+) -> str | None:
     """A user-facing probable cause, or ``None`` when every extension is approved."""
     root = main_repo_root(cwd)
     if root is None:
@@ -138,7 +147,7 @@ def diagnose(argv: Iterable[str], cwd: str | Path, env: Mapping[str, str] | None
     home = copilot_home(env)
     approved = approved_extensions(home, root)
     missing = [
-        name for name in session_start_extensions(launch_plugin_dirs(argv, home))
+        name for name in session_start_extensions(launch_plugin_dirs(argv, home, launch_dir or cwd))
         if name not in approved
     ]
     if not missing:
@@ -153,15 +162,14 @@ def diagnose(argv: Iterable[str], cwd: str | Path, env: Mapping[str, str] | None
 
 
 async def notify_after(
-    delay: float, argv: Iterable[str], cwd: str | Path,
-    env: Mapping[str, str] | None, publish: Callable[[str], None],
+    delay: float, probe: Callable[[], str | None], publish: Callable[[str], None],
 ) -> None:
-    """Publish the diagnosis once ``session/new`` has waited ``delay`` seconds."""
+    """Publish ``probe()`` (a diagnosis) once ``session/new`` has waited ``delay`` seconds."""
     if delay <= 0:
         return
     await asyncio.sleep(delay)
     try:
-        message = await asyncio.to_thread(diagnose, list(argv), cwd, env)
+        message = await asyncio.to_thread(probe)
     except Exception:
         log.debug("Extension approval diagnosis failed", exc_info=True)
         return

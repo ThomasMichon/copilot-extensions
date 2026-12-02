@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import os
 import time
+from collections.abc import Callable
 from dataclasses import is_dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -260,7 +262,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                 client.auto_approve = False
             notice: asyncio.Task[None] | None = None
             owner: Any = None
-            diagnosis_cwd: str | None = None
+            probe: Callable[[], str | None] | None = None
             with capture_acp_parse_errors() as parse_errors:
                 try:
                     verify_launch_receipt(
@@ -305,11 +307,13 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                         # Only a fresh session/new is attributed to a pending
                         # extension-launch approval (copilot-cli#5640).
                         if remote_child_argv is None:
-                            diagnosis_cwd = session_cwd
+                            probe = functools.partial(
+                                extension_approvals.diagnose, args, session_cwd, env, work_dir,
+                            )
                             owner = self.get_session(session_id)
                             if owner is not None:
                                 notice = asyncio.create_task(extension_approvals.notify_after(
-                                    self._timeouts.session_new_notice, args, session_cwd, env,
+                                    self._timeouts.session_new_notice, probe,
                                     lambda text: setattr(owner, "launch_notice", text),
                                 ))
                         step_started = time.monotonic()
@@ -330,11 +334,9 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     # stderr lives in the Session Host here (not this frontend), so
                     # the tail is empty -- the always-logged child stderr carries it.
                     probable = None
-                    if diagnosis_cwd is not None:
+                    if probe is not None:
                         with contextlib.suppress(Exception):
-                            probable = await asyncio.to_thread(
-                                extension_approvals.diagnose, args, diagnosis_cwd, env,
-                            )
+                            probable = await asyncio.to_thread(probe)
                     cause = f" {probable}" if probable else ""
                     with contextlib.suppress(Exception):
                         on_acp_event("acp_launch_timeout", {
