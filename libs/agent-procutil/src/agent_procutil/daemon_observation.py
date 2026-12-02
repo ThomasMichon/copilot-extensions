@@ -25,6 +25,20 @@ class InspectionCache:
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, _CachedRecord]] = {}
 
+    def get(self, root: str, name: str) -> _CachedRecord | None:
+        with self._lock:
+            return self._entries.get(root, {}).get(name)
+
+    def set(self, root: str, name: str, entry: _CachedRecord) -> None:
+        with self._lock:
+            self._entries.setdefault(root, {})[name] = entry
+
+    def retain(self, root: str, present: set[str]) -> None:
+        with self._lock:
+            known = self._entries.get(root, {})
+            for name in [name for name in known if name not in present]:
+                del known[name]
+
 
 def _inventory_keys(root: Path) -> list[tuple[str, tuple[int, int, int] | None]]:
     if not os.access(root, os.R_OK | os.X_OK):
@@ -55,15 +69,11 @@ def _inspect(
         return []
     store._root(root)
     listed = _inventory_keys(root)
-    known: dict[str, tuple[tuple[int, int, int], dict[str, str] | None]] = {}
-    if cache is not None:
-        with cache._lock:
-            known = cache._entries.setdefault(str(root), {})
+    cache_root = str(root)
     results = []
     for name, key in listed:
         if cache is not None and key is not None:
-            with cache._lock:
-                hit = known.get(name)
+            hit = cache.get(cache_root, name)
             if hit is not None and hit[0] == key:
                 if hit[1] is not None:
                     results.append(dict(hit[1]))
@@ -71,20 +81,18 @@ def _inspect(
         path = root / name
         try:
             record = store._read(path)
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError, UnicodeError):
             results.append({"instance_id": path.stem, "state": "held", "reason": "invalid-record"})
             continue
         kept = keep is None or keep(record)
         if cache is not None and key is not None:
-            with cache._lock:
-                known[name] = (key, dict(record) if kept else None)
+            cache.set(cache_root, name, (key, dict(record) if kept else None))
         if kept:
             results.append(record)
     if cache is not None:
-        present = {name for name, _ in listed}
-        with cache._lock:
-            for name in [name for name in known if name not in present]:
-                del known[name]
+        cache.retain(cache_root, {name for name, _ in listed})
     return results
 
 

@@ -71,3 +71,21 @@ def test_unreadable_registrations_stay_visible_and_uncached(
         rows = observe_instances(root, keep=lambda record: False, cache=cache)
         assert [row.get("reason") for row in rows] == ["invalid-record"]
     assert reads == [broken, broken]
+
+
+def test_registration_removed_during_scan_is_skipped(
+    registry: tuple[Path, list[Path]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, _ = registry
+    removed = _record(root, 3, "running")
+    kept = _record(root, 4, "running")
+    counted = store._read
+
+    def racing(path: Path) -> dict[str, str]:
+        if path == removed:
+            path.unlink()
+        return counted(path)
+
+    monkeypatch.setattr(store, "_read", racing)
+    rows = observe_instances(root, keep=lambda record: True, cache=InspectionCache())
+    assert [row["instance_id"] for row in rows] == [kept.stem]

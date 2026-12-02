@@ -47,7 +47,8 @@ def host(
         calls.append({"service": kwargs.get("service")})
         assert kwargs.get("cache") is not None
         selected = kwargs.get("service")
-        keep = kwargs.get("keep") or (lambda value: True)
+        keep = kwargs.get("keep")
+        assert callable(keep)
         selected_record = selected is None or record["service"] == selected
         return [record] if selected_record and keep(record) else []
 
