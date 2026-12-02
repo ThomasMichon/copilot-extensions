@@ -1533,7 +1533,7 @@ class TestFetchTimeout:
         monkeypatch.setattr(go, "git", fake_git)
         go.fetch("origin", cwd=".")
         assert captured["timeout"] == go.DEFAULT_FETCH_TIMEOUT
-        assert captured["args"] == ("fetch", "origin", "--progress")
+        assert captured["args"] == ("fetch", "origin", "--progress", "--no-tags")
         assert captured["soft_timeout"] == 30
         assert captured["isolated_repository"] is False
         assert captured["auth_acquisition"] is True

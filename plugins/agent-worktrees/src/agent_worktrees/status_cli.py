@@ -174,7 +174,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if any(not cast(Any, tracking).is_repo_fetch_fresh(r) for r in _distinct_repos):
         if git_ops.has_remote(repo.remote, cwd=repo.anchor):
             try:
-                git_ops.fetch(repo.remote, cwd=repo.anchor)
+                git_ops.fetch(repo.remote, cwd=repo.anchor, branch=repo.default_branch)
             except Exception:
                 pass
             else:

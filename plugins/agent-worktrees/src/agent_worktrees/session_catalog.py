@@ -6,7 +6,7 @@ import os
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, cast
 
 import yaml
 
@@ -63,7 +63,7 @@ def _session_live_pid(entry: Path) -> int | None:
     return None
 
 
-def _canonical_timestamp(value) -> str:
+def _canonical_timestamp(value: object) -> str:
     if value is None:
         return ""
     try:
@@ -76,7 +76,7 @@ def _canonical_timestamp(value) -> str:
         return ""
 
 
-def _session_observation(entry: Path) -> dict | None:
+def _session_observation(entry: Path) -> dict[str, Any] | None:
     try:
         if not entry.is_dir() or sessions._is_detached_session(entry):
             return None
@@ -124,14 +124,14 @@ class ResidentSessionReconciler:
         self._projects: list[str] = []
         self._project_cursor = 0
         self._record_project: str | None = None
-        self._record_iter = None
+        self._record_iter: Any = None
         self._project_path_keys: dict[str, set[str]] = {}
         self._pending_paths: dict[str, dict[str, tuple[str, str, Path, str]]] = {}
         self._paths: dict[str, tuple[str, str, Path, str]] = {}
         self._project_head_keys: dict[str, set[tuple[str, str]]] = {}
         self._pending_heads: dict[tuple[str, str], str | None] = {}
         self._heads: dict[tuple[str, str], str | None] = {}
-        self._session_iter = None
+        self._session_iter: Any = None
         self._live_mux: set[str] | None = None
         self._live_mux_at: float | None = None
         self._projection_queue: dict[
@@ -176,10 +176,10 @@ class ResidentSessionReconciler:
             return
         removed = set(self._projects) - set(names)
         for project in removed:
-            for key in self._project_path_keys.pop(project, set()):
-                self._paths.pop(key, None)
-            for key in self._project_head_keys.pop(project, set()):
-                self._heads.pop(key, None)
+            for path_key in self._project_path_keys.pop(project, set()):
+                self._paths.pop(path_key, None)
+            for head_key in self._project_head_keys.pop(project, set()):
+                self._heads.pop(head_key, None)
         self._projects = names
         self._project_cursor = 0
         self._close_record_iter()
@@ -194,22 +194,24 @@ class ResidentSessionReconciler:
         if project is not None:
             pending = self._pending_paths.pop(project, {})
             if commit:
-                for key in self._project_path_keys.pop(project, set()):
-                    self._paths.pop(key, None)
+                for path_key in self._project_path_keys.pop(project, set()):
+                    self._paths.pop(path_key, None)
                 self._project_path_keys[project] = set(pending)
                 self._paths.update(pending)
-                for key in self._project_head_keys.pop(project, set()):
-                    self._heads.pop(key, None)
+                for head_key in self._project_head_keys.pop(project, set()):
+                    self._heads.pop(head_key, None)
                 head_keys = {
-                    key for key in self._pending_heads if key[0] == project}
+                    pending_key for pending_key in self._pending_heads
+                    if pending_key[0] == project}
                 self._project_head_keys[project] = head_keys
-                for key in head_keys:
-                    self._heads[key] = self._pending_heads.pop(key)
+                for head_key in head_keys:
+                    self._heads[head_key] = self._pending_heads.pop(head_key)
             else:
-                for key in [
-                    key for key in self._pending_heads if key[0] == project
+                for head_key in [
+                    pending_key for pending_key in self._pending_heads
+                    if pending_key[0] == project
                 ]:
-                    self._pending_heads.pop(key, None)
+                    self._pending_heads.pop(head_key, None)
         self._record_iter = None
         self._record_project = None
 
@@ -230,7 +232,8 @@ class ResidentSessionReconciler:
         return True
 
     def _repair_head(self, record: tracking.WorktreeRecord) -> bool:
-        return tracking.repair_head_cache(record)
+        return cast(Callable[[tracking.WorktreeRecord], bool],
+                    getattr(tracking, "repair_head_cache"))(record)
 
     def _queue_projection_repairs(
         self,
@@ -286,7 +289,7 @@ class ResidentSessionReconciler:
         )
         if not mux_fresh:
             return "unknown"
-        if sessions.mux_session_name(record.worktree_id) in self._live_mux:
+        if sessions.mux_session_name(record.worktree_id) in (self._live_mux or set()):
             return "live"
         return (
             "live"
@@ -414,7 +417,8 @@ class ResidentSessionReconciler:
                 next(iter(self._fsmonitor_reap_checked)))
         if sessions.worktree_has_live_session(record):
             return
-        tracking.stop_fsmonitor_daemon(record.worktree_path)
+        cast(Callable[[str], object],
+             getattr(tracking, "stop_fsmonitor_daemon"))(record.worktree_path)
 
     def _maybe_refresh_repo_freshness(
         self, record: tracking.WorktreeRecord,
@@ -457,23 +461,34 @@ class ResidentSessionReconciler:
         while len(self._repo_freshness_checked) > _MAX_REPO_FRESHNESS_TRACKED:
             self._repo_freshness_checked.pop(
                 next(iter(self._repo_freshness_checked)))
-        if tracking.is_repo_fetch_fresh(repo):
+        if cast(Callable[[str], bool], getattr(tracking, "is_repo_fetch_fresh"))(repo):
             return
         if not os.path.isdir(record.worktree_path):
             return
         from . import git_ops
+        # Only the default branch feeds upstream containment, so fetch just
+        # that branch, without tags, instead of every remote branch.
+        refspec: list[str] = []
+        try:
+            repo_config = tracking._repo_for_record(cfg.load_config(), record)
+        except Exception:
+            repo_config = None
+        if repo_config is not None and repo_config.default_branch:
+            branch = repo_config.default_branch
+            refspec = [f"+refs/heads/{branch}:refs/remotes/origin/{branch}"]
         try:
             result = git_ops.git(
-                "fetch", "origin", "--quiet",
+                "fetch", "--quiet", "--no-tags", "origin", *refspec,
                 cwd=record.worktree_path, check=False, capture=True,
                 timeout=_REPO_FRESHNESS_FETCH_TIMEOUT_S,
             )
         except Exception:
             return
         if result.returncode == 0:
-            tracking.record_repo_fetch_confirmed(repo)
+            cast(Callable[[str], None],
+                 getattr(tracking, "record_repo_fetch_confirmed"))(repo)
 
-    def _index_record(self, project: str, yaml_path: Path) -> dict:
+    def _index_record(self, project: str, yaml_path: Path) -> dict[str, int]:
         result = {"records": 0, "heads": 0, "mux": 0, "registered_mux": 0}
         try:
             record = tracking.load_record(yaml_path)
@@ -494,7 +509,7 @@ class ResidentSessionReconciler:
         )
         live = False
         if mux_fresh:
-            live = sessions.mux_session_name(record.worktree_id) in self._live_mux
+            live = sessions.mux_session_name(record.worktree_id) in (self._live_mux or set())
             # Runs regardless of record.status -- see docstring.
             self._maybe_reap_fsmonitor(record, live)
 
@@ -531,7 +546,7 @@ class ResidentSessionReconciler:
                     result["registered_mux"] = 1
         return result
 
-    def _scan_records(self) -> dict:
+    def _scan_records(self) -> dict[str, int]:
         totals = {"records": 0, "heads": 0, "mux": 0, "registered_mux": 0}
         consumed = 0
         opened = 0
@@ -566,7 +581,7 @@ class ResidentSessionReconciler:
                 totals[key] += result[key]
         return totals
 
-    def _match_worktree(self, cwd: str):
+    def _match_worktree(self, cwd: str) -> tuple[str, str, Path, str] | None:
         current = _path_key(cwd)
         while current:
             match = self._paths.get(current)
@@ -592,13 +607,17 @@ class ResidentSessionReconciler:
                 return
         entries.append(new_entry)
 
-    def _reconcile_session(self, observation: dict) -> dict:
+    def _reconcile_session(self, observation: dict[str, Any]) -> dict[str, int]:
         result = {"sessions": 0, "registered": 0, "pids": 0, "heads": 0}
         match = self._match_worktree(observation["cwd"])
         if match is None:
             return result
         project, worktree_id, yaml_path, _worktree_path = match
         cfg.set_active_project(project)
+        _next_lifecycle_revision = cast(
+            Callable[..., object], getattr(tracking, "_next_lifecycle_revision"))
+        _start_session_activation = cast(
+            Callable[..., bool], getattr(tracking, "_start_session_activation"))
         try:
             with tracking._RecordLock(yaml_path, blocking=False) as lock:
                 if not lock.acquired:
@@ -634,7 +653,7 @@ class ResidentSessionReconciler:
                         )],
                     )
                     self._insert_session(record.sessions, entry)
-                    tracking._next_lifecycle_revision(
+                    _next_lifecycle_revision(
                         record, observation["session_id"])
                     result["registered"] = 1
                     changed = True
@@ -644,7 +663,7 @@ class ResidentSessionReconciler:
                         entry.pid != live_pid or entry.ended_at is not None
                     ):
                         entry.pid = live_pid
-                        activation_added = tracking._start_session_activation(
+                        activation_added = _start_session_activation(
                             entry,
                             event_at=observation["started_at"] or _canonical_timestamp(
                                 datetime.now()
@@ -653,13 +672,13 @@ class ResidentSessionReconciler:
                             source="reconciled",
                         )
                         if activation_added:
-                            tracking._next_lifecycle_revision(
+                            _next_lifecycle_revision(
                                 record, observation["session_id"])
                         result["pids"] = 1
                         changed = True
                 if (protected_head is not None
                         and record.resolved_head_session != protected_head):
-                    tracking.set_head_session(
+                    cast(Callable[..., object], getattr(tracking, "set_head_session"))(
                         record, protected_head, save=False,
                     )
                     result["heads"] = 1
@@ -670,8 +689,8 @@ class ResidentSessionReconciler:
             return result
         return result
 
-    def _scan_sessions(self) -> dict:
-        totals = {
+    def _scan_sessions(self) -> dict[str, Any]:
+        totals: dict[str, Any] = {
             "scanned_sessions": 0,
             "matched_sessions": 0,
             "registered": 0,
@@ -722,7 +741,7 @@ class ResidentSessionReconciler:
                 totals[key] += result[key]
         return totals
 
-    def step(self) -> dict:
+    def step(self) -> dict[str, Any]:
         """Advance both cursors by one bounded batch and return repair counts."""
         prior = cfg.active_project()
         try:
