@@ -173,3 +173,44 @@ def test_bridge_removal_rejects_runtime_owned_python_metadata(
     assert "prepared uv-managed" in result.stdout + result.stderr
     assert all(Path(path).read_bytes() == value for path, value in before.items())
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
+
+
+@pytest.mark.parametrize("shell", support.HOSTS[:2])
+@pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
+@pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
+@pytest.mark.parametrize("available", (False, True), ids=("missing-uv", "cached-uv"))
+def test_bridge_native_removal_driver_uses_cached_uv_before_dispatch(
+    seed: Seed, shell: str, materialized: bool, available: bool,
+) -> None:
+    cached = seed.root / "tool" / seed.uv.name
+    cached.parent.mkdir()
+    if available:
+        shutil.move(seed.uv, cached)
+    else:
+        seed.uv.unlink()
+    receipt = seed.root.parent / "driver-reached.json"
+    seed.env["BRIDGE_DRIVER_RECEIPT"] = str(receipt)
+    seed.env.pop("COPILOT_EXTENSIONS_TEST_CONTAINED")
+    (seed.scripts / "installer_driver.py").write_text(
+        "import json,os,sys\nfrom pathlib import Path\n"
+        "assert os.environ.get('COPILOT_EXTENSIONS_TEST_CONTAINED') != '1'\n"
+        "Path(os.environ['BRIDGE_DRIVER_RECEIPT']).write_text(json.dumps({"
+        "'python':sys.executable,'arguments':sys.argv[1:]}))\n",
+        encoding="utf-8",
+    )
+    before = {str(path): path.read_bytes() for path in seed.root.rglob("*") if path.is_file()}
+    result = _run(
+        seed, shell,
+        f"& {_quote(seed.scripts / 'install.ps1', shell)} -Action uninstall "
+        f"-InstallDir {_quote(seed.root, shell)}\nexit $LASTEXITCODE\n",
+    )
+    assert (result.returncode == 0) is available, result.stdout + result.stderr
+    assert receipt.exists() is available
+    if available:
+        record = json.loads(receipt.read_text())
+        assert Path(record["python"]).resolve() == seed.python.resolve()
+        arguments = record["arguments"]
+        assert arguments[arguments.index("--root") + 1] == str(seed.root)
+        assert arguments[arguments.index("--action") + 1] == "uninstall"
+    assert all(Path(path).read_bytes() == value for path, value in before.items())
+    assert not Path(seed.env["AMBIENT_MARKER"]).exists()

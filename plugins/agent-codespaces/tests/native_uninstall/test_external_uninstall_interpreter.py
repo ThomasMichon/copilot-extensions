@@ -831,13 +831,18 @@ def prepared_uninstall_case(
         )
     except subprocess.TimeoutExpired as error:
         pytest.fail(str(error.stderr))
-    success = mode in ("remove", "remove-versioned", "no-flock", "preview", "static-ssh")
+    stop_unsupported = plugin == "agent-bridge" and sys.platform == "darwin" and mode in (
+        "remove", "remove-versioned", "preview",
+    )
+    success = mode in ("remove", "remove-versioned", "no-flock", "preview", "static-ssh") and not stop_unsupported
     detail = result.stdout + result.stderr
     assert (result.returncode == 0) == success, detail
+    if stop_unsupported:
+        assert "Kernel-bound native STOP requires Linux /proc and pidfds" in detail
     assert not (tmp_path / "ambient-ran").exists(), detail
     calls = log.read_text().splitlines() if log.exists() else []
     assert not any("python install" in call or " run " in call for call in calls), calls
-    if success:
+    if success or stop_unsupported:
         assert any("python find" in call and "--managed-python" in call
                    and "--no-python-downloads" in call for call in calls), calls
     if plugin == "agent-pull-requests":
@@ -845,7 +850,7 @@ def prepared_uninstall_case(
             0 if mode in ("missing-uv", "missing-provider") else 2
         )
         assert len(calls) == expected_calls, calls
-    if mode in ("remove", "remove-versioned", "no-flock", "static-ssh"):
+    if mode in ("remove", "remove-versioned", "no-flock", "static-ssh") and not stop_unsupported:
         assert not internal.exists(), detail
     else:
         assert before == {
@@ -868,5 +873,6 @@ def prepared_uninstall_case(
     record_property(plugin.removeprefix("agent-").replace("-", "_") + "_prepared_uninstall", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "native_stop": "unsupported" if stop_unsupported else "unchanged",
         "uv_calls": calls, "elapsed_seconds": time.monotonic() - started,
     }))

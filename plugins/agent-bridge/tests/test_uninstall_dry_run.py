@@ -44,7 +44,11 @@ def test_dry_run_purge_preserves_everything(
         command, capture_output=True, text=True, env=env, cwd=tmp_path, timeout=30,
         creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)), check=False,
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    if sys.platform == "darwin":
+        assert proc.returncode != 0
+        assert "Kernel-bound native STOP requires Linux /proc and pidfds" in proc.stdout + proc.stderr
+    else:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "dry run" in proc.stdout.lower()
     assert internal.is_dir()
     assert {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before

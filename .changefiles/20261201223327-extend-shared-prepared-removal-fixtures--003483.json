@@ -1,0 +1,9 @@
+{
+  "comment": "Extend shared prepared-removal fixtures and retire migrated ambient Bridge selection controls.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

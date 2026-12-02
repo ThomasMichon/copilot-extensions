@@ -82,6 +82,8 @@ Removal admission uses the prepared managed installer helper, including UV cache
 under the addressed installation's `tool` directory. It never acquires prerequisites
 or falls back to PATH Python; the executable and its prefix closure must remain
 outside the removed runtime. Missing prerequisites refuse removal, including dry-run.
+The existing POSIX STOP admission still requires Linux `/proc` and pidfds; macOS
+retains that refusal after interpreter admission rather than bypassing process custody.
 `--purge` / `-Purge` remains explicit and retains transaction coordination.
 Dry runs do not stop processes or remove files. Unattributed processes,
 foreign manifests, linked roots and live child transports refuse removal.

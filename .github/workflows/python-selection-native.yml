@@ -3442,7 +3442,7 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py payload-invocation
           --test-file tests/test_bridge_prepared_uninstall.py --allow-explicit-tiers
-          -k "${{ env.BRIDGE_QUALIFICATION_SHELL }} and not addressed and not metadata"
+          -k "${{ env.BRIDGE_QUALIFICATION_SHELL }} and not addressed and not metadata and not driver"
           --junit-dir qualification-evidence/bridge-removal/selection
       - name: Qualify Bridge cached UV and runtime prefix refusal
         run: >-
@@ -3450,6 +3450,13 @@ jobs:
           --test-file tests/test_bridge_prepared_uninstall.py --allow-explicit-tiers
           -k "${{ env.BRIDGE_QUALIFICATION_SHELL }} and (addressed or metadata)"
           --junit-dir qualification-evidence/bridge-removal/closure
+      - name: Qualify native Bridge removal driver with cached-only UV
+        if: env.BRIDGE_QUALIFICATION_SHELL != 'bash'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_bridge_prepared_uninstall.py --allow-explicit-tiers
+          -k "${{ env.BRIDGE_QUALIFICATION_SHELL }} and driver"
+          --junit-dir qualification-evidence/bridge-removal/driver
       - name: Qualify actual Bridge dry-run purge with prepared prerequisites
         run: >-
           python tools/run-plugin-tests.py agent-bridge
@@ -3458,10 +3465,11 @@ jobs:
           --junit-dir qualification-evidence/bridge-removal/preview
       - name: Require every Bridge removal control without skips
         run: >-
-          python -c "import json; from pathlib import Path; import xml.etree.ElementTree as ET;
+          python -c "import json,os; from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-removal').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==28 and len({c.attrib['name'] for c in cases})==28;
+          expected=28 if os.environ['BRIDGE_QUALIFICATION_SHELL']=='bash' else 32;
+          assert len(cases)==expected and len({c.attrib['name'] for c in cases})==expected;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
           reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
           if p.attrib.get('name')=='bridge_prepared_uninstall'];
