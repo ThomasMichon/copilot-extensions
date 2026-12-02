@@ -148,9 +148,12 @@ Every set-to-work workspace should be legible from the roster alone:
   worker. Report it to that worker's owner; the monitor does not clean it up.
 
 Inventory covers every declared host and every registered project, not only
-hosts with live sessions. A user-created workspace with no live head is still
-a target: it has a driving owner, a recorded park, or a close-out
-recommendation.
+hosts with live sessions. A user-created workspace that has an assigned agent
+but no live head is still a target, per the
+[target set](path-to-finalization.md#target-set): it has a driving owner, a
+recorded park, or a close-out recommendation. A workspace that has never had
+an assigned agent is inventory only: list it in the coverage manifest, but it
+needs no disposition and does not count toward fleet completion.
 
 ### Encourage each agent to keep its own charter
 
