@@ -1171,7 +1171,7 @@ base-Python override retain the submitter's values, clearing unrelated worker
 values when absent on submission. Windows provisioning passes the original
 live custody witness through the real native installer driver rather than
 submitting a second request.
-The manual `dispatch-recipes` portfolio qualifies real cold construction and
+The manual [`dispatch-recipes` portfolio](docs/dispatch-recipes.md) qualifies real cold construction and
 installed module/distribution/help consumers, original caller Job/group loss,
 and synthetic isolated task/unit effects. Windows original-caller survival uses
 the existing explicit native-lifetime owner and its daemon lease, cleanup and

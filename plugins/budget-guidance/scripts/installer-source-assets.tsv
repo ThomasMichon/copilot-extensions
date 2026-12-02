@@ -285,6 +285,7 @@ copy	libs/single-instance-lease/tests/test_reaper.py	libs/single-instance-lease/
 copy	libs/single-instance-lease/tests/test_supersession.py	libs/single-instance-lease/tests/test_supersession.py
 copy	libs/update-driver/LICENSE	libs/update-driver/LICENSE
 copy	libs/update-driver/README.md	libs/update-driver/README.md
+copy	libs/update-driver/docs/dispatch-recipes.md	libs/update-driver/docs/dispatch-recipes.md
 copy	libs/update-driver/pyproject.toml	libs/update-driver/pyproject.toml
 copy	libs/update-driver/scripts/daemon_instance_runtime.pyz	libs/update-driver/scripts/daemon_instance_runtime.pyz
 copy	libs/update-driver/scripts/daemon_instances.ps1	libs/update-driver/scripts/daemon_instances.ps1
