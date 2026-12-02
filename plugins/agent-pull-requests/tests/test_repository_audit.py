@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -78,3 +79,50 @@ def test_contract_declares_audit_capability() -> None:
         "forge_reads": False, "effects": "none",
         "registrations": "own-consumer-opaque;foreign-counts", "response_bytes": 1_048_576,
     }
+
+
+def test_audit_inactive_registrations_count_only_deliverable_pending(tmp_path: Path) -> None:
+    selected = setup(tmp_path)
+    observe(selected, members=(7, 8))
+    observe(selected, number=8, members=(7, 8))
+    registry = selected[-1]
+    rows: dict[str, dict[str, Any]] = {}
+    for name in ("cancelled", "expired"):
+        row = registry.execute(selected[2].key, "consumer", "subscribe",
+                               {"request_id": name, "ttl": 1, "after": 0}, expires_at=10000)
+        registration = {"registration_id": row["subscription"]["registration_id"]}
+        event = registry.execute(selected[2].key, "consumer", "events",
+                                 registration | {"limit": 1}, expires_at=10000)["events"][0]
+        registry.execute(selected[2].key, "consumer", "acknowledge",
+                         registration | {"event_id": event["event_id"]}, expires_at=10000)
+        rows[name] = registration
+    registry.execute(selected[2].key, "consumer", "cancel", rows["cancelled"], expires_at=10000)
+    selected[0][0] = 1002
+
+    registrations = request(selected, "audit")["registrations"]
+
+    assert sorted(row["status"] for row in registrations) == ["cancelled", "expired"]
+    assert all(row["pending"] == 0 for row in registrations)
+
+
+def test_audit_builds_the_reviewer_projection_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import repository_reviewer
+    selected = setup(tmp_path)
+    members = tuple(range(1, 41))
+    for number in members:
+        observe(selected, number=number, members=members)
+    calls: list[int] = []
+    rank = repository_reviewer.attention.rank
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return rank(*args, **kwargs)
+
+    monkeypatch.setattr(repository_reviewer.attention, "rank", counted)
+
+    result = request(selected, "audit", number=40, reviewer="reviewer")
+
+    assert len(calls) == 1
+    assert [row["pr"] for row in result["reviewer"]["next_actions"]] == [40]

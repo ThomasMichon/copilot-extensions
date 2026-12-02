@@ -44,6 +44,7 @@ def _registrations(
             "delivered": row["delivered"],
             "pending": sum(1 for event in state["events"] if (
                 event["target"] == key and event["sequence"] > row["acknowledged"]
+                and (status == "active" or event["sequence"] <= row["delivered"])
             )),
             "gap": row["acknowledged"] < floor,
         })
@@ -94,21 +95,14 @@ def audit(
         "outcome": "observed", **_pull(selected),
     }
     if reviewer is not None:
-        from .repository_reviewer import page
-        after, cursor, actions, unavailable = 0, None, [], []
-        while True:
-            current = page(
-                state, identity, consumer, reviewer=reviewer, now=now,
-                max_age_seconds=max_age_seconds, after=after, cursor=cursor,
-            )
-            cursor = current["cursor"]
-            actions += [row for row in current["next_actions"] if row["pr"] == number]
-            unavailable = [row for row in current["unavailable"] if row["pr"] == number]
-            if not current["more"]:
-                break
-            after = current["next_after"]
+        from .repository_reviewer import projection
+        projected, actions = projection(
+            state, identity, consumer, reviewer=reviewer, now=now, max_age_seconds=max_age_seconds,
+        )
         result["reviewer"] = {
-            "reviewer": reviewer, "cursor": cursor, "next_actions": actions, "unavailable": unavailable,
+            "reviewer": reviewer, "cursor": projected["cursor"],
+            "next_actions": [row for row in actions if row["pr"] == number],
+            "unavailable": [row for row in projected["unavailable"] if row["pr"] == number],
         }
     if len(json.dumps(result, allow_nan=False).encode()) > RESPONSE_BYTES - 8192:
         raise ValueError("repository audit exceeds its budget")
