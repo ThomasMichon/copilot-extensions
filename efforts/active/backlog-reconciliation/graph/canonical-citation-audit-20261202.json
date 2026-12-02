@@ -1,0 +1,122 @@
+{
+  "schema": "backlog-reconciliation.canonical-citation-audit",
+  "attribution": "The following contribution was assisted using Copilot.",
+  "version": 1,
+  "date": "2026-12-02",
+  "journal": "../journal/2026/12.02-canonical-citation-audit-and-author-correction.md",
+  "scope": "Finite historical correspondence and one proposed authorship correction, not universal campaign coverage or new technical acceptance.",
+  "positive_reference_index": {
+    "closed_issue_results": 1164,
+    "complete_date_partitions": 4,
+    "complete_pages": 13,
+    "overlap_with_prior_marker_index": 1160,
+    "outside_prior_marker_index": [8733, 9327, 10061, 11618],
+    "outside_prior_registered_audit_union": [8733, 11618],
+    "prior_marker_results_absent_from_positive_index": [
+      2463, 2465, 3716, 5650, 5969, 6564,
+      6752, 7243, 7659, 7902, 8388, 9614
+    ],
+    "absences_equal_the_twelve_already_verified_reopens": true,
+    "not_complete_unmarked_campaign_coverage": true
+  },
+  "canonical_citation_index": {
+    "source_revision": "acb4d99b1b6c38c1f55f470444fb8159cee8703b",
+    "unique_public_comment_urls": 769,
+    "unique_cited_issues": 688,
+    "outside_prior_closed_registered_and_retained_open_indexes": [
+      5621, 6538, 6754, 6755, 6828, 6830, 6833, 6839,
+      6954, 6955, 6956, 6957, 6958, 6969, 6970, 6971,
+      6972, 6973, 6974, 6975, 7839, 8102, 8123, 9323,
+      9377, 9413, 9696, 10078, 10840, 10951, 11181, 11219,
+      11311, 11415, 11445, 11560, 11580, 11735, 11805, 12124,
+      12231, 12290, 12500, 12670, 12841, 13264, 13269, 13753,
+      14202, 14310, 14570, 14587, 14628, 14961, 15034, 15112
+    ],
+    "actual_current_closed_issues": 56,
+    "actual_open_issues": 0,
+    "actual_pull_requests": 0,
+    "not_the_same_set_as_the_56_pending_marker_index_leads": true,
+    "first_whole_read_batch": [
+      7839, 8102, 9323, 9377, 9413, 10078,
+      10951, 11181, 11219, 11311, 11415, 11445
+    ],
+    "remaining_actor_qualified_human_leads": [
+      11580, 11735, 11805, 12124, 12231, 12290, 12500,
+      12841, 13753, 14202, 14570, 14587, 14628, 14961
+    ],
+    "remaining_automation_origin_qualification_leads": [
+      5621, 6538, 6754, 6755, 6828, 6830, 6833, 6839,
+      6954, 6955, 6956, 6957, 6958, 9696, 10840, 11560,
+      12670, 13264, 13269, 14310, 15034, 15112
+    ],
+    "existing_source_or_copy_controls_not_cleared": [
+      6969, 6970, 6971, 6972, 6973, 6974, 6975, 8123
+    ],
+    "not_blanket_body_admission_or_effect_attribution": true
+  },
+  "combined_sixteen_case_assessment": {
+    "supported_completed_campaign_explanations": [
+      8733, 9327, 10061, 9413, 10078, 10951, 11219, 11415, 11445
+    ],
+    "supported_not_planned_campaign_explanations": [11618, 11181, 11311],
+    "owner_terminal_observations_without_new_campaign_attribution": [
+      7839, 8102, 9377
+    ],
+    "unsupported_other_contributor_retirement_proposed_for_correction": [9323],
+    "not_all_new_identity_coverage": true
+  },
+  "reading_scope": {
+    "primary_whole_original_text_reads": 16,
+    "primary_complete_comment_reads": 25,
+    "receiving_whole_original_text_reads": 4,
+    "receiving_complete_comment_reads": 16,
+    "qualified_automation_whole_review_reports": 1,
+    "qualified_automation_whole_inline_reports": 2,
+    "new_product_test_or_native_executions": 0,
+    "not_new_whole_programme_or_linked_source_qualification": true
+  },
+  "source_15268_assessment": {
+    "research_pr": 15286,
+    "research_merge": "acb4d99b1b6c38c1f55f470444fb8159cee8703b",
+    "final_metadata_units_spent": 1,
+    "issue_metadata_checks": 1,
+    "complete_roster_checks": 1,
+    "source_pr_review_check_verifications": 1,
+    "observed_issue_state": "OPEN",
+    "issue_comments_or_closures": 0,
+    "source_pr": 15269,
+    "source_head": "aa8c22d886f97f6400d7285536fd852c11720a9c",
+    "qualified_report_run": 46913195453,
+    "qualified_report_job": 143573980042,
+    "qualified_report": 6154010978,
+    "qualified_inline_reports": [4772069146, 4772069238],
+    "reported_unresolved_medium_findings": 2,
+    "required_pr_gate": "SUCCESS",
+    "separate_non_gating_reviewer_job": "failure",
+    "completion_disposition": "NO_EFFECT_UNCERTAIN_ASSESSMENT_UNIT_REMAINS_SPENT",
+    "not_a_new_original_native_or_deployment_requirement": true,
+    "not_proof_of_a_new_runtime_failure": true,
+    "no_other_owner_pr_maintenance_or_unit_replay": true
+  },
+  "correction_proposal": {
+    "issue": 9323,
+    "observed_state": "CLOSED",
+    "observed_reason": "NOT_PLANNED",
+    "original_campaign_comment": 6676961808,
+    "preserved_receiver": 9295,
+    "historical_retirement_credit_to_withdraw_after_verified_effect": 1,
+    "proposed_state": "OPEN",
+    "proposed_reason": "REOPENED",
+    "review_and_fresh_effect_guards_required": true,
+    "issue_effects_performed": 0,
+    "not_a_new_current_code_failure_claim": true
+  },
+  "completion": {
+    "effort_done": false,
+    "remaining_plan_gates": 5,
+    "remaining_global_validation_gates": 10,
+    "new_whole_open_census_from_this_audit": false,
+    "latest_retained_whole_open_count": 597,
+    "latest_retained_observation": "2026-12-02T12:47:20-08:00"
+  }
+}
