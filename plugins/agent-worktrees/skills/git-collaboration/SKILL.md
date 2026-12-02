@@ -126,8 +126,9 @@ work on top.
 
 ## Fetch narrowly
 
-Name the branches you need and skip tags, e.g.
-`git fetch --no-tags origin <default> <your-branch>`. Never run a bare
+Fetch only what you need, by name, and skip tags: a branch
+(`git fetch --no-tags origin <default> <your-branch>`), a specific ref or a
+commit ID. Never run a bare
 `git fetch`, `git fetch origin`, `git fetch --all`, `git remote update` or
 `--unshallow`: in a large repository they negotiate every remote branch and tag,
 and each worktree pays that again. Any branch you genuinely need (a reviewed PR
