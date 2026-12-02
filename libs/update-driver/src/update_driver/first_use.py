@@ -93,6 +93,7 @@ BUDGET_CONTEXT_KEYS = (
 )
 DISPATCH_CONTEXT_KEYS = (
     "HOME", "USERPROFILE", "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PLUGIN_ROOT",
+    "PATH", "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR",
     "AGENT_DISPATCH_HOME", "AGENT_DISPATCH_INSTALLATION_ID",
     "AGENT_DISPATCH_NO_SELFPROVISION", "AGENT_DISPATCH_PINNED_CONTEXT",
     "AGENT_DISPATCH_ALLOW_DOWNGRADE", "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
@@ -131,6 +132,7 @@ MCP_HELPERS = (
 )
 DISPATCH_HELPERS = (
     "installer-engine.ps1", "installer-engine.sh",
+    "bootstrap-uv.ps1", "bootstrap-uv.sh", "installer-instance-python-version.txt",
     "installer_driver.py",
     "installer_engine.py", "installer_engine_health.py", "installer_engine_process.py", "runtime_launcher.py",
     "installer_wheel_inputs.py", "installer_wheel_snapshot.py", "installer_wheel_acquisition.py",

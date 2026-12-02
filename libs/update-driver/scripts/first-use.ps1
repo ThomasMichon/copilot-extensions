@@ -102,7 +102,8 @@ if ($plugin -cin @('agent-bridge', 'agent-dispatch')) {
         }
     }
     $ownHelpers = if ($plugin -ceq 'agent-bridge') { @('repair-scheduled-task.ps1') } else {
-        @('installer_driver.py', 'installer-instance-reconcile.ps1', 'installer-instance-reconcile.sh',
+        @('bootstrap-uv.ps1', 'bootstrap-uv.sh', 'installer-instance-python-version.txt',
+          'installer_driver.py', 'installer-instance-reconcile.ps1', 'installer-instance-reconcile.sh',
           'installer_instance_reconcile.py', 'installer_engine_health.py', 'installer_retained_content.py',
           'installer_source_build.py', 'installer_source_wheel_cache.py',
           'versioned_runtime_cache.py', 'daemon_instance_runtime.pyz',
@@ -402,6 +403,20 @@ if ((Get-Item -LiteralPath $selector).Length -gt 128) { throw 'Malformed foundat
 $selected = [IO.File]::ReadAllText($selector).Trim()
 if ($selected -cne ('foundation-' + $progress.source_hash)) {
     throw 'Selected foundation differs from its completed construction.'
+}
+if ($plugin -ceq 'agent-dispatch') {
+    $bootstrap = Join-Path $Root ('bootstrap\' + $progress.operation_id)
+    $ownedUv = Join-Path $bootstrap 'tool\uv.exe'
+    if ([IO.File]::Exists($ownedUv)) {
+        $null = [CopilotExtensions.NativeFoundationState]::CheckPath($ownedUv, $false, $false)
+        $env:PATH = [IO.Path]::GetDirectoryName($ownedUv) + ';' + $env:PATH
+    }
+    $ownedPython = Join-Path $bootstrap 'python'
+    if ([IO.Directory]::Exists($ownedPython)) {
+        $null = [CopilotExtensions.NativeFoundationState]::CheckPath($ownedPython, $true, $false)
+        $env:UV_PYTHON_INSTALL_DIR = $ownedPython
+        $env:UV_CACHE_DIR = Join-Path $bootstrap 'cache'
+    }
 }
 $slot = Join-Path $target ('versions\' + $selected)
 $python = Join-Path $slot 'Scripts\python.exe'

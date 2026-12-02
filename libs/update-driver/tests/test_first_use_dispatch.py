@@ -648,6 +648,7 @@ def test_dispatch_fixed_action_keeps_native_options_context_custody_and_result(
     "missing-health", "missing-cache", "missing-daemon-runtime", "missing-reconcile-python",
     "missing-gate-ps1", "missing-gate-sh", "missing-resolver-ps1", "missing-resolver-sh",
     "missing-retained", "missing-scheduling", "missing-driver", "missing-action-controls",
+    "missing-bootstrap-ps1", "missing-bootstrap-sh", "missing-python-version",
     "installation-policy",
 ])
 def test_dispatch_refusal_precedes_acquisition_queue_and_publication(
@@ -707,6 +708,9 @@ def test_dispatch_refusal_precedes_acquisition_queue_and_publication(
             "missing-resolver-sh": "resolve-runtime.sh",
             "missing-retained": "installer_retained_content.py",
             "missing-driver": "installer_driver.py",
+            "missing-bootstrap-ps1": "bootstrap-uv.ps1",
+            "missing-bootstrap-sh": "bootstrap-uv.sh",
+            "missing-python-version": "installer-instance-python-version.txt",
         }[reason]
         (payload / "scripts" / name).unlink()
     elif reason in {"dispatcher", "module", "provision-mode", "lifecycle", "catalog"}:
@@ -751,6 +755,9 @@ def test_dispatch_routing_controls_restore_submitter_before_worker_startup(
     controls = {
         "AGENT_DISPATCH_SUPERVISE_MACHINE": "submitter-machine",
         "AGENT_DISPATCH_BASE_PYTHON": str(area / "submitter-python"),
+        "PATH": str(area / "submitter-tools"),
+        "UV_PYTHON_INSTALL_DIR": str(area / "submitter-python-store"),
+        "UV_CACHE_DIR": str(area / "submitter-cache"),
     }
     for key, value in controls.items():
         if submitted:
@@ -857,6 +864,8 @@ def materialized_dispatch(
 @pytest.mark.parametrize("missing", [
     "scripts/installer_driver.py", "src/agent_dispatch/windows-scheduling.ps1",
     "scripts/action_controls.py",
+    "scripts/bootstrap-uv.ps1", "scripts/bootstrap-uv.sh",
+    "scripts/installer-instance-python-version.txt",
 ])
 def test_dispatch_actual_installer_missing_prerequisite_refuses_before_acquisition(
     owning_dispatch: OwningPayload, area: Path, native: bool, missing: str,
@@ -1043,8 +1052,10 @@ def assert_dispatch_registration(installation: Path, adapter: Path) -> None:
         supervisor = (units / "agent-dispatch-supervisor.service").read_text()
         assert f"WorkingDirectory={installation}" in coordinator
         assert f"Environment=AGENT_DISPATCH_INSTALL_DIR={installation}" in coordinator
-        assert f"ExecStart={installation}/versions/" in coordinator
-        assert "-m agent_dispatch serve" in coordinator
+        assert (
+            f'ExecStart=/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash '
+            f'"{installation}/bin/runtime-gate.sh" serve'
+        ) in coordinator
         assert f"WorkingDirectory={installation}" in supervisor
         assert "supervise-service.sh --systemd-unit agent-dispatch-supervisor.service" in supervisor
         for arguments in (
@@ -1167,6 +1178,7 @@ def test_actual_dispatch_original_provision_survives_caller_loss(
     phase("setup-start")
     env, adapter, before, root, diagnostic, command = dispatch_native_setup(materialized_dispatch, area)
     env = default_service_environment(env)
+    assert shutil.which("uv", path=env["PATH"]) is None
     phase("setup-ready")
     phase("caller-start")
     caller, _log = native_recipe_runner.start(

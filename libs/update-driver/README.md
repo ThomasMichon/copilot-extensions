@@ -1153,7 +1153,8 @@ Dispatch's fixed `stamp`/`provision` prerequisite admits only its canonical
 installed payload and default legacy root, exact direct command/module and CMD
 catalog declarations, native installer lifecycle, and complete canonical
 Python/native helpers, including the native installer driver and Windows
-scheduling source. A declared `action-controls.json` also requires the read-only
+scheduling source, UV bootstrap adapters and installer Python-version request.
+A declared `action-controls.json` also requires the read-only
 action-control helper before acquisition or writes. No service override is added:
 `provision` performs the existing full native install on both Windows and Linux,
 including coordinator and label-gated supervisor reconciliation. `stamp` defers
@@ -1171,6 +1172,9 @@ base-Python override retain the submitter's values, clearing unrelated worker
 values when absent on submission. Windows provisioning passes the original
 live custody witness through the real native installer driver rather than
 submitting a second request.
+The Windows first-use owner forwards its completed foundation operation's
+private UV directory and managed-Python store. PATH and UV-store/cache values
+remain bound to the queued submitter rather than a later worker.
 The manual [`dispatch-recipes` portfolio](docs/dispatch-recipes.md) qualifies real cold construction and
 installed module/distribution/help consumers, original caller Job/group loss,
 and synthetic isolated task/unit effects. Windows original-caller survival uses
