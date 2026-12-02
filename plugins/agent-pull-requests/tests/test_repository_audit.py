@@ -209,3 +209,17 @@ def test_audit_author_refuses_facts_retained_across_a_failed_refresh(tmp_path: P
     result = request(selected, "audit", number=7)["pull"]
     assert result["error"] == "snapshot_unavailable"
     assert (result["author"]["action"], result["author"]["reason"]) == ("unknown", "observation-error")
+
+
+def test_audit_author_refuses_expired_or_future_observations(tmp_path: Path) -> None:
+    selected = setup(tmp_path)
+    now = selected[0]
+    observe(selected, reviews=[APPROVED_HEAD], **GREEN)
+    assert request(selected, "audit", number=7)["pull"]["author"]["action"] == "merge_consent"
+    for clock in (now[0] + 1800, now[0] - 1):
+        now[0] = clock
+        result = request(selected, "audit", number=7)["pull"]["author"]
+        assert (result["action"], result["reason"]) == ("unknown", "observation-stale")
+    now[0] = 2800
+    assert request(selected, "audit", number=7, max_age_seconds=3600)["pull"]["author"]["action"] == (
+        "merge_consent")

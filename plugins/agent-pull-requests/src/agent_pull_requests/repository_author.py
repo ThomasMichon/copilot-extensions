@@ -44,7 +44,7 @@ def _result(action: str, reason: str, *, actor: Any, evidence: list[Standing] | 
     }
 
 
-def next_action(pull: dict[str, Any]) -> dict[str, Any]:
+def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict[str, Any]:
     """Derive the author's single next step from cached facts; never guess missing evidence."""
     facts, activity, observed_at = pull["facts"], pull.get("activity"), pull["observed_at"]
     if facts is None:
@@ -52,6 +52,9 @@ def next_action(pull: dict[str, Any]) -> dict[str, Any]:
     if pull["error"]:
         # The retained facts predate a failed refresh; do not act on them.
         return _result("unknown", "observation-error", actor=None)
+    if observed_at is None or not 0 <= now - observed_at < max_age_seconds:
+        # Expired or future-dated observations are not current evidence.
+        return _result("unknown", "observation-stale", actor=None)
     author = facts["author"] if isinstance(facts["author"], str) and facts["author"].strip() else None
     if facts["merged"]:
         return _result("none", "merged", actor=author)
@@ -63,7 +66,7 @@ def next_action(pull: dict[str, Any]) -> dict[str, Any]:
         return _result("rebase", "conflict", actor=author)
     if facts["draft"]:
         return _result("mark_ready", "draft", actor=author)
-    if facts.get("reviews_complete") is not True or activity is None or observed_at is None:
+    if facts.get("reviews_complete") is not True or activity is None:
         return _result("unknown", "reviews-incomplete", actor=author)
     latest = _latest(facts["reviews"], author, observed_at)
     if latest is None:

@@ -79,6 +79,7 @@ def audit(
     """Describe what the cache holds and concludes; never acquire, register or claim."""
     if number is not None:
         _integer(number, 1)
+    _integer(max_age_seconds, 1, 86400)
     if reviewer is not None and (number is None or not activity):
         raise ValueError("reviewer audit requires a pull number and selected activity storage")
     floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
@@ -97,7 +98,7 @@ def audit(
         return result
     selected = next((pull for pull in pulls if pull["number"] == number), None)
     result["pull"] = {"number": number, "outcome": "not_observed"} if selected is None else {
-        "outcome": "observed", **_pull(selected), "author": author_action(selected),
+        "outcome": "observed", **_pull(selected), "author": author_action(selected, now=now, max_age_seconds=max_age_seconds),
     }
     if reviewer is not None:
         from .repository_reviewer import projection
