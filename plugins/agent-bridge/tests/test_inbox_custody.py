@@ -17,6 +17,7 @@ import pytest
 from agent_bridge.db import Database, SCHEMA_VERSION
 from agent_bridge.db_adoption import open_existing_writable
 from agent_bridge.inbox_custody import InboxConsumer
+from agent_bridge.live_message_schema import INTERRUPT_INDEX
 from agent_bridge.runtime_custody import (
     RuntimeAdmission, RuntimeCustodyError, RuntimeInstallation, RuntimeProducer,
 )
@@ -332,6 +333,7 @@ def test_real_two_owner_sqlite_final_admission_and_closure_serialize(inbox: Inbo
 def test_current_schema_adoption_never_repairs_missing_handoff_storage(inbox: Inbox, damage: str) -> None:
     db, _, _, _, _ = inbox
     if damage == "column":
+        db.execute_write(f"DROP INDEX {INTERRUPT_INDEX}")
         db.execute_write("DROP TRIGGER live_messages_handoff_handoff_started_at_monotonic")
         db.execute_write("DROP TRIGGER live_messages_disposition_sdk")
         db.execute_write("ALTER TABLE live_messages DROP COLUMN handoff_started_at")
