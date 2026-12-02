@@ -61,8 +61,23 @@ def test_driver_connector_build_and_static_admission_share_complete_resources() 
             path.relative_to(source).as_posix()
             for path in (source / "extensions").rglob("*.mjs")
         ),
+        *(
+            path.relative_to(source).as_posix()
+            for path in (source / "extensions").rglob("native-connector.json")
+        ),
         "extensions/agent-remote-driver/sdk-compat.mjs",
         "extensions/agent-remote-driver/native-connector.mjs",
+        *(
+            "extensions/agent-remote-driver/core/" + name
+            for name in (
+                "announce.mjs", "bridge-endpoint.mjs", "delivery.mjs", "delivery-state.mjs",
+                "extension.mjs", "machine-context.mjs", "metadata.mjs", "native-connector.mjs",
+                "plugin-readiness.mjs", "questions.mjs", "remote-driver.mjs",
+                "retained-delivery.mjs", "sdk-compat.mjs",
+            )
+        ),
+        "extensions/agent-remote-driver/headed/connection.mjs",
+        "extensions/agent-remote-driver/headed/acp-adapter.mjs",
     }
     assert set(selected) == {"_runtime_assets/" + name for name in expected}
     compatibility = selected["_runtime_assets/extensions/agent-remote-driver/sdk-compat.mjs"]
