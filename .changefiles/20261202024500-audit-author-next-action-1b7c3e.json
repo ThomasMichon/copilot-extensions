@@ -4,6 +4,10 @@
     {
       "plugin": "agent-pull-requests",
       "type": "minor"
+    },
+    {
+      "plugin": "services/pr",
+      "type": "patch"
     }
   ]
 }
