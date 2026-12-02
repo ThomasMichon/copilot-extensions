@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import dataclasses
+import importlib.util
 import os
 import re
 import runpy
@@ -178,6 +180,17 @@ def _case(
         sys.path[:] = previous
     if prepare_uninstall_profile:
         profile_path = payload / "scripts" / "uninstall-profile.json"
+        if not profile_path.is_file():
+            spec = importlib.util.spec_from_file_location(
+                "_prepared_removal_profile", payload / "scripts/installer_engine_uninstall.py",
+            )
+            assert spec is not None and spec.loader is not None
+            engine = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = engine
+            spec.loader.exec_module(engine)
+            record = dataclasses.asdict(engine.profile_for(payload, plugin))
+            record["version"] = 1
+            profile_path.write_text(json.dumps(record), encoding="utf-8")
         profile = json.loads(profile_path.read_text())
         profile["module"] = "fixture_external_uninstall_" + plugin.replace("-", "_")
         profile_path.write_text(json.dumps(profile), encoding="utf-8")
@@ -367,13 +380,13 @@ def _install_command(
         str(root),
         *(["-DryRun"] if dry_run else []),
     ]
-    if payload.name == "agent-codespaces":
+    if payload.name in ("agent-codespaces", "agent-bridge"):
         wrapper = tmp_path / "native-install-caller.ps1"
         wrapper.write_text(
             "function Get-ScheduledTask { param($ErrorAction) }\n"
             f"& {_quote(payload / 'scripts' / 'install.ps1', shell)} "
             f"-Action uninstall -InstallDir {_quote(root, shell)} "
-            + ("-DryRun\n" if dry_run else "\n")
+            + ("-DryRun @args\n" if dry_run else "@args\n")
             + "exit $LASTEXITCODE\n",
             encoding="utf-8",
         )
@@ -774,7 +787,9 @@ def prepared_uninstall_case(
         UV_CONFIG_FILE="missing-relative.toml", VIRTUAL_ENV=str(internal),
         PYTHONHOME="unrelated", PYTHONPATH="unrelated",
         AMBIENT_MARKER=str(tmp_path / "ambient-ran"), CODESPACES_UNINSTALL_UV_LOG=str(log),
-        COPILOT_EXT_NO_FLOCK="1" if mode in ("no-flock", "remove-versioned") else "0",
+        COPILOT_EXT_NO_FLOCK="1" if mode == "no-flock" or (
+            mode == "remove-versioned" and plugin != "agent-bridge"
+        ) else "0",
         COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
     )
     if os.name == "nt" and plugin == "agent-pull-requests":
@@ -816,13 +831,18 @@ def prepared_uninstall_case(
         )
     except subprocess.TimeoutExpired as error:
         pytest.fail(str(error.stderr))
-    success = mode in ("remove", "remove-versioned", "no-flock", "preview", "static-ssh")
+    stop_unsupported = plugin == "agent-bridge" and sys.platform == "darwin" and mode in (
+        "remove", "remove-versioned", "preview",
+    )
+    success = mode in ("remove", "remove-versioned", "no-flock", "preview", "static-ssh") and not stop_unsupported
     detail = result.stdout + result.stderr
     assert (result.returncode == 0) == success, detail
+    if stop_unsupported:
+        assert "Kernel-bound native STOP requires Linux /proc and pidfds" in detail
     assert not (tmp_path / "ambient-ran").exists(), detail
     calls = log.read_text().splitlines() if log.exists() else []
     assert not any("python install" in call or " run " in call for call in calls), calls
-    if success:
+    if success or stop_unsupported:
         assert any("python find" in call and "--managed-python" in call
                    and "--no-python-downloads" in call for call in calls), calls
     if plugin == "agent-pull-requests":
@@ -830,7 +850,7 @@ def prepared_uninstall_case(
             0 if mode in ("missing-uv", "missing-provider") else 2
         )
         assert len(calls) == expected_calls, calls
-    if mode in ("remove", "remove-versioned", "no-flock", "static-ssh"):
+    if mode in ("remove", "remove-versioned", "no-flock", "static-ssh") and not stop_unsupported:
         assert not internal.exists(), detail
     else:
         assert before == {
@@ -853,5 +873,6 @@ def prepared_uninstall_case(
     record_property(plugin.removeprefix("agent-").replace("-", "_") + "_prepared_uninstall", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
         "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "native_stop": "unsupported" if stop_unsupported else "unchanged",
         "uv_calls": calls, "elapsed_seconds": time.monotonic() - started,
     }))

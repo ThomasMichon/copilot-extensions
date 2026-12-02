@@ -156,10 +156,25 @@ if ($env:OS -eq 'Windows_NT' -and
         . (Join-Path $PSScriptRoot 'resolve-bootstrap-python.ps1')
         $bootstrapOptions.BootstrapPython = Resolve-PayloadBootstrapPython -AllowUnprepared
     }
-    $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
-        -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
-        -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
-        @bootstrapOptions
+    $driverPath = $env:PATH
+    try {
+        if ($Action -eq 'uninstall') {
+            . (Join-Path $PSScriptRoot 'installer-bootstrap.ps1')
+            $driverEntry = Initialize-BridgeBootstrap -Operation Inspect -TimeoutMilliseconds 30000 -InvokeSelected {
+                param($selection, $support, $capture)
+                Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
+                    -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
+                    -BootstrapDirectory $support -BootstrapCapture $capture
+            }
+        } else {
+            $driverEntry = Enter-NativeInstallerDriver -Payload $driverPayload -Root $driverRoot `
+                -Plugin 'agent-bridge' -Action $Action -Options $driverOptions `
+                -WheelProfile $WheelProfile -WheelDirectory $WheelDirectory -WheelPython $WheelPython -WheelUv $WheelUv `
+                @bootstrapOptions
+        }
+    } finally {
+        $env:PATH = $driverPath
+    }
     if (-not $driverEntry.Participant -or $driverEntry.ExitCode -ne 0) { exit $driverEntry.ExitCode }
     $driverPython = $driverEntry.Python
     $driverArguments = $driverEntry.Arguments
