@@ -1095,8 +1095,11 @@ Installed fleet adoption is not claimed.
   #15260 reports it as 503 `owner_source_unavailable` and is merged into `dev`
   as `fbe8e27c08`
   ([merge record](journal/2026/12.02-qualified-address-owner-source.md#review-and-merge)).
-  Main promotion, installed consumers and whether to read the owner source at
-  start remain open.
+  Its 4 released content paths match Main `72798aaa698e`, Bridge
+  `0.9.613-dev1`, after promotion `46884999444` and #15275
+  ([release record](journal/2026/12.02-qualified-address-owner-source.md#release)).
+  Installed consumers and whether to read the owner source at start remain
+  open.
 - [ ] Align legacy live handles, automatic peer return and scoped session
   observation with the canonical owner identity when registration omits scope;
   preserve explicit conflicts, native identity and independent liveness, without
