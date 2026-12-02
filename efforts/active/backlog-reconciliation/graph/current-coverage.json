@@ -4318,5 +4318,33 @@
     "primary_plan_gates_open": 5,
     "primary_global_validation_gates_open": 10,
     "parent_effort_complete": false
+  },
+  "later_twelve_other_contributor_reopen_corrections": {
+    "narrative": "../journal/2026/12.02-other-contributor-retirements-corrected.md",
+    "typed_frame": "other-contributor-reopen-corrections.json",
+    "new_complete_census": true,
+    "observed_local": "2026-12-02T05:51:59.738283-08:00",
+    "whole_open": 597,
+    "original_cohort_open": 278,
+    "inflow_open": 319,
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [6, 6],
+    "complete_equal_roster_members": 15,
+    "whole_originals_and_complete_existing_comments_read_for_corrections": [12, 24],
+    "actual_reopens_and_exact_live_disclosed_explanations": 12,
+    "historical_retirement_credits_withdrawn": 12,
+    "new_closures_or_credit": 0,
+    "new_completion_check_units": 0,
+    "original_and_previous_discussion_edit_metadata_preserved": true,
+    "receiving_writes": 0,
+    "identity_set_reconstructed_from_unchanged574_frame_and_exact_delta": true,
+    "global_closing_ledger_or_source_admission_proof_claimed": false,
+    "linked_held_source_and_copy_bodies_not_read": true,
+    "new_product_test_native_execution_or_runtime_update": false,
+    "resource_or_claim_changes": false,
+    "all_prior_rows_frames_and_actual_holds_preserved": true,
+    "primary_plan_gates_open": 5,
+    "primary_global_validation_gates_open": 10,
+    "parent_effort_complete": false
   }
 }
