@@ -1,0 +1,115 @@
+"""Cache-only operator audit of one admitted repository scope."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from .repository_contract import RepositoryIdentity
+from .repository_subscriptions import RESPONSE_BYTES, _integer, _status
+
+PROTOCOL = "agent-pull-requests.repository-audit/v1"
+FACTS = ("head_sha", "base_sha", "author", "draft", "mergeable", "merged", "pr_state", "reviews_complete")
+REVIEW = ("user", "state", "commit_id", "submitted_at", "dismissed")
+
+
+def capability() -> dict[str, Any]:
+    """Declare the actual read-only audit view, not a forge comparison."""
+    return {
+        "protocol": PROTOCOL, "operation": "audit", "forge_reads": False, "effects": "none",
+        "registrations": "own-consumer-opaque;foreign-counts", "response_bytes": RESPONSE_BYTES,
+    }
+
+
+def _opaque(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+def _registrations(
+    state: dict[str, Any], key: str, consumer: str, now: int, floor: int,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    own: list[dict[str, Any]] = []
+    foreign: dict[str, int] = {}
+    for row in state["registrations"]:
+        if row["target"] != key:
+            continue
+        status = _status(row, now)
+        if row["consumer"] != consumer:
+            foreign[status] = foreign.get(status, 0) + 1
+            continue
+        own.append({
+            "registration": _opaque(row["registration_id"]), "status": status,
+            "expires_at": row["expires_at"], "acknowledged": row["acknowledged"],
+            "delivered": row["delivered"],
+            "pending": sum(1 for event in state["events"] if (
+                event["target"] == key and event["sequence"] > row["acknowledged"]
+            )),
+            "gap": row["acknowledged"] < floor,
+        })
+    return own, foreign
+
+
+def _pull(pull: dict[str, Any]) -> dict[str, Any]:
+    facts, activity = pull["facts"], pull.get("activity")
+    return {
+        "number": pull["number"], "member": pull["member"], "observed_at": pull["observed_at"],
+        "error": pull["error"],
+        "facts": None if facts is None else {
+            **{name: facts.get(name) for name in FACTS},
+            "reviews": [{name: row.get(name) for name in REVIEW} for row in facts.get("reviews", ())],
+        },
+        "causes": None if activity is None else {
+            name: activity[name] for name in ("candidate", "conflict")
+        },
+    }
+
+
+def audit(
+    state: dict[str, Any], identity: RepositoryIdentity, consumer: str, *, now: int,
+    number: int | None = None, reviewer: str | None = None, max_age_seconds: int = 1800,
+    activity: bool = False,
+) -> dict[str, Any]:
+    """Describe what the cache holds and concludes; never acquire, register or claim."""
+    if number is not None:
+        _integer(number, 1)
+    if reviewer is not None and (number is None or not activity):
+        raise ValueError("reviewer audit requires a pull number and selected activity storage")
+    floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
+    repository = next((row for row in state["repositories"]
+                       if RepositoryIdentity.parse(row["identity"]).key == identity.key), None)
+    own, foreign = _registrations(state, identity.key, consumer, now, floor)
+    pulls = repository["pulls"] if repository is not None else []
+    result: dict[str, Any] = {
+        "protocol": PROTOCOL, "identity": identity.document(), "consumer": consumer, "now": now,
+        "event_cursor": state["next_sequence"] - 1, "retention_floor": floor,
+        "inventory": repository["inventory"] if repository is not None else {"outcome": "unknown"},
+        "members": sum(1 for pull in pulls if pull["member"]),
+        "registrations": own, "foreign_registrations": foreign, "pull": None,
+    }
+    if number is None:
+        return result
+    selected = next((pull for pull in pulls if pull["number"] == number), None)
+    result["pull"] = {"number": number, "outcome": "not_observed"} if selected is None else {
+        "outcome": "observed", **_pull(selected),
+    }
+    if reviewer is not None:
+        from .repository_reviewer import page
+        after, cursor, actions, unavailable = 0, None, [], []
+        while True:
+            current = page(
+                state, identity, consumer, reviewer=reviewer, now=now,
+                max_age_seconds=max_age_seconds, after=after, cursor=cursor,
+            )
+            cursor = current["cursor"]
+            actions += [row for row in current["next_actions"] if row["pr"] == number]
+            unavailable = [row for row in current["unavailable"] if row["pr"] == number]
+            if not current["more"]:
+                break
+            after = current["next_after"]
+        result["reviewer"] = {
+            "reviewer": reviewer, "cursor": cursor, "next_actions": actions, "unavailable": unavailable,
+        }
+    if len(json.dumps(result, allow_nan=False).encode()) > RESPONSE_BYTES - 8192:
+        raise ValueError("repository audit exceeds its budget")
+    return result

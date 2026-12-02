@@ -239,6 +239,15 @@ def test_actual_local_profile_adopts_and_queries_without_query_triggered_provide
             ])
             second = json.loads(capsys.readouterr().out)
             assert code == 0 and [row["pr"] for row in second["next_actions"]] == [8]
+            code = await asyncio.to_thread(main, [
+                "audit", "--socket", str(selected.repositories.socket_path),
+                "--namespace", "test", "--target", "repo-github", "--number", "8",
+                "--reviewer", "review-app[bot]",
+            ])
+            audited = json.loads(capsys.readouterr().out)
+            assert code == 0 and audited["members"] == 2
+            assert audited["pull"]["facts"]["head_sha"] == "a" * 40
+            assert [row["action"] for row in audited["reviewer"]["next_actions"]] == ["initial_verdict"]
             assert log.read_bytes() == calls and selected.store().path.read_bytes() == persisted
             assert not service.gateway.workspaces and not service.gateway.attention
         finally:

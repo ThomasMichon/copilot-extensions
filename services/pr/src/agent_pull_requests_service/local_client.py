@@ -17,7 +17,7 @@ from typing import Any
 
 PROTOCOL = "agent-pull-requests.repository-cache/v1"
 MAX_BYTES = 1_048_576
-COMMANDS = ("list", "query", "next-actions", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+COMMANDS = ("list", "query", "next-actions", "audit", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -99,6 +99,7 @@ class LocalClient:
         self.binding: dict[str, Any] | None = None
         self.deadline: float | None = None
         self.reviewer_actions = False
+        self.audit = False
         self.streaming = False
 
     def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -150,6 +151,11 @@ class LocalClient:
             and feature.get("effects") == "none"
             and feature.get("page_cursor") == "projection-sha256"
         )
+        feature = selected.get("audit")
+        self.audit = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.repository-audit/v1"
+            and feature.get("effects") == "none" and feature.get("forge_reads") is False
+        )
         feature = selected.get("stream")
         self.streaming = isinstance(feature, dict) and (
             feature.get("protocol") == "agent-pull-requests.repository-stream/v1"
@@ -168,6 +174,8 @@ class LocalClient:
         assert self.binding is not None
         if operation == "next-actions" and not self.reviewer_actions:
             raise LocalClientError("selected local reviewer-action profile unsupported")
+        if operation == "audit" and not self.audit:
+            raise LocalClientError("selected local audit profile unsupported")
         value = self._http("POST", operation, self._envelope(payload))
         result = value.get("result")
         if value.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
@@ -270,7 +278,11 @@ def add_commands(commands: Any) -> None:
         parser.add_argument("--target", required=name != "list", default="listing")
         if name == "list":
             continue
-        if name in ("query", "next-actions"):
+        if name == "audit":
+            parser.add_argument("--number", type=int)
+            parser.add_argument("--reviewer")
+            parser.add_argument("--max-age-seconds", type=int, default=1800)
+        elif name in ("query", "next-actions"):
             if name == "next-actions":
                 parser.add_argument("--reviewer", required=True)
                 parser.add_argument("--max-age-seconds", type=int, default=1800)
@@ -319,7 +331,13 @@ def run(args: argparse.Namespace) -> int:
             }, last_event_id=args.last_event_id):
                 print(json.dumps(frame, allow_nan=False), flush=True)
             return 0
-        if args.command in ("query", "next-actions"):
+        if args.command == "audit":
+            payload = {"max_age_seconds": args.max_age_seconds} if args.reviewer is not None else {}
+            if args.number is not None:
+                payload["number"] = args.number
+            if args.reviewer is not None:
+                payload["reviewer"] = args.reviewer
+        elif args.command in ("query", "next-actions"):
             payload = {"after": args.after, "limit": args.limit}
             if args.command == "next-actions":
                 payload.update(reviewer=args.reviewer, max_age_seconds=args.max_age_seconds)
