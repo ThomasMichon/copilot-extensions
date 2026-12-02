@@ -29,7 +29,7 @@ class InspectionCache:
         with self._lock:
             return self._entries.get(root, {}).get(name)
 
-    def set(self, root: str, name: str, entry: _CachedRecord) -> None:
+    def remember(self, root: str, name: str, entry: _CachedRecord) -> None:
         with self._lock:
             self._entries.setdefault(root, {})[name] = entry
 
@@ -88,7 +88,7 @@ def _inspect(
             continue
         kept = keep is None or keep(record)
         if cache is not None and key is not None:
-            cache.set(cache_root, name, (key, dict(record) if kept else None))
+            cache.remember(cache_root, name, (key, dict(record) if kept else None))
         if kept:
             results.append(record)
     if cache is not None:
