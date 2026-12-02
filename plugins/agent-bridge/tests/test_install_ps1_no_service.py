@@ -119,6 +119,7 @@ def _lifecycle_source(
     }[match]
     stubs = {
         "Ensure-Uv": "return $true",
+        "Ensure-UvIndex": "",
         "Initialize-BridgeBootstrapPython": "",
         "Enter-InstallLock": "return $true",
         "Exit-InstallLock": "$events.Add('unlock')",

@@ -282,6 +282,7 @@ $NativeWheelSelection = $null
 $WheelProfile = ''; $WheelDirectory = ''; $WheelPython = ''; $WheelUv = ''
 $VenvDir = Join-Path (Join-Path $InstallDir 'versions') $SrcVersion
 $RealPython = {_ps_quote(sys.executable)}
+$script:BridgeInstallerSelection = @{{Uv='fixture-uv';Python=$RealPython}}
 # The slot interpreter is a function so `-m agent_bridge ...` (config migrate)
 # is recorded instead of touching the real machine config; every
 # versioned_runtime.py call resolves through $LinkPython / Get-BootstrapPython.
@@ -296,12 +297,14 @@ function Write-Fail {{ param([string]$Msg) Write-Host "  [FAIL] $Msg" }}
 function Write-Step {{ param([string]$Msg) }}
 function Write-Warn {{ param([string]$Msg) Write-Host "  [WARN] $Msg" }}
 function Ensure-Uv {{ return $true }}
+function Ensure-UvIndex {{ }}
 function Initialize-BridgeBootstrapPython {{ }}
 function Ensure-ScheduledTask {{ }}
 function Invoke-MigrationCheck {{ }}
 function Enter-InstallLock {{ return $true }}
 function Exit-InstallLock {{ }}
 function Get-BootstrapPython {{ return $RealPython }}
+function Get-BridgeInstallerSupport {{ return {_ps_quote(_PLUGIN_ROOT.parents[1] / "libs" / "installer-engine")} }}
 function FakeSlotPython {{
     if ($args -contains '--reconcile-serving') {{
         if ($args -contains '--probe-serving') {{
@@ -853,6 +856,7 @@ PUBLISH_GLOBAL_BINSTUBS=false
 FORCE=true
 EVENTS={_sh_quote(_posix(tmp_path / "events.txt"))}
 SHIM={_sh_quote(_posix(shim_dir / "python3"))}
+BRIDGE_BOOTSTRAP_PYTHON="$SHIM"
 export PATH={_sh_quote(_posix(shim_dir))}:"$PATH"
 rec() {{ echo "$1" >> "$EVENTS"; }}
 _ok() {{ echo "  [OK]   $*"; }}
@@ -881,7 +885,7 @@ _install_sibling_plugins() {{ rec PRUNED; }}
 _runtime_healthy() {{ rec HEALTH; return 0; }}
 _versioned_activate() {{ rec ACTIVATED; exit 50; }}
 _venv_healthy() {{ return 1; }}
-_uv_venv_resilient() {{ rec PROCEEDED; rec BUILT; exit 42; }}
+_create_application_venv() {{ rec PROCEEDED; rec BUILT; exit 42; }}
 # Hermetic shared-library resolution: only the fake checkout's libs/.
 _resolve_vendored_lib() {{
     local c="$PLUGIN_DIR/../../libs/$1"
@@ -1279,12 +1283,12 @@ def test_reused_slot_skips_every_slot_mutation_in_both_installers() -> None:
     sh = _INSTALL_SH.read_text(encoding="utf-8")
     sh_install = _extract_sh("do_install", sh)
     assert '[[ "${SLOT_ADMISSION:-}" == reuse ]]' in sh_install
-    assert "_uv_venv_resilient" not in sh_install
+    assert "_create_application_venv" not in sh_install
     assert "_install_sibling_plugins" not in sh_install
     assert "_install_sibling_plugins" not in _extract_sh("do_update", sh)
     core = _extract_sh("_update_core", sh)
     reuse = core.index('[[ "${SLOT_ADMISSION:-}" == reuse ]]')
-    assert reuse < core.index("_uv_venv_resilient")
+    assert reuse < core.index("_create_application_venv")
     assert reuse < core.index("_install_sibling_plugins reinstall || return 1")
 
 
@@ -1292,7 +1296,7 @@ def test_reused_slot_skips_every_slot_mutation_in_both_installers() -> None:
 # Create-once: every slot mutation precedes verification and publication
 # --------------------------------------------------------------------------
 
-_SH_BUILD_STUBS = """_uv_venv_resilient() { rec BUILT; return 0; }
+_SH_BUILD_STUBS = """_create_application_venv() { rec BUILT; return 0; }
 _uv_pip_install_resilient() { return 0; }
 _resolve_ssh_manager() { echo lib; }
 _resolve_credential_relay() { echo lib; }

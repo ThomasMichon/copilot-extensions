@@ -31,7 +31,7 @@ SCENARIOS = (
 
 @pytest.mark.parametrize("shell", support.HOSTS)
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
-@pytest.mark.parametrize("seed", ("agent-logger", "agent-ssh", "agent-mcp"), indirect=True)
+@pytest.mark.parametrize("seed", ("agent-logger", "agent-ssh", "agent-mcp", "agent-bridge"), indirect=True)
 @pytest.mark.parametrize("scenario", SCENARIOS)
 def test_logger_feed_discovery(
     seed: Seed, shell: str, materialized: bool, scenario: str,
@@ -42,6 +42,7 @@ def test_logger_feed_discovery(
     caller.mkdir()
     ssh = seed.scripts.parent.name == "agent-ssh"
     mcp = seed.scripts.parent.name == "agent-mcp"
+    bridge = seed.scripts.parent.name == "agent-bridge"
     dependency_cwd = seed.scripts.parent if ssh else caller
     for name in tuple(seed.env):
         if name.startswith(("PIP_", "UV_")) and name not in (
@@ -134,7 +135,10 @@ def test_logger_feed_discovery(
         FEED_INSTALL_PROOF=str(proof), FEED_INSTALL_CWD=str(cwd_proof),
         FEED_REUSE_PROOF=str(reuse_proof),
     )
-    if mcp:
+    if bridge:
+        from test_bridge_installer_feed import feed_program
+        program = feed_program(seed, shell, reuse)
+    elif mcp:
         from test_mcp_installer_feed import feed_program
         program = feed_program(seed, shell, reuse)
     elif ssh:
@@ -210,7 +214,7 @@ def test_logger_feed_discovery(
     elapsed = time.monotonic() - started
     if reuse:
         assert result.returncode == 0, result.stdout + result.stderr
-        if not (ssh or mcp):
+        if not (ssh or mcp or bridge):
             assert reuse_proof.read_text() == "reactivated"
         assert not proof.exists() and not cwd_proof.exists()
         assert not (seed.root / "candidate").exists()
@@ -232,7 +236,10 @@ def test_logger_feed_discovery(
         assert selected_host in installation, installation
         assert "unintended.example.invalid" not in installation
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
-    property_name = "mcp_feed_discovery" if mcp else "ssh_feed_discovery" if ssh else "logger_feed_discovery"
+    property_name = (
+        "bridge_feed_discovery" if bridge else "mcp_feed_discovery" if mcp else
+        "ssh_feed_discovery" if ssh else "logger_feed_discovery"
+    )
     record_property(property_name, json.dumps({
         "shell": shell, "materialized": materialized, "scenario": scenario,
         "network": "disabled", "samples_seconds": [elapsed], "ambient_calls": 0,
