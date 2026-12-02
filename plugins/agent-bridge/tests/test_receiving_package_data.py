@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import tomllib
+import re
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -18,7 +18,7 @@ def _matches(pattern: str, path: str) -> bool:
 
 
 def _declared() -> list[str]:
-    members = []
+    members: list[str] = []
     for name in ("packaged-assets.json", "launch-wrapper-assets.json"):
         declaration = json.loads((PLUGIN / name).read_text(encoding="utf-8"))
         groups = declaration.get("groups") or [declaration]
@@ -30,8 +30,10 @@ def _declared() -> list[str]:
 
 
 def test_package_data_covers_every_declared_receiving_asset() -> None:
-    patterns = tomllib.loads((PLUGIN / "pyproject.toml").read_text(encoding="utf-8"))[
-        "tool"]["setuptools"]["package-data"]["agent_bridge"]
+    text = (PLUGIN / "pyproject.toml").read_text(encoding="utf-8")
+    block = re.search(r"^\[tool\.setuptools\.package-data\]$.*?^agent_bridge = \[$(.*?)^\]$", text, re.S | re.M)
+    assert block is not None
+    patterns = re.findall(r'"([^"]+)"', block.group(1))
     declared = _declared()
     assert any(path.endswith("/native-connector.json") for path in declared)
     missing = [path for path in declared if not any(_matches(p, path) for p in patterns)]
