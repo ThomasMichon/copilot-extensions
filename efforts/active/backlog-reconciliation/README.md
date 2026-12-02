@@ -6079,12 +6079,14 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
-  The [canonical citation audit and author-correction proposal](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+  The [canonical citation audit and verified author correction](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
   support twelve historical campaign explanations, distinguish three
   owner-terminal observations and identify #9323's unsupported retirement
-  of another contributor's unfinished request. Reopening and withdrawal of
-  its single historical credit remain conditional on review and actual
-  effect verification; planned #9295 receiving is preserved, not fulfillment.
+  of another contributor's unfinished request. After reviewed #15288 and
+  fresh guards, independent readback verifies #9323 OPEN/REOPENED and one
+  historical credit withdrawn; its original and #9295 receiving are preserved,
+  not fulfilled. The paired 15:06:12 PST census is 598 whole open, 278
+  original and 320 inflow, with only that restoration and no departure.
   The new fifty-six canonical-citation leads are not the older fifty-six
   marker-index gaps, and neither index proves universal unmarked coverage.
   The [two qualified arrivals and Bridge source correspondence](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
@@ -6092,8 +6094,8 @@ sources, transferring owners or turning partial/planning gains into completion.
   clauses with actual #15269 delivery, current source and focused regression
   text. The later permitted final metadata unit was spent without an issue
   effect; both issues remain OPEN, with no native or rollout claim. The complete
-  paired 12:47:20 PST census is unchanged at 597 whole open, 278 original and
-  319 inflow, with no arrival, departure or new closure credit.
+  paired 12:47:20 PST frame was 597 whole open, 278 original and 319 inflow,
+  before the separately verified restoration above.
   The [twelve further other-contributor corrections](journal/2026/12.02-other-contributor-retirements-corrected.md)
   withdraw unsupported duplicate-tracking retirements and verify all twelve
   requests OPEN/REOPENED, with one exact disclosed explanation each and
@@ -7851,7 +7853,7 @@ incumbent parent check state remains unchanged.
   evidence and verified provider state; uncertainty remains open.
   The [finite canonical-citation audit](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
   separates twelve supported explanations from three owner-terminal
-  observations and #9323's proposed other-contributor correction. Its
+  observations and #9323's independently verified other-contributor correction. Its
   original/discussion and actual receiving comparisons do not reset source
   holds or establish complete unmarked coverage.
   The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)

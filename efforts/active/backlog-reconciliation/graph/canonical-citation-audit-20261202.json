@@ -4,7 +4,7 @@
   "version": 1,
   "date": "2026-12-02",
   "journal": "../journal/2026/12.02-canonical-citation-audit-and-author-correction.md",
-  "scope": "Finite historical correspondence and one proposed authorship correction, not universal campaign coverage or new technical acceptance.",
+  "scope": "Finite historical correspondence and one independently verified authorship correction, retaining its reviewed proposal; not universal campaign coverage or new technical acceptance.",
   "positive_reference_index": {
     "closed_issue_results": 1164,
     "complete_date_partitions": 4,
@@ -32,8 +32,12 @@
       12231, 12290, 12500, 12670, 12841, 13264, 13269, 13753,
       14202, 14310, 14570, 14587, 14628, 14961, 15034, 15112
     ],
-    "actual_current_closed_issues": 56,
-    "actual_open_issues": 0,
+    "closed_issues_at_metadata_intake": 56,
+    "open_issues_at_metadata_intake": 0,
+    "actual_current_closed_issues": 55,
+    "actual_open_issues": 1,
+    "current_open_canonical_lead_ids": [9323],
+    "current_state_observed_at": "2026-12-02T15:09:18.734310-08:00",
     "actual_pull_requests": 0,
     "not_the_same_set_as_the_56_pending_marker_index_leads": true,
     "first_whole_read_batch": [
@@ -63,6 +67,7 @@
       7839, 8102, 9377
     ],
     "unsupported_other_contributor_retirement_proposed_for_correction": [9323],
+    "correction_now_independently_verified": [9323],
     "not_all_new_identity_coverage": true
   },
   "reading_scope": {
@@ -72,6 +77,7 @@
     "receiving_complete_comment_reads": 16,
     "qualified_automation_whole_review_reports": 1,
     "qualified_automation_whole_inline_reports": 2,
+    "correction_comment_live_readbacks": 1,
     "new_product_test_or_native_executions": 0,
     "not_new_whole_programme_or_linked_source_qualification": true
   },
@@ -99,6 +105,7 @@
     "no_other_owner_pr_maintenance_or_unit_replay": true
   },
   "correction_proposal": {
+    "snapshot_scope": "Reviewed proposal before effects; subsequent actual state is in correction_outcome.",
     "issue": 9323,
     "observed_state": "CLOSED",
     "observed_reason": "NOT_PLANNED",
@@ -111,12 +118,48 @@
     "issue_effects_performed": 0,
     "not_a_new_current_code_failure_claim": true
   },
+  "correction_outcome": {
+    "reviewed_proposal_pr": 15288,
+    "reviewed_proposal_merge": "5f4e8f84e8a2695fb3316edba2dc69439c743313",
+    "issue": 9323,
+    "verified_state": "OPEN",
+    "verified_reason": "REOPENED",
+    "verified_at": "2026-12-02T15:00:05.916486-08:00",
+    "exact_disclosed_correction": "https://github.com/ThomasMichon/copilot-extensions/issues/9323#issuecomment-7361430327",
+    "issue_comments": 1,
+    "issue_reopens": 1,
+    "historical_retirement_credits_withdrawn": 1,
+    "new_closures_or_credit": 0,
+    "original_title_body_generation_prior_comments_assignees_preserved": true,
+    "parent_9295_receiving_body_generation_comments_and_open_state_preserved": true,
+    "source_or_resource_custody_changes": 0,
+    "not_implementation_or_native_acceptance": true
+  },
+  "post_correction_open_observation": {
+    "previous_complete_frame": "other-contributor-reopen-corrections.json",
+    "previous_whole_open": 597,
+    "observed_at": "2026-12-02T15:06:12.980574-08:00",
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [6, 6],
+    "complete_equal_roster_members": 15,
+    "whole_open": 598,
+    "original_cohort_open": 278,
+    "inflow_open": 320,
+    "unresolved_cohort_ids": [],
+    "arrivals": [9323],
+    "departures": [],
+    "other_arrivals": [],
+    "current_member_creators": 506,
+    "other_creators": 92,
+    "new_original_or_comment_body_admission": false,
+    "new_final_metadata_units": 0
+  },
   "completion": {
     "effort_done": false,
     "remaining_plan_gates": 5,
     "remaining_global_validation_gates": 10,
-    "new_whole_open_census_from_this_audit": false,
-    "latest_retained_whole_open_count": 597,
-    "latest_retained_observation": "2026-12-02T12:47:20-08:00"
+    "new_whole_open_census_after_verified_correction": true,
+    "latest_retained_whole_open_count": 598,
+    "latest_retained_observation": "2026-12-02T15:06:12.980574-08:00"
   }
 }

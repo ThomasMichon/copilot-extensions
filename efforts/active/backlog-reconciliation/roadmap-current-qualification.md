@@ -25,14 +25,16 @@ Its current-head approval includes the corrected #4220 omitted-revert
 description below. This completes the selected qualification publication,
 not any implementation or campaign-wide acceptance.
 
-## 2026-12-02 other-contributor disposition correction proposed
+## 2026-12-02 other-contributor disposition correction verified
 
 The [canonical citation audit](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
 finds that #9323's original belongs to another contributor. Its earlier
 NOT_PLANNED subordinate-tracking retirement is unsupported even though the
 whole OPEN #9295 receiver preserves the complete permission contract.
-Reopening is proposed after review and fresh effect guards; no source state
-has changed yet. Preserve the historical qualification and receiving work
+#9323 is now independently verified OPEN/REOPENED after reviewed #15288,
+fresh effect guards and the exact disclosed correction. Its original and
+#9295's receiving work remain unchanged. Preserve the historical qualification
+and receiving work
 below, not an inference that planned receiving fulfills the original request.
 
 ## 2026-11-21 selected current force-identity contribution
