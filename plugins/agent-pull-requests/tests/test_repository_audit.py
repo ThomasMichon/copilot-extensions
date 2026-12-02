@@ -133,7 +133,7 @@ def _author(selected: Any, before: list[dict[str, Any]] | None = None, **changes
     if before is not None:
         observe(selected, head_sha=OLD, reviews=before)
     observe(selected, **changes)
-    result: dict[str, Any] = request(selected, "audit", number=7)["pull"]["author"]
+    result: dict[str, Any] = request(selected, "audit", number=7)["pull"]["perspectives"]["author"]
     return result
 
 
@@ -208,20 +208,21 @@ def test_audit_author_refuses_facts_retained_across_a_failed_refresh(tmp_path: P
     )
     result = request(selected, "audit", number=7)["pull"]
     assert result["error"] == "snapshot_unavailable"
-    assert (result["author"]["action"], result["author"]["reason"]) == ("unknown", "observation-error")
+    author = result["perspectives"]["author"]
+    assert (author["action"], author["reason"]) == ("unknown", "observation-error")
 
 
 def test_audit_author_refuses_expired_or_future_observations(tmp_path: Path) -> None:
     selected = setup(tmp_path)
     now = selected[0]
     observe(selected, reviews=[APPROVED_HEAD], **GREEN)
-    assert request(selected, "audit", number=7)["pull"]["author"]["action"] == "merge_consent"
+    assert request(selected, "audit", number=7)["pull"]["perspectives"]["author"]["action"] == "merge_consent"
     for clock in (now[0] + 1800, now[0] - 1):
         now[0] = clock
-        result = request(selected, "audit", number=7)["pull"]["author"]
+        result = request(selected, "audit", number=7)["pull"]["perspectives"]["author"]
         assert (result["action"], result["reason"]) == ("unknown", "observation-stale")
     now[0] = 2800
-    assert request(selected, "audit", number=7, max_age_seconds=3600)["pull"]["author"]["action"] == (
+    assert request(selected, "audit", number=7, max_age_seconds=3600)["pull"]["perspectives"]["author"]["action"] == (
         "merge_consent")
 
 
@@ -260,6 +261,7 @@ def _bare(**facts: Any) -> dict[str, Any]:
     (_bare(reviews=None), "unknown", "reviews-incomplete"),
     (_bare(merged=None, draft=None, mergeable=None, pr_state=None), "merge_consent", "approved-on-head"),
     ({"observed_at": 100}, "unknown", "facts-unavailable"),
+    ({**_bare(), "observed_at": "100"}, "unknown", "observation-stale"),
 ])
 def test_author_tolerates_absent_cached_fields(pull: dict[str, Any], action: str, reason: str) -> None:
     from agent_pull_requests.repository_author import next_action

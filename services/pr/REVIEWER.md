@@ -79,7 +79,8 @@ requires `number` and the selected activity storage; it adds the same ranked
 `next_actions` rows and `unavailable` reasons for that pull that `next-actions`
 would return, with the page cursor.
 
-An observed pull also carries `author`: the author's single next action
+An observed pull also carries `perspectives.author` (distinct from the
+`facts.author` login): the author's single next action
 derived from the cached facts alone, with `action`, `reason`, `actor`,
 `actor_role: author` and the cited review `evidence` (`id`, `user`, `state`, `commit_id`).
 Actions are `none` (merged or closed), `rebase` (conflict), `mark_ready`

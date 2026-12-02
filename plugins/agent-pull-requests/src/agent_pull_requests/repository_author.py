@@ -56,7 +56,7 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
     if pull.get("error"):
         # The retained facts predate a failed refresh; do not act on them.
         return _result("unknown", "observation-error", actor=None)
-    if observed_at is None or not 0 <= now - observed_at < max_age_seconds:
+    if type(observed_at) is not int or not 0 <= now - observed_at < max_age_seconds:
         # Expired or future-dated observations are not current evidence.
         return _result("unknown", "observation-stale", actor=None)
     author = facts.get("author") if isinstance(facts.get("author"), str) and facts["author"].strip() else None
