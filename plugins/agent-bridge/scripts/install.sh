@@ -993,13 +993,10 @@ PYEOF
 }
 
 _route_python() {
-    # Route inspection must not depend on a healthy incumbent application slot.
+    # Quiet route probes must not depend on a healthy incumbent application slot.
     local py=""
-    py="$(_bootstrap_python)" || return 1
-    if [[ ! -f "$py" || ! -x "$py" ]]; then
-        _fail "Bridge route inspection requires prepared managed Python; run explicit installer preparation"
-        return 1
-    fi
+    py="$(_bootstrap_python 2>/dev/null)" || return 1
+    [[ -f "$py" && -x "$py" ]] || return 1
     printf '%s' "$py"
 }
 

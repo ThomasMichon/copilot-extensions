@@ -36,7 +36,6 @@ def _program(seed: Seed) -> str:
         f". {_quote(seed.scripts / 'installer-bootstrap.sh', 'bash')}\n"
         f"INSTALL_DIR={_quote(seed.root, 'bash')}\n"
         f"VENV_DIR={_quote(seed.root / 'candidate', 'bash')}\nPORT=9280\n"
-        "_fail() { printf '%s\\n' \"$1\" >&2; }\n"
         "_step() { :; }\n"
         '_rt_python() { printf called > "$AMBIENT_MARKER"; return 99; }\n'
         + "\n".join(functions)
@@ -143,7 +142,7 @@ def test_bridge_route_missing_preparation_fails_closed(
     result = _run(seed, shell, program)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip() == "REFUSED"
-    assert result.stderr
+    assert result.stderr == ""
     assert route.read_bytes() == before
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     assert not (seed.root / "candidate").exists()
