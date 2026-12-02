@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import sys
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import fields
+from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from . import config as cfg
@@ -28,6 +30,14 @@ class ObservationOwner(SegmentOwner, Protocol):
     ) -> _T: ...
 
 
+def recheck_publication(governance: Any, lifecycle_priority: Any) -> None:
+    from . import __main__ as core
+
+    if lifecycle_priority.is_set():
+        raise ProjectionUnavailable("current-roster publication yielded to lifecycle priority")
+    core._status_monitor_recheck(governance, "pre-mutation:publish-roster")
+
+
 def publish_project_rosters(
     projects: Iterable[str], *, interval: float, project_lock: contextlib.AbstractContextManager[Any] | None,
     lifecycle_priority: Any, governance: Any,
@@ -39,19 +49,19 @@ def publish_project_rosters(
 
     for project in sorted(projects):
         core._wait_for_lifecycle_priority(lifecycle_priority)
-        with project_lock if project_lock is not None else contextlib.nullcontext():
+        with cfg.project_scope(project):
             try:
                 core._status_monitor_recheck(governance, "pre-mutation:warm-list-cache")
-                cfg.set_active_project(project)
                 with config_cache.project_scope(config_cache_for_project, project):
                     if roster_publisher is not None:
                         roster_publisher()
                     else:
-                        warm_list_cache(
-                            interval=interval,
-                            **({"cleanup_owner": segment_cache}
-                               if segment_cache is not None and git_ops._windows_observation() else {}),
-                        )
+                        with project_lock if project_lock is not None else contextlib.nullcontext():
+                            warm_list_cache(
+                                interval=interval,
+                                **({"cleanup_owner": segment_cache}
+                                   if segment_cache is not None and git_ops._windows_observation() else {}),
+                            )
             except core._StatusMonitorGovernanceDeferred:
                 raise
             except push_timeout.ObservationCleanupError as exc:
@@ -72,17 +82,29 @@ def publish_active_project(
     on_progress: Callable[[], None] | None = None, content_cache: ContentOwner | None = None,
     content_admitted: Callable[[], bool] | None = None,
     content_recheck: Callable[[], None] | None = None,
+    publication_lock: contextlib.AbstractContextManager[Any] | None = None,
+    publication_recheck: Callable[[], None] | None = None,
 ) -> int:
     """Publish existing facts, yielding between records when requested."""
     from . import __main__ as core
 
     project = cfg.project_name()
+    epoch = runtime.publication_epoch()
     content_paths: set[str] | None = set() if content_cache is not None else None
+
+    @contextlib.contextmanager
+    def commit() -> Iterator[None]:
+        with publication_lock if publication_lock is not None else contextlib.nullcontext():
+            if publication_recheck is not None:
+                publication_recheck()
+            yield
 
     def publish() -> int:
         return _publish_active_project(
             runtime, project, observe_records=observe_records, managed_mux_cache=managed_mux_cache,
             on_progress=on_progress, content_paths=content_paths,
+            publication_guard=commit,
+            expected_epoch=epoch,
         )
 
     try:
@@ -114,6 +136,8 @@ def _publish_active_project(
     observe_records: Callable[[str, list[tracking.WorktreeRecord]], object] | None = None,
     managed_mux_cache: Any = None, on_progress: Callable[[], None] | None = None,
     content_paths: set[str] | None = None,
+    publication_guard: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
+    expected_epoch: tuple[str, int] | None = None,
 ) -> int:
     from . import __main__ as core, worktrees_reporting
 
@@ -127,8 +151,10 @@ def _publish_active_project(
     refreshed = set()
     if pending_refreshes:
         from .list_cli import _refresh_list_record
+        from .record_liveness_refresh import _read
         from .worktrees_refresh import record_identity
 
+        read_refreshed: Callable[[Path], tracking.WorktreeRecord] = _read
         positions = {record.worktree_id: index for index, record in enumerate(records)}
         selection_index = SelectionIndex(selection_row(record) for record in records)
         accepted_requests = []
@@ -156,9 +182,20 @@ def _publish_active_project(
                         managed_mux_cache.get(project, record.worktree_id)
                         if managed_mux_cache is not None else None
                     )
-                    updated = _refresh_list_record(record, strict=True)
-                    if updated is None:
-                        raise ValueError("Selected record disappeared during point refresh")
+                    with runtime.refreshing_record(
+                        record.worktree_path, record_path=record.yaml_path,
+                    ) as incorporated:
+                        updated = _refresh_list_record(record, strict=True)
+                        if updated is None:
+                            raise ValueError("Selected record disappeared during point refresh")
+                        with tracking._RecordLock(updated.yaml_path, require_sidecar=True):
+                            persisted = read_refreshed(updated.yaml_path)
+                            if any(
+                                getattr(persisted, field.name) != getattr(updated, field.name)
+                                for field in fields(updated) if field.name != "_reporting_context"
+                            ):
+                                raise ValueError("Tracking changed after point-refresh verification")
+                            incorporated()
                     record = updated
                     records[positions[record.worktree_id]] = record
                     if record.mux_live is False:
@@ -250,6 +287,8 @@ def _publish_active_project(
         runtime.publish(
             project, rows, observed_at=observed_at, collected_from=collected_from,
             refresh_requests=refresh_requests,
+            publication_guard=publication_guard,
+            expected_epoch=expected_epoch,
             record_heads={
                 record.worktree_id: {
                     "creation_nonce": record.creation_nonce,

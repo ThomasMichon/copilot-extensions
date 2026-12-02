@@ -139,9 +139,9 @@ class _Handler(socketserver.StreamRequestHandler):
                     or not raw.endswith(b"\n")
                     or not math.isfinite(deadline) or deadline - time.time() > 1.0
                 ):
-                    raise HookUnavailable
+                    raise HookUnavailable("invalid-native-policy-request")
             if deadline <= time.time():
-                raise HookUnavailable
+                raise HookUnavailable("deadline-expired")
             if self.server.admission_closed:
                 raise HookUnavailable(self.server.admission_closed_reason)
             raw_result = self.server.decide(kind, payload, deadline)

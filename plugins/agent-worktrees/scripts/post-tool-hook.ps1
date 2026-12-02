@@ -196,6 +196,12 @@ function Invoke-ResidentPostTool {
         }
         if (-not $complete) { return $null }
         $reply = ConvertFrom-PostToolJson $utf8.GetString($response.ToArray())
+        if ($reply.version -eq 1 -and $reply.fallback -eq $true -and
+            $reply.reason -cin @('admission-closed', 'deadline-expired', 'lifecycle-priority',
+                'state-lock-busy', 'lifecycle-runway', 'governance-deferred',
+                'invalid-native-policy-request', 'superseded')) {
+            $script:nativePolicyRefusalReason = $reply.reason
+        }
         if (($reply.version -isnot [int] -and $reply.version -isnot [long]) -or
             $reply.version -ne 1 -or $reply.fallback -eq $true -or
             $reply.capabilities -isnot [Collections.IList] -or

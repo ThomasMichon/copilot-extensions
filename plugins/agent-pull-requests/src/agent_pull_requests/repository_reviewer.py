@@ -72,24 +72,17 @@ def _activity(
     return attention.ReviewActivity(reviewer, "updated", selected[1]), selected[2], None
 
 
-def page(
+def projection(
     state: dict[str, Any], identity: RepositoryIdentity, consumer: str, *,
     reviewer: str, now: int, max_age_seconds: int = 1800,
-    after: int = 0, limit: int = 16, cursor: str | None = None,
-) -> dict[str, Any]:
-    """Rank one admitted scope; never acquire a provider, claim work or write handled state."""
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Build the full ranked reviewer projection once; ``cursor`` names it."""
     suffix = r"(?:\[bot\])?" if identity.provider == "github" else ""
     if not isinstance(reviewer, str) or len(reviewer) > 128 or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9_.-]*" + suffix, reviewer,
     ):
         raise ValueError("explicit reviewer identity required")
     _integer(max_age_seconds, 1, 86400)
-    _integer(after, 0, 800)
-    _integer(limit, 1, 16)
-    if cursor is not None and (
-        not isinstance(cursor, str) or re.fullmatch(r"[a-f0-9]{64}", cursor) is None
-    ) or after and cursor is None:
-        raise ValueError("reviewer continuation requires its projection cursor")
     repository = next((row for row in state["repositories"]
                        if RepositoryIdentity.parse(row["identity"]).key == identity.key), None)
     result: dict[str, Any] = {
@@ -173,12 +166,30 @@ def page(
     result["cursor"] = hashlib.sha256(json.dumps(
         projection, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode()).hexdigest()
+    return result, actions
+
+
+def page(
+    state: dict[str, Any], identity: RepositoryIdentity, consumer: str, *,
+    reviewer: str, now: int, max_age_seconds: int = 1800,
+    after: int = 0, limit: int = 16, cursor: str | None = None,
+) -> dict[str, Any]:
+    """Rank one admitted scope; never acquire a provider, claim work or write handled state."""
+    _integer(after, 0, 800)
+    _integer(limit, 1, 16)
+    if cursor is not None and (
+        not isinstance(cursor, str) or re.fullmatch(r"[a-f0-9]{64}", cursor) is None
+    ) or after and cursor is None:
+        raise ValueError("reviewer continuation requires its projection cursor")
+    result, actions = projection(
+        state, identity, consumer, reviewer=reviewer, now=now, max_age_seconds=max_age_seconds,
+    )
     if cursor is not None and cursor != result["cursor"]:
         raise ValueError("reviewer page changed; restart from its current cursor")
     for row in actions[after:after + limit]:
         if len(json.dumps({**result, "next_actions": [*result["next_actions"], row]}).encode()) > RESPONSE_BYTES - 8192:
             break
         result["next_actions"].append(row)
-    result["more"] = len(ordered) > after + len(result["next_actions"])
+    result["more"] = len(actions) > after + len(result["next_actions"])
     result["next_after"] = after + len(result["next_actions"]) if result["more"] else None
     return result
