@@ -1,5 +1,23 @@
 # Dispatch recipe qualification
 
+## Current qualification hold
+
+[Run 46867720965](https://github.com/ThomasMichon/copilot-extensions/actions/runs/46867720965)
+at `8b6c31ad780318e359b442132436af8842298a51` completed with 16 selected
+successes and eight failures; 81 unrelated jobs were skipped. It is not native
+acceptance. The current PowerShell SDK requires a prepared admission interpreter
+before the first-use front can acquire its foundation. That conflicts with this
+portfolio's original no-prepared-interpreter Windows cold boundary. Adopting a
+setup-owned admission prerequisite or supplying an SDK-owned Python-free
+admission route requires an explicit intent/design reconciliation; neither is
+silently substituted here.
+
+The independent POSIX prerequisite handoff and current WMI-control selection
+were corrected afterward. Their focused checks are not a replacement for a
+fresh admitted native result after the Windows boundary is resolved.
+
+## Portfolio contract
+
 The manual `installation-context-full.yml` portfolio `dispatch-recipes` qualifies
 only Dispatch's canonical installed payload and default legacy runtime root on
 native Windows and Ubuntu. Its twelve packets per platform retain twenty-four
@@ -21,9 +39,12 @@ Only the existing Windows `cold-original` cell also supplies pytest's
 runner preserves these diagnostic options without disabling ordinary capture.
 That cell prepares the ordinary environment by collection, then executes its
 exact caller-loss node through `qualify_foundation_lifetime.py dispatch-original`.
-The existing native owner admits the disposable Windows venue, owns the daemon
-lease and cleanup, and retains its restrictive-Job and ordinary-child negative
-controls. Only this admitted positive case removes contained mode through the
+The existing native owner admits the disposable Windows venue and owns the daemon
+lease and cleanup. Dispatch selects the current strict-Job WMI survival,
+ordinary-child retirement, tracked-scope refusal and identity-bound cleanup
+controls, retaining the original contained-mode suppression controls. It does
+not expect WMI admission to fail merely because breakaway is forbidden.
+Only this admitted positive case removes contained mode through the
 existing service-lifetime adapter and requests a breakaway-permitting caller
 Job. Ordinary contained invocations skip this Windows acceptance case; they
 cannot establish production survival. Other recipe cells remain contained.
@@ -39,6 +60,8 @@ the caller's PATH without modifying completion records or runtime slots.
 Unavailable or mismatched prerequisite results refuse before ordinary request
 publication. The queued Dispatch request captures PATH and UV-store/cache
 context so a different delayed worker cannot substitute its own prerequisites.
+POSIX uses the existing foundation reader for its bounded NUL-terminated UV
+result and binds that executable directory and private store/cache to the request.
 Smoke selectors and their sleep/grandchild controls refuse before acquisition.
 Accepted requests restore their absence before worker startup and clear them
 again at the installer boundary; a worker's test seam cannot replace the recipe.

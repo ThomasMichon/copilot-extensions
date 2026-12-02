@@ -56,6 +56,13 @@ def _run_packet(module: str, python: Path) -> int:
         if module in {"vault-command", "vault-bootstrap", "dispatch-original"}:
             environment["UPDATE_DRIVER_NATIVE_SERVICE_LIFETIME"] = "1"
         tests = ROOT / "libs" / "update-driver" / "tests"
+        controls = [str(tests / "test_native_lifetime.py")]
+        if module == "dispatch-original":
+            controls = [
+                str(tests / "test_native_lifetime.py") + "::test_fixture_identity_mismatch_closes_without_termination",
+                str(tests / "test_native_lifetime.py") + "::test_native_worker_survives_submitter_job_only_in_production",
+                str(ROOT / "libs/agent-procutil/tests/test_durable_wmi_job_survival.py"),
+            ]
         try:
             result = run_contained(
                 [
@@ -63,7 +70,7 @@ def _run_packet(module: str, python: Path) -> int:
                     "--basetemp", str(sandbox / "t"),
                     "-o", f"cache_dir={sandbox / 'pytest-cache'}",
                     "--timeout=900" if module == "dispatch-original" else "--timeout=1200",
-                    str(tests / selected), str(tests / "test_native_lifetime.py"),
+                    str(tests / selected), *controls,
                 ],
                 cwd=tests.parent, env=environment, sandbox=sandbox,
                 limits=Limits(
