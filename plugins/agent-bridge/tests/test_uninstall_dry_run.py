@@ -36,6 +36,7 @@ def test_dry_run_purge_preserves_everything(
     env.update(
         UV_PYTHON_INSTALL_DIR=str(store), UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never",
         COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC="2",
+        CODESPACES_UNINSTALL_UV_LOG=str(tmp_path / "uv-calls"),
     )
     before = {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()}
     command = support._install_command(tmp_path, payload, root, shell, dry_run=True)
@@ -53,3 +54,5 @@ def test_dry_run_purge_preserves_everything(
     assert "dry run" in proc.stdout.lower()
     assert internal.is_dir()
     assert {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    calls = (tmp_path / "uv-calls").read_text().splitlines()
+    assert not any("python install" in call or " run " in call for call in calls)
