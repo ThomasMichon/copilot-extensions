@@ -1,5 +1,5 @@
 {
-  "comment": "git-collaboration: one scheduled fetcher per shared object store; checkouts ask it instead of fetching from the remote.",
+  "comment": "git-collaboration: reuse shared remote-tracking refs across a clone's worktrees instead of fetching redundantly.",
   "changes": [
     {
       "plugin": "agent-worktrees",
