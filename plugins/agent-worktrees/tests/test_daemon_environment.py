@@ -171,10 +171,12 @@ def test_app_slot_resident_keeps_its_admitting_profile(
     def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
         return {**other, **overrides}
 
-    common = dict(refresh=True, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
-                  auth_excluded=(), scoped=(), paths=())
-    assert build(inherited, profile=True, **common)["USERPROFILE"] == selected
-    assert build(inherited, **common)["USERPROFILE"] == other["USERPROFILE"]
+    def launch(*, profile: bool) -> dict[str, str]:
+        return build(inherited, refresh=True, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
+                     auth_excluded=(), scoped=(), paths=(), profile=profile)
+
+    assert launch(profile=True)["USERPROFILE"] == selected
+    assert launch(profile=False)["USERPROFILE"] == other["USERPROFILE"]
 
 
 def test_contained_daemon_never_replaces_sandbox_roots(
