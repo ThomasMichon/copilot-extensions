@@ -125,6 +125,12 @@ if ($plugin -cin @('agent-bridge', 'agent-dispatch')) {
         if (Test-Path Env:AGENT_DISPATCH_INSTALLATION_CONFIG) {
             throw 'Dispatch first use requires its default installation policy.'
         }
+        foreach ($control in @('COPILOT_PLUGIN_INSTALL_SMOKE', 'COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP',
+            'COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD')) {
+            if (Test-Path ("Env:" + $control)) {
+                throw 'Dispatch first use does not support installer smoke controls.'
+            }
+        }
     }
 }
 if ($plugin -ceq 'agent-mcp') {

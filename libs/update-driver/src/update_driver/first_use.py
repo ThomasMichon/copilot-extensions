@@ -91,6 +91,10 @@ BUDGET_CONTEXT_KEYS = (
     "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_CACHE_DIR",
     "UV_OFFLINE", "UV_NO_CACHE",
 )
+DISPATCH_SMOKE_KEYS = (
+    "COPILOT_PLUGIN_INSTALL_SMOKE", "COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP",
+    "COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD",
+)
 DISPATCH_CONTEXT_KEYS = (
     "HOME", "USERPROFILE", "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PLUGIN_ROOT",
     "PATH", "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR",
@@ -99,6 +103,7 @@ DISPATCH_CONTEXT_KEYS = (
     "AGENT_DISPATCH_ALLOW_DOWNGRADE", "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
     "AGENT_DISPATCH_SUPERVISE_MACHINE", "AGENT_DISPATCH_BASE_PYTHON",
     "AGENT_DISPATCH_INSTALLATION_CONFIG",
+    *DISPATCH_SMOKE_KEYS,
 )
 BRIDGE_HELPERS = (
     "installer-engine.ps1", "installer-engine.sh",
@@ -264,6 +269,8 @@ def _inspect_payload(
             raise ProvisionError("Dispatch first use requires its complete materialized installation helpers")
         if "AGENT_DISPATCH_INSTALLATION_CONFIG" in os.environ:
             raise ProvisionError("Dispatch first use requires its default installation policy")
+        if any(key in os.environ for key in DISPATCH_SMOKE_KEYS):
+            raise ProvisionError("Dispatch first use does not support installer smoke controls")
         if manifest.get("installerLifecycle") is not True or manifest.get("windowsCatalogShim") != "cmd":
             raise ProvisionError("Dispatch first use requires its native lifecycle and CMD catalog declaration")
     if plugin == "agent-bridge" and sys.platform.startswith("linux"):
@@ -632,7 +639,8 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
         custody.assert_owned()
         environment = _environment(payload)
         if admission["plugin"] == "agent-dispatch":
-            environment.pop("AGENT_DISPATCH_INSTALLATION_CONFIG", None)
+            for key in ("AGENT_DISPATCH_INSTALLATION_CONFIG", *DISPATCH_SMOKE_KEYS):
+                environment.pop(key, None)
         # This trusted adapter, not ambient caller hints, attests the copied
         # source after queue authentication and full before/after verification.
         environment["COPILOT_PLUGIN_INSTALL_STAGED"] = "1"

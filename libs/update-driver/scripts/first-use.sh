@@ -169,6 +169,10 @@ if [[ "$plugin" == agent-bridge || "$plugin" == agent-dispatch ]]; then
         [[ ! -v AGENT_DISPATCH_INSTALLATION_CONFIG ]] || {
             printf 'Dispatch first use requires its default installation policy.\n' >&2; exit 1;
         }
+        [[ ! -v COPILOT_PLUGIN_INSTALL_SMOKE && ! -v COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP &&
+            ! -v COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD ]] || {
+            printf 'Dispatch first use does not support installer smoke controls.\n' >&2; exit 1;
+        }
     fi
 fi
 if [[ "$plugin" == agent-mcp ]]; then

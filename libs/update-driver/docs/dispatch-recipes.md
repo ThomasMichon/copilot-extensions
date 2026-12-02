@@ -39,6 +39,9 @@ the caller's PATH without modifying completion records or runtime slots.
 Unavailable or mismatched prerequisite results refuse before ordinary request
 publication. The queued Dispatch request captures PATH and UV-store/cache
 context so a different delayed worker cannot substitute its own prerequisites.
+Smoke selectors and their sleep/grandchild controls refuse before acquisition.
+Accepted requests restore their absence before worker startup and clear them
+again at the installer boundary; a worker's test seam cannot replace the recipe.
 The one-shot whole-protocol dump can expose a capture-restoration or finalizer
 stack; sixty seconds is an observation point, not a test deadline or process exit.
 Other cells receive no additional pytest options and all portfolio bounds remain.
