@@ -9,7 +9,9 @@ import shutil
 from typing import Protocol
 
 
-_PROFILE_KEYS = frozenset({"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA"})
+_PROFILE_KEYS = frozenset({
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+})
 
 
 class FreshReader(Protocol):
@@ -93,7 +95,7 @@ def build(
                 "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "TMUX", "PSMUX", "WORKTREE_MANAGER_ROOT",
                 "GH_CONFIG_DIR", "GH_HOST",
             }
-            or profile and key.upper() in _PROFILE_KEYS
+            or (profile and key.upper() in _PROFILE_KEYS)
         }
         _, mux = monitor_mux(env)
         if mux:

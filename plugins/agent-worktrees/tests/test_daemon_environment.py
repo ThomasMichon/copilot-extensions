@@ -159,9 +159,7 @@ def test_fresh_daemon_retains_only_selected_gh_directory(
     assert inherited["PATH"] == os.pathsep.join(("portable", "unrelated-stale-bin"))
 
 
-def test_app_slot_resident_keeps_its_admitting_profile(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> None:
+def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
     from agent_worktrees.daemon_launch_context import build
 
     selected = str(tmp_path / "selected-profile")
