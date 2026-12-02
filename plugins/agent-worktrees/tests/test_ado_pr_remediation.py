@@ -156,6 +156,22 @@ def test_expired_requeue_is_once_per_expired_build(setup):
     with pytest.raises(RemediationError, match="consumed"):
         op.requeue("12", expected_head=HEAD, reason="flaky",
                    evidence="The agent disconnected before execution; logs confirm a transient outage.")
+    # The flaky marker covers the whole head, so a later expiry is refused too.
+    fake.policies[0].update(status="rejected", evaluationId="33333333-3333-3333-3333-333333333333")
+    fake.policies[0]["context"].update(buildId=104, isExpired=True)
+    with pytest.raises(RemediationError, match="marker"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert [w[0] for w in fake.writes] == ["evaluation", "evaluation", "evidence", "evaluation"]
+
+
+def test_per_build_key_respects_legacy_per_head_record(setup):
+    op, fake, _ = setup
+    assert op.requeue("12", expected_head=HEAD, reason="expired")["state"] == "verified"
+    fake.policies[0]["status"] = "rejected"
+    fake.policies[0]["context"]["buildId"] = 100
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert len(fake.writes) == 1
 
 
 @pytest.mark.parametrize("build", ["100", 0, True])

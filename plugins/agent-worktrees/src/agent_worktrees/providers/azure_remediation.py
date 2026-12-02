@@ -266,13 +266,18 @@ class Remediator:
         # Each expired build may be requeued once, so a requeued build that
         # passes and later expires again on the same head can be requeued.
         # Without a native build ID, expiry stays once per head and policy.
-        key = "requeue:" + (digest([head, policy, "expired", build])
-                            if reason == "expired" and build is not None
-                            else digest([head, policy]))
+        head_key = "requeue:" + digest([head, policy])
+        per_build = reason == "expired" and build is not None
+        key = ("requeue:" + digest([head, policy, "expired", build])
+               if per_build else head_key)
         marker = f"<!-- agent-worktrees:requeue {target} {policy}@{head} -->"
         legacy = f"<!-- watch_pr:requeue {policy}@{head[:12]} -->"
         with self.ledger(target).locked() as ledger:
             if key in ledger.records:
+                raise RemediationError("Requeue consumed locally; outcome requires read-only reconciliation")
+            # A ledger written before per-build keys holds this same evaluation
+            # under the per-head key; never issue it a second time.
+            if per_build and (ledger.records.get(head_key) or {}).get("evaluation_id") == evaluation:
                 raise RemediationError("Requeue consumed locally; outcome requires read-only reconciliation")
             rows = self.threads()
             if self.marker_threads(rows, marker) or self.marker_threads(rows, legacy):
