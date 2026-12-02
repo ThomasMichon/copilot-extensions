@@ -166,6 +166,7 @@ def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
     selected = {key: str(tmp_path / "selected-profile" / key) for key in keys}
     other = {key: str(tmp_path / "os-profile" / key) for key in keys}
     inherited = {**selected, "PATH": str(tmp_path / "empty-bin")}
+    probes: list[object | None] = []
 
     def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
         return {**other, **overrides}
@@ -178,7 +179,6 @@ def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
         return build(inherited, refresh=refresh, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
                      auth_excluded=(), scoped=(), paths=(), app_slot=probe)
 
-    probes: list[object | None] = []
     kept, refreshed = launch(slot=tmp_path / "slot"), launch(slot=None)
     assert {key: kept[key] for key in keys} == selected
     assert {key: refreshed[key] for key in keys} == other
