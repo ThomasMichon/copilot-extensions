@@ -53,11 +53,15 @@ def test_no_flock_uses_prepared_interpreter_not_ambient_python(tmp_path: Path) -
 def test_no_flock_missing_preparation_never_uses_ambient_or_pid_fallback(
     tmp_path: Path, prepared: str
 ) -> None:
+    interpreter = tmp_path / "non-executable-python"
+    if prepared == "non-executable":
+        interpreter.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        interpreter.chmod(0o644)
     selection = (
         "unset BRIDGE_BOOTSTRAP_PYTHON\n"
         "_initialize_bridge_bootstrap() { echo INSPECT >> \"$EVENTS\"; return 17; }\n"
         if prepared == "missing"
-        else f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(tmp_path / 'absent-python'))}\n"
+        else f"BRIDGE_BOOTSTRAP_PYTHON={_sh_quote(_posix(interpreter))}\n"
     )
     action = (
         _NO_AMBIENT
