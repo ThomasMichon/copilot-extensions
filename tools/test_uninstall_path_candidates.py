@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parents[1]
 GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
 BASH = str(GIT_BASH) if GIT_BASH.is_file() else shutil.which("bash")
 PWSH = shutil.which("pwsh")
-MANAGED_UNINSTALL = {"agent-machines", "agent-containers", "agent-logger"}
+MANAGED_UNINSTALL = {"agent-machines", "agent-containers", "agent-logger", "agent-bridge"}
 SITES = (
     ("agent-bridge", "install.sh", "_bridge_uninstall_tool"),
     ("agent-bridge", "uninstall-runtime.sh", "_finite_runtime_uninstall"),
@@ -128,7 +128,7 @@ def _payload(tmp_path: Path, plugin: str, root: Path) -> tuple[Path, Path, dict[
             ):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
-            if plugin == "agent-logger":
+            if plugin in {"agent-logger", "agent-bridge"}:
                 changes = owner["materialize_ref_into"](
                     source_consumer_dir=REPO / "plugins" / plugin,
                     dest_consumer_dir=payload, canonical_root=REPO,
@@ -239,7 +239,7 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
         utilities: tuple[str, ...] = ("dirname", "bash")
         if plugin in MANAGED_UNINSTALL:
             utilities += ("wc", "cat", "mktemp", "mkfifo", "sleep", "rm", "rmdir", "mkdir")
-        if plugin == "agent-logger":
+        if plugin in {"agent-logger", "agent-bridge"}:
             utilities += ("grep",)
         for name in utilities:
             executable = shutil.which(name)
@@ -282,7 +282,10 @@ def test_activated_runtime_does_not_shadow_native_uninstall_metadata(
         f"UNIT={shlex.quote(_posix(unit))};helper=$SCRIPT_DIR/installer_engine_uninstall.py",
         '_fail() { printf "%s\\n" "$1" >&2; }',
         bootstrap,
-        _function(source, "_uninstall_external_python"),
+        _function(
+            source.with_name("uninstall-runtime.sh") if plugin == "agent-bridge" else source,
+            "_uninstall_external_python",
+        ),
         _body(source, kind),
         "echo metadata-complete",
     )), encoding="utf-8", newline="\n")
