@@ -87,7 +87,7 @@ def _count_active_sessions(
                 now = time.time()
                 fresh = list_fresh(now=now)
                 if served is not None:
-                    from .db_live_sessions import LIVE_SESSION_STALE_SECONDS
+                    from .db_core import LIVE_SESSION_STALE_SECONDS
 
                     seen = dict(served)
                     fresh = [
@@ -488,7 +488,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             reattach_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await reattach_task
-            if published_endpoint is not None:
+            if published_endpoint is not None and published_endpoint.pid is not None:
                 await asyncio.to_thread(
                     routing.restore_previous_if_owner,
                     config_dir(),

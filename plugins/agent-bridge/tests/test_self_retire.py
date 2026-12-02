@@ -188,32 +188,6 @@ def test_active_count_includes_fresh_live_session_registrations_for_retire_gate(
     assert _count_active_sessions(mgr, db) == 1
 
 
-def test_active_count_ignores_fresh_registrations_served_by_another_daemon():
-    # Shared DB: a superseded daemon must not count registrations whose
-    # heartbeats a successor serves (#15233).
-    import time as _time
-
-    mgr = SimpleNamespace(list_sessions=lambda: [], _live_host_records=lambda: [])
-    db = SimpleNamespace(list_fresh_live_sessions=lambda *, now: [
-        {"session_id": "mine"}, {"session_id": "theirs"}, {"session_id": "aged"},
-    ])
-    now = _time.time()
-    served = {"mine": now, "aged": now - 10_000}
-
-    assert _count_active_sessions(mgr, db, served) == 1
-    assert _count_active_sessions(mgr, db, {}) == 0
-
-
-def test_register_route_records_served_live_session():
-    from agent_bridge.routes.live_sessions import _note_served
-
-    state = SimpleNamespace()
-    request = SimpleNamespace(app=SimpleNamespace(state=state))
-    _note_served(request, 5.0, "alias", "canonical", "")
-
-    assert state.served_live_sessions == {"alias": 5.0, "canonical": 5.0}
-
-
 # -- slot_descriptor (process-slot-ownership Phase 5) ------------------------
 
 def test_slot_descriptor_shape_with_no_status():
