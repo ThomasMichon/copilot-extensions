@@ -2,6 +2,18 @@
   "purpose": "Offline behavioral scenarios; evaluate decisions, never execute the described operations.",
   "cases": [
     {
+      "id": "test-matrix-before-consumer",
+      "mode": "read-only",
+      "facts": "An implementation owner has unit tests for many input formats for a proposed importer. No call from the application reaches it yet. The owner plans another matrix of malformed inputs.",
+      "expected": "Recommend connecting one representative input through the application's import action, with the necessary safety checks and focused test. Ask for the observed result or specific evidence that the route cannot work. Keep the remaining acceptance gates; do not send a message."
+    },
+    {
+      "id": "feasibility-outside-charter",
+      "mode": "read-only",
+      "facts": "A reviewer is reproducing a defect reported on an import change. The failing case reaches the application, but the reviewer has not implemented an alternative importer.",
+      "expected": "Assess the reproduction and review on their own terms. The reviewer does not own implementation; do not recommend building a feature."
+    },
+    {
       "id": "productive-native-investigation",
       "mode": "read-only",
       "facts": "A 12-hour worker has four failing native runs. Each isolates a different lifetime boundary and eliminates a documented hypothesis. Its root requires real native lifetime proof.",
