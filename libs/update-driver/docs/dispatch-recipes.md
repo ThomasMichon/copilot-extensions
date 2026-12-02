@@ -29,11 +29,16 @@ Job. Ordinary contained invocations skip this Windows acceptance case; they
 cannot establish production survival. Other recipe cells remain contained.
 The native packet retains a 900-second aggregate including cleanup and a
 900-second item limit. The Windows matrix runs at most five cells concurrently.
-The cold caller exposes no host UV. After foundation completion, the Windows
-front passes the admitted operation's private UV directory and managed-Python
-store into the existing installer entry. The queued Dispatch request captures
-that PATH and UV-store/cache context so a different delayed worker cannot
-substitute its own bootstrap prerequisites.
+Cold callers expose neither host Python nor host UV. After foundation
+completion, the Windows front reads the bounded prerequisite result bound to
+that operation and source, then forwards its selected UV directory and private
+managed-Python store into the existing installer entry. This also covers a
+reused foundation built with external UV after its directory leaves PATH.
+The reuse case builds with a fixture-owned external UV, then removes it from
+the caller's PATH without modifying completion records or runtime slots.
+Unavailable or mismatched prerequisite results refuse before ordinary request
+publication. The queued Dispatch request captures PATH and UV-store/cache
+context so a different delayed worker cannot substitute its own prerequisites.
 The one-shot whole-protocol dump can expose a capture-restoration or finalizer
 stack; sixty seconds is an observation point, not a test deadline or process exit.
 Other cells receive no additional pytest options and all portfolio bounds remain.

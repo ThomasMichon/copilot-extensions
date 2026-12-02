@@ -1,6 +1,7 @@
 """Dispatch's fixed legacy recipes, separately from ordinary publisher adoption."""
 
 from collections.abc import Callable, Generator, Iterator
+import base64
 import faulthandler
 import json
 import os
@@ -55,6 +56,13 @@ class NativeCommand(Protocol):
     ) -> list[str]: ...
 
 
+class ColdEnvironment(Protocol):
+    def __call__(
+        self, installation: Path, project: Path, area: Path, *,
+        python_prerequisite: bool = True,
+    ) -> dict[str, str]: ...
+
+
 class NativeRecipeRunner(Protocol):
     def start(
         self, command: list[str], *, env: dict[str, str], cwd: Path, root: Path,
@@ -78,7 +86,7 @@ build_bridge_native_test_assets = cast(Callable[[Path, Path], None], _build_asse
 diagnostic_for = cast(Callable[[Path, Path], Diagnostic], _diagnostic_for)
 observe = cast(Callable[[Callable[[], bool], float, Diagnostic], None], _observe)
 command_for = cast(Callable[[Path], list[str]], _command_for)
-cold_environment = cast(Callable[[Path, Path, Path], dict[str, str]], _cold_environment)
+cold_environment = cast(ColdEnvironment, _cold_environment)
 default_service_environment = cast(
     Callable[[dict[str, str]], dict[str, str]], _default_service_environment,
 )
@@ -1085,7 +1093,7 @@ def dispatch_native_setup(
             or name.endswith((".egg-info", ".dist-info", ".pyc", ".pyo"))
         })
     build_bridge_native_test_assets(payload, inputs / "agent-procutil")
-    env = cold_environment(installation, project, area)
+    env = cold_environment(installation, project, area, python_prerequisite=False)
     env.pop("AGENT_VAULT_HOME")
     if os.name == "nt":
         installation.mkdir()
@@ -1118,6 +1126,67 @@ def test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive(
             "agent_procutil/_daemon_instance_cli.py", "agent_procutil/_daemon_instance_store.py",
             "agent_procutil/_daemon_instance_io.py",
         } <= set(archive.namelist())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows foundation prerequisite handoff")
+@pytest.mark.parametrize("mode", ["private", "external", "wrong-operation", "missing-uv"])
+def test_dispatch_foundation_prerequisites_restore_selected_uv(area: Path, mode: str) -> None:
+    root = area / "queue"
+    operation = "a" * 32
+    bootstrap = root / "bootstrap" / operation
+    (bootstrap / "python").mkdir(parents=True)
+    uv = (bootstrap / "tool" if mode == "private" else area / "external") / "uv.exe"
+    uv.parent.mkdir(parents=True)
+    if mode != "missing-uv":
+        uv.write_text("fixture executable; never run", encoding="utf-8")
+    progress = {"operation_id": operation, "source_hash": "b" * 64}
+    (bootstrap / "prerequisites.json").write_text(json.dumps({
+        "schema": "copilot-extensions.foundation-prerequisites", "version": 1,
+        **progress, "operation_id": "c" * 32 if mode == "wrong-operation" else operation,
+        "python": str(bootstrap / "venv" / "Scripts" / "python.exe"), "uv": str(uv),
+    }), encoding="utf-8")
+    configuration = base64.b64encode(json.dumps({
+        "script": str(REPOSITORY / "libs/update-driver/scripts/first-use.ps1"),
+        "foundation": str(REPOSITORY / "libs/update-driver/src/update_driver/foundation.ps1"),
+        "root": str(root), "progress": progress,
+    }).encode()).decode()
+    script = area / "handoff.ps1"
+    script.write_text("""
+$ErrorActionPreference = 'Stop'
+$c = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CONFIG__')) | ConvertFrom-Json
+. $c.foundation
+$tree = [Management.Automation.Language.Parser]::ParseFile($c.script, [ref]$null, [ref]$null)
+$definition = @($tree.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq 'Set-DispatchFoundationEnvironment'
+}, $true))
+if ($definition.Count -ne 1) { throw 'Expected the original handoff function.' }
+. ([ScriptBlock]::Create($definition[0].Extent.Text))
+$env:PATH = 'caller-tools'
+Remove-Item Env:UV_PYTHON_INSTALL_DIR, Env:UV_CACHE_DIR -ErrorAction SilentlyContinue
+$accepted = $true
+try { Set-DispatchFoundationEnvironment -Root $c.root -Progress $c.progress }
+catch { $accepted = $false }
+@{
+    accepted = $accepted; path = $env:PATH
+    python = $env:UV_PYTHON_INSTALL_DIR; cache = $env:UV_CACHE_DIR
+} | ConvertTo-Json -Compress
+""".replace("__CONFIG__", configuration), encoding="utf-8")
+    result = subprocess.run(
+        command_for(script), cwd=area, capture_output=True, text=True, timeout=30,
+        **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    accepted = mode in {"private", "external"}
+    assert observed == {
+        "accepted": accepted,
+        "path": str(uv.parent) + os.pathsep + "caller-tools" if accepted else "caller-tools",
+        "python": str(bootstrap / "python") if accepted else None,
+        "cache": str(bootstrap / "cache") if accepted else None,
+    }
+    assert not (root / "queue.sqlite3").exists()
 
 
 @pytest.mark.parametrize("environment", [
@@ -1276,7 +1345,26 @@ def test_actual_dispatch_reuse_failed_candidate_and_unavailable_source_preserve_
     def provision_once() -> subprocess.CompletedProcess[str]:
         return native_recipe_runner.run(command, env=env, cwd=project, root=root, diagnostic=diagnostic)
 
-    assert provision_once().returncode == 0, diagnostic()
+    initial_environment = dict(env)
+    external_uv = area / "external-uv" / "uv.exe"
+    if os.name == "nt":
+        prepared_uv = shutil.which("uv")
+        assert prepared_uv, "native reuse qualification requires its prepared fixture UV"
+        external_uv.parent.mkdir()
+        shutil.copyfile(prepared_uv, external_uv)
+        initial_environment["PATH"] = str(external_uv.parent) + os.pathsep + env["PATH"]
+        assert shutil.which("python", path=initial_environment["PATH"]) is None
+    assert native_recipe_runner.run(
+        command, env=initial_environment, cwd=project, root=root, diagnostic=diagnostic,
+    ).returncode == 0, diagnostic()
+    if os.name == "nt":
+        foundation = foundation_status(root=root)
+        assert foundation is not None and foundation.state == "completed", diagnostic()
+        prerequisites = json.loads((
+            root / "bootstrap" / foundation.operation_id / "prerequisites.json"
+        ).read_text(encoding="utf-8-sig"))
+        assert Path(prerequisites["uv"]) == external_uv
+        assert shutil.which("uv", path=env["PATH"]) is None
     selected = (installation / "current-version").read_text().strip()
     completion = installation / "versions" / selected / ".install-complete.json"
     bin_dir = installation.parent / ".local/bin"
