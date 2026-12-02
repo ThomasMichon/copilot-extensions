@@ -40,9 +40,9 @@ def _auth(key="login", command=None):
     }
 
 
-def _write_module(root: Path, *, setup=True, status=True, module="example") -> Path:
+def _write_module(root: Path, *, setup=True, status=True, module="example", runtime_dependencies=None) -> Path:
     mod_dir = root / "transports" / module
-    (mod_dir / "scripts").mkdir(parents=True)
+    (mod_dir / "scripts").mkdir(parents=True, exist_ok=True)
     for name in ("setup.sh", "setup.ps1", "status.sh", "status.ps1"):
         (mod_dir / "scripts" / name).write_text("", encoding="utf-8")
     lines = [
@@ -57,6 +57,8 @@ def _write_module(root: Path, *, setup=True, status=True, module="example") -> P
         "  setup: {posix: scripts/setup.sh, windows: scripts/setup.ps1}",
         "  status: {posix: scripts/status.sh, windows: scripts/status.ps1}",
     ]
+    if runtime_dependencies is not None:
+        lines.append(f"runtimeDependencies: {json.dumps(runtime_dependencies)}")
     path = mod_dir / "module.yaml"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -231,9 +233,10 @@ def test_dependency_command_resolves_materialized_bare_anchor(
     else:
         from agent_ssh.driver_dependencies import selected_dependencies
 
-        module = repo / "plugins-src" / "providers" / "example" / "transports" / "example" / "module.yaml"
-        with module.open("a", encoding="utf-8") as stream:
-            stream.write("runtimeDependencies: [example-provider/runtime]\n")
+        _write_module(
+            repo / "plugins-src" / "providers" / "example",
+            runtime_dependencies=["example-provider/runtime"],
+        )
         assert selected_dependencies(repo, machines) == ("example-provider/runtime",)
 
 
@@ -245,6 +248,22 @@ def test_bare_anchor_lookup_does_not_promote_git_metadata(tmp_path):
     home = _copilot(tmp_path / "home", trusted=[repo])
     with pytest.raises(d.DriverError, match="not found"):
         d.find_module(DRIVER, repo / ".git", home=home, payload_root=lambda: None)
+
+
+def test_bare_anchor_lookup_does_not_infer_foreign_project_from_gitfile(tmp_path):
+    repo = _repo_with_directory_marketplace(tmp_path)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    metadata = foreign / ".git"
+    (repo / ".git").rename(metadata)
+    (repo / ".git").write_text(f"gitdir: {metadata}\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "core.bare", "true"], check=True, **no_window_kwargs(),
+    )
+    home = _copilot(tmp_path / "home", trusted=[tmp_path])
+    assert d._git_toplevel(repo) is None
+    with pytest.raises(d.DriverError, match="not found"):
+        d.find_module(DRIVER, repo, home=home, payload_root=lambda: None)
 
 
 def test_directory_marketplace_wins_over_installed_copy(tmp_path):
