@@ -453,6 +453,53 @@ def test_repo_freshness_sweep_fetches_and_records_when_stale(
     assert recorded == ["owner/repo"]
 
 
+def _sweep_fetch_args(tmp_path, monkeypatch, repo_config):
+    from agent_worktrees import git_ops
+
+    wt_dir = tmp_path / "wt-a"
+    wt_dir.mkdir()
+    rec = _record("wt-a", str(wt_dir), sessions_list=[])
+    rec.repo = "owner/repo"
+    _wire(tmp_path, monkeypatch, [rec])
+    monkeypatch.setattr(sessions, "worktree_has_live_session", lambda record: False)
+    monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
+    monkeypatch.setattr(tracking, "record_repo_fetch_confirmed", lambda repo: None)
+    monkeypatch.setattr(session_catalog.cfg, "load_config", lambda: object())
+    monkeypatch.setattr(
+        tracking, "_repo_for_record", lambda config, record: repo_config)
+    fetch_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *args, **kw: fetch_calls.append(args) or _fake_git_result(0),
+    )
+
+    session_catalog.ResidentSessionReconciler(
+        record_budget=8, session_budget=8).step()
+
+    assert len(fetch_calls) == 1
+    return fetch_calls[0]
+
+
+def test_repo_freshness_sweep_fetches_registered_default_branch(
+    tmp_path, monkeypatch
+):
+    class _Repo:
+        default_branch = "dev"
+
+    assert _sweep_fetch_args(tmp_path, monkeypatch, _Repo()) == (
+        "fetch", "--quiet", "--no-tags", "origin",
+        "+refs/heads/dev:refs/remotes/origin/dev",
+    )
+
+
+def test_repo_freshness_sweep_falls_back_without_tags_when_unresolved(
+    tmp_path, monkeypatch
+):
+    assert _sweep_fetch_args(tmp_path, monkeypatch, None) == (
+        "fetch", "--quiet", "--no-tags", "origin",
+    )
+
+
 def test_repo_freshness_sweep_skips_when_already_fresh(tmp_path, monkeypatch):
     from agent_worktrees import git_ops
 

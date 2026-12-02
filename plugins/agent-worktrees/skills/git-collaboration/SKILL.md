@@ -134,9 +134,9 @@ commit ID. Never run a bare
 and each worktree pays that again. Any branch you genuinely need (a reviewed PR
 branch, a release branch) is fine to fetch by name; narrow means named, not a
 fixed list. If the repo's `remote.origin.fetch` doesn't map that branch, fetch
-`+refs/heads/<b>:refs/remotes/origin/<b>` so `origin/<b>` updates. On clones
-shared by many worktrees, set `remote.origin.fetch` to the branches you work on
-and `remote.origin.tagOpt` to `--no-tags`.
+`+refs/heads/<b>:refs/remotes/origin/<b>` so `origin/<b>` updates. Don't
+change `remote.origin.fetch` yourself: every worktree of the clone shares it,
+and agent-worktrees helpers rely on it to refresh other agents' branches.
 
 ## Safe rebase in a high-velocity repo: backup branch, then cherry-pick
 
