@@ -34,7 +34,7 @@ def _failure(exc: Exception) -> dict[str, Any]:
     outcome: dict[str, Any] = {"exit_confirmed": False, "reason": type(exc).__name__}
     # Only fixed refusal texts are recorded, so the lifecycle log names the
     # failed check without copying arbitrary exception content.
-    if type(exc) is RuntimeError and str(exc) in _REFUSALS:
+    if isinstance(exc, RuntimeError) and str(exc) in _REFUSALS:
         outcome["detail"] = str(exc)
     return outcome
 
@@ -99,8 +99,8 @@ def retire_predecessor(
                 return {"exit_confirmed": True, "forced": False}
             # Serialize the irreversible signal with route publication. The
             # native handle/pidfd prevents PID reuse; no group or tree is signaled.
-            # The pinned handle already fixes the process whose command line was
-            # checked above, so the lock is not held across a slow command query.
+            # The command line was checked after pinning (verify_previous above);
+            # under the lock, re-check start time only so no slow query holds it.
             with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
                 verify_route()
                 verify_previous(command=False)

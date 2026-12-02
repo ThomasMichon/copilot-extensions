@@ -174,7 +174,8 @@ def test_command_identity_tolerates_slow_queries_outside_routing_lock(
     assert outcome == {"exit_confirmed": True, "forced": True}
     commands = [c for c in calls if isinstance(c, tuple) and c[0] == "command"]
     assert commands and all(c[1] >= 10.0 for c in commands)
-    locked = calls[calls.index("lock"):calls.index("unlock")]
+    start = calls.index("lock")
+    locked = calls[start:calls.index("unlock", start)]
     assert not any(isinstance(c, tuple) and c[0] == "command" for c in locked)
     assert ("terminate-central", 5.0) in locked
 
