@@ -12,7 +12,6 @@ state live at ~/.{project}/.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import platform
@@ -623,12 +622,24 @@ def _receipt_path(project: str) -> Path:
     return _command_arbitration_dir() / f"{key}.json"
 
 
-def _read_receipt(project: str) -> dict[str, Any] | None:
+def _read_receipt(project: str, *, max_bytes: int | None = None) -> dict[str, Any] | None:
     path = _receipt_path(project)
     if path.is_symlink():
         raise BinstubOwnershipError(f"project command receipt is linked for {project}: {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if max_bytes is None:
+            text = path.read_text(encoding="utf-8")
+        else:
+            from .project_command_discovery import read_regular_bounded
+
+            raw = read_regular_bounded(path, max_bytes)
+            if raw is None:
+                raise BinstubOwnershipError(
+                    f"project command receipt is not a regular file of at most {max_bytes} bytes "
+                    f"for {project}: {path}"
+                )
+            text = raw.decode("utf-8")
+        data = json.loads(text)
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
@@ -697,7 +708,9 @@ def _stub_hash(receipt: dict[str, Any], path: Path) -> str | None:
 
 
 def _file_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    from .project_command_discovery import file_sha256
+
+    return file_sha256(path)
 
 
 _binstub_lock_registry_guard = threading.Lock()
@@ -918,30 +931,13 @@ def _deploy_project_binstub(
 def _discover_project_binstubs() -> dict[str, list[Path]]:
     """Map ``project -> [binstub paths]`` for *our* project stubs in ~/.local/bin.
 
-    Signature-scoped (see :func:`_is_project_binstub`) so foreign binaries are
-    never returned. The global ``agent-worktrees`` stub is excluded by name.
+    Bounded-memory and signature-scoped (see
+    :mod:`.project_command_discovery`) so foreign binaries are never loaded or
+    returned. The global ``agent-worktrees`` stub is excluded by name.
     """
-    lb = local_bin()
-    if not lb.is_dir():
-        return {}
-    is_windows = platform.system() == "Windows"
-    found: dict[str, list[Path]] = {}
-    for f in lb.iterdir():
-        if not f.is_file():
-            continue
-        if is_windows:
-            if f.suffix.lower() not in (".cmd", ".ps1"):
-                continue
-        name = f.stem if is_windows else f.name
-        if is_reserved_project_command(name):
-            continue
-        try:
-            text = f.read_text(errors="replace")
-        except OSError:
-            continue
-        if _is_project_binstub(text):
-            found.setdefault(name, []).append(f)
-    return found
+    from .project_command_discovery import discover
+
+    return discover()
 
 
 @cast(Callable[[Callable[..., list[str]]], Callable[..., list[str]]], pr_authority.registry_transaction)
