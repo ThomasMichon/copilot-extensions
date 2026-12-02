@@ -675,8 +675,8 @@ class WorktreesRuntime:
                 self._unready_demand.discard(project)
                 self._refreshed[project] = started
                 self._changed_pending.pop(project, None)
-                if refresh_requests:
-                    self.refreshes.complete(project, refresh_requests, read=self.read_publication)
+            if refresh_requests:
+                self.refreshes.complete(project, refresh_requests, read=self.read_publication)
         self.feed.changed(project)
 
     def note_changed(self, path: str | None) -> None:

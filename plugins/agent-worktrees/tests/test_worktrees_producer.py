@@ -220,6 +220,87 @@ def test_prepared_publication_cannot_overwrite_a_changed_owner_or_roster(
     assert read_advisory(store.db_path, "project")["worktrees"][0]["id"] == expected
 
 
+@pytest.mark.parametrize("change", ["mutation", "replacement", "rejection"])
+def test_refresh_receipt_encoding_releases_admission_and_preserves_request_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    import threading
+
+    from agent_worktrees.worktrees_refresh import record_identity
+
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    row = {"id": "one", "path": str(tmp_path), "creation_nonce": "fixture"}
+    owner.publish("project", [row], observed_at=1.0)
+    query = {
+        "contract_version": 1, "project": "project", "worktree_id": "one",
+        "refresh_id": "a" * 32,
+    }
+    assert owner.handle(query)["error"]["code"] == "unready"
+    entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+    failures: list[Exception] = []
+    responses: list[dict[str, Any]] = []
+    settled: dict[str, Any] = {}
+    read = owner.read_publication
+
+    def encoding(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        entered.set()
+        assert release.wait(3), "test did not release receipt encoding"
+        return read(*args, **kwargs)
+
+    def publish() -> None:
+        try:
+            owner.publish(
+                "project", [row], observed_at=2.0,
+                refresh_requests=(("a" * 32, record_identity(row)),),
+            )
+        except Exception as error:
+            failures.append(error)
+
+    def change_request() -> None:
+        try:
+            if change == "replacement":
+                owner.refreshes.clear()
+            elif change == "rejection":
+                owner.refreshes.reject("a" * 32, "fixture rejection", code="refresh-unavailable")
+            owner.invalidate_publication()
+            responses.append(owner.handle(query))
+            completed.set()
+        except Exception as error:
+            failures.append(error)
+
+    monkeypatch.setattr(owner, "read_publication", encoding)
+    publisher, caller = threading.Thread(target=publish), threading.Thread(target=change_request)
+    publisher.start()
+    try:
+        assert entered.wait(2)
+        caller.start()
+        assert completed.wait(0.5), "receipt encoding held request or mutation admission"
+        assert responses[0]["error"]["code"] == (
+            "refresh-unavailable" if change == "rejection" else "unready"
+        )
+    finally:
+        release.set()
+        publisher.join(4)
+        if caller.ident is not None:
+            caller.join(4)
+        assert not publisher.is_alive() and not caller.is_alive()
+        monkeypatch.setattr(owner, "read_publication", read)
+        try:
+            settled = owner.handle(query)
+        finally:
+            owner.shutdown()
+    assert failures == []
+    if change == "mutation":
+        assert settled["point_refresh"]["request_id"] == "a" * 32
+    elif change == "replacement":
+        assert settled["error"]["code"] == "unready"
+        assert "point_refresh" not in settled
+    else:
+        assert settled["error"]["code"] == "refresh-unavailable"
+        assert "point_refresh" not in settled
+
+
 def test_unavailable_windows_mux_does_not_hide_real_git_facts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_procutil import no_window_kwargs
 

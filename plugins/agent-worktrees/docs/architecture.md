@@ -3868,6 +3868,9 @@ includes every dataclass field, including opaque persisted metadata
 excluded from ordinary record equality; only transient reporting context is ignored.
 Failed reconciliation or a later subscriber write invalidates the observation. Other
 records, other threads and changes after verification still invalidate it.
+Point-refresh receipt reads and encoding also run outside the runtime and
+request locks. A short final request-identity check refuses to attach a prepared
+receipt after that request was cleared, replaced or rejected.
 
 Unavailable native policy replies can carry a bounded refusal reason, including
 `state-lock-busy`, `deadline-expired`, `lifecycle-priority`, `lifecycle-runway`
