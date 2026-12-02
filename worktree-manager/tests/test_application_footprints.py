@@ -162,8 +162,8 @@ def test_read_bound_holds_when_a_file_grows_after_stat(
     record.write_bytes(b" " * 17)
     real_stat = Path.stat
 
-    def stale_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
-        info = real_stat(self, *args, **kwargs)
+    def stale_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        info = real_stat(self, follow_symlinks=follow_symlinks)
         if self != record:
             return info
         fields = list(info)
