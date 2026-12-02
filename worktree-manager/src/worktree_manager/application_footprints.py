@@ -77,7 +77,9 @@ def _read(path: Path, *, limit: int, label: str) -> bytes:
     with path.open("rb") as stream:
         content = stream.read(limit + 1)
     if len(content) > limit:
-        raise ValueError(f"{label} exceeds its {limit}-byte bound: {path}")
+        raise ValueError(
+            f"{label} exceeds its {limit}-byte bound (more than {limit} bytes read): {path}"
+        )
     return content
 
 

@@ -118,12 +118,12 @@ def _pad_declaration(source: Path, name: str, size: int) -> Path:
     declaration = source / "apps" / name / "application.json"
     record = json.loads(declaration.read_text(encoding="utf-8"))
     record["construction"]["wheels"] = []
-    base = len(json.dumps(record))
+    base = len(json.dumps(record).encode("utf-8"))
     entry = "w" * 100
     # json.dumps writes each list entry as the quoted string plus a ", " separator.
     count = -(-max(size - base, 0) // (len(entry) + 4)) + 1
     record["construction"]["wheels"] = [entry] * count
-    declaration.write_text(json.dumps(record), encoding="utf-8")
+    declaration.write_bytes(json.dumps(record).encode("utf-8"))
     assert declaration.stat().st_size >= size
     return declaration
 
@@ -152,6 +152,28 @@ def test_footprint_record_keeps_its_own_bound(tmp_path: Path) -> None:
         ValueError, match=f"application footprint exceeds its {footprints._FOOTPRINT_LIMIT}-byte bound",
     ):
         footprints.plan(source, tmp_path / "installed")
+
+
+def test_read_bound_holds_when_a_file_grows_after_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = tmp_path / "application.json"
+    record.write_bytes(b" " * 17)
+    real_stat = Path.stat
+
+    def stale_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        info = real_stat(self, *args, **kwargs)
+        if self != record:
+            return info
+        fields = list(info)
+        fields[6] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", stale_stat)
+    with pytest.raises(
+        ValueError, match=r"application declaration exceeds its 16-byte bound \(more than 16 bytes read\)",
+    ):
+        footprints._read(record, limit=16, label="application declaration")
 
 
 def test_retained_declarations_share_one_footprint_budget(
