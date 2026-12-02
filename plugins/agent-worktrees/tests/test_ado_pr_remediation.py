@@ -136,6 +136,37 @@ def test_existing_evaluation_only_and_once_per_target_head(setup):
     assert len(fake.writes) == 1
 
 
+def test_expired_requeue_is_once_per_expired_build(setup):
+    op, fake, _ = setup
+    fake.policies[0]["context"]["buildId"] = 100
+    assert op.requeue("12", expected_head=HEAD, reason="expired")["state"] == "verified"
+    fake.policies[0]["status"] = "rejected"
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    # The requeued build passed, then expired again while waiting for review.
+    fake.policies[0]["context"]["buildId"] = 101
+    assert op.requeue("12", expected_head=HEAD, reason="expired")["state"] == "verified"
+    assert len(fake.writes) == 2
+    fake.policies[0].update(status="rejected")
+    fake.policies[0]["context"].update(buildId=102, isExpired=False)
+    op.requeue("12", expected_head=HEAD, reason="flaky",
+               evidence="The agent disconnected before execution; logs confirm a transient outage.")
+    fake.policies[0].update(status="rejected")
+    fake.policies[0]["context"].update(buildId=103)
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="flaky",
+                   evidence="The agent disconnected before execution; logs confirm a transient outage.")
+
+
+@pytest.mark.parametrize("build", ["100", 0, True])
+def test_invalid_build_identity_fails_without_write(setup, build):
+    op, fake, _ = setup
+    fake.policies[0]["context"]["buildId"] = build
+    with pytest.raises(RemediationError, match="build identity"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert not fake.writes
+
+
 @pytest.mark.parametrize("optional_id", [11, 13])
 @pytest.mark.parametrize("optional_first", [False, True])
 @pytest.mark.parametrize("selector", ["12", "validation"])

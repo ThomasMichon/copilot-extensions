@@ -239,6 +239,9 @@ class Remediator:
                 raise RemediationError("Flaky recovery requires a rejected, non-expired evaluation")
         else:
             raise RemediationError("Unsupported requeue reason")
+        build = context.get("buildId")
+        if build is not None and (type(build) is not int or build <= 0):
+            raise RemediationError("Policy build identity is invalid")
         # Bracket the policy/configuration reads; do not PATCH a PR which moved
         # while those collections were being retrieved.
         latest, latest_target, _ = self.active()
@@ -246,7 +249,7 @@ class Remediator:
                 or full_sha((latest.get("lastMergeSourceCommit") or {}).get("commitId")) != head
                 or latest.get("targetRefName") != pr.get("targetRefName")):
             raise RemediationError("PR lifecycle, target or source moved during policy read")
-        return target, head, str(cfg["id"]), evaluation, digest(cfg)
+        return target, head, str(cfg["id"]), evaluation, digest(cfg), build
 
     @staticmethod
     def marker_threads(rows, marker):
@@ -259,8 +262,13 @@ class Remediator:
                                   or len(re.sub(r"\W", "", evidence)) < 30):
             raise RemediationError("Flaky recovery requires at least 40 characters of substantive evidence")
         selected = self.policy(selector, expected_head, reason)
-        target, head, policy, evaluation, _ = selected
-        key = "requeue:" + digest([head, policy])
+        target, head, policy, evaluation, _, build = selected
+        # Each expired build may be requeued once, so a requeued build that
+        # passes and later expires again on the same head can be requeued.
+        # Without a native build ID, expiry stays once per head and policy.
+        key = "requeue:" + (digest([head, policy, "expired", build])
+                            if reason == "expired" and build is not None
+                            else digest([head, policy]))
         marker = f"<!-- agent-worktrees:requeue {target} {policy}@{head} -->"
         legacy = f"<!-- watch_pr:requeue {policy}@{head[:12]} -->"
         with self.ledger(target).locked() as ledger:

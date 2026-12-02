@@ -77,7 +77,10 @@ interruption and transport-uncertain outcomes remain consumed (`unknown`, or
 `in_flight` after a hard crash). Corrupt/unreadable ledgers fail closed.
 
 Requeue consumption is once per full canonical target, full source head and
-policy ID, regardless of reason or new evaluation. No automatic retry, skip,
+policy ID, regardless of reason or new evaluation, with one exception: an
+expired evaluation whose context carries a native `buildId` is consumed once per
+expired build, so a requeued build that passes and later expires again on the
+same head can be requeued again. No automatic retry, skip,
 ledger clearing or retry-reset switch exists. Inspect native read-only reports
 to reconcile unknown outcomes; retain the consumed ledger. This is a
 machine-local safety boundary, not a cross-machine consensus service.
