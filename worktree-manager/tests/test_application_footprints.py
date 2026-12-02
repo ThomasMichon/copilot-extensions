@@ -120,8 +120,8 @@ def _pad_declaration(source: Path, name: str, size: int) -> Path:
     record["construction"]["wheels"] = []
     base = len(json.dumps(record).encode("utf-8"))
     entry = "w" * 100
-    # json.dumps writes each list entry as the quoted string plus a ", " separator.
-    count = -(-max(size - base, 0) // (len(entry) + 4)) + 1
+    # Each entry adds its quoted string plus a ", " separator, except the first.
+    count = -(-(size - base + 2) // (len(entry) + 4)) if size > base else 0
     record["construction"]["wheels"] = [entry] * count
     declaration.write_bytes(json.dumps(record).encode("utf-8"))
     assert declaration.stat().st_size >= size
