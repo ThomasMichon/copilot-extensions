@@ -89,6 +89,9 @@ function Set-TaskState {
     if (-not (Test-Path -LiteralPath $path)) { throw "fixture task is absent: $Name" }
     $task = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     $task.State = $State
+    if ($Operation -in @('enable', 'disable')) {
+        $task.Settings.Enabled = $Operation -eq 'enable'
+    }
     $task | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $path -Encoding UTF8
     Write-Effect $Operation $Name
 }

@@ -124,6 +124,7 @@ def owning_context(area: Path, monkeypatch: pytest.MonkeyPatch) -> Owning:
         "AGENT_DISPATCH_COMMAND_MODULE",
         "COPILOT_PROJECT_DIR", "COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT",
     ):
+        # Runner tools prepare fixtures; cold_environment replaces their child context.
         if key not in {"PATH", "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR"}:
             monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HOME", str(profile))

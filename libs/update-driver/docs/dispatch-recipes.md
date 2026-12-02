@@ -71,11 +71,13 @@ Other cells receive no additional pytest options and all portfolio bounds remain
 An owner-scoped wrapper re-arms that same non-exiting timer only after ordinary
 exception-interaction hooks return for an unexpected call failure. Passing calls,
 debugger modes and hook exceptions leave existing pytest behavior untouched.
-After re-arming, the scoped hook makes an early copy of the already-configured
-pytest failure report through its existing terminal renderer and flushes it
+After re-arming, the scoped hook makes an early copy of the failure report
+through pytest's public traceback text and the existing terminal output, then flushes it
 before teardown. Only that optional copy is best-effort; rendering/flush errors
-cannot replace the original call result or skip cleanup. No additional capture
-pause, locals, environment dump, descriptor or native stream change is added.
+cannot replace the original call result or skip cleanup. Public `capfd.disabled()`
+supplies the uncaptured diagnostic scope. An owned duplicate of its stderr
+descriptor remains open until public session cleanup, after the whole-protocol
+timer has been canceled. No locals, environment dump or native stream change is added.
 Pytest's whole-protocol finalizer still owns cancellation after teardown; fixture
 unregistration does not cancel early. Separate pure passing-body and failed-body
 controls retain ordinary capture and a finite 61-second finalizer wait, each with
@@ -89,6 +91,13 @@ The pytest 8.0 owner has no exit-on-timeout ini option and schedules the stdlib 
 without an exit argument. The diagnostic adapter treats only that exact missing
 registration as the proven legacy non-exiting contract; registered exiting or
 invalid values retain their ordinary behavior. No minimum dependency changes.
+The option controls use bounded children entering and leaving through public
+`pytest.main`; no private pytest imports, stash keys or configuration cleanup
+methods are required. Shared fixture preparation retains its runner tools, but
+actual cold callers replace PATH and UV-store/cache context with isolated values.
+A poisoned-runner control verifies that host Python/UV and host stores cannot
+cross that boundary. The synthetic Windows task adapter persists `Settings.Enabled`
+along with enable/disable state, without changing that flag during start/stop.
 Bounded independent packets cover Python/native
 no-write refusals, exact `stamp`/`provision` action custody, source replacement,
 deferred real stamping, and actual cold construction after the original caller's
