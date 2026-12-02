@@ -5,9 +5,12 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 import yaml
@@ -18,14 +21,14 @@ ROOT = Path(__file__).parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "promote-trigger.yml"
 
 
-def test_dependency_version_updates_use_the_contribution_branch():
+def test_dependency_version_updates_use_the_contribution_branch() -> None:
     config = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
     assert config["version"] == 2
     assert config["updates"]
     assert all(update["target-branch"] == "dev" for update in config["updates"])
 
 
-def test_one_trusted_followup_keeps_jobs_and_credentials_independent():
+def test_one_trusted_followup_keeps_jobs_and_credentials_independent() -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     triggers = workflow.get("on", workflow.get(True))
     assert triggers == {
@@ -59,7 +62,7 @@ def test_one_trusted_followup_keeps_jobs_and_credentials_independent():
     assert "repository_dispatch" not in "\n".join(step.get("run", "") for step in scan["steps"])
 
 
-def test_baseline_is_dev_owned_without_extra_workflow_or_verify_dispatch():
+def test_baseline_is_dev_owned_without_extra_workflow_or_verify_dispatch() -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     job = workflow["jobs"]["refresh-module-baseline"]
     assert not (WORKFLOW.parent / "module-size-baseline-widen.yml").exists()
@@ -104,7 +107,7 @@ def test_baseline_is_dev_owned_without_extra_workflow_or_verify_dispatch():
     assert "workflow run" not in "\n".join(step.get("run", "") for step in job["steps"])
 
 
-def test_widen_only_keeps_ordinary_ceiling_checks_without_an_exact_baseline_gate():
+def test_widen_only_keeps_ordinary_ceiling_checks_without_an_exact_baseline_gate() -> None:
     workflow = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     guards = workflow["jobs"]["checks"]
     commands = "\n".join(step.get("run", "") for step in guards["steps"])
@@ -163,8 +166,8 @@ def _boolean_expression(expression: str, context: dict[str, str | bool]) -> bool
         if isinstance(node, ast.UnaryOp):
             return not boolean(evaluate(node.operand))
         if isinstance(node, ast.BoolOp):
-            values = (boolean(evaluate(value)) for value in node.values)
-            return all(values) if isinstance(node.op, ast.And) else any(values)
+            operands = (boolean(evaluate(value)) for value in node.values)
+            return all(operands) if isinstance(node.op, ast.And) else any(operands)
         if isinstance(node, ast.Compare):
             values = [evaluate(node.left), *(evaluate(value) for value in node.comparators)]
             return all(
@@ -216,11 +219,12 @@ def test_condition_evaluator_short_circuits_after_full_validation(
 def _ci_condition(
     condition: str, *, event: str, cancelled: bool = False,
     failed: bool = False, standalone: str = "true", base: str = "dev",
-    promotion_run: str = "123", action: str = "",
+    promotion_run: str = "123", action: str = "", state: str = "open",
 ) -> bool:
     condition = condition.removeprefix("${{").removesuffix("}}").strip()
     for source, target in [
         ("github.event.pull_request.base.ref", "base"),
+        ("github.event.pull_request.state", "state"),
         ("needs.discover.outputs.standalone_service", "standalone"),
         ("github.event_name", "event"),
         ("github.event.action", "action"),
@@ -237,7 +241,7 @@ def _ci_condition(
     return _boolean_expression(condition, {
         "event": event, "cancelled": cancelled, "failed": failed,
         "success": not failed, "standalone": standalone, "base": base,
-        "promotion_run": promotion_run, "action": action,
+        "promotion_run": promotion_run, "action": action, "state": state,
     })
 
 
@@ -254,10 +258,57 @@ def test_only_superseded_pr_ci_is_cancelled(
 ) -> None:
     ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     concurrency = ci["concurrency"]
-    assert concurrency["group"] == "ci-${{ github.workflow }}-${{ github.ref }}"
     condition = concurrency["cancel-in-progress"]
     assert isinstance(condition, str)
     assert _ci_condition(condition, event=event, action=action) is expected
+
+
+def _ci_group(template: str, event: str, ref: str, run: int, attempt: int) -> str:
+    # Evaluate only the operands used by this workflow; unknown expressions fail.
+    operands: dict[str, str | bool] = {
+        "github.workflow": "CI", "github.ref": ref, "github.run_id": str(run),
+        "github.event_name == 'pull_request'": event == "pull_request",
+        "github.run_attempt > 1": attempt > 1,
+    }
+
+    def render(match: re.Match[str]) -> str:
+        for alternative in match[1].split("||"):
+            for term in alternative.split("&&"):
+                value = operands[term.strip()]
+                if not value:
+                    break
+            else:
+                return str(value)
+        raise AssertionError("empty concurrency key")
+
+    return re.sub(r"\$\{\{(.*?)\}\}", render, template)
+
+
+def test_retry_leaves_newer_pr_run_pending() -> None:
+    ci = source_workflow(ROOT, "ci.yml")
+    triggers = next(value for key, value in ci.items() if key in ("on", True))
+    events = triggers["pull_request"]
+    assert {"synchronize", "edited"} <= set(events["types"])
+    assert "dev" not in events["branches-ignore"]
+    template = ci["concurrency"]["group"]
+    ref = "refs/pull/42/merge"
+    first = _ci_group(template, "pull_request", ref, 100, 1)
+    edited = _ci_group(template, "pull_request", ref, 101, 1)
+    retry = _ci_group(template, "pull_request", ref, 100, 2)
+    assert first == edited
+    # Actions keeps one pending request per group. Enqueue A's retry after B.
+    pending = {edited: "B"}
+    pending[retry] = "retry A"
+    assert pending[edited] == "B"
+    assert _ci_group(template, "pull_request", ref, 101, 2) != retry
+
+
+@pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
+def test_non_pr_retries_keep_the_ref_group(event: str) -> None:
+    ci = source_workflow(ROOT, "ci.yml")
+    ref = "refs/heads/dev"
+    for attempt in (1, 2):
+        assert _ci_group(ci["concurrency"]["group"], event, ref, 100, attempt) == f"ci-CI-{ref}"
 
 
 def test_source_ci_does_not_allocate_retired_standalone_integration_jobs() -> None:
@@ -287,7 +338,8 @@ def test_pr_aggregate_reports_failures_but_never_waits_after_cancellation(
 
 def test_manual_source_ci_keeps_units_without_restoring_candidate_qualification() -> None:
     ci = source_workflow(ROOT, "ci.yml")
-    assert ci.get("on", ci.get(True))["workflow_dispatch"] == {}
+    triggers = next(value for key, value in ci.items() if key in ("on", True))
+    assert triggers["workflow_dispatch"] == {}
     assert "promotion-gate" not in ci["jobs"]
     assert _ci_condition(ci["jobs"]["unit-tests"]["if"], event="workflow_dispatch")
     execution = [
@@ -302,7 +354,7 @@ def test_manual_source_ci_keeps_units_without_restoring_candidate_qualification(
     )
 
 
-def test_main_pr_cutover_keeps_a_read_only_trusted_producer():
+def test_main_pr_cutover_keeps_a_read_only_trusted_producer() -> None:
     ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     host = yaml.safe_load((WORKFLOW.parent / "base-branch-reminder.yml").read_text(encoding="utf-8"))
     events = host.get("on", host.get(True))["pull_request_target"]
@@ -362,8 +414,8 @@ def test_main_pr_cutover_keeps_a_read_only_trusted_producer():
     ("push", "dev", False, "success", False),
 ])
 def test_only_committed_same_repo_dev_ci_can_refresh_baseline(
-    event, branch, same_repo, conclusion, expected,
-):
+    event: str, branch: str, same_repo: bool, conclusion: str, expected: bool,
+) -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     condition = workflow["jobs"]["refresh-module-baseline"]["if"]
     for source, target in [
@@ -388,7 +440,7 @@ def test_only_committed_same_repo_dev_ci_can_refresh_baseline(
     ("push", "cancelled", False),
     ("workflow_dispatch", "success", True),
 ])
-def test_only_committed_or_manual_success_can_enter_the_filter(event, conclusion, expected):
+def test_only_committed_or_manual_success_can_enter_the_filter(event: str, conclusion: str, expected: bool) -> None:
     assert _filter_can_run(event=event, conclusion=conclusion) is expected
 
 
@@ -449,8 +501,8 @@ def _filter_can_run(*, condition: str | None = None, **changes: str) -> bool:
     ("Validate and promote dev to main", "repository_dispatch", "main", "cancelled", True),
 ])
 def test_source_filter_omits_only_main_push_ci_before_allocation(
-    workflow_name, event, branch, conclusion, expected,
-):
+    workflow_name: str, event: str, branch: str, conclusion: str, expected: bool,
+) -> None:
     condition = source_workflow(ROOT, "promote-trigger.yml")["jobs"]["filter-and-dispatch"]["if"]
     assert _filter_can_run(
         condition=condition, workflow_name=workflow_name, event=event,
@@ -473,8 +525,20 @@ def test_only_closed_same_repository_owner_main_prs_can_wake_deferred_source(
     ) is expected
 
 
+class GitRun(Protocol):
+    def __call__(self, *args: str) -> str: ...
+
+
+class StepRun(Protocol):
+    def __call__(self, code: str, **values: str) -> subprocess.CompletedProcess[str]: ...
+
+
+FilterFixture = tuple[Callable[[str], subprocess.CompletedProcess[str]], Path, str, str, GitRun, Path]
+BaselineFixture = tuple[StepRun, GitRun, Path, Path, Path, str, Path]
+
+
 @pytest.fixture
-def filter_fixture(tmp_path):
+def filter_fixture(tmp_path: Path) -> FilterFixture:
     git = shutil.which("git")
     assert git, "Git is required for the real ancestry-filter contract"
     bash = shutil.which("bash")
@@ -492,7 +556,7 @@ def filter_fixture(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
 
-    def git_run(*args):
+    def git_run(*args: str) -> str:
         return subprocess.run(
             [git, "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", *args],
             cwd=repo, env=env, check=True, capture_output=True, text=True, timeout=15,
@@ -533,7 +597,7 @@ def filter_fixture(tmp_path):
     script = tmp_path / "filter.sh"
     script.write_bytes(code.replace("${{ github.repository }}", "example/project").encode("utf-8"))
 
-    def run(sha):
+    def run(sha: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [bash, "-e", script.as_posix()], cwd=repo, env={**env, "SHA": sha},
             check=False, capture_output=True, text=True, timeout=15,
@@ -543,7 +607,7 @@ def filter_fixture(tmp_path):
     return run, log, dev_sha, feature_sha, git_run, tmp_path
 
 
-def test_reviewed_dev_ancestor_dispatches_exact_sha(filter_fixture):
+def test_reviewed_dev_ancestor_dispatches_exact_sha(filter_fixture: FilterFixture) -> None:
     run, log, dev_sha, _, _, _ = filter_fixture
     result = run(dev_sha)
     assert result.returncode == 0, result.stderr
@@ -552,14 +616,14 @@ def test_reviewed_dev_ancestor_dispatches_exact_sha(filter_fixture):
     }
 
 
-def test_unreviewed_feature_never_dispatches(filter_fixture):
+def test_unreviewed_feature_never_dispatches(filter_fixture: FilterFixture) -> None:
     run, log, _, feature_sha, _, _ = filter_fixture
     result = run(feature_sha)
     assert result.returncode == 0, result.stderr
     assert not log.exists()
 
 
-def test_failed_dev_fetch_cannot_dispatch(filter_fixture):
+def test_failed_dev_fetch_cannot_dispatch(filter_fixture: FilterFixture) -> None:
     run, log, dev_sha, _, git_run, tmp_path = filter_fixture
     git_run("remote", "set-url", "origin", str(tmp_path / "missing.git"))
     result = run(dev_sha)
@@ -568,7 +632,7 @@ def test_failed_dev_fetch_cannot_dispatch(filter_fixture):
 
 
 @pytest.fixture
-def baseline_fixture(tmp_path):
+def baseline_fixture(tmp_path: Path) -> BaselineFixture:
     git = shutil.which("git")
     assert git
     bash = shutil.which("bash")
@@ -584,7 +648,7 @@ def baseline_fixture(tmp_path):
     candidate = tmp_path / "candidate"
     candidate.mkdir()
 
-    def git_run(*args):
+    def git_run(*args: str) -> str:
         return subprocess.run(
             [git, "-c", "core.hooksPath=", "-c", "core.fsmonitor=false", *args],
             cwd=candidate, env=env, check=True, capture_output=True, text=True, timeout=15,
@@ -597,9 +661,8 @@ def baseline_fixture(tmp_path):
     baseline = candidate / "tools/module-size-baseline.json"
     baseline.parent.mkdir()
     baseline.write_text("{}\n", encoding="utf-8")
-    (baseline.parent / "promotion_control.py").write_bytes(
-        (ROOT / "tools/promotion_control.py").read_bytes(),
-    )
+    for module in ("promotion_control", "promotion_source_archive", "promotion_complete_source", "promotion_unit_contract"):
+        shutil.copyfile(ROOT / "tools" / f"{module}.py", baseline.parent / f"{module}.py")
     other = candidate / "source.py"
     other.write_text("value = 1\n", encoding="utf-8")
     git_run("add", ".")
@@ -615,7 +678,7 @@ def baseline_fixture(tmp_path):
         "INPUT_SHA": base, "GITHUB_OUTPUT": (tmp_path / "output").as_posix(),
     })
 
-    def run(code, **values):
+    def run(code: str, **values: str) -> subprocess.CompletedProcess[str]:
         script = tmp_path / "workflow-step.sh"
         script.write_bytes(code.encode("utf-8"))
         return subprocess.run(
@@ -635,7 +698,9 @@ def baseline_fixture(tmp_path):
     ("baseline", "a" * 40, "skip"),
     ("baseline", "invalid", "fail"),
 ])
-def test_actual_baseline_fence_and_diff_restriction(baseline_fixture, change, live, expected):
+def test_actual_baseline_fence_and_diff_restriction(
+    baseline_fixture: BaselineFixture, change: str, live: str | None, expected: str,
+) -> None:
     run, _, _, baseline, other, base, tmp_path = baseline_fixture
     if change == "baseline":
         baseline.write_text('{"source.py": 1001}\n', encoding="utf-8")
@@ -656,7 +721,7 @@ def test_actual_baseline_fence_and_diff_restriction(baseline_fixture, change, li
 @pytest.mark.parametrize("branch", [
     "automation/module-size-baseline-widen", "automation/module-size-baseline-widen-dev",
 ])
-def test_real_main_gate_rejects_baseline_automation(baseline_fixture, branch):
+def test_real_main_gate_rejects_baseline_automation(baseline_fixture: BaselineFixture, branch: str) -> None:
     run, git_run, candidate, baseline, _, base, _ = baseline_fixture
     baseline.write_text('{"source.py": 1001}\n', encoding="utf-8")
     git_run("add", ".")
@@ -677,7 +742,7 @@ def test_real_main_gate_rejects_baseline_automation(baseline_fixture, branch):
     ("unowned-promotion", False), ("foreign-promotion", False), ("workflow", True),
     ("mixed", False), ("state", True), ("state-plus-source", False),
 ])
-def test_trusted_main_gate_preserves_admitted_shapes(baseline_fixture, shape, expected):
+def test_trusted_main_gate_preserves_admitted_shapes(baseline_fixture: BaselineFixture, shape: str, expected: bool) -> None:
     run, git_run, candidate, _, other, base, _ = baseline_fixture
     branch = "release/promote-fixture" if "promotion" in shape else "pr/workflow"
     author = "outsider" if shape == "foreign-promotion" else "owner"
@@ -708,7 +773,7 @@ def test_trusted_main_gate_preserves_admitted_shapes(baseline_fixture, shape, ex
 
 
 @pytest.mark.parametrize("valid", [True, False])
-def test_trusted_main_gate_validates_actual_rollback_tree(baseline_fixture, valid):
+def test_trusted_main_gate_validates_actual_rollback_tree(baseline_fixture: BaselineFixture, valid: bool) -> None:
     run, git_run, candidate, _, other, _, _ = baseline_fixture
     other.write_text("value = 2\n", encoding="utf-8")
     git_run("commit", "-qam", "promotion")
@@ -732,7 +797,7 @@ def test_trusted_main_gate_validates_actual_rollback_tree(baseline_fixture, vali
 
 
 @pytest.mark.parametrize("available", [True, False])
-def test_real_trusted_fetch_keeps_main_checkout_and_fails_loudly(baseline_fixture, available):
+def test_real_trusted_fetch_keeps_main_checkout_and_fails_loudly(baseline_fixture: BaselineFixture, available: bool) -> None:
     run, git_run, candidate, _, other, base, tmp_path = baseline_fixture
     git_run("branch", "trusted", base)
     other.write_text("untrusted head data\n", encoding="utf-8")
