@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import errno
+import os
 import re
 import threading
 from collections.abc import Callable
+from pathlib import Path
 
 from .daemon_instances import DaemonInstanceReceipt, inspect_instances
+
+_CachedRecord = tuple[tuple[int, int, int], dict[str, str] | None]
 
 
 class InspectionCache:
@@ -19,7 +23,69 @@ class InspectionCache:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._entries: dict[str, dict[str, tuple[tuple[int, int, int], dict[str, str] | None]]] = {}
+        self._entries: dict[str, dict[str, _CachedRecord]] = {}
+
+
+def _inventory_keys(root: Path) -> list[tuple[str, tuple[int, int, int] | None]]:
+    if not os.access(root, os.R_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, "daemon instance inventory unreadable", str(root))
+    listed = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".instance"):
+                continue
+            try:
+                # Records are replaced atomically, so a changed record changes this key.
+                value = entry.stat(follow_symlinks=False)
+                key: tuple[int, int, int] | None = (value.st_mtime_ns, value.st_size, value.st_ino)
+            except OSError:
+                key = None
+            listed.append((entry.name, key))
+    return sorted(listed)
+
+
+def _inspect(
+    registry_root: Path | None, keep: Callable[[dict[str, str]], bool] | None,
+    cache: InspectionCache | None,
+) -> list[dict[str, str]]:
+    from . import _daemon_instance_store as store
+
+    root = Path(registry_root) if registry_root is not None else store.registry_root()
+    if not store._inventory_exists(root):
+        return []
+    store._root(root)
+    listed = _inventory_keys(root)
+    known: dict[str, tuple[tuple[int, int, int], dict[str, str] | None]] = {}
+    if cache is not None:
+        with cache._lock:
+            known = cache._entries.setdefault(str(root), {})
+    results = []
+    for name, key in listed:
+        if cache is not None and key is not None:
+            with cache._lock:
+                hit = known.get(name)
+            if hit is not None and hit[0] == key:
+                if hit[1] is not None:
+                    results.append(dict(hit[1]))
+                continue
+        path = root / name
+        try:
+            record = store._read(path)
+        except (OSError, ValueError, UnicodeError):
+            results.append({"instance_id": path.stem, "state": "held", "reason": "invalid-record"})
+            continue
+        kept = keep is None or keep(record)
+        if cache is not None and key is not None:
+            with cache._lock:
+                known[name] = (key, dict(record) if kept else None)
+        if kept:
+            results.append(record)
+    if cache is not None:
+        present = {name for name, _ in listed}
+        with cache._lock:
+            for name in [name for name in known if name not in present]:
+                del known[name]
+    return results
 
 
 def publish_file_observation(
@@ -60,7 +126,11 @@ def observe_instances(
     from ._daemon_instance_identity import identity_state
 
     observed = []
-    for record in inspect_instances(registry_root, keep=keep, cache=cache):
+    records = (
+        inspect_instances(registry_root) if keep is None and cache is None
+        else _inspect(registry_root, keep, cache)
+    )
+    for record in records:
         if (
             service is not None and record.get("service") != service
             and record.get("reason") != "invalid-record"

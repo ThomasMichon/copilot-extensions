@@ -17,9 +17,9 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
+from typing import Literal, Protocol, TypedDict, cast
 
 from . import _daemon_instance_clock as lease_clock
 from ._daemon_instance_io import read_cursor, read_record, write_cursor, write_record
@@ -34,9 +34,6 @@ from .daemon_instances import (
     INSTANCE_ENV, REGISTRY_ENV, TEST_CONTEXT_ENV, DaemonInstanceGuard, DaemonInstanceReceipt,
     DaemonInstanceSpec, DaemonLeasePolicy, InstanceCleanupResult, Purpose,
 )
-
-if TYPE_CHECKING:
-    from .daemon_observation import InspectionCache
 
 
 class _OwnerFields(TypedDict):
@@ -791,65 +788,19 @@ def _inventory_exists(root: Path) -> bool:
     return True
 
 
-def _inventory_entries(root: Path) -> Iterator[tuple[str, tuple[int, int, int] | None]]:
-    if not os.access(root, os.R_OK | os.X_OK):
-        raise PermissionError(errno.EACCES, "daemon instance inventory unreadable", str(root))
-    with os.scandir(root) as entries:
-        for entry in entries:
-            if not entry.name.endswith(".instance"):
-                continue
-            try:
-                # Records are replaced atomically, so a changed record changes this key.
-                value = entry.stat(follow_symlinks=False)
-                key: tuple[int, int, int] | None = (
-                    value.st_mtime_ns, value.st_size, value.st_ino,
-                )
-            except OSError:
-                key = None
-            yield entry.name, key
-
-
-def inspect(
-    root: str | os.PathLike[str] | None = None, *,
-    keep: Callable[[dict[str, str]], bool] | None = None,
-    cache: InspectionCache | None = None,
-) -> list[dict[str, str]]:
+def inspect(root: str | os.PathLike[str] | None = None) -> list[dict[str, str]]:
     root = Path(root) if root is not None else registry_root()
     if not _inventory_exists(root):
         return []
     _root(root)
     results = []
-    listed = sorted(_inventory_entries(root))
-    known: dict[str, tuple[tuple[int, int, int], dict[str, str] | None]] = {}
-    if cache is not None:
-        with cache._lock:
-            known = cache._entries.setdefault(str(root), {})
-    for name, key in listed:
-        if cache is not None and key is not None:
-            with cache._lock:
-                hit = known.get(name)
-            if hit is not None and hit[0] == key:
-                if hit[1] is not None:
-                    results.append(dict(hit[1]))
-                continue
-        path = root / name
+    for path in sorted(_inventory_paths(root)):
         try:
-            record = _read(path)
+            results.append(_read(path))
         except (OSError, ValueError, UnicodeError):
             results.append({"instance_id": path.stem, "state": "held", "reason": "invalid-record"})
-            continue
-        kept = keep is None or keep(record)
-        if cache is not None and key is not None:
-            with cache._lock:
-                known[name] = (key, dict(record) if kept else None)
-        if kept:
-            results.append(record)
-    if cache is not None:
-        present = {name for name, _ in listed}
-        with cache._lock:
-            for name in [name for name in known if name not in present]:
-                del known[name]
     return results
+
 
 def cleanup(
     receipt: DaemonInstanceReceipt, *, terminate: bool = True, stop_timeout: float = 5,

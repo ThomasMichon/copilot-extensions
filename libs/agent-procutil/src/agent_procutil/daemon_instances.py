@@ -245,14 +245,10 @@ def renew_instance(receipt: DaemonInstanceReceipt) -> None:
     renew(receipt)
 
 
-def inspect_instances(
-    registry_root: Path | None = None, *,
-    keep: Callable[[dict[str, str]], bool] | None = None,
-    cache: Any = None,
-) -> list[dict[str, str]]:
+def inspect_instances(registry_root: Path | None = None) -> list[dict[str, str]]:
     from ._daemon_instance_store import inspect
 
-    return inspect(registry_root, keep=keep, cache=cache)
+    return inspect(registry_root)
 
 
 def cleanup_instance(
