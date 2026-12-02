@@ -48,7 +48,7 @@ def test_required_cutover_argument_is_bound_and_validated(
 ) -> None:
     text = (_SCRIPTS / f"install.{shell}").read_text(encoding="utf-8")
     if shell == "sh":
-        source = text[text.index('ACTION="${1:-status}"'):text.index('INSTALL_DIR="$(_normalize')]
+        source = text[text.index('ACTION="${1:-status}"'):text.index('. "$SCRIPT_DIR/installer-bootstrap.sh"')]
         script = "set -eu\n" + source + '\necho "BOUND:$REQUIRE_GRACEFUL_CUTOVER"\n'
         flag = "--require-graceful-cutover"
     else:
@@ -173,6 +173,7 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
         "function Write-Warn { param($m) Write-Host $m }; function Write-Fail { param($m) Write-Host $m }",
         "function Ensure-Uv { return $true }; function Enter-InstallLock { Write-Host locked; return $true }",
         "function Initialize-BridgeBootstrapPython {}",
+        "function Ensure-UvIndex {}",
         "function Exit-InstallLock { Write-Host unlocked }; function Test-PayloadUnchangedSinceAdmission { return $true }",
         "function Get-PayloadHash { return 'hash' }",
         f"function Test-SlotContentCurrent {{ return ${str(outcome == 'complete').lower()} }}",

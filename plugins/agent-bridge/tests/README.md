@@ -95,8 +95,9 @@ malformed or missing support, and completed-slot reuse with invalid configuratio
 The package caller's working directory is unchanged; neither ambient pip nor
 ambient Python runs. The detached Windows snapshot executes this feed path after
 the original checkout is unavailable.
-Four update-admission controls reject invalid feed configuration before the
-service-transition boundary while leaving completed-slot reuse independent.
+Eight install/update-admission controls reject invalid feed configuration before
+legacy migration or service-transition work while leaving completed-slot reuse
+independent.
 
 The native workflow gives these controls their own eight-minute packet on
 Ubuntu/macOS Bash and both Windows shells. It requires every case/report without

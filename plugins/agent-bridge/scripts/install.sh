@@ -1886,7 +1886,6 @@ _install_slot_build() {
     # #935: toss an INCOMPLETE prior slot first so we never `uv venv
     # --allow-existing` over a half-built corpse (the current/active slot is
     # never tossed). No-op in legacy mode.
-    _ensure_uv_index || return
     # Create venv via uv
     if ! _venv_healthy "$VENV_DIR"; then
         if [[ -x "$VENV_DIR/bin/python" ]]; then
@@ -2024,8 +2023,6 @@ do_install() {
     # Prerequisite: uv (self-acquired if absent).
     _ensure_uv || exit 1
 
-    _migration_check
-
     # Guard against a stale checkout downgrading an existing healthy install
     # (#1790). No-op on first install (no installed version to compare).
     _downgrade_guard
@@ -2045,6 +2042,8 @@ do_install() {
         return 0
     fi
     _versioned_slot_clean || exit 1
+    [[ "${SLOT_ADMISSION:-}" == reuse ]] || _ensure_uv_index || return
+    _migration_check
 
     mkdir -p "$INSTALL_DIR"
     if $PUBLISH_GLOBAL_BINSTUBS; then

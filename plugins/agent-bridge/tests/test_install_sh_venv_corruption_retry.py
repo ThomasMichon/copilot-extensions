@@ -1,7 +1,7 @@
 """POSIX regression coverage for the transient venv-corruption retry wrapper
 (#6852) in ``install.sh`` -- the Linux/WSL counterpart to
 ``test_install_venv_corruption_retry.py``'s PowerShell coverage. Keeps
-``_uv_venv_resilient``'s behavior from silently drifting between the two
+the shared constructor's behavior from silently drifting between the two
 installers: retry with backoff on the pyvenv.cfg-corruption signature (or
 the original #6785 SRE-mismatch signature), retry a "successful" run that
 didn't actually leave a pyvenv.cfg behind, surface any other failure
@@ -16,6 +16,8 @@ conflating the two streams.
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -66,9 +68,9 @@ def _extract_sh_functions(*names: str) -> str:
 
 def _extract_wrapper_function(name: str) -> str:
     text = _WRAPPER_SH.read_text(encoding="utf-8")
-    start = text.index(f"{name}()")
-    end = text.index("\n}\n", start)
-    return text[start : end + 2]
+    match = re.search(rf"^{name}\(\) [{{(].*?^[}})]", text, re.M | re.S)
+    assert match is not None
+    return match.group()
 
 
 def _executable(path: Path, text: str) -> None:
@@ -229,28 +231,29 @@ echo "OUT:$out"
     assert _delays(delays_file) == []
 
 
-def test_wrapper_preserves_failure_status_and_stderr_routing(tmp_path: Path) -> None:
+def test_application_constructor_routes_failure_to_stderr(tmp_path: Path) -> None:
     venv_dir = tmp_path / "venv"
     venv_dir.mkdir()
+    support = tmp_path / "support"
+    support.mkdir()
+    for name in ("installer-engine.sh", "bootstrap-uv.sh"):
+        shutil.copy2(_INSTALL_SH.parent / name, support / name)
+    uv = tmp_path / "uv"
+    _executable(uv, "#!/bin/sh\nprintf '%s\\n' 'wrapper failure detail'\nexit 7\n")
     harness = tmp_path / "wrapper-harness.sh"
     harness.write_text(
         "#!/bin/sh\nset -eu\n"
-        + _extract_sh_functions("test_is_sre_module_mismatch", "test_is_venv_corruption", "invoke_uv_venv_resilient")
-        + "\n\n"
-        + _extract_wrapper_function("_uv_venv_resilient")
+        + f"_bridge_installer_support() {{ printf '%s\\n' {shlex.quote(str(support))}; }}\n"
+        + f"BRIDGE_INSTALLER_UV={shlex.quote(str(uv))}\nVENV_DIR={shlex.quote(str(venv_dir))}\n"
+        + _extract_wrapper_function("_create_application_venv")
         + """
-_warn() { echo "WARN: $*" >&2; }
-uv() {
-    echo 'wrapper failure detail'
-    return 7
-}
-if out=$(_uv_venv_resilient 'VENV_DIR_PLACEHOLDER' --allow-existing); then
+if out=$(_create_application_venv); then
     echo "EXIT:0"
 else
     echo "EXIT:$?"
 fi
 echo "OUT:$out"
-""".replace("VENV_DIR_PLACEHOLDER", str(venv_dir))
+"""
         + "\n",
         encoding="utf-8",
     )
@@ -262,7 +265,7 @@ echo "OUT:$out"
         timeout=20,
         check=True,
     )
-    assert "EXIT:7" in result.stdout
+    assert "EXIT:1" in result.stdout
     assert "OUT:" in result.stdout
     assert "OUT:wrapper failure detail" not in result.stdout
     assert "wrapper failure detail" in result.stderr

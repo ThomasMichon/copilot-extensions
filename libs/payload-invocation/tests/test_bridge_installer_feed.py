@@ -97,8 +97,10 @@ def feed_program(seed: Seed, shell: str, reuse: bool) -> str:
 @pytest.mark.parametrize("materialized", (False, True), ids=("raw", "materialized"))
 @pytest.mark.parametrize("seed", ("agent-bridge",), indirect=True)
 @pytest.mark.parametrize("reuse", (False, True), ids=("construct", "reuse"))
-def test_bridge_update_feed_precedes_service_transition(
+@pytest.mark.parametrize("action", ("install", "update"))
+def test_bridge_feed_precedes_service_transition(
     seed: Seed, shell: str, materialized: bool, reuse: bool,
+    action: str,
     record_property: Callable[[str, object], None],
 ) -> None:
     config = seed.root.parent / "invalid-pip.conf"
@@ -106,8 +108,12 @@ def test_bridge_update_feed_precedes_service_transition(
     for name in ("UV_CONFIG_FILE", "UV_INDEX_URL", "UV_DEFAULT_INDEX", "PIP_INDEX_URL"):
         seed.env.pop(name, None)
     seed.env["PIP_CONFIG_FILE"] = str(config)
+    migration = seed.root.parent / "migration-started"
+    seed.env["MIGRATION_PROOF"] = str(migration)
     if shell == "bash":
-        entry = _function(seed, shell, "do_update").split("    local active_forward=false", 1)[0] + "}\n"
+        function = "do_install" if action == "install" else "do_update"
+        boundary = '    mkdir -p "$INSTALL_DIR"' if action == "install" else "    local active_forward=false"
+        entry = _function(seed, shell, function).split(boundary, 1)[0] + "}\n"
         program = (
             "set -euo pipefail\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
@@ -115,16 +121,21 @@ def test_bridge_update_feed_precedes_service_transition(
             "_initialize_bridge_bootstrap Inspect\n"
             "_step() { :; }\n_ensure_uv() { :; }\n_downgrade_guard() { :; }\n"
             "_require_install_lock() { :; }\n_payload_unchanged_since_admission() { :; }\n"
+            "_versioned_slot_clean() { :; }\n"
+            '_migration_check() { printf started >"$MIGRATION_PROOF"; }\n'
             "_fail() { printf '%s\\n' \"$1\" >&2; }\nVERSIONED_RUNTIME=1\n"
             f"_guard_published_slot() {{ SLOT_ADMISSION={'reuse' if reuse else 'construct'}; return 1; }}\n"
             + _function(seed, shell, "_bootstrap_python") + "\n"
             + _function(seed, shell, "_ensure_uv_index") + "\n" + entry
-            + "do_update\nprintf admitted\n"
+            + f"{function}\nprintf admitted\n"
         )
     else:
-        entry = _function(seed, shell, "Invoke-Update").split(
-            "    # Mark the live-service update lifecycle", 1,
-        )[0] + "}\n"
+        function = "Invoke-Install" if action == "install" else "Invoke-Update"
+        boundary = (
+            "    # Create directories" if action == "install" else
+            "    # Mark the live-service update lifecycle"
+        )
+        entry = _function(seed, shell, function).split(boundary, 1)[0] + "}\n"
         program = (
             "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
             f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
@@ -132,16 +143,18 @@ def test_bridge_update_feed_precedes_service_transition(
             f". {_quote(seed.scripts / 'installer-bootstrap.ps1', shell)}\n"
             f"$InstallDir={_quote(seed.root, shell)}\n"
             "$WheelProfile=''\n$script:driverPython=$null\n$script:BridgeInstallerSelection=$null\n"
-            "$RequireGracefulCutover=$false\n$VersionedRuntime=$true\n$NoService=$true\n"
+            "$RequireGracefulCutover=$false\n$VersionedRuntime=$true\n$NoService=$false\n"
+            "$script:SourceRuntimeIdentity='fixture'\n"
             f"$script:RuntimeConstructionReuse=${str(reuse).lower()}\n"
             "function Ensure-Uv { $true }\nfunction Initialize-BridgeBootstrapPython {}\n"
             "function Enter-InstallLock { $true }\nfunction Test-PayloadUnchangedSinceAdmission { $true }\n"
             "function Get-PayloadHash { 'fixture' }\nfunction Test-SlotContentCurrent { $false }\n"
             f"function Get-SlotAdmission {{ '{'reuse' if reuse else 'construct'}' }}\n"
             "function Invoke-VersionedSlotClean {}\nfunction Write-Step {}\n"
+            "function Invoke-MigrationCheck { [IO.File]::WriteAllText($env:MIGRATION_PROOF,'started') }\n"
             + _function(seed, shell, "Get-BootstrapPython") + "\n"
             + _function(seed, shell, "Ensure-UvIndex") + "\n" + entry
-            + "try { Invoke-Update; 'admitted' } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }\n"
+            + f"try {{ {function}; 'admitted' }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}\n"
         )
     started = time.monotonic()
     result = _run(seed, shell, program)
@@ -154,9 +167,13 @@ def test_bridge_update_feed_precedes_service_transition(
         assert "Cannot read package index configuration." in result.stdout + result.stderr
         assert "private.example.invalid" not in result.stdout + result.stderr
         assert "secret-value" not in result.stdout + result.stderr
+        assert not migration.exists()
+    if reuse and action == "install":
+        assert migration.read_text() == "started"
     assert not (seed.root / "candidate").exists()
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
-    record_property("bridge_update_feed_preflight", json.dumps({
+    record_property("bridge_feed_preflight", json.dumps({
         "shell": shell, "materialized": materialized, "reuse": reuse,
+        "action": action,
         "network": "disabled", "ambient_calls": 0, "samples_seconds": [elapsed],
     }, sort_keys=True))

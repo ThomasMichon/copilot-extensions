@@ -2891,7 +2891,6 @@ function Invoke-InstallSlotBuild {
     <# Build the target slot from scratch for Invoke-Install: venv, vendored
        libs, the agent-bridge package, provider pruning. Only for an absent or
        incomplete slot -- a completed slot is never rebuilt in place (#5472). #>
-    Ensure-UvIndex
     # Create venv (signed base python where available, so it is SAC-trusted)
     if (-not (Test-Path $VenvPython)) {
         Write-Step 'Creating venv...'
@@ -3036,9 +3035,6 @@ function Invoke-Install {
     if (-not (Ensure-Uv)) { exit 1 }
     Initialize-BridgeBootstrapPython
 
-    # Check for migration from old installer
-    if (-not $NoService) { Invoke-MigrationCheck }
-
     # Strict same-content no-op (ce#776/#777): if the target version is already
     # the active slot AND healthy with matching content, do NOT rebuild it -- the
     # slot IS the running daemon's live venv, and overwriting it in place is the
@@ -3096,6 +3092,8 @@ function Invoke-Install {
     }
     [void](Invoke-VersionedSlotClean -PayloadHash $payloadHash)
     $admission = if ($script:RuntimeConstructionReuse) { 'reuse' } else { 'construct' }
+    if ($admission -ne 'reuse') { Ensure-UvIndex }
+    if (-not $NoService) { Invoke-MigrationCheck }
 
     # Create directories
     foreach ($dir in @($InstallDir, $LocalBin)) {

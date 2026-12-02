@@ -14,7 +14,7 @@ from test_codespaces_installer_bootstrap import (
     test_codespaces_installer_seed as _source_case,
 )
 from test_bridge_installer_construction import test_bridge_application_construction as _construction_case
-from test_bridge_installer_feed import test_bridge_update_feed_precedes_service_transition as _preflight_case
+from test_bridge_installer_feed import test_bridge_feed_precedes_service_transition as _preflight_case
 from test_logger_installer_feed import test_logger_feed_discovery as _feed_case
 
 pytestmark = [
@@ -47,14 +47,18 @@ def test_bridge_pwsh_posix_fixture_compatibility(
     "feed-pip-env", "feed-relative-config", "feed-relative-site", "feed-invalid-config",
     "feed-missing-support", "feed-reuse-invalid-config",
     "preflight-construct", "preflight-reuse",
+    "migration-construct", "migration-reuse",
 ))
 def test_bridge_pwsh_posix_construction_compatibility(
     seed: Seed, shell: str, materialized: bool, mode: str,
     record_property: Callable[[str, object], None],
 ) -> None:
     kind, scenario = mode.split("-", 1)
-    if kind == "preflight":
-        _preflight_case(seed, shell, materialized, scenario == "reuse", record_property)
+    if kind in ("preflight", "migration"):
+        _preflight_case(
+            seed, shell, materialized, scenario == "reuse",
+            "install" if kind == "migration" else "update", record_property,
+        )
     elif kind == "feed":
         _feed_case(seed, shell, materialized, scenario, record_property)
     else:

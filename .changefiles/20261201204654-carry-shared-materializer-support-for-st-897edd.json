@@ -1,0 +1,13 @@
+{
+  "comment": "Carry shared materializer support for standalone Bridge construction and feed discovery",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
