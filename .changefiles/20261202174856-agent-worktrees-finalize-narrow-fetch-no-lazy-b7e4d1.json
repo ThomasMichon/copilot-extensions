@@ -1,0 +1,9 @@
+{
+  "comment": "finalize, sync, pull-forward and shared-branch commands fetch only the branches they compare against, and finalize landing checks run without lazy blob fetches on partial clones",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

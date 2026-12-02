@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from subprocess import CompletedProcess
 from typing import Iterator
 
-from . import git_ops, git_tree_diff, output
+from . import git_lazy_fetch, git_ops, git_tree_diff, output
 
 #: The identity of the probe commit :func:`squash_landed` builds (never a ref's).
 _PROBE_IDENTITY = ("-c", "user.name=agent-worktrees", "-c", "user.email=agent-worktrees@localhost")
@@ -64,7 +64,7 @@ class Landing:
         """The upstream as people write it (``origin/dev``); checks use the full ref."""
         return self.upstream.removeprefix("refs/remotes/")
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, object]:
         return {"ref": self.ref, "upstream": self.label, "landed": self.landed,
                 "ancestor": self.ancestor, "cherry": self.cherry,
                 "squash": self.squash, "blobs": self.blobs}
@@ -232,7 +232,17 @@ def _later_resets_to_source(
 
 def landing(branch: str, upstream: str, cwd: str, *, explain: bool = False) -> Landing:
     """Every check of :func:`is_content_on_upstream` for *branch* on *upstream*,
-    stopping at the first that proves it landed unless *explain* asks for all."""
+    stopping at the first that proves it landed unless *explain* asks for all.
+
+    Runs without lazy object fetches: on a partial clone, ``git cherry`` would
+    otherwise fault in each missing blob of every upstream commit since the
+    merge-base, one request at a time. Patch-ID checks then report unknown, and
+    the ancestor and tree-level blob checks still decide."""
+    with git_lazy_fetch.no_lazy_fetch():
+        return _landing(branch, upstream, cwd, explain=explain)
+
+
+def _landing(branch: str, upstream: str, cwd: str, *, explain: bool) -> Landing:
     result = Landing(branch, upstream)
     ancestry = git_ops.git(
         "merge-base", "--is-ancestor", branch, upstream, cwd=cwd, check=False,
@@ -297,7 +307,7 @@ def _blobs_on_upstream(branch: str, upstream: str, cwd: str) -> bool:
 
 def _blobs_from_base(branch: str, upstream: str, base_sha: str, cwd: str) -> bool:
 
-    def run_git(*args: str):
+    def run_git(*args: str) -> CompletedProcess[str]:
         return git_ops.git(*args, cwd=cwd, check=False)
 
     try:
