@@ -823,6 +823,44 @@ def test_dispatch_worker_smoke_controls_cannot_replace_the_recipe(
     assert not (installation / "smoke.json").exists()
 
 
+@pytest.mark.parametrize("mode", ["absent", "valid", "malformed"])
+def test_dispatch_completed_foundation_context_uses_owned_uv(
+    area: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    import update_driver.core as driver_core
+    from update_driver.foundation_state import FoundationOperation
+
+    root = area / "queue"
+    operation = FoundationOperation("a" * 32, "b" * 64, "fixture", "completed", 0, 1, 0)
+    monkeypatch.setattr(driver_core, "foundation_status", lambda **_options: (
+        None if mode == "absent" else operation
+    ))
+    monkeypatch.setenv("PATH", "caller-tools")
+    if mode == "absent":
+        assert provision._dispatch_foundation_context(root) == {}
+        assert not root.exists()
+        return
+    bootstrap = root / "bootstrap" / operation.operation_id
+    (bootstrap / "python").mkdir(parents=True)
+    uv = bootstrap / "tool" / "uv.exe"
+    uv.parent.mkdir()
+    uv.write_text("fixture executable; never run", encoding="utf-8")
+    uv.chmod(0o700)
+    (bootstrap / "uv-path").write_bytes(
+        os.fsencode(uv) + (b"\0" if mode == "valid" else b"")
+    )
+    if mode == "malformed":
+        with pytest.raises(provision.ProvisionError, match="prerequisites"):
+            provision._dispatch_foundation_context(root)
+    else:
+        assert provision._dispatch_foundation_context(root) == {
+            "PATH": str(uv.parent) + os.pathsep + "caller-tools",
+            "UV_PYTHON_INSTALL_DIR": str(bootstrap / "python"),
+            "UV_CACHE_DIR": str(bootstrap / "cache"),
+        }
+    assert not (root / "queue.sqlite3").exists()
+
+
 @pytest.mark.parametrize("action", ["stamp", "provision"])
 def test_dispatch_native_admits_exact_recipe_before_source_comparison(
     owning_dispatch: OwningPayload, area: Path, action: str,

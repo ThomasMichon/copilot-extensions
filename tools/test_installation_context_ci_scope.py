@@ -2126,9 +2126,15 @@ def test_explicit_foundation_lifetime_retains_negative_controls_and_failure(
         assert "900s including daemon settlement and sandbox cleanup" in diagnostic
     else:
         assert "copied stack instrumentation; not native acceptance" in diagnostic
-    assert [Path(value).name for value in observed["arguments"][-2:]] == [
-        expected, "test_native_lifetime.py",
-    ]
+    expected_nodes = [expected, "test_native_lifetime.py"]
+    if selection == "dispatch-original":
+        expected_nodes = [
+            expected,
+            "test_native_lifetime.py::test_fixture_identity_mismatch_closes_without_termination",
+            "test_native_lifetime.py::test_native_worker_survives_submitter_job_only_in_production",
+            "test_durable_wmi_job_survival.py",
+        ]
+    assert [Path(value).name for value in observed["arguments"][-len(expected_nodes):]] == expected_nodes
     assert observed["native_application"] is True
     assert observed["released"] is True
     assert observed["limits"].wall_seconds == (180 if stack_diagnostics else 900)

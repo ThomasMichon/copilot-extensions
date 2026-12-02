@@ -484,6 +484,27 @@ def execution_contract() -> dict[str, Any]:
     }
 
 
+def _dispatch_foundation_context(root: Path) -> dict[str, str]:
+    operation = core.foundation_status(root=root)
+    if operation is None or operation.state != "completed":
+        return {}
+    from .foundation_inputs import FoundationInputError
+    from .foundation_linux import _plain, _uv
+
+    bootstrap = root / "bootstrap" / operation.operation_id
+    try:
+        _plain(bootstrap, directory=True)
+        _plain(bootstrap / "python", directory=True)
+        uv = _uv(bootstrap)
+    except (OSError, FoundationInputError) as error:
+        raise ProvisionError("Dispatch foundation prerequisites are unavailable or invalid") from error
+    return {
+        "PATH": os.pathsep.join(filter(None, (str(uv.parent), os.environ.get("PATH")))),
+        "UV_PYTHON_INSTALL_DIR": str(bootstrap / "python"),
+        "UV_CACHE_DIR": str(bootstrap / "cache"),
+    }
+
+
 def _prepare(
     payload: Path, runtime_root: Path, project: Path, *, root: Path | None = None,
     expected_source: str | None = None, client_only: bool = False,
@@ -530,6 +551,8 @@ def _prepare(
         "agent-dispatch": DISPATCH_CONTEXT_KEYS,
     }[admission["plugin"]]
     context = {key: os.environ[key] for key in context_keys if key in os.environ}
+    if admission["plugin"] == "agent-dispatch" and sys.platform.startswith("linux"):
+        context.update(_dispatch_foundation_context(execution_root))
     context["COPILOT_PLUGIN_ROOT"] = str(payload)
     return (
         core.RequestSpec(
