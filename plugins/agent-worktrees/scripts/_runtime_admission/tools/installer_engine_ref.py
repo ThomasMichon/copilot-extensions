@@ -110,7 +110,7 @@ NATIVE_SUPPORT_FILES = {
     ),
     "plugins/agent-bridge": (
         "bootstrap-uv.sh", "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
-        "native_owned.sh", "native_capture.sh",
+        "native_owned.sh", "native_capture.sh", "installer_pip_index.py",
         "resolve_effective_config.py", "config_schema.py", "config_yaml.py",
     ),
     "plugins/agent-vault": (

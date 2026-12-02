@@ -211,6 +211,14 @@ retain the standalone helper/support closure. See the
 [bootstrap qualification guide](tests/README.md) for the finite source controls;
 these are not installed-service or full-adoption evidence.
 
+Standalone application construction uses the shared managed/signed constructor
+with its own Python requirement and the prepared UV selection, isolating foreign
+interpreter and UV project selectors while restoring the caller's environment.
+Package-index discovery uses the canonical configuration reader rather than
+ambient pip. It preserves the package caller's working directory, explicit UV
+configuration and active-environment pip configuration. Completed-slot reuse
+does not need package-index discovery.
+
 Windows installation captures unavailable optional Python-launcher versions as
 verbose diagnostics, not install failures. Signed-base discovery stops at the
 first accepted candidate and reuses it only within that installer process,

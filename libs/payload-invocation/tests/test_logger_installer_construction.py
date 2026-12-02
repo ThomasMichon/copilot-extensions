@@ -144,14 +144,16 @@ def test_logger_application_construction(
 
 @pytest.mark.parametrize("shell", ("pwsh",))
 @pytest.mark.parametrize("failure", (False, True), ids=("success", "failure"))
-@pytest.mark.parametrize("plugin", ("agent-logger", "agent-ssh"))
+@pytest.mark.parametrize("plugin", ("agent-logger", "agent-ssh", "agent-bridge"))
 def test_logger_construction_restores_environment(
     tmp_path: Path, shell: str, failure: bool, plugin: str,
 ) -> None:
     root = Path(__file__).resolve().parents[3]
-    title = "Ssh" if plugin == "agent-ssh" else "Logger"
+    bridge = plugin == "agent-bridge"
+    title = "Bridge" if bridge else "Ssh" if plugin == "agent-ssh" else "Logger"
+    constructor = "New-SignedVenv" if bridge else f"New-{title}ApplicationVenv"
     script = root / "plugins" / plugin / "scripts/install.ps1"
-    match = re.search(rf"^function New-{title}ApplicationVenv \{{.*?^\}}", script.read_text(), re.M | re.S)
+    match = re.search(rf"^function {constructor} \{{.*?^\}}", script.read_text(), re.M | re.S)
     assert match is not None
     program = (
         "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
@@ -161,14 +163,15 @@ def test_logger_construction_restores_environment(
         "foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key,'foreign','Process') }\n"
         "Remove-Item Env:CONDA_PREFIX -ErrorAction SilentlyContinue\n"
         "$uvPath='fixture'\n$VenvDir='fixture'\n$VenvPython='fixture'\n"
-        "function New-SignedVenv {\n"
-        " $remaining=@($keys | Where-Object { $_ -ne 'UV_NO_CONFIG' -and "
+        + ("$script:BridgeInstallerSelection=@{Uv='fixture'}\n" if bridge else "")
+        + ("function New-SignedVenvShared {\n" if bridge else "function New-SignedVenv {\n")
+        + " $remaining=@($keys | Where-Object { $_ -ne 'UV_NO_CONFIG' -and "
         "[Environment]::GetEnvironmentVariables('Process').Contains($_) })\n"
         " if ($remaining.Count) { throw ('Foreign selectors remain: '+($remaining -join ',')) }\n"
         " if ($env:UV_NO_CONFIG -cne '1') { throw 'UV configuration is not isolated' }\n"
         + (" throw 'fixture-construction-failure'\n" if failure else " return $true\n")
         + "}\n" + match.group() + "\n"
-        f"try {{ $created=New-{title}ApplicationVenv }}\n"
+        f"try {{ $created={constructor} }}\n"
         "catch { if ($_.Exception.Message -cne 'fixture-construction-failure') { throw } }\n"
         "$changed=@($keys | Where-Object { $_ -ne 'CONDA_PREFIX' -and "
         "[Environment]::GetEnvironmentVariable($_,'Process') -cne 'foreign' })\n"
