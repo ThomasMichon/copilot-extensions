@@ -28,7 +28,7 @@ def _latest(
         evidence = review_evidence(row, observed_at)
         if evidence is None:
             return None
-        key = row["user"].casefold()
+        key = user.casefold()
         if key not in latest or (evidence.submitted_at, evidence.review_id) > (
             latest[key][0].submitted_at, latest[key][0].review_id,
         ):
@@ -48,32 +48,37 @@ def _result(action: str, reason: str, *, actor: Any, evidence: list[Standing] | 
 
 def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict[str, Any]:
     """Derive the author's single next step from cached facts; never guess missing evidence."""
-    facts, activity, observed_at = pull["facts"], pull.get("activity"), pull["observed_at"]
-    if facts is None:
+    facts, activity, observed_at = pull.get("facts"), pull.get("activity"), pull.get("observed_at")
+    if not isinstance(facts, dict):
         return _result("unknown", "facts-unavailable", actor=None)
-    if pull["error"]:
+    if pull.get("error"):
         # The retained facts predate a failed refresh; do not act on them.
         return _result("unknown", "observation-error", actor=None)
     if observed_at is None or not 0 <= now - observed_at < max_age_seconds:
         # Expired or future-dated observations are not current evidence.
         return _result("unknown", "observation-stale", actor=None)
-    author = facts["author"] if isinstance(facts["author"], str) and facts["author"].strip() else None
-    if facts["merged"]:
+    author = facts.get("author") if isinstance(facts.get("author"), str) and facts["author"].strip() else None
+    if facts.get("merged") is True:
         return _result("none", "merged", actor=author)
-    if facts["pr_state"] == "closed":
+    if facts.get("pr_state") == "closed":
         return _result("none", "closed-unmerged", actor=author)
     if author is None:
         return _result("unknown", "author-unavailable", actor=None)
-    if facts["mergeable"] is False:
+    if facts.get("mergeable") is False:
         return _result("rebase", "conflict", actor=author)
-    if facts["draft"]:
+    if facts.get("draft") is True:
         return _result("mark_ready", "draft", actor=author)
-    if facts.get("reviews_complete") is not True or activity is None:
+    reviews = facts.get("reviews")
+    if facts.get("reviews_complete") is not True or not isinstance(activity, dict) or not isinstance(
+        reviews, list,
+    ):
         return _result("unknown", "reviews-incomplete", actor=author)
-    latest = _latest(facts["reviews"], author, observed_at)
+    latest = _latest(reviews, author, observed_at)
     if latest is None:
         return _result("unknown", "review-evidence-unavailable", actor=author)
-    head = facts["head_sha"]
+    head = facts.get("head_sha")
+    if not isinstance(head, str) or not head:
+        return _result("unknown", "head-unavailable", actor=author)
     standing = list(latest.values())
     earlier = [item for item in standing if item[1]["commit_id"] != head]
     # A different commit alone does not prove the review predates the cached
@@ -96,6 +101,6 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
     if not approved:
         return _result("await_review", "approval-on-earlier-head" if earlier else "no-verdict",
                        actor=author, evidence=earlier)
-    if facts["checks_complete"] is not True or facts["checks_state"] == "pending":
+    if facts.get("checks_complete") is not True or facts.get("checks_state") == "pending":
         return _result("await_checks", "checks-pending", actor=author, evidence=approved)
     return _result("merge_consent", "approved-on-head", actor=author, evidence=approved)

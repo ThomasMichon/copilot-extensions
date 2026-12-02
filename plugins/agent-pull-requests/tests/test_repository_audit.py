@@ -244,8 +244,23 @@ def test_author_degrades_malformed_cache_rows_to_unknown(pull: dict[str, Any], r
     assert (result["action"], result["reason"]) == ("unknown", reason)
 
 
-def test_author_tolerates_absent_check_failures() -> None:
+def _bare(**facts: Any) -> dict[str, Any]:
+    pull = _cached(**{"reviews": [APPROVED_HEAD], **facts})
+    for name in [name for name, value in facts.items() if value is None]:
+        del pull["facts"][name]
+    return pull
+
+
+@pytest.mark.parametrize(("pull", "action", "reason"), [
+    (_bare(), "merge_consent", "approved-on-head"),
+    (_bare(checks_complete=None), "await_checks", "checks-pending"),
+    (_bare(head_sha=None), "unknown", "head-unavailable"),
+    (_bare(reviews=None), "unknown", "reviews-incomplete"),
+    (_bare(merged=None, draft=None, mergeable=None, pr_state=None), "merge_consent", "approved-on-head"),
+    ({"observed_at": 100}, "unknown", "facts-unavailable"),
+])
+def test_author_tolerates_absent_cached_fields(pull: dict[str, Any], action: str, reason: str) -> None:
     from agent_pull_requests.repository_author import next_action
 
-    pull = _cached(reviews=[APPROVED_HEAD])
-    assert next_action(pull, now=100, max_age_seconds=1800)["action"] == "merge_consent"
+    result = next_action(pull, now=100, max_age_seconds=1800)
+    assert (result["action"], result["reason"]) == (action, reason)
