@@ -13,6 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -42,7 +43,7 @@ def expiring(
     return vault, kpdb, clock
 
 
-def test_build_payload_carries_unlocked_masters(tmp_path):
+def test_build_payload_carries_unlocked_masters(tmp_path: Path) -> None:
     kpdb = str(tmp_path / "v.kdbx")
     svc = _unlocked_service(kpdb, "s3cret")
     svc.ttl_override = 0
@@ -52,14 +53,14 @@ def test_build_payload_carries_unlocked_masters(tmp_path):
     assert payload["ttl_override"] == 0
 
 
-def test_build_payload_empty_when_locked():
+def test_build_payload_empty_when_locked() -> None:
     svc = VaultService()  # nothing unlocked
     payload = cutover.build_handoff_payload(svc)
     assert payload["master_passwords"] == {}
     assert payload["password_set_at"] == {}
 
 
-def test_roundtrip_warms_new_generation_without_reunlock(tmp_path):
+def test_roundtrip_warms_new_generation_without_reunlock(tmp_path: Path) -> None:
     kpdb = str(tmp_path / "v.kdbx")
     old = _unlocked_service(kpdb, "master-pw")
     old.ttl_override = 0
@@ -78,8 +79,8 @@ def test_roundtrip_warms_new_generation_without_reunlock(tmp_path):
 
 @pytest.mark.parametrize("incoming_ttl", (0, 600))
 def test_versioned_auth_handoff_preserves_expiration_across_policy_changes(
-    tmp_path, monkeypatch, incoming_ttl,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incoming_ttl: int,
+) -> None:
     from agent_vault import service
 
     now = time.time()
@@ -100,7 +101,9 @@ def test_versioned_auth_handoff_preserves_expiration_across_policy_changes(
     assert not new.cli.has_password(kpdb)
 
 
-def test_versioned_auth_handoff_does_not_export_or_revive_expired_state(tmp_path, monkeypatch):
+def test_versioned_auth_handoff_does_not_export_or_revive_expired_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     now = time.time()
     kpdb = str(tmp_path / "v.kdbx")
     old = _unlocked_service(kpdb, "fixture-master")
@@ -116,7 +119,7 @@ def test_versioned_auth_handoff_does_not_export_or_revive_expired_state(tmp_path
 
 
 @pytest.mark.parametrize("version", (None, 0, 2, True, "1"))
-def test_versioned_auth_handoff_refuses_a_nonoverlapping_contract(version):
+def test_versioned_auth_handoff_refuses_a_nonoverlapping_contract(version: object) -> None:
     new = VaultService()
     assert cutover.apply_auth_state(new, {
         "contract": cutover.AUTH_STATE_CONTRACT, "version": version,
@@ -128,11 +131,13 @@ def test_versioned_auth_handoff_refuses_a_nonoverlapping_contract(version):
 
 
 @pytest.mark.parametrize("versions,expected", (([1], 1), ([0, 1, 2], 1), ([2], None), ([True], None)))
-def test_auth_handoff_negotiates_only_a_common_typed_version(versions, expected):
+def test_auth_handoff_negotiates_only_a_common_typed_version(
+    versions: list[int], expected: int | None,
+) -> None:
     assert cutover.negotiate_auth_state(versions) == expected
 
 
-def test_apply_is_defensive_against_malformed():
+def test_apply_is_defensive_against_malformed() -> None:
     svc = VaultService()
     assert cutover.apply_handoff_payload(svc, {}) == 0
     assert cutover.apply_handoff_payload(svc, {"master_passwords": "nope"}) == 0
@@ -144,10 +149,11 @@ def test_apply_is_defensive_against_malformed():
     assert svc.cli.get_password("/b.kdbx") == "ok"
 
 
-def test_apply_ignores_malformed_ttl_override():
+def test_apply_ignores_malformed_ttl_override() -> None:
     svc = VaultService()
     svc.ttl_override = None
     # A non-int (or bool) ttl_override must not corrupt the daemon's TTL policy.
+    bad: object
     for bad in ("300", 1.5, True, [], {}):
         cutover.apply_handoff_payload(svc, {"ttl_override": bad})
         assert svc.ttl_override is None
@@ -156,7 +162,7 @@ def test_apply_ignores_malformed_ttl_override():
     assert svc.ttl_override == 0
 
 
-def test_handoff_export_refused_over_tcp(tmp_path):
+def test_handoff_export_refused_over_tcp(tmp_path: Path) -> None:
     kpdb = str(tmp_path / "v.kdbx")
     svc = _unlocked_service(kpdb, "pw")
     resp = cutover.handoff_export_response(svc, transport="tcp")
@@ -164,7 +170,7 @@ def test_handoff_export_refused_over_tcp(tmp_path):
     assert "handoff" not in resp  # the secret is NOT in the refusal
 
 
-def test_handoff_export_allowed_over_owner_gated(tmp_path):
+def test_handoff_export_allowed_over_owner_gated(tmp_path: Path) -> None:
     kpdb = str(tmp_path / "v.kdbx")
     svc = _unlocked_service(kpdb, "pw")
     # Only the AF_UNIX socket is a proven owner-gated transport today.
@@ -179,7 +185,7 @@ def test_handoff_export_allowed_over_owner_gated(tmp_path):
         assert "handoff" not in refused
 
 
-def test_handle_request_gates_handoff_export(tmp_path):
+def test_handle_request_gates_handoff_export(tmp_path: Path) -> None:
     kpdb = str(tmp_path / "v.kdbx")
     svc = _unlocked_service(kpdb, "pw")
     # Over TCP: refused, no secret leaked.
@@ -307,14 +313,16 @@ def test_legacy_adoption_is_atomic_against_housekeeping(
 
 # -- Client-side export (installer -> outgoing daemon) -----------------------
 
-def test_request_handoff_returns_none_when_daemon_unreachable(monkeypatch):
+def test_request_handoff_returns_none_when_daemon_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         "agent_vault.service.send_command", lambda request: None
     )
     assert cutover.request_handoff_from_running_daemon() is None
 
 
-def test_request_handoff_returns_none_when_refused(monkeypatch):
+def test_request_handoff_returns_none_when_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "agent_vault.service.send_command",
         lambda request: {"ok": False, "refused": True},
@@ -322,15 +330,17 @@ def test_request_handoff_returns_none_when_refused(monkeypatch):
     assert cutover.request_handoff_from_running_daemon() is None
 
 
-def test_request_handoff_returns_none_on_transport_exception(monkeypatch):
-    def _boom(request):
+def test_request_handoff_returns_none_on_transport_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(request: dict[str, Any]) -> None:
         raise OSError("dial failed")
 
     monkeypatch.setattr("agent_vault.service.send_command", _boom)
     assert cutover.request_handoff_from_running_daemon() is None
 
 
-def test_request_handoff_returns_payload_on_success(monkeypatch):
+def test_request_handoff_returns_payload_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
     handoff = {"master_passwords": {"/v.kdbx": "s3cret"}, "ttl_override": 0}
     monkeypatch.setattr(
         "agent_vault.service.send_command",
@@ -339,10 +349,10 @@ def test_request_handoff_returns_payload_on_success(monkeypatch):
     assert cutover.request_handoff_from_running_daemon() == handoff
 
 
-def test_request_handoff_sends_the_export_action(monkeypatch):
-    seen = {}
+def test_request_handoff_sends_the_export_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, dict[str, Any]] = {}
 
-    def _fake(request):
+    def _fake(request: dict[str, Any]) -> dict[str, Any]:
         seen["request"] = request
         return {"ok": True, "handoff": {}}
 
@@ -353,7 +363,7 @@ def test_request_handoff_sends_the_export_action(monkeypatch):
 
 # -- Installer -> not-yet-running new generation (env var / stdin) -----------
 
-def test_consume_pending_handoff_prefers_env_var_and_pops_it():
+def test_consume_pending_handoff_prefers_env_var_and_pops_it() -> None:
     payload = {"master_passwords": {"/v.kdbx": "pw"}}
     environ = {"AGENT_VAULT_HANDOFF_JSON": '{"master_passwords": {"/v.kdbx": "pw"}}'}
     result = cutover.consume_pending_handoff(environ=environ, stdin=io.StringIO(""))
@@ -362,24 +372,24 @@ def test_consume_pending_handoff_prefers_env_var_and_pops_it():
     assert "AGENT_VAULT_HANDOFF_JSON" not in environ
 
 
-def test_consume_pending_handoff_falls_back_to_stdin():
-    environ: dict = {}
+def test_consume_pending_handoff_falls_back_to_stdin() -> None:
+    environ: dict[str, str] = {}
     stdin = io.StringIO('{"ttl_override": 0}')
     result = cutover.consume_pending_handoff(environ=environ, stdin=stdin)
     assert result == {"ttl_override": 0}
 
 
-def test_consume_pending_handoff_returns_none_when_nothing_pending():
+def test_consume_pending_handoff_returns_none_when_nothing_pending() -> None:
     assert cutover.consume_pending_handoff(environ={}, stdin=io.StringIO("")) is None
 
 
-def test_consume_pending_handoff_returns_none_on_malformed_json():
+def test_consume_pending_handoff_returns_none_on_malformed_json() -> None:
     environ = {"AGENT_VAULT_HANDOFF_JSON": "not json"}
     assert cutover.consume_pending_handoff(environ=environ, stdin=io.StringIO("")) is None
     # Still consumed even though malformed -- never leaves a stale value behind.
     assert "AGENT_VAULT_HANDOFF_JSON" not in environ
 
 
-def test_consume_pending_handoff_returns_none_for_non_dict_json():
+def test_consume_pending_handoff_returns_none_for_non_dict_json() -> None:
     environ = {"AGENT_VAULT_HANDOFF_JSON": "[1, 2, 3]"}
     assert cutover.consume_pending_handoff(environ=environ, stdin=io.StringIO("")) is None

@@ -7,9 +7,12 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
+from agent_procutil import no_window_flags
 
 
 HARNESS = r"""
@@ -168,7 +171,9 @@ else:
 @pytest.mark.parametrize(
     "mode", ["foreground", "windows", "setup-only", "posix-launcher", "already-running"],
 )
-def test_actual_main_has_one_resident_and_no_finished_setup_record(tmp_path, mode):
+def test_actual_main_has_one_resident_and_no_finished_setup_record(
+    tmp_path: Path, mode: str,
+) -> None:
     environment = dict(os.environ)
     for name in (
         "COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT",
@@ -189,10 +194,7 @@ def test_actual_main_has_one_resident_and_no_finished_setup_record(tmp_path, mod
             str(tmp_path / "registry"), str(tmp_path / "state"),
         ],
         env=environment, capture_output=True, text=True, timeout=45,
-        **(
-            {"creationflags": subprocess.CREATE_NO_WINDOW}
-            if os.name == "nt" else {}
-        ),
+        creationflags=no_window_flags(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     summary = json.loads(result.stdout.splitlines()[-1])
@@ -204,6 +206,9 @@ def test_expiry_progress_and_cancellation_ignore_saturated_request_executor(
     monkeypatch: pytest.MonkeyPatch, phase: str,
 ) -> None:
     from agent_vault import service
+    from agent_vault.cache_warm import CacheWarmQueue
+    from agent_vault.service_connections import VaultConnections
+    from agent_vault.service_runtime import serve
 
     checked = threading.Event()
 
@@ -212,11 +217,12 @@ def test_expiry_progress_and_cancellation_ignore_saturated_request_executor(
         started, progressed = asyncio.Event(), asyncio.Event()
         release = threading.Event()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-        vault = SimpleNamespace(
+        vault = cast(service.VaultService, SimpleNamespace(
             _shutdown=False, _runtime_can_work=True, is_expired=False,
             _check_password_ttl=checked.set,
-        )
-        vault._cache_warm = service.CacheWarmQueue(vault)
+        ))
+        vault._cache_warm = CacheWarmQueue(vault)
+        connections = VaultConnections(vault, service.handle_client)
 
         class Generation:
             def __init__(self, *_args: object) -> None:
@@ -236,7 +242,7 @@ def test_expiry_progress_and_cancellation_ignore_saturated_request_executor(
         monkeypatch.setattr(service, "ServiceGeneration", Generation)
         blocker = loop.run_in_executor(None, block_request_worker)
         await asyncio.wait_for(started.wait(), 2)
-        pending = asyncio.create_task(service._serve(vault, 0, [], [], None))
+        pending = asyncio.create_task(serve(vault, 0, [], [], connections))
         try:
             if phase == "tick":
                 await asyncio.wait_for(progressed.wait(), 1)
