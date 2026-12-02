@@ -20,6 +20,8 @@ operations instead.
 
 from __future__ import annotations
 
+from typing import Any
+
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -208,7 +210,7 @@ def report_anchor_state(report: AnchorReport, *, quiet: bool = False) -> None:
             print(f"       ... and {len(report.stash_entries) - 5} more")
 
 
-def report_as_json(report: AnchorReport) -> dict:
+def report_as_json(report: AnchorReport) -> dict[str, Any]:
     """Return the report as a JSON-serializable dict."""
     return {
         "version": 1,

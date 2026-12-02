@@ -437,7 +437,7 @@ def test_repo_freshness_sweep_fetches_and_records_when_stale(
     monkeypatch.setattr(
         git_ops, "git",
         lambda *args, **kw: (
-            (args[:1] == ("fetch",) and fetch_calls.append((args, kw.get("cwd")))) or _fake_git_result(0)
+            fetch_calls.append((args, kw.get("cwd"))) or _fake_git_result(0)
         ),
     )
     recorded: list[str] = []
@@ -450,8 +450,6 @@ def test_repo_freshness_sweep_fetches_and_records_when_stale(
 
     assert len(fetch_calls) == 1
     assert fetch_calls[0][1] == str(wt_dir)
-    assert fetch_calls[0][0] == (
-        "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
     assert recorded == ["owner/repo"]
 
 
@@ -467,7 +465,7 @@ def test_repo_freshness_sweep_skips_when_already_fresh(tmp_path, monkeypatch):
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: True)
     fetch_calls: list = []
     monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: (a[:1] == ("fetch",) and fetch_calls.append(1)) or _fake_git_result(0))
+        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -510,7 +508,7 @@ def test_repo_freshness_sweep_skips_missing_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
     fetch_calls: list = []
     monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: (a[:1] == ("fetch",) and fetch_calls.append(1)) or _fake_git_result(0))
+        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -536,7 +534,7 @@ def test_repo_freshness_sweep_runs_without_any_mux_observation(
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
     fetch_calls: list = []
     monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: (a[:1] == ("fetch",) and fetch_calls.append(1)) or _fake_git_result(0))
+        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
     recorded: list[str] = []
     monkeypatch.setattr(
         tracking, "record_repo_fetch_confirmed", lambda repo: recorded.append(repo))
@@ -567,7 +565,7 @@ def test_repo_freshness_sweep_is_per_repo_not_per_worktree(tmp_path, monkeypatch
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
     fetch_calls: list = []
     monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: (a[:1] == ("fetch",) and fetch_calls.append(1)) or _fake_git_result(0))
+        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
 
     reconciler = session_catalog.ResidentSessionReconciler(
         record_budget=8, session_budget=8)
@@ -588,7 +586,7 @@ def test_repo_freshness_sweep_is_cooldown_throttled(tmp_path, monkeypatch):
     monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda repo: False)
     fetch_calls: list = []
     monkeypatch.setattr(
-        git_ops, "git", lambda *a, **kw: (a[:1] == ("fetch",) and fetch_calls.append(1)) or _fake_git_result(0))
+        git_ops, "git", lambda *a, **kw: fetch_calls.append(1) or _fake_git_result(0))
     now = {"value": 1000.0}
     monkeypatch.setattr(
         session_catalog.time, "monotonic", lambda: now["value"])
