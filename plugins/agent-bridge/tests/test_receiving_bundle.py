@@ -88,18 +88,17 @@ def test_selected_extensions_and_canonical_pane_shell_survive_materialization(
                     target = posixpath.normpath(posixpath.join(posixpath.dirname(name), match.group(1)))
                     assert target in archive.namelist(), f"{name} imports missing asset {target}"
         assert archive.read("mux/pane-wrapper.sh") == (root / "worktree-manager/bin/pane-wrapper.sh").read_bytes()
-        standalone = root / "plugins" / "agent-remote-driver"
+        assets_root = "src/agent_bridge/receiving_assets/"
+        originals: dict[str, Path] = {}
+        for group in json.loads((bridge / "packaged-assets.json").read_text(encoding="utf-8"))["groups"]:
+            payload_dir = group["payloadDir"].rstrip("/") + "/"
+            if payload_dir.startswith(assets_root):
+                for file in group["files"]:
+                    originals[payload_dir.removeprefix(assets_root) + file] = root / group["canonicalDir"] / file
         for name in archive.namelist():
             if name.startswith("plugins/agent-remote-driver/"):
-                relative = name.removeprefix("plugins/agent-remote-driver/")
-                original = (
-                    root / "libs/copilot-driver-core/src/agent_remote_driver/bridge_extension" / Path(relative).name
-                    if relative in {
-                        "extensions/agent-remote-driver/sdk-compat.mjs",
-                        "extensions/agent-remote-driver/native-connector.mjs",
-                    } else standalone / relative
-                )
-                assert archive.read(name) == original.read_bytes()
+                assert name in originals, f"{name} has no declared canonical source"
+                assert archive.read(name) == originals[name].read_bytes(), name
         metadata = json.loads(archive.read("plugins/agent-bridge/plugin.json"))
         assert metadata["name"] == "agent-bridge"
         assert not {"hooks", "sessionContext", "skills", "installerReadiness"} & metadata.keys()
