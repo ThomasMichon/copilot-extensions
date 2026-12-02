@@ -42,8 +42,9 @@ import shlex
 import signal
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 from .procutil import no_window_kwargs, powershell_host
 
@@ -386,9 +387,9 @@ def terminate_pid(
 
 def reap_superseded_coordinators(
     *,
-    keep_pids,
-    list_procs=iter_coordinator_processes,
-    terminate=terminate_pid,
+    keep_pids: Iterable[int | None],
+    list_procs: Callable[[], list[CoordProc]] = iter_coordinator_processes,
+    terminate: Callable[[int], bool] = terminate_pid,
 ) -> ReapResult:
     """Terminate every live coordinator except those in ``keep_pids``.
 
@@ -439,11 +440,11 @@ def reap_superseded_coordinators(
 
 
 def reap_abandoned_passive_backstop(
-    config_dir,
+    config_dir: str | os.PathLike[str],
     *,
-    record: dict | None,
+    record: dict[str, Any] | None,
     grace_seconds: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Retire a passive daemon stranded by an abandoned cutover (#5195).
 
     Thin composition of :func:`zdd.breadcrumb.reap_abandoned_passive` with
@@ -471,15 +472,17 @@ def reap_abandoned_passive_backstop(
             from .cutover_process import is_windows, verified_pair
 
             if is_windows():
-                pair = verified_pair(int(active_pid), active.get("process_start_time"))
+                # A truthy ``active_pid`` was read from ``active``, so it is a dict.
+                active_entry = cast("dict[str, Any]", active)
+                pair = verified_pair(int(active_pid), active_entry.get("process_start_time"))
                 # zdd's breadcrumb records the original spawn PID before health;
                 # the promoted route instead names the verified serving child.
                 if recorded_pid in pair:
                     active_pid = recorded_pid
-        kwargs: dict = {}
+        kwargs: dict[str, Any] = {}
         if grace_seconds is not None:
             kwargs["grace_seconds"] = grace_seconds
-        def terminate_candidate(pid):
+        def terminate_candidate(pid: int) -> bool:
             from zdd.diagnostics import terminate_pid_if_identity
 
             result = terminate_pid_if_identity(

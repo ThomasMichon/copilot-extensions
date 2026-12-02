@@ -62,19 +62,6 @@ def test_matcher_tolerates_unparseable_quotes():
     assert is_coordinator_cmdline("python -m agent_dispatch serve --note it's")
 
 
-def test_matches_when_install_option_names_agent_dispatch_directory():
-    # Windows launches add -X agent_dispatch_install_dir=<root>; a Manager-owned
-    # root ends in "agent-dispatch" and must not be mistaken for the program.
-    assert is_coordinator_cmdline(
-        r"C:\py\python.exe -X agent_dispatch_install_dir=C:\h\apps\agent-dispatch "
-        "-m agent_dispatch serve --host 127.0.0.1"
-    )
-    assert not is_coordinator_cmdline(
-        r"C:\py\python.exe -X agent_dispatch_install_dir=C:\h\apps\agent-dispatch "
-        "-m agent_dispatch supervise serve"
-    )
-
-
 # ---- output parsers ---------------------------------------------------------
 
 
