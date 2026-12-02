@@ -1,4 +1,4 @@
-"""Re-express the persisted Copilot model/effort/context preference as
+"""Re-express the persisted Copilot model/effort/Fusion/context preference as
 explicit CLI flags at launch time.
 
 Copilot CLI has been observed to ignore its own persisted
@@ -13,6 +13,7 @@ re-expresses whatever is already persisted as the matching CLI flag, so
 new conversations carry the intended model even when the persisted setting
 alone would be ignored. Resumed conversations keep Copilot's own saved model
 selection, including Fusion routing/tier or named-model reasoning effort.
+Fresh conversations also carry a configured ``fusionTier`` as ``--fusion-tier``.
 
 Deliberately reads the plain settings file rather than depending on
 ``agent-machines`` itself: that keeps this launch-time translation correct
@@ -33,6 +34,7 @@ from pathlib import Path
 _LAUNCH_PREF_FLAGS: dict[str, str] = {
     "model": "--model",
     "effortLevel": "--reasoning-effort",
+    "fusionTier": "--fusion-tier",
     "contextTier": "--context",
 }
 
@@ -95,23 +97,23 @@ def _flag_already_present(passthrough: list[str], flag: str) -> bool:
 
 def resolve_launch_pref_flags(passthrough: list[str], *, resuming: bool = False) -> list[str]:
     """Return the CLI flags needed to carry the persisted model/effort/
-    context preference through to this launch.
+    Fusion/context preference through to this launch.
 
     ``passthrough`` is every argument assembled into the launch command so
     far (a configured ``launch`` template plus operator ``copilot_args`` plus
     any profile ``copilot_args``) -- an explicit ``--model``/
-    ``--reasoning-effort``/``--context`` already present anywhere in it
+    ``--reasoning-effort``/``--fusion-tier``/``--context`` already present anywhere in it
     always wins over the ambient settings.json default, so this never
     duplicates or overrides one of those, however it was supplied.
 
-    On Resume, do not turn ambient model or reasoning defaults into explicit
-    overrides of the conversation. Context remains an independent launch
+    On Resume, do not turn ambient model, reasoning or Fusion defaults into
+    explicit overrides of the conversation. Context remains an independent launch
     preference. Explicit caller options remain untouched.
     """
     settings = _user_copilot_settings()
     flags: list[str] = []
     for key, flag in _LAUNCH_PREF_FLAGS.items():
-        if resuming and key in {"model", "effortLevel"}:
+        if resuming and key in {"model", "effortLevel", "fusionTier"}:
             continue
         value = settings.get(key)
         if not isinstance(value, str):

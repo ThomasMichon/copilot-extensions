@@ -126,12 +126,41 @@ def test_only_overridden_keys_are_skipped_others_still_injected(tmp_path: Path, 
     ]
 
 
+@pytest.mark.parametrize("tier", ["high", "max"])
+def test_fusion_tier_uses_the_persisted_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str,
+) -> None:
+    _write_settings(
+        tmp_path, monkeypatch,
+        {"model": "auto", "fusionTier": f" {tier} ", "contextTier": "long_context"},
+    )
+    assert prefs.resolve_launch_pref_flags([]) == [
+        "--model", "auto", "--fusion-tier", tier, "--context", "long_context",
+    ]
+
+
+@pytest.mark.parametrize("tier", [None, False, 5, [], "", "   "])
+def test_invalid_fusion_tier_does_not_add_a_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: object,
+) -> None:
+    _write_settings(tmp_path, monkeypatch, {"fusionTier": tier, "contextTier": "long_context"})
+    assert prefs.resolve_launch_pref_flags([]) == ["--context", "long_context"]
+
+
+@pytest.mark.parametrize("arguments", [["--fusion-tier", "max"], ["--fusion-tier=max"]])
+def test_explicit_fusion_tier_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str],
+) -> None:
+    _write_settings(tmp_path, monkeypatch, {"fusionTier": "high", "contextTier": "long_context"})
+    assert prefs.resolve_launch_pref_flags(arguments) == ["--context", "long_context"]
+
+
 def test_resume_leaves_model_and_effort_to_the_conversation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_settings(
         tmp_path, monkeypatch,
-        {"model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context"},
+        {"model": "gpt-6.1-sol", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context"},
     )
     assert prefs.resolve_launch_pref_flags([], resuming=True) == ["--context", "long_context"]
     assert prefs.resolve_launch_pref_flags(
-        ["--model=fusion", "--auto-tier=intelligence", "--context=default"], resuming=True,
+        ["--model=fusion", "--fusion-tier=max", "--context=default"], resuming=True,
     ) == []
