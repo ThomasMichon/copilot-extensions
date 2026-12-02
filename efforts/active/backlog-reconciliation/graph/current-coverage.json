@@ -4271,5 +4271,52 @@
     "primary_plan_gates_open": 5,
     "primary_global_validation_gates_open": 10,
     "parent_effort_complete": false
+  },
+  "later_three_changed_acceptance_boundaries": {
+    "narrative": "../journal/2026/12.02-changed-portfolio-and-delivery-boundaries.md",
+    "bounded_frontier_reported_open": 583,
+    "new_complete_census": false,
+    "complete_roster_members": 15,
+    "whole_current_originals": 3,
+    "complete_current_discussions": 42,
+    "changed_discussion_columns": [
+      "issue",
+      "latest_qualified_comment",
+      "preserved_unfinished_outcome"
+    ],
+    "changed_discussions": [
+      [
+        12905,
+        7336834236,
+        "owner-reported-whole-app-portfolio-conversion-amendment-with-local-test-first-sequencing-retains-per-app-failures-review-CI-state-recovery-and-no-cleanup-campaign-execution-grant"
+      ],
+      [
+        8729,
+        7343482429,
+        "review-only-P0-durable-transaction-and-recovery-proposal-retains-Vault-authority-and-separate-R2-R4-relay-custody-not-implementation-or-production-acceptance"
+      ],
+      [
+        6394,
+        7341139944,
+        "represented-idle-at-rest-versus-background-wait-and-queued-input-claim-retains-distinct-admitted-SDK-accepted-consumed-stages-and-unresolved-BT4-owner-decision"
+      ]
+    ],
+    "latest_qualified_issue_updates_utc": {
+      "12905": "2026-12-02T11:13:56Z",
+      "8729": "2026-12-02T11:08:26Z",
+      "6394": "2026-12-02T09:34:45Z"
+    },
+    "source_or_native_results_are_attributed_not_newly_executed": true,
+    "linked_held_effort_roots_and_copies_not_read": true,
+    "historical_distinct_originals_and_discussions_audited": 38,
+    "historical_completed": 10,
+    "historical_not_planned": 28,
+    "new_tracker_effects_or_reduction_credit": 0,
+    "new_final_units_or_product_native_runtime_operations": 0,
+    "resource_or_claim_changes": false,
+    "all_prior_rows_frames_and_actual_holds_preserved": true,
+    "primary_plan_gates_open": 5,
+    "primary_global_validation_gates_open": 10,
+    "parent_effort_complete": false
   }
 }
