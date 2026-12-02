@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [twelve further other-contributor corrections](journal/2026/12.02-other-contributor-retirements-corrected.md)
+restore twelve requests whose duplicate-tracking retirements expressly left
+their work unfinished. Each exact disclosed correction and OPEN/REOPENED state
+is independently verified; original text, earlier discussion, receiving work
+and ownership are preserved. The [compact typed delta](graph/other-contributor-reopen-corrections.json)
+reconstructs the complete **597-OPEN** identity set at 2026-12-02 05:51:59
+America/Los_Angeles: 278 original and 319 inflow. Twelve restorations and two
+metadata-only arrivals explain the change from 583, with no departures.
+Withdraw twelve historical retirement credits, not the earlier #8776 credit
+again. The remaining finite closing-index leads and all fifteen primary gates
+stay open; no implementation, completion-check renewal or resource action follows.
+
 The [five arrivals and eight owner continuations](journal/2026/12.01-current-arrivals-and-owner-continuations.md)
 record a complete paired **578-OPEN** observation at 2026-12-01 20:10:55
 America/Los_Angeles: 270 original and 308 inflow. Four newly qualified whole

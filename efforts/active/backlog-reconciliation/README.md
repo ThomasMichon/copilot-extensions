@@ -6079,6 +6079,13 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [twelve further other-contributor corrections](journal/2026/12.02-other-contributor-retirements-corrected.md)
+  withdraw unsupported duplicate-tracking retirements and verify all twelve
+  requests OPEN/REOPENED, with one exact disclosed explanation each and
+  incumbent text, receiving work and ownership preserved. The paired current
+  observation is 597 whole open: 278 original-cohort and 319 inflow; twelve
+  restorations plus two metadata-only arrivals explain the change from 583.
+  No new closure, completion-check unit or product/resource action is claimed.
   The [third-party disposition correction](journal/2026/12.02-third-party-disposition-correction.md)
   withdraws #8776's unsupported duplicate-tracking retirement and verifies
   its reopening. Complete planned receiving did not fulfill that contributor's
