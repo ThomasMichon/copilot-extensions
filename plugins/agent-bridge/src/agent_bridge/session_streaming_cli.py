@@ -410,6 +410,18 @@ def _cmd_attention_wait(client: Any, args: argparse.Namespace, caller_id: str | 
         return
 
 
+def _message_receipt(client: Any, identities: tuple[str, ...], message_id: int) -> dict[str, Any] | None:
+    """Original identity first; 404 is absence, other provider failures stay errors."""
+    from .client import BridgeClientError
+    for identity in dict.fromkeys(identities):
+        try:
+            return dict(client.get_live_message_receipt(identity, message_id))
+        except BridgeClientError as exc:
+            if exc.status != 404:
+                raise
+    return None
+
+
 def _message_inspection(
     client: Any, target: str, represented_id: str, message_id: int,
     max_text_chars: int | None,
@@ -426,13 +438,48 @@ def _message_inspection(
             raise
         availability = "unsupported_by_daemon" if exc.status == 426 else "not_found_for_exact_session"
         return {
-            "message_receipt": client.get_live_message_receipt(represented_id, message_id),
+            "message_receipt": _message_receipt(client, (target, represented_id), message_id),
             "message_body": {
                 "session_id": target, "message_id": message_id,
                 "availability": availability, "reason": str(exc.detail),
             },
         }
     return {"message_receipt": data.pop("receipt", None), "message_body": data}
+
+
+def _read_retained_message(client: Any, args: argparse.Namespace, target: str) -> None:
+    """Read one exact message's retained evidence when no live registration remains."""
+    from .client import BridgeConnectionError
+    from .protocol import LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION
+
+    evidence: dict[str, Any] = {}
+    try:
+        supported = client.daemon_supports(LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION) or (
+            client.daemon_supports(LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION, refresh=True)
+        )
+        if supported:
+            evidence = _message_inspection(
+                client, target, target, args.message_id, getattr(args, "max_text_chars", None),
+            )
+    except BridgeConnectionError as exc:
+        print(f"[FAIL] Read evidence unavailable; the daemon was not started: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not supported:
+        print("[FAIL] --message-id requires a daemon with live-message receipt support.", file=sys.stderr)
+        sys.exit(2)
+    payload = {
+        "session_id": target, "message_id": args.message_id,
+        "live_registration": "not_found", **evidence,
+    }
+    if getattr(args, "json", False):
+        _core()._json_out(payload)
+    else:
+        print(f"  {target}  [no live registration]")
+        print(f"    Receipt:   {json.dumps(payload['message_receipt'], ensure_ascii=False)}")
+        _render_message_body(payload["message_body"])
+    found = payload["message_body"].get("availability") in ("available", "withheld_control")
+    if payload["message_receipt"] is None and not found:
+        sys.exit(1)
 
 
 def _cmd_read(args: argparse.Namespace) -> None:
@@ -480,8 +527,8 @@ def _cmd_read(args: argparse.Namespace) -> None:
             _render_result_snapshot(payload, target)
         return
     if getattr(args, "message_id", None) is not None:
-        print("[FAIL] --message-id requires a represented live session with receipt support.", file=sys.stderr)
-        sys.exit(2)
+        _read_retained_message(client, args, target)
+        return
     caller_id = core._caller_id_for(args)
     client = core._get_client()
     renderer = core._make_renderer(args)

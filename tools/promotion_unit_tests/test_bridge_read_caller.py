@@ -166,6 +166,20 @@ def test_message_read_uses_resolver_inspection_identity(
     assert client.callers == []
 
 
+def test_message_read_refuses_daemon_without_receipts_before_lookup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    module, client = reader(monkeypatch, represented=False)
+    with pytest.raises(SystemExit) as refused:
+        module._cmd_read(argparse.Namespace(
+            session_id="native-1", bridge=None, caller=None, json=True, message_id=7,
+        ))
+    assert refused.value.code == 2
+    assert "requires a daemon with live-message receipt support" in capsys.readouterr().err
+    assert client.ensure == [False]
+    assert client.callers == []
+
+
 @pytest.mark.parametrize("caller", [None, "explicit-reader"])
 def test_owned_cursor_read_retains_caller_discovery(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

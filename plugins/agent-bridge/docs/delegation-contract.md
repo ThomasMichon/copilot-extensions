@@ -114,7 +114,18 @@ reports `not_found_for_exact_session`. Neither result means the body is empty
 or the message was not admitted. Other provider failures remain errors rather
 than becoming receipt-only success. Existing receipt lookup may retain alias
 semantics; a receipt alone is not evidence that a different session owns the
-original body.
+original body. When the body read misses, the CLI looks up the receipt under
+the original inspection identity first and then under the represented session.
+A 404 from both reports `message_receipt: null`; any other receipt failure
+remains an error.
+
+The message-specific read also works after the live registration is gone.
+The CLI then uses the caller's exact target as both the inspection and receipt
+identity and reports `live_registration: not_found`. A daemon without
+live-message receipt support refuses before any lookup. The command exits 1
+when it finds neither a retained receipt nor an available or withheld body.
+Session-state output (activity, pending inbox and recent output) is not part of
+this retained-evidence read.
 
 Explicit [native-send settlement](native-send-settlement.md) uses the original
 journal and a persistent original-key exclusion through a negotiated front door.

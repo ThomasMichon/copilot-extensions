@@ -588,6 +588,45 @@ def test_retirement_between_admission_and_receipt_read_is_not_a_failed_send(
         assert f"observe: agent-bridge read live-1 --message-id {result['message_id']} --json" in output.out
         assert "receipt observation is unavailable" not in output.out
         assert not output.err
+        _route_cli_to(api, monkeypatch)
+        _cmd_read(argparse.Namespace(
+            session_id="live-1", caller=None, json=True, message_id=result["message_id"],
+        ))
+        retained = json.loads(capsys.readouterr().out)
+        assert retained["live_registration"] == "not_found"
+        assert retained["message_receipt"]["message_id"] == result["message_id"]
+        assert retained["message_body"]["body"] == "update"
+        with pytest.raises(SystemExit) as missing:
+            _cmd_read(argparse.Namespace(
+                session_id="live-1", caller=None, json=True, message_id=result["message_id"] + 1,
+            ))
+        assert missing.value.code == 1
+        absent = json.loads(capsys.readouterr().out)
+        assert absent["message_receipt"] is None
+        assert absent["message_body"]["availability"] == "not_found_for_exact_session"
+
+
+def _route_cli_to(api: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve CLI reads from the in-process routes, as an inspection-capable daemon."""
+    client = BridgeClient("http://127.0.0.1:1", "test")
+    monkeypatch.setattr(client, "daemon_supports", lambda _version, **_kwargs: True)
+
+    def request(
+        method: str, path: str, *, params: dict[str, Any] | None = None, **_kwargs: object,
+    ) -> dict[str, object]:
+        if path == "/health":
+            return {
+                "protocol_version": LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION,
+                "capabilities": {"live_message_inspection": 1},
+            }
+        response = api.request(method, path, params=params)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, str(response.json().get("detail")))
+        payload: dict[str, object] = response.json()
+        return payload
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(cli, "_get_client", lambda **_kwargs: client)
 
 
 @pytest.mark.parametrize("timeout", [-1, 601, float("inf"), float("nan")])
@@ -861,6 +900,9 @@ def test_live_read_uses_bounded_result_not_acp_cursor(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tail: int,
 ) -> None:
     class Client:
+        def __init__(self) -> None:
+            self.receipt_lookups: list[str] = []
+
         def daemon_supports(self, _version: int) -> bool:
             return True
 
@@ -873,7 +915,10 @@ def test_live_read_uses_bounded_result_not_acp_cursor(
             return {"identity": {"snapshot_session_id": "live-1"}, "state": {"liveness": "active"}}
 
         def get_live_message_receipt(self, sid: str, mid: int) -> dict[str, object]:
-            assert (sid, mid) == ("live-1", 7)
+            # An older resolver names no inspection identity; the caller's target is tried first.
+            self.receipt_lookups.append(sid)
+            if sid != "live-1":
+                raise BridgeClientError(404, "live-message receipt is no longer available")
             return {"message_id": mid, "stage": "sdk_accepted"}
 
     client = Client()
@@ -888,6 +933,7 @@ def test_live_read_uses_bounded_result_not_acp_cursor(
     result = json.loads(capsys.readouterr().out)
     assert result["state"]["liveness"] == "active"
     assert result["message_receipt"]["stage"] == "sdk_accepted"
+    assert client.receipt_lookups == ["wt-1", "live-1"]
     assert client.bounds == {"max_items": tail, "max_text_chars": 256}
 
 
@@ -1031,9 +1077,14 @@ def test_inspection_client_requires_capability_from_serving_daemon(
         assert calls == [("GET", "/health")]
 
 
+@pytest.mark.parametrize("receipt_owner", ["retired-alias", "live-1", None])
 @pytest.mark.parametrize("status", [404, 426, 503])
-def test_inspection_cli_fallback_is_explicit_and_does_not_hide_other_errors(status: int) -> None:
+def test_inspection_cli_fallback_is_explicit_and_does_not_hide_other_errors(
+    status: int, receipt_owner: str | None,
+) -> None:
     from agent_bridge.session_streaming_cli import _message_inspection
+
+    lookups: list[str] = []
 
     class Client:
         def get_live_message_inspection(self, sid: str, mid: int, **kwargs: Any) -> dict[str, object]:
@@ -1042,19 +1093,43 @@ def test_inspection_cli_fallback_is_explicit_and_does_not_hide_other_errors(stat
 
         def get_live_message_receipt(self, sid: str, mid: int) -> dict[str, object]:
             assert status != 503, "an inspection failure must not silently fall back"
-            assert (sid, mid) == ("live-1", 7)
-            return {"message_id": mid, "stage": "sdk_accepted"}
+            lookups.append(sid)
+            if sid != receipt_owner:
+                raise BridgeClientError(404, "live-message receipt is no longer available")
+            return {"session_id": sid, "message_id": mid, "stage": "sdk_accepted"}
 
     if status == 503:
         with pytest.raises(BridgeClientError):
             _message_inspection(Client(), "retired-alias", "live-1", 7, None)
+        return
+    result = _message_inspection(Client(), "retired-alias", "live-1", 7, None)
+    # The original identity owns retained receipts across rename; a miss on both is absence.
+    assert lookups == (
+        ["retired-alias"] if receipt_owner == "retired-alias" else ["retired-alias", "live-1"]
+    )
+    if receipt_owner is None:
+        assert result["message_receipt"] is None
     else:
-        result = _message_inspection(Client(), "retired-alias", "live-1", 7, None)
-        assert result["message_receipt"]["stage"] == "sdk_accepted"
-        assert result["message_body"]["session_id"] == "retired-alias"
-        assert result["message_body"]["availability"] == (
-            "unsupported_by_daemon" if status == 426 else "not_found_for_exact_session"
-        )
+        assert result["message_receipt"]["session_id"] == receipt_owner
+    assert result["message_body"]["session_id"] == "retired-alias"
+    assert result["message_body"]["availability"] == (
+        "unsupported_by_daemon" if status == 426 else "not_found_for_exact_session"
+    )
+
+
+def test_inspection_cli_receipt_failure_is_not_absence() -> None:
+    from agent_bridge.session_streaming_cli import _message_inspection
+
+    class Client:
+        def get_live_message_inspection(self, sid: str, mid: int, **kwargs: Any) -> dict[str, object]:
+            raise BridgeClientError(404, "not admitted to this exact session")
+
+        def get_live_message_receipt(self, sid: str, mid: int) -> dict[str, object]:
+            raise BridgeClientError(503, "receipt store unavailable")
+
+    with pytest.raises(BridgeClientError) as error:
+        _message_inspection(Client(), "retired-alias", "live-1", 7, None)
+    assert error.value.status == 503
 
 
 @pytest.mark.parametrize("as_json", [False, True])

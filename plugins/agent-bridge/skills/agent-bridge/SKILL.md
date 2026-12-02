@@ -347,7 +347,10 @@ does not follow aliases to a later message. A miss reports
 `not_found_for_exact_session`, not non-admission. Control bodies are withheld.
 The body defaults to 4,000 characters; `--max-text-chars` also bounds it,
 up to 20,000. Read the truncation metadata before treating the returned prefix
-as complete. See [message inspection](../../docs/delegation-contract.md#original-admitted-message-inspection).
+as complete. After the session's live registration is gone, the same command
+reads only the retained receipt and body for that exact session
+(`live_registration: not_found`) and exits 1 when neither remains.
+See [message inspection](../../docs/delegation-contract.md#original-admitted-message-inspection).
 
 Use `send ID "prompt"` to submit an ordinary prompt through the same
 exact local selector. It never ensures, resumes or replaces a conversation.
