@@ -108,13 +108,13 @@ separate; these controls do not claim installed adoption.
 ## POSIX no-flock interpreter selection
 
 `tests/test_install_lock_bootstrap.py` executes the actual no-flock lock owner
-with ambient Python traps. Its four controls cover prepared-interpreter selection,
-missing or non-executable preparation refusing before lock mutation, and the
-existing PID fallback when the selected interpreter has no `fcntl`. The existing
+with ambient Python traps. Its five controls cover prepared-interpreter selection,
+missing, non-executable or directory preparation refusing before lock mutation,
+and the existing PID fallback when the selected interpreter has no `fcntl`. The existing
 `test_install_completed_slot_admission.py -k lock` controls retain descriptor,
 contention and fallback coverage.
 
-The existing Bridge bootstrap native packet runs all four selection controls
+The existing Bridge bootstrap native packet runs all five selection controls
 without skips on Ubuntu and macOS, within its unchanged eight-minute limit.
 No new required-unit admission, lock protocol or installed-host qualification
 is introduced. Explicit install/update/provision already prepare the managed

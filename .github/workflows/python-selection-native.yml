@@ -3331,7 +3331,7 @@ jobs:
           python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
           roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-no-flock').rglob('*.xml')];
           cases=[c for root in roots for c in root.iter('testcase')];
-          assert len(cases)==4 and len({c.attrib['name'] for c in cases})==4;
+          assert len(cases)==5 and len({c.attrib['name'] for c in cases})==5;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
 
   bridge-bootstrap-admission-linux:

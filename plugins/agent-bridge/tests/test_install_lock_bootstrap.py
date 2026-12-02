@@ -49,7 +49,7 @@ def test_no_flock_uses_prepared_interpreter_not_ambient_python(tmp_path: Path) -
     _assert_no_ambient(tmp_path)
 
 
-@pytest.mark.parametrize("prepared", ["missing", "non-executable"])
+@pytest.mark.parametrize("prepared", ["missing", "non-executable", "directory"])
 def test_no_flock_missing_preparation_never_uses_ambient_or_pid_fallback(
     tmp_path: Path, prepared: str
 ) -> None:
@@ -57,6 +57,8 @@ def test_no_flock_missing_preparation_never_uses_ambient_or_pid_fallback(
     if prepared == "non-executable":
         interpreter.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
         interpreter.chmod(0o644)
+    elif prepared == "directory":
+        interpreter.mkdir()
     selection = (
         "unset BRIDGE_BOOTSTRAP_PYTHON\n"
         "_initialize_bridge_bootstrap() { echo INSPECT >> \"$EVENTS\"; return 17; }\n"
@@ -97,8 +99,10 @@ builtins.__import__ = import_without_fcntl
 exec(sys.argv.pop(1))
 """
     interpreter.write_text(
-        f"#!/bin/sh\nexec {_sh_quote(_posix(sys.executable))} "
-        f'"$1" "$2" "$3" {_sh_quote(block_fcntl)} "$4" "$5"\n',
+        '#!/bin/sh\n[ "$1" = -I ] && [ "$2" = -B ] && [ "$3" = -c ] || exit 99\n'
+        'program="$4"\nshift 4\n'
+        f"exec {_sh_quote(_posix(sys.executable))} -I -B -c "
+        f'{_sh_quote(block_fcntl)} "$program" "$@"\n',
         encoding="utf-8",
     )
     interpreter.chmod(0o755)
