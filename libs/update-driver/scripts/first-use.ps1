@@ -102,7 +102,8 @@ if ($plugin -cin @('agent-bridge', 'agent-dispatch')) {
         }
     }
     $ownHelpers = if ($plugin -ceq 'agent-bridge') { @('repair-scheduled-task.ps1') } else {
-        @('bootstrap-uv.ps1', 'bootstrap-uv.sh', 'installer-instance-python-version.txt',
+        @('installer_provider_roots.py', 'versioned_runtime_identity.py',
+          'bootstrap-uv.ps1', 'bootstrap-uv.sh', 'installer-instance-python-version.txt',
           'installer_driver.py', 'installer-instance-reconcile.ps1', 'installer-instance-reconcile.sh',
           'installer_instance_reconcile.py', 'installer_engine_health.py', 'installer_retained_content.py',
           'installer_source_build.py', 'installer_source_wheel_cache.py',

@@ -6,7 +6,7 @@ native Windows and Ubuntu. Its twelve packets per platform retain twenty-four
 jobs. Python/native refusal packets include actual-installer missing-prerequisite
 controls; recipe controls include the copied foundation's actual lifecycle
 archive. A real pytest collection/keyword-selection guard checks that each of
-these thirteen cases is selected exactly once per platform, preserving every
+these seventeen cases is selected exactly once per platform, preserving every
 previous packet selection. Source fixtures bind `COPILOT_HOME` to the same private
 profile containing their installed payload and marketplace declaration, retaining
 normal provenance validation even when the runner supplies another Copilot home.
