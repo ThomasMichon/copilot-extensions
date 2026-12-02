@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,25 @@ if TYPE_CHECKING:
 CONTRACT = "agent-vault.password-lifetime"
 VERSION = 1
 log = logging.getLogger(__name__)
+
+
+def configured_password_ttl(default: int) -> int:
+    """Read installation-local startup policy without repository composition."""
+    from .config import load_global_config
+
+    data = load_global_config(strict=True)
+    value = default
+    if "password_ttl_seconds" in data:
+        value = data["password_ttl_seconds"]
+        if type(value) is not int or value < 0:
+            raise ValueError("password_ttl_seconds must be a nonnegative integer")
+    override = os.environ.get("VAULT_PASSWORD_TTL")
+    if override is not None:
+        try:
+            return int(override)
+        except ValueError:
+            raise ValueError("VAULT_PASSWORD_TTL must be an integer") from None
+    return value
 
 
 def expire_passwords(service: VaultService) -> None:
