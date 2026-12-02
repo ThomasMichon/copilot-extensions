@@ -528,6 +528,9 @@ def _require_selected(layout: tuple[Any, ...]) -> None:
 
 def _same_directory(first: Path, second: Path) -> bool:
     """Plain and ``\\\\?\\`` extended spellings name the same installation root."""
+    # A relative spelling would match through the process CWD; never accept it.
+    if not (first.is_absolute() and second.is_absolute()):
+        return False
     try:
         return first.resolve() == second.resolve() or os.path.samefile(first, second)
     except OSError:

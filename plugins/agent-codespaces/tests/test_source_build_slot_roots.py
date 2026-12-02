@@ -12,10 +12,7 @@ PACKAGE = "1.2.3-dev4"
 SOURCE = f"{PACKAGE}+source.{'0' * 39}1.{'0' * 15}2"
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
-def test_owner_capture_accepts_extended_length_root_spelling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _installed_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     from agent_codespaces import source_build
 
     root = tmp_path / "runtime"
@@ -30,8 +27,29 @@ def test_owner_capture_accepts_extended_length_root_spelling(
     monkeypatch.setattr(sys, "prefix", str(slot))
     monkeypatch.setattr(source_build, "__file__", str(slot / "lib" / "source_build.py"))
     monkeypatch.setattr(source_build, "_owner_slot_identity", slot_identity)
+    return root
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length spelling")
+def test_owner_capture_accepts_extended_length_root_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_codespaces import source_build
+
+    root = _installed_slot(tmp_path, monkeypatch)
     plain = source_build.capture_owner_runtime(root)
     extended = source_build.capture_owner_runtime(Path("\\\\?\\" + str(root.resolve())))
     assert plain is not None and extended is not None
     assert extended.identity == plain.identity
     assert extended.root == plain.root
+
+
+def test_owner_capture_refuses_relative_root_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_codespaces import source_build
+
+    root = _installed_slot(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    assert source_build.capture_owner_runtime(root) is not None
+    assert source_build.capture_owner_runtime(Path("runtime")) is None

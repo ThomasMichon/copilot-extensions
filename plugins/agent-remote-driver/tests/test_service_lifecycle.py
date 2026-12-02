@@ -418,7 +418,7 @@ def test_unresolved_existing_start_never_spawns_a_replacement(
     ("\\\\?\\C:\\" + "d" * 300, "C:\\"),
 ])
 def test_windows_launch_directory_never_uses_extended_length_form(
-    monkeypatch: pytest.MonkeyPatch, root: str, expected: str,
+    root: str, expected: str,
 ) -> None:
     if os.name != "nt":
         pytest.skip("Windows path forms")

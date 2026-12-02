@@ -16,3 +16,13 @@ def test_installation_root_accepts_extended_length_spelling(tmp_path: Path) -> N
     root.mkdir()
     assert _cutover._same_directory(root, Path("\\\\?\\" + str(root.resolve())))
     assert not _cutover._same_directory(root, tmp_path / "other")
+
+
+def test_installation_root_refuses_relative_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "install"
+    root.mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert not _cutover._same_directory(Path("install"), root)
+    assert not _cutover._same_directory(root, Path("install"))

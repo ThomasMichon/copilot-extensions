@@ -87,6 +87,9 @@ def _owner_slot_identity(runtime: ModuleType, root: Path, version: str) -> str |
 
 
 def _same_root(first: Path, second: Path) -> bool:
+    # A relative spelling would match through the process CWD; never accept it.
+    if not (first.is_absolute() and second.is_absolute()):
+        return False
     try:
         return first.resolve() == second.resolve() or os.path.samefile(first, second)
     except OSError:
