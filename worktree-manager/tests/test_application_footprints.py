@@ -117,10 +117,12 @@ def test_root_environment_conflict_refuses_before_copy(tmp_path: Path) -> None:
 def _pad_declaration(source: Path, name: str, size: int) -> Path:
     declaration = source / "apps" / name / "application.json"
     record = json.loads(declaration.read_text(encoding="utf-8"))
-    wheels: list[str] = []
-    record["construction"]["wheels"] = wheels
-    while len(json.dumps(record)) < size:
-        wheels.append("w" * 100)
+    record["construction"]["wheels"] = []
+    base = len(json.dumps(record))
+    entry = "w" * 100
+    # json.dumps writes each list entry as the quoted string plus a ", " separator.
+    count = -(-max(size - base, 0) // (len(entry) + 4)) + 1
+    record["construction"]["wheels"] = [entry] * count
     declaration.write_text(json.dumps(record), encoding="utf-8")
     assert declaration.stat().st_size >= size
     return declaration
