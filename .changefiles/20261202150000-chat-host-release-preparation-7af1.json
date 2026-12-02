@@ -1,0 +1,17 @@
+{
+  "comment": "Add an opt-in --chat-host to Manager release preparation that selects the chat service's service extra; the default stays non-hosting",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/chat",
+      "type": "patch"
+    }
+  ]
+}
