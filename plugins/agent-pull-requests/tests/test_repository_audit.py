@@ -223,3 +223,29 @@ def test_audit_author_refuses_expired_or_future_observations(tmp_path: Path) -> 
     now[0] = 2800
     assert request(selected, "audit", number=7, max_age_seconds=3600)["pull"]["author"]["action"] == (
         "merge_consent")
+
+
+def _cached(**facts: Any) -> dict[str, Any]:
+    base = {"author": "author", "merged": False, "pr_state": "open", "mergeable": True, "draft": False,
+            "reviews_complete": True, "head_sha": HEAD, "reviews": [], **GREEN}
+    return {"facts": {**base, **facts}, "activity": {}, "observed_at": 100, "error": ""}
+
+
+@pytest.mark.parametrize(("pull", "reason"), [
+    (_cached(reviews=[{"id": 9, "commit_id": HEAD}]), "review-evidence-unavailable"),
+    (_cached(reviews=[verdict(user=None)]), "review-evidence-unavailable"),
+    (_cached(reviews=["malformed"]), "review-evidence-unavailable"),
+    (_cached(reviews=[verdict()]), "review-order-unknown"),
+])
+def test_author_degrades_malformed_cache_rows_to_unknown(pull: dict[str, Any], reason: str) -> None:
+    from agent_pull_requests.repository_author import next_action
+
+    result = next_action(pull, now=100, max_age_seconds=1800)
+    assert (result["action"], result["reason"]) == ("unknown", reason)
+
+
+def test_author_tolerates_absent_check_failures() -> None:
+    from agent_pull_requests.repository_author import next_action
+
+    pull = _cached(reviews=[APPROVED_HEAD])
+    assert next_action(pull, now=100, max_age_seconds=1800)["action"] == "merge_consent"

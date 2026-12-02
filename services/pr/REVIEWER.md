@@ -90,8 +90,10 @@ head with checks complete). Each reviewer's latest standing verdict counts;
 comments, pending and dismissed reviews and the author's own reviews do not.
 Missing review coverage, author or ordering evidence, or a failed latest
 refresh, or an observation outside the `max_age_seconds` freshness window
-(default 1800), reports `unknown` with a reason, never a guessed action. The capability lists the supported
-`perspectives`; per-actor dispatcher groupings are a later slice.
+(default 1800), reports `unknown` with a reason, never a guessed action.
+
+The capability lists the supported `perspectives`; per-actor dispatcher
+groupings are a later slice.
 
 ## Evidence and action ownership
 

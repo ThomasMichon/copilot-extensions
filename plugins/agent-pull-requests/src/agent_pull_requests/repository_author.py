@@ -18,8 +18,10 @@ def _latest(
     """Latest qualified standing verdict per reviewer, or ``None`` for unqualified evidence."""
     latest: dict[str, Standing] = {}
     for row in reviews:
-        user = row["user"]
-        if row["state"] in _IGNORED | _COMMENTS or row["dismissed"] is True or (
+        if not isinstance(row, dict):
+            return None
+        user, state = row.get("user"), row.get("state")
+        if state in _IGNORED | _COMMENTS or row.get("dismissed") is True or (
             isinstance(user, str) and user.casefold() == author.casefold()
         ):
             continue
@@ -76,7 +78,10 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
     earlier = [item for item in standing if item[1]["commit_id"] != head]
     # A different commit alone does not prove the review predates the cached
     # head; require the cache to have observed it before this candidate.
-    if any(item[0].signature not in activity["candidate_reviews"] for item in earlier):
+    candidates = activity.get("candidate_reviews")
+    if earlier and not isinstance(candidates, list | tuple | set | frozenset):
+        return _result("unknown", "review-order-unknown", actor=author)
+    if any(item[0].signature not in candidates for item in earlier):
         return _result("unknown", "review-order-unknown", actor=author)
     changes = [item for item in standing if item[1]["state"] in _CHANGES]
     current = [item for item in changes if item[1]["commit_id"] == head]
@@ -85,7 +90,7 @@ def next_action(pull: dict[str, Any], *, now: int, max_age_seconds: int) -> dict
     if changes:
         return _result("re_request_review", "changes-requested-on-earlier-head", actor=author,
                        evidence=changes)
-    if facts["checks_state"] == "failure" or facts["check_failures"]:
+    if facts.get("checks_state") == "failure" or facts.get("check_failures"):
         return _result("fix_checks", "checks-failed", actor=author)
     approved = [item for item in standing if item[1]["state"] == "APPROVED" and item[1]["commit_id"] == head]
     if not approved:
