@@ -135,9 +135,10 @@ async def test_discovery_reconciles_before_crossing_the_freshness_deadline(
     monkeypatch.delenv("AGENT_BRIDGE_NAMESPACE_LIST_RESOLVER_TIMEOUT", raising=False)
     h = _Harness(idle_refresh_interval=300.0)
     await h.tick()
-    # Two bounded scans (8s resolver timeout + 2s margin) are reserved.
-    assert h.cache._discovery_reconcile_age == 160.0
-    h.age_discovery(159.0)
+    # A sweep's bounded scan (8s resolver timeout + 2s margin) and a
+    # discovery pass's own bound (the 60s watchdog) are reserved.
+    assert h.cache._discovery_reconcile_age == 110.0
+    h.age_discovery(109.0)
     await h.tick()
     assert h.discovery_calls == 1
     h.age_discovery(2.0)
@@ -257,6 +258,7 @@ class _Simulation:
         sweep_seconds: Iterable[float],
         discovery_seconds: float,
         idle_refresh_interval: float | None = None,
+        watchdog_timeout: float | None = None,
     ) -> None:
         self.clock = clock
         resolver = AgentResolver({}, {})
@@ -280,6 +282,7 @@ class _Simulation:
         self.cache = AgentRosterCache(
             resolver, refresh_interval=refresh_interval,
             idle_refresh_interval=idle_refresh_interval,
+            watchdog_timeout=watchdog_timeout,
         )
 
     async def run(self, seconds: float, *, demand: bool = True) -> None:
@@ -302,7 +305,7 @@ async def test_variable_sweeps_never_push_discovery_past_the_deadline(
     # age 14s and next check it at 31.5s, past the 30s deadline.
     sim = _Simulation(
         clock, refresh_interval=10.0, sweep_seconds=[4.0, 7.5, 10.0, 0.5],
-        discovery_seconds=2.0,
+        discovery_seconds=2.0, watchdog_timeout=10.0,
     )
     deadline = sim.cache._freshness_deadline
     assert (deadline, sim.cache._discovery_reconcile_age) == (30.0, 10.0)
@@ -328,12 +331,28 @@ async def test_default_cadence_reserves_time_for_sweep_and_discovery(
     )
     await sim.run(3600.0, demand=demand)
     assert max(sim.ages) <= sim.cache._freshness_deadline
-    # About one pass per reconcile age (160s), not one per tick.
-    assert 3600.0 / 180.0 <= sim.discovery_calls <= 3600.0 / 160.0 + 1
+    # About one pass per reconcile age (110s), not one per tick.
+    assert 3600.0 / 180.0 <= sim.discovery_calls <= 3600.0 / 110.0 + 1
     # Sweeps keep their end-to-start cadence (plus at most one sweep and
     # one discovery pass of work per period).
     cadence = 60.0 if demand else 300.0
     assert 3600.0 / (cadence + 13.0) <= sim.namespace.list_calls <= 3600.0 / (cadence - 1.0) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("discovery_seconds", [25.0, 59.0])
+async def test_slow_successful_discovery_finishes_before_the_deadline(
+    clock: _VirtualClock, discovery_seconds: float,
+) -> None:
+    # Discovery is bounded by the 60s watchdog, not the resolver timeout:
+    # a 25s pass starting at age 160s used to publish at age 185s.
+    sim = _Simulation(
+        clock, refresh_interval=60.0, idle_refresh_interval=300.0,
+        sweep_seconds=[10.0, 0.5, 7.0], discovery_seconds=discovery_seconds,
+    )
+    await sim.run(3600.0)
+    assert len(sim.ages) > 10
+    assert max(sim.ages) <= sim.cache._freshness_deadline
 
 
 @pytest.mark.asyncio

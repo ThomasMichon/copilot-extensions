@@ -18,11 +18,12 @@ on every tick. The loop sleeps one active interval at most, and wakes
 earlier when a sweep or that reconcile comes due, so sweep work already
 elapsed shortens the wait rather than adding to it. A reconcile that comes
 due during a sweep therefore runs as soon as the sweep ends, and the reserve
-covers that sweep plus the discovery pass itself: two bounded scans, each
-the per-resolver ``list()`` timeout plus a 2-second margin (the cycle
-watchdog bound when that timeout is disabled). With the defaults discovery
-runs about every 160 seconds; a deadline shorter than the reserve
-reconciles discovery on every tick.
+covers that sweep plus the discovery pass itself: the sweep's bounded scan
+(the per-resolver ``list()`` timeout plus a 2-second margin, or the cycle
+watchdog bound when that timeout is disabled) plus discovery's own bound,
+the cycle watchdog timeout after which a pass is abandoned as hung. With
+the defaults discovery runs about every 110 seconds; a deadline shorter
+than the reserve reconciles discovery on every tick.
 """
 
 from __future__ import annotations
@@ -71,13 +72,14 @@ class _CadenceMixin:
 
     def _discovery_reserve(self) -> float:
         """Worst-case seconds from discovery coming due to its pass
-        completing: a sweep already in progress, then the discovery pass,
-        each allowed one bounded scan."""
+        completing: a sweep already in progress (one bounded namespace
+        scan), then a successful discovery pass, which may run until the
+        watchdog timeout abandons it as hung."""
         from . import agent_registry as compat
 
         timeout = compat._namespace_list_resolver_timeout()
-        scan = timeout + _SCAN_MARGIN if timeout > 0 else self._watchdog_timeout
-        return 2 * min(scan, self._watchdog_timeout)
+        sweep = timeout + _SCAN_MARGIN if timeout > 0 else self._watchdog_timeout
+        return min(sweep, self._watchdog_timeout) + self._watchdog_timeout
 
     def note_demand(self) -> None:
         """Record that a reader asked for the roster (thread-safe: a single
