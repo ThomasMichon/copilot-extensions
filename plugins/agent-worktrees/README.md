@@ -1454,8 +1454,10 @@ for selection, conservative failure behavior and lifetime limitations.
 On Windows, resident mode sends each matched event that needs no caller-only
 context to the running status monitor, with the same request and guard
 evaluation as the Windows command hook, instead of starting the Python policy.
-Any unavailable, refused or partial (boundary) evaluation falls back to the
-Python policy for that event, so no guard decision is relaxed. POSIX keeps the
+Any unavailable, refused, partial (boundary) or truncated evaluation falls back
+to the Python policy for that event, so no guard decision is relaxed. The
+monitor evaluates only when the guard sources it loaded match the caller's, so a
+monitor still running after a plugin update falls back too. POSIX keeps the
 Python policy.
 
 ACP and other hosts without a qualified extension registration/lifecycle keep

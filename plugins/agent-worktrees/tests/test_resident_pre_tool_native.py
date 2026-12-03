@@ -84,17 +84,19 @@ def _sdk(cwd: Path, tool: str, **args: Any) -> dict[str, Any]:
 @pytest.mark.parametrize("case", [
     "decision", "unmatched", "deny-boundary", "boundary", "refused", "stale-generation",
     "wrong-token", "no-lock", "pr-close", "escaped", "context", "apply-patch", "batch",
-    "elevation-unknown", "posix", "drift",
+    "elevation-unknown", "posix", "drift", "truncated", "revision-unsupported",
 ])
 def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
-    from agent_worktrees.hook_ipc import HookUnavailable
-    from agent_worktrees.native_tool_policy import POLICY_SWITCHES, unavailable
+    from agent_worktrees.hook_ipc import NATIVE_TOOL_POLICY_CAPABILITY, HookUnavailable
+    from agent_worktrees.native_tool_policy import (
+        POLICY_SOURCES, POLICY_SWITCHES, _bounded_result, policy_revision, unavailable,
+    )
 
     home = tmp_path / "home"
     home.mkdir()
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("hook-read-policy.json", *(path.name for path in (PLUGIN / "scripts").glob("*_guard.py"))):
+    for name in ("hook-read-policy.json", *POLICY_SOURCES):
         shutil.copyfile(PLUGIN / "scripts" / name, scripts / name)
     if case == "drift":
         with (scripts / "cross_repo_guard.py").open("a", encoding="utf-8") as handle:
@@ -107,6 +109,13 @@ def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
             raise HookUnavailable("superseded")
         if case == "boundary":
             return unavailable("fixture guard evaluation failed")
+        if case == "truncated":
+            # A long earlier warning leaves no room for the later boundary.
+            result = _bounded_result({"additionalContext": "\n\n".join(
+                ("earlier guard warning " * 4000, unavailable("fixture guard evaluation failed")["additionalContext"]),
+            )})
+            assert "Boundary:" not in result["additionalContext"]
+            return result
         if case == "deny-boundary":
             return {"permissionDecision": "deny", "permissionDecisionReason": "resident policy",
                     **unavailable("fixture guard evaluation failed")}
@@ -127,8 +136,10 @@ def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
         "apply-patch": [_sdk(tmp_path, "apply_patch", input="*** Begin Patch\n*** End Patch\n")],
         "batch": [{**_sdk(tmp_path, "bash"), "toolCalls": [{"name": "bash", "args": {"command": "git status"}}]}],
     }.get(case, [_sdk(tmp_path, "bash", command="git status"), _sdk(tmp_path, "edit", path="notes.txt")])
-    lock = {"hook_generation": "stale"} if case == "stale-generation" else (
+    lock: dict[str, Any] = {"hook_generation": "stale"} if case == "stale-generation" else (
         {"hook_token": "wrong"} if case == "wrong-token" else {})
+    if case == "revision-unsupported":
+        lock = {"hook_capabilities": [NATIVE_TOOL_POLICY_CAPABILITY]}
     config: dict[str, Any] = {
         "scriptsRoot": str(scripts), "discoveryHome": str(home), "inputs": inputs,
         "platform": "linux" if case == "posix" else "win32",
@@ -157,6 +168,8 @@ def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
         assert payload["toolArgs"] == {"command": "git status"}
         metadata = payload["_agentWorktrees"]
         assert metadata["nativePolicy"] == 1 and metadata["callerElevated"] is False
+        # The caller's own sources, hashed as the resident hashes the sources it loaded.
+        assert metadata["policyRevision"] == policy_revision(scripts)
         # The same switches the Windows command hook forwards for either event.
         forwarded = (*POLICY_SWITCHES, "AGENT_WORKTREES_NUDGE", "AGENT_WORKTREES_AGENDA_NUDGE",
                      "AGENT_WORKTREES_NUDGE_CALLS", "AGENT_WORKTREES_NUDGE_MINUTES")
@@ -167,14 +180,18 @@ def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
     # Every other shape is evaluated by the complete local Python policy instead.
     assert [result["permissionDecisionReason"] for result in output["results"]] == ["local policy"] * len(inputs)
     assert output["calls"] == len(inputs)
-    contacted = case in {"boundary", "refused"}
+    contacted = case in {"boundary", "refused", "truncated"}
     assert len(seen) == (len(inputs) if contacted else 0)
 
 
-def test_resident_pretool_native_policy_matches_local_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("case", ["match", "other-sources", "replaced"])
+def test_resident_pretool_native_policy_matches_local_guards(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import importlib.util
 
-    from agent_worktrees.native_tool_policy import decide_pre
+    from agent_worktrees.__main__ import _ResidentHookPolicy
+    from agent_worktrees.native_tool_policy import dispatch_pre
     from test_hook_pre_relevance import _pretool_recovery_fixture
 
     home, cwd, scripts, env = _pretool_recovery_fixture(tmp_path, "none")
@@ -182,6 +199,19 @@ def test_resident_pretool_native_policy_matches_local_guards(tmp_path: Path, mon
     assert spec and spec.loader
     client = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(client)
+    policy = _ResidentHookPolicy(client)
+    caller = scripts
+    if case == "other-sources":
+        # A payload update the resident has not loaded: the caller's guard differs.
+        caller = tmp_path / "updated-scripts"
+        shutil.copytree(scripts, caller)
+        with (caller / "anchor_write_guard.py").open("a", encoding="utf-8") as handle:
+            handle.write("\n# updated\n")
+    elif case == "replaced":
+        # Identical text, but replaced after the resident recorded what it loaded.
+        guard = scripts / "anchor_write_guard.py"
+        guard.write_bytes(guard.read_bytes())
+        os.utime(guard, ns=(guard.stat().st_atime_ns, guard.stat().st_mtime_ns + 10**9))
     # The selected resident evaluates the same guard sources in the caller's home and settings.
     for name in set(os.environ) - set(env):
         monkeypatch.delenv(name)
@@ -191,8 +221,7 @@ def test_resident_pretool_native_policy_matches_local_guards(tmp_path: Path, mon
 
     def decide(kind: str, payload: dict[str, Any], deadline: float) -> dict[str, Any]:
         seen.append(payload)
-        return decide_pre(payload, load_sibling=client._load_sibling,
-                          merge=client._merge_pre_decisions, deadline=deadline)
+        return dispatch_pre(policy, payload, deadline)
 
     protected = str(cwd / "efforts" / "active" / "fixture.md")
     inputs = [
@@ -201,7 +230,12 @@ def test_resident_pretool_native_policy_matches_local_guards(tmp_path: Path, mon
         _sdk(cwd, "edit", path=str(cwd / "src" / "module.py"), old_str="a", new_str="b"),
     ]
     with _selected_resident(home, decide):
-        native = _native_hook(env, scriptsRoot=str(scripts), discoveryHome=str(home), inputs=inputs)
+        native = _native_hook(env, scriptsRoot=str(caller), discoveryHome=str(home), inputs=inputs)
+    if case != "match":
+        # The resident refuses the revision, so the caller runs its own complete policy.
+        assert native["calls"] == len(seen) == len(inputs)
+        assert [result["permissionDecisionReason"] for result in native["results"]] == ["local policy"] * len(inputs)
+        return
     # The SDK hook admits the session itself; compare with the complete local policy it would run.
     local = []
     for event in inputs:

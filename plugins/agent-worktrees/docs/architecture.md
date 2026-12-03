@@ -4038,10 +4038,28 @@ probe run with the configured interpreter. It is cached for the process because 
 running token cannot change, and an unknown answer is never guessed. A refusal,
 invalid reply, timeout, missing rendezvous or unknown elevation is unavailable.
 So is a non-deny reply carrying a boundary advisory, such as a guard the resident
-could not evaluate. Unavailable evaluation falls through to the strict Python
-policy below for the same event. Each outcome is therefore either the resident's
-complete evaluation, as the default command hook accepts it, or the full local
-evaluation. A deny is accepted as is.
+could not evaluate. A non-deny reply whose text was truncated to fit the 60 KiB
+response is treated the same way, because truncation may have removed a later
+boundary. Unavailable evaluation falls through to the strict Python policy below
+for the same event. A deny is accepted as is.
+
+The resident must also be evaluating the caller's own guards. A monitor that
+predates a payload update would otherwise judge events with guard code the
+caller no longer ships. The callback therefore requires the
+`native-tool-policy-revision-v1` capability and sends `policyRevision`. This is
+a SHA-256 over every source a decision can execute (the guards, their imports,
+`hook_client.py`, `hook_pre_policy.py` and `hook_runtime.py`, listed in
+`native_tool_policy.POLICY_SOURCES`), with line endings normalized. The callback
+caches it by file stamps. When the resident constructs its hook policy, before
+the guards are first imported, it records the same revision and the stamps of
+those files. It refuses a request whose revision differs, or whose recorded
+files have been replaced since, and the callback then runs the Python policy.
+`hook_client.py` and `hook_runtime.py` are already loaded when that record is
+taken, so a replacement in that short interval is not detected. The Windows
+command hook does not send `policyRevision` and is unchanged. Each accepted
+outcome is therefore either the resident's complete evaluation of the caller's
+guard sources, as the default command hook accepts it, or the full local
+evaluation.
 
 Events that need the caller's own context skip the resident and use the Python
 policy. These are installation contexts (`COPILOT_EXTENSIONS_CONTEXT`),
