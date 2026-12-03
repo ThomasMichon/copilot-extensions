@@ -1145,7 +1145,7 @@ directly, as a check run on the PR's current head:
 
 The Maintainer roster is the root `*` entry of `.github/CODEOWNERS` on
 `dev`, never the PR head. PR activity and review events fire the token-less
-"Maintainer approval signal" workflow; **Maintainer approval** then runs via
+"Pull request signal" workflow; **Maintainer approval** then runs via
 `workflow_run` from the default branch and loads the evaluator from
 `github.workflow_sha`, so it never executes PR content. It deliberately avoids
 `pull_request_target`, which public repositories restrict unless an Actions
@@ -1339,11 +1339,11 @@ the moving PR's new head. The departure-refresh job retains its own checks-write
 grant; native required-check jobs remain read-only. Existing review and Main
 push/manual refresh jobs retain their permissions and behavior.
 
-`source-attribution-departures.yml` retains closed and edited events, including
-retargeting away from Dev. Its trusted, checks-writing job has a distinct
-non-required name and publishes the actual source context only for current
-Dev peers. It is not branch-filtered, so retarget-away remains observable; the
-route never creates a skipped
+Closed and edited events, including retargeting away from Dev, reach the
+guard through the same signal. Its trusted, checks-writing departure-refresh
+job has a distinct non-required name and publishes the actual source context
+only for current Dev peers. The signal is not branch-filtered, so retarget-away
+remains observable; the route never creates a skipped
 `source-attribution` or `workflow-lockdown-guard` result that could bless a peer.
 This clears collision failures without requiring an unrelated edit to the
 remaining PR. It uses the same validator, freshness checks and request budget.
@@ -1458,13 +1458,14 @@ contributions do not restart an executing source-admission run.
 | `ci.yml` | `pull_request` (all bases except `main`), `push` (`main`/`dev`), `workflow_dispatch` | Operational source guards, impact-conditional admitted units with single-pass coverage, and the fixed-name required PR aggregate. Pushes do not duplicate promotion's unit execution; manual CI remains unit-only. |
 | `unit-effect-guard-native.yml` | Path-gated `pull_request` → `dev`, `workflow_dispatch` | Fixed Linux/Windows routes qualify real audit-guard thread interleaving under a 120-second caller-owned boundary, with exact-source and cleanup checks. Ordinary units still refuse thread starts. |
 | `copilot-code-review.yml` | `workflow_dispatch`; official Copilot Code Review setup after default-branch publication | The `copilot-setup-steps` job preserves hosted review capacity with literal `ubuntu-latest`, with no checkout or dependency setup; Copilot supplies its own checkout afterward. It does not change the coding-agent fallback. The independently guarded `copilot-extensions-review` ARC role remains available only for an explicit reviewed route change, not additive overflow. A default-branch selector change requires an activation decision and an observed managed-review canary. |
-| `workflow-lockdown-guard.yml` | `pull_request_target` → `dev` (including body/label edits), `push` → `main`, `workflow_dispatch` | Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, Maintainer-only review fallback, and synchronize-only departed-head refresh. Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
-| `maintainer-approval-signal.yml` | `pull_request` → `dev`, `pull_request_review` | Token-less signal with no permissions; wakes `maintainer-approval.yml`. |
+| `workflow-lockdown-guard.yml` | `workflow_run` of "Pull request signal" (Dev PR activity, including body/label edits, closes and retargets), `push` → `main`, `workflow_dispatch` | Runs from the default branch; a `resolve` job maps the signal to the current Dev PR. Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, Maintainer-only review fallback, and departed-head refresh. Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
+| `pr-signal.yml` | `pull_request` (including `closed`), `pull_request_review` | Token-less "Pull request signal" with no permissions; wakes `maintainer-approval.yml` and `workflow-lockdown-guard.yml` via `workflow_run`. Editing it can only withhold signals, leaving required checks missing. |
 | `maintainer-approval.yml` | `workflow_run` (signal), `workflow_dispatch` | Publishes the author-aware `maintainer-approval` check run on the PR head from the default-branch evaluator. No PR code executes. |
-| `source-attribution-departures.yml` | `pull_request_target` (`closed`, `edited`) | Trusted metadata-only refresh for closed dev PRs and retargets away from dev, without a new-base filter. Synchronize refresh shares the existing trusted Dev entrypoint. Publishes no required-context skipped jobs and never executes PR content. |
 | `base-branch-reminder.yml` | `pull_request_target` → `main` | Hosts the trusted `main source gate`, the existing one-time retarget reminder, and identifier reporting for owner-authored PRs that pass admission. Gate permissions are contents-read only; any checkout is pinned trusted main, and PR commits are fetched only as Git data. No PR code executes. This replaces main-PR CI admission and post-CI scanning. |
 | `trusted-ci.yml` | `workflow_dispatch` | Routing metadata only: the old self-hosted PR integration route is retired; hardened periodic Linux integration belongs to `windows-coverage-rotation.yml`. |
 | `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](../TESTING.md#owner-only-hosted-windows-escape-hatch). |
+
+`base-branch-reminder.yml` and `promote-trigger.yml` still use `pull_request_target`. Public repositories block that event by default, so a repository Actions event policy (Settings → Actions → Policies) allows it only for those workflow paths and the other events they use. Adding a new `pull_request_target` workflow requires extending that policy.
 
 The dedicated review setup is independently guarded: only its exact filename,
 official job identity, minimal permissions and setup step may select literal

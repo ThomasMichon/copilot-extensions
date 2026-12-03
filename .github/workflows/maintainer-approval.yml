@@ -10,7 +10,7 @@
 #                              approval) on the current head is enough;
 #   * a Maintainer's latest CHANGES_REQUESTED review blocks either case.
 #
-# Trust model: the token-less "Maintainer approval signal" workflow fires on
+# Trust model: the token-less "Pull request signal" workflow fires on
 # PR activity and reviews; this workflow then runs via `workflow_run`, which
 # always uses the definition from the default branch (`main`) and loads the
 # evaluator from `github.workflow_sha`, never the PR head. The signal payload
@@ -29,7 +29,7 @@ name: Maintainer approval
 
 on:
   workflow_run:
-    workflows: ["Maintainer approval signal"]
+    workflows: ["Pull request signal"]
     types: [completed]
   workflow_dispatch:
     inputs:

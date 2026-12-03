@@ -8,6 +8,8 @@ on:
       - .github/workflows/maintainer-approval-units.yml
       - .github/actions/maintainer-approval.cjs
       - .github/actions/maintainer-approval.test.cjs
+      - .github/actions/pr-signal.cjs
+      - .github/actions/pr-signal.test.cjs
 
 permissions:
   contents: read
@@ -24,8 +26,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Exercise the maintainer-approval decision and publication logic
+      - name: Exercise the maintainer-approval and PR-signal logic
         run: >-
           node --test --experimental-test-coverage
           --test-coverage-include=.github/actions/maintainer-approval.cjs
+          --test-coverage-include=.github/actions/pr-signal.cjs
           .github/actions/maintainer-approval.test.cjs
+          .github/actions/pr-signal.test.cjs

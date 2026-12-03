@@ -1,0 +1,75 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const signal = require("./pr-signal.cjs");
+
+const HEAD = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const repo = { owner: "o", repo: "r" };
+
+function fakeGithub(prs) {
+  const calls = { created: [], updated: [] };
+  const github = {
+    paginate: async (fn, args) => (await fn(args)).data,
+    rest: {
+      pulls: {
+        list: async ({ state, base }) => ({ data: prs.filter((p) => p.state === state && p.base.ref === base) }),
+        get: async ({ pull_number }) => ({ data: prs.find((p) => p.number === pull_number) }),
+      },
+      checks: {
+        create: async (args) => { calls.created.push(args); return { data: { id: 7 } }; },
+        update: async (args) => { calls.updated.push(args); return { data: {} }; },
+      },
+    },
+  };
+  return { github, calls };
+}
+
+function pr(number, sha, { state = "open", base = "dev", login = "someone" } = {}) {
+  return { number, state, draft: false, user: { login }, head: { sha }, base: { ref: base, sha: OTHER } };
+}
+
+function runContext(run) {
+  return { eventName: "workflow_run", repo, payload: { workflow_run: { name: signal.SIGNAL, ...run } },
+    serverUrl: "https://github.com", runId: 1 };
+}
+
+const core = { info() {} };
+
+test("workflow_run selects open dev PRs on the signalled head, including fork PRs without numbers", async () => {
+  const { github } = fakeGithub([pr(1, HEAD), pr(2, OTHER), pr(3, HEAD, { base: "main" }), pr(4, HEAD, { state: "closed" })]);
+  const { pulls } = await signal.resolvePulls({ github, context: runContext({ head_sha: HEAD, pull_requests: [] }), base: "dev" });
+  assert.deepEqual(pulls.map((p) => p.number), [1]);
+});
+
+test("signal PR numbers are re-read and dropped once closed or retargeted", async () => {
+  const { github } = fakeGithub([pr(5, OTHER), pr(6, HEAD, { base: "main" })]);
+  const context = runContext({ head_sha: HEAD, pull_requests: [{ number: 5 }, { number: 6 }] });
+  const { pulls } = await signal.resolvePulls({ github, context, base: "dev" });
+  assert.deepEqual(pulls.map((p) => [p.number, p.head_sha]), [[5, OTHER]]);
+});
+
+test("rejects other triggering workflows, malformed heads and dispatch numbers", () => {
+  assert.throws(() => signal.selection({ eventName: "workflow_run", payload: { workflow_run: { name: "CI", head_sha: HEAD } } }));
+  assert.throws(() => signal.selection(runContext({ head_sha: "main" })));
+  assert.throws(() => signal.selection({ eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "1;x" } } }));
+  assert.throws(() => signal.selection({ eventName: "pull_request_target", payload: {} }));
+  assert.deepEqual(signal.selection({ eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "12" } } }),
+    { headSha: null, numbers: [12] });
+});
+
+test("finishCheck passes only when the PR is still open on the evaluated head", async () => {
+  const { github, calls } = fakeGithub([pr(1, HEAD), pr(2, OTHER)]);
+  const base = { github, context: runContext({ head_sha: HEAD }), core, id: 7, name: "guard", base: "dev" };
+  assert.equal(await signal.finishCheck({ ...base, number: 1, headSha: HEAD, outcome: "success" }), true);
+  assert.equal(await signal.finishCheck({ ...base, number: 1, headSha: HEAD, outcome: "failure" }), false);
+  assert.equal(await signal.finishCheck({ ...base, number: 2, headSha: HEAD, outcome: "success" }), false);
+  assert.deepEqual(calls.updated.map((c) => c.conclusion), ["success", "failure", "failure"]);
+  assert.match(calls.updated[2].output.summary, /superseded/);
+});
+
+test("startCheck creates an in-progress run on the head", async () => {
+  const { github, calls } = fakeGithub([]);
+  assert.equal(await signal.startCheck({ github, context: runContext({}), name: "guard", headSha: HEAD }), 7);
+  assert.equal(calls.created[0].status, "in_progress");
+  await assert.rejects(signal.startCheck({ github, context: runContext({}), name: "guard", headSha: "x" }));
+});

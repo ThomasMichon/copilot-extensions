@@ -1,0 +1,88 @@
+// Shared helpers for trusted consumers of the token-less "Pull request signal"
+// workflow. Consumers run via `workflow_run` (definition from the default
+// branch) or `workflow_dispatch`, never `pull_request_target`. The signal
+// payload only selects which pull requests to re-evaluate: every value used
+// for a decision is re-read from the API here.
+const SIGNAL = "Pull request signal";
+const SHA = /^[0-9a-f]{40}$/;
+
+function selection(context) {
+  if (context.eventName === "workflow_run") {
+    const run = context.payload.workflow_run || {};
+    if (run.name !== SIGNAL) throw new Error(`Unexpected triggering workflow: ${run.name}`);
+    if (!SHA.test(String(run.head_sha || ""))) throw new Error("Invalid head commit.");
+    const numbers = (run.pull_requests || []).map((pr) => pr.number)
+      .filter((n) => Number.isSafeInteger(n) && n > 0);
+    return { headSha: run.head_sha, numbers };
+  }
+  if (context.eventName === "workflow_dispatch") {
+    const raw = String(context.payload.inputs?.pull_request_number || "").trim();
+    if (!/^[1-9][0-9]*$/.test(raw)) throw new Error(`Invalid pull request number: ${raw}`);
+    return { headSha: null, numbers: [Number(raw)] };
+  }
+  throw new Error(`Unsupported event: ${context.eventName}`);
+}
+
+function summarize(pr) {
+  return {
+    number: pr.number,
+    head_sha: pr.head.sha,
+    base_sha: pr.base.sha,
+    author: pr.user?.login || "",
+    draft: Boolean(pr.draft),
+  };
+}
+
+// Returns the open pull requests into `base` that the event selects: the
+// signal's own PR numbers plus every open `base` PR whose current head is the
+// signalled commit (fork runs carry no PR numbers). Dispatch selects one PR.
+async function resolvePulls({ github, context, base }) {
+  const { headSha, numbers } = selection(context);
+  const selected = new Set(numbers);
+  if (headSha) {
+    const open = await github.paginate(github.rest.pulls.list, {
+      ...context.repo, state: "open", base, per_page: 100,
+    });
+    for (const pr of open) if (pr.head.sha === headSha) selected.add(pr.number);
+  }
+  const pulls = [];
+  for (const number of [...selected].sort((a, b) => a - b)) {
+    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+    if (pr.state === "open" && pr.base.ref === base) pulls.push(summarize(pr));
+  }
+  return { headSha, pulls };
+}
+
+function runUrl(context) {
+  return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+}
+
+async function startCheck({ github, context, name, headSha }) {
+  if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
+  const { data } = await github.rest.checks.create({
+    ...context.repo, name, head_sha: headSha, status: "in_progress",
+    details_url: runUrl(context), output: { title: name, summary: "Evaluating the current head." },
+  });
+  return data.id;
+}
+
+// Completes a check started by startCheck. The result only counts while the
+// PR is still open on `base` at the evaluated head; otherwise it fails as
+// superseded and the newer head's own signal re-evaluates it.
+async function finishCheck({ github, context, core, id, name, number, headSha, base, outcome }) {
+  const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+  const current = pr.state === "open" && pr.base.ref === base && pr.head.sha === headSha;
+  const ok = current && outcome === "success";
+  const summary = !current ?
+    "The pull request changed during evaluation; this result is superseded." :
+    ok ? `${name} passed on the current head.` :
+    `${name} failed on the current head (job outcome: ${outcome}). See the workflow run for details.`;
+  await github.rest.checks.update({
+    ...context.repo, check_run_id: id, status: "completed",
+    conclusion: ok ? "success" : "failure", output: { title: name, summary },
+  });
+  core.info(`PR #${number} ${headSha}: ${name} ${ok ? "success" : "failure"} - ${summary}`);
+  return ok;
+}
+
+module.exports = { SIGNAL, selection, resolvePulls, startCheck, finishCheck };
