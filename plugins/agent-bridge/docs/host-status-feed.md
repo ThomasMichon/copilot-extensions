@@ -116,7 +116,9 @@ entries in total, 16 remote hosts, six event kinds, 256 records per read and
 4,096 retained transitions. At most 32 incoming host SSE readers page retained storage instead of
 accumulating per-agent queues. The daemon's single status task retries pending
 notices and observes selected local registrations every five seconds, with
-event-driven wakeups for explicit acknowledgements and remote arrivals.
+event-driven wakeups for subscription changes, explicit acknowledgements and
+remote arrivals. With no subscription it waits for those wakeups, keeping only
+a 60-second backstop instead of polling storage.
 There is no per-event process/network launch. Insertion checks at most 128
 bounded selections; stale remote progress is not turned into liveness.
 
