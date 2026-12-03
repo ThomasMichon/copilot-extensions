@@ -4114,6 +4114,9 @@ SDK post-tool callbacks fire for every successful tool, so the callback filters
 to the same tool set as the `hooks.json` matcher. For a matched tool it reads
 the default installation's `status-monitor.lock`, validates its TCP rendezvous
 and `native-tool-policy-v1` capability, and sends one `nativePolicy` request.
+A relative `AGENT_HOME` override is resolved against the SDK
+`workingDirectory`, the directory the command client resolves it from, and the
+POSIX local fallback receives that absolute value.
 That request carries the SDK event (`workingDirectory` as `cwd`, with the tool
 result removed) and the forwarded advisory switches the command client sends.
 The monitor's existing post-tool handler performs accounting, target

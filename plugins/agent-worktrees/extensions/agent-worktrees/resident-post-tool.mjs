@@ -79,9 +79,15 @@ export function readBounded(path, limit) {
   }
 }
 
-function readLock(environment) {
-  const home = environment.AGENT_HOME?.trim() || homedir();
-  const runtime = join(home, ".agent-worktrees");
+// The command client applies os.path.abspath to AGENT_HOME in its launch
+// directory, the session working directory the SDK reports.
+export function resolveAgentHome(environment, workingDirectory) {
+  const override = environment.AGENT_HOME?.trim();
+  return override ? resolve(workingDirectory, override) : null;
+}
+
+function readLock(agentHome) {
+  const runtime = join(agentHome || homedir(), ".agent-worktrees");
   if (!isAbsolute(runtime)) throw new Unavailable("runtime-root-unavailable");
   const path = join(runtime, "status-monitor.lock");
   if (process.platform === "win32") unlinkedAncestors(path);
@@ -159,9 +165,9 @@ function exchange({ connect, port, bytes, deadlineAt }) {
   });
 }
 
-async function residentPost({ input, environment, connect }) {
+async function residentPost({ input, environment, connect, agentHome }) {
   const started = Date.now();
-  const { port, token, generation } = endpointOf(readLock(environment));
+  const { port, token, generation } = endpointOf(readLock(agentHome));
   // SDK input carries workingDirectory; the resident's payload contract reads cwd.
   const payload = { ...input, cwd: input.cwd ?? input.workingDirectory };
   // Accounting and target invalidation consume the invocation, never its output.
@@ -199,10 +205,11 @@ async function residentPost({ input, environment, connect }) {
 // A fallback that overruns is terminated, escalated to SIGKILL, and only
 // released once its exit is observed, so repeated calls cannot accumulate children.
 export function createLocalPostFallback({ scriptsRoot, environment = process.env }) {
-  return (payload, { timeoutMs = CALLBACK_BUDGET_MS, reapMs = REAP_MS } = {}) =>
+  return (payload, { timeoutMs = CALLBACK_BUDGET_MS, reapMs = REAP_MS, agentHome = null } = {}) =>
     new Promise((resolvePromise, reject) => {
       const child = spawn("python3", [join(scriptsRoot, "hook_client.py"), "postToolUse", "--local-fallback"], {
-        windowsHide: true, cwd: homedir(), env: { ...environment, PYTHONDONTWRITEBYTECODE: "1" },
+        windowsHide: true, cwd: homedir(),
+        env: { ...environment, ...(agentHome ? { AGENT_HOME: agentHome } : {}), PYTHONDONTWRITEBYTECODE: "1" },
         stdio: ["pipe", "pipe", "ignore"],
       });
       const chunks = [];
@@ -289,8 +296,9 @@ export function createResidentPostToolHook({
       return {};
     }
     if (!RESIDENT_POST_TOOLS.has(input.toolName)) return {};
+    const agentHome = resolveAgentHome(environment, input.workingDirectory);
     try {
-      return await residentPost({ input, environment, connect });
+      return await residentPost({ input, environment, connect, agentHome });
     } catch (error) {
       // A timed-out request may have been delivered; Windows never replays it.
       const reason = error instanceof Unavailable ? error.message : "resident-failed";
@@ -305,7 +313,7 @@ export function createResidentPostToolHook({
       const remaining = deadlineAt - CLEANUP_RESERVE_MS - Date.now();
       try {
         if (remaining <= 0) throw new Error("local-fallback-timeout");
-        return await withinDeadline(localFallback(payload, { timeoutMs: remaining }), deadlineAt);
+        return await withinDeadline(localFallback(payload, { timeoutMs: remaining, agentHome }), deadlineAt);
       } catch (fallbackError) {
         once(`resident unavailable (${reason}) and local fallback failed (${fallbackError.message}); ` +
           "advisory/accounting completion is unconfirmed");

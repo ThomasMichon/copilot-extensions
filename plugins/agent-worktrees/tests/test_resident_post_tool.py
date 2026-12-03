@@ -157,6 +157,23 @@ def test_resident_post_forwards_invocation_and_returns_advisory(
     assert seen[1][1]["cwd"] == str(home)
 
 
+def test_relative_agent_home_resolves_against_the_session_directory(
+    tmp_path: Path,
+    resident: tuple[HookIpcServer, list[tuple[str, dict[str, Any]]], Path],
+) -> None:
+    _, seen, home = resident
+    assert Path.cwd() != tmp_path, "the hook process directory must differ from the session's"
+    output = _run_hook(
+        HOOK_SCRIPT,
+        _environment(AGENT_HOME=f" {home.name} "),
+        json.dumps([_input(tmp_path)]),
+        "none",
+    )
+    assert output["reports"] == []
+    assert output["results"][0]["result"] == {"additionalContext": "resident advisory"}
+    assert [kind for kind, _ in seen] == ["postToolUse"]
+
+
 def test_windows_failures_report_once_and_never_replay(
     tmp_path: Path,
     resident: tuple[HookIpcServer, list[tuple[str, dict[str, Any]]], Path],
@@ -198,13 +215,14 @@ def test_posix_failure_runs_the_command_local_fallback(tmp_path: Path) -> None:
         "import json, os, sys\n"
         "payload = json.load(sys.stdin)\n"
         "echo = {'argv': sys.argv[1:], 'payload': payload,"
-        " 'bytecode': os.environ.get('PYTHONDONTWRITEBYTECODE')}\n"
+        " 'bytecode': os.environ.get('PYTHONDONTWRITEBYTECODE'),"
+        " 'home': os.environ.get('AGENT_HOME')}\n"
         "print(json.dumps({'additionalContext': json.dumps(echo)}))\n",
         encoding="utf-8",
     )
     output = _run_hook(
         HOOK_SCRIPT,
-        _environment(AGENT_HOME=str(tmp_path / "absent")),
+        _environment(AGENT_HOME="absent"),
         json.dumps([_input(tmp_path)]),
         str(scripts),
     )
@@ -212,6 +230,7 @@ def test_posix_failure_runs_the_command_local_fallback(tmp_path: Path) -> None:
     fallback = json.loads(output["results"][0]["result"]["additionalContext"])
     assert fallback["argv"] == ["postToolUse", "--local-fallback"]
     assert fallback["bytecode"] == "1"
+    assert fallback["home"] == str(tmp_path / "absent"), "the fallback runs from the home dir"
     assert "toolResult" not in fallback["payload"] and "_agentWorktrees" not in fallback["payload"]
     assert fallback["payload"]["cwd"] == str(tmp_path)
 
