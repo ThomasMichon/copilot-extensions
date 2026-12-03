@@ -229,3 +229,25 @@ test("a head no open PR uses any more fails rather than keeping an earlier succe
   assert.match(final(calls).description, /No open dev pull request/);
   await assert.rejects(gate.publishHead({ github, context, core, headSha: "not-a-sha" }), /Invalid head/);
 });
+
+test("legacy check-run repair reads every page of check runs", async () => {
+  const { repairLegacyCheckRuns } = require("./legacy-check-runs.cjs");
+  const runs = Array.from({ length: 230 }, (_, i) => legacyRun(i + 1, i === 229
+    ? { status: "completed", conclusion: "failure" } : { status: "completed", conclusion: "success" }));
+  const pages = [];
+  const updated = [];
+  let invoked = 0;
+  const github = { rest: { checks: {
+    listForRef: async ({ per_page, page }) => {
+      pages.push(page);
+      return { data: { total_count: runs.length, check_runs: runs.slice((page - 1) * per_page, page * per_page) } };
+    },
+    update: async (args) => { updated.push(args.check_run_id); return { data: {} }; },
+  } } };
+  const repaired = await repairLegacyCheckRuns({ github, context, core, sha: HEAD, name: "maintainer-approval",
+    ok: true, summary: "ok", invoke: (op) => { invoked += 1; return op(); } });
+  assert.deepEqual(pages, [1, 2, 3]);
+  assert.deepEqual(updated, [230]);
+  assert.equal(repaired, 1);
+  assert.equal(invoked, 4);
+});
