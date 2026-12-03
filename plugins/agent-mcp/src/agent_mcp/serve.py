@@ -427,9 +427,8 @@ class Server:
         self._touch()  # any op is host activity; reset the idle self-evict clock
         if op == "ping":
             return {
-                **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
-                "call_result_format": "mcp-result/v1",
-                **backend.capability(self),
+                **incoming.ping_reply(self), **backend.capability(self),
+                "configuration_context": CONTEXT_VERSION, "call_result_format": "mcp-result/v1",
             }
         if op == "shutdown":
             return {"ok": True}
@@ -447,8 +446,7 @@ class Server:
                 if op == "list":
                     tools = await self.pool.list(key, cfg)
                     return {"ok": True, "tools": tools}
-                tool = req.get("tool")
-                if not tool:
+                if not (tool := req.get("tool")):
                     return {"ok": False, "error": "missing 'tool'"}
                 output_format = req.get("result_format")
                 if output_format not in (None, "mcp-result/v1"):
