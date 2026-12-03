@@ -30,7 +30,7 @@ def validate_task_url(base_url: str) -> None:
 
 
 def make_http_client(
-    base_url: str, *, token: str | None, control_token: str | None,
+    base_url: str, *, token: str | None, control_token: object,
     task_token: str | None, timeout: float, transport: httpx.BaseTransport | None,
     tunnel: object,
 ) -> ConnectRetryClient:
