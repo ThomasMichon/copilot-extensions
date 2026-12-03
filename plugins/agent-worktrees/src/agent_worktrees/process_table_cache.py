@@ -36,16 +36,16 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 _TTL_S = 2.0
 _lock = threading.Lock()
-_cache: tuple[float, dict[int, dict]] | None = None
+_cache: tuple[float, dict[int, dict[str, Any]]] | None = None
 
 
 def cached(
-    build: Callable[[], dict[int, dict]], *, ttl: float = _TTL_S,
-) -> dict[int, dict]:
+    build: Callable[[], dict[int, dict[str, Any]]], *, ttl: float = _TTL_S,
+) -> dict[int, dict[str, Any]]:
     """``build()``, short-TTL-memoized across repeated read-only calls.
 
     ``build`` is only invoked on a cache miss (nothing cached yet, or the
