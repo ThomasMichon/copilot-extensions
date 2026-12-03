@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -13,6 +13,9 @@ export const RESIDENT_POST_TOOLS = new Set([
 ]);
 const CAPABILITY = "native-tool-policy-v1";
 const BUDGET_MS = 500;
+// One ceiling per dispatch covers IPC, the POSIX fallback and its cleanup.
+const CALLBACK_BUDGET_MS = 2000;
+const CLEANUP_RESERVE_MS = 250;
 const MESSAGE_LIMIT = 65536;
 const LOCK_LIMIT = 16384;
 const FORWARDED = [
@@ -54,6 +57,25 @@ function unlinkedAncestors(path) {
   throw new Unavailable("runtime-root-unavailable");
 }
 
+// Reads at most limit + 1 bytes, so a lock that grows after lstat is never fully allocated.
+export function readBounded(path, limit) {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    const buffer = Buffer.alloc(limit + 1);
+    let count = 0;
+    while (opened.isFile() && count < buffer.length) {
+      const read = readSync(fd, buffer, count, buffer.length - count, null);
+      if (read === 0) break;
+      count += read;
+    }
+    return { opened, bytes: buffer.subarray(0, count) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function readLock(environment) {
   const home = environment.AGENT_HOME?.trim() || homedir();
   const runtime = join(home, ".agent-worktrees");
@@ -69,9 +91,10 @@ function readLock(environment) {
     }
     let text;
     try {
-      const bytes = readFileSync(path);
+      const { opened, bytes } = readBounded(path, LOCK_LIMIT);
       const after = lstatSync(path, { bigint: true });
-      if (bytes.length > LOCK_LIMIT || stamp(before) !== stamp(after)) continue;
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino ||
+          bytes.length > LOCK_LIMIT || stamp(before) !== stamp(after)) continue;
       text = decoder.decode(bytes);
     } catch { throw new Unavailable("rendezvous-unavailable"); }
     try { return JSON.parse(text); }
@@ -171,13 +194,13 @@ async function residentPost({ input, environment, connect }) {
 
 // POSIX command hooks run their local advisory when the resident is unavailable.
 export function createLocalPostFallback({ scriptsRoot, environment = process.env }) {
-  return payload => new Promise((resolvePromise, reject) => {
+  return (payload, { timeoutMs = CALLBACK_BUDGET_MS } = {}) => new Promise((resolvePromise, reject) => {
     const child = execFile("python3", [join(scriptsRoot, "hook_client.py"), "postToolUse", "--local-fallback"], {
       windowsHide: true, cwd: homedir(), env: { ...environment, PYTHONDONTWRITEBYTECODE: "1" },
-      encoding: "utf8", timeout: 9000, maxBuffer: MESSAGE_LIMIT,
+      encoding: "utf8", timeout: Math.max(1, timeoutMs), maxBuffer: MESSAGE_LIMIT,
     }, (error, stdout) => {
       child.stdin?.destroy();
-      if (error) return reject(new Error("local-fallback-failed"));
+      if (error) return reject(new Error(error.killed ? "local-fallback-timeout" : "local-fallback-failed"));
       try {
         const result = stdout.trim() ? JSON.parse(stdout) : {};
         if (!object(result) || (result.additionalContext !== undefined &&
@@ -188,6 +211,14 @@ export function createLocalPostFallback({ scriptsRoot, environment = process.env
     child.stdin?.on("error", () => {});
     child.stdin?.end(JSON.stringify(payload), "utf8");
   });
+}
+
+function withinDeadline(promise, deadlineAt) {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("local-fallback-timeout")), Math.max(0, deadlineAt - Date.now()));
+  });
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
 export function createResidentPostToolHook({
@@ -203,6 +234,7 @@ export function createResidentPostToolHook({
     try { report(reason); } catch { /* Diagnostics never affect the tool result. */ }
   };
   return async input => {
+    const deadlineAt = Date.now() + CALLBACK_BUDGET_MS;
     if (!object(input) || typeof input.toolName !== "string" ||
         typeof input.workingDirectory !== "string" || !isAbsolute(input.workingDirectory) ||
         typeof input.sessionId !== "string" || !input.sessionId) {
@@ -222,8 +254,11 @@ export function createResidentPostToolHook({
       const payload = { ...input, cwd: input.cwd ?? input.workingDirectory };
       delete payload.toolResult;
       delete payload.tool_result;
+      // Reserve time to reap the fallback child within the same dispatch ceiling.
+      const remaining = deadlineAt - CLEANUP_RESERVE_MS - Date.now();
       try {
-        return await localFallback(payload);
+        if (remaining <= 0) throw new Error("local-fallback-timeout");
+        return await withinDeadline(localFallback(payload, { timeoutMs: remaining }), deadlineAt);
       } catch (fallbackError) {
         once(`resident unavailable (${reason}) and local fallback failed (${fallbackError.message}); ` +
           "advisory/accounting completion is unconfirmed");

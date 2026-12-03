@@ -4122,13 +4122,16 @@ which the callback relays unchanged. No permission decision is involved.
 
 The request, reply and lock reads use the command transport's bounds: a 500 ms
 budget, a 64 KiB message limit, no linked runtime-root ancestors on Windows and a
-stable lock read. Locks that describe a prepared installation are rejected rather
+stable lock read that never reads more than the lock limit plus one byte. Locks that describe a prepared installation are rejected rather
 than borrowed. A refusal, invalid reply, timeout or missing rendezvous is
 unavailable. On Windows the callback reports it once per reason and returns no
 context; a timed-out request may already have been delivered, so it is never
 replayed. On POSIX the callback runs `hook_client.py postToolUse
 --local-fallback`, the same local advisory the command client runs after a
-refused request. If the callback cannot be constructed, it is registered as a
+refused request. The request and that fallback share one two-second callback
+deadline, which reserves time to stop the fallback process. A fallback that would
+overrun is stopped, reported once and returns no context, whereas the command
+client's fallback can run until the host's hook timeout. If the callback cannot be constructed, it is registered as a
 no-op and the failure is reported, because the command entries are already
 deselected for this launch.
 

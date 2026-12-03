@@ -215,6 +215,40 @@ def test_posix_failure_runs_the_command_local_fallback(tmp_path: Path) -> None:
     assert fallback["payload"]["cwd"] == str(tmp_path)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command hooks own the local fallback")
+def test_posix_resident_timeout_and_slow_fallback_share_one_deadline(
+    tmp_path: Path,
+    resident: tuple[HookIpcServer, list[tuple[str, dict[str, Any]]], Path],
+) -> None:
+    _, _, home = resident
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "hook_client.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    output = _run_hook(
+        HOOK_SCRIPT,
+        _environment(AGENT_HOME=str(home)),
+        json.dumps([_input(tmp_path, toolArgs={"delay": 0.8})]),
+        str(scripts),
+    )
+    assert output["results"][0]["result"] == {}
+    assert output["results"][0]["elapsed"] < 2100, "IPC and fallback share one 2 s ceiling"
+    assert len(output["reports"]) == 1
+    assert "resident-timeout" in output["reports"][0]
+    assert "local-fallback-timeout" in output["reports"][0]
+
+
+def test_lock_read_never_allocates_past_the_limit(tmp_path: Path) -> None:
+    lock = tmp_path / "status-monitor.lock"
+    lock.write_bytes(b"x" * (1024 * 1024))
+    script = r"""
+import { pathToFileURL } from "node:url";
+const { readBounded } = await import(pathToFileURL(process.argv[2]));
+const { opened, bytes } = readBounded(process.argv[3], 16384);
+process.stdout.write(JSON.stringify({ file: opened.isFile(), length: bytes.length }));
+"""
+    assert _run_hook(script, _environment(), str(lock)) == {"file": True, "length": 16385}
+
+
 def _client() -> Any:
     spec = importlib.util.spec_from_file_location(
         "post_selection_client", PLUGIN / "scripts" / "hook_client.py"
