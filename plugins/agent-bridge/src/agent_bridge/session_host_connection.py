@@ -15,6 +15,7 @@ from .connect import ConnectError, ConnectStage
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
 from .session_host_launch_custody import _SessionHostLaunchCustodyMixin
 from .session_host_reattach import _SessionHostReattachMixin
+from .session_host.codespace_launch import with_private_child_settings
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -40,6 +41,7 @@ def _core() -> Any:
 class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostReattachMixin):
     """Session Host connection, relay, and reap helpers."""
 
+    @with_private_child_settings
     async def _connect_via_session_host(
         self,
         target: SpawnTarget,
@@ -153,14 +155,8 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         verify_selected_instance(args, expected_instance)
         prepare_child = getattr(spawner, "prepare_child", None)
         if prepare_child is not None:
-            session_args = tuple(target.copilot_args)
-
             async def prepare_bound_child(argv: list[str]) -> list[str]:
                 prepared = await step("plugin-sync", prepare_child(argv))
-                if getattr(spawner, "boundary", None) == "codespace":
-                    from .session_host.codespace_launch import apply_child_settings
-
-                    prepared = apply_child_settings(prepared, session_args, child_env)
                 bound = bind_launch_purpose(
                     prepared, preference_options["preference_source"], preserving=preserving,
                 )
