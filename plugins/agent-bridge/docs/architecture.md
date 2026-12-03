@@ -803,6 +803,16 @@ not the transport Bridge uses internally or a replacement for durable TCP ACKs.
   off exponentially up to five minutes. An idle, unwatched session that keeps
   failing background recovery is parked dormant instead of hammering an
   unreachable target forever; an explicit `resume` or later `send` wakes it.
+- **An idle daemon's heartbeat stays in memory.** The heartbeat still ticks
+  every 15 seconds so reattach and wedge reconciliation keep their latency for
+  any active work. When no session is RUNNING, holds a client, or has a retained
+  non-terminal Session Host record, its maintenance steps are provable no-ops,
+  so the tick skips them along with their governance rechecks. Owned cold
+  recovery then repeats every 60 seconds after its last full pass instead of on
+  every tick; the transition that makes cold recovery ready still runs a pass
+  immediately. While idle, retrying a retained outage (a refused resume, or one
+  whose background recovery was just re-enabled) therefore waits up to 60
+  seconds rather than 15.
 - **Active turns are preserved across frontend restarts when the Session Host
   survives.** A streaming `send`/`read`/`wait` reconnects through the routing
   table and resumes from the caller's acked delivery cursor. If a host is

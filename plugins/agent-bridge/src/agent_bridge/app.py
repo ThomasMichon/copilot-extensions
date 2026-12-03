@@ -20,6 +20,7 @@ from .app_supersession import release_own_host_claims, retire_previous_daemon, s
 from .app_worktree_cache import start_worktree_cache, stop_worktree_cache
 from .config import load_config, load_or_create_auth_token
 from .db import Database
+from .heartbeat_loop import HeartbeatHooks, run_heartbeat_loop
 from .loop_governance import LoopGovernance
 from .served_live_sessions import LiveSessionSource, served_view
 from .session_manager import session_manager_from_config
@@ -146,6 +147,8 @@ _SELF_RETIRE_DEFAULT_CONFIRMATIONS = 3
 _SUPERSESSION_DRAIN_TIMEOUT_S = 30.0
 _SUPERSESSION_DRAIN_POLL_S = 0.25
 _HEARTBEAT_INTERVAL_S = 15.0
+# Owned cold-recovery cadence while no session has heartbeat work.
+_HEARTBEAT_IDLE_INTERVAL_S = 60.0
 
 
 def _self_retire_settings() -> tuple[bool, float, int]:
@@ -263,14 +266,17 @@ async def _recover_owned_cold(
     manager = getattr(app.state, "session_manager", None)
     if manager is None or manager.is_draining:
         return 0
+    full_pass = bool(getattr(app.state, "cold_recovery_ready", False))
     try:
-        return await cold_outages.recover(
-            manager, automatic=automatic,
-            confirmed_only=not getattr(app.state, "cold_recovery_ready", False),
+        recovered = await cold_outages.recover(
+            manager, automatic=automatic, confirmed_only=not full_pass,
         )
     except (OSError, ValueError, RuntimeError, sqlite3.Error):
         log.exception("Owned cold recovery deferred; retained dispositions remain fenced")
         return 0
+    if full_pass:  # lets an idle heartbeat defer the next pass (heartbeat_loop)
+        app.state.cold_recovery_full_pass_at = time.monotonic()
+    return recovered
 
 
 @contextlib.asynccontextmanager
@@ -554,82 +560,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # means the channel died (tunnel drop / host sleep); a fresh heartbeat with a
     # stale last_output_at means the agent stalled while the channel is up. This
     # is what lets `sessions`/`status` report a real liveness signal instead of
-    # the misleading turn-boundary `updated_at`. Cheap; always on.
-    async def _heartbeat_loop() -> None:
-        while True:
-            await asyncio.sleep(_HEARTBEAT_INTERVAL_S)
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "iteration-boundary:heartbeat",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:recover-disconnected-hosts",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await _recover_owned_cold(app, published_endpoint, automatic=True)
-            except Exception:
-                log.warning("Owned cold recovery failed", exc_info=True)
-            if not _session_maintenance_ready():
-                continue
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:heartbeat",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                mgr.note_heartbeats()
-            except Exception:
-                log.warning("Liveness heartbeat beat failed", exc_info=True)
-            # Liveness-driven reattach (P1): the beat above only *detects* a
-            # dropped transport (a host-backed session reading `disconnected`
-            # while its Session Host + child survive); this *acts* on it,
-            # redialing the host and resuming by cursor with no restart and no
-            # lost turn.
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:recover-disconnected-hosts",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await mgr.recover_disconnected_hosts()
-            except Exception:
-                log.warning("Liveness-driven reattach failed", exc_info=True)
-            # Reconcile each host-backed session's reapable state to its
-            # host so a subsequently-lost front can self-reap an idle child
-            # (#51). Backstop beneath the precise turn-boundary pushes.
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:refresh-host-reapable",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await mgr.refresh_host_reapable()
-            except Exception:
-                log.warning("Host reapable-state refresh failed", exc_info=True)
-            # Eventual-terminal reconciliation (#2384): heal any session wedged
-            # in RUNNING with no live turn (output stopped, no prompt task) so it
-            # cannot mirror "Responding..." forever. Runs regardless of host mode;
-            # it never touches a progressing or locally-driven turn.
-            try:
-                if await _governance_backoff(
-                    governance,
-                    "pre-mutation:reconcile-wedged-running",
-                    loop_name="heartbeat loop",
-                ):
-                    continue
-                await mgr.reconcile_wedged_running()
-            except Exception:
-                log.warning("Wedged-session reconciliation failed", exc_info=True)
-
-    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+    # the misleading turn-boundary `updated_at`. Always on; an idle tick stays in
+    # memory (see heartbeat_loop).
+    heartbeat_task = asyncio.create_task(run_heartbeat_loop(mgr, app.state, HeartbeatHooks(
+        interval=lambda: _HEARTBEAT_INTERVAL_S,
+        idle_interval=lambda: _HEARTBEAT_IDLE_INTERVAL_S,
+        backoff=lambda checkpoint: _governance_backoff(
+            governance, checkpoint, loop_name="heartbeat loop",
+        ),
+        recover_cold=lambda: _recover_owned_cold(app, published_endpoint, automatic=True),
+        maintenance_ready=_session_maintenance_ready,
+    )))
 
     # Idle auto-shutdown -- the elevated sub-daemon (and any caller that passes
     # idle_shutdown_seconds) exits once no host needs it, so it does not linger.

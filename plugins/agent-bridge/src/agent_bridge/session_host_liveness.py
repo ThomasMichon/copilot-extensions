@@ -167,6 +167,30 @@ class _HostLivenessMixin:
                 out.add(sid)
         return out
 
+    def heartbeat_work_pending(self) -> bool:
+        """Whether any heartbeat maintenance step could act this tick.
+
+        A conservative, in-memory superset of the sessions that
+        ``note_heartbeats``, ``recover_disconnected_hosts``,
+        ``refresh_host_reapable`` (including the managed-message drain
+        backstop) and ``reconcile_wedged_running`` would touch: a RUNNING
+        session, any session holding a client, or a non-terminal session with a
+        Session Host record. When it is False every one of those steps is a
+        no-op, so the heartbeat skips them (and their host probes) safely.
+        """
+        self = cast("SessionManager", self)
+        for session in list(self._sessions.values()):
+            if session.status == SessionStatus.RUNNING or session.client is not None:
+                return True
+        if self._host_index is None:
+            return False
+        terminal = {SessionStatus.FAILED, SessionStatus.ENDED}
+        for rec in self._host_index.all():
+            owner = self._sessions.get(rec.session_id)
+            if owner is not None and owner.status not in terminal:
+                return True
+        return False
+
     def _prune_dead_hosts(self) -> None:
         """Drop records whose host is dead (local only -- remote is verified by
         the reattach probe, never by a local pid check)."""

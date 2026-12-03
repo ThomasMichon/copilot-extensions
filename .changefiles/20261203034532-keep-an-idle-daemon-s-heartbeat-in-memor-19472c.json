@@ -1,0 +1,9 @@
+{
+  "comment": "Keep an idle daemon's heartbeat in memory and make namespace reader CPU sampling an opt-in diagnostic (AGENT_BRIDGE_READER_CPU_OBSERVATION).",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
