@@ -1,0 +1,9 @@
+{
+  "comment": "Add finalized-worktree in-place events.jsonl compression and superseded encrypted-reasoning truncation to session-sync",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}
