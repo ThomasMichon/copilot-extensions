@@ -186,7 +186,6 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
         self._resolver = resolver
         self._refresh_interval = max(1.0, refresh_interval)
         self._freshness_deadline = self._refresh_interval * freshness_multiplier
-        self._init_cadence(idle_refresh_interval, idle_after)
         self._entries: dict[str, _NamespaceEntry] = {}
         self._inflight: dict[str, asyncio.Task[None]] = {}
         self._inflight_token: dict[str, object | None] = {}
@@ -228,6 +227,7 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
             watchdog_timeout if watchdog_timeout is not None
             else self._default_watchdog_timeout()
         )
+        self._init_cadence(idle_refresh_interval, idle_after)
         #: Never longer than `_watchdog_timeout` itself (an explicitly
         #: short watchdog -- as several tests configure -- must still
         #: bound the per-request join at least that tightly), and never
@@ -636,14 +636,16 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
     # -- periodic refresh -----------------------------------------------------
 
     async def _loop(self) -> None:
-        first = True
+        delay: float | None = None
         while True:
-            if not first:
-                await asyncio.sleep(self._refresh_interval)
-            first = False
+            if delay is not None:
+                await asyncio.sleep(delay)
+            # A failed cycle retries after a full interval, never at once.
+            delay = self._refresh_interval
             self._cycle_started_at = time.monotonic()
             try:
-                await self._refresh_cycle()
+                ran = bool(await self._refresh_cycle())
+                delay = self._next_tick_delay(time.monotonic(), discovery_ran=ran)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -663,15 +665,16 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
                 if self._task is asyncio.current_task():
                     self._cycle_started_at = None
 
-    async def _refresh_cycle(self) -> None:
-        # Discovery runs on the first tick and again only before its age
-        # could cross the freshness deadline (readers still force it via
-        # ``get_snapshot(force_refresh=True)``); namespace sweeps follow the
-        # demand-aware cadence in ``agent_roster_cadence``.
-        if self._take_discovery_force(time.monotonic()):
+    async def _refresh_cycle(self) -> bool:
+        # Returns whether this tick reconciled discovery, which runs on the
+        # first tick and again only before its age could cross the freshness
+        # deadline (readers still force it via ``get_snapshot(force_refresh=
+        # True)``); sweeps follow the cadence in ``agent_roster_cadence``.
+        discovery_ran = self._take_discovery_force(time.monotonic())
+        if discovery_ran:
             await self._maybe_refresh_discovery(force=True)
         if not self._sweep_due(time.monotonic()):
-            return
+            return discovery_ran
         self._last_sweep_started_at = time.monotonic()
         self._reconcile_namespace_set()
         namespaces = list(self._entries)
@@ -680,6 +683,7 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
             return_exceptions=True,
         )
         self._last_sweep_at = time.monotonic()
+        return discovery_ran
 
     def _reconcile_namespace_set(self) -> None:
         """Track ``refresh_provider_resolvers()``'s own dynamic namespace

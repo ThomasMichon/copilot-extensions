@@ -12,13 +12,17 @@ Discovery freshness is deliberately separate from sweep freshness. The
 published freshness deadline keeps its active-cadence derivation, so an idle
 stretch never makes older rows report as complete: a reader arriving after
 the deadline follows the existing stale-request join. Discovery is an
-in-process manifest read that graceful-cutover readiness depends on, so a
-tick reconciles it before its age could cross the deadline instead of
-forcing it on every tick. Ticks are one active interval apart *plus* the
-previous tick's work, so the reconcile bound keeps half an interval of
-allowance for sweep duration and scheduler jitter: with the defaults
-discovery runs on every other tick while a sweep stays under 30 seconds, and
-on every tick once sweeps take longer.
+in-process manifest read that graceful-cutover readiness depends on, so it
+is reconciled once its age reaches the deadline minus a reserve instead of
+on every tick. The loop sleeps one active interval at most, and wakes
+earlier when a sweep or that reconcile comes due, so sweep work already
+elapsed shortens the wait rather than adding to it. A reconcile that comes
+due during a sweep therefore runs as soon as the sweep ends, and the reserve
+covers that sweep plus the discovery pass itself: two bounded scans, each
+the per-resolver ``list()`` timeout plus a 2-second margin (the cycle
+watchdog bound when that timeout is disabled). With the defaults discovery
+runs about every 160 seconds; a deadline shorter than the reserve
+reconciles discovery on every tick.
 """
 
 from __future__ import annotations
@@ -29,12 +33,17 @@ import time
 #: active to the idle interval (``agent_roster_cache_idle_interval``).
 DEFAULT_IDLE_AFTER = 300.0
 
+#: Margin above the per-resolver ``list()`` timeout that a bounded scan is
+#: allowed (the same margin the cycle watchdog's default bound adds).
+_SCAN_MARGIN = 2.0
+
 
 class _CadenceMixin:
     """Sweep and discovery scheduling for :class:`AgentRosterCache`."""
 
     _refresh_interval: float
     _freshness_deadline: float
+    _watchdog_timeout: float
     _discovery_ok_at: float | None
     _discovery_ever_ok: bool
 
@@ -52,14 +61,23 @@ class _CadenceMixin:
         self._last_demand_at: float | None = None
         self._last_sweep_at: float | None = None
         self._last_sweep_started_at: float | None = None
-        #: A tick reconciles discovery once its age passes this bound,
-        #: leaving one tick interval plus half an interval (the previous
-        #: tick's sweep and discovery duration, and scheduler jitter)
-        #: before the age could cross ``_freshness_deadline``.
+        #: A tick reconciles discovery once its age reaches this bound,
+        #: leaving :meth:`_discovery_reserve` before the age could cross
+        #: ``_freshness_deadline``.
         self._discovery_reconcile_age = max(
-            0.0, self._freshness_deadline - 1.5 * self._refresh_interval,
+            0.0, self._freshness_deadline - self._discovery_reserve(),
         )
         self._force_discovery_next_cycle = True
+
+    def _discovery_reserve(self) -> float:
+        """Worst-case seconds from discovery coming due to its pass
+        completing: a sweep already in progress, then the discovery pass,
+        each allowed one bounded scan."""
+        from . import agent_registry as compat
+
+        timeout = compat._namespace_list_resolver_timeout()
+        scan = timeout + _SCAN_MARGIN if timeout > 0 else self._watchdog_timeout
+        return 2 * min(scan, self._watchdog_timeout)
 
     def note_demand(self) -> None:
         """Record that a reader asked for the roster (thread-safe: a single
@@ -88,15 +106,35 @@ class _CadenceMixin:
         # jitter from pushing a due sweep to the following tick.
         return last is None or now - last >= self._sweep_interval(now) - 1.0
 
+    def _discovery_due_at(self) -> float | None:
+        """When the last clean discovery pass reaches the reconcile age, or
+        ``None`` while discovery must run on every tick (the first tick, or
+        no clean pass yet)."""
+        ok_at = self._discovery_ok_at
+        if self._force_discovery_next_cycle or not self._discovery_ever_ok or ok_at is None:
+            return None
+        return ok_at + self._discovery_reconcile_age
+
     def _take_discovery_force(self, now: float) -> bool:
         """Whether this tick must run discovery: always on the first tick,
-        then only once the last clean pass is older than the reconcile age."""
+        then only once the last clean pass reaches the reconcile age."""
         if self._force_discovery_next_cycle:
             self._force_discovery_next_cycle = False
             return True
-        ok_at = self._discovery_ok_at
-        return (
-            not self._discovery_ever_ok
-            or ok_at is None
-            or now - ok_at > self._discovery_reconcile_age
-        )
+        due = self._discovery_due_at()
+        return due is None or now >= due
+
+    def _next_tick_delay(self, now: float, *, discovery_ran: bool) -> float:
+        """Seconds until the next tick: one active interval at most, less
+        when a sweep or the discovery reconcile comes due first, so elapsed
+        sweep work counts against the wait. A reconcile already overdue
+        after this tick's own discovery pass (a deadline shorter than the
+        reserve) waits for the next regular tick instead of spinning."""
+        delay = self._refresh_interval
+        last = self._last_sweep_at
+        if last is not None:
+            delay = min(delay, last + self._sweep_interval(now) - now)
+        due = self._discovery_due_at()
+        if due is not None and not (discovery_ran and due <= now):
+            delay = min(delay, due - now)
+        return max(0.0, delay)

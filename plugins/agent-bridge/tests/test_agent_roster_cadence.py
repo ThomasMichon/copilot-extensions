@@ -5,15 +5,21 @@ The background roster loop ticks at the active interval. Namespace sweeps
 once no reader has asked for the roster for ``idle_after`` seconds, and
 discovery is reconciled on its own age bound rather than forced on every
 tick. The published freshness deadline keeps its active-cadence derivation.
+The virtual-clock simulations drive the loop's own tick and delay with
+scripted sweep and discovery durations.
 """
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import time
-from collections.abc import Sequence
+import types
+from collections.abc import Iterable, Sequence
 
 import pytest
 
+from agent_bridge import agent_registry_cache, agent_roster_cadence, agent_roster_discovery
 from agent_bridge.agent_registry import NamespaceAgentInfo
 from agent_bridge.agent_registry_cache import AgentRosterCache
 from agent_bridge.agent_registry_discovery import DiscoveryResult
@@ -123,11 +129,15 @@ async def test_only_the_first_tick_forces_discovery() -> None:
 
 
 @pytest.mark.asyncio
-async def test_discovery_reconciles_before_crossing_the_freshness_deadline() -> None:
+async def test_discovery_reconciles_before_crossing_the_freshness_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AGENT_BRIDGE_NAMESPACE_LIST_RESOLVER_TIMEOUT", raising=False)
     h = _Harness(idle_refresh_interval=300.0)
     await h.tick()
-    assert h.cache._discovery_reconcile_age == 90.0
-    h.age_discovery(89.0)
+    # Two bounded scans (8s resolver timeout + 2s margin) are reserved.
+    assert h.cache._discovery_reconcile_age == 160.0
+    h.age_discovery(159.0)
     await h.tick()
     assert h.discovery_calls == 1
     h.age_discovery(2.0)
@@ -183,39 +193,6 @@ async def test_snapshot_reader_records_demand() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sweep_seconds", [0.0, 5.0, 25.0])
-async def test_discovery_skips_alternate_ticks_despite_sweep_duration(
-    sweep_seconds: float,
-) -> None:
-    # Ticks are one loop sleep plus the previous tick's work apart; a
-    # nonzero sweep must not push every tick past the reconcile bound.
-    h = _Harness(idle_refresh_interval=300.0)
-    await h.tick()
-    ages: list[float] = []
-    for _ in range(10):
-        h.cache.note_demand()
-        h.advance(60.0 + sweep_seconds)
-        ok_at = h.cache._discovery_ok_at
-        assert ok_at is not None
-        ages.append(time.monotonic() - ok_at)
-        await h.tick()
-    assert h.namespace.list_calls == 11
-    assert h.discovery_calls == 1 + 5
-    assert max(ages) < h.cache._freshness_deadline
-
-
-@pytest.mark.asyncio
-async def test_slow_sweeps_reconcile_discovery_every_tick_within_the_deadline() -> None:
-    h = _Harness(idle_refresh_interval=300.0)
-    await h.tick()
-    for _ in range(4):
-        h.cache.note_demand()
-        h.advance(60.0 + 40.0)
-        await h.tick()
-    assert h.discovery_calls == 1 + 4
-
-
-@pytest.mark.asyncio
 async def test_unserviced_demand_keeps_active_cadence_past_idle_after() -> None:
     # A tick interval longer than ``idle_after``: a reader just after a
     # tick is older than ``idle_after`` by the next tick, which must still
@@ -229,3 +206,175 @@ async def test_unserviced_demand_keeps_active_cadence_past_idle_after() -> None:
     h.advance(600.0)
     await h.tick()
     assert h.namespace.list_calls == 2, "serviced demand ages into the idle cadence"
+
+
+# -- virtual-clock loop simulation -----------------------------------------
+
+
+class _VirtualClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _VirtualClock:
+    monkeypatch.delenv("AGENT_BRIDGE_NAMESPACE_LIST_RESOLVER_TIMEOUT", raising=False)
+    virtual = _VirtualClock()
+    fake_time = types.SimpleNamespace(monotonic=virtual.monotonic)
+    for module in (agent_registry_cache, agent_roster_cadence, agent_roster_discovery):
+        monkeypatch.setattr(module, "time", fake_time)
+    return virtual
+
+
+class _TimedNamespace(_CountingNamespace):
+    def __init__(self, clock: _VirtualClock, durations: Iterable[float]) -> None:
+        super().__init__()
+        self._clock = clock
+        self._durations = itertools.cycle(durations)
+        self.started: list[float] = []
+        self.finished: list[float] = []
+
+    async def list(self) -> list[NamespaceAgentInfo]:
+        self.started.append(self._clock.now)
+        self._clock.now += next(self._durations)
+        self.finished.append(self._clock.now)
+        return await super().list()
+
+
+class _Simulation:
+    """Drive :meth:`AgentRosterCache._refresh_cycle` and the loop's
+    :meth:`_next_tick_delay` on a virtual clock, with every sweep and
+    discovery pass taking its scripted duration."""
+
+    def __init__(
+        self,
+        clock: _VirtualClock,
+        *,
+        refresh_interval: float,
+        sweep_seconds: Iterable[float],
+        discovery_seconds: float,
+        idle_refresh_interval: float | None = None,
+    ) -> None:
+        self.clock = clock
+        resolver = AgentResolver({}, {})
+        self.namespace = _TimedNamespace(clock, sweep_seconds)
+        resolver.register_namespace_resolver(self.namespace)
+        self.discovery_calls = 0
+        #: Discovery age just before each pass publishes its new stamp --
+        #: the oldest the published discovery state ever gets.
+        self.ages: list[float] = []
+        self.delays: list[float] = []
+
+        def scan(*, force: bool = False) -> DiscoveryResult:
+            self.discovery_calls += 1
+            clock.now += discovery_seconds
+            ok_at = self.cache._discovery_ok_at
+            if ok_at is not None:
+                self.ages.append(clock.now - ok_at)
+            return DiscoveryResult(ok=True)
+
+        setattr(resolver, "_scan_provider_report", scan)
+        self.cache = AgentRosterCache(
+            resolver, refresh_interval=refresh_interval,
+            idle_refresh_interval=idle_refresh_interval,
+        )
+
+    async def run(self, seconds: float, *, demand: bool = True) -> None:
+        end = self.clock.now + seconds
+        ran = await self.cache._refresh_cycle()
+        while self.clock.now < end:
+            if demand:
+                self.cache.note_demand()
+            delay = self.cache._next_tick_delay(self.clock.now, discovery_ran=ran)
+            self.delays.append(delay)
+            self.clock.now += delay
+            ran = await self.cache._refresh_cycle()
+
+
+@pytest.mark.asyncio
+async def test_variable_sweeps_never_push_discovery_past_the_deadline(
+    clock: _VirtualClock,
+) -> None:
+    # A 10s interval with sweeps of 4s and 7.5s used to skip discovery at
+    # age 14s and next check it at 31.5s, past the 30s deadline.
+    sim = _Simulation(
+        clock, refresh_interval=10.0, sweep_seconds=[4.0, 7.5, 10.0, 0.5],
+        discovery_seconds=2.0,
+    )
+    deadline = sim.cache._freshness_deadline
+    assert (deadline, sim.cache._discovery_reconcile_age) == (30.0, 10.0)
+    await sim.run(600.0)
+    assert len(sim.ages) > 30
+    assert max(sim.ages) <= deadline
+    # Elapsed sweep work shortens the wait: each sweep starts one active
+    # interval after the previous one ended (later only by a discovery
+    # pass the same tick ran first), never one interval plus the sweep.
+    gaps = [b - a for a, b in zip(sim.namespace.finished, sim.namespace.started[1:])]
+    assert min(gaps) >= 10.0 - 1.0
+    assert max(gaps) <= 10.0 + 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("demand", [True, False])
+async def test_default_cadence_reserves_time_for_sweep_and_discovery(
+    clock: _VirtualClock, demand: bool,
+) -> None:
+    sim = _Simulation(
+        clock, refresh_interval=60.0, idle_refresh_interval=300.0,
+        sweep_seconds=[0.0, 5.0, 10.0, 2.5], discovery_seconds=3.0,
+    )
+    await sim.run(3600.0, demand=demand)
+    assert max(sim.ages) <= sim.cache._freshness_deadline
+    # About one pass per reconcile age (160s), not one per tick.
+    assert 3600.0 / 180.0 <= sim.discovery_calls <= 3600.0 / 160.0 + 1
+    # Sweeps keep their end-to-start cadence (plus at most one sweep and
+    # one discovery pass of work per period).
+    cadence = 60.0 if demand else 300.0
+    assert 3600.0 / (cadence + 13.0) <= sim.namespace.list_calls <= 3600.0 / (cadence - 1.0) + 1
+
+
+@pytest.mark.asyncio
+async def test_deadline_shorter_than_the_reserve_reconciles_every_tick_without_spinning(
+    clock: _VirtualClock,
+) -> None:
+    sim = _Simulation(
+        clock, refresh_interval=5.0, sweep_seconds=[1.0], discovery_seconds=1.0,
+    )
+    assert sim.cache._discovery_reconcile_age == 0.0
+    await sim.run(300.0)
+    assert min(sim.delays) > 0.0
+    ticks = len(sim.delays) + 1
+    assert sim.discovery_calls == ticks
+
+
+@pytest.mark.asyncio
+async def test_loop_sleeps_for_the_computed_delay_and_a_full_interval_after_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Stop(BaseException):
+        pass
+
+    cache = AgentRosterCache(AgentResolver({}, {}), refresh_interval=60.0)
+    delays: list[float] = []
+    outcomes: list[bool | Exception] = [True, RuntimeError("boom")]
+
+    async def cycle() -> bool:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 2:
+            raise _Stop
+
+    setattr(cache, "_refresh_cycle", cycle)
+    setattr(cache, "_next_tick_delay", lambda now, *, discovery_ran: 3.25)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(_Stop):
+        await cache._loop()
+    assert delays == [3.25, 60.0]
