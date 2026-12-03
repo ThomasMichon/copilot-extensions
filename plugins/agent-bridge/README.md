@@ -204,7 +204,10 @@ progress-aware startup negotiation or a change to the shared SSH transport.
 The delegated writer-generation observation in `/health` remains read-only.
 Linked slots and failed slot-path inspection produce an unknown generation,
 not a certified build or an unhandled traversal error. Observation never
-starts or repairs the delegated writer.
+starts or repairs the delegated writer. The serving watchdog polls
+`/health?probe=liveness`, which answers constant fields from the event loop
+and performs no writer, slot or carrier observation, so an idle daemon no
+longer repeats that filesystem work on every watchdog tick.
 
 Standalone installer helpers use the prepared managed interpreter declared by
 `installer-instance-python-version.txt`, not an installed application, signed

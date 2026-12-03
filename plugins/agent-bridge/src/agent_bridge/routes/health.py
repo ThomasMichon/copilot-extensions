@@ -51,9 +51,20 @@ from ..live_message_inspection import (
 
 router = APIRouter()
 
+#: ``GET /health?probe=liveness`` answers from the event loop with constant
+#: fields only. The serving watchdog polls it every few seconds; the full
+#: response's slot, carrier and worktree-writer observations stay per request
+#: for every other caller.
+LIVENESS_PROBE = "liveness"
+
 
 @router.get("/health")
-async def health(request: Request) -> dict[str, Any]:
+async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
+    if probe == LIVENESS_PROBE:
+        return {
+            "status": "ok", "service": "agent-bridge",
+            "version": __version__, "probe": LIVENESS_PROBE,
+        }
     mgr = getattr(request.app.state, "session_manager", None)
     draining = bool(getattr(mgr, "is_draining", False)) if mgr else False
     # protocol_version / min_protocol_version advertise the HTTP wire-contract
