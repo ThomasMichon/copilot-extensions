@@ -126,6 +126,7 @@ swallows its own exceptions.
 
 from __future__ import annotations
 
+import argparse
 import copy
 from collections.abc import Sequence
 import json
@@ -138,6 +139,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
 from . import handoff_trace
@@ -543,7 +545,9 @@ def _prune(path: Path, retention_days: int) -> int:
                 if not line:
                     continue
                 ts, event = _parse_ts_event(line)
-                if ts is None or ts >= event_cutoffs.get(event, cutoff):
+                if ts is None or ts >= (
+                    event_cutoffs.get(event, cutoff) if event is not None else cutoff
+                ):
                     kept.append(line)
     except OSError:
         return 0
@@ -569,8 +573,12 @@ def _prune(path: Path, retention_days: int) -> int:
     return len(kept)
 
 
-def _parse_ts_event(line: str) -> tuple[datetime | None, object]:
-    """Extract a log line's UTC timestamp (None if unparseable) and event name."""
+def _parse_ts_event(line: str) -> tuple[datetime | None, str | None]:
+    """Extract a log line's UTC timestamp (None if unparseable) and event name.
+
+    A non-string event (malformed record) is reported as ``None`` so it takes
+    the default retention instead of aborting the prune on an unhashable key.
+    """
     try:
         rec = json.loads(line)
         ts = datetime.fromisoformat(rec["ts"])
@@ -578,7 +586,8 @@ def _parse_ts_event(line: str) -> tuple[datetime | None, object]:
         return None, None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
-    return ts, rec.get("event")
+    event = rec.get("event")
+    return ts, event if isinstance(event, str) else None
 
 
 # ── Reader / viewer ────────────────────────────────────────────────────
@@ -608,12 +617,14 @@ def parse_since(value: str) -> datetime | None:
     return dt
 
 
-def _parse_all_events(path: Path, *, match: dict[str, str]) -> Sequence[dict]:
+def _parse_all_events(
+    path: Path, *, match: dict[str, str], shared: tuple[str, ...] = (),
+) -> Sequence[dict[str, Any]]:
     """Read an incremental, opening-size-bounded activity-log snapshot."""
-    return jsonl_cache.read_jsonl(path, match=match)
+    return jsonl_cache.read_jsonl(path, match=match, shared=shared)
 
 
-def _rec_ts(rec: dict) -> datetime | None:
+def _rec_ts(rec: dict[str, Any]) -> datetime | None:
     """Extract the UTC timestamp already present on a parsed event dict."""
     try:
         ts = datetime.fromisoformat(rec["ts"])
@@ -631,7 +642,7 @@ def read_events(
     launch_id: str | None = None,
     event: str | None = None,
     limit: int | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Return matching events, oldest first."""
     path = log_path()
     filters = {
@@ -640,23 +651,15 @@ def read_events(
         ) if value
     }
     # Event names are a bounded vocabulary; worktree and launch IDs are not.
-    # Keying the shared reader by event alone keeps per-worktree sweeps (the
+    # Sharing the reader's cursor by event keeps per-worktree sweeps (the
     # resident monitor queries two events for every tracked worktree) inside
-    # its bounded query cache, so each key advances incrementally instead of
-    # evicting the others and rescanning a large log from the start.
-    post = {}
-    if event and event not in _HIGH_VOLUME_EVENTS and len(filters) > 1:
-        post = {name: value for name, value in filters.items() if name != "event"}
-        filters = {"event": event}
-    records = _parse_all_events(path, match=filters)
-    if post:
-        records = [
-            rec for rec in records
-            if all(rec.get(name) == value for name, value in post.items())
-        ]
+    # its bounded query cache, so a large log advances incrementally instead
+    # of being rescanned per worktree. High-volume events stay per-query.
+    shared = ("event",) if event and event not in _HIGH_VOLUME_EVENTS else ()
+    records = _parse_all_events(path, match=filters, shared=shared)
     if since is None and limit is not None and limit > 0:
         records = records[-limit:]
-    matched: list[dict] = []
+    matched: list[dict[str, Any]] = []
     for rec in records:
         if since is not None:
             ts = _rec_ts(rec)
@@ -688,7 +691,7 @@ _EXTRA_KEYS = (
 )
 
 
-def render_events(events: list[dict]) -> str:
+def render_events(events: list[dict[str, Any]]) -> str:
     """Format events as an aligned, human-readable table (oldest first)."""
     if not events:
         return "No activity recorded."
@@ -714,7 +717,7 @@ def render_events(events: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Register the activity / activity-log / activity-prune-worker verbs."""
     sp = sub.add_parser(
         "activity",
@@ -765,14 +768,15 @@ def add_parsers(sub) -> None:
     sp.add_argument("retention_days", help="Retention window in days")
 
 
-def cmd_activity(args) -> int:
+def cmd_activity(args: argparse.Namespace) -> int:
     """``agent-worktrees activity`` -- view the lifecycle log."""
     if getattr(args, "receipt_locator", None):
         from .handoff_prompt_receipt import prompt_receipt
 
         try:
+            # A missing project or worktree is rejected as invalid (ValueError).
             result = prompt_receipt(
-                cfg.active_project(), getattr(args, "worktree_id", None),
+                cfg.active_project() or "", getattr(args, "worktree_id", None) or "",
                 args.receipt_locator, legacy_path=log_path(),
             )
         except (OSError, ValueError):
@@ -802,7 +806,7 @@ def cmd_activity(args) -> int:
     return 0
 
 
-def cmd_activity_prune_worker(args) -> int:
+def cmd_activity_prune_worker(args: argparse.Namespace) -> int:
     """``agent-worktrees activity-prune-worker`` -- internal, hidden.
 
     Performs the actual synchronous rewrite dropped out of ``log_event()``'s
@@ -819,7 +823,7 @@ def cmd_activity_prune_worker(args) -> int:
     return 0
 
 
-def cmd_activity_log(args) -> int:
+def cmd_activity_log(args: argparse.Namespace) -> int:
     """``agent-worktrees activity-log`` -- append one event (launcher hook).
 
     Extra context is passed as repeatable ``--field key=value`` args.
@@ -846,7 +850,7 @@ def cmd_activity_log(args) -> int:
             file=sys.stderr,
         )
         return 1
-    fields: dict[str, object] = {}
+    fields: dict[str, str] = {}
     for item in getattr(args, "field", None) or []:
         if "=" in item:
             key, _, value = item.partition("=")
@@ -861,7 +865,7 @@ def cmd_activity_log(args) -> int:
             return 1
         try:
             result = prompt_receipt(
-                cfg.active_project(), worktree_id, fields.get("locator"),
+                cfg.active_project() or "", worktree_id, fields.get("locator", ""),
                 getattr(args, "session_id", None), record=True, legacy_path=log_path(),
             )
         except (OSError, ValueError):

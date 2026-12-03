@@ -107,10 +107,15 @@ class _Query:
     records: list[_Record]
     visible: _Snapshot
     size: int
+    indexes: OrderedDict[tuple[str, ...], _Index] = field(default_factory=OrderedDict)
 
 
+_QueryKey = tuple[str, str, tuple[str, ...], tuple[str, ...]]
 _cache: OrderedDict[tuple[str, str], _Entry] = OrderedDict()
-_queries: OrderedDict[tuple[str, str, tuple[str, ...], tuple[str, ...]], _Query] = OrderedDict()
+_queries: OrderedDict[_QueryKey, _Query] = OrderedDict()
+# Shared scans too large to retain: file identity and size when measured. An
+# appended file stays too large; a replaced or shrunken one is measured again.
+_oversized: OrderedDict[_QueryKey, tuple[int, int, int]] = OrderedDict()
 
 
 @lru_cache(maxsize=1)
@@ -187,26 +192,34 @@ def _index_key(rec: _Record, fields: tuple[str, ...]) -> tuple[str, ...] | None:
 def _matching_snapshot(entry: _Entry, match: dict[str, str] | None) -> _Snapshot:
     if not match:
         return entry.visible
+    return _indexed(entry.indexes, entry.visible, match)
+
+
+def _indexed(
+    indexes: OrderedDict[tuple[str, ...], _Index], visible: _Snapshot, match: dict[str, str],
+) -> _Snapshot:
+    """Select ``match`` from appendable history through lazy, bounded indexes."""
     fields = tuple(sorted(match))
-    index = entry.indexes.setdefault(fields, _Index())
+    index = indexes.setdefault(fields, _Index())
     # Direct indexing avoids islice's O(history) skip on every append.
-    for position in range(index.length, entry.visible.length):
-        rec = entry.complete[position]
+    for position in range(index.length, visible.length):
+        rec = visible.records[position]
         key = _index_key(rec, fields)
         if key is not None:
             index.buckets.setdefault(key, []).append(rec)
         index.length = position + 1
-    entry.indexes.move_to_end(fields)
-    while len(entry.indexes) > _MAX_INDEXES:
-        entry.indexes.popitem(last=False)
+    indexes.move_to_end(fields)
+    while len(indexes) > _MAX_INDEXES:
+        indexes.popitem(last=False)
     values = tuple(match[name] for name in fields)
     records = index.buckets.get(values, [])
-    tail = tuple(rec for rec in entry.visible.tail if _index_key(rec, fields) == values)
+    tail = tuple(rec for rec in visible.tail if _index_key(rec, fields) == values)
     return _Snapshot(records, len(records), tail)
 
 
 def read_jsonl(
     path: Path, *, errors: str = "strict", match: dict[str, str] | None = None,
+    shared: tuple[str, ...] = (),
 ) -> Sequence[_Record]:
     """Return a read-only parsed snapshot, reusing complete lines on append.
 
@@ -215,6 +228,12 @@ def read_jsonl(
     the new file's identity. Serializing cache fills also prevents an older
     concurrent reader from overwriting a newer cursor. Exact string-field
     matches use bounded, lazy indexes extended only with new complete records.
+
+    ``shared`` names ``match`` fields with a small value vocabulary. It changes
+    only caching, never the result: a log too large to retain is scanned once
+    per shared value, and the remaining fields select from lazy indexes over
+    that one cursor. Callers with many distinct values for the other fields
+    then stay within the bounded query cache instead of rescanning per value.
     """
     key = str(path), errors
     with _cache_lock:
@@ -224,7 +243,7 @@ def read_jsonl(
                 stamp = _stamp(handle)
                 if stamp[3] > _MAX_RETAINED_BYTES:
                     _cache.pop(key, None)
-                    return _read_unretained(handle, key, stamp, match)
+                    return _read_unretained(handle, key, stamp, match, shared)
                 if previous is not None and previous.stamp == stamp:
                     _cache.move_to_end(key)
                     return _matching_snapshot(previous, match)
@@ -372,6 +391,7 @@ def _scan(
 
 def _read_unretained(
     handle: BinaryIO, key: tuple[str, str], stamp: _Stamp, match: dict[str, str] | None,
+    shared: tuple[str, ...] = (),
 ) -> Sequence[_Record]:
     """Read a log too large to retain; caller holds ``_cache_lock``."""
     if not match:
@@ -381,13 +401,50 @@ def _read_unretained(
             return []
         complete, _, tail, _, _ = scanned
         return _Snapshot(complete, len(complete), tuple(tail))
+    narrowed = {name: match[name] for name in sorted(set(shared) & set(match))}
+    rest = {name: value for name, value in match.items() if name not in narrowed}
+    if not narrowed or not rest:
+        return _advance(handle, key, stamp, match)[0] or []
+    shared_key = _query_key(key, narrowed)
+    measured = _oversized.get(shared_key)
+    if measured is None or measured[:2] != stamp[:2] or stamp[3] < measured[2]:
+        visible, query = _advance(handle, key, stamp, narrowed)
+        if query is not None:
+            return _indexed(query.indexes, query.visible, rest)
+        if visible is None:
+            return []
+        _oversized[shared_key] = (stamp[0], stamp[1], stamp[3])
+        _oversized.move_to_end(shared_key)
+        while len(_oversized) > _MAX_QUERIES:
+            _oversized.popitem(last=False)
+        # Answer this call from the scan already made; later calls use the
+        # per-value cursors below, which stay small enough to retain.
+        fields = tuple(sorted(rest))
+        values = tuple(rest[name] for name in fields)
+        kept = [rec for rec in visible if _index_key(rec, fields) == values]
+        return _Snapshot(kept, len(kept))
+    return _advance(handle, key, stamp, match)[0] or []
+
+
+def _query_key(key: tuple[str, str], match: dict[str, str]) -> _QueryKey:
     fields = tuple(sorted(match))
-    values = tuple(match[name] for name in fields)
-    query_key = (*key, fields, values)
+    return (*key, fields, tuple(match[name] for name in fields))
+
+
+def _advance(
+    handle: BinaryIO, key: tuple[str, str], stamp: _Stamp, match: dict[str, str],
+) -> tuple[_Snapshot | None, _Query | None]:
+    """Advance one query cursor to ``stamp``.
+
+    Returns the visible snapshot (``None`` when the file shrank while being
+    read) and the retained query (``None`` when too large to keep).
+    """
+    query_key = _query_key(key, match)
+    fields, values = query_key[2], query_key[3]
     previous = _queries.get(query_key)
     if previous is not None and previous.stamp == stamp:
         _queries.move_to_end(query_key)
-        return previous.visible
+        return previous.visible, previous
     base = (
         previous
         if previous is not None
@@ -400,7 +457,7 @@ def _read_unretained(
     if scanned is None:
         _queries.pop(query_key, None)
         log.warning("Lifecycle log changed size while reading %s", key[0])
-        return []
+        return None, None
     decoded, consumed, tail, decoded_bytes, tail_bytes = scanned
     records = base.records if base is not None else []
     records.extend(decoded)
@@ -410,16 +467,21 @@ def _read_unretained(
     if len(records) > _MAX_QUERY_RECORDS or size > _MAX_QUERY_BYTES:
         # Too large to keep: answer this call, then rescan from scratch next time.
         _queries.pop(query_key, None)
-        return visible
-    _queries[query_key] = _Query(stamp, consumed, records, visible, complete_bytes)
+        return visible, None
+    query = _Query(
+        stamp, consumed, records, visible, complete_bytes,
+        base.indexes if base is not None else OrderedDict(),
+    )
+    _queries[query_key] = query
     _queries.move_to_end(query_key)
-    count = sum(len(query.visible) for query in _queries.values())
-    retained = sum(_retained(query) for query in _queries.values())
+    count = sum(len(cached.visible) for cached in _queries.values())
+    retained = sum(_retained(cached) for cached in _queries.values())
     while len(_queries) > _MAX_QUERIES or count > _MAX_QUERY_RECORDS or retained > _MAX_TOTAL_QUERY_BYTES:
         evicted = _queries.popitem(last=False)[1]
         count -= len(evicted.visible)
         retained -= _retained(evicted)
-    return visible
+    # Even if bounded eviction already dropped it, this call may use its indexes.
+    return visible, query
 
 
 def _retained(query: _Query) -> int:
@@ -431,6 +493,9 @@ def _drop_queries(path: str) -> None:
     for query_key in tuple(_queries):
         if query_key[0] == path:
             _queries.pop(query_key, None)
+    for query_key in tuple(_oversized):
+        if query_key[0] == path:
+            _oversized.pop(query_key, None)
 
 
 def clear() -> None:
@@ -438,6 +503,7 @@ def clear() -> None:
     with _cache_lock:
         _cache.clear()
         _queries.clear()
+        _oversized.clear()
 
 
 def invalidate(path: Path) -> None:
