@@ -119,8 +119,10 @@ some other repo" -- has a dedicated command:
   [--state open|closed|merged|all] [--live] [--json]
 ```
 
-- Scans **every project registered on this machine** (not just the current
-  one, and from any directory: it needs no project context) for worktrees
+- Scans the union of **adopted projects and registered repositories on this
+  machine**, including source-only repositories without adopting or enabling
+  agents in them. Duplicate registration is scanned once. It needs no current
+  project context and searches existing tracking stores for worktrees
   whose PR history (`prs`) names `--repo` (every repo when it's omitted),
   filtered by the locally tracked `--state` (default `open`).
 - `--json` always carries a versioned per-project envelope, `{"schema": 1,
@@ -132,7 +134,7 @@ some other repo" -- has a dedicated command:
   store can't be read is `failed` (the others still list), and `unreadable`
   counts record files that couldn't be loaded. With `--repo` it also keeps the
   `repo`, `state`, `live_checked` and `matches` keys. Exit 3 when the project
-  registry itself can't be read; with `--repo`, 1 when nothing matches;
+  or repository registry itself can't be read; with `--repo`, 1 when nothing matches;
   otherwise 0. `--live` needs `--repo`.
 - **Without `--live`** this is fast but a *candidate* list only: a
   worktree's locally tracked PR state can read `"open"` long after the PR

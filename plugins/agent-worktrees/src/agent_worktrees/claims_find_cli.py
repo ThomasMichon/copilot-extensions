@@ -28,8 +28,26 @@ same as `list --include-other-platforms` itself.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from typing import Any, Protocol
 
 from . import claims_owner, output
+
+
+class _NumberedPR(Protocol):
+    @property
+    def number(self) -> int | None: ...
+
+    @property
+    def url(self) -> str: ...
+
+
+class _RepositoryPR(Protocol):
+    @property
+    def repo(self) -> str: ...
+
+    @property
+    def url(self) -> str: ...
 
 
 def cmd_sweep_observation(args: argparse.Namespace, target: list[str]) -> int:
@@ -43,7 +61,7 @@ def cmd_sweep_observation(args: argparse.Namespace, target: list[str]) -> int:
     return pr_sweep_cli.run_pr_sweep([args.claim_repo, "--collect-only", "--json"])
 
 
-def _pr_number(pr) -> int | None:
+def _pr_number(pr: _NumberedPR) -> int | None:
     """The claim's PR number, falling back to parsing it out of ``url`` when
     unset -- some pre-existing records carry a stale/absent ``number`` even
     when the URL parses fine (issue #4086 calls this out explicitly).
@@ -66,7 +84,7 @@ def _pr_number(pr) -> int | None:
     return None
 
 
-def _pr_repo(pr) -> str:
+def _pr_repo(pr: _RepositoryPR) -> str:
     """The claim's ``owner/name`` (Azure DevOps: ``project/repo``), recovered
     from ``url`` when the record holds only a bare repo name, as some older
     records do. Empty when neither yields a slug."""
@@ -91,7 +109,7 @@ def _pr_repo(pr) -> str:
     return ""
 
 
-def _candidate_prs(repo: str, state: str) -> list[dict]:
+def _candidate_prs(repo: str, state: str) -> list[dict[str, Any]]:
     """Every locally-tracked PR claim in ``repo`` whose local ``state``
     matches (or all states, when ``state == "all"``).
 
@@ -101,7 +119,7 @@ def _candidate_prs(repo: str, state: str) -> list[dict]:
     host directly) before treating a match as authoritative.
     """
     wanted_repo = repo.strip().lower()
-    matches: list[dict] = []
+    matches: list[dict[str, Any]] = []
     for project, record in claims_owner._iter_records():
         for pr in record.prs or []:
             if wanted_repo not in ((pr.repo or "").strip().lower(), _pr_repo(pr).lower()):
@@ -156,8 +174,10 @@ def _live_pr_state(repo: str, number: int | None, project: str, provider_name: s
     return result.state
 
 
-def _apply_live_check(matches: list[dict], repo: str, state: str) -> list[dict]:
-    kept: list[dict] = []
+def _apply_live_check(
+    matches: list[dict[str, Any]], repo: str, state: str,
+) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
     for m in matches:
         live_state = _live_pr_state(
             repo, m["pr"].get("number"), m["project"], m["pr"].get("provider") or "",
@@ -202,7 +222,7 @@ def canonical_authority(endpoint: str) -> str | None:
     return f"{host}/{path}" if path else host
 
 
-def _authority_resolver(project: str):
+def _authority_resolver(project: str) -> Callable[[str, str], str | None]:
     """``(slug, provider_name) -> canonical authority | None``, from the same
     per-slug binding ``pr bar`` reads the PR through
     (``pr_config.resolve_repo_config_for_slug``), so a foreign repo's PR is
@@ -223,7 +243,10 @@ def _authority_resolver(project: str):
         if key not in cache:
             try:
                 resolution = pr_config.resolve_repo_config_for_slug(config, slug)
-                prcfg = resolution.repo_config.pr if resolution.resolved else None
+                prcfg = (
+                    resolution.repo_config.pr
+                    if resolution.resolved and resolution.repo_config is not None else None
+                )
                 # Provider and API base both from the binding ``pr bar`` reads
                 # through; the record's own provider only when the binding has none.
                 cache[key] = canonical_authority(providers.get_provider(
@@ -236,29 +259,28 @@ def _authority_resolver(project: str):
     return resolve
 
 
-def scan_projects(repo: str | None, state: str) -> list[dict]:
-    """Every adopted project's tracked PRs (in ``repo``, or every repo), each
+def scan_projects(repo: str | None, state: str) -> list[dict[str, Any]]:
+    """Every registered repository's tracked PRs (in ``repo``, or every repo), each
     project ``ok`` or ``failed`` on its own. Raises :class:`RegistryUnreadable`
     when there is no project list to scan. A record file that can't be loaded
     is counted (``unreadable``), never silently dropped: the list is then
     known to be incomplete."""
-    from . import installer
+    from . import allocation_link_discovery
 
     try:
-        registry = installer.read_projects_registry(strict=True)
+        projects = allocation_link_discovery.registered_projects()
     except Exception as exc:
         raise RegistryUnreadable(str(exc)) from exc
-    projects = registry.get("projects") if isinstance(registry, dict) else None
-    if not isinstance(projects, dict):
-        raise RegistryUnreadable("the project registry has no projects mapping")
     wanted = (repo or "").strip().lower() or None
-    out: list[dict] = []
-    for project in sorted(str(p) for p in projects if str(p)):
+    out: list[dict[str, Any]] = []
+    for project in sorted(projects):
         try:
             tracking_dir = claims_owner._tracking_dir(project)
             if tracking_dir is None:
                 raise RuntimeError("its project directory can't be resolved")
-            files = sorted(tracking_dir.glob("*.yaml")) if tracking_dir.exists() else []
+            if not tracking_dir.is_dir():
+                raise RuntimeError("its tracking directory is unavailable")
+            files = sorted(tracking_dir.glob("*.yaml"))
         except Exception as exc:  # noqa: BLE001 -- one project's failure is that project's
             out.append({"project": project, "status": "failed", "error": str(exc) or type(exc).__name__,
                         "prs": []})
@@ -282,14 +304,14 @@ def scan_projects(repo: str | None, state: str) -> list[dict]:
                 prs.append({"worktree_id": record.worktree_id,
                             "authority": authority(slug, pr.provider or "") if "/" in slug else None,
                             "repo": slug, "number": _pr_number(pr), "state": pr.state})
-        entry = {"project": project, "status": "ok", "prs": prs}
+        entry: dict[str, Any] = {"project": project, "status": "ok", "prs": prs}
         if unreadable:
             entry["unreadable"] = unreadable
         out.append(entry)
     return out
 
 
-def _emit_human(repo: str, state: str, live: bool, matches: list[dict]) -> None:
+def _emit_human(repo: str, state: str, live: bool, matches: list[dict[str, Any]]) -> None:
     if live:
         verified = (
             " (live-checked; entries with live=None could not be verified "
@@ -313,7 +335,7 @@ def _emit_human(repo: str, state: str, live: bool, matches: list[dict]) -> None:
             output.info(f"  owner_ref: {m['owner_ref']}")
 
 
-def _emit_projects_human(state: str, projects: list[dict]) -> None:
+def _emit_projects_human(state: str, projects: list[dict[str, Any]]) -> None:
     output.header(f"Tracked '{state}' PRs in every repo, across {len(projects)} project(s) "
                   "(local tracking -- stale entries possible)")
     for entry in projects:

@@ -8,7 +8,7 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** Independent proposal and implementation PRs
 - **Created:** 2026-12-03
-- **Status:** Draft
+- **Status:** Active
 - **Vision:** [PR capability](../../../visions/plugins/agent-worktrees/pull-requests/README.md), especially foreign-repository addressing and traceable provenance; [Agent fabric](../../../visions/agent-fabric/README.md)
 - **Umbrella issue:** #12957, bounded read-only CO1/CO2/CO6 slice
 
@@ -92,14 +92,14 @@ ownership remain binding.
 
 - [x] Find and claim the existing public issue; identify the adopted-project
   coverage seam and the already implemented repository sweep.
-- [ ] Land this proposal through normal review and required CI.
+- [x] Land this proposal through normal review and required CI.
 - [ ] Map the registered-repository inventory, source worktree tracking,
   controller binding and ordinary PR/worktree status consumers; select the
   smallest compatible shared read seam.
 
 ### Phase 2 - Complete selected ownership observations
 
-- [ ] Include registered source-only repositories in selected local reads
+- [x] Include registered source-only repositories in selected local reads
   without adopting them, enabling agents or probing additional venues.
   Report skipped, unavailable and unreadable stores separately.
 - [ ] Derive PR identity from its provider authority, repository and number;
@@ -137,7 +137,7 @@ ownership remain binding.
 
 ## Validation Plan
 
-- [ ] A registered source-only repository contributes its source worktrees
+- [x] A registered source-only repository contributes its source worktrees
   without a projects-registry entry, adoption write or agent launch; a
   duplicate registration is not double counted.
 - [ ] Same-looking PR numbers or branches on different provider authorities
@@ -162,9 +162,46 @@ ownership remain binding.
 
 ## Proposal
 
-Pending review. No implementation is authorized by this unmerged proposal.
+Accepted through [#15360](https://github.com/ThomasMichon/copilot-extensions/pull/15360).
+Implementation retains the read-only slice and all existing effect boundaries.
 
 ## Journal
+
+### 2026-12-03 - Source-only registry coverage implemented
+
+Claims discovery, reverse-claim lookup and the local repository sweep now
+reuse the existing registered-project union. Duplicate adoption/registration
+is deduplicated; missing stores are explicit errors, while unreadable
+registries preserve the existing failure path. The sweep uses the canonical
+tracking-directory resolver and retains its selected machine/environment
+snapshot and provider-authority joins.
+
+Focused validation passed 201 cases, including a registered source-only
+worktree with two open PRs, reverse claims, unchanged registry/record bytes,
+unreadable registries, missing stores and excluded/foreign observations.
+The six touched Python files pass the whole-file strict ratchet on both
+declared platforms; annotations do not admit the unchanged plugin as strict.
+Existing locality fixtures now supply the reporting context used by the
+record reader, with historical labels retained as explicit legacy inputs.
+
+This is only the coverage slice. The current controller/session summary,
+ordinary status navigation, implementation review, release and packaged
+execution remain open. No repository adoption, agent launch, claim mutation
+or runtime installation was performed.
+
+### 2026-12-03 - Proposal accepted; selected registry coverage first
+
+The proposal merged as `6485b715faf37b54b23bbce92616d4ab5fb4b419` after
+current-head Copilot approval and required checks. The source worktree
+reconciled to the reviewed plan. The initial approval-status evaluation
+predated the review; one ordinary author-owned rerun refreshed it successfully.
+
+The first implementation slice reuses
+`allocation_link_discovery.registered_projects`, the existing union of adopted
+projects and registered repositories, in claims discovery and the local sweep.
+It preserves their output schemas and selected-cell boundaries. Controller
+summaries and ordinary status navigation remain subsequent work, not completed
+by enumerating additional tracking stores.
 
 ### 2026-12-03 - Discovery slice proposed
 

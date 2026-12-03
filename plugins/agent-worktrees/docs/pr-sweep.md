@@ -11,6 +11,13 @@ mode needs no SSH or fleet service:
 & '<catalog argv[0]>' pr-sweep example/widgets --json
 ```
 
+Local discovery combines the adopted-project and repository registries,
+including registered source-only repositories. A repository present in both
+is scanned once. It reads existing tracking stores without adoption, agent
+launch or a new registry. Missing/unreadable stores remain coverage errors,
+not evidence of no worktrees; valid stores still contribute their records.
+The same registry union feeds `claims find pr` and local reverse-claim lookup.
+
 The GitHub inventory uses its native paginated provider transport and the
 repository's own credential binding. An unavailable scoped credential or a
 failed/malformed later page makes the provider inventory unknown, never zero.
@@ -76,10 +83,10 @@ resolves them to that selected machine/environment.
 Each selected remote cell uses one existing configured SSH connection and one
 batched `claims find pr --repo ... --state all --sweep-observation --json`
 read, with first-use provisioning disabled. The established non-launching
-claims namespace rejects the new option on older clients; the caller does not
+claims namespace rejects the observation option on older clients; the caller does not
 send an unknown launching verb or retry through another route. This internal
 observation option refuses mutating claim actions/options. Ordinary local
-`claims find pr` behavior is unchanged.
+`claims find pr` keeps its existing syntax and result envelope.
 
 `--timeout` bounds each caller-owned remote SSH process and its local
 descendants; it is not a production deadline change or proof that a failed
