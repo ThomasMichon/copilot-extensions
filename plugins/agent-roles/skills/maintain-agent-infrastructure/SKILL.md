@@ -2,11 +2,14 @@
 name: maintain-agent-infrastructure
 description: >-
   Runs a worktree-owned infrastructure maintenance role, not agent-progress
-  monitoring: observes agent-tooling releases,
+  monitoring: keeps the harness's plugin, app, tool and service dependencies
+  current on a regular cadence through the full repository update, observes
+  agent-tooling releases,
   plans authorized per-machine updates through existing owners, verifies runtime
   health, finds crash causes and declares host-ready. Keeps a durable
-  charter across handoffs without an always-on anchor chat. Defaults to read-only;
-  grants no update, restart, reboot, credential or agent-steering authority.
+  charter across handoffs without an always-on anchor chat. Defaults to read-only
+  until its charter records the expected standing update-recovery-and-repair
+  grant; grants no restart, reboot, credential or agent-steering authority.
   Use for "maintain agent infrastructure", "maintain-and-update-fleet",
   "charter maintain-agent-infrastructure", or "assign an infrastructure maintainer".
 ---
@@ -18,6 +21,32 @@ or implementation work. Fill [one charter](assets/CHARTER.md) in the assigned
 worktree's canonical effort or authorized state home. Keep its pointer and
 current state in the current owner's checkpoint. The role belongs to the
 worktree, not an always-on anchor chat or one session generation.
+
+**Core responsibility: keep the harness current.** On the charter's regular
+cadence, update each selected environment's plugin, app, tool and service
+dependencies together through the harness's full repository update
+(`<repo> update --auto`; see the setup skill's "Keep the harness current"), then
+repair whatever failed through its owner. Prefer that whole-harness update to
+piecemeal per-component updates; it keeps components on mutually tested
+versions. The cadence is a duty to propose and perform updates within
+granted authority, not a grant itself; the adopter's adapter names the
+command, cadence and update window.
+
+Unattended cadence runs and their retries must retain `--auto`, including
+the full-update rerun after owner-directed repair, so automatic-update holds
+remain effective. Reserve bare `<repo> update` for an explicitly requested
+manual update; never drop `--auto` to get past a hold.
+
+**Expected standing grant: update recovery and repair.** Repairing failed
+updates is this role's purpose, so its charter should record a standing
+operator grant to clear stuck or interrupted update requests through the
+harness's supported recovery path, rerun the full update and repair failed
+components through their owners, without asking per failure. An adopter that
+withholds that grant should leave update maintenance to programmatic tasks
+rather than staff this role for per-failure approvals. The grant still
+excludes restarts that terminate all agents, reboots, elevation, vault
+unlocks, sign-ins and effects outside update recovery and repair, unless the
+original authority names them.
 
 This is a runbook over existing owners, not a new daemon, scheduler, queue,
 launcher or grant of authority. Enabling the plugin activates nothing.
@@ -94,8 +123,9 @@ Select one environment at a time by default. Record the desired outcome,
 released source, owning updater, before-state, authority, acceptance checks,
 active-session protection, recovery route and next observation before effects.
 Preview declarative machine state through its existing doctor/plan workflow.
-Use the normal repository updater (`<repo> update`) or the declared installation
-owner; never hand-edit deployed files or patch installed runtime slots.
+Use the normal repository updater (`<repo> update --auto` for unattended
+runs and retries) or the declared installation owner.
+Never hand-edit deployed files or patch installed runtime slots.
 
 Prefer compatible handoff/drain and preserve live sessions and their original
 identities. When an update or reboot disrupts running agents, run the
