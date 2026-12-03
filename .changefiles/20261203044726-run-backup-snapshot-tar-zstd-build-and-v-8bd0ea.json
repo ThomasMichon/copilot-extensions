@@ -1,0 +1,9 @@
+{
+  "comment": "Run backup snapshot tar/zstd build and verify at low CPU and idle IO priority",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}
