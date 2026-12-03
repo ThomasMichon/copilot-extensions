@@ -35,6 +35,8 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import TracebackType
+from typing import Any
 
 from work_coalescing_singleton import CoalescingServer
 from work_coalescing_singleton import client as wcs_client
@@ -105,7 +107,9 @@ LINGER_SECONDS = 8.0
 SUBSCRIBER_TTL_SECONDS = 30.0
 
 
-def validated_refresh(assemble: Callable[[str, str], dict]) -> Callable[[str, str], dict]:
+def validated_refresh(
+    assemble: Callable[[str, str], dict[str, Any]],
+) -> Callable[[str, str], dict[str, Any]]:
     """Wrap a raw ``assemble(project, worktree_id) -> dict`` so every call
     validates both identities against path-traversal first, raising
     ``ValueError`` instead of ever reaching ``assemble``.
@@ -121,7 +125,7 @@ def validated_refresh(assemble: Callable[[str, str], dict]) -> Callable[[str, st
     and read outside the selected project's tracking directory.
     """
 
-    def _refresh(project: str, worktree_id: str) -> dict:
+    def _refresh(project: str, worktree_id: str) -> dict[str, Any]:
         if not _is_safe_identity_token(project) or not _is_safe_identity_token(worktree_id):
             raise ValueError("worktree_status refresh carries an unsafe project/worktree_id")
         return assemble(project, worktree_id)
@@ -131,8 +135,8 @@ def validated_refresh(assemble: Callable[[str, str], dict]) -> Callable[[str, st
 
 def build_cached_compute(
     cache: WorktreeStatusCache,
-    assemble: Callable[[str, str], dict],
-) -> Callable[[str, dict], dict]:
+    assemble: Callable[[str, str], dict[str, Any]],
+) -> Callable[[str, dict[str, Any]], dict[str, Any]]:
     """Wrap a raw fact-assembly function into a ``CoalescingServer``-shaped
     ``compute(kind, payload)`` callback that reads/refreshes through
     ``cache`` first.
@@ -154,7 +158,7 @@ def build_cached_compute(
     """
     assemble = validated_refresh(assemble)
 
-    def _compute(kind: str, payload: dict) -> dict:
+    def _compute(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         project = str(payload.get("project") or "")
         worktree_id = str(payload.get("worktree_id") or "")
         if not project or not worktree_id:
@@ -180,13 +184,15 @@ def build_cached_compute(
 
 
 class _WorktreeStatusServer(CoalescingServer):
-    def handle_request(self, kind, key, payload, deadline):
+    def handle_request(
+        self, kind: str, key: str, payload: dict[str, Any], deadline: float | None,
+    ) -> dict[str, Any]:
         scope = "forced" if payload.get("force") else "cached"
         return super().handle_request(kind, f"{scope}:{key}", payload, deadline)
 
 
 def start_server(
-    compute: Callable[[str, dict], dict],
+    compute: Callable[[str, dict[str, Any]], dict[str, Any]],
     *,
     on_idle: Callable[[], None] | None = None,
 ) -> CoalescingServer:
@@ -199,7 +205,7 @@ def start_server(
     )
 
 
-def rendezvous_fields(server: CoalescingServer) -> dict:
+def rendezvous_fields(server: CoalescingServer) -> dict[str, Any]:
     """Rendezvous fields namespaced so they never collide with the resident
     status-monitor's existing ``HookIpcServer``/``classify_daemon`` fields in
     the same lock file (see ``hook_ipc.HookIpcServer.rendezvous`` and
@@ -218,12 +224,15 @@ def rendezvous_fields(server: CoalescingServer) -> dict:
 #: ``worktree_status_cache.WorktreeStatusCache.sweep_due``). Independent of
 #: the cache's own TTL -- this only needs to run often enough that a
 #: demanded worktree rarely goes stale between sweeps, not on every request.
-SWEEP_INTERVAL_SECONDS = 10.0
+#: Entries only come due every ``DEFAULT_TTL_SECONDS`` (180s), so a 30s
+#: cadence keeps the staleness overshoot small while cutting the saturated
+#: refresh rate -- and its Git process spawns -- to a third of a 10s cadence.
+SWEEP_INTERVAL_SECONDS = 30.0
 
 
 def start_sweep_thread(
     cache: WorktreeStatusCache,
-    refresh: Callable[[str, str], dict],
+    refresh: Callable[[str, str], dict[str, Any]],
     *,
     interval: float = SWEEP_INTERVAL_SECONDS,
     stop_event: threading.Event | None = None,
@@ -268,7 +277,7 @@ def start_sweep_thread(
     return thread
 
 
-def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
+def endpoint_from_rendezvous(data: dict[str, Any] | None) -> tuple[str, int, str] | None:
     """Parse this module's rendezvous fields out of an already-read lock dict.
 
     Returns ``None`` for anything malformed or absent -- the caller's own
@@ -297,15 +306,15 @@ def endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
 
 def status_with_boot(
     *,
-    read_lock_data: Callable[[], dict | None],
+    read_lock_data: Callable[[], dict[str, Any] | None],
     ensure_monitor: Callable[[], bool] | None,
     key: str,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = REQUEST_DEADLINE_S,
     boot_wait_s: float = BOOT_WAIT_S,
     poll_interval_s: float = 0.1,
-) -> dict:
+) -> dict[str, Any]:
     """The full production sequence: dial, boot-and-wait if no resident
     monitor is currently publishing a worktree-status endpoint, then send one
     coalesced request carrying a fresh per-call client id (so the daemon's
@@ -349,13 +358,13 @@ def status_with_boot(
 
 
 def status_via_daemon(
-    lock_data: dict | None,
+    lock_data: dict[str, Any] | None,
     *,
     key: str,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = REQUEST_DEADLINE_S,
-) -> dict:
+) -> dict[str, Any]:
     """Try a live daemon (per ``lock_data``'s rendezvous fields) first, else
     run ``fallback`` immediately. Never boots a daemon itself.
 
@@ -412,21 +421,23 @@ class InProcessRuntime:
         self._sweep_thread: threading.Thread | None = None
         self._sweep_active = threading.Event()
 
-    def start(self, cache_path: Path, assemble: Callable[[str, str], dict], *, cleanup_owner=None) -> None:
+    def start(
+        self, cache_path: Path, assemble: Callable[..., dict[str, Any]], *,
+        cleanup_owner: object | None = None,
+    ) -> None:
         try:
             if cleanup_owner is not None:
                 raw_assemble = assemble
                 assemble = lambda project, worktree_id: raw_assemble(
                     project, worktree_id, cleanup_owner=cleanup_owner,
                 )
-            options = {"cleanup_owner": cleanup_owner} if cleanup_owner is not None else {}
-            self.cache = WorktreeStatusCache(cache_path, **options)
+            self.cache = WorktreeStatusCache(cache_path, cleanup_owner=cleanup_owner)
             self.server = start_server(build_cached_compute(self.cache, assemble))
             self.server.start()
             self._sweep_thread = start_sweep_thread(
                 self.cache, validated_refresh(assemble), stop_event=self._sweep_stop,
                 finished_event=self._sweep_finished,
-                **({"activity_event": self._sweep_active} if cleanup_owner is not None else {}),
+                activity_event=self._sweep_active if cleanup_owner is not None else None,
             )
         except BaseException as exc:
             # A partial failure (e.g. the sweep thread fails to start after
@@ -443,7 +454,7 @@ class InProcessRuntime:
             if not isinstance(exc, Exception):
                 raise
 
-    def lock_extra(self) -> dict:
+    def lock_extra(self) -> dict[str, Any]:
         """Rendezvous fields to merge into the monitor's lock file, or an
         empty dict when the server never came up."""
         if self.server is None:
@@ -506,10 +517,10 @@ class InProcessRuntime:
         """
         server, sweep_thread, cache = self.server, self._sweep_thread, self.cache
         sweep_finished, sweep_stop = self._sweep_finished, self._sweep_stop
-        error = None
-        traceback = None
+        error: BaseException | None = None
+        traceback: TracebackType | None = None
 
-        def complete(operation):
+        def complete(operation: Callable[[], object]) -> object:
             nonlocal error, traceback
             retry = False
             while True:
@@ -534,7 +545,7 @@ class InProcessRuntime:
                 complete(lambda: server.close_admission("shutdown"))
                 complete(server.close)
 
-        def settle():
+        def settle() -> None:
             while True:
                 if sweep_thread is not None:
                     # Interrupted Thread.join can mark a live CPython thread
