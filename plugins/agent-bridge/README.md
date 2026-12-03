@@ -1220,6 +1220,15 @@ receiving export and already-running legacy hosts keep their original
 disconnect-reaping contract; reconnect never replaces them just to change
 lifetime policy.
 
+Fresh CodeSpace children and replacement hosts preserve the resolved session's
+Copilot arguments after provider defaults and prepared plugin directories.
+Arguments are shell-quoted individually and never written back into shared
+provider metadata. Explicit target/request environment overrides apply only to
+the remote child, not provisioning or the Session Host; the controller process
+environment is not copied. Request values retain their resolved precedence over
+target defaults, while Bridge owns `AGENT_BRIDGE_SESSION_ID`. Reattaching to a
+running child does not relaunch it or change its launch settings.
+
 Fresh portable mux receiving also carries that canonical compact core in its
 existing support archive. Packaging builds it in a fresh private directory,
 not the shared temporary cache; reproducible archive metadata keeps unchanged

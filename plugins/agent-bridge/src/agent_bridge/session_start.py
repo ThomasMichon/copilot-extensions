@@ -670,6 +670,7 @@ class _SessionStartMixin:
                             cs_target, cs_spawner.transport, prelude=relay_prelude,
                             controller_cwd=controller_cwd, prepare_plugins=prepare_venue_plugins,
                             append_plugin_dirs=_append_plugin_dirs,
+                            copilot_args=target.copilot_args,
                         )
                     if parity_fault:
                         acp_command = _failed_acp_handshake_command()

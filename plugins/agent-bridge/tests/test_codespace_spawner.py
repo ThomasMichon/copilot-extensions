@@ -319,7 +319,10 @@ async def test_dynamic_hook_created_checkout_full_start_sequence(
 
     def launch(bundle, state, log, argv, **kwargs):
         assert kwargs["cwd"] == "/runtime/hook-created"
-        assert argv[-1] == "SYNTHETIC_PRELUDE;cd /runtime/hook-created && copilot --acp"
+        assert shlex.split(argv[-1].split(";", 1)[1]) == [
+            "cd", "/runtime/hook-created", "&&", "copilot", "--acp",
+            "--agent", "provider default", "--agent", "session's agent; $(false)",
+        ]
         events.append("child")
         return "LAUNCH"
 
@@ -357,7 +360,7 @@ async def test_dynamic_hook_created_checkout_full_start_sequence(
         return SimpleNamespace(is_running=False), "acp"
 
     monkeypatch.setattr(session_manager, "_connect_via_session_host", connect)
-    target = SpawnTarget(type="command", codespace={
+    target = SpawnTarget(type="command", copilot_args=["--agent", "provider default"], codespace={
         "name": "synthetic", "repo": "example/project", "workspace_folder": "/workspaces/conventional",
         "acp_command": (
             'cd "${CODESPACE_VSCODE_FOLDER:-.}" && copilot --acp'
@@ -366,10 +369,14 @@ async def test_dynamic_hook_created_checkout_full_start_sequence(
     })
     try:
         if mode == "fresh":
-            session = await session_manager.start_session(target)
+            session = await session_manager.start_session(
+                target, copilot_args=["--agent", "session's agent; $(false)"],
+            )
+            assert target.copilot_args == ["--agent", "provider default"]
             assert session.status == (SessionStatus.IDLE if hook_creates_checkout else SessionStatus.FAILED)
         else:
             import asyncio
+            target.copilot_args += ["--agent", "session's agent; $(false)"]
             session = SimpleNamespace(
                 session_id="replacement", target=target, event_log=SimpleNamespace(append=lambda *a: None),
                 mcp_servers=[], acp_session_id="old-acp", model_override=None, effort_override=None,
@@ -617,6 +624,102 @@ def test_build_remote_launch_threads_reap_bounds():
     assert "--active-reap-seconds 1800.0" in cmd
 
 
+def test_remote_launch_scopes_and_quotes_child_environment():
+    import shlex
+
+    child = ["bash", "-lc", "export RELAY_READY=1; copilot --acp"]
+    environment = {"SESSION_SETTING": "space ' quote; $(false)\nnext", "EMPTY": "", "-OPTION": "literal"}
+    command = sp.build_remote_launch(
+        "/host.pyz", "/state/host.json", "/state/host.log", child,
+        env=environment, nonce="host-nonce",
+    )
+    words = shlex.split(shlex.split(command)[2])
+    separator = words.index("--")
+    expected = ["env", "--", *(f"{key}={value}" for key, value in environment.items()), *child]
+    assert words[separator + 1:separator + 1 + len(expected)] == expected
+    assert not any(word.startswith("SESSION_SETTING=") for word in words[:separator])
+    assert words[words.index("setsid") - 1] == f"{sp._NONCE_ENV}=host-nonce"
+    assert child == ["bash", "-lc", "export RELAY_READY=1; copilot --acp"]
+
+
+@pytest.mark.asyncio
+async def test_prepared_child_settings_round_trip_through_native_shell(monkeypatch):
+    import shlex
+    from unittest.mock import AsyncMock
+
+    from agent_procutil import no_window_flags
+    from agent_bridge.session_host.codespace_transport import codespace_child_preparer
+    from agent_bridge.session_manager import _append_plugin_dirs
+
+    bash = shutil.which("bash")
+    if sys.platform == "win32":
+        git = shutil.which("git")
+        bash = str(Path(git).resolve().parent.parent / "bin" / "bash.exe") if git else None
+    if not bash or not Path(bash).is_file():
+        pytest.skip("requires native Bash")
+    transport = AsyncMock()
+    transport.run.return_value = (0, "", "")
+    value = "space ' quote; $(printf injected)\nnext"
+    target = {"workspace_folder": "/workspaces/project", "acp_command": "printf '%s\\0' \"$SESSION_SETTING\""}
+    prepare = codespace_child_preparer(
+        target, transport, prelude="export RELAY_READY=1; ", controller_cwd=None,
+        prepare_plugins=AsyncMock(return_value=["/prepared plugins"]),
+        append_plugin_dirs=_append_plugin_dirs, copilot_args=["--agent", value, ""],
+    )
+    argv = await prepare([])
+    # Avoid login-profile side effects in this local control; production uses -lc.
+    argv[0:2] = [bash, "--noprofile", "--norc", "-c"]
+    command = sp.build_remote_launch(
+        "/host.pyz", "/host.json", "/host.log", argv, env={"SESSION_SETTING": value},
+    )
+    words = shlex.split(shlex.split(command)[2])
+    start = words.index("--") + 1
+    child = words[start:words.index("</dev/null")]
+    result = subprocess.run(
+        [bash, "--noprofile", "--norc", "-c", shlex.join(child)],
+        capture_output=True, timeout=10, creationflags=no_window_flags(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.decode().split("\0") == [
+        value, "--plugin-dir=/prepared plugins", "--agent", value, "", "",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_remote_connection_forwards_only_resolved_session_environment(
+    session_manager, monkeypatch, permitted_provider_hosting,
+):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from agent_bridge.transport import SpawnTarget
+
+    monkeypatch.setenv("CONTROLLER_ONLY", "must-not-cross-boundary")
+    target = SpawnTarget(type="command", env={
+        "SESSION_SETTING": "request wins", "AGENT_BRIDGE_SESSION_ID": "not-the-owner",
+    }, codespace={"name": "synthetic", "repo": "example/project"})
+    before = dict(target.env)
+    spawner = MagicMock()
+    spawner.prepare_child = None
+    spawner.spawn = AsyncMock(side_effect=RuntimeError("recorded-before-host-launch"))
+    with pytest.raises(RuntimeError, match="recorded-before-host-launch"):
+        await session_manager._connect_via_session_host(
+            target, tracker=MagicMock(), session_id="owning-session",
+            on_acp_event=lambda *a: None, permission_callback=None,
+            spawner=spawner, remote_child_argv=["bash", "-lc", "copilot --acp"],
+            remote_cwd="/workspaces/project",
+        )
+    assert spawner.spawn.await_args.kwargs["env"] == {
+        "SESSION_SETTING": "request wins", "AGENT_BRIDGE_SESSION_ID": "owning-session",
+    }
+    assert target.env == before
+
+
+@pytest.mark.parametrize("environment", [{"": "x"}, {"BAD=KEY": "x"}, {"BAD\0KEY": "x"}, {"KEY": "x\0"}])
+def test_remote_launch_rejects_invalid_environment(environment):
+    with pytest.raises(ValueError, match="Invalid remote child environment"):
+        sp.build_remote_launch("/host.pyz", "/host.json", "/host.log", ["copilot"], env=environment)
+
+
 # -- spawn happy path -----------------------------------------------------
 @pytest.mark.asyncio
 async def test_codespace_spawner_ships_launches_forwards(monkeypatch):
@@ -626,6 +729,7 @@ async def test_codespace_spawner_ships_launches_forwards(monkeypatch):
     t = _FakeTransport(state)
     spawned = await sp.CodeSpaceSpawner(t, ready_timeout=5).spawn(
         ["copilot", "--acp", "--stdio"], session_id="sess1",
+        env={"SESSION_SETTING": "session's value"},
     )
 
     assert spawned.local_port == 49555
@@ -640,6 +744,14 @@ async def test_codespace_spawner_ships_launches_forwards(monkeypatch):
     assert any(c.startswith("python3 -I -S ") and "--support-json" in c for c in t.runs)
     # a detached launch ran, carrying the nonce via env
     assert any("setsid nohup" in c for c in t.runs)
+    import shlex
+
+    launch = next(c for c in t.runs if "setsid nohup" in c)
+    words = shlex.split(shlex.split(launch)[2])
+    separator = words.index("--")
+    assert words[separator + 1:separator + 7] == [
+        "env", "--", "SESSION_SETTING=session's value", "copilot", "--acp", "--stdio",
+    ]
     assert any(sp._NONCE_ENV in c for c in t.runs)
     # endpoint descriptor is durable + carries the transport's extra
     ep = spawned.endpoint

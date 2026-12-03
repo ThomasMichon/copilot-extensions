@@ -232,6 +232,7 @@ def build_remote_launch(
     unexpected_reap_seconds: float = 60.0,
     active_reap_seconds: float = 0.0,
     policy_context: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> str:
     """Assemble the far-side bash command that launches a survivable Host.
 
@@ -281,6 +282,12 @@ def build_remote_launch(
         host_cmd += f"--cwd {shlex.quote(cwd)} "
     if policy_context is not None:
         host_cmd += f"--repository-policy-context {shlex.quote(policy_context)} "
+    if env:
+        for key, value in env.items():
+            if not key or "=" in key or "\0" in key or "\0" in value:
+                raise ValueError("Invalid remote child environment")
+        # Scope explicit overrides to the child, never the Host or provisioning.
+        child_argv = ["env", "--", *(f"{key}={value}" for key, value in env.items()), *child_argv]
     host_cmd += "-- " + " ".join(shlex.quote(a) for a in child_argv)
     env_prefix = f"{_NONCE_ENV}={shlex.quote(nonce)} " if nonce else ""
     launch = (
@@ -476,6 +483,7 @@ class CodeSpaceSpawner:
             unexpected_reap_seconds=self._unexpected_reap_seconds,
             active_reap_seconds=self._active_reap_seconds,
             policy_context=policy_context,
+            env=env if self.boundary == "codespace" else None,
         )
         try:
             rc, out, err = await self._transport.run(

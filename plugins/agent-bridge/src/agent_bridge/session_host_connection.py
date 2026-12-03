@@ -116,7 +116,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             # so there is no local worktree to resolve -- the Spawner is handed
             # the remote copilot argv + remote cwd directly, and the far-side
             # Session Host owns copilot's stdio as a clean local pipe there.
-            args, work_dir, env = remote_child_argv, remote_cwd, {}
+            args, work_dir, env = remote_child_argv, remote_cwd, dict(target.env)
         else:
             args, work_dir, env = (
                 prepared_local_launch.resolve(target, session_id)

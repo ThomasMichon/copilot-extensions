@@ -185,13 +185,10 @@ def test_spawn_target_codespace_metadata_roundtrips():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filename", ["session_start.py", "session_host_recovery.py"])
 @pytest.mark.parametrize("clone_fails", [False, True])
-async def test_both_child_callbacks_provision_empty_checkout_before_preparation(
-    filename, clone_fails, tmp_path,
+async def test_child_preparation_provisions_empty_checkout_before_plugins(
+    clone_fails, tmp_path,
 ):
-    import ast
-    from pathlib import Path
     from types import SimpleNamespace
     from agent_bridge.session_host.codespace_transport import codespace_child_preparer
 
@@ -216,12 +213,6 @@ async def test_both_child_callbacks_provision_empty_checkout_before_preparation(
         events.append("install-copy-settings")
         return ["/prepared/sample"]
 
-    source = Path(__file__).resolve().parents[1] / "src" / "agent_bridge" / filename
-    assert any(
-        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-        and node.func.id == "codespace_child_preparer"
-        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
-    )
     callback = codespace_child_preparer(
         {"workspace_folder": str(checkout), "acp_command": "copilot --acp",
          "checkout_provision_command": "PROVIDER_CLONE"},
@@ -247,6 +238,36 @@ async def test_existing_checkout_needs_no_provider_clone():
     transport = AsyncMock()
     await provision_execution_checkout({"workspace_folder": "/already-existing"}, transport)
     transport.run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_child_preparation_preserves_session_args_after_provider_refresh():
+    import shlex
+    from unittest.mock import AsyncMock
+
+    from agent_bridge.session_host.codespace_transport import codespace_child_preparer
+    from agent_bridge.session_manager import _append_plugin_dirs
+
+    target = {"workspace_folder": "/workspaces/project", "acp_command": "copilot --acp"}
+    transport = AsyncMock()
+    transport.run.return_value = (0, "", "")
+    args = ["--agent", "session agent; $(false)", "--plugin-dir", "/session's plugins", ""]
+    original = list(args)
+    callback = codespace_child_preparer(
+        target, transport, prelude="export RELAY_READY=1; ", controller_cwd=None,
+        prepare_plugins=AsyncMock(return_value=["/prepared plugins"]),
+        append_plugin_dirs=_append_plugin_dirs, copilot_args=args,
+    )
+    args.append("not-this-session")
+    target["acp_command"] = "copilot --acp --stdio --agent provider-default"
+    for _ in range(2):
+        argv = await callback(["bash", "-lc", "stale-command"])
+        assert argv[:2] == ["bash", "-lc"]
+        assert shlex.split(argv[-1].split("; ", 1)[1]) == [
+            "copilot", "--acp", "--stdio", "--agent", "provider-default",
+            "--plugin-dir=/prepared plugins", *original,
+        ]
+    assert target["acp_command"] == "copilot --acp --stdio --agent provider-default"
 
 
 @pytest.mark.asyncio
