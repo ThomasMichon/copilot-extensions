@@ -8,8 +8,8 @@
 - **Repo:** copilot-extensions
 - **Branch(es):** Independent proposal and implementation PRs
 - **Created:** 2026-12-03
-- **Status:** Active
-- **Vision:** [PR capability](../../../visions/plugins/agent-worktrees/pull-requests/README.md), especially foreign-repository addressing and traceable provenance; [Agent fabric](../../../visions/agent-fabric/README.md)
+- **Status:** Done
+- **Vision:** [PR capability](../../../../visions/plugins/agent-worktrees/pull-requests/README.md), especially foreign-repository addressing and traceable provenance; [Agent fabric](../../../../visions/agent-fabric/README.md)
 - **Umbrella issue:** #12957, bounded read-only CO1/CO2/CO6 slice
 
 ## Guiding Intent
@@ -38,7 +38,7 @@ an orphan verdict or authority to adopt another author's work.
 - **Delegates:** None assigned.
 - **Handoff:** Preserve this effort's open items and claim scope; an accepted
   transfer is explicit, never inferred from an idle session.
-- The [existing repository sweep](../../2026/10/25%20repository-pr-fleet-sweep/README.md)
+- The [existing repository sweep](../../10/25%20repository-pr-fleet-sweep/README.md)
   remains the one-shot provider-census and selected-cell observation owner.
   Compose it rather than replacing it.
 - The rest of #12957 remains open. This slice does not take CO3/CO4 backfill
@@ -127,12 +127,12 @@ ownership remain binding.
 
 - [x] Run focused tests, source lint, install-contract and documentation
   checks; add the required changefile for each changed plugin.
-- [ ] Drive implementation review and required CI through provider-confirmed
+- [x] Drive implementation review and required CI through provider-confirmed
   merge; reconcile the source worktree and its own obligations.
-- [ ] Verify release inclusion and exercise the ordinary packaged command in
+- [x] Verify release inclusion and exercise the ordinary packaged command in
   an isolated synthetic environment. Record any separately authorized native
   venue evidence and unavailable lanes without starting another owner's agent.
-- [ ] Reconcile all Plan/Validation items and archive this source effort;
+- [x] Reconcile all Plan/Validation items and archive this source effort;
   report remaining #12957 requirements without closing the umbrella.
 
 ## Validation Plan
@@ -153,10 +153,10 @@ ownership remain binding.
 - [x] Ordinary status uses the shared snapshot economically, without a
   provider request per stale candidate, an unconditional fleet scan or a
   mandatory optional service.
-- [ ] Existing consumers accept the additive contract; focused tests and
+- [x] Existing consumers accept the additive contract; focused tests and
   packaged native command execution cover success and explicit unknown or
   unavailable outcomes. No production installation is claimed from mocks.
-- [ ] Actual review, required CI, merge, release evidence and source-claim
+- [x] Actual review, required CI, merge, release evidence and source-claim
   settlement are recorded separately. No backfill, release, merge privilege
   or lifecycle effect is inferred from finding an owner.
 
@@ -168,6 +168,57 @@ Implementation retains the read-only slice and all existing effect boundaries.
 ## Journal
 
 - [2026-12-03 - Ordinary navigation implemented](journal/2026/12.03%20ordinary-navigation.md)
+
+### 2026-12-03 - Released package qualified; source effort completed
+
+Promotion [run 47220805321](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47220805321)
+succeeded and published Main commit
+`68cec205b86cb4c77f7e9eb20d7469a0c2f60ee4`, including implementation
+commit `2867699104ddc24febee68063a0ebbb38624e302`. The released
+`agent-worktrees` version is `1.30.74-dev1`. Both ownership-status modules in
+the released wheel match the selected Main blobs exactly.
+
+The canonical release index and bundle attestations passed verification.
+All 20 bundled wheel hashes were checked before an offline installation into
+a private copy of an existing dependency environment. The selected interpreter
+prefix, import location and installed package version were verified before
+executing the ordinary packaged `pr-status --no-live --json` command.
+
+Three native Windows synthetic cases passed: current, stale and unavailable
+controller bindings. Each retains two open PRs, a separate merged entry,
+explicit refresh routing and `liveness: not-observed`; every input record's
+bytes remain unchanged. The bounded supervisor reported exit zero and verified
+descendant cleanup. An initial launcher-quoting error and an incorrectly located
+synthetic registry were corrected in the test driver only; the passing run
+reused the same released package without changing product code or assertions.
+
+This completes the reviewed source and isolated packaged-command scope.
+No shared-host update, production installation or live-agent qualification is
+claimed. No separately authorized WSL packaged run was available. Adopter
+rollout remains with its existing owners rather than becoming an implicit
+effect of this archive.
+
+The implementation PRs are merged and their source PR claims are settled.
+This archive still follows ordinary review and CI before its own source
+worktree settlement. #12957 remains open: CO3/CO4 backfill or repair, CO5
+terminal settlement, CO7 routing changes and the rest of CO8 were never part
+of this bounded CO1/CO2/CO6 discovery slice.
+
+### 2026-12-03 - Ordinary navigation merged; release qualification next
+
+The navigation slice merged through
+[#15374](https://github.com/ThomasMichon/copilot-extensions/pull/15374)
+as `2867699104ddc24febee68063a0ebbb38624e302`. Copilot approved the final
+head with no open findings; all five review threads are resolved. Required
+checks passed after one ordinary refresh of an approval evaluation that
+predated the review. Managed completion verified the merge without bypassing
+the review gate. The source reconciled and its terminal PR claim is released.
+
+The release snapshot `78ab149286b7f21b56eb22d8267e7f3fe55e2d16` does not
+yet contain ordinary-status ownership integration. The next acceptance item
+is release inclusion, then the ordinary packaged CLI against isolated
+current, stale and unavailable fixtures with two open PRs. No production
+update, installation or live-owner proof follows from this merge.
 
 ### 2026-12-03 - Controller snapshot merged; ordinary navigation next
 
