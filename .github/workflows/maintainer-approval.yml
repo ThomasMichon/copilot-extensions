@@ -1,0 +1,88 @@
+# Publishes the author-aware `maintainer-approval` check on every open PR into
+# `dev` (policy and decision logic: .github/actions/maintainer-approval.cjs).
+#
+# Why a check instead of CODEOWNERS review: GitHub's code-owner requirement
+# cannot exempt a Maintainer's own PR (another code owner must approve), and a
+# ruleset bypass binds to the merging actor, not the PR author. This check
+# encodes the policy directly:
+#   * non-Maintainer author -> a Maintainer must approve the exact current head;
+#   * Maintainer author     -> a completed Copilot review (or a Maintainer
+#                              approval) on the current head is enough;
+#   * a Maintainer's latest CHANGES_REQUESTED review blocks either case.
+#
+# Trust model (same as workflow-lockdown-guard.yml): `pull_request_target`
+# and `workflow_run` always run the definition from the default branch
+# (`main`), and the evaluator is loaded from `github.workflow_sha`, never the
+# PR head. PR content is only read as inert API data. The Maintainer roster is
+# read from the base branch's CODEOWNERS.
+#
+# Review events: a `pull_request_review` run from a fork PR gets a read-only
+# token and cannot publish a check run, so reviews are bridged through the
+# token-less "Maintainer approval review signal" workflow and re-evaluated
+# here via `workflow_run`. The bridge payload only selects which PRs to
+# re-evaluate; every decision re-reads the PR and its reviews from the API.
+# If a first-time contributor's review-signal run is waiting for approval,
+# dispatch this workflow manually with the PR number.
+#
+# The job is deliberately NOT named `maintainer-approval`: the required
+# context is the check run this job creates, and a job of the same name would
+# report its own (always-successful) status under that context.
+name: Maintainer approval
+
+on:
+  pull_request_target:
+    branches: [dev]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  workflow_run:
+    workflows: ["Maintainer approval review signal"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: "Re-evaluate this open dev pull request"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+
+concurrency:
+  group: >-
+    maintainer-approval-${{ github.repository }}-${{
+      github.event.pull_request.number ||
+      inputs.pull_request_number ||
+      github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    name: evaluate-maintainer-approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions
+      - name: Publish maintainer-approval check
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const gate = require("./.github/actions/maintainer-approval.cjs");
+            if (context.eventName === "workflow_run") {
+              const run = context.payload.workflow_run;
+              const numbers = (run.pull_requests || []).map((pr) => pr.number);
+              await gate.reconcileHead({ github, context, core, headSha: run.head_sha, numbers });
+              return;
+            }
+            const raw = context.eventName === "workflow_dispatch" ?
+              context.payload.inputs.pull_request_number :
+              String(context.payload.pull_request.number);
+            if (!/^[1-9][0-9]*$/.test(String(raw || "").trim())) {
+              core.setFailed(`Invalid pull request number: ${raw}`);
+              return;
+            }
+            await gate.publish({ github, context, core, number: Number(raw) });

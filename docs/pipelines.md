@@ -1121,6 +1121,54 @@ approval counts, not all of them):
   exists rather than naming dynamic matrix jobs directly) apply to
   everyone with no bypass, including every Maintainer.
 
+#### Author-aware `maintainer-approval` check
+
+GitHub cannot express "code-owner review only for non-Maintainer authors":
+`require_code_owner_review` demands approval from a code owner *other than*
+the author, so a Maintainer's own PR stays `REVIEW_REQUIRED` even after
+Copilot approves, and the ruleset bypass above binds to the merging actor
+rather than the author. The `maintainer-approval` check
+(`.github/workflows/maintainer-approval.yml`, logic in
+`.github/actions/maintainer-approval.cjs`) encodes the intended policy
+directly, as a check run on the PR's current head:
+
+- **Non-Maintainer author:** passes only when a Maintainer other than the
+  author has an `APPROVED` review whose `commit_id` is the exact current
+  head. Approving an earlier commit does not count; every push needs a fresh
+  Maintainer approval. Copilot's approval never counts here.
+- **Maintainer author:** passes when Copilot has completed a review
+  (`APPROVED` or `COMMENTED`) on the current head, or another Maintainer
+  approved it. Resolving Copilot's Medium/High findings remains the author's
+  responsibility per `CONTRIBUTING.md`; the check does not grade them.
+- **Either author:** a Maintainer's latest `CHANGES_REQUESTED` review fails
+  the check until that Maintainer approves or the review is dismissed.
+
+The Maintainer roster is the root `*` entry of `.github/CODEOWNERS` on
+`dev`, never the PR head. The workflow runs from the default branch
+(`pull_request_target` / `workflow_run`) and loads the evaluator from
+`github.workflow_sha`; it never executes PR content. Review events reach it
+through the token-less "Maintainer approval review signal" workflow, because
+fork-PR review runs cannot write check runs. If a first-time contributor's
+signal run waits for Actions approval, run **Maintainer approval** manually
+with the PR number.
+
+**Rollout (staged):** until the ruleset switch below, the check is advisory
+and the CODEOWNERS review gate above still applies. The switch happens only
+after the check has reported correctly on a real PR post-promotion (the same
+bootstrap order as the workflow/CODEOWNERS lockdown): the review-required
+ruleset drops `require_code_owner_review` and sets
+`required_approving_review_count` to 0, and `maintainer-approval` joins the
+no-bypass required-check ruleset pinned to the GitHub Actions integration.
+After the switch, a Maintainer's own PR no longer reads `REVIEW_REQUIRED`;
+agents read the `maintainer-approval` check instead of `reviewDecision`.
+This supersedes the earlier attempt to split the code-owner exception into a
+separate App-bypass ruleset, which was rolled back and stays disabled.
+
+The check shares the lockdown guard's structural limitation: a required
+status check matches by context name, so a forged same-named check from an
+edited `pull_request` workflow is a residual risk, mitigated by that guard
+(only the owner may change workflows) and the integration pin.
+
 #### Review escape hatch is separate from CI enforcement
 
 The `dev` classic protection's `enforce_admins` setting is enabled. An owner
