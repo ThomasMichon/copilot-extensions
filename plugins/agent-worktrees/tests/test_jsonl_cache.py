@@ -456,6 +456,52 @@ def test_oversized_shared_scan_falls_back_to_bounded_per_value_cursors(
     assert scanned[-1] == ("event",)
 
 
+@pytest.mark.parametrize("shared", [(), ("event",)])
+@pytest.mark.parametrize("threshold", [1 << 30, 16])
+def test_non_object_records_never_match_exact_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int, shared: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", threshold)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b'["hit"]\n{"event":"hit","worktree_id":"wt-1","i":1}\n"hit"\n{"event":"hit","worktree_id":"wt-2"}\n')
+    got = jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-1"}, shared=shared)
+    assert [rec["i"] for rec in got] == [1]
+
+
+@pytest.mark.parametrize(("per_event", "expected"), [
+    # Both shared cursors fit within their share of the aggregate budget.
+    (18, [("event",)] * 2),
+    # Each fits a per-query cursor but not both together: fall back to
+    # per-worktree cursors instead of evicting one another on every call.
+    (60, [("event",)] * 2 + [("event", "worktree_id")] * 4),
+])
+def test_alternating_shared_cursors_stay_within_the_aggregate_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, per_event: int, expected: list[tuple[str, ...]],
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_RECORDS", 100)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b"".join(
+        json.dumps({"event": event, "worktree_id": f"wt-{i % 6}", "i": i}).encode() + b"\n"
+        for i in range(per_event) for event in ("spawn", "retire")
+    ) + b'{"event":"noise"}\n' * 100)
+    scanned: list[tuple[str, ...]] = []
+    scan = jsonl_cache._scan
+
+    def counted_scan(handle: BinaryIO, offset: int, size: int, errors: str, fields: tuple[str, ...], values: tuple[str, ...]) -> Any:
+        scanned.append(fields)
+        return scan(handle, offset, size, errors, fields, values)
+
+    monkeypatch.setattr(jsonl_cache, "_scan", counted_scan)
+    for _ in range(3):
+        for worktree in ("wt-0", "wt-1"):
+            for event in ("spawn", "retire"):
+                got = jsonl_cache.read_jsonl(path, match={"event": event, "worktree_id": worktree}, shared=("event",))
+                assert len(got) == per_event // 6
+                assert {(rec["event"], rec["worktree_id"]) for rec in got} == {(event, worktree)}
+    assert scanned == expected
+
+
 @pytest.mark.parametrize("threshold", [1 << 30, 16])
 def test_unicode_escaped_values_match_on_both_sides_of_the_size_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int,

@@ -47,6 +47,9 @@ _MAX_QUERIES = 256
 _MAX_QUERY_RECORDS = 50_000
 _MAX_QUERY_BYTES = 8 * 1024 * 1024
 _MAX_TOTAL_QUERY_BYTES = 32 * 1024 * 1024
+# A shared cursor may use only this fraction of the aggregate query budget, so
+# this many coexist instead of evicting each other on every alternating call.
+_MAX_SHARED_QUERIES = 4
 _ESCAPE = b"\\u"
 # Error handlers that never delete bytes, so a decoded match implies its raw needle.
 _PREFILTER_ERRORS = frozenset({"strict", "replace"})
@@ -179,7 +182,10 @@ def _decode(raw: bytes, errors: str) -> list[_Record]:
     return out
 
 
-def _index_key(rec: _Record, fields: tuple[str, ...]) -> tuple[str, ...] | None:
+def _index_key(rec: object, fields: tuple[str, ...]) -> tuple[str, ...] | None:
+    # Valid JSON need not be an object; a non-object line never matches a field.
+    if not isinstance(rec, dict):
+        return None
     values: list[str] = []
     for name in fields:
         value = rec.get(name)
@@ -408,7 +414,11 @@ def _read_unretained(
     shared_key = _query_key(key, narrowed)
     measured = _oversized.get(shared_key)
     if measured is None or measured[:2] != stamp[:2] or stamp[3] < measured[2]:
-        visible, query = _advance(handle, key, stamp, narrowed)
+        visible, query = _advance(
+            handle, key, stamp, narrowed,
+            max_records=_MAX_QUERY_RECORDS // _MAX_SHARED_QUERIES,
+            max_bytes=min(_MAX_QUERY_BYTES, _MAX_TOTAL_QUERY_BYTES // _MAX_SHARED_QUERIES),
+        )
         if query is not None:
             return _indexed(query.indexes, query.visible, rest)
         if visible is None:
@@ -433,12 +443,16 @@ def _query_key(key: tuple[str, str], match: dict[str, str]) -> _QueryKey:
 
 def _advance(
     handle: BinaryIO, key: tuple[str, str], stamp: _Stamp, match: dict[str, str],
+    *, max_records: int | None = None, max_bytes: int | None = None,
 ) -> tuple[_Snapshot | None, _Query | None]:
     """Advance one query cursor to ``stamp``.
 
     Returns the visible snapshot (``None`` when the file shrank while being
-    read) and the retained query (``None`` when too large to keep).
+    read) and the retained query (``None`` when larger than ``max_records``
+    or ``max_bytes``, by default the per-query limits, to keep).
     """
+    max_records = _MAX_QUERY_RECORDS if max_records is None else max_records
+    max_bytes = _MAX_QUERY_BYTES if max_bytes is None else max_bytes
     query_key = _query_key(key, match)
     fields, values = query_key[2], query_key[3]
     previous = _queries.get(query_key)
@@ -464,7 +478,7 @@ def _advance(
     complete_bytes = (base.size if base is not None else 0) + decoded_bytes
     visible = _Snapshot(records, len(records), tuple(tail))
     size = complete_bytes + tail_bytes
-    if len(records) > _MAX_QUERY_RECORDS or size > _MAX_QUERY_BYTES:
+    if len(records) > max_records or size > max_bytes:
         # Too large to keep: answer this call, then rescan from scratch next time.
         _queries.pop(query_key, None)
         return visible, None
