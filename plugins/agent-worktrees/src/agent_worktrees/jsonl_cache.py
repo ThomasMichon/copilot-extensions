@@ -48,6 +48,8 @@ _MAX_QUERY_RECORDS = 50_000
 _MAX_QUERY_BYTES = 8 * 1024 * 1024
 _MAX_TOTAL_QUERY_BYTES = 32 * 1024 * 1024
 _ESCAPE = b"\\u"
+# Error handlers that never delete bytes, so a decoded match implies its raw needle.
+_PREFILTER_ERRORS = frozenset({"strict", "replace"})
 _SCAN_CHUNK_BYTES = 4 * 1024 * 1024
 log = logging.getLogger(__name__)
 
@@ -323,7 +325,10 @@ def _scan(
     the byte counts are the raw source lengths of the kept records, or ``None``
     when the file shrank while being read.
     """
-    needles = [needle for needle in map(_needle, values) if needle is not None]
+    needles = (
+        [needle for needle in map(_needle, values) if needle is not None]
+        if errors in _PREFILTER_ERRORS else []
+    )
     handle.seek(offset)
     remaining = max(0, size - offset)
     carry = b""
