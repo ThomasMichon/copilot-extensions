@@ -12,6 +12,7 @@ import pytest
 
 from agent_vault import service, service_generation as generation
 from agent_vault import service_predecessor as predecessor
+from agent_vault.rendezvous import Endpoint
 from agent_vault.service_connections import VaultConnections
 
 
@@ -66,7 +67,7 @@ def test_unowned_discovery_pid_does_not_veto_writer_lease(
         cast(service.VaultService, SimpleNamespace()),
         cast(VaultConnections, SimpleNamespace()), [], [],
     )
-    incoming.previous = cast(generation.Endpoint, SimpleNamespace(pid=os.getpid()))
+    incoming.previous = cast(Endpoint, SimpleNamespace(pid=os.getpid()))
     incoming.legacy_predecessor = True
     incoming.predecessor_retirement = "refused-owner"
     incumbent = generation.ServiceGeneration(
