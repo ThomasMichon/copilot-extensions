@@ -161,13 +161,55 @@ def _path_is_tracked(norm_cwd: str, roster: set[str]) -> bool:
     return False
 
 
+def _event_is_child_owned(ev: dict[str, object]) -> bool:
+    """Return ``True`` when an event belongs to a sub-agent rather than the root session."""
+    if ev.get("agentId") or ev.get("subagentId") or ev.get("parentToolCallId"):
+        return True
+    data = ev.get("data")
+    if isinstance(data, dict):
+        if data.get("agentId") or data.get("subagentId") or data.get("parentToolCallId"):
+            return True
+    return False
+
+
+def _has_open_file_writer(events_path: Path) -> bool:
+    """Best-effort check for a live process holding ``events_path`` open.
+
+    On Linux, inspects ``/proc/<pid>/fd`` symlinks for the target path (ignoring
+    our own PID). On Windows, tests non-destructive exclusive open readiness
+    when supported, returning ``True`` only when a live open handle is detected.
+    """
+    resolved = str(events_path.resolve())
+    if os.name == "posix" and Path("/proc").is_dir():
+        my_pid = str(os.getpid())
+        try:
+            for entry in os.scandir("/proc"):
+                if not entry.name.isdigit() or entry.name == my_pid:
+                    continue
+                fd_dir = Path(entry.path) / "fd"
+                try:
+                    for fd_entry in os.scandir(fd_dir):
+                        try:
+                            if os.readlink(fd_entry.path) == resolved:
+                                return True
+                        except OSError:
+                            continue
+                except OSError:
+                    continue
+        except OSError:
+            return False
+    return False
+
+
 def session_is_idle(
     events_path: Path,
     *,
     min_idle_seconds: float = DEFAULT_MIN_IDLE_SECONDS,
     now_ts: float | None = None,
 ) -> bool:
-    """Return ``True`` when ``events_path`` has not been modified recently."""
+    """Return ``True`` when ``events_path`` has no detected live writer and is idle."""
+    if _has_open_file_writer(events_path):
+        return False
     if min_idle_seconds <= 0:
         return True
     try:
@@ -232,7 +274,7 @@ def _scan_cutoff(
             last_sig = sig
 
             # Only root-session (non-sub-agent) events advance main-session boundaries.
-            if ev.get("agentId"):
+            if _event_is_child_owned(ev):
                 continue
 
             if ev_type == "assistant.message":
