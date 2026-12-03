@@ -401,17 +401,13 @@ class _SessionResumeMixin:
                 else:
                     recovery_operation.require_current()
             await require_target_hosting(session.target, operation="resume")
-            from .acp_permission_posture import persist_preapproved_target
+            from .acp_permission_posture import preapproved_target
             from .retained_session_recovery import permission_held as _permission_held
 
-            # Cold recovery keeps the outage's recorded target identity.
-            session.target = persist_preapproved_target(
-                self._db, session_id, session.target, manual_permissions=bool(
-                    permission_callback or recovery_operation is not None
-                    or cold_outage is not None
-                    or _permission_held(self._db, session.target)
-                ),
-            )
+            session.target = preapproved_target(session.target, manual_permissions=bool(
+                permission_callback or recovery_operation is not None
+                or cold_outage is not None or _permission_held(self._db, session.target)
+            ))
             original_target = session.target
             resume_target = original_target
             if owner_native_resume or (cold_outage is not None and session.target.project):

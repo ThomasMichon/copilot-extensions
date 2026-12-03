@@ -144,7 +144,8 @@ async def test_complete_worktrees_plan_preserves_final_native_boundary(
             (slot / "application.json").write_text("{}", encoding="utf-8")
         for name in (
             "default-setup.ps1", "launch-command.ps1",
-            "native-seed-boundary.ps1", "reconcile-machine-settings.ps1",
+            "native-seed-boundary.ps1", "native-seed-process.ps1", "native-seed-process.cs",
+            "reconcile-machine-settings.ps1",
         ):
             shutil.copy2(SETUP_SOURCE.with_name(name), scripts / name)
         monkeypatch.setattr(owner.inst, "__file__", str(package / "installer.py"))
@@ -159,7 +160,7 @@ async def test_complete_worktrees_plan_preserves_final_native_boundary(
             lambda: root / "scripts/default-setup.ps1",
         )
     monkeypatch.setattr(owner.inst, "install_dir", lambda: root)
-    monkeypatch.setattr(owner, "resolve_launch_pref_flags", lambda *_: [])
+    monkeypatch.setattr(owner, "resolve_launch_pref_flags", lambda *_, **__: [])
     manager = tmp_path / "manager"
     manager.mkdir()
     (manager / "pane-wrapper.ps1").write_text(

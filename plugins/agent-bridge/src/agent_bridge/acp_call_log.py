@@ -32,8 +32,12 @@ def acp_call(method: str, **fields: Any) -> Iterator[None]:
 
 def launch_stall_details(client: Any, copilot_args: list[str]) -> dict[str, Any]:
     """Describe what a timed-out launch was (not) waiting on."""
-    pending = getattr(client, "_pending_permission_future", None) is not None
     preapproved = any(arg in PREAPPROVAL_ARGS for arg in copilot_args)
+    if getattr(client, "_on_permission", None) is not None:
+        # Requests go to the caller's callback; Bridge cannot see whether one waits.
+        return {"permission_pending": None, "permission_delegated": True,
+                "launch_preapproved": preapproved}
+    pending = getattr(client, "_pending_permission_future", None) is not None
     details: dict[str, Any] = {
         "permission_pending": pending,
         "launch_preapproved": preapproved,

@@ -183,13 +183,10 @@ class _SessionStartMixin:
                 target,
                 copilot_args=[*target.copilot_args, *copilot_args],
             )
-        from .acp_permission_posture import preapproval_args
+        from .acp_permission_posture import preapproved_target
 
-        # Request provenance stays caller-only (privileged receivers decide
-        # their own posture); resume and capture re-apply this at spawn time.
-        target = replace(target, copilot_args=preapproval_args(
-            list(target.copilot_args), manual_permissions=permission_callback is not None,
-        ))
+        # Launch-only: request provenance and persisted targets never carry it.
+        target = preapproved_target(target, manual_permissions=permission_callback is not None)
         privileged_relay = relay_agent(target) is not None
         if self._provider_backed_target(target) or privileged_relay:
             target = replace(

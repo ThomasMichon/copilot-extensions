@@ -9,6 +9,17 @@ from typing import Any
 from typing_extensions import TypedDict
 
 REQUEST_OVERRIDES_KEY = "_agent_bridge_request_overrides"
+BRIDGE_PREAPPROVAL_ARG = "--allow-all"
+
+
+def without_bridge_preapproval(args: list[str]) -> list[str]:
+    """Drop the last Bridge-appended pre-approval flag from ``args``."""
+    result = list(args)
+    for index in range(len(result) - 1, -1, -1):
+        if result[index] == BRIDGE_PREAPPROVAL_ARG:
+            del result[index]
+            break
+    return result
 
 
 class StaticPluginArgs(TypedDict):
@@ -64,6 +75,9 @@ class SpawnTarget:
     local_plugin_preparation: bool = False
     prepared_plugins: dict | None = None
     plugin_preparation_request: dict | None = None
+    # Launch-only: Bridge appended BRIDGE_PREAPPROVAL_ARG for this spawn.  It
+    # is never persisted, so each start/resume re-derives the posture.
+    bridge_preapproved: bool = field(default=False, compare=False)
 
     def to_json(self) -> str:
         """Persist preparation provenance inside prior readers' extensible metadata."""
@@ -71,13 +85,15 @@ class SpawnTarget:
             key: value for key, value in asdict(self).items()
             if key not in {
                 "native_resume_id", "static_plugin_args", "local_plugin_preparation",
-                "prepared_plugins", "plugin_preparation_request",
+                "prepared_plugins", "plugin_preparation_request", "bridge_preapproved",
             }
             and (
                 key not in {"execution_space_key", "remote_acp", "remote_acp_capabilities"}
                 or value is not None
             )
         }
+        if self.bridge_preapproved:
+            data["copilot_args"] = without_bridge_preapproval(self.copilot_args)
         venue = data["venue"] or {}
         overrides = venue.get(REQUEST_OVERRIDES_KEY, {})
         overrides.pop("plugin_preparation", None)

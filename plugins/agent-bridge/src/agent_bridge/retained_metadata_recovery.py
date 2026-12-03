@@ -51,14 +51,9 @@ def _inputs(row: dict[str, Any]) -> tuple[SpawnTarget, str | None, dict[str, Any
             or not isinstance(env, dict) or any(target.env.get(key) != value for key, value in env.items())
         ):
             raise ValueError("incomplete launch configuration")
-        from .acp_permission_posture import preapproval_args
-
-        # Creation launches never carry a permission callback; mirror session_start.
         target = replace(
             target, cwd=scope.worktree_path, worktree_id=scope.worktree_id, explicit_cwd=True,
-            copilot_args=preapproval_args(
-                [*target.copilot_args, *args], manual_permissions=False,
-            ),
+            copilot_args=[*target.copilot_args, *args],
             caller_owner_ref=target.caller_owner_ref or options.get("caller_owner_ref"),
             venue={**(target.venue or {}), JOURNAL_KEY: scope.key_digest},
         )

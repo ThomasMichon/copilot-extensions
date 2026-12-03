@@ -4309,6 +4309,26 @@ class TestAcpLaunchPreapproval:
         )
         assert durable[0]["target_json"] == session.target.to_json()
 
+    @pytest.mark.asyncio
+    async def test_manual_resume_drops_launch_only_preapproval(
+        self, session_manager: SessionManager, tmp_path: Path, _patch_spawn: MagicMock,
+        _patch_acp: MagicMock,
+    ) -> None:
+        session = await session_manager.start_session(
+            SpawnTarget(type="local", cwd=str(tmp_path)), copilot_args=["--request-flag"],
+        )
+        durable = _db_row(session_manager._db, session.session_id)["target_json"]
+        assert SpawnTarget.from_json(durable).copilot_args == ["--request-flag"]
+        await session_manager.stop_session(session.session_id)
+        with patch.object(
+            session_manager, "_try_reattach_live_host", AsyncMock(return_value=False),
+        ):
+            await session_manager.resume_session(
+                session.session_id, permission_callback=AsyncMock(),
+            )
+
+        assert _patch_spawn.call_args.args[0].copilot_args == ["--request-flag"]
+
 
 @pytest.mark.usefixtures("provider_admission")
 class TestResumeSession:
@@ -4531,7 +4551,7 @@ class TestResumeSession:
         )
         assert persisted.host == "new-host"
         assert persisted.venue == resumed.target.venue
-        assert persisted.copilot_args == resumed.target.copilot_args
+        assert persisted.copilot_args == resumed.target.copilot_args[:-1]
 
     @pytest.mark.asyncio
     async def test_resume_does_not_refresh_surviving_provider_host(
