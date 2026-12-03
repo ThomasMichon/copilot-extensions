@@ -1,0 +1,9 @@
+{
+  "comment": "Background roster namespace sweeps run every 60s, backing off to 300s after 5 minutes without a roster reader; provider discovery is reconciled on its own age bound instead of every cycle",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
