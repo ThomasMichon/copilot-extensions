@@ -25,7 +25,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "plugins" / "agent-worktrees" / "src"))
@@ -49,10 +50,10 @@ class _GitStarts:
 
     def __init__(self) -> None:
         self.count = 0
-        self._original = subprocess.Popen.__init__
+        self._patch: Any = None
 
-    def __enter__(self) -> Self:
-        original = self._original
+    def __enter__(self) -> _GitStarts:
+        original = subprocess.Popen.__init__
         counter = self
 
         def counting(popen: Any, args: Any, *rest: Any, **options: Any) -> None:
@@ -62,11 +63,12 @@ class _GitStarts:
                 counter.count += 1
             original(popen, args, *rest, **options)
 
-        subprocess.Popen.__init__ = counting  # type: ignore[method-assign]
+        self._patch = mock.patch.object(subprocess.Popen, "__init__", counting)
+        self._patch.start()
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        subprocess.Popen.__init__ = self._original  # type: ignore[method-assign]
+        self._patch.stop()
 
 
 def _child_cpu_ns() -> int | None:
