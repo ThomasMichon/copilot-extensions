@@ -9,15 +9,18 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
 from _promotion_workflow_test_support import source_workflow
 from test_promotion_artifact_readiness import (
-    _materializer_git,
+    _materializer_git as _untyped_materializer_git,
     generated_materializer_checkout as generated_materializer_checkout,
 )
 
@@ -25,32 +28,46 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_builder_cli as cli
 import build_toolchain_lock as btl
 import public_toolchain_source as public
-from seasoned_public_feed import SeasonedPublicRelease
+from governed_feed_trust import ArtifactBuildError
+from seasoned_public_feed import SeasonedPublicRelease, SeasonedVersionError
+
+_materializer_git: Callable[..., bytes] = _untyped_materializer_git
+
+
+def _standalone_ci_path_gate() -> Callable[[dict[str, Any], dict[str, Any]], None]:
+    import test_run_standalone_tests
+
+    gate: Callable[[dict[str, Any], dict[str, Any]], None] = getattr(
+        test_run_standalone_tests, "_assert_ci_path_gates_smoke_and_promotion_keeps_exhaustive",
+    )
+    return gate
 
 PINS = {"setuptools": "84.0.0", "wheel": "0.46.0", "packaging": "25.0"}
-HASHES = {name: ("a" * 64,) for name in PINS}
+HASHES: dict[str, tuple[str, ...]] = {name: ("a" * 64,) for name in PINS}
 
 
 @pytest.mark.parametrize("deadline", [135.0, 180.0])
 @pytest.mark.parametrize("transport", ["response", "worker"])
-def test_public_toolchain_metadata_shares_the_caller_deadline(monkeypatch, deadline, transport):
+def test_public_toolchain_metadata_shares_the_caller_deadline(
+    monkeypatch: pytest.MonkeyPatch, deadline: float, transport: str,
+) -> None:
     import io
     from types import SimpleNamespace
     import seasoned_public_feed as feed
 
-    now, timeouts = [100.0], []
-    monkeypatch.setattr(feed.time, "monotonic", lambda: now[0])
+    now, timeouts = [100.0], list[float]()
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
-    def open_url(request, *, timeout):
+    def open_url(request: Any, *, timeout: float) -> Any:
         timeouts.append(timeout)
         now[0] += 20
         response = io.BytesIO(b"metadata fixture")
-        response.fp = SimpleNamespace(raw=SimpleNamespace(
+        setattr(response, "fp", SimpleNamespace(raw=SimpleNamespace(
             _sock=SimpleNamespace(shutdown=lambda how: pytest.fail("fixture read exceeded its deadline")),
-        ))
+        )))
         return response
 
-    def run(command, *, timeout, **options):
+    def run(command: list[str], *, timeout: float, **options: Any) -> Any:
         assert command[-3:] == [
             "--fetch-deadline", str(deadline), "https://example.invalid/" + tuple(PINS)[len(timeouts)],
         ]
@@ -58,12 +75,12 @@ def test_public_toolchain_metadata_shares_the_caller_deadline(monkeypatch, deadl
         now[0] += 20
         return subprocess.CompletedProcess(command, 0, b"metadata fixture", b"")
 
-    def resolve(name, **options):
+    def resolve(name: str, **options: Any) -> SeasonedPublicRelease:
         assert options["fetch"]("https://example.invalid/" + name) == b"metadata fixture"
         return SeasonedPublicRelease(PINS[name], HASHES[name])
 
     monkeypatch.setattr(feed, "_deadline_opener", lambda deadline: SimpleNamespace(open=open_url))
-    monkeypatch.setattr(feed.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     if transport == "response":
         monkeypatch.setattr(public, "_default_fetch", feed._fetch_response)
     monkeypatch.setattr(public, "resolve_seasoned_public_release", resolve)
@@ -76,19 +93,17 @@ def test_public_toolchain_metadata_shares_the_caller_deadline(monkeypatch, deadl
         assert timeouts == ([30, 30, 30] if transport == "response" else [80, 60, 40])
 
 
-def test_toolchain_lock_forwards_public_metadata_deadline(tmp_path, monkeypatch):
-    import time
-
+def test_toolchain_lock_forwards_public_metadata_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     deadline = time.monotonic() + 60
 
-    def resolve(packages, age, **options):
+    def resolve(packages: Any, age: Any, **options: Any) -> Any:
         assert packages == btl._LOCKED_TOOLCHAIN_PACKAGES
         assert age == 7
         assert options == {"deadline": deadline}
-        raise public.ArtifactBuildError("metadata boundary reached")
+        raise ArtifactBuildError("metadata boundary reached")
 
     monkeypatch.setattr(btl, "resolve_public_source", resolve)
-    with pytest.raises(public.ArtifactBuildError, match="metadata boundary reached"):
+    with pytest.raises(ArtifactBuildError, match="metadata boundary reached"):
         btl.resolve_toolchain_lock(
             tmp_path / "toolchain", source_policy="seasoned-public", deadline=deadline,
         )
@@ -98,7 +113,7 @@ def test_toolchain_lock_forwards_public_metadata_deadline(tmp_path, monkeypatch)
     "workflow",
     sorted(path.name for path in (Path(__file__).resolve().parents[1] / ".github" / "workflows").glob("*.yml")),
 )
-def test_workflow_root_uv_resolvers_use_canonical_seasoning(workflow):
+def test_workflow_root_uv_resolvers_use_canonical_seasoning(workflow: str) -> None:
     root = Path(__file__).resolve().parents[1]
     document = yaml.safe_load((root / ".github" / "workflows" / workflow).read_text(encoding="utf-8"))
     resolver = re.compile(r"(?:^|\n|&&|;)\s*uv\s+(?:run|pip\s+install|tool\s+(?:run|install))\b")
@@ -118,7 +133,7 @@ def test_workflow_root_uv_resolvers_use_canonical_seasoning(workflow):
 
 
 @pytest.mark.parametrize("workflow", ["ci.yml", "payload-cwd-contract.yml"])
-def test_workflow_host_pytest_provisioning_is_seasoned(workflow):
+def test_workflow_host_pytest_provisioning_is_seasoned(workflow: str) -> None:
     root = Path(__file__).resolve().parents[1]
     document = yaml.safe_load((root / ".github" / "workflows" / workflow).read_text(encoding="utf-8"))
     job_names = (
@@ -142,7 +157,7 @@ def test_workflow_host_pytest_provisioning_is_seasoned(workflow):
         assert consumers
 
 
-def test_ci_python_floor_preserves_interpreter_and_hash_contract():
+def test_ci_python_floor_preserves_interpreter_and_hash_contract() -> None:
     root = Path(__file__).resolve().parents[1]
     document = yaml.safe_load((root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     steps = document["jobs"]["checks"]["steps"]
@@ -178,7 +193,7 @@ def test_ci_python_floor_preserves_interpreter_and_hash_contract():
     ".github/dependabot.yml",
     ".github/workflows/ci.yml",
 ])
-def test_ci_dependency_policy_changes_trigger_age_guard(changed):
+def test_ci_dependency_policy_changes_trigger_age_guard(changed: str) -> None:
     root = Path(__file__).resolve().parents[1]
     document = yaml.safe_load((root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     step = next(step for step in document["jobs"]["checks"]["steps"]
@@ -188,7 +203,7 @@ def test_ci_dependency_policy_changes_trigger_age_guard(changed):
     assert re.search(expression.group(1), changed), changed
 
 
-def _artifact_scope(job_name: str, root: Path | None = None) -> tuple[dict, str]:
+def _artifact_scope(job_name: str, root: Path | None = None) -> tuple[dict[str, Any], str]:
     root = root if root is not None else Path(__file__).resolve().parents[1]
     jobs = source_workflow(root, "ci.yml")["jobs"]
     detector = next(step for step in jobs[job_name]["steps"]
@@ -198,12 +213,12 @@ def _artifact_scope(job_name: str, root: Path | None = None) -> tuple[dict, str]
     return jobs, "|".join(f"(?:{part})" for part in expression.groups())
 
 
-def test_windows_source_contracts_keep_separate_budgets_without_dropping_cases():
+def test_windows_source_contracts_keep_separate_budgets_without_dropping_cases() -> None:
     jobs, _ = _artifact_scope("checks")
     _assert_windows_source_contracts(jobs)
 
 
-def _assert_windows_source_contracts(jobs):
+def _assert_windows_source_contracts(jobs: dict[str, Any]) -> None:
     builder = jobs["windows-python-artifact-builder"]
     candidate = jobs["promotion-candidate-windows"]
     publication = jobs["promotion-publication-windows"]
@@ -245,7 +260,7 @@ def _assert_windows_source_contracts(jobs):
 
 
 @pytest.fixture
-def generated_source_controller(generated_materializer_checkout):
+def generated_source_controller(generated_materializer_checkout: Path) -> Path:
     return _retain_main_ci(
         generated_materializer_checkout, Path(__file__).resolve().parents[1],
     )
@@ -270,8 +285,8 @@ def _retain_main_ci(root: Path, original: Path) -> Path:
 
 
 def test_source_contracts_retain_main_from_actions_checkout_without_local_main(
-    tmp_path, generated_materializer_checkout,
-):
+    tmp_path: Path, generated_materializer_checkout: Path,
+) -> None:
     original = Path(__file__).resolve().parents[1]
     main = _materializer_git(
         original, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}",
@@ -317,9 +332,9 @@ def test_source_contracts_retain_main_from_actions_checkout_without_local_main(
 
 @pytest.mark.parametrize("layout", ["canonical", "generated"])
 def test_source_contracts_replay_exact_dev_without_changing_controller(
-    generated_source_controller, layout,
-):
-    from test_run_standalone_tests import _assert_ci_path_gates_smoke_and_promotion_keeps_exhaustive
+    generated_source_controller: Path, layout: str,
+) -> None:
+    _assert_ci_path_gates_smoke_and_promotion_keeps_exhaustive = _standalone_ci_path_gate()
 
     root = (
         Path(__file__).resolve().parents[1]
@@ -351,30 +366,30 @@ def test_source_contracts_replay_exact_dev_without_changing_controller(
 
 
 @pytest.mark.parametrize("dev", [None, "", "../outside", "f" * 40])
-def test_source_contracts_refuse_invalid_or_unavailable_lineage(generated_source_controller, dev):
+def test_source_contracts_refuse_invalid_or_unavailable_lineage(generated_source_controller: Path, dev: str | None) -> None:
     state = generated_source_controller / ".github/release-pipeline-state.json"
     state.write_text(json.dumps({"last_promotion": {"dev_head": dev}}))
-    expected = subprocess.CalledProcessError if dev == "f" * 40 else AssertionError
+    expected: type[Exception] = subprocess.CalledProcessError if dev == "f" * 40 else AssertionError
     with pytest.raises(expected):
         source_workflow(generated_source_controller, "ci.yml")
 
 
 @pytest.mark.parametrize("state", [{}, {"last_promotion": {}}])
-def test_source_contracts_require_recorded_lineage(generated_source_controller, state):
+def test_source_contracts_require_recorded_lineage(generated_source_controller: Path, state: dict[str, Any]) -> None:
     (generated_source_controller / ".github/release-pipeline-state.json").write_text(json.dumps(state))
     with pytest.raises(KeyError):
         source_workflow(generated_source_controller, "ci.yml")
 
 
-def test_source_contracts_require_lineage_file(generated_source_controller):
+def test_source_contracts_require_lineage_file(generated_source_controller: Path) -> None:
     state = generated_source_controller / ".github/release-pipeline-state.json"
     state.rename(state.with_suffix(".saved"))
     with pytest.raises(FileNotFoundError):
         source_workflow(generated_source_controller, "ci.yml")
 
 
-def test_source_contracts_still_reject_budget_and_dependency_regressions(generated_source_controller):
-    from test_run_standalone_tests import _assert_ci_path_gates_smoke_and_promotion_keeps_exhaustive
+def test_source_contracts_still_reject_budget_and_dependency_regressions(generated_source_controller: Path) -> None:
+    _assert_ci_path_gates_smoke_and_promotion_keeps_exhaustive = _standalone_ci_path_gate()
 
     ci = source_workflow(generated_source_controller, "ci.yml")["jobs"]
     promotion = source_workflow(generated_source_controller, "validate-and-promote.yml")["jobs"]
@@ -510,7 +525,7 @@ def test_ci_artifact_scopes_keep_existing_bounded_platform_recipes() -> None:
     ("workflow-lockdown-guard.yml", "source-attribution", "Install locked metadata parser without lifecycle scripts"),
     ("workflow-lockdown-guard.yml", "refresh-source-attribution", "Install locked metadata parser without lifecycle scripts"),
 ])
-def test_workflow_action_parsers_use_existing_npm_owner(workflow, job_name, step_name):
+def test_workflow_action_parsers_use_existing_npm_owner(workflow: str, job_name: str, step_name: str) -> None:
     root = Path(__file__).resolve().parents[1]
     document = yaml.safe_load((root / ".github" / "workflows" / workflow).read_text(encoding="utf-8"))
     step = next(step for step in document["jobs"][job_name]["steps"] if step.get("name") == step_name)
@@ -523,8 +538,8 @@ def test_workflow_action_parsers_use_existing_npm_owner(workflow, job_name, step
 
 
 @pytest.fixture
-def isolated(monkeypatch):
-    monkeypatch.setattr(btl, "run_uv_install", lambda uv, args, **kwargs: btl.subprocess.run(
+def isolated(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], dict[str, Any]]]:
+    monkeypatch.setattr(btl, "run_uv_install", lambda uv, args, **kwargs: subprocess.run(
         [uv, "pip", "install", *args], **kwargs,
     ))
     monkeypatch.setattr(
@@ -541,9 +556,9 @@ def isolated(monkeypatch):
         public, "resolve_seasoned_public_release",
         lambda name, **kwargs: SeasonedPublicRelease(PINS[name], HASHES[name]),
     )
-    calls = []
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
-    def run(cmd, **kwargs):
+    def run(cmd: list[str], **kwargs: Any) -> Any:
         calls.append((cmd, kwargs))
         if cmd[:2] == ["uv", "venv"]:
             python = btl._venv_python_path(Path(cmd[3]))
@@ -564,11 +579,11 @@ def isolated(monkeypatch):
             return subprocess.CompletedProcess(cmd, 0, json.dumps(PINS), "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(btl.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     return calls
 
 
-def test_macos_construction_lane_uses_stock_shell_and_required_gate():
+def test_macos_construction_lane_uses_stock_shell_and_required_gate() -> None:
     root = Path(__file__).resolve().parents[1]
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]
     job = jobs["construction-macos"]
@@ -586,7 +601,9 @@ def test_macos_construction_lane_uses_stock_shell_and_required_gate():
     assert "test_failed_construction.py" in step["run"]
 
 
-def test_public_toolchain_pins_and_reuses(tmp_path, monkeypatch, isolated):
+def test_public_toolchain_pins_and_reuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: list[tuple[list[str], dict[str, Any]]],
+) -> None:
     monkeypatch.setenv("UV_INDEX", "https://untrusted.example/simple")
     monkeypatch.setenv("UV_DEFAULT_INDEX", "https://ambient.example/simple")
     venv = tmp_path / "toolchain"
@@ -604,7 +621,9 @@ def test_public_toolchain_pins_and_reuses(tmp_path, monkeypatch, isolated):
 
 
 @pytest.mark.parametrize("change", ["age", "pins", "python", "policy", "hashes"])
-def test_distinct_source_identity_preserves_occupied_slot(tmp_path, monkeypatch, isolated, change):
+def test_distinct_source_identity_preserves_occupied_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: list[tuple[list[str], dict[str, Any]]], change: str,
+) -> None:
     venv = tmp_path / "shared"
     first = btl.resolve_toolchain_lock(venv, source_policy="seasoned-public")
     original = (venv / btl._PROVENANCE_MARKER_NAME).read_bytes()
@@ -619,24 +638,24 @@ def test_distinct_source_identity_preserves_occupied_slot(tmp_path, monkeypatch,
     elif change == "hashes":
         monkeypatch.setitem(HASHES, "wheel", ("b" * 64,))
         monkeypatch.setattr(btl, "_query_toolchain_versions", lambda python: dict(PINS))
-        original_run = btl.subprocess.run
-        def run(cmd, **kwargs):
+        original_run = subprocess.run
+        def run(cmd: list[str], **kwargs: Any) -> Any:
             if cmd[:3] == ["uv", "pip", "install"]:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return original_run(cmd, **kwargs)
-        monkeypatch.setattr(btl.subprocess, "run", run)
+        monkeypatch.setattr(subprocess, "run", run)
     else:
         policy = "governed"
         monkeypatch.setattr(btl, "_validated_trusted_index_url", lambda env: ("https://feed.example/simple", None))
         # The governed path installs bare package names from its own feed.
         monkeypatch.setattr(btl, "_query_toolchain_versions", lambda python: dict(PINS))
-        original_run = btl.subprocess.run
+        original_run = subprocess.run
 
-        def run(cmd, **kwargs):
+        def run(cmd: list[str], **kwargs: Any) -> Any:
             if cmd[:3] == ["uv", "pip", "install"]:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return original_run(cmd, **kwargs)
-        monkeypatch.setattr(btl.subprocess, "run", run)
+        monkeypatch.setattr(subprocess, "run", run)
     second = btl.resolve_toolchain_lock(
         venv, source_policy=policy, min_age_days=age if policy == "seasoned-public" else None,
     )
@@ -645,14 +664,18 @@ def test_distinct_source_identity_preserves_occupied_slot(tmp_path, monkeypatch,
     assert (venv / btl._PROVENANCE_MARKER_NAME).read_bytes() == original
 
 
-def test_wrong_installed_pin_never_published(tmp_path, monkeypatch, isolated):
+def test_wrong_installed_pin_never_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: list[tuple[list[str], dict[str, Any]]],
+) -> None:
     monkeypatch.setattr(btl, "_query_toolchain_versions", lambda python: {**PINS, "wheel": "0.1"})
     with pytest.raises(btl.ArtifactBuildError, match="do not match seasoned pins"):
         btl.resolve_toolchain_lock(tmp_path / "venv", source_policy="seasoned-public")
     assert list(tmp_path.iterdir()) == []
 
 
-def test_reused_pin_tampering_fails_closed(tmp_path, monkeypatch, isolated):
+def test_reused_pin_tampering_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: list[tuple[list[str], dict[str, Any]]],
+) -> None:
     venv = tmp_path / "venv"
     btl.resolve_toolchain_lock(venv, source_policy="seasoned-public")
     monkeypatch.setattr(btl, "_query_toolchain_versions", lambda python: {**PINS, "wheel": "0.1"})
@@ -661,51 +684,55 @@ def test_reused_pin_tampering_fails_closed(tmp_path, monkeypatch, isolated):
     assert len(list(tmp_path.iterdir())) == 1
 
 
-def test_metadata_error_never_creates_venv(tmp_path, monkeypatch, isolated):
-    def fail(*args, **kwargs):
-        raise public.SeasonedVersionError("metadata unavailable")
+def test_metadata_error_never_creates_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: list[tuple[list[str], dict[str, Any]]],
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise SeasonedVersionError("metadata unavailable")
     monkeypatch.setattr(public, "resolve_seasoned_public_release", fail)
     with pytest.raises(btl.ArtifactBuildError, match="metadata unavailable") as error:
         btl.resolve_toolchain_lock(tmp_path / "venv", source_policy="seasoned-public")
-    assert isinstance(error.value.__cause__, public.SeasonedVersionError)
+    assert isinstance(error.value.__cause__, SeasonedVersionError)
     assert not isolated
     assert list(tmp_path.iterdir()) == []
 
 
-def test_default_never_uses_public_metadata(tmp_path, monkeypatch):
+def test_default_never_uses_public_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(btl, "_validated_trusted_index_url", lambda env: None)
     monkeypatch.setattr(btl, "resolve_public_source", lambda *args: pytest.fail("implicit public fallback"))
     with pytest.raises(btl.ArtifactBuildError, match="no non-public HTTPS default"):
         btl.resolve_toolchain_lock(tmp_path / "venv")
 
 
-def test_unknown_policy_rejected_before_io(tmp_path, monkeypatch):
+def test_unknown_policy_rejected_before_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(btl, "resolve_public_source", lambda *args: pytest.fail("unexpected network"))
     with pytest.raises(btl.ArtifactBuildError, match="unknown toolchain source"):
         btl.resolve_toolchain_lock(tmp_path / "venv", source_policy="typo")
 
 
 @pytest.mark.parametrize("age", [0, 7, 10, False])
-def test_governed_api_rejects_unused_seasoning(tmp_path, age):
+def test_governed_api_rejects_unused_seasoning(tmp_path: Path, age: Any) -> None:
     with pytest.raises(btl.ArtifactBuildError, match="only to seasoned-public"):
         btl.resolve_toolchain_lock(tmp_path / "venv", min_age_days=age)
 
 
-def test_incompatible_pin_solver_failure_is_not_relaxed(tmp_path, monkeypatch, isolated):
-    original_run = btl.subprocess.run
-    def run(cmd, **kwargs):
+def test_incompatible_pin_solver_failure_is_not_relaxed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, isolated: list[tuple[list[str], dict[str, Any]]],
+) -> None:
+    original_run = subprocess.run
+    def run(cmd: list[str], **kwargs: Any) -> Any:
         if cmd[:3] == ["uv", "pip", "install"]:
             return subprocess.CompletedProcess(cmd, 1, "", "incompatible exact pins")
         return original_run(cmd, **kwargs)
-    monkeypatch.setattr(btl.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(btl.ArtifactBuildError, match="incompatible exact pins"):
         btl.resolve_toolchain_lock(tmp_path / "venv", source_policy="seasoned-public")
     assert list(tmp_path.iterdir()) == []
 
 
-def test_metadata_queries_share_one_clock(monkeypatch):
-    clocks = []
-    def resolve(name, **kwargs):
+def test_metadata_queries_share_one_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    clocks: list[Any] = []
+    def resolve(name: str, **kwargs: Any) -> SeasonedPublicRelease:
         clocks.append(kwargs["now"])
         assert kwargs["min_age_days"] == 10
         return SeasonedPublicRelease(PINS[name], HASHES[name])
@@ -715,7 +742,7 @@ def test_metadata_queries_share_one_clock(monkeypatch):
 
 
 @pytest.mark.parametrize("age", [-1, True, 1.5, "7", None])
-def test_invalid_age_rejected_before_network(monkeypatch, age):
+def test_invalid_age_rejected_before_network(monkeypatch: pytest.MonkeyPatch, age: Any) -> None:
     from seasoned_public_feed import resolve_seasoned_public_release
     monkeypatch.setattr(public, "resolve_seasoned_public_release", resolve_seasoned_public_release)
     with pytest.raises(btl.ArtifactBuildError, match="non-negative integer"):
@@ -723,22 +750,24 @@ def test_invalid_age_rejected_before_network(monkeypatch, age):
 
 
 @pytest.mark.parametrize("shared", [True, False])
-def test_cli_public_lifetime(tmp_path, monkeypatch, capsys, shared):
+def test_cli_public_lifetime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], shared: bool,
+) -> None:
     argv = ["builder", "demo", "--out-dir", str(tmp_path / "out"),
             "--toolchain-source", "seasoned-public", "--toolchain-min-age-days", "10"]
     venv = tmp_path / "shared"
     if shared:
         argv.extend(["--toolchain-venv", str(venv)])
     monkeypatch.setattr(sys, "argv", argv)
-    seen = []
-    def resolve(path, **kwargs):
+    seen: list[Path] = []
+    def resolve(path: Path, **kwargs: Any) -> Any:
         assert not path.exists()
         assert kwargs == {"python": None, "source_policy": "seasoned-public", "min_age_days": 10}
         path.mkdir()
         seen.append(path)
         return btl.ToolchainLock(path / "python", dict(PINS))
     monkeypatch.setattr(cli, "resolve_toolchain_lock", resolve)
-    def build(plugin, **kwargs):
+    def build(plugin: str, **kwargs: Any) -> Any:
         assert plugin == "demo"
         assert seen[0].exists()
         assert kwargs["toolchain"].packages == PINS
@@ -748,7 +777,7 @@ def test_cli_public_lifetime(tmp_path, monkeypatch, capsys, shared):
     assert seen[0].exists() == shared
 
 
-def test_cli_seasoning_cannot_change_governed_default(monkeypatch):
+def test_cli_seasoning_cannot_change_governed_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["builder", "demo", "--out-dir", "out",
                                     "--toolchain-min-age-days", "10"])
     with pytest.raises(SystemExit) as error:
@@ -756,20 +785,22 @@ def test_cli_seasoning_cannot_change_governed_default(monkeypatch):
     assert error.value.code == 2
 
 
-def test_cli_default_preserves_builder_validation_order(monkeypatch, capsys):
+def test_cli_default_preserves_builder_validation_order(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(sys, "argv", ["builder", "demo", "--out-dir", "out"])
     monkeypatch.setattr(cli, "resolve_toolchain_lock", lambda *args, **kwargs: pytest.fail("early provisioning"))
-    def build(plugin, **kwargs):
+    def build(plugin: str, **kwargs: Any) -> Any:
         assert kwargs["toolchain"] is None
         raise btl.ArtifactBuildError("invalid plugin before provisioning")
     assert cli.main(build, "demo") == 1
     assert "invalid plugin before provisioning" in capsys.readouterr().err
 
 
-def test_cli_shared_governed_default_does_not_supply_seasoning(tmp_path, monkeypatch):
+def test_cli_shared_governed_default_does_not_supply_seasoning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["builder", "demo", "--out-dir", "out",
                                     "--toolchain-venv", str(tmp_path / "shared")])
-    def resolve(path, **kwargs):
+    def resolve(path: Path, **kwargs: Any) -> Any:
         assert kwargs == {"python": None, "source_policy": "governed", "min_age_days": None}
         return btl.ToolchainLock(path / "python", dict(PINS))
     monkeypatch.setattr(cli, "resolve_toolchain_lock", resolve)
@@ -792,19 +823,21 @@ def test_cli_shared_governed_default_does_not_supply_seasoning(tmp_path, monkeyp
      "file_hashes": {**{name: list(values) for name, values in HASHES.items()},
                     "wheel": ["b" * 64, "a" * 64]}},
 ])
-def test_schema_three_record_rejects_incomplete_or_mismatched_provenance(provenance):
+def test_schema_three_record_rejects_incomplete_or_mismatched_provenance(provenance: dict[str, Any]) -> None:
     lock = btl.ToolchainLock(Path("/python"), dict(PINS), provenance=provenance)
     with pytest.raises(btl.ArtifactBuildError, match="provenance"):
         _ = lock.record
 
 
-def test_real_uv_refuses_late_file_not_in_seasoned_snapshot(tmp_path):
+def test_real_uv_refuses_late_file_not_in_seasoned_snapshot(tmp_path: Path) -> None:
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("real uv contract requires uv on PATH")
     env = btl.sanitize_subprocess_env()
     btl.strip_package_source_env_vars(env, strip_credentials=True)
-    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    flags: dict[str, Any] = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW")} if os.name == "nt" else {}
+    )
     venv = tmp_path / "venv"
     created = subprocess.run(
         [uv, "venv", "--offline", "--no-config", "--python", sys.executable, str(venv)],

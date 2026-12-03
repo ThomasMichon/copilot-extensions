@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -20,14 +21,14 @@ from test_metadata_consolidation_preflight import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load(name):
+def load(name: str) -> Any:
     text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
     if name.endswith(".md"):
         text = text.removeprefix("---\n").split("\n---\n", 1)[0]
     return yaml.load(text, Loader=yaml.BaseLoader)
 
 
-def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content():
+def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> None:
     workflow = load("workflow-lockdown-guard.yml")
     assert "pull_request_target" not in workflow["on"]
     assert workflow["on"]["workflow_run"] == {
@@ -62,7 +63,7 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content():
     )
 
 
-def test_existing_heads_refresh_from_default_branch_or_verified_promotion():
+def test_existing_heads_refresh_from_default_branch_or_verified_promotion() -> None:
     workflow = load("workflow-lockdown-guard.yml")
     refresh = workflow["jobs"]["refresh-source-attribution"]
     assert workflow["on"]["push"]["branches"] == ["main"]
@@ -96,7 +97,7 @@ def test_existing_heads_refresh_from_default_branch_or_verified_promotion():
     assert "workflow_run" in workflow["jobs"]["request-review"]["if"]
 
 
-def test_departed_heads_are_signalled_without_a_privileged_departures_workflow():
+def test_departed_heads_are_signalled_without_a_privileged_departures_workflow() -> None:
     signal = load("pr-signal.yml")
     # A push's previous head rides along so consumers re-evaluate PRs left on it.
     assert "github.event.before" in signal["run-name"]
@@ -109,7 +110,7 @@ def test_departed_heads_are_signalled_without_a_privileged_departures_workflow()
     assert "matrix.pr.number" in workflow["jobs"]["workflow-lockdown-guard"]["name"]
 
 
-def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin():
+def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin() -> None:
     workflow = load("ci.yml")
     assert set(workflow["on"]) == {"pull_request", "push", "workflow_dispatch"}
     assert workflow["on"]["push"]["branches"] == ["main", "dev"]
@@ -134,7 +135,7 @@ def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin():
     assert agentic["safe-outputs"]["create-pull-request"]["base-branch"] == "dev"
 
 
-def test_metadata_parser_is_exactly_pinned_with_integrity():
+def test_metadata_parser_is_exactly_pinned_with_integrity() -> None:
     directory = ROOT / ".github" / "actions"
     manifest = json.loads((directory / "package.json").read_text(encoding="utf-8"))
     lock = json.loads((directory / "package-lock.json").read_text(encoding="utf-8"))

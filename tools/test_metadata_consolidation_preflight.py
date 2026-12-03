@@ -8,6 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 import re
 import subprocess
+from typing import Any
 
 import pytest
 import yaml
@@ -26,15 +27,15 @@ BASES = ("dev", "main", "feature/other")
 baseline_fixture = _baseline_fixture
 
 
-def workflow(text):
-    value = yaml.safe_load(text)
+def workflow(text: str) -> dict[Any, Any]:
+    value: dict[Any, Any] = yaml.safe_load(text)
     if True in value:
         value["on"] = value.pop(True)
     return value
 
 
 @pytest.fixture(scope="module")
-def metadata_workflows():
+def metadata_workflows() -> dict[str, dict[Any, Any]]:
     return {
         name: workflow((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
         for name in (LOCKDOWN, SIGNAL)
@@ -42,10 +43,10 @@ def metadata_workflows():
 
 
 @pytest.fixture(scope="module")
-def metadata_snapshot():
+def metadata_snapshot() -> tuple[str, dict[str, dict[Any, Any]]]:
     env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "GH_"))}
 
-    def git(*args):
+    def git(*args: str) -> str:
         return subprocess.run(
             ["git", "-C", str(ROOT), "-c", "core.fsmonitor=false", *args],
             env=env, check=True, capture_output=True, text=True, timeout=15,
@@ -55,18 +56,18 @@ def metadata_snapshot():
     revision = os.environ.get("METADATA_PREFLIGHT_SHA") or git("rev-parse", "HEAD").strip()
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         pytest.fail("METADATA_PREFLIGHT_SHA must name one available immutable commit")
-    workflows = {}
+    workflows: dict[str, dict[Any, Any]] = {}
     for filename in (LOCKDOWN, SIGNAL, "base-branch-reminder.yml"):
         workflows[filename] = workflow(git("show", f"{revision}:.github/workflows/{filename}"))
     return revision, workflows
 
 
-def admitted(workflow, action, base):
+def admitted(workflow: dict[Any, Any], action: str, base: str) -> bool:
     if "pull_request" not in workflow["on"]:
         return False
     event = workflow["on"]["pull_request"]
     assert set(event) <= {"branches", "types"}
-    return action in event["types"] and ("branches" not in event or base in event["branches"])
+    return bool(action in event["types"]) and ("branches" not in event or base in event["branches"])
 
 
 # PR 1 receives `action` while targeting `base`; PR 2 is an open dev peer that
@@ -106,21 +107,23 @@ const scenarios = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
 
 
 @pytest.fixture(scope="module")
-def resolved_pulls():
+def resolved_pulls() -> dict[str, list[int]]:
     completed = subprocess.run(
         ["node", "-e", RESOLVE_SCENARIOS, str(RESOLVER)],
         input=json.dumps([[action, base] for action in ACTIONS for base in BASES]),
         check=True, capture_output=True, text=True, timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    return json.loads(completed.stdout)
+    result: dict[str, list[int]] = json.loads(completed.stdout)
+    return result
 
 
 @pytest.mark.parametrize("action", ACTIONS)
 @pytest.mark.parametrize("base", BASES)
 def test_source_partition_keeps_current_and_departed_head_obligations(
-    metadata_workflows, resolved_pulls, action, base,
-):
+    metadata_workflows: dict[str, dict[Any, Any]], resolved_pulls: dict[str, list[int]],
+    action: str, base: str,
+) -> None:
     # Every PR event wakes the trusted consumers once, whatever its base ...
     assert admitted(metadata_workflows[SIGNAL], action, base)
     # ... which re-evaluate the moving PR only while it is an open dev PR, and
@@ -129,7 +132,10 @@ def test_source_partition_keeps_current_and_departed_head_obligations(
     assert resolved_pulls[f"{action}:{base}"] == expected
 
 
-def test_source_keeps_job_permissions_and_promotion_consumer(metadata_snapshot, metadata_workflows):
+def test_source_keeps_job_permissions_and_promotion_consumer(
+    metadata_snapshot: tuple[str, dict[str, dict[Any, Any]]],
+    metadata_workflows: dict[str, dict[Any, Any]],
+) -> None:
     _, snapshot = metadata_snapshot
     original = deepcopy(snapshot[LOCKDOWN])
     current = deepcopy(metadata_workflows[LOCKDOWN])
@@ -165,7 +171,9 @@ def test_source_keeps_job_permissions_and_promotion_consumer(metadata_snapshot, 
 
 @pytest.mark.parametrize("action", ACTIONS)
 @pytest.mark.parametrize("base", BASES)
-def test_source_workflow_admission_counts(metadata_workflows, action, base):
+def test_source_workflow_admission_counts(
+    metadata_workflows: dict[str, dict[Any, Any]], action: str, base: str,
+) -> None:
     # Only the token-less signal is admitted; the guard never runs on PR events.
     assert [
         name for name in (LOCKDOWN, SIGNAL) if admitted(metadata_workflows[name], action, base)
@@ -177,8 +185,10 @@ def test_source_workflow_admission_counts(metadata_workflows, action, base):
     ("outsider", False), ("unchanged", False),
 ])
 def test_actual_selected_main_gate_on_real_git_candidate(
-    metadata_snapshot, metadata_workflows, baseline_fixture, shape, expected,
-):
+    metadata_snapshot: tuple[str, dict[str, dict[Any, Any]]],
+    metadata_workflows: dict[str, dict[Any, Any]],
+    baseline_fixture: tuple[Any, ...], shape: str, expected: bool,
+) -> None:
     revision, workflows = metadata_snapshot
     run, git, repository, _, _, _, temporary = baseline_fixture
     directory = repository / ".github" / "workflows"

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -14,14 +16,14 @@ WORKFLOW = ROOT / ".github" / "workflows" / "workflow-lockdown-guard.yml"
 
 
 @pytest.fixture
-def workflow():
+def workflow() -> Any:
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
 
 
 def execute_script(
-    script, *, files=(), author="outsider", collaborator=True, roster="owner",
-    request_error=False,
-):
+    script: str, *, files: Iterable[dict[str, str]] = (), author: str = "outsider",
+    collaborator: bool = True, roster: str = "owner", request_error: bool = False,
+) -> dict[str, Any]:
     payload = json.dumps({
         "script": script, "files": list(files), "author": author,
         "collaborator": collaborator, "roster": roster, "request_error": request_error,
@@ -82,12 +84,12 @@ new AsyncFunction("github", "core", "context", input.script)(github, core, conte
         text=True, timeout=15,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    result = json.loads(completed.stdout)
+    result: dict[str, Any] = json.loads(completed.stdout)
     assert completed.returncode == int(bool(result["failures"])), completed.stderr
     return result
 
 
-def step(job, name):
+def step(job: dict[str, Any], name: str) -> dict[str, Any]:
     return next(s for s in job["steps"] if s.get("name") == name)
 
 
@@ -96,8 +98,8 @@ STATUS_STEP = "Determine collaborator / Maintainer status"
 REQUEST_STEP = "Request Copilot review as a licensed Maintainer account"
 
 
-def test_one_trusted_entry_point_preserves_both_checks(workflow):
-    triggers = workflow.get("on", workflow.get(True))
+def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any]) -> None:
+    triggers: dict[str, Any] = workflow["on"] if "on" in workflow else workflow[True]
     assert set(triggers) == {"workflow_run", "push", "workflow_dispatch"}
     assert workflow["name"] == "Workflow lockdown guard"
     assert triggers["workflow_run"] == {
@@ -143,13 +145,15 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow):
     {"filename": ".github/CODEOWNERS"},
     {"filename": "moved.yml", "previous_filename": ".github/workflows/ci.yml"},
 ])
-def test_outsider_cannot_modify_or_rename_protected_content(workflow, file):
+def test_outsider_cannot_modify_or_rename_protected_content(
+    workflow: dict[str, Any], file: dict[str, str],
+) -> None:
     script = step(workflow["jobs"]["workflow-lockdown-guard"], GUARD_STEP)["with"]["script"]
     assert execute_script(script, files=[file])["failures"]
     assert not execute_script(script, files=[file], author="owner")["failures"]
 
 
-def test_ordinary_contribution_and_file_cap_preserve_admission(workflow):
+def test_ordinary_contribution_and_file_cap_preserve_admission(workflow: dict[str, Any]) -> None:
     script = step(workflow["jobs"]["workflow-lockdown-guard"], GUARD_STEP)["with"]["script"]
     assert not execute_script(script, files=[{"filename": "src/feature.py"}])["failures"]
     files = [{"filename": f"src/{i}.py"} for i in range(3000)]
@@ -161,14 +165,14 @@ def test_ordinary_contribution_and_file_cap_preserve_admission(workflow):
     ("contributor", True, "false"),
 ])
 def test_review_billing_stays_limited_to_invited_maintainers(
-    workflow, author, collaborator, expected,
-):
+    workflow: dict[str, Any], author: str, collaborator: bool, expected: str,
+) -> None:
     script = step(workflow["jobs"]["request-review"], STATUS_STEP)["with"]["script"]
     result = execute_script(script, author=author, collaborator=collaborator)
     assert result["outputs"]["is_maintainer"] == expected
 
 
-def test_review_request_failure_reports_backoff_and_fails_the_step(workflow):
+def test_review_request_failure_reports_backoff_and_fails_the_step(workflow: dict[str, Any]) -> None:
     script = step(workflow["jobs"]["request-review"], REQUEST_STEP)["with"]["script"]
     result = execute_script(script, request_error=True)
     assert result["failures"] == ["Could not request Copilot review: rate limited"]
@@ -177,7 +181,7 @@ def test_review_request_failure_reports_backoff_and_fails_the_step(workflow):
     assert "requested" not in result
 
 
-def test_review_request_success_uses_the_same_embedded_script(workflow):
+def test_review_request_success_uses_the_same_embedded_script(workflow: dict[str, Any]) -> None:
     script = step(workflow["jobs"]["request-review"], REQUEST_STEP)["with"]["script"]
     result = execute_script(script)
     assert not result["failures"]
