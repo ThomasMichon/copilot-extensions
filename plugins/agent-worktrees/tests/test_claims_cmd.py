@@ -505,7 +505,7 @@ def _seed_project_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, projec
     tracking.save_record(rec, tdir / f"{worktree_id}.yaml")
     monkeypatch.setattr(
         "agent_worktrees.installer.read_projects_registry",
-        lambda: {"projects": {"proj-a": {}, "proj-b": {}}},
+        lambda **_kw: {"projects": {"proj-a": {}, "proj-b": {}}},
     )
     monkeypatch.setattr(
         "agent_worktrees.config.project_dir",
