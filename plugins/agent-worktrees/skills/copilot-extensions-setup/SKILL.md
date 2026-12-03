@@ -537,6 +537,7 @@ Two WSL-specific facts:
 
 ## Keep the harness current
 
-Keep each machine current with the full repository update, `<repo> update`,
+Keep each machine current with the full repository update (`<repo> update --auto`
+for unattended runs and retries),
 and prefer it to per-component updates; repair failures through each
 component's owner. See [references/keep-current.md](references/keep-current.md).

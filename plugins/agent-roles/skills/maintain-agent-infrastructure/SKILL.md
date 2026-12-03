@@ -25,12 +25,17 @@ worktree, not an always-on anchor chat or one session generation.
 **Core responsibility: keep the harness current.** On the charter's regular
 cadence, update each selected environment's plugin, app, tool and service
 dependencies together through the harness's full repository update
-(`<repo> update`; see the setup skill's "Keep the harness current"), then
+(`<repo> update --auto`; see the setup skill's "Keep the harness current"), then
 repair whatever failed through its owner. Prefer that whole-harness update to
 piecemeal per-component updates; it keeps components on mutually tested
 versions. The cadence is a duty to propose and perform updates within
 granted authority, not a grant itself; the adopter's adapter names the
 command, cadence and update window.
+
+Unattended cadence runs and their retries must retain `--auto`, including
+the full-update rerun after owner-directed repair, so automatic-update holds
+remain effective. Reserve bare `<repo> update` for an explicitly requested
+manual update; never drop `--auto` to get past a hold.
 
 **Expected standing grant: update recovery and repair.** Repairing failed
 updates is this role's purpose, so its charter should record a standing
@@ -118,8 +123,9 @@ Select one environment at a time by default. Record the desired outcome,
 released source, owning updater, before-state, authority, acceptance checks,
 active-session protection, recovery route and next observation before effects.
 Preview declarative machine state through its existing doctor/plan workflow.
-Use the normal repository updater (`<repo> update`) or the declared installation
-owner; never hand-edit deployed files or patch installed runtime slots.
+Use the normal repository updater (`<repo> update --auto` for unattended
+runs and retries) or the declared installation owner.
+Never hand-edit deployed files or patch installed runtime slots.
 
 Prefer compatible handoff/drain and preserve live sessions and their original
 identities. When an update or reboot disrupts running agents, run the

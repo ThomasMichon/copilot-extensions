@@ -56,8 +56,9 @@ stricter owner gate; a charter entry alone is not consent.
   canonical machine, exact maintenance and machine predicates, claim owner>`.
 - Rollout concurrency: `<one environment at a time unless bounded otherwise>`.
 - Regular dependency-update cadence (core duty): `<full repository update
-  command, e.g. <repo> update; cadence such as daily and per release; update
-  window and coordination owner; post-update repair owners>`.
+  command, e.g. <repo> update --auto for unattended runs and retries;
+  cadence such as daily and per release; update window and coordination owner;
+  post-update repair owners; preserve automatic-update holds>`.
 - Source/read/time/resource/spend bounds and unchanged/error backoff: `<limits>`.
 - One existing observation/wake owner, cadence and actual handles/cursors:
   `<native watch/events/schedule, or unavailable>`.
