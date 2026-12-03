@@ -4294,6 +4294,9 @@ class TestAcpLaunchPreapproval:
         )
         await session_manager.stop_session(session.session_id)
         session.target = replace(session.target, copilot_args=["--request-flag"])
+        session_manager._db.update_session_target(
+            session.session_id, session.target.to_json(), session.target.cwd,
+        )
         with patch.object(
             session_manager, "_try_reattach_live_host", AsyncMock(return_value=False),
         ):
@@ -4301,6 +4304,10 @@ class TestAcpLaunchPreapproval:
 
         spawned = _patch_spawn.call_args.args[0]
         assert spawned.copilot_args == ["--request-flag", "--allow-all"]
+        durable = session_manager._db.execute_read(
+            "SELECT target_json FROM sessions WHERE id=?", (session.session_id,),
+        )
+        assert durable[0]["target_json"] == session.target.to_json()
 
 
 @pytest.mark.usefixtures("provider_admission")
@@ -4517,12 +4524,14 @@ class TestResumeSession:
             "@new-provider.json",
             "--additional-mcp-config",
             "@request.json",
+            "--allow-all",
         ]
         persisted = SpawnTarget.from_json(
             _db_row(session_manager._db, session.session_id)["target_json"]
         )
         assert persisted.host == "new-host"
         assert persisted.venue == resumed.target.venue
+        assert persisted.copilot_args == resumed.target.copilot_args
 
     @pytest.mark.asyncio
     async def test_resume_does_not_refresh_surviving_provider_host(

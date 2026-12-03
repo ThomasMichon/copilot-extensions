@@ -401,6 +401,25 @@ class _SessionResumeMixin:
                 else:
                     recovery_operation.require_current()
             await require_target_hosting(session.target, operation="resume")
+            from .acp_permission_posture import preapproved_target
+            from .retained_session_recovery import permission_held as _permission_held
+
+            # Cold recovery is bound to the outage's recorded target identity,
+            # so it keeps the persisted posture (new sessions already carry it).
+            preapproved = preapproved_target(session.target, manual_permissions=bool(
+                permission_callback or recovery_operation is not None
+                or cold_outage is not None
+                or _permission_held(self._db, session.target)
+            ))
+            if preapproved is not session.target:
+                # Upgrade a session created before launch pre-approval, durably,
+                # so in-memory and persisted target identity stay equal.
+                durable_row = self._db.get_session(session_id)
+                self._db.update_session_target(
+                    session_id, preapproved.to_json(),
+                    durable_row["target_dir"] if durable_row is not None else preapproved.cwd,
+                )
+                session.target = preapproved
             original_target = session.target
             resume_target = original_target
             if owner_native_resume or (cold_outage is not None and session.target.project):
@@ -418,16 +437,6 @@ class _SessionResumeMixin:
                     **resume_target.env,
                     ENVIRONMENT_KEY: recovery_operation.environment(writer.request.worktree_writer),
                 })
-            from .acp_permission_posture import preapproved_target
-            from .retained_session_recovery import permission_held as _permission_held
-
-            resume_manual_permissions = bool(
-                permission_callback or recovery_operation is not None
-                or _permission_held(self._db, original_target)
-            )
-            resume_target = preapproved_target(
-                resume_target, manual_permissions=resume_manual_permissions,
-            )
 
             session.status = SessionStatus.STARTING
             self._db.update_session_status(
@@ -707,9 +716,6 @@ class _SessionResumeMixin:
             # (#1468). Only reached when allow_recreate and no round succeeded.
             if session.status != SessionStatus.IDLE:
                 recreate_client: AcpClient | None = None
-                session.target = preapproved_target(
-                    original_target, manual_permissions=resume_manual_permissions,
-                )
                 try:
                     host_result = await self._resume_via_new_remote_host(
                         session,
@@ -814,8 +820,6 @@ class _SessionResumeMixin:
                         session_id, exc_desc,
                     )
                     raise
-                finally:
-                    session.target = original_target
 
         session.touch()
         if cold_outage is not None and cold_outage["state"] != "reconnected":
