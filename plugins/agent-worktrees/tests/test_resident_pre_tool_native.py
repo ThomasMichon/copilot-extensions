@@ -84,10 +84,11 @@ def _sdk(cwd: Path, tool: str, **args: Any) -> dict[str, Any]:
 @pytest.mark.parametrize("case", [
     "decision", "unmatched", "deny-boundary", "boundary", "refused", "stale-generation",
     "wrong-token", "no-lock", "pr-close", "escaped", "context", "apply-patch", "batch",
-    "elevation-unknown", "posix", "drift", "truncated", "revision-unsupported",
+    "elevation-unknown", "posix", "drift", "truncated", "revision-unsupported", "unadmitted",
 ])
 def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
     from agent_worktrees.hook_ipc import NATIVE_TOOL_POLICY_CAPABILITY, HookUnavailable
+    from agent_worktrees.resident_hook_admission import unadmitted_reply
     from agent_worktrees.native_tool_policy import (
         POLICY_SOURCES, POLICY_SWITCHES, _bounded_result, policy_revision, unavailable,
     )
@@ -107,6 +108,9 @@ def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
         seen.append((kind, payload))
         if case == "refused":
             raise HookUnavailable("superseded")
+        if case == "unadmitted":
+            # The monitor's own membership check rejects a session the caller admitted.
+            return unadmitted_reply(kind, payload)
         if case == "boundary":
             return unavailable("fixture guard evaluation failed")
         if case == "truncated":
@@ -180,8 +184,11 @@ def test_resident_pretool_native_policy(case: str, tmp_path: Path) -> None:
     # Every other shape is evaluated by the complete local Python policy instead.
     assert [result["permissionDecisionReason"] for result in output["results"]] == ["local policy"] * len(inputs)
     assert output["calls"] == len(inputs)
-    contacted = case in {"boundary", "refused", "truncated"}
+    contacted = case in {"boundary", "refused", "truncated", "unadmitted"}
     assert len(seen) == (len(inputs) if contacted else 0)
+    if case == "unadmitted":
+        # Command-hook requests carry no revision and keep their existing empty reply.
+        assert unadmitted_reply("preToolUse", {"_agentWorktrees": {"nativePolicy": 1}}) == {}
 
 
 @pytest.mark.parametrize("case", ["match", "other-sources", "replaced"])

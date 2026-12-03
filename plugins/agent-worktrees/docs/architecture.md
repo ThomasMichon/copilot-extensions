@@ -4055,8 +4055,13 @@ the guards are first imported, it records the same revision and the stamps of
 those files. It refuses a request whose revision differs, or whose recorded
 files have been replaced since, and the callback then runs the Python policy.
 `hook_client.py` and `hook_runtime.py` are already loaded when that record is
-taken, so a replacement in that short interval is not detected. The Windows
-command hook does not send `policyRevision` and is unchanged. Each accepted
+taken, so a replacement in that short interval is not detected. The callback has
+already admitted the session with its own membership check. If the resident's
+membership check does not admit a revision-bound request, it refuses with
+`session-not-admitted` rather than returning an empty result for guards it never
+evaluated, and the callback runs the Python policy. The Windows command hook does
+not send `policyRevision`, so its requests keep their existing behaviour,
+including the empty result for a session the resident does not admit. Each accepted
 outcome is therefore either the resident's complete evaluation of the caller's
 guard sources, as the default command hook accepts it, or the full local
 evaluation.
