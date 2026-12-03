@@ -4025,6 +4025,54 @@ that settles during first access. The shared pre-tool stop remains a hot read,
 not a startup-cached boolean. Explicit installation contexts never use the
 default-installation read exemption.
 
+The read exemption covers every tool outside the `hooks.json` preToolUse
+matcher, not only `view`, `rg` and `glob`. Each guard returns no objection for
+those tools, and the exemption stays bound to the attested guard sources.
+
+On Windows a matched event is first evaluated by the selected resident, with the
+same `nativePolicy` request the Windows command hook sends. Discovery, the
+rendezvous and capability checks and the transport bounds are those of the
+resident post-tool path below. The request forwards the same switches as the
+command hook, plus `callerElevated`. That answer comes from one `IsUserAnAdmin`
+probe run with the configured interpreter. It is cached for the process because a
+running token cannot change, and an unknown answer is never guessed. A refusal,
+invalid reply, timeout, missing rendezvous or unknown elevation is unavailable.
+So is a non-deny reply carrying a boundary advisory, such as a guard the resident
+could not evaluate. A non-deny reply whose text was truncated to fit the 60 KiB
+response is treated the same way, because truncation may have removed a later
+boundary. Unavailable evaluation falls through to the strict Python policy below
+for the same event. A deny is accepted as is.
+
+The resident must also be evaluating the caller's own guards. A monitor that
+predates a payload update would otherwise judge events with guard code the
+caller no longer ships. The callback therefore requires the
+`native-tool-policy-revision-v1` capability and sends `policyRevision`. This is
+a SHA-256 over every source a decision can execute (the guards, their imports,
+`hook_client.py`, `hook_pre_policy.py` and `hook_runtime.py`, listed in
+`native_tool_policy.POLICY_SOURCES`), with line endings normalized. The callback
+caches it by file stamps. When the resident constructs its hook policy, before
+the guards are first imported, it records the same revision and the stamps of
+those files. It refuses a request whose revision differs, or whose recorded
+files have been replaced since, and the callback then runs the Python policy.
+`hook_client.py` and `hook_runtime.py` are already loaded when that record is
+taken, so a replacement in that short interval is not detected. The callback has
+already admitted the session with its own membership check. If the resident's
+membership check does not admit a revision-bound request, it refuses with
+`session-not-admitted` rather than returning an empty result for guards it never
+evaluated, and the callback runs the Python policy. The Windows command hook does
+not send `policyRevision`, so its requests keep their existing behaviour,
+including the empty result for a session the resident does not admit. Each accepted
+outcome is therefore either the resident's complete evaluation of the caller's
+guard sources, as the default command hook accepts it, or the full local
+evaluation.
+
+Events that need the caller's own context skip the resident and use the Python
+policy. These are installation contexts (`COPILOT_EXTENSIONS_CONTEXT`),
+`apply_patch`, `multi_edit` and multi-call events. They also include shell
+commands whose arguments contain `close` or a `\u` escape, a superset of the
+commands the supersede guard must observe through `gh`. POSIX keeps the Python
+policy for every matched event.
+
 Non-exempt operations enter `hook_policy_process.py`, which uses the existing
 owning runtime's `agent_procutil.owned_process.run_caller_owned` API to run only
 the standalone `hook_client.py`. SDK `workingDirectory` is passed as

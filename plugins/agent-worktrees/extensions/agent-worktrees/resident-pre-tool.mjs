@@ -1,14 +1,41 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { lstatSync, readFileSync, statSync } from "node:fs";
+import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { createManagedSessionAdmission } from "./managed-session.mjs";
+import {
+  BUDGET_MS, CAPABILITY, FORWARDED, REFUSALS, RESIDENT_POST_TOOLS, Unavailable,
+  endpointOf, exchange, readLock, resolveDiscoveryHome,
+} from "./resident-post-tool.mjs";
 
 const GUARDS = [
   "statelessness_guard.py", "cross_repo_guard.py",
   "anchor_write_guard.py", "pr_supersede_guard.py",
 ];
+// Same tool set as the hooks.json preToolUse matcher. Every guard is a fast allow
+// for any other tool, so the command hook never runs for them either.
+export const RESIDENT_PRE_TOOLS = RESIDENT_POST_TOOLS;
+// Mirrors pr_supersede_guard.SHELL_TOOLS.
+const SHELL_TOOLS = new Set([
+  "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command",
+  "execute", "exec", "terminal",
+]);
+const REQUEST_LIMIT = 2 * 1024 * 1024;
+const BOUNDARY = "[agent-worktrees pre-tool] Boundary:";
+// native_tool_policy._bounded_result may cut a later boundary from a long result.
+const TRUNCATED = "[agent-worktrees pre-tool] Text truncated to fit native response.";
+// Mirrors native_tool_policy.POLICY_SOURCES; the resident refuses a different revision.
+const POLICY_SOURCES = [
+  "anchor_registry.py", "anchor_shell_parser.py", "anchor_write_guard.py",
+  "cross_repo_guard.py", "guarded_anchor_map.py", "hook_client.py",
+  "hook_pre_policy.py", "hook_runtime.py", "pr_supersede_guard.py",
+  "registry_root.py", "statelessness_guard.py", "tool_call_forms.py",
+];
+const REVISION_CAPABILITY = "native-tool-policy-revision-v1";
+const ELEVATION_PROBE_MS = 3000;
+const ELEVATION_ATTEMPTS = 3;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -31,12 +58,25 @@ function stamp(info) {
   return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
-function policyGeneration(scriptsRoot) {
-  return ["hook-read-policy.json", ...GUARDS].map(name => {
+function sourceStamps(scriptsRoot, names) {
+  return names.map(name => {
     const info = lstatSync(join(scriptsRoot, name), { bigint: true });
     if (!info.isFile() || info.isSymbolicLink()) throw new Error("unsafe-policy-file");
     return stamp(info);
   }).join("|");
+}
+
+function policyGeneration(scriptsRoot) {
+  return sourceStamps(scriptsRoot, ["hook-read-policy.json", ...GUARDS]);
+}
+
+function policyRevision(scriptsRoot) {
+  const digest = createHash("sha256");
+  for (const name of POLICY_SOURCES) {
+    const source = boundedFile(join(scriptsRoot, name), 131072).replaceAll("\r\n", "\n");
+    digest.update(`${name}\0${createHash("sha256").update(source, "utf8").digest("hex")}\n`, "utf8");
+  }
+  return digest.digest("hex");
 }
 
 function matchesReadPolicy(scriptsRoot) {
@@ -138,16 +178,135 @@ export function createPythonPolicy({ scriptsRoot, python, environment = process.
   return invoke;
 }
 
+// Matches cross_repo_guard._is_elevated. Token elevation cannot change for a
+// running process, so one answer is cached; an unknown answer is never guessed.
+export function createElevationProbe({ python, platform = process.platform }) {
+  let known = null;
+  let pending = null;
+  let attempts = 0;
+  return () => {
+    if (known !== null) return Promise.resolve(known);
+    if (pending) return pending;
+    if (platform !== "win32" || typeof python !== "string" || !isAbsolute(python) ||
+        attempts >= ELEVATION_ATTEMPTS) return Promise.resolve(null);
+    attempts++;
+    pending = new Promise(resolvePromise => {
+      const settle = value => {
+        if (value !== null) known = value;
+        pending = null;
+        resolvePromise(value);
+      };
+      try {
+        execFile(python, [
+          "-I", "-S", "-B", "-c",
+          "import ctypes;print(int(bool(ctypes.windll.shell32.IsUserAnAdmin())))",
+        ], {
+          windowsHide: true, cwd: homedir(), timeout: ELEVATION_PROBE_MS,
+          encoding: "utf8", maxBuffer: 1024,
+        }, (error, stdout) => {
+          const answer = error ? "" : String(stdout).trim();
+          settle(answer === "1" ? true : answer === "0" ? false : null);
+        });
+      } catch {
+        settle(null);
+      }
+    });
+    return pending;
+  };
+}
+
+// Inputs whose evaluation needs the caller's own context stay on the Python policy:
+// native write forms an older resident cannot classify, installation contexts, and
+// shell commands that may need caller-scoped PR observations (a superset of
+// pr_supersede_guard.needs_observations, which a native frame cannot satisfy).
+function requiresCallerPolicy(input, environment) {
+  if ("toolCalls" in input || ["apply_patch", "multi_edit"].includes(input.toolName)) return true;
+  if (environment.COPILOT_EXTENSIONS_CONTEXT?.trim()) return true;
+  if (!SHELL_TOOLS.has(input.toolName)) return false;
+  const args = JSON.stringify("toolArgs" in input ? input.toolArgs : input.tool_input) ?? "";
+  return args.toLowerCase().includes("close") || args.includes("\\u");
+}
+
+// The same selected-resident request the Windows command hook sends. Any doubt
+// throws, and the caller re-evaluates with the Python policy instead.
+async function residentPre({ input, environment, connect, endpoint, callerElevated, policyRevision }) {
+  const started = Date.now();
+  const payload = { ...input, cwd: input.workingDirectory };
+  payload._agentWorktrees = {
+    nativePolicy: 1,
+    environment: Object.fromEntries(FORWARDED.map(name => [name, environment[name] ?? null])),
+    callerElevated,
+    policyRevision,
+  };
+  const request = {
+    version: 1, token: endpoint.token, kind: "preToolUse", hook_generation: endpoint.generation, payload,
+    deadline: Date.now() / 1000 + Math.max(0, BUDGET_MS - (Date.now() - started)) / 1000,
+  };
+  const bytes = Buffer.from(JSON.stringify(request) + "\n", "utf8");
+  if (bytes.length > REQUEST_LIMIT) throw new Unavailable("resident-request-oversize");
+  const raw = await exchange({ connect, port: endpoint.port, bytes, deadlineAt: started + BUDGET_MS });
+  let reply;
+  try { reply = JSON.parse(decoder.decode(raw)); }
+  catch { throw new Unavailable("resident-reply-invalid"); }
+  if (object(reply) && reply.version === 1 && reply.fallback === true) {
+    throw new Unavailable(REFUSALS.has(reply.reason) ? `resident-refused:${reply.reason}` : "resident-refused");
+  }
+  if (!object(reply) || reply.version !== 1 ||
+      !Array.isArray(reply.capabilities) || !reply.capabilities.includes(CAPABILITY) ||
+      !reply.capabilities.includes(REVISION_CAPABILITY) || !validResult(reply.result)) {
+    throw new Unavailable("resident-reply-invalid");
+  }
+  if (Date.now() - started > BUDGET_MS) throw new Unavailable("resident-timeout");
+  const result = reply.result;
+  // A boundary means the resident could not evaluate some guard (for example its
+  // deadline), and truncation may have removed one; the pure guards are re-run
+  // locally rather than accepted partially.
+  if (result.permissionDecision !== "deny" &&
+      [result.additionalContext, result.permissionDecisionReason].some(text =>
+        text?.includes(BOUNDARY) || text?.includes(TRUNCATED))) {
+    throw new Unavailable("resident-boundary");
+  }
+  return result;
+}
+
 export function createResidentPreToolHook({
   scriptsRoot, invokePolicy, environment = process.env,
-  admit = createManagedSessionAdmission({
-    scriptsRoot, environment, python: environment.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON || invokePolicy?.python,
-  }),
+  python = environment.AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON || invokePolicy?.python,
+  admit = createManagedSessionAdmission({ scriptsRoot, environment, python }),
   report = reason => console.error(`agent-worktrees resident preToolUse: ${reason}`),
+  platform = process.platform,
+  connect = netConnect,
+  discoveryHome = resolveDiscoveryHome(environment, platform),
+  probeElevation = createElevationProbe({ python, platform }),
 }) {
   let generation = null;
   let readPolicyMatches = false;
+  let revision = { stamps: null, value: null };
   const reported = new Set();
+  // The resident evaluates the guards it loaded; it must prove they are this
+  // caller's sources, or a payload-only update would be judged by older guards.
+  const currentRevision = () => {
+    const stamps = sourceStamps(scriptsRoot, POLICY_SOURCES);
+    if (stamps !== revision.stamps) {
+      const value = policyRevision(scriptsRoot);
+      if (stamps !== sourceStamps(scriptsRoot, POLICY_SOURCES)) throw new Unavailable("policy-sources-changing");
+      revision = { stamps, value };
+    }
+    return revision.value;
+  };
+  // Windows evaluates guards in the selected resident, like the command hook,
+  // without starting an interpreter per call. POSIX keeps the Python policy.
+  const nativePolicy = async input => {
+    const lock = readLock(discoveryHome);
+    const endpoint = endpointOf(lock);
+    if (!Array.isArray(lock.hook_capabilities) || !lock.hook_capabilities.includes(REVISION_CAPABILITY)) {
+      throw new Unavailable("resident-policy-revision-unsupported");
+    }
+    const policyRevision = currentRevision();
+    const callerElevated = await probeElevation();
+    if (typeof callerElevated !== "boolean") throw new Unavailable("caller-elevation-unknown");
+    return residentPre({ input, environment, connect, endpoint, callerElevated, policyRevision });
+  };
   return async input => {
     try {
       if (!object(input) || typeof input.toolName !== "string" ||
@@ -158,7 +317,10 @@ export function createResidentPreToolHook({
       if (!await admit(input)) return {};
       const stop = hotStop(environment);
       if (stop === true) return {};
-      if (stop === false && ["view", "rg", "glob"].includes(input.toolName)) {
+      // Every guard returns early for a tool outside the hooks.json matcher, so the
+      // read exemption is bound only to the attested guard sources, as before.
+      if (stop === false && input.toolName && !("toolCalls" in input) && !("tool_name" in input) &&
+          !RESIDENT_PRE_TOOLS.has(input.toolName)) {
         try {
           for (let attempt = 0; attempt < 2; attempt++) {
             const current = policyGeneration(scriptsRoot);
@@ -173,6 +335,11 @@ export function createResidentPreToolHook({
           generation = null;
           readPolicyMatches = false;
         }
+      }
+      if (platform === "win32" && stop === false && RESIDENT_PRE_TOOLS.has(input.toolName) &&
+          !requiresCallerPolicy(input, environment)) {
+        try { return await nativePolicy(input); }
+        catch { /* The Python policy below is the complete local evaluation. */ }
       }
       // SDK uses workingDirectory; the existing command guard contract uses cwd.
       const result = await invokePolicy({ ...input, cwd: input.workingDirectory });

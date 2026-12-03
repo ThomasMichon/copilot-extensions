@@ -21,7 +21,7 @@ from .status_monitor_roster_demand import scheduled_roster_projects
 from .status_monitor_content import monitor_content_refresher
 from .status_monitor_wake import _kind_wakes_sweep, _wake_interruptible_wait
 from .checkout_hydration_resident import DehydrationMaintenance
-from .resident_hook_admission import ROSTER_MUTATIONS, acquire_policy_lock
+from .resident_hook_admission import ROSTER_MUTATIONS, acquire_policy_lock, unadmitted_reply
 
 if TYPE_CHECKING:
     from single_instance_lease import SingleInstance
@@ -293,7 +293,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
 
     def _decide(kind: str, payload: dict[str, Any], deadline: float) -> dict[str, Any] | None:
         if kind in {"preToolUse", "postToolUse", "nativeToolMutation", "nativeToolBatchMutation", "shellToolMutation", "mixedToolBatchMutation", "sessionStart", "sessionEnd"} and not getattr(hook_client, "_managed_session_admitted", lambda _: False)(payload):
-            return None if kind in {"nativeToolMutation", "nativeToolBatchMutation", "shellToolMutation", "mixedToolBatchMutation"} else {}
+            return None if kind in {"nativeToolMutation", "nativeToolBatchMutation", "shellToolMutation", "mixedToolBatchMutation"} else unadmitted_reply(kind, payload)
         if admission_closed and core.git_ops._windows_observation():
             if kind == "snapshot":
                 return {"segment": segment_cache.pending_segment_for_path(core._hook_payload_cwd(payload))}

@@ -82,7 +82,11 @@ the shape. A plugin with an SDK extension can also serve matched calls in
 the extension process. A hook file cannot skip an entry conditionally, so the
 matched command entry still starts its shell, but it exits before loading
 its script or interpreter under the same launch-time selection.
-`agent-worktrees`' opt-in resident pre-tool and post-tool paths do this.
+`agent-worktrees`' opt-in resident pre-tool and post-tool paths do this. On
+Windows its resident pre-tool path also asks the running monitor to evaluate
+the guards rather than starting an interpreter per call. It falls back to the
+local policy on any doubt, including a monitor whose loaded guard sources differ
+from the caller's.
 Measure changes with [performance-measurement](performance-measurement.md).
 
 ## Redirect chain
