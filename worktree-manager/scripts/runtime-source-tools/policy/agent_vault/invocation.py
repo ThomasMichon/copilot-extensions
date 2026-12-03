@@ -113,6 +113,7 @@ def invocation_contract() -> InvocationContract:
             *(["key-attachment-create-only-v1"] if os.name != "nt" else []),
             *(["key-attachment-exclusive-export-v1"] if os.name == "posix" else []),
             "service-cache-maintenance-v1",
+            "native-password-lifetime-policy-v1",
         ],
     }
     contract["capabilities"].append("native-default-owner-v1")

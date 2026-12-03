@@ -14,6 +14,11 @@
 # -- it is not literally scoped to "each Maintainer's own PRs" (GitHub's
 # ruleset model has no such concept); see CONTRIBUTING.md's "Contribution
 # flow" section for the accepted residual-trust tradeoff this implies.
+#
+# This root entry is also the Maintainer roster read by the author-aware
+# `maintainer-approval` check (.github/workflows/maintainer-approval.yml),
+# which is intended to replace the code-owner review requirement once it is
+# enabled as a required check; see docs/pipelines.md § Review automation.
 *                      @ThomasMichon @JakeSchieber @anarmawala @namankanakiya @rvamsi
 
 # Workflows, actions, and this file itself are additionally locked down to

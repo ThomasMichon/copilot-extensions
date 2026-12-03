@@ -1765,14 +1765,15 @@ _enter_install_lock() {
     # .install.lock through Python, so this run still excludes flock-based and
     # PowerShell (FileShare.None) installers. The lock belongs to fd 8's open
     # file description and outlives the short-lived Python process.
-    local __py="" __c
-    for __c in python3 python; do
-        command -v "$__c" >/dev/null 2>&1 && { __py="$(command -v "$__c")"; break; }
-    done
-    if [[ -n "$__py" && "${COPILOT_EXT_NO_PYFLOCK:-}" != "1" ]]; then
+    local __py=""
+    if [[ "${COPILOT_EXT_NO_PYFLOCK:-}" != "1" ]]; then
+        if ! __py="$(_bootstrap_python)" || [[ -z "$__py" || ! -f "$__py" || ! -x "$__py" ]]; then
+            _fail "Prepared bootstrap Python is unavailable or invalid; run explicit installer preparation before retrying no-flock locking"
+            return 1
+        fi
         { exec 8>"$INSTALL_DIR/.install.lock"; } 2>/dev/null || return 1
         local __prc=0
-        "$__py" -c '
+        "$__py" -I -B -c '
 import sys, time
 try:
     import fcntl

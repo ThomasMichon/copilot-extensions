@@ -205,6 +205,12 @@ does not acquire those dependencies; attempting to host reports
 `host_service_dependencies_missing` without creating data or provisioning them.
 
 The deployment owner installs that role through its selected artifact flow.
+The Manager release preparation path selects it only on explicit opt-in:
+`tools/bootstrap_manager_release.py --component chat-service --chat-host`
+prepares the `agent-chat-service[service]` profile, and may be combined with
+`--index-host`. Without `--chat-host` the prepared profile stays non-hosting
+(core plus no extra). Selecting the extra installs host dependencies only; it
+does not create configuration, credentials or data, or register or start a host.
 Its **internal foreground entry point** is:
 
 ```text

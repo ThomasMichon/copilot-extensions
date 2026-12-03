@@ -74,12 +74,8 @@ async function run(options = {}) {
   } } } };
   await execute(
     name => { throw new Error(`Bundled action does not expose module: ${name}`); },
-    { env: { REVIEW_READ_TOKEN: "repository-token" } },
-    { repo: { owner: "owner", repo: "repo" },
-      payload: { pull_request: {
-        number: 7, head: { sha: "event-head" },
-        updated_at: options.updatedAt ?? new Date(NOW).toISOString(),
-      } } },
+    { env: { REVIEW_READ_TOKEN: "repository-token", PR_NUMBER: "7", PR_HEAD: "event-head" } },
+    { repo: { owner: "owner", repo: "repo" }, payload: {} },
     writer,
     { info: msg => infos.push(msg), setFailed: msg => failures.push(msg),
       warning: msg => warnings.push(msg) },
@@ -133,12 +129,6 @@ for (const readMs of [25_000, 75_000]) {
     assert.equal(result.writes.length, 1);
   });
 }
-
-test("invalid or future PR event time fails before any write", async () => {
-  for (const updatedAt of ["invalid", new Date(NOW + 1).toISOString()]) {
-    await assert.rejects(run({ updatedAt }));
-  }
-});
 
 test("a recent request still suppresses nudging after a long queue", async () => {
   const result = await run({
@@ -280,7 +270,7 @@ test("workflow preserves author trust and per-PR serialization", () => {
   assert.match(workflow, /CODEOWNERS/);
   assert.match(workflow, /steps\.status\.outputs\.is_maintainer == 'true'/);
   assert.match(workflow, /cancel-in-progress: false/);
-  assert.match(workflow, /group: copilot-review-request-.*pull_request\.number/);
+  assert.match(workflow, /group: copilot-review-request-.*matrix\.pr\.number/);
   assert.match(workflow, /REVIEW_READ_TOKEN: \$\{\{ github\.token \}\}/);
   assert.match(workflow, /github-token: \$\{\{ secrets\.MAINTAINER_REVIEW_PAT \}\}/);
   assert.doesNotMatch(script, /require\s*\(/);
@@ -317,14 +307,12 @@ test("pinned github-script bundle constructs independently authenticated clients
     };
     const Client = github.constructor.defaults({ request: { fetch: fakeFetch } });
     const writer = new Client({ auth: "licensed-token", retry: { enabled: false } });
-    context.payload = { pull_request: {
-      number: 7, head: { sha: "event-head" },
-      updated_at: new Date(${NOW + 300_000}).toISOString(),
-    } };
+    context.payload = {};
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const run = new AsyncFunction("require", "github", "context", "core", "process",
       "Date", "setTimeout", ${JSON.stringify(script)});
-    await run(require, writer, context, core, { env: { REVIEW_READ_TOKEN: "repository-token" } },
+    await run(require, writer, context, core, { env: { REVIEW_READ_TOKEN: "repository-token",
+      PR_NUMBER: "7", PR_HEAD: "event-head" } },
       { now: () => ${NOW + 300_000}, parse: Date.parse },
       () => { throw new Error("Immediate review request must not sleep"); });
     assert.deepEqual(calls, [

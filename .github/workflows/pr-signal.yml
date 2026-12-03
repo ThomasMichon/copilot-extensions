@@ -1,0 +1,29 @@
+# Token-less bridge: pull request activity and reviews only need to wake the
+# trusted consumers (Maintainer approval, Workflow lockdown guard), which run
+# via `workflow_run` from the default branch and re-read every PR fact from
+# the API. This runs from the PR head (fork runs get a read-only token), so it
+# does no work, reads no PR content and requests no permissions. Editing it
+# can only withhold the signal, which leaves required checks missing rather
+# than passing. `pull_request_target` is deliberately not used: public
+# repositories restrict it unless an Actions policy allows it.
+#
+# The run name carries a push's previous head so consumers can re-evaluate
+# pull requests left on it. It is only a selection hint: consumers validate
+# its shape and re-read every PR from the API.
+name: Pull request signal
+run-name: Pull request signal ${{ github.event.before }}
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled, closed]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Pull request activity on the current head."

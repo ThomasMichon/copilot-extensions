@@ -853,7 +853,11 @@ terminal windows, including when their parent is a windowless service. Explicit
 password dialogs remain visible; console suppression does not enable prompting,
 detach children from their caller or change credential stdin/output handling.
 
-- The daemon keeps KeePass master passwords in memory **per database**. `VAULT_PASSWORD_TTL` controls the password TTL (default `3600` seconds). `agent-vault lock` drops the cached password immediately.
+- The daemon keeps KeePass master passwords in memory **per database**.
+  [Native startup policy](docs/configuration.md#master-password-lifetime-startup-policy)
+  selects their absolute lifetime, with `VAULT_PASSWORD_TTL` retaining explicit
+  override precedence and the generic default unchanged. `agent-vault lock`
+  drops the cached password immediately.
 - A Windows logon that cannot decrypt the selected DPAPI cache may read through
   the same selected service without modifying that cache. Successful ordinary
   reads emit a fixed `cache_decryption_unavailable` warning; service refusal is

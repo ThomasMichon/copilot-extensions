@@ -151,7 +151,9 @@ cancellation.
 
 `src/agent_vault/service.py` caches KeePass master passwords per database path in the `KeePassXCBackend` instance. Defaults:
 
-- `VAULT_PASSWORD_TTL=3600`: after this many seconds the master password and credential-value cache for that database are cleared.
+- [Native password-lifetime startup policy](configuration.md#master-password-lifetime-startup-policy):
+  absolute expiry clears the master password and credential-value cache for that
+  database, independently of daemon persistence.
 - `VAULT_TIMEOUT=600`: service inactivity timeout, unless the daemon is launched with `--persistent` (the installer uses persistent mode for supervised services).
 - `VAULT_PROMPT_DISMISS_COOLDOWN=120`: suppresses repeated interactive prompt popups after a dismissal/timeout.
 

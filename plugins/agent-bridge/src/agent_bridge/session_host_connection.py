@@ -10,6 +10,7 @@ from dataclasses import is_dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from agent_remote_driver.session_preferences import client_preferences
+from .acp_call_log import launch_stall_details
 from .acp_diagnostics import capture_acp_parse_errors, describe_truncated_child
 from .connect import ConnectError, ConnectStage
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
@@ -322,6 +323,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                             "handshake_timeout_s": self._timeouts.session_start,
                             "session_new_timeout_s": self._timeouts.session_new,
                             "timing_ms": timing.step_map_ms(),
+                            **launch_stall_details(client, list(target.copilot_args)),
                         })
                     log.warning("ACP launch timing: result=timeout %s", timing.summary())
                     if recovery_operation is not None:

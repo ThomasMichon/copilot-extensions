@@ -225,6 +225,8 @@ on:
       - plugins/agent-bridge/scripts/runtime-gate.ps1
       - plugins/agent-bridge/scripts/install.sh
       - plugins/agent-bridge/scripts/install.ps1
+      - plugins/agent-bridge/tests/test_install_lock_bootstrap.py
+      - plugins/agent-bridge/tests/test_install_completed_slot_admission.py
       - plugins/agent-bridge/scripts/installer-bootstrap.sh
       - plugins/agent-bridge/scripts/installer-bootstrap.ps1
       - plugins/agent-bridge/scripts/uninstall-runtime.sh
@@ -3317,6 +3319,20 @@ jobs:
           if p.attrib['name']=='bridge_install_path'];
           assert len(reports)==28 and all(r['ambient_calls']==0 and r['network']=='disabled' for r in reports);
           print(json.dumps({'bridge_install_path':reports},sort_keys=True))"
+      - name: Qualify prepared-only POSIX Bridge no-flock selection
+        if: runner.os != 'Windows'
+        run: >-
+          python tools/run-plugin-tests.py agent-bridge
+          --test-file tests/test_install_lock_bootstrap.py --allow-explicit-tiers
+          --junit-dir qualification-evidence/bridge-no-flock
+      - name: Require all POSIX Bridge no-flock controls without skips
+        if: runner.os != 'Windows'
+        run: >-
+          python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-no-flock').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==5 and len({c.attrib['name'] for c in cases})==5;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
 
   bridge-bootstrap-admission-linux:
     runs-on: ubuntu-latest

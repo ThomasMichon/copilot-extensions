@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import AsyncIterator, Iterator
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -23,7 +24,10 @@ class EventStreamClientMixin:
     this mixin, so a module-level import here would be circular.
     """
 
-    async def async_stream_events(self, *, read_timeout: float = 20.0) -> AsyncIterator[dict]:
+    if TYPE_CHECKING:
+        _http: httpx.Client
+
+    async def async_stream_events(self, *, read_timeout: float = 20.0) -> AsyncIterator[dict[str, Any]]:
         """Cancelable, bounded SSE subscription for an owned background intake.
 
         Uses the same pinned endpoint and credentials as the synchronous client,
@@ -42,13 +46,16 @@ class EventStreamClientMixin:
         ) as client:
             async with client.stream("GET", "/events", params={"ready_frame": "1"}) as resp:
                 if resp.status_code >= 400:
+                    from .client_transport import forget_rejected_credentials
+
+                    forget_rejected_credentials(resp)
                     await resp.aread()
                     raise DispatchError(resp.status_code, resp.text)
                 async for line in resp.aiter_lines():
                     if line.startswith("data:"):
                         yield json.loads(line[len("data:"):].strip())
 
-    def stream_events(self, *, ready_frame: bool = False) -> Iterator[dict]:
+    def stream_events(self, *, ready_frame: bool = False) -> Iterator[dict[str, Any]]:
         """Yield task events from the coordinator's SSE stream (blocking).
 
         ``ready_frame=False`` (every existing caller, e.g. ``agent-dispatch
