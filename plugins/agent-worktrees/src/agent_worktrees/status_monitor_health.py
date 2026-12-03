@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 from collections.abc import Callable
-from typing import Protocol
+from typing import Any, Protocol
 
 from zdd.cutover import CutoverError
 from zdd import breadcrumb, diagnostics
@@ -17,7 +17,7 @@ from .runtime_monitor_grace import CAPABILITY as GRACE_CAPABILITY
 
 
 class HealthSurface(Protocol):
-    def health(self) -> dict: ...
+    def health(self) -> dict[str, Any]: ...
 
 
 def check_predecessor(
@@ -69,7 +69,7 @@ def check_successor(
         if require_async_retirement:
             from .status_monitor_recovery_contract import CAPABILITY as RECOVERY, ReceiverIdentity
 
-            if RECOVERY not in capabilities:
+            if not isinstance(capabilities, list) or RECOVERY not in capabilities:
                 raise CutoverError("Incoming monitor does not support guarded preparation recovery")
             try:
                 ReceiverIdentity.parse({
@@ -94,13 +94,17 @@ def check_successor(
         return False
 
 
-def prepared_check(handle, directory, client_factory, *, supported_capabilities=None):
+def prepared_check(
+    handle: Any, directory: str | os.PathLike[str],
+    client_factory: Callable[[str], HealthSurface], *,
+    supported_capabilities: set[str] | None = None,
+) -> Callable[[str, int], bool]:
     pid = getattr(handle, "pid", None)
     start = getattr(handle, "process_start_time", None) or (
         diagnostics.process_start_time(pid) if type(pid) is int and pid > 0 else None
     )
 
-    def check(host, port):
+    def check(host: str, port: int) -> bool:
         nonlocal start
         if type(pid) is not int or pid <= 0 or handle.poll() is not None:
             return False
@@ -134,7 +138,7 @@ def process_memory(status_path: Path = Path("/proc/self/status")) -> dict[str, i
                 memory["rss_bytes" if name == "VmRSS" else "peak_rss_bytes"] = int(fields[0]) * 1024
     except OSError:
         pass
-    if "peak_rss_bytes" not in memory:
+    if "peak_rss_bytes" not in memory and sys.platform != "win32":
         try:
             import resource
 
@@ -149,8 +153,8 @@ def response(
     *, worktrees: HealthSurface, receipts: HealthSurface,
     repositories: HealthSurface, allocations: HealthSurface,
     admission_closed: bool, published: bool, shutdown: bool,
-    retirements: dict | None = None,
-) -> dict:
+    retirements: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     roster = worktrees.health()
     receipt = receipts.health()
     repository = repositories.health()
