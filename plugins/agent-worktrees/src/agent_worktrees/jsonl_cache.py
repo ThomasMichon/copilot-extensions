@@ -47,9 +47,10 @@ _MAX_QUERIES = 256
 _MAX_QUERY_RECORDS = 50_000
 _MAX_QUERY_BYTES = 8 * 1024 * 1024
 _MAX_TOTAL_QUERY_BYTES = 32 * 1024 * 1024
-# A shared cursor may use only this fraction of the aggregate query budget, so
-# this many coexist instead of evicting each other on every alternating call.
-_MAX_SHARED_QUERIES = 4
+# Shared cursors together may retain only this fraction of the aggregate query
+# budget, leaving the rest for the per-value cursors that replace any that do
+# not fit, so neither evicts the other on every alternating call.
+_SHARED_BUDGET_DIVISOR = 2
 _ESCAPE = b"\\u"
 # Error handlers that never delete bytes, so a decoded match implies its raw needle.
 _PREFILTER_ERRORS = frozenset({"strict", "replace"})
@@ -119,6 +120,9 @@ _queries: OrderedDict[_QueryKey, _Query] = OrderedDict()
 # Shared scans too large to retain: file identity and size when measured. An
 # appended file stays too large; a replaced or shrunken one is measured again.
 _oversized: OrderedDict[_QueryKey, tuple[int, int, int]] = OrderedDict()
+# Admitted shared cursors and the file identity each was built from; one
+# missing from ``_queries`` for the same file was evicted, not invalidated.
+_shared: OrderedDict[_QueryKey, tuple[int, int]] = OrderedDict()
 
 
 @lru_cache(maxsize=1)
@@ -414,26 +418,50 @@ def _read_unretained(
     shared_key = _query_key(key, narrowed)
     measured = _oversized.get(shared_key)
     if measured is None or measured[:2] != stamp[:2] or stamp[3] < measured[2]:
-        visible, query = _advance(
-            handle, key, stamp, narrowed,
-            max_records=_MAX_QUERY_RECORDS // _MAX_SHARED_QUERIES,
-            max_bytes=min(_MAX_QUERY_BYTES, _MAX_TOTAL_QUERY_BYTES // _MAX_SHARED_QUERIES),
-        )
-        if query is not None:
-            return _indexed(query.indexes, query.visible, rest)
-        if visible is None:
-            return []
+        visible: _Snapshot | None = None
+        # Rebuilding a cursor evicted from the same file would rescan it on
+        # every call that alternates with the cursors that displaced it.
+        if shared_key in _queries or _shared.get(shared_key) != stamp[:2]:
+            records, size = _shared_retained(shared_key)
+            visible, query = _advance(
+                handle, key, stamp, narrowed,
+                max_records=max(0, _MAX_QUERY_RECORDS // _SHARED_BUDGET_DIVISOR - records),
+                max_bytes=max(0, min(
+                    _MAX_QUERY_BYTES, _MAX_TOTAL_QUERY_BYTES // _SHARED_BUDGET_DIVISOR - size,
+                )),
+            )
+            if query is not None:
+                _shared[shared_key] = stamp[:2]
+                _shared.move_to_end(shared_key)
+                while len(_shared) > _MAX_QUERIES:
+                    _shared.popitem(last=False)
+                return _indexed(query.indexes, query.visible, rest)
+            if visible is None:
+                return []
+        _shared.pop(shared_key, None)
         _oversized[shared_key] = (stamp[0], stamp[1], stamp[3])
         _oversized.move_to_end(shared_key)
         while len(_oversized) > _MAX_QUERIES:
             _oversized.popitem(last=False)
-        # Answer this call from the scan already made; later calls use the
-        # per-value cursors below, which stay small enough to retain.
-        fields = tuple(sorted(rest))
-        values = tuple(rest[name] for name in fields)
-        kept = [rec for rec in visible if _index_key(rec, fields) == values]
-        return _Snapshot(kept, len(kept))
+        if visible is not None:
+            # Answer this call from the scan already made; later calls use the
+            # per-value cursors below, which stay small enough to retain.
+            fields = tuple(sorted(rest))
+            values = tuple(rest[name] for name in fields)
+            kept = [rec for rec in visible if _index_key(rec, fields) == values]
+            return _Snapshot(kept, len(kept))
     return _advance(handle, key, stamp, match)[0] or []
+
+
+def _shared_retained(exclude: _QueryKey) -> tuple[int, int]:
+    """Records and raw bytes retained by the other admitted shared cursors."""
+    records = size = 0
+    for query_key in _shared:
+        query = _queries.get(query_key)
+        if query is not None and query_key != exclude:
+            records += len(query.visible)
+            size += _retained(query)
+    return records, size
 
 
 def _query_key(key: tuple[str, str], match: dict[str, str]) -> _QueryKey:
@@ -510,6 +538,9 @@ def _drop_queries(path: str) -> None:
     for query_key in tuple(_oversized):
         if query_key[0] == path:
             _oversized.pop(query_key, None)
+    for query_key in tuple(_shared):
+        if query_key[0] == path:
+            _shared.pop(query_key, None)
 
 
 def clear() -> None:
@@ -518,6 +549,7 @@ def clear() -> None:
         _cache.clear()
         _queries.clear()
         _oversized.clear()
+        _shared.clear()
 
 
 def invalidate(path: Path) -> None:

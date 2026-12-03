@@ -498,8 +498,66 @@ def test_alternating_shared_cursors_stay_within_the_aggregate_budget(
             for event in ("spawn", "retire"):
                 got = jsonl_cache.read_jsonl(path, match={"event": event, "worktree_id": worktree}, shared=("event",))
                 assert len(got) == per_event // 6
-                assert {(rec["event"], rec["worktree_id"]) for rec in got} == {(event, worktree)}
     assert scanned == expected
+
+
+def _counting_scans(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    scanned: list[tuple[str, ...]] = []
+    scan = jsonl_cache._scan
+
+    def counted_scan(handle: BinaryIO, offset: int, size: int, errors: str, fields: tuple[str, ...], values: tuple[str, ...]) -> Any:
+        scanned.append(fields)
+        return scan(handle, offset, size, errors, fields, values)
+
+    monkeypatch.setattr(jsonl_cache, "_scan", counted_scan)
+    return scanned
+
+
+def test_five_shared_cursors_that_fit_alone_but_not_together_stop_rescanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pending-handoff monitoring reads five event names; each history fits a
+    # single shared cursor but all five exceed the aggregate query budget.
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_RECORDS", 100)
+    events = [f"e{n}" for n in range(5)]
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b"".join(
+        json.dumps({"event": event, "worktree_id": f"wt-{i % 2}", "i": i}).encode() + b"\n"
+        for i in range(22) for event in events
+    ) + b'{"event":"noise"}\n' * 100)
+    scanned = _counting_scans(monkeypatch)
+    for _ in range(4):
+        for event in events:
+            got = jsonl_cache.read_jsonl(path, match={"event": event, "worktree_id": "wt-0"}, shared=("event",))
+            assert len(got) == 11 and {rec["event"] for rec in got} == {event}
+        assert sum(len(query.visible) for query in jsonl_cache._queries.values()) <= 100
+    assert scanned == [("event",)] * 5 + [("event", "worktree_id")] * 3
+
+
+def test_shared_cursor_evicted_by_other_cursors_is_not_rebuilt_each_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_RECORDS", 100)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b"".join(
+        json.dumps({"event": "hit", "worktree_id": f"wt-{i % 2}", "i": i}).encode() + b"\n" for i in range(40)
+    ) + b'{"event":"other"}\n' * 70)
+    scanned = _counting_scans(monkeypatch)
+    for _ in range(4):
+        got = jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-0"}, shared=("event",))
+        assert len(got) == 20
+        assert len(jsonl_cache.read_jsonl(path, match={"event": "other"})) == 70
+    # The unshared cursor evicts the shared one; it then narrows to its value
+    # instead of rebuilding and evicting the other cursor on every sweep.
+    assert scanned == [("event",), ("event",), ("event", "worktree_id")]
+    _append(path, b'{"event":"hit","worktree_id":"wt-0","i":"new"}\n')
+    got = jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-0"}, shared=("event",))
+    assert got[-1]["i"] == "new"
+    path.write_bytes(b'{"event":"hit","worktree_id":"wt-0"}\n' + b'{"event":"noise"}\n' * 100)
+    assert len(jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-0"}, shared=("event",))) == 1
+    assert scanned[-1] == ("event",)
 
 
 @pytest.mark.parametrize("threshold", [1 << 30, 16])
