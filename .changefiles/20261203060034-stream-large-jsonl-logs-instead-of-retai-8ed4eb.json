@@ -1,0 +1,9 @@
+{
+  "comment": "Stream large JSONL logs instead of retaining their decoded records, bounding status-monitor memory; health now reports process RSS and peak RSS.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

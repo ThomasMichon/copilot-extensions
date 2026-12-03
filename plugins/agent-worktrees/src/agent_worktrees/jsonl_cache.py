@@ -10,6 +10,15 @@ records before returning them. Each file read stops at its opening size, even
 when another process keeps appending. Unterminated lines remain provisional and
 are revisited on the next append, preserving visibility of valid EOF records
 without losing records completed across multiple writes.
+
+Retained history is bounded by bytes, not just by file count. A log larger
+than ``_MAX_RETAINED_BYTES`` (the machine-global activity log is routinely
+hundreds of megabytes) is never decoded into the shared history cache: a
+long-lived resident would otherwise hold every decoded record for the life of
+the process. Exact-match reads of such a log instead stream it in chunks,
+decode only candidate lines, and retain an incremental cursor plus the
+matching records for a bounded number of recent queries. Retained query
+results are bounded by count and by the raw bytes of their source lines.
 """
 
 from __future__ import annotations
@@ -25,18 +34,29 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
-from typing import BinaryIO, overload
+from typing import Any, BinaryIO, overload
 
 _Stamp = tuple[int, int, int, int]
+_Record = dict[str, Any]
 _cache_lock = threading.Lock()
 _MAX_FILES = 64
 _MAX_INDEXES = 8
+_MAX_RETAINED_BYTES = 8 * 1024 * 1024
+_MAX_TOTAL_RETAINED_BYTES = 32 * 1024 * 1024
+_MAX_QUERIES = 256
+_MAX_QUERY_RECORDS = 50_000
+_MAX_QUERY_BYTES = 8 * 1024 * 1024
+_MAX_TOTAL_QUERY_BYTES = 32 * 1024 * 1024
+_ESCAPE = b"\\u"
+# Error handlers that never delete bytes, so a decoded match implies its raw needle.
+_PREFILTER_ERRORS = frozenset({"strict", "replace"})
+_SCAN_CHUNK_BYTES = 4 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 
 @dataclass
 class _Index:
-    buckets: dict[tuple[str, ...], list[dict]] = field(default_factory=dict)
+    buckets: dict[tuple[str, ...], list[_Record]] = field(default_factory=dict)
     length: int = 0
 
 
@@ -44,29 +64,29 @@ class _Index:
 class _Entry:
     stamp: _Stamp
     offset: int
-    complete: list[dict]
+    complete: list[_Record]
     visible: "_Snapshot"
     indexes: OrderedDict[tuple[str, ...], _Index] = field(default_factory=OrderedDict)
 
 
 @dataclass(frozen=True)
-class _Snapshot(Sequence[dict]):
+class _Snapshot(Sequence[_Record]):
     """A fixed-length view of appendable history, with a provisional EOF tail."""
 
-    records: list[dict]
+    records: list[_Record]
     length: int
-    tail: tuple[dict, ...] = ()
+    tail: tuple[_Record, ...] = ()
 
     def __len__(self) -> int:
         return self.length + len(self.tail)
 
     @overload
-    def __getitem__(self, index: int) -> dict: ...
+    def __getitem__(self, index: int) -> _Record: ...
 
     @overload
-    def __getitem__(self, index: slice) -> list[dict]: ...
+    def __getitem__(self, index: slice) -> list[_Record]: ...
 
-    def __getitem__(self, index: int | slice) -> dict | list[dict]:
+    def __getitem__(self, index: int | slice) -> _Record | list[_Record]:
         if isinstance(index, slice):
             return [self[i] for i in range(*index.indices(len(self)))]
         if index < 0:
@@ -75,16 +95,26 @@ class _Snapshot(Sequence[dict]):
             raise IndexError(index)
         return self.records[index] if index < self.length else self.tail[index - self.length]
 
-    def __iter__(self) -> Iterator[dict]:
+    def __iter__(self) -> Iterator[_Record]:
         yield from islice(self.records, self.length)
         yield from self.tail
 
 
+@dataclass
+class _Query:
+    stamp: _Stamp
+    offset: int
+    records: list[_Record]
+    visible: _Snapshot
+    size: int
+
+
 _cache: OrderedDict[tuple[str, str], _Entry] = OrderedDict()
+_queries: OrderedDict[tuple[str, str, tuple[str, ...], tuple[str, ...]], _Query] = OrderedDict()
 
 
 @lru_cache(maxsize=1)
-def _windows_identity_api():
+def _windows_identity_api() -> tuple[Any, Any]:
     """Reuse the DLL binding and ctypes pointer type for the process lifetime."""
     import ctypes
     from ctypes import wintypes
@@ -103,7 +133,7 @@ def _windows_identity_api():
             ("index_low", wintypes.DWORD),
         ]
 
-    api = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandle
+    api = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True).GetFileInformationByHandle
     api.argtypes = [wintypes.HANDLE, ctypes.POINTER(FileInformation)]
     api.restype = wintypes.BOOL
     return api, FileInformation
@@ -131,8 +161,8 @@ def _read_snapshot(handle: BinaryIO, offset: int, size: int) -> bytes:
     return handle.read(max(0, size - offset))
 
 
-def _decode(raw: bytes, errors: str) -> list[dict]:
-    out: list[dict] = []
+def _decode(raw: bytes, errors: str) -> list[_Record]:
+    out: list[_Record] = []
     for raw_line in raw.split(b"\n"):
         line = raw_line.decode("utf-8", errors=errors)
         if not line.strip():
@@ -144,9 +174,14 @@ def _decode(raw: bytes, errors: str) -> list[dict]:
     return out
 
 
-def _index_key(rec: dict, fields: tuple[str, ...]) -> tuple[str, ...] | None:
-    values = tuple(rec.get(name) for name in fields)
-    return values if all(isinstance(value, str) for value in values) else None
+def _index_key(rec: _Record, fields: tuple[str, ...]) -> tuple[str, ...] | None:
+    values: list[str] = []
+    for name in fields:
+        value = rec.get(name)
+        if not isinstance(value, str):
+            return None
+        values.append(value)
+    return tuple(values)
 
 
 def _matching_snapshot(entry: _Entry, match: dict[str, str] | None) -> _Snapshot:
@@ -172,7 +207,7 @@ def _matching_snapshot(entry: _Entry, match: dict[str, str] | None) -> _Snapshot
 
 def read_jsonl(
     path: Path, *, errors: str = "strict", match: dict[str, str] | None = None,
-) -> Sequence[dict]:
+) -> Sequence[_Record]:
     """Return a read-only parsed snapshot, reusing complete lines on append.
 
     File identity is observed on the opened handle, not inferred from a path
@@ -187,21 +222,28 @@ def read_jsonl(
         try:
             with path.open("rb") as handle:
                 stamp = _stamp(handle)
+                if stamp[3] > _MAX_RETAINED_BYTES:
+                    _cache.pop(key, None)
+                    return _read_unretained(handle, key, stamp, match)
                 if previous is not None and previous.stamp == stamp:
                     _cache.move_to_end(key)
                     return _matching_snapshot(previous, match)
-                append = (
-                    previous is not None
+                base = (
+                    previous
+                    if previous is not None
                     and previous.stamp[:2] == stamp[:2]
                     and stamp[3] > previous.stamp[3]
+                    else None
                 )
-                offset = previous.offset if append else 0
+                offset = base.offset if base is not None else 0
                 raw = _read_snapshot(handle, offset, stamp[3])
         except FileNotFoundError:
             _cache.pop(key, None)
+            _drop_queries(str(path))
             return []
         except OSError:
             _cache.pop(key, None)
+            _drop_queries(str(path))
             log.warning("Unable to read lifecycle log %s", path, exc_info=True)
             return []
         # A truncation racing the bounded read cannot publish a misleading
@@ -212,7 +254,7 @@ def read_jsonl(
             return []
         boundary = raw.rfind(b"\n") + 1
         decoded = _decode(raw[:boundary], errors)
-        tail: list[dict] = []
+        tail: list[_Record] = []
         if boundary < len(raw):
             try:
                 tail = _decode(raw[boundary:], errors)
@@ -221,27 +263,181 @@ def read_jsonl(
                     raise
         # Publish shared history only after every fallible decode succeeds.
         # A failed tail must not append duplicate complete records on retry.
-        if append:
-            complete = previous.complete
+        if base is not None:
+            complete = base.complete
             complete.extend(decoded)
         else:
             complete = decoded
         visible = _Snapshot(complete, len(complete), tuple(tail))
         entry = _Entry(
             stamp, offset + boundary, complete, visible,
-            previous.indexes if append else OrderedDict(),
+            base.indexes if base is not None else OrderedDict(),
         )
         _cache[key] = entry
         _cache.move_to_end(key)
-        while len(_cache) > _MAX_FILES:
-            _cache.popitem(last=False)
+        _drop_queries(str(path))
+        # Count the opening size: the provisional tail is retained decoded too.
+        retained = sum(cached.stamp[3] for cached in _cache.values())
+        while len(_cache) > _MAX_FILES or (len(_cache) > 1 and retained > _MAX_TOTAL_RETAINED_BYTES):
+            retained -= _cache.popitem(last=False)[1].stamp[3]
         return _matching_snapshot(entry, match)
+
+
+def _needle(value: str) -> bytes | None:
+    """Quoted raw bytes every JSON encoding of ``value`` must contain, if knowable."""
+    if value.isascii() and value.isprintable() and not any(c in value for c in '"\\/'):
+        return b'"' + value.encode("ascii") + b'"'
+    return None
+
+
+def _candidates(data: bytes, needles: list[bytes]) -> Iterator[bytes]:
+    """Yield complete lines of ``data`` that may match every needle.
+
+    A line containing a ``\\u`` escape may spell a needle character as an
+    escape, so it is always a candidate; decoding settles the exact match.
+    """
+    if not needles:
+        yield from data.split(b"\n")
+        return
+    first, rest = needles[0], needles[1:]
+    lines: dict[int, int] = {}
+    for probe in (first, _ESCAPE):
+        position = data.find(probe)
+        while position >= 0:
+            start = data.rfind(b"\n", 0, position) + 1
+            end = data.find(b"\n", position)
+            end = len(data) if end < 0 else end
+            lines[start] = end
+            position = data.find(probe, end + 1)
+    for start in sorted(lines):
+        line = data[start:lines[start]]
+        if _ESCAPE in line or all(needle in line for needle in rest):
+            yield line
+
+
+def _scan(
+    handle: BinaryIO, offset: int, size: int, errors: str,
+    fields: tuple[str, ...], values: tuple[str, ...],
+) -> tuple[list[_Record], int, list[_Record], int, int] | None:
+    """Decode matching records between ``offset`` and ``size`` without retaining the rest.
+
+    Returns ``(complete, new_offset, tail, complete_bytes, tail_bytes)``, where
+    the byte counts are the raw source lengths of the kept records, or ``None``
+    when the file shrank while being read.
+    """
+    needles = (
+        [needle for needle in map(_needle, values) if needle is not None]
+        if errors in _PREFILTER_ERRORS else []
+    )
+    handle.seek(offset)
+    remaining = max(0, size - offset)
+    carry = b""
+    complete: list[_Record] = []
+    complete_bytes = 0
+    consumed = offset
+
+    def keep(records: list[_Record]) -> list[_Record]:
+        return [rec for rec in records if not fields or _index_key(rec, fields) == values]
+
+    while remaining:
+        chunk = handle.read(min(_SCAN_CHUNK_BYTES, remaining))
+        if not chunk:
+            return None
+        remaining -= len(chunk)
+        data = carry + chunk
+        boundary = data.rfind(b"\n") + 1
+        if boundary:
+            if errors == "strict" and needles:
+                # Lines the prefilter skips must still fail like the small-file reader.
+                data[:boundary].decode("utf-8")
+            for line in _candidates(data[:boundary], needles):
+                kept = keep(_decode(line, errors))
+                if kept:
+                    complete.extend(kept)
+                    complete_bytes += len(line)
+            consumed += boundary
+        carry = data[boundary:]
+    tail: list[_Record] = []
+    if carry and (
+        not needles or errors == "strict"
+        or _ESCAPE in carry or all(needle in carry for needle in needles)
+    ):
+        try:
+            tail = keep(_decode(carry, errors))
+        except UnicodeDecodeError as exc:
+            if exc.reason != "unexpected end of data":
+                raise
+    return complete, consumed, tail, complete_bytes, len(carry) if tail else 0
+
+
+def _read_unretained(
+    handle: BinaryIO, key: tuple[str, str], stamp: _Stamp, match: dict[str, str] | None,
+) -> Sequence[_Record]:
+    """Read a log too large to retain; caller holds ``_cache_lock``."""
+    if not match:
+        scanned = _scan(handle, 0, stamp[3], key[1], (), ())
+        if scanned is None:
+            log.warning("Lifecycle log changed size while reading %s", key[0])
+            return []
+        complete, _, tail, _, _ = scanned
+        return _Snapshot(complete, len(complete), tuple(tail))
+    fields = tuple(sorted(match))
+    values = tuple(match[name] for name in fields)
+    query_key = (*key, fields, values)
+    previous = _queries.get(query_key)
+    if previous is not None and previous.stamp == stamp:
+        _queries.move_to_end(query_key)
+        return previous.visible
+    base = (
+        previous
+        if previous is not None
+        and previous.stamp[:2] == stamp[:2]
+        and stamp[3] > previous.stamp[3]
+        else None
+    )
+    offset = base.offset if base is not None else 0
+    scanned = _scan(handle, offset, stamp[3], key[1], fields, values)
+    if scanned is None:
+        _queries.pop(query_key, None)
+        log.warning("Lifecycle log changed size while reading %s", key[0])
+        return []
+    decoded, consumed, tail, decoded_bytes, tail_bytes = scanned
+    records = base.records if base is not None else []
+    records.extend(decoded)
+    complete_bytes = (base.size if base is not None else 0) + decoded_bytes
+    visible = _Snapshot(records, len(records), tuple(tail))
+    size = complete_bytes + tail_bytes
+    if len(records) > _MAX_QUERY_RECORDS or size > _MAX_QUERY_BYTES:
+        # Too large to keep: answer this call, then rescan from scratch next time.
+        _queries.pop(query_key, None)
+        return visible
+    _queries[query_key] = _Query(stamp, consumed, records, visible, complete_bytes)
+    _queries.move_to_end(query_key)
+    count = sum(len(query.visible) for query in _queries.values())
+    retained = sum(_retained(query) for query in _queries.values())
+    while len(_queries) > _MAX_QUERIES or count > _MAX_QUERY_RECORDS or retained > _MAX_TOTAL_QUERY_BYTES:
+        evicted = _queries.popitem(last=False)[1]
+        count -= len(evicted.visible)
+        retained -= _retained(evicted)
+    return visible
+
+
+def _retained(query: _Query) -> int:
+    """Raw source bytes behind a cached query, including its provisional tail."""
+    return query.size + query.stamp[3] - query.offset if query.visible.tail else query.size
+
+
+def _drop_queries(path: str) -> None:
+    for query_key in tuple(_queries):
+        if query_key[0] == path:
+            _queries.pop(query_key, None)
 
 
 def clear() -> None:
     """Drop all process-local reader state."""
     with _cache_lock:
         _cache.clear()
+        _queries.clear()
 
 
 def invalidate(path: Path) -> None:
@@ -250,3 +446,4 @@ def invalidate(path: Path) -> None:
         for key in tuple(_cache):
             if key[0] == str(path):
                 _cache.pop(key, None)
+        _drop_queries(str(path))
