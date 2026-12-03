@@ -10,6 +10,7 @@ on:
       - .github/actions/maintainer-approval.test.cjs
       - .github/actions/pr-signal.cjs
       - .github/actions/pr-signal.test.cjs
+      - .github/actions/legacy-check-runs.cjs
 
 permissions:
   contents: read
@@ -31,5 +32,6 @@ jobs:
           node --test --experimental-test-coverage
           --test-coverage-include=.github/actions/maintainer-approval.cjs
           --test-coverage-include=.github/actions/pr-signal.cjs
+          --test-coverage-include=.github/actions/legacy-check-runs.cjs
           .github/actions/maintainer-approval.test.cjs
           .github/actions/pr-signal.test.cjs
