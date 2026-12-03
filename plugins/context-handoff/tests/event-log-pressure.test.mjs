@@ -10,6 +10,7 @@ import {
   eventLogPath,
   eventLogPressure,
   eventLogRecommendation,
+  mergeQueuedEventLogNudge,
   readNotifiedEventLogLevel,
   resolveQueuedEventLogNudge,
   writeNotifiedEventLogLevel,
@@ -97,4 +98,13 @@ test("a queued nudge is reclassified against thresholds changed before delivery"
   assert.equal(resolveQueuedEventLogNudge(queued, { advisoryMb: 100, rolloverMb: 300 }, "advisory"), null);
   assert.equal(resolveQueuedEventLogNudge(queued, { advisoryMb: 50, rolloverMb: 100 }, "advisory").level, "rollover");
   assert.equal(resolveQueuedEventLogNudge(null, undefined, null), null);
+});
+
+test("a threshold reload plus log growth keeps the newer, larger snapshot", () => {
+  const raised = { advisoryMb: 200, rolloverMb: 300 };
+  let pending = mergeQueuedEventLogNudge(null, eventLogPressure(120 * BYTES_PER_MB));
+  pending = mergeQueuedEventLogNudge(pending, eventLogPressure(250 * BYTES_PER_MB, raised));
+  assert.equal(pending.sizeBytes, 250 * BYTES_PER_MB);
+  assert.equal(resolveQueuedEventLogNudge(pending, raised, null).level, "advisory");
+  assert.equal(mergeQueuedEventLogNudge(pending, eventLogPressure(10 * BYTES_PER_MB)), pending);
 });

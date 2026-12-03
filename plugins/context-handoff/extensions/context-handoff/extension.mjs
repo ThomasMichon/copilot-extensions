@@ -102,6 +102,7 @@ import {
   eventLogPath,
   eventLogPressure,
   eventLogRecommendation,
+  mergeQueuedEventLogNudge,
   resolveQueuedEventLogNudge,
   formatEventLogSize,
   readNotifiedEventLogLevel,
@@ -284,7 +285,7 @@ async function queueEventLogNudge() {
   if (!pressure.level) return;
   const rank = eventLogLevelRank(pressure.level);
   if (rank <= eventLogLevelRank(notifiedEventLogLevel())) return;
-  if (rank >= eventLogLevelRank(pendingEventLogNudge?.level)) pendingEventLogNudge = pressure;
+  pendingEventLogNudge = mergeQueuedEventLogNudge(pendingEventLogNudge, pressure);
 }
 
 // Delivered at most once per tier per session (the sidecar survives module
@@ -300,6 +301,9 @@ function deliverEventLogNudge() {
     notifiedEventLogLevel(),
   );
   if (!nudge) return;
+  // Recorded up front so concurrent idles cannot double-deliver; rolled back
+  // below if the prompt never reaches the agent, so a later update retries.
+  const previous = notifiedEventLogLevel();
   eventLogNotified = nudge.level;
   const sidecar = eventLogSidecarPath();
   if (sidecar) writeNotifiedEventLogLevel(sidecar, nudge.level, nudge.sizeBytes);
@@ -311,9 +315,13 @@ function deliverEventLogNudge() {
   session.send({
     prompt: `[Context Handoff -- automated] ${recommendation}`,
     source: "system",
-  }).catch((e) =>
-    session.log(`[Context Handoff] event-log nudge send failed: ${e.message}`, { level: "warning" })
-  );
+  }).catch((e) => {
+    if (eventLogNotified === nudge.level) {
+      eventLogNotified = previous;
+      if (sidecar) writeNotifiedEventLogLevel(sidecar, previous, null);
+    }
+    session.log(`[Context Handoff] event-log nudge send failed: ${e.message}`, { level: "warning" });
+  });
 }
 async function observeNativeContext(fresh = false) {
   const revision = state.windowRevision;

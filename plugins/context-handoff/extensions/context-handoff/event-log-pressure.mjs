@@ -66,6 +66,15 @@ export function eventLogLevelRank(level) {
   return LEVEL_RANK[level] ?? 0;
 }
 
+// Keep the larger size snapshot while a nudge waits for idle. Tiers computed
+// under different configurations are not comparable, so compare sizes and let
+// delivery reclassify against the thresholds then in force.
+export function mergeQueuedEventLogNudge(pending, pressure) {
+  if (!pressure?.level) return pending ?? null;
+  if (!pending || !(pending.sizeBytes >= pressure.sizeBytes)) return pressure;
+  return pending;
+}
+
 // Re-evaluate a nudge queued earlier against the thresholds in force at
 // delivery, so a live config change between queueing and the idle boundary
 // drops or downgrades it instead of announcing (and recording) a stale tier.
