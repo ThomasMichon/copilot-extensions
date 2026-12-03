@@ -387,13 +387,13 @@ async def _run_call(cfg, tool: str, arguments: dict) -> int:
     from .client import (
         OneShotSession,
         result_is_error,
+        result_output,
         result_structured,
-        result_text,
     )
     require_selected()
     async with OneShotSession(cfg) as sess:
         result = await sess.call_tool(tool, arguments)
-    return _emit_call_output(result_text(result), result_structured(result),
+    return _emit_call_output(result_output(result), result_structured(result),
                              result_is_error(result), tool=tool)
 
 

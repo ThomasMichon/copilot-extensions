@@ -53,6 +53,13 @@ def handle(m):
         if name == "structured":
             return {"jsonrpc":"2.0","id":mid,"result":{
                 "content":[],"structuredContent":{"ok":True}}}
+        if name == "artifact":
+            blocks = [{"type":"resource", "resource":{
+                "uri":"file:///report.txt", "mimeType":"text/plain", "text":"sample" * 15000}}]
+            if args.get("mixed"):
+                blocks.insert(0, {"type":"text", "text":"report ready"})
+            return {"jsonrpc":"2.0","id":mid,"result":{
+                "content":blocks,"_meta":{"fixture":True},"isError":False}}
         return {"jsonrpc":"2.0","id":mid,"result":{
             "content":[{"type":"text","text":"ran "+str(name)}]}}
     if mid is not None:
@@ -178,6 +185,40 @@ def test_call_verb_structured_output(tmp_path, capsys):
     rc = main(["call", str(cfg), "structured", "{}"])
     assert rc == 0
     assert capsys.readouterr().out.strip() == '{"ok": true}'
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_artifact_delivery_real_stdio_and_resident_ipc(tmp_path, capsys, mixed):
+    import json
+
+    from agent_mcp.__main__ import _emit_call_output, _run_call
+    from agent_mcp.config import load_config
+    from agent_mcp.ipc import call_via_socket, request_via_socket, serve_socket_if_available
+    from agent_mcp.serve import Server
+
+    cfg = _write_cfg(tmp_path)
+    assert await _run_call(load_config(str(cfg)), "artifact", {"mixed": mixed}) == 0
+    cold = capsys.readouterr()
+    result = json.loads(cold.out)
+    assert result["content"][-1]["resource"]["text"] == "sample" * 15000
+    assert result["_meta"] == {"fixture": True}
+    sock = tmp_path / "artifact.sock"
+    server = Server(sock)
+    task = asyncio.create_task(server.serve_forever())
+    try:
+        for _ in range(50):
+            if serve_socket_if_available(str(sock)):
+                break
+            await asyncio.sleep(0.05)
+        assert serve_socket_if_available(str(sock)) == sock
+        response = await call_via_socket(sock, str(cfg), "artifact", {"mixed": mixed})
+        assert response["ok"]
+        assert _emit_call_output(response["content"], response["structured"],
+                                 response["isError"], tool="artifact") == 0
+        assert capsys.readouterr() == cold
+    finally:
+        await request_via_socket(sock, {"op": "shutdown"})
+        await asyncio.wait_for(task, timeout=5)
 
 
 def test_call_verb_requires_bridge_and_tool(tmp_path, capsys):

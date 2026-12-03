@@ -1,0 +1,144 @@
+"""Synthetic complete MCP results through the cold and resident CLI renderers."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from agent_mcp import __main__ as cli
+from agent_mcp import client, execution_context, incoming, ipc, serve
+
+
+def _artifact_result(kind):
+    if kind == "link":
+        block = {"type": "resource_link", "uri": "https://example.com/archive.zip",
+                 "name": "archive.zip", "mimeType": "application/zip", "size": 40_000_000}
+    elif kind == "text":
+        block = {"type": "resource", "resource": {
+            "uri": "file:///report.txt", "mimeType": "text/plain",
+            "text": "report\n\u03bb\r\n\"quoted\""}}
+    else:
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("report.txt", "synthetic report\n")
+        block = {"type": "resource", "resource": {
+            "uri": "file:///archive.zip", "mimeType": "application/zip",
+            "blob": base64.b64encode(data.getvalue()).decode("ascii")}}
+    return {"content": [block], "isError": False,
+            "_meta": {"example/provenance": "synthetic"}, "extension": {"kept": True}}
+
+
+@pytest.mark.parametrize("kind", ["blob", "text", "link"])
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("is_error", [False, True])
+def test_complete_results_survive_both_cli_paths(
+    kind, mixed, is_error, monkeypatch, tmp_path, capsys,
+):
+    result = _artifact_result(kind)
+    result["isError"] = is_error
+    if mixed:
+        result["content"].insert(0, {"type": "text", "text": "artifact ready"})
+        result["structuredContent"] = {"count": 1}
+    session = SimpleNamespace(call_tool=AsyncMock(return_value=result))
+    context = Mock()
+    context.__aenter__ = AsyncMock(return_value=session)
+    context.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(client, "OneShotSession", Mock(return_value=context))
+    selected = Mock()
+    monkeypatch.setattr(incoming, "require_selected", selected)
+
+    rc = asyncio.run(cli._run_call(object(), "download", {}))
+    cold = capsys.readouterr()
+    selected.assert_called_once_with()
+    assert rc == int(is_error)
+    payload = cold.err if is_error else cold.out
+    assert not (cold.out if is_error else cold.err)
+    assert json.loads(payload) == result
+    if kind == "blob":
+        resource = json.loads(payload)["content"][-1]["resource"]
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(resource["blob"]))) as archive:
+            assert archive.read("report.txt") == b"synthetic report\n"
+
+    # Execute the real resident renderer, then the real CLI's existing IPC consumer.
+    pool = SimpleNamespace(call=AsyncMock(return_value=result))
+    monkeypatch.setattr(serve.source_serving, "installed_generation", lambda version: (None, "test"))
+    server = serve.Server(tmp_path / "unused.sock", pool=pool, enable_lease=False)
+    monkeypatch.setattr(serve, "request_root", lambda req: tmp_path)
+    cfg = SimpleNamespace(source_path=tmp_path / "bridge.yaml")
+    monkeypatch.setattr(execution_context, "load_config", lambda *a, **kw: cfg)
+    response = asyncio.run(server._dispatch({"op": "call", "bridge": "example", "tool": "download"}))
+    incoming.validate_call_reply(response)
+    monkeypatch.setattr(ipc, "serve_socket_if_available", lambda: tmp_path / "unused.sock")
+    monkeypatch.setattr(ipc, "call_via_socket", AsyncMock(return_value=response))
+    assert cli._try_serve_call("example", "download", {}, no_serve=False) == rc
+    assert capsys.readouterr() == cold
+
+
+@pytest.mark.parametrize("result,expected", [
+    ({"content": [{"type": "text", "text": "first"}, {"type": "text", "text": "last\n"}],
+      "structuredContent": {"ignored": True}}, "first\nlast\n"),
+    ({"structuredContent": {"count": 2}}, '{"count": 2}\n'),
+    ({"content": [], "structuredContent": False}, 'false\n'),
+    ({"content": []}, ""),
+])
+def test_legacy_output_unchanged(result, expected, capsys):
+    assert cli._emit_call_output(client.result_output(result), client.result_structured(result),
+                                 False, tool="example") == 0
+    assert capsys.readouterr() == (expected, "")
+
+
+def test_unknown_non_text_content_is_preserved():
+    result = {"content": [{"type": "future", "data": {"unknown": True}}]}
+    assert json.loads(client.result_output(result)) == result
+
+
+def test_cold_selection_refusal_precedes_session(monkeypatch):
+    factory = Mock()
+    monkeypatch.setattr(client, "OneShotSession", factory)
+    monkeypatch.setattr(incoming, "require_selected", Mock(side_effect=incoming.AdmissionRefused("stale")))
+    with pytest.raises(incoming.AdmissionRefused, match="stale"):
+        asyncio.run(cli._run_call(object(), "download", {}))
+    factory.assert_not_called()
+
+
+def test_resident_authentication_refusal_precedes_pool(tmp_path, monkeypatch):
+    monkeypatch.setattr(serve.source_serving, "installed_generation", lambda version: (None, "test"))
+    pool = SimpleNamespace(call=AsyncMock())
+    server = serve.Server(tmp_path / "unused.sock", pool=pool, enable_lease=False)
+    server._token = "synthetic-secret"
+    assert asyncio.run(server._dispatch({"op": "call"})) == {"ok": False, "error": "unauthorized"}
+    pool.call.assert_not_called()
+
+
+def test_large_resident_result_uses_artifact_sized_frame(monkeypatch):
+    # Above asyncio's default 64 KiB, without logging any encoded artifact bytes.
+    result = _artifact_result("text")
+    result["content"][0]["resource"]["text"] = "synthetic" * 10_000
+    response = {"ok": True, "content": client.result_output(result), "structured": None, "isError": False}
+    limits = []
+
+    async def connect(path, *, limit=None):
+        limits.append(limit)
+        reader = asyncio.StreamReader(limit=limit)
+        reader.feed_data((json.dumps(response) + "\n").encode())
+        reader.feed_eof()
+        return reader, SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(),
+                                      wait_closed=AsyncMock()), None
+
+    async def qualify(reader, writer, token, req):
+        return req
+
+    monkeypatch.setattr(ipc, "_connect", connect)
+    monkeypatch.setattr(ipc, "_qualified_request", qualify)
+    monkeypatch.setattr(incoming, "ensure_current", lambda path: None)
+    monkeypatch.setattr(execution_context, "request_fields", lambda *a: {})
+    reply = asyncio.run(ipc.request_via_socket("unused", {"op": "call", "bridge": "example"}))
+    assert limits == [64 * 1024 * 1024]
+    assert json.loads(reply["content"]) == result

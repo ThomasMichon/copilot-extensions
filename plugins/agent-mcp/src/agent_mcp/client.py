@@ -22,6 +22,7 @@ connection warm; the stubs fall back to this path when it is absent).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 
@@ -532,8 +533,8 @@ def result_text(result: dict) -> str:
     """Concatenate the text ``content`` blocks of a ``tools/call`` result.
 
     Raw passthrough: the upstream's text content verbatim, joined by newlines.
-    Non-text blocks (images, resources) are skipped here -- see
-    :func:`result_structured` for the structured channel.
+    Non-text blocks are skipped here; :func:`result_output` preserves them
+    for CLI delivery. :func:`result_structured` reads the structured channel.
     """
     parts: list[str] = []
     for block in result.get("content") or []:
@@ -551,6 +552,19 @@ def result_structured(result: dict) -> object | None:
     """
     sc = result.get("structuredContent")
     return sc if sc is not None else None
+
+
+def result_output(result: dict) -> str:
+    """Render CLI output without dropping non-text MCP content.
+
+    Text-only and structured-only results retain their pipe-friendly output.
+    Any non-text content requires the complete result mapping so embedded
+    resources, binary encodings, links and accompanying metadata survive.
+    """
+    content = result.get("content") or []
+    if any(not isinstance(block, dict) or block.get("type") != "text" for block in content):
+        return json.dumps(result)
+    return result_text(result)
 
 
 def result_is_error(result: dict) -> bool:

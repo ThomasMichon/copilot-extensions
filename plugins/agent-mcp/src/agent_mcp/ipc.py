@@ -141,7 +141,10 @@ async def request_via_socket(socket_path: str | Path, request: dict) -> dict | N
         if admission is not None:
             req["generation"] = admission.generation
             req["runtime_root"] = admission.root
-    reader, writer, token = await _connect(socket_path)
+    # A 32 MiB embedded artifact expands under base64 and JSON framing.
+    reader, writer, token = await _connect(
+        socket_path, limit=64 * 1024 * 1024 if application else None,
+    )
     sent = False
     try:
         req = await _qualified_request(reader, writer, token, req)

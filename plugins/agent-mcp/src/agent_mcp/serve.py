@@ -45,8 +45,8 @@ from .client import (
     UpstreamError,
     filter_tools,
     result_is_error,
+    result_output,
     result_structured,
-    result_text,
     tool_visible,
 )
 from .config import BridgeConfig, load_config
@@ -451,7 +451,7 @@ class Server:
                 result = await self.pool.call(key, cfg, tool, req.get("arguments") or {})
                 return {
                     "ok": True,
-                    "content": result_text(result),
+                    "content": result_output(result),
                     "structured": result_structured(result),
                     "isError": result_is_error(result),
                 }
