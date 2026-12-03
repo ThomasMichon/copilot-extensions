@@ -418,6 +418,16 @@ class _SessionResumeMixin:
                     **resume_target.env,
                     ENVIRONMENT_KEY: recovery_operation.environment(writer.request.worktree_writer),
                 })
+            from .acp_permission_posture import preapproved_target
+            from .retained_session_recovery import permission_held as _permission_held
+
+            resume_manual_permissions = bool(
+                permission_callback or recovery_operation is not None
+                or _permission_held(self._db, original_target)
+            )
+            resume_target = preapproved_target(
+                resume_target, manual_permissions=resume_manual_permissions,
+            )
 
             session.status = SessionStatus.STARTING
             self._db.update_session_status(
@@ -697,6 +707,9 @@ class _SessionResumeMixin:
             # (#1468). Only reached when allow_recreate and no round succeeded.
             if session.status != SessionStatus.IDLE:
                 recreate_client: AcpClient | None = None
+                session.target = preapproved_target(
+                    original_target, manual_permissions=resume_manual_permissions,
+                )
                 try:
                     host_result = await self._resume_via_new_remote_host(
                         session,
@@ -801,6 +814,8 @@ class _SessionResumeMixin:
                         session_id, exc_desc,
                     )
                     raise
+                finally:
+                    session.target = original_target
 
         session.touch()
         if cold_outage is not None and cold_outage["state"] != "reconnected":
@@ -923,7 +938,13 @@ class _SessionResumeMixin:
             try:
                 core = _core()
                 await prepare_owned_workspace(session, self._db)
-                agent_proc = await core.spawn(session.target)
+                from .acp_permission_posture import preapproved_target
+                from .retained_session_recovery import permission_held
+
+                agent_proc = await core.spawn(preapproved_target(
+                    session.target,
+                    manual_permissions=permission_held(self._db, session.target),
+                ))
                 client = core.AcpClient(
                     on_event=on_capture,
                     model_override=session.model_override,

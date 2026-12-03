@@ -49,6 +49,7 @@ from acp.schema import (
 
 from . import __version__
 from .acp_callbacks import _BridgeClientImpl
+from .acp_call_log import acp_call
 from .acp_current_requests import CurrentRequests
 from .acp_subagents import (
     BG_TASK_AGENT_ID_RE as _BG_TASK_AGENT_ID_RE,
@@ -334,6 +335,8 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # Auto-approve all permission requests (agent-bridge default).
         # Ignored when on_permission is set.
         self.auto_approve = True
+        # ACP permission requests received from the agent (launch diagnostics).
+        self.permission_requests_seen = 0
 
         # Streaming output buffers for the current turn
         self._response_chunks: list[str] = []
@@ -443,6 +446,13 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             return self._host_child_pid
         return self._process.pid if self._process else None
 
+    def _diagnostic_pid(self) -> int | None:
+        """Best-effort pid for call logging; never raises."""
+        try:
+            return self.pid
+        except AttributeError:
+            return None
+
     @property
     def acp_session_id(self) -> str | None:
         return self._acp_session_id
@@ -538,16 +548,17 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         else:
             self._connection = ClientSideConnection(client_impl, self._idle_transport)
         self._subagent_attr.install_route(self._connection)
-        self._initialize_result = await self._subagent_attr.call_with_meta(
-            self._connection.initialize,
-            protocol_version=PROTOCOL_VERSION,
-            client_capabilities=client_capabilities(subagent_event_meta()),
-            client_info=Implementation(
-                name="agent-bridge",
-                version=__version__,
-            ),
-            retry_overrides={"client_capabilities": client_capabilities({})},
-        )
+        with acp_call("initialize", pid=self._diagnostic_pid()):
+            self._initialize_result = await self._subagent_attr.call_with_meta(
+                self._connection.initialize,
+                protocol_version=PROTOCOL_VERSION,
+                client_capabilities=client_capabilities(subagent_event_meta()),
+                client_info=Implementation(
+                    name="agent-bridge",
+                    version=__version__,
+                ),
+                retry_overrides={"client_capabilities": client_capabilities({})},
+            )
         self.current_requests.bind(client_impl, self._connection, self._process)
 
     @idle_operation
@@ -577,10 +588,11 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         method = self._connection.new_session
         if acquisition_launch is not None:
             method = acquisition_launch.native_method(self, "new", method)
-        result = await lifecycle_rpc(self,
-            method,
-            cwd=cwd, mcp_servers=servers,
-        )
+        with acp_call("session/new", cwd=cwd, pid=self._diagnostic_pid()):
+            result = await lifecycle_rpc(self,
+                method,
+                cwd=cwd, mcp_servers=servers,
+            )
         if timing_callback is not None:
             timing_callback("session_new_rpc", time.monotonic() - started)
         self._acp_session_id = result.session_id
@@ -668,11 +680,12 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                 method = acquisition_launch.native_method(self, "load", method)
             if recovery_operation is not None:
                 method = recovery_operation.native_method(self, session_id, method)
-            result = await lifecycle_rpc(self,
-                method,
-                cwd=cwd, session_id=session_id,
-                mcp_servers=servers,
-            )
+            with acp_call("session/load", session=session_id, cwd=cwd, pid=self._diagnostic_pid()):
+                result = await lifecycle_rpc(self,
+                    method,
+                    cwd=cwd, session_id=session_id,
+                    mcp_servers=servers,
+                )
             if timing_callback is not None:
                 timing_callback("session_load_rpc", time.monotonic() - started)
         finally:

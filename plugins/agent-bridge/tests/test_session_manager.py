@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -932,7 +933,7 @@ async def test_trusted_container_selects_remote_session_host(
         ". /tmp/agent-containers/env-123; "
         "rm -f /tmp/agent-containers/env-123; "
         "cd /workspaces/odsp-web && copilot --acp --stdio "
-        "--plugin-dir=/workspaces/odsp-web/.ai/odsp-web-agent",
+        "--plugin-dir=/workspaces/odsp-web/.ai/odsp-web-agent --allow-all",
     ]
     assert captured["connect"]["remote_cwd"] == "/workspaces/odsp-web"
     assert captured["plugin_resolve"] == (
@@ -4155,6 +4156,46 @@ class TestBackgroundTaskGate:
 
 
 @pytest.mark.usefixtures("provider_admission")
+class TestAcpLaunchPreapproval:
+    """Unattended Bridge launches must not wait on Copilot's own approvals."""
+
+    @pytest.mark.asyncio
+    async def test_start_preapproves_auto_approve_launch(
+        self, session_manager, tmp_path, _patch_spawn, _patch_acp,
+    ) -> None:
+        session = await session_manager.start_session(
+            SpawnTarget(type="local", cwd=str(tmp_path)), copilot_args=["--request-flag"],
+        )
+        assert session.target.copilot_args == ["--request-flag", "--allow-all"]
+
+    @pytest.mark.asyncio
+    async def test_start_keeps_manual_permission_prompts(
+        self, session_manager, tmp_path, _patch_spawn, _patch_acp,
+    ) -> None:
+        session = await session_manager.start_session(
+            SpawnTarget(type="local", cwd=str(tmp_path)), permission_callback=AsyncMock(),
+        )
+        assert "--allow-all" not in session.target.copilot_args
+
+    @pytest.mark.asyncio
+    async def test_resume_preapproves_session_created_before_fix(
+        self, session_manager, tmp_path, _patch_spawn, _patch_acp,
+    ) -> None:
+        session = await session_manager.start_session(
+            SpawnTarget(type="local", cwd=str(tmp_path)), copilot_args=["--request-flag"],
+        )
+        await session_manager.stop_session(session.session_id)
+        session.target = replace(session.target, copilot_args=["--request-flag"])
+        with patch.object(
+            session_manager, "_try_reattach_live_host", AsyncMock(return_value=False),
+        ):
+            await session_manager.resume_session(session.session_id)
+
+        spawned = _patch_spawn.call_args.args[0]
+        assert spawned.copilot_args == ["--request-flag", "--allow-all"]
+
+
+@pytest.mark.usefixtures("provider_admission")
 class TestResumeSession:
     """Session resume from STOPPED state."""
 
@@ -4192,7 +4233,7 @@ class TestResumeSession:
 
         assert resumed.status == SessionStatus.IDLE
         assert resumed.target.env["REQUEST"] == "kept"
-        assert resumed.target.copilot_args == ["--request-flag"]
+        assert resumed.target.copilot_args == ["--request-flag", "--allow-all"]
         assert resumed.target.local_plugin_preparation is True
         resolver.resolve_async.assert_not_awaited()
         mock_acp_client.load_session.assert_awaited_once()
@@ -4224,6 +4265,7 @@ class TestResumeSession:
             "env": {"REQUEST_OVERRIDE": "kept"},
             "copilot_args": ["--request-flag"],
         }
+        assert session.target.copilot_args == ["--request-flag", "--allow-all"]
 
     @pytest.mark.asyncio
     async def test_resume_stopped_session(

@@ -1,0 +1,9 @@
+{
+  "comment": "Pre-approve auto-approved ACP launches with --allow-all so Copilot builds that do not forward repository extension approvals over ACP no longer stall session/new, and log ACP lifecycle calls plus stall diagnostics.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

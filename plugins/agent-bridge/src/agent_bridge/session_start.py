@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from repository_policy import AgentHostingError
 
+from .acp_call_log import launch_stall_details
 from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
@@ -182,6 +183,13 @@ class _SessionStartMixin:
                 target,
                 copilot_args=[*target.copilot_args, *copilot_args],
             )
+        from .acp_permission_posture import preapproval_args
+
+        # Request provenance stays caller-only (privileged receivers decide
+        # their own posture); resume and capture re-apply this at spawn time.
+        target = replace(target, copilot_args=preapproval_args(
+            list(target.copilot_args), manual_permissions=permission_callback is not None,
+        ))
         privileged_relay = relay_agent(target) is not None
         if self._provider_backed_target(target) or privileged_relay:
             target = replace(
@@ -787,6 +795,7 @@ class _SessionStartMixin:
                                 "session_new_timeout_s": self._timeouts.session_new,
                                 "stderr_tail": client.stderr_tail(),
                                 "timing_ms": timing.step_map_ms(),
+                                **launch_stall_details(client, list(target.copilot_args)),
                             })
                         log.warning("ACP launch timing: result=timeout %s", timing.summary())
                         raise ConnectError(

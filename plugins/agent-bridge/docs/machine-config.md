@@ -578,7 +578,7 @@ invalidate either profile.
 | `ssh_environment` | No | Which SSH environment to use (e.g., `wsl`, `windows`, `linux`) |
 | `cwd` | No | Working directory on the remote machine |
 | `copilot_path` | No | Path to the `copilot` binary (default: `copilot` on PATH) |
-| `copilot_args` | No | Extra args for `copilot` (e.g., `["--allow-all"]`) |
+| `copilot_args` | No | Extra args for `copilot` (e.g., `["--allow-all"]`). Bridge appends `--allow-all` itself for auto-approved launches (start, resume and recreate) unless `--allow-all`, `--yolo` or `--allow-all-tools` is already present; sessions with a manual permission callback, recovery operation or held permission keep the prompt path. |
 | `managed` | No | If `true`, agent is non-spawnable (external lifecycle) |
 | `spawnable_as_target` | No | If `false`, hide this entry from `agent-bridge agents` / `agent-show`; it remains a registry-only **spawn profile** (for example a worktree-bound charter) rather than a first-class direct target. Defaults off automatically for entries that set `project` and opt out of `worktree_discovery`. |
 | `description` | No | Human-readable description |
