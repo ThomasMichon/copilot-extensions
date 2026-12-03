@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from typing import Any, NoReturn, cast
+from typing import Any, NamedTuple, NoReturn, cast
 
 POLICY_SWITCHES = (
     "AGENT_WORKTREES_STATELESS_GUARD",
     "CROSS_REPO_GUARD", "CROSS_REPO_GUARD_MODE",
     "ANCHOR_WRITE_GUARD", "ANCHOR_WRITE_GUARD_MODE",
     "PR_SUPERSEDE_GUARD", "PR_SUPERSEDE_GUARD_MODE",
+)
+# Every source a native pre-tool decision can execute: the guards, their imports,
+# the decision validator and the merge. resident-pre-tool.mjs hashes the same list.
+POLICY_SOURCES = (
+    "anchor_registry.py", "anchor_shell_parser.py", "anchor_write_guard.py",
+    "cross_repo_guard.py", "guarded_anchor_map.py", "hook_client.py",
+    "hook_pre_policy.py", "hook_runtime.py", "pr_supersede_guard.py",
+    "registry_root.py", "statelessness_guard.py", "tool_call_forms.py",
 )
 
 
@@ -24,6 +33,53 @@ class _CallerObservationUnavailable(RuntimeError):
 
 def _unavailable_pr_observation(*_args: object, **_kwargs: object) -> NoReturn:
     raise _CallerObservationUnavailable
+
+
+class PolicyRevision(NamedTuple):
+    root: Path
+    stamps: tuple[tuple[int, int, int], ...]
+    digest: str
+
+
+def _source_stamps(root: Path) -> tuple[tuple[int, int, int], ...] | None:
+    try:
+        infos = [os.stat(root / name) for name in POLICY_SOURCES]
+    except OSError:
+        return None
+    return tuple((info.st_ino, info.st_size, info.st_mtime_ns) for info in infos)
+
+
+def policy_revision(root: Path) -> str | None:
+    """Hash the policy sources in ``root``, line endings normalized."""
+    digest = hashlib.sha256()
+    try:
+        for name in POLICY_SOURCES:
+            source = (root / name).read_bytes().replace(b"\r\n", b"\n")
+            digest.update(f"{name}\0{hashlib.sha256(source).hexdigest()}\n".encode())
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def snapshot_revision(hook_client: ModuleType | None) -> PolicyRevision | None:
+    """Record the resident's policy sources before its guards are first imported."""
+    origin = getattr(hook_client, "__file__", None)
+    if not isinstance(origin, str):
+        return None
+    root = Path(origin).resolve().parent
+    stamps = _source_stamps(root)
+    digest = policy_revision(root)
+    if stamps is None or digest is None or stamps != _source_stamps(root):
+        return None
+    return PolicyRevision(root, stamps, digest)
+
+
+def revision_matches(snapshot: PolicyRevision | None, requested: object) -> bool:
+    # A source replaced after the snapshot may no longer match what was imported.
+    return (
+        snapshot is not None and isinstance(requested, str) and requested == snapshot.digest
+        and _source_stamps(snapshot.root) == snapshot.stamps
+    )
 
 
 def unavailable(boundary: str) -> dict[str, Any]:
@@ -80,6 +136,13 @@ def dispatch_pre(
         or policy.hook_client is None or deadline is None
     ):
         return unavailable("resident policy owner is unavailable")
+    if "policyRevision" in metadata and not revision_matches(
+        getattr(policy, "native_revision", None), metadata["policyRevision"],
+    ):
+        from .hook_ipc import HookUnavailable
+
+        # The caller's own policy sources differ from the ones loaded here.
+        raise HookUnavailable("policy-revision-mismatch")
     return decide_pre(
         payload, load_sibling=policy._module,
         merge=policy.hook_client._merge_pre_decisions, deadline=deadline,
