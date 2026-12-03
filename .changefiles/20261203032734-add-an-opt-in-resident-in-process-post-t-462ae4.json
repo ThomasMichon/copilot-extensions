@@ -1,0 +1,9 @@
+{
+  "comment": "Add an opt-in resident (in-process) post-tool path so matched write/shell calls skip the post-tool shell and interpreter start",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

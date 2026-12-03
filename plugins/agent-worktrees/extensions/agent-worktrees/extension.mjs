@@ -28,6 +28,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createPythonPolicy, createResidentPreToolHook, selectResidentPreToolHooks } from "./resident-pre-tool.mjs";
 import { createManagedSessionAdmission } from "./managed-session.mjs";
+import { createResidentPostToolHook, selectResidentPostToolHooks } from "./resident-post-tool.mjs";
 import { notifyWorktreeChanged } from "./worktree-changed.mjs";
 
 const { loadExtensionSdk } = await import(
@@ -232,7 +233,7 @@ const sessionInput = () => ({
   workingDirectory: process.env.COPILOT_PROJECT_DIR || process.cwd(),
 });
 let pythonPolicy;
-const residentHooks = selectResidentPreToolHooks({
+const residentPreHooks = selectResidentPreToolHooks({
   createHook: () => createResidentPreToolHook({
     scriptsRoot, admit: admitSession,
     invokePolicy: payload => {
@@ -243,6 +244,11 @@ const residentHooks = selectResidentPreToolHooks({
     },
   }),
 });
+const residentPostHooks = selectResidentPostToolHooks({
+  createHook: () => createResidentPostToolHook({ scriptsRoot }),
+});
+const residentHooks = residentPreHooks || residentPostHooks
+  ? { ...residentPreHooks, ...residentPostHooks } : undefined;
 
 const session = await joinSession({
   onPermissionRequest: approveAll,
