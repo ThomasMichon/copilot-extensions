@@ -7,7 +7,9 @@ import logging
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future
+from typing import Any, cast
 
 from agent_procutil import no_window_flags
 from agent_procutil.metrics import ProcessIdentity
@@ -16,6 +18,8 @@ log = logging.getLogger("agent-bridge")
 
 
 def _windows_created_at(process: subprocess.Popen[str]) -> float:
+    if sys.platform != "win32":
+        raise OSError("Windows process creation times are unavailable")
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -27,7 +31,7 @@ def _windows_created_at(process: subprocess.Popen[str]) -> float:
     get_times.restype = wintypes.BOOL
     created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
     if not get_times(
-        int(process._handle),
+        int(cast(Any, process)._handle),
         ctypes.byref(created),
         ctypes.byref(exited),
         ctypes.byref(kernel),
@@ -61,7 +65,14 @@ class OwnedReaderCommand:
         self.receipt.set_running_or_notify_cancel()
         self.wall_seconds: float | None = None
 
-    def run(self, cmd: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    def run(
+        self,
+        cmd: list[str],
+        *,
+        timeout: float,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         started = time.monotonic()
         try:
             with subprocess.Popen(
@@ -69,6 +80,8 @@ class OwnedReaderCommand:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=env,
+                cwd=cwd,
                 creationflags=no_window_flags(),
             ) as process:
                 deadline = time.monotonic() + timeout
@@ -81,7 +94,8 @@ class OwnedReaderCommand:
                     # Match subprocess.run's existing direct-child timeout cleanup.
                     process.kill()
                     if sys.platform == "win32":
-                        error.stdout, error.stderr = process.communicate()
+                        output, errors = process.communicate()
+                        error.output, error.stderr = output, cast(Any, errors)
                     else:
                         process.wait()
                     raise

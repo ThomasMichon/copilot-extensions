@@ -984,6 +984,20 @@ embodiment or relocate a foreign caller's origin ledger.
 
 ### Namespace reader observations
 
+On POSIX, a `namespace-list` read whose provider command is a payload runtime
+gate declaring the [launch-plan contract](../../docs/patterns/uniform-runtime-resolution.md#admitted-launch-plans)
+replays that gate's admitted final launch instead of re-running the gate's
+installation-context, slot-selection and uv admission chain on every poll.
+Replay starts after two consecutive gate passes report the same plan while a
+fingerprint of every admission input is unchanged (the reported
+installation-context checks re-evaluated in process, gate files, runtime-slot
+markers, interpreter, uv and the bridge environment). Any difference, error or
+unreadable input sends the read back through the gate; a changed input that
+leaves the plan unchanged costs one gate pass. A planning call's own gate pass
+runs unobserved, so CPU observations, when enabled, cover only the observed
+launch. Replayed reads emit no gate boot-trace records. Windows and
+non-payload commands always use the gate.
+
 Namespace reader CPU observation is an opt-in diagnostic. It is off by default
 because each sampled read walks the host process table; set
 `AGENT_BRIDGE_READER_CPU_OBSERVATION=1` (`true`/`yes`/`on` also accepted) in
