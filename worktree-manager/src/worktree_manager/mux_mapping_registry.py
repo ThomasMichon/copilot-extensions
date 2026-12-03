@@ -707,12 +707,12 @@ def get_mapping(
 
 #: Live-mapping keep-alive cadence: republish was restart-only (generation
 #: change), aging a mapping out of the monitor's 45s-stale cache forever
-#: absent a restart. Kept under (no in-process import -- see mux_daemon's
-#: own docstring) ``mux_link.MAPPING_STALE_AFTER_SECONDS`` (45.0) with room
-#: for the daemon's 1s tick and a failed pass (which leaves the timestamp
-#: unchanged so the next tick retries). Generation changes still republish
-#: immediately; this only bounds the keep-alive, so it must not approach 45s.
-LIVE_MAPPING_BACKSTOP_INTERVAL_S = 30.0
+#: absent a restart. Kept well under (no in-process import -- see
+#: mux_daemon's own docstring) ``mux_link.MAPPING_STALE_AFTER_SECONDS`` (45.0).
+#: A failed pass aborts at the failing mapping and the next tick restarts the
+#: whole sequential pass, so a later mapping's receipt gap is roughly this
+#: interval plus two pass durations; raising it needs per-mapping scheduling.
+LIVE_MAPPING_BACKSTOP_INTERVAL_S = 20.0
 
 
 def live_mapping_republish_due(

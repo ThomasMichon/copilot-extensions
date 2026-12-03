@@ -59,14 +59,18 @@ def _engine_prefix_for(slot: Path | None) -> str | None:
     return os.path.realpath(python.parent.parent) if python is not None else None
 
 
-def _marker_signature(slot: Path | None) -> tuple[int, int, int] | None:
-    if slot is None:
+def _root_marker_signature(root: Path | None) -> tuple[int, int, int] | None:
+    if root is None:
         return None
     try:
-        stat = (slot.parent.parent / "current-version").stat()
+        stat = (root / "current-version").stat()
     except OSError:
         return None
     return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _marker_signature(slot: Path | None) -> tuple[int, int, int] | None:
+    return None if slot is None else _root_marker_signature(slot.parent.parent)
 
 
 class EngineSlotCache:
@@ -76,10 +80,13 @@ class EngineSlotCache:
     and probes candidate slots; the Picker heartbeat used to repeat that
     twice on every tick. A version cutover rewrites the install root's
     ``current-version`` marker, so every use re-stats that marker and the
-    slot directory and re-resolves immediately when either changed. The TTL
-    only bounds rarer changes that leave the marker alone (installation
-    policy), and :meth:`refresh` lets a caller force a fresh answer before
-    acting on a mismatch.
+    slot directory and re-resolves immediately when either changed. A
+    selection is cached only when the same root's marker was unchanged across
+    the resolution itself, so a cutover landing mid-resolution is never paired
+    with the new marker; the first resolution (no known root yet) is used but
+    re-resolved on the next call. The TTL only bounds rarer changes that leave
+    the marker alone (installation policy), and :meth:`refresh` lets a caller
+    force a fresh answer before acting on a mismatch.
     """
 
     def __init__(
@@ -109,11 +116,18 @@ class EngineSlotCache:
         return slot is None or (slot.is_dir() and _marker_signature(slot) == self._marker)
 
     def refresh(self) -> tuple[Path | None, str | None]:
+        prior_root = None if self._slot is None else self._slot.parent.parent
+        before = _root_marker_signature(prior_root)
         slot = self._resolve()
         self._slot = slot
         self._prefix = _engine_prefix_for(slot)
         self._marker = _marker_signature(slot)
-        self._resolved_at = self._clock()
+        verified = slot is None or (
+            slot.parent.parent == prior_root
+            and before is not None
+            and before == self._marker
+        )
+        self._resolved_at = self._clock() if verified else None
         return slot, self._prefix
 
     def __call__(self) -> tuple[Path | None, str | None]:

@@ -21,6 +21,19 @@ def _engine_install(tmp_path: Path, version: str = "1.0.0") -> tuple[Path, Path]
     return root, slot
 
 
+def _write_marker(root: Path, version: str) -> None:
+    staged = root / "current-version.tmp"
+    staged.write_text(version)
+    os.replace(staged, root / "current-version")
+
+
+def _primed(cache: monitor_roots.EngineSlotCache) -> None:
+    """The first resolution has no known root to verify against; the next
+    resolution verifies the marker and is the first one cached."""
+    cache()
+    cache()
+
+
 def _counting_resolver(
     slots: list[Path | None],
 ) -> tuple[Callable[[], Path | None], list[bool]]:
@@ -47,14 +60,15 @@ def test_engine_slot_cache_reuses_resolution_until_ttl(tmp_path: Path) -> None:
     resolve, calls = _counting_resolver([slot])
     now = [100.0]
     cache = monitor_roots.EngineSlotCache(resolve, clock=lambda: now[0])
+    _primed(cache)
 
     for tick in range(6):
         now[0] = 100.0 + tick * 10
         assert cache() == (slot, os.path.realpath(slot / "env"))
-    assert len(calls) == 1
+    assert len(calls) == 2
     now[0] = 100.0 + monitor_roots.ENGINE_SLOT_TTL_S
     cache()
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 @pytest.mark.usefixtures("slot_python")
@@ -65,15 +79,39 @@ def test_engine_slot_cache_rechecks_immediately_after_version_cutover(tmp_path: 
     slots: list[Path | None] = [old_slot]
     resolve, calls = _counting_resolver(slots)
     cache = monitor_roots.EngineSlotCache(resolve, clock=lambda: 100.0)
+    _primed(cache)
     assert cache()[0] == old_slot
 
-    staged = root / "current-version.tmp"
-    staged.write_text("1.0.1")
-    os.replace(staged, root / "current-version")
+    _write_marker(root, "1.0.1")
     slots[0] = new_slot
 
     assert cache()[0] == new_slot
-    assert len(calls) == 2
+    assert len(calls) == 3
+
+
+@pytest.mark.usefixtures("slot_python")
+def test_engine_slot_cache_does_not_cache_a_cutover_during_resolution(tmp_path: Path) -> None:
+    root, old_slot = _engine_install(tmp_path)
+    new_slot = root / "versions" / "1.0.1"
+    new_slot.mkdir()
+    calls: list[bool] = []
+    cutover_during_next_resolution = [False]
+
+    def resolve() -> Path | None:
+        calls.append(True)
+        if not cutover_during_next_resolution[0]:
+            return new_slot if (root / "current-version").read_text() == "1.0.1" else old_slot
+        cutover_during_next_resolution[0] = False
+        _write_marker(root, "1.0.1")  # lands after the resolver read "1.0.0"
+        return old_slot
+
+    cache = monitor_roots.EngineSlotCache(resolve, clock=lambda: 100.0)
+    _primed(cache)
+    cutover_during_next_resolution[0] = True
+    assert cache.refresh()[0] == old_slot
+
+    assert cache()[0] == new_slot
+    assert len(calls) == 4
 
 
 @pytest.mark.usefixtures("slot_python")
@@ -85,18 +123,18 @@ def test_engine_slot_cache_rechecks_when_slot_vanishes_and_retries_misses_sooner
     resolve, calls = _counting_resolver(slots)
     now = [100.0]
     cache = monitor_roots.EngineSlotCache(resolve, clock=lambda: now[0])
-    cache()
+    _primed(cache)
     slot.rmdir()
     slots[0] = None
     assert cache() == (None, None)
-    assert len(calls) == 2
+    assert len(calls) == 3
 
     now[0] += monitor_roots.ENGINE_SLOT_MISS_TTL_S - 1
     cache()
-    assert len(calls) == 2
+    assert len(calls) == 3
     now[0] += 1
     cache()
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 _CachedMonitor = tuple[
@@ -131,7 +169,7 @@ def _cached_monitor_fixture(
     monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["engine"])
     monkeypatch.setattr(monitor_roots, "_spawn_status_monitor", spawn)
     cache = monitor_roots.EngineSlotCache(resolve, clock=lambda: 100.0)
-    cache()
+    _primed(cache)
     slots[0] = new_slot  # selection moved without a marker change the memo can see
     return cache, calls, spawned, reads, root
 
@@ -146,7 +184,7 @@ def test_cached_ensure_refreshes_before_replacing_a_mismatched_monitor(
 
     assert monitor_roots.ensure_status_monitor_running(slot_cache=cache) is True
     assert spawned == []
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert reads == [root / "status-monitor.lock"] * 2
 
 
@@ -160,4 +198,4 @@ def test_cached_ensure_spawns_when_fresh_resolution_still_mismatches(
 
     assert monitor_roots.ensure_status_monitor_running(slot_cache=cache) is True
     assert spawned == [["engine"]]
-    assert len(calls) == 2
+    assert len(calls) == 3
