@@ -4176,7 +4176,10 @@ class _ResidentHookPolicy:
     """Warm hook policy inputs that previously required per-event discovery."""
 
     def __init__(self, hook_client: ModuleType | None, ttl: float = 300.0) -> None:
+        from .native_tool_policy import snapshot_revision
+
         self.hook_client = hook_client
+        self.native_revision = snapshot_revision(hook_client)
         self.ttl = ttl
         self._anchors: tuple[float, tuple[int, int] | None, list[dict[str, Any]]] = (0.0, None, [])
         self._plugin_related_anchors: list[str] | None = None

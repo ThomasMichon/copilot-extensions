@@ -11,8 +11,8 @@ export const RESIDENT_POST_TOOLS = new Set([
   "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command",
   "execute", "exec", "terminal",
 ]);
-const CAPABILITY = "native-tool-policy-v1";
-const BUDGET_MS = 500;
+export const CAPABILITY = "native-tool-policy-v1";
+export const BUDGET_MS = 500;
 // One ceiling per dispatch covers IPC, the POSIX fallback and its cleanup.
 const CALLBACK_BUDGET_MS = 2000;
 const CLEANUP_RESERVE_MS = 250;
@@ -21,13 +21,13 @@ const KILL_GRACE_MS = 100;
 const REAP_MS = 200;
 const MESSAGE_LIMIT = 65536;
 const LOCK_LIMIT = 16384;
-const FORWARDED = [
+export const FORWARDED = [
   "AGENT_WORKTREES_NUDGE", "AGENT_WORKTREES_AGENDA_NUDGE",
   "AGENT_WORKTREES_NUDGE_CALLS", "AGENT_WORKTREES_NUDGE_MINUTES",
   "AGENT_WORKTREES_STATELESS_GUARD", "CROSS_REPO_GUARD", "CROSS_REPO_GUARD_MODE",
   "ANCHOR_WRITE_GUARD", "ANCHOR_WRITE_GUARD_MODE", "PR_SUPERSEDE_GUARD", "PR_SUPERSEDE_GUARD_MODE",
 ];
-const REFUSALS = new Set([
+export const REFUSALS = new Set([
   "admission-closed", "deadline-expired", "lifecycle-priority", "state-lock-busy",
   "lifecycle-runway", "governance-deferred", "invalid-native-policy-request", "superseded",
 ]);
@@ -37,7 +37,7 @@ const UNAVAILABLE =
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 
-class Unavailable extends Error {}
+export class Unavailable extends Error {}
 
 function stamp(info) {
   return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
@@ -88,7 +88,7 @@ export function resolveDiscoveryHome(environment, platform = process.platform, h
   return override ? resolve(home, override) : home;
 }
 
-function readLock(discoveryHome) {
+export function readLock(discoveryHome) {
   const runtime = join(discoveryHome, ".agent-worktrees");
   if (!isAbsolute(runtime)) throw new Unavailable("runtime-root-unavailable");
   const path = join(runtime, "status-monitor.lock");
@@ -114,7 +114,7 @@ function readLock(discoveryHome) {
   throw new Unavailable("rendezvous-unavailable");
 }
 
-function endpointOf(lock) {
+export function endpointOf(lock) {
   const match = object(lock) && typeof lock.hook_endpoint === "string" ?
     /^127\.0\.0\.1:([0-9]+)$/.exec(lock.hook_endpoint) : null;
   const port = match ? Number(match[1]) : 0;
@@ -130,7 +130,7 @@ function endpointOf(lock) {
   return { port, token: lock.hook_token, generation: lock.hook_generation };
 }
 
-function exchange({ connect, port, bytes, deadlineAt }) {
+export function exchange({ connect, port, bytes, deadlineAt }) {
   return new Promise((resolvePromise, reject) => {
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) return reject(new Unavailable("resident-timeout"));
