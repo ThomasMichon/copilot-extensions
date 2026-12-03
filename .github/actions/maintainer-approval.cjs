@@ -105,28 +105,14 @@ async function evaluateHead(github, context, headSha) {
   return { ok, summary, numbers: decisions.map((d) => d.number), snapshot };
 }
 
-// Publishes the aggregate decision for one head. The evaluation is repeated
-// until two consecutive reads agree, so a review that lands mid-evaluation is
-// never settled from the older snapshot; callers serialize per head.
-async function publishHead({ github, context, core, headSha, attempts = 3 }) {
-  if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
-  let evaluated = await evaluateHead(github, context, headSha);
-  for (let attempt = 1; evaluated; attempt++) {
-    const again = await evaluateHead(github, context, headSha);
-    if (again?.snapshot === evaluated.snapshot) break;
-    evaluated = again;
-    if (attempt >= attempts) throw new Error(`Reviews on ${headSha} kept changing; the next signal re-evaluates it.`);
-  }
-  if (!evaluated) {
-    core.info(`No open ${BASE} pull request currently has head ${headSha}; nothing to publish.`);
-    return null;
-  }
-  const external = "maintainer-approval:" + crypto.createHash("sha256")
-    .update(JSON.stringify({ snapshot: evaluated.snapshot, ok: evaluated.ok, summary: evaluated.summary }))
-    .digest("hex");
-  const conclusion = evaluated.ok ? "success" : "failure";
-  const output = { title: evaluated.ok ? "Maintainer approval satisfied" : "Maintainer approval required",
-    summary: evaluated.summary };
+function digest(value) {
+  return "maintainer-approval:" + crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+// Publishes one completed check on the head and settles every earlier owned
+// run to the same conclusion, so a stale success never coexists with a newer
+// failure.
+async function settle({ github, context, headSha, conclusion, output, external }) {
   const existing = (await github.paginate(github.rest.checks.listForRef, {
     ...context.repo, ref: headSha, check_name: CONTEXT, filter: "all", per_page: 100,
   })).filter(ownedCheck);
@@ -135,8 +121,6 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
     status: "completed", conclusion, output,
     details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
   });
-  // Settle earlier owned runs on this head so a stale success never coexists
-  // with a newer failure.
   for (const check of existing) {
     if (check.conclusion === conclusion && check.external_id === external) continue;
     await github.rest.checks.update({
@@ -144,8 +128,69 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
       status: "completed", conclusion, output,
     });
   }
+}
+
+// Evaluates until two consecutive reads agree, so a review that lands
+// mid-evaluation is never settled from the older snapshot.
+async function stableEvaluation(github, context, headSha, attempts) {
+  let evaluated = await evaluateHead(github, context, headSha);
+  for (let attempt = 1; evaluated; attempt++) {
+    const again = await evaluateHead(github, context, headSha);
+    if (again?.snapshot === evaluated.snapshot) break;
+    evaluated = again;
+    if (attempt >= attempts) throw new Error(`Reviews on ${headSha} kept changing; the next signal re-evaluates it.`);
+  }
+  return evaluated;
+}
+
+// Publishes the aggregate decision for one head; callers serialize per head.
+// If the evaluation itself fails, the head fails closed: any earlier owned
+// success is settled to failure before the error is rethrown.
+async function publishHead({ github, context, core, headSha, attempts = 3 }) {
+  if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
+  let evaluated;
+  try {
+    evaluated = await stableEvaluation(github, context, headSha, attempts);
+  } catch (error) {
+    const summary = `The maintainer-approval evaluation failed: ${error.message} ` +
+      "Re-run the workflow or wait for the next pull request signal.";
+    try {
+      await settle({ github, context, headSha, conclusion: "failure",
+        output: { title: "Maintainer approval could not be evaluated", summary },
+        external: digest({ head: headSha, error: error.message }) });
+      core.info(`${headSha}: failure - ${summary}`);
+    } catch (settleError) {
+      core.warning?.(`Could not fail ${headSha} closed: ${settleError.message}`);
+    }
+    throw error;
+  }
+  if (!evaluated) {
+    core.info(`No open ${BASE} pull request currently has head ${headSha}; nothing to publish.`);
+    return null;
+  }
+  const conclusion = evaluated.ok ? "success" : "failure";
+  const output = { title: evaluated.ok ? "Maintainer approval satisfied" : "Maintainer approval required",
+    summary: evaluated.summary };
+  await settle({ github, context, headSha, conclusion, output,
+    external: digest({ snapshot: evaluated.snapshot, ok: evaluated.ok, summary: evaluated.summary }) });
   core.info(`${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")}): ${conclusion} - ${evaluated.summary}`);
   return { head: headSha, numbers: evaluated.numbers, conclusion };
 }
 
-module.exports = { CONTEXT, parseRoster, decide, publishHead };
+// Resolves the heads to (re-)evaluate. A push to the base branch can only be
+// a reviewed CODEOWNERS (roster) change, which affects every open base PR;
+// every other event defers to the shared PR-signal selection.
+async function resolveHeads({ github, context }) {
+  let pulls;
+  if (context.eventName === "push") {
+    if (context.ref !== `refs/heads/${BASE}`) throw new Error(`Unexpected push ref: ${context.ref}`);
+    pulls = (await github.paginate(github.rest.pulls.list, {
+      ...context.repo, state: "open", base: BASE, per_page: 100,
+    })).map((pr) => ({ head_sha: pr.head.sha }));
+  } else {
+    ({ pulls } = await require("./pr-signal.cjs").resolvePulls({ github, context, base: BASE }));
+  }
+  return [...new Set(pulls.map((pr) => pr.head_sha).filter((sha) => SHA.test(String(sha))))].sort();
+}
+
+module.exports = { CONTEXT, parseRoster, decide, publishHead, resolveHeads };

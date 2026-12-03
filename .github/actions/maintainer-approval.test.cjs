@@ -139,7 +139,45 @@ test("publishHead gives up rather than settling while reviews keep changing", as
   const pr7 = { number: 7, author: "carol", head: HEAD, reviews: [] };
   const { github, calls } = fakeGithub({ prs: [pr7], onRead: (n) => { pr7.reviews = [review("dave", "APPROVED", HEAD + n)]; } });
   await assert.rejects(gate.publishHead({ github, context, core, headSha: HEAD }), /kept changing/);
-  assert.equal(calls.created.length, 0);
+  assert.deepEqual(calls.created.map((c) => [c.head_sha, c.conclusion]), [[HEAD, "failure"]]);
+  assert.match(calls.created[0].output.summary, /kept changing/);
+  assert.match(calls.created[0].external_id, /^maintainer-approval:[a-f0-9]{64}$/);
+});
+
+test("an evaluation error settles an earlier owned success to failure and rethrows", async () => {
+  const owned = { id: 11, name: gate.CONTEXT, app: { slug: "github-actions" },
+    external_id: "maintainer-approval:" + "0".repeat(64), conclusion: "success" };
+  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }], checks: [owned],
+    onRead: () => { throw new Error("API unavailable"); } });
+  await assert.rejects(gate.publishHead({ github, context, core, headSha: HEAD }), /API unavailable/);
+  assert.equal(calls.created[0].conclusion, "failure");
+  assert.deepEqual(calls.updated.map((u) => [u.check_run_id, u.conclusion]), [[11, "failure"]]);
+});
+
+test("the original evaluation error surfaces even when failing closed also fails", async () => {
+  const { github } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
+    onRead: () => { throw new Error("API unavailable"); } });
+  github.rest.checks.create = async () => { throw new Error("checks down"); };
+  const warnings = [];
+  await assert.rejects(gate.publishHead({ github, context, core: { info() {}, warning: (m) => warnings.push(m) },
+    headSha: HEAD }), /API unavailable/);
+  assert.match(warnings[0], /checks down/);
+});
+
+test("a roster push to dev re-evaluates every open dev head; other refs are rejected", async () => {
+  const { github } = fakeGithub({ prs: [
+    { number: 7, author: "carol", head: OLD }, { number: 8, author: "dave", head: HEAD },
+    { number: 9, author: "erin", head: OLD },
+  ] });
+  const push = (ref) => ({ ...context, eventName: "push", ref, payload: {} });
+  assert.deepEqual(await gate.resolveHeads({ github, context: push("refs/heads/dev") }), [HEAD, OLD]);
+  await assert.rejects(gate.resolveHeads({ github, context: push("refs/heads/main") }), /Unexpected push ref/);
+});
+
+test("signal and dispatch events defer to the shared PR-signal selection", async () => {
+  const { github } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
+  const dispatch = { ...context, eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "7" } } };
+  assert.deepEqual(await gate.resolveHeads({ github, context: dispatch }), [HEAD]);
 });
 
 test("publishHead publishes nothing once no open PR has the head", async () => {

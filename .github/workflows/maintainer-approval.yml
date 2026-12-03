@@ -22,6 +22,11 @@
 # If a first-time contributor's signal run is waiting for approval, dispatch
 # this workflow manually with the PR number.
 #
+# A merged change to `dev`'s CODEOWNERS changes the Maintainer roster for every
+# open PR, so that push re-evaluates every open dev head. A push run uses the
+# reviewed definition on `dev` (`github.workflow_sha` is the pushed dev
+# commit) and still reads no PR content beyond API data.
+#
 # Check runs belong to a commit, so the decision is published per head SHA and
 # aggregates every open dev PR on that head. Both entrypoints resolve to heads
 # first and then serialize publication per head (a newer pending run for the
@@ -37,6 +42,9 @@ on:
   workflow_run:
     workflows: ["Pull request signal"]
     types: [completed]
+  push:
+    branches: [dev]
+    paths: [".github/CODEOWNERS"]
   workflow_dispatch:
     inputs:
       pull_request_number:
@@ -67,8 +75,8 @@ jobs:
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
-            const { pulls } = await require("./.github/actions/pr-signal.cjs").resolvePulls({ github, context, base: "dev" });
-            core.setOutput("heads", JSON.stringify([...new Set(pulls.map((pr) => pr.head_sha))].sort()));
+            const heads = await require("./.github/actions/maintainer-approval.cjs").resolveHeads({ github, context });
+            core.setOutput("heads", JSON.stringify(heads));
 
   evaluate:
     name: evaluate-maintainer-approval
