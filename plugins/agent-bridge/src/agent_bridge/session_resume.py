@@ -401,25 +401,17 @@ class _SessionResumeMixin:
                 else:
                     recovery_operation.require_current()
             await require_target_hosting(session.target, operation="resume")
-            from .acp_permission_posture import preapproved_target
+            from .acp_permission_posture import persist_preapproved_target
             from .retained_session_recovery import permission_held as _permission_held
 
-            # Cold recovery is bound to the outage's recorded target identity,
-            # so it keeps the persisted posture (new sessions already carry it).
-            preapproved = preapproved_target(session.target, manual_permissions=bool(
-                permission_callback or recovery_operation is not None
-                or cold_outage is not None
-                or _permission_held(self._db, session.target)
-            ))
-            if preapproved is not session.target:
-                # Upgrade a session created before launch pre-approval, durably,
-                # so in-memory and persisted target identity stay equal.
-                durable_row = self._db.get_session(session_id)
-                self._db.update_session_target(
-                    session_id, preapproved.to_json(),
-                    durable_row["target_dir"] if durable_row is not None else preapproved.cwd,
-                )
-                session.target = preapproved
+            # Cold recovery keeps the outage's recorded target identity.
+            session.target = persist_preapproved_target(
+                self._db, session_id, session.target, manual_permissions=bool(
+                    permission_callback or recovery_operation is not None
+                    or cold_outage is not None
+                    or _permission_held(self._db, session.target)
+                ),
+            )
             original_target = session.target
             resume_target = original_target
             if owner_native_resume or (cold_outage is not None and session.target.project):

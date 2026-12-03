@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .db import Database
     from .transport import SpawnTarget
 
 ALLOW_ALL_ARG = "--allow-all"
@@ -36,3 +37,19 @@ def preapproved_target(target: SpawnTarget, *, manual_permissions: bool) -> Spaw
     if args == list(target.copilot_args):
         return target
     return replace(target, copilot_args=args)
+
+
+def persist_preapproved_target(
+    db: Database, session_id: str, target: SpawnTarget, *, manual_permissions: bool,
+) -> SpawnTarget:
+    """Durably upgrade a session created before launch pre-approval.
+
+    Persisting the upgraded target keeps the recorded and in-memory target
+    identity equal, which cold-outage claims compare.
+    """
+    upgraded = preapproved_target(target, manual_permissions=manual_permissions)
+    if upgraded is not target:
+        row = db.get_session(session_id)
+        target_dir = row["target_dir"] if row is not None else upgraded.cwd
+        db.update_session_target(session_id, upgraded.to_json(), target_dir)
+    return upgraded
