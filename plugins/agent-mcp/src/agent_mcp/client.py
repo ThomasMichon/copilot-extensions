@@ -21,7 +21,9 @@ connection warm; the stubs fall back to this path when it is absent).
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 
@@ -36,6 +38,8 @@ from .pipeline import Pipeline, UpstreamClient
 from .transports import Transport, build_transport
 
 log = logging.getLogger("agent-mcp.client")
+if TYPE_CHECKING:
+    from .routing import RoutedCore
 
 # The client identity stamped on the legacy ``initialize`` and on every modern
 # request's ``_meta`` (``io.modelcontextprotocol/clientInfo``).
@@ -58,7 +62,7 @@ class UpstreamError(RuntimeError):
         self.data = data
 
 
-def filter_tools(tools: list[dict], flt: ToolFilter) -> list[dict]:
+def filter_tools(tools: list[dict[str, Any]], flt: ToolFilter) -> list[dict[str, Any]]:
     """Apply the bridge config's allow/deny filter to a raw tool list."""
     if not flt.active:
         return list(tools)
@@ -116,7 +120,7 @@ class OneShotSession:
         self._client: UpstreamClient | None = None
         self._ctx: BridgeContext | None = None
         self._pipeline: Pipeline | None = None
-        self._server_info: dict = {}
+        self._server_info: dict[str, Any] = {}
         # Negotiated era: ``_modern`` True once we've settled on a per-request
         # metadata revision; ``_protocol_version`` is the concrete revision we
         # then stamp on / speak.
@@ -124,7 +128,7 @@ class OneShotSession:
         self._protocol_version: str = proto.LEGACY
         self._on_stage = on_stage
         self.stage: str = "init"
-        self._router = None
+        self._router: RoutedCore | None = None
 
     def _set_stage(self, name: str) -> None:
         self.stage = name
@@ -336,7 +340,7 @@ class OneShotSession:
         # The initialized notification has no id and expects no reply.
         await self._request({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def _prepare(self, msg: dict) -> dict:
+    def _prepare(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Adapt a copy to the upstream era without changing caller metadata."""
         msg = dict(msg)
         params = msg.get("params")
@@ -364,7 +368,7 @@ class OneShotSession:
             raise RuntimeError("OneShotSession used outside its async context")
         return self._client
 
-    async def _pipeline_core(self, msg: dict) -> dict | None:
+    async def _pipeline_core(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """The ``Next``-shaped upstream core for :attr:`_pipeline` -- identical
         request stamping/timeout handling as a direct :meth:`_request`, so a
         decorator's own upstream calls (e.g. ``gate``'s preflight) behave the
@@ -376,7 +380,7 @@ class OneShotSession:
             raise RuntimeError("OneShotSession used outside its async context")
         return self._pipeline
 
-    async def _request(self, msg: dict) -> dict | None:
+    async def _request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Send one upstream request under a bounded timeout.
 
         Unlike the long-lived bridge, a one-shot must never block forever on a
@@ -395,12 +399,12 @@ class OneShotSession:
                 f"{method}: upstream did not respond within {self.cfg.timeout}s"
             ) from exc
 
-    async def _paginated_request(self, msg: dict) -> dict | None:
+    async def _paginated_request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """The ``Next``-shaped callable handed to :func:`fetch_all_tools`."""
         return await self._request(self._prepare(msg))
 
     @property
-    def server_info(self) -> dict:
+    def server_info(self) -> dict[str, Any]:
         """The upstream's ``serverInfo`` from initialize/discover (may be empty)."""
         return self._server_info
 
@@ -414,7 +418,7 @@ class OneShotSession:
         """Whether the upstream negotiated a modern (per-request metadata) era."""
         return self._modern
 
-    async def list_tools(self) -> list[dict]:
+    async def list_tools(self) -> list[dict[str, Any]]:
         """Fetch the full (paginated) upstream catalog, honoring the tool filter."""
         if self._router is not None:
             return await self._routed_tools()
@@ -424,7 +428,7 @@ class OneShotSession:
         tools = await fetch_all_tools(self._paginated_request, self._ctx)
         return filter_tools(tools, self.cfg.tools)
 
-    async def list_tools_checked(self) -> list[dict]:
+    async def list_tools_checked(self) -> list[dict[str, Any]]:
         """Like :meth:`list_tools`, but raises :class:`UpstreamError` on any
         malformed or error ``tools/list`` response instead of silently
         truncating the catalog.
@@ -446,7 +450,7 @@ class OneShotSession:
         client = self._need_client()
         if self._ctx is None:
             raise RuntimeError("OneShotSession used outside its async context")
-        tools: list[dict] = []
+        tools: list[dict[str, Any]] = []
         cursor: str | None = None
         for _ in range(100):  # same safety bound as fetch_all_tools' _PAGE_LIMIT
             params: dict[str, str] = {"cursor": cursor} if cursor else {}
@@ -481,15 +485,16 @@ class OneShotSession:
             raise UpstreamError("routing compatibility error: catalog pagination exceeds bound")
         return filter_tools(tools, self.cfg.tools)
 
-    async def _routed_tools(self) -> list[dict]:
+    async def _routed_tools(self) -> list[dict[str, Any]]:
         from .routing_errors import RoutingError
 
+        assert self._router is not None
         try:
             return filter_tools(await self._router.catalog(), self.cfg.tools)
         except RoutingError as exc:
             raise UpstreamError(str(exc), code=exc.code, data=exc.data) from exc
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Invoke one tool; return the ``tools/call`` result mapping.
 
         Raises :class:`UpstreamError` on a JSON-RPC error. A tool that reports a
@@ -528,12 +533,12 @@ def _raise_error(error: object, *, context: str) -> None:
     raise UpstreamError(f"{context}: {error}")
 
 
-def result_text(result: dict) -> str:
+def result_text(result: dict[str, Any]) -> str:
     """Concatenate the text ``content`` blocks of a ``tools/call`` result.
 
     Raw passthrough: the upstream's text content verbatim, joined by newlines.
-    Non-text blocks (images, resources) are skipped here -- see
-    :func:`result_structured` for the structured channel.
+    Non-text blocks are skipped here; :func:`result_output` preserves them
+    for CLI delivery. :func:`result_structured` reads the structured channel.
     """
     parts: list[str] = []
     for block in result.get("content") or []:
@@ -542,7 +547,7 @@ def result_text(result: dict) -> str:
     return "\n".join(parts)
 
 
-def result_structured(result: dict) -> object | None:
+def result_structured(result: dict[str, Any]) -> object | None:
     """The upstream-advertised structured output, if any (never synthesized).
 
     Returns ``structuredContent`` when the tool provides it; otherwise ``None``.
@@ -553,6 +558,19 @@ def result_structured(result: dict) -> object | None:
     return sc if sc is not None else None
 
 
-def result_is_error(result: dict) -> bool:
+def result_output(result: dict[str, Any]) -> str:
+    """Render CLI output without dropping non-text MCP content.
+
+    Text-only and structured-only results retain their pipe-friendly output.
+    Any non-text content requires the complete result mapping so embedded
+    resources, binary encodings, links and accompanying metadata survive.
+    """
+    content = result.get("content") or []
+    if any(not isinstance(block, dict) or block.get("type") != "text" for block in content):
+        return json.dumps(result)
+    return result_text(result)
+
+
+def result_is_error(result: dict[str, Any]) -> bool:
     """Whether the tool reported a semantic failure (``isError: true``)."""
     return bool(result.get("isError"))

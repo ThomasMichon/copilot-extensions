@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import secrets
+from typing import Any
 
 from . import execution_context
+from .config import BridgeConfig
+from .pipeline import Pipeline, UpstreamClient
 
 SCHEMA = "agent-mcp.session-checkpoint"
 VERSION = 1
@@ -25,7 +28,7 @@ class Binding:
     key: str = field(repr=False)
     trace_bookkeeping: int = 0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if type(self.trace_bookkeeping) is not int or self.trace_bookkeeping not in (0, 1):
             raise CheckpointRefused("unsupported checkpoint identity mode")
         for value in (self.session, self.key):
@@ -37,12 +40,12 @@ class Binding:
                 raise CheckpointRefused("invalid private checkpoint binding")
 
     @classmethod
-    def issue(cls, *, trace_bookkeeping=0):
+    def issue(cls, *, trace_bookkeeping: int = 0) -> Binding:
         """Allocate one session identity and an independent private comparison key."""
         return cls(secrets.token_hex(32), secrets.token_hex(32), trace_bookkeeping)
 
     @classmethod
-    def from_wire(cls, value):
+    def from_wire(cls, value: object) -> Binding:
         """Missing mode retains the original strict two-field binding semantics."""
         if (
             not isinstance(value, dict)
@@ -59,7 +62,7 @@ class Binding:
             value["trace_bookkeeping"] = self.trace_bookkeeping
         return value
 
-    def identity(self, cfg):
+    def identity(self, cfg: BridgeConfig) -> str:
         """Use the existing complete config/environment/cwd equivalence owner."""
         try:
             return execution_context._identity(
@@ -69,7 +72,7 @@ class Binding:
             raise CheckpointRefused("checkpoint execution context cannot be qualified") from exc
 
 
-def data_copy(value):
+def data_copy(value: object) -> Any:
     """Reject executable/opaque state, nonfinite numbers and oversized snapshots."""
     try:
         wire = json.dumps(value, allow_nan=False, separators=(",", ":"))
@@ -80,7 +83,7 @@ def data_copy(value):
         raise CheckpointRefused("session checkpoint is not bounded JSON data") from exc
 
 
-def envelope(cfg, state: dict, binding: Binding) -> dict:
+def envelope(cfg: BridgeConfig, state: dict[str, Any], binding: Binding) -> dict[str, Any]:
     """Export data without embedding the private binding key or execution objects."""
     from .custody_contract import CONTRACT, MAX_SEQUENCE
     from .custody_wire import Peer
@@ -94,7 +97,7 @@ def envelope(cfg, state: dict, binding: Binding) -> dict:
     }
     if binding.trace_bookkeeping:
         value["trace_bookkeeping"] = binding.trace_bookkeeping
-    snapshot = data_copy(value)
+    snapshot: dict[str, Any] = data_copy(value)
     try:
         Peer._encode({"receipt": MAX_SEQUENCE, "result": snapshot})
         Peer._encode({
@@ -110,7 +113,7 @@ def envelope(cfg, state: dict, binding: Binding) -> dict:
     return snapshot
 
 
-def unpack(cfg, snapshot: dict, binding: Binding) -> dict:
+def unpack(cfg: BridgeConfig, snapshot: dict[str, Any], binding: Binding) -> dict[str, Any]:
     """Validate session, version and actual caller context before importing data."""
     snapshot = data_copy(snapshot)
     fields = {"schema", "version", "session", "configuration", "state"}
@@ -134,31 +137,33 @@ def unpack(cfg, snapshot: dict, binding: Binding) -> dict:
         or not isinstance(snapshot["state"], dict)
     ):
         raise CheckpointRefused("unsupported checkpoint or incompatible execution context")
-    return snapshot["state"]
+    state: dict[str, Any] = snapshot["state"]
+    return state
 
 
-def pipeline_state(pipeline) -> list[dict]:
+def pipeline_state(pipeline: Pipeline) -> list[dict[str, Any]]:
     """Export only the declared state of the known built-in decorator classes."""
     from .decorators import REGISTRY
 
-    result = []
+    result: list[dict[str, Any]] = []
     for decorator in pipeline.decorators:
         if REGISTRY.get(decorator.type) is not type(decorator):
             raise CheckpointRefused("decorator has no supported checkpoint contract")
         state = {}
         if decorator.type in {"defer", "code-mode"}:
-            state["catalog"] = decorator._catalog
+            state["catalog"] = getattr(decorator, "_catalog")
         if decorator.type == "defer":
-            state["loaded"] = sorted(decorator._loaded)
+            state["loaded"] = sorted(getattr(decorator, "_loaded"))
         if decorator.type == "rename":
-            state["reverse"] = decorator._reverse
+            state["reverse"] = getattr(decorator, "_reverse")
         if decorator.type == "gate":
-            state["cache"] = decorator._cache
+            state["cache"] = getattr(decorator, "_cache")
         result.append({"type": decorator.type, "data": state})
-    return data_copy(result)
+    copied: list[dict[str, Any]] = data_copy(result)
+    return copied
 
 
-def restore_pipeline(pipeline, snapshot: list[dict]) -> None:
+def restore_pipeline(pipeline: Pipeline, snapshot: list[dict[str, Any]]) -> None:
     """Validate the entire built-in stack before assigning any imported state."""
     expected = pipeline_state(pipeline)
     snapshot = data_copy(snapshot)
@@ -201,23 +206,23 @@ def restore_pipeline(pipeline, snapshot: list[dict]) -> None:
         prepared.append((decorator, state))
     for decorator, state in prepared:
         if "catalog" in state:
-            decorator._catalog = state["catalog"]
+            setattr(decorator, "_catalog", state["catalog"])
         if "loaded" in state:
-            decorator._loaded = set(state["loaded"])
+            setattr(decorator, "_loaded", set(state["loaded"]))
         if "reverse" in state:
-            decorator._reverse = state["reverse"]
+            setattr(decorator, "_reverse", state["reverse"])
         if "cache" in state:
-            decorator._cache = state["cache"]
+            setattr(decorator, "_cache", state["cache"])
 
 
-def client_state(client) -> int:
+def client_state(client: UpstreamClient) -> int:
     """Refuse an export until every upstream correlation is settled."""
     if client._pending:
         raise CheckpointRefused("upstream correlations have not settled")
     return client._counter
 
 
-def restore_client(client, counter: int) -> None:
+def restore_client(client: UpstreamClient, counter: int) -> None:
     """Continue the internal correlation namespace without initialize replay."""
     if type(counter) is not int or counter < 0 or client._pending:
         raise CheckpointRefused("invalid upstream correlation checkpoint")

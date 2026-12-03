@@ -28,6 +28,7 @@ keyed by bridge config, reused across requests.
 
 from __future__ import annotations
 
+from typing import Any
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 import asyncio
@@ -41,12 +42,9 @@ from pathlib import Path
 
 from . import backend, execution_context, incoming, source_serving
 from .client import (
-    OneShotSession,
-    UpstreamError,
+    OneShotSession, UpstreamError,
     filter_tools,
-    result_is_error,
-    result_structured,
-    result_text,
+    result_is_error, result_output, result_structured, result_text,
     tool_visible,
 )
 from .config import BridgeConfig, load_config
@@ -177,7 +175,7 @@ class WarmPool:
             log.info("warm session opened: %s", key)
         return entry
 
-    async def call(self, key: str, cfg: BridgeConfig, tool: str, arguments: dict) -> dict:
+    async def call(self, key: str, cfg: BridgeConfig, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if not tool_visible(tool, cfg.tools):
             raise UpstreamError(
                 f"tools/call '{tool}': blocked by bridge tools filter",
@@ -221,7 +219,7 @@ class WarmPool:
                 await self._evict_locked(key, entry)
                 raise
 
-    async def list(self, key: str, cfg: BridgeConfig) -> list[dict]:
+    async def list(self, key: str, cfg: BridgeConfig) -> list[dict[str, Any]]:
         key_lock = await self._key_lock(key)
         async with key_lock:
             entry = await self._entry_for_locked(key, cfg)
@@ -323,7 +321,7 @@ class Server:
         # for a ``--passive`` cutover instance (see ``passive`` below).
         self._enable_lease = enable_lease and SingleInstance is not None
         self._lease_service = lease_service
-        self._lease = None
+        self._lease: SingleInstance | None = None
         # Zero-downtime cutover state (docs/patterns/graceful-daemon-cutover.md,
         # libs/zdd). ``passive`` marks a daemon spawned *beside* an already-active
         # one during a cutover: it must bind its own distinct socket_path (the
@@ -337,8 +335,8 @@ class Server:
         self._draining = False
         self._control_port_request = control_port
         self._control_server: asyncio.AbstractServer | None = None
-        self._connections: set[asyncio.Task] = set()
-        self._busy_connections: set[asyncio.Task] = set()
+        self._connections: set[asyncio.Task[None]] = set()
+        self._busy_connections: set[asyncio.Task[None]] = set()
         self._closing = False
         # A caller-supplied token (the cutover CLI injects one via
         # AGENT_MCP_CONTROL_TOKEN so it knows the token of a daemon it spawns
@@ -366,6 +364,7 @@ class Server:
     async def _handle(self, reader: asyncio.StreamReader,
                       writer: asyncio.StreamWriter) -> None:
         owner = asyncio.current_task()
+        assert owner is not None
         self._connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
@@ -416,7 +415,7 @@ class Server:
             finally:
                 self._connections.discard(owner)
 
-    async def _dispatch(self, req: dict) -> dict:
+    async def _dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
         # TCP requires the per-daemon token; AF_UNIX uses filesystem permissions.
         if self._token is not None and req.get("token") != self._token:
             return {"ok": False, "error": "unauthorized"}
@@ -426,8 +425,8 @@ class Server:
         self._touch()  # any op is host activity; reset the idle self-evict clock
         if op == "ping":
             return {
-                **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
-                **backend.capability(self),
+                **incoming.ping_reply(self), **backend.capability(self),
+                "configuration_context": CONTEXT_VERSION, "call_result_format": "mcp-result/v1",
             }
         if op == "shutdown":
             return {"ok": True}
@@ -445,13 +444,15 @@ class Server:
                 if op == "list":
                     tools = await self.pool.list(key, cfg)
                     return {"ok": True, "tools": tools}
-                tool = req.get("tool")
-                if not tool:
+                if not (tool := req.get("tool")):
                     return {"ok": False, "error": "missing 'tool'"}
+                output_format = req.get("result_format")
+                if output_format not in (None, "mcp-result/v1"):
+                    return {"ok": False, "error": "unsupported call result format"}
                 result = await self.pool.call(key, cfg, tool, req.get("arguments") or {})
                 return {
                     "ok": True,
-                    "content": result_text(result),
+                    "content": result_output(result) if output_format else result_text(result),
                     "structured": result_structured(result),
                     "isError": result_is_error(result),
                 }
@@ -462,11 +463,11 @@ class Server:
         return {"ok": False, "error": f"unknown op: {op!r}"}
 
     @staticmethod
-    async def _send(writer: asyncio.StreamWriter, obj: dict) -> None:
+    async def _send(writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
         writer.write((json.dumps(obj) + "\n").encode())
         await writer.drain()
 
-    async def _run_session(self, req: dict, reader: asyncio.StreamReader,
+    async def _run_session(self, req: dict[str, Any], reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter) -> None:
         """Host a full MCP session for one attached client over this connection.
 
@@ -505,7 +506,7 @@ class Server:
         # so their lines and drains never interleave.
         write_lock = asyncio.Lock()
 
-        async def sink(msg: dict) -> None:
+        async def sink(msg: dict[str, Any]) -> None:
             data = (json.dumps(msg) + "\n").encode()
             async with write_lock:
                 writer.write(data)
@@ -654,7 +655,7 @@ class Server:
                     # writers, including a committed passive successor.
                     if self.socket_path.exists() or self.socket_path.is_symlink():
                         self.socket_path.unlink()
-                    self._server = await asyncio.start_unix_server(
+                    self._server = await getattr(asyncio, "start_unix_server")(
                         self._handle, path=str(self.socket_path), limit=MAX_FRAME)
                     log.info("serving on unix:%s", self.socket_path)
                 else:
@@ -681,8 +682,9 @@ class Server:
         finally:
             self._release_lease()
 
-    async def _close(self, sweeper, late_lease) -> None:
+    async def _close(self, sweeper: asyncio.Task[None] | None, late_lease: asyncio.Task[None] | None) -> None:
         self._closing = True
+        assert self._server is not None
         self._server.close()
         if self._control_server is not None:
             self._control_server.close()
@@ -790,6 +792,7 @@ class Server:
         ``shutdown``. Deliberately does not carry ``call``/``list``/``attach`` --
         those stay data-plane-only; control exists purely for cutover signaling."""
         owner = asyncio.current_task()
+        assert owner is not None
         self._connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
@@ -817,7 +820,7 @@ class Server:
             finally:
                 self._connections.discard(owner)
 
-    def _control_dispatch(self, req: dict) -> dict:
+    def _control_dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
         if req.get("token") != self._control_token:
             return {"ok": False, "error": "unauthorized"}
         op = req.get("op")
@@ -934,7 +937,7 @@ class Server:
 
 def flip_data_handle(new_data_socket_path: str | Path, *,
                      legacy_path: str | Path | None = None,
-                     expected_state: tuple | None = None) -> None:
+                     expected_state: tuple[Any, ...] | None = None) -> None:
     """Atomically repoint the **fixed, client-facing** data handle at a newly
     promoted generation's real socket -- the actual "cutover" clients feel.
 
@@ -964,7 +967,7 @@ def flip_data_handle(new_data_socket_path: str | Path, *,
     new_path = Path(new_data_socket_path)
     fixed.parent.mkdir(parents=True, exist_ok=True)
 
-    def check_destination():
+    def check_destination() -> None:
         if expected_state is not None:
             from .cutover import ControlError, source_handle_state
 

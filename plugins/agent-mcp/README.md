@@ -1435,9 +1435,23 @@ cold path with `--no-serve` or `AGENT_MCP_NO_SERVE=1`.
   inline, via `--arguments '<json>'`, via `--request-file PATH` (a file holding
   the bare object or `{"arguments": {...}}`), or on **stdin**. No `--flag` grammar
   is synthesized — the schema *is* the interface.
-- **Output** is **raw passthrough**: the upstream's text content verbatim, or its
-  advertised `structuredContent` as JSON when there is no text. Nothing is
-  wrapped in a synthetic envelope.
+- **Output** preserves text-only results verbatim and prints advertised
+  `structuredContent` as JSON when there is no text. If any content block is
+  non-text (including an embedded `resource`, `resource_link`, image or audio),
+  output is the complete upstream MCP result as JSON, including mixed text,
+  structured content, metadata and unknown fields. Both cold and resident
+  calls use this format; no resources are fetched or blobs decoded automatically.
+  Updated clients negotiate `mcp-result/v1` through the existing resident ping
+  before sending a call. Older residents cause direct cold execution before
+  application effects; older clients retain their legacy text/structured reply
+  rather than receiving unexpectedly larger non-text responses.
+  Redirect artifact results to an owned UTF-8 file, parse its `content` array,
+  and decode an embedded resource's `blob` as base64 or use its `text` verbatim.
+  A `resource_link` remains a link, not proof its contents were downloaded;
+  retrieving it requires the caller's normal authorization. Avoid printing
+  binary artifact payloads into logs. Resident call replies accept up to 256 MiB
+  of framed JSON, allowing nested escaping and the structured channel for a
+  32 MiB upstream frame; upstream transport limits still apply.
 - **Errors** are a non-zero exit + a stderr message. The wait is bounded by the
   config `timeout`, so a dead or silent upstream fails fast instead of hanging.
 - **Honors the full `decorators:` stack**, including `gate`/`input_gate`'s

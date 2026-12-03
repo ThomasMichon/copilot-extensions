@@ -9,6 +9,12 @@ import json
 import os
 import secrets
 from pathlib import Path
+from typing import Any, Protocol
+from .config import BridgeConfig
+
+
+class ConfigLoader(Protocol):
+    def __call__(self, name_or_path: str, /, *, repository_root: Path | None = None) -> BridgeConfig: ...
 
 
 class SharingUnavailable(OSError):
@@ -26,11 +32,11 @@ _INSTALL_BOOKKEEPING = (
 )
 
 
-def descriptor() -> dict:
+def descriptor() -> dict[str, Any]:
     return {"contract": _CONTRACT, "key": _KEY, "trace_bookkeeping": 1}
 
 
-def _references(cfg, key):
+def _references(cfg: BridgeConfig, key: str) -> bool:
     # Explicit configuration use makes even a reserved key semantically relevant.
     encoded = json.dumps(asdict(cfg), sort_keys=True, default=str)
     if os.name == "nt":
@@ -38,7 +44,7 @@ def _references(cfg, key):
     return key in encoded
 
 
-def inherited_environment(cfg):
+def inherited_environment(cfg: BridgeConfig) -> dict[str, str]:
     environment = dict(os.environ)
     for key in ("AGENT_MCP_CONTROL_TOKEN", *_INSTALL_BOOKKEEPING):
         if not _references(cfg, key):
@@ -46,7 +52,7 @@ def inherited_environment(cfg):
     return environment
 
 
-def semantic_environment(cfg, *, trace_bookkeeping=False):
+def semantic_environment(cfg: BridgeConfig, *, trace_bookkeeping: bool = False) -> dict[str, str]:
     from .home import default_home_dir
 
     from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
@@ -76,7 +82,7 @@ def semantic_environment(cfg, *, trace_bookkeeping=False):
     return environment
 
 
-def _identity(cfg, key: str, *, trace_bookkeeping=False) -> str:
+def _identity(cfg: BridgeConfig, key: str, *, trace_bookkeeping: bool = False) -> str:
     # Dynamic acquisition and routed/CLI execution need stronger per-target
     # custody than this first-slice equivalence check provides.
     if cfg.routing is not None or cfg.server.type != "stdio" or any(
@@ -95,18 +101,18 @@ def _identity(cfg, key: str, *, trace_bookkeeping=False) -> str:
     return hmac.new(bytes.fromhex(key), data, hashlib.sha256).hexdigest()
 
 
-def request_fields(handle, bridge) -> dict:
+def request_fields(handle: str | Path, bridge: str | Path) -> dict[str, Any]:
     from . import incoming
     from .config import load_config
 
     if incoming.launch_generation() is None:
         return {}  # unmanaged development retains its existing peer contract
     return fields_for_peer(
-        load_config(bridge, repository_root=Path.cwd()), incoming._ping(handle),
+        load_config(str(bridge), repository_root=Path.cwd()), incoming._ping(handle),
     )
 
 
-def fields_for_peer(cfg, reply) -> dict:
+def fields_for_peer(cfg: BridgeConfig, reply: object) -> dict[str, Any]:
     """Bind this caller's complete context to an already authenticated peer."""
     peer = reply.get("execution_context") if isinstance(reply, dict) else None
     if not isinstance(peer, dict) or peer.get("contract") != _CONTRACT:
@@ -122,24 +128,24 @@ def fields_for_peer(cfg, reply) -> dict:
         digest = _identity(cfg, key, trace_bookkeeping=trace_bookkeeping)
     except (ValueError, TypeError) as exc:
         raise SharingUnavailable("caller execution context cannot be qualified") from exc
-    context = {"contract": _CONTRACT, "digest": digest}
+    context: dict[str, Any] = {"contract": _CONTRACT, "digest": digest}
     if trace_bookkeeping:
         context["trace_bookkeeping"] = 1
     return {"execution_context": context}
 
 
-def load_config(bridge, request, loader, *, repository_root):
+def load_config(bridge: str | Path, request: dict[str, Any], loader: ConfigLoader, *, repository_root: Path) -> BridgeConfig:
     from . import incoming
 
     supplied = request.get("execution_context")
     if supplied is None and incoming.launch_generation() is None:
-        return loader(bridge, repository_root=repository_root)
+        return loader(str(bridge), repository_root=repository_root)
     if not isinstance(supplied, dict) or supplied.get("contract") != _CONTRACT:
         raise SharingUnavailable("caller execution context is required")
     mode = supplied.get("trace_bookkeeping", 0)
     if type(mode) is not int or mode not in (0, 1):
         raise SharingUnavailable("unsupported caller trace-bookkeeping identity mode")
-    cfg = loader(bridge, repository_root=repository_root)
+    cfg = loader(str(bridge), repository_root=repository_root)
     expected = _identity(cfg, _KEY, trace_bookkeeping=mode == 1)
     actual = supplied.get("digest")
     if not isinstance(actual, str) or not hmac.compare_digest(actual, expected):
@@ -147,7 +153,7 @@ def load_config(bridge, request, loader, *, repository_root):
     return cfg
 
 
-def config_failure(exc) -> dict:
+def config_failure(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, SharingUnavailable):
         return {"ok": False, "shared_execution": False, "error": str(exc)}
     return {"ok": False, "error": f"config: {exc}"}

@@ -21,6 +21,7 @@ has no AF_UNIX); the sync forwarder detects the transport by artifact instead.
 
 from __future__ import annotations
 
+from typing import Any
 import asyncio
 import contextlib
 import json
@@ -61,7 +62,7 @@ __all__ = [
 ]
 
 
-async def _join_cleanup(task: asyncio.Task) -> None:
+async def _join_cleanup(task: asyncio.Task[None]) -> None:
     """Keep stream cleanup owned until terminal, then propagate cancellation."""
     interrupted = False
     while not task.done():
@@ -87,7 +88,7 @@ async def aclose_writer(writer: asyncio.StreamWriter) -> None:
         await writer.wait_closed()
 
 
-async def _connect(socket_path: str | Path, *, limit: int | None = None):
+async def _connect(socket_path: str | Path, *, limit: int | None = None) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str | None]:
     """Open a client connection to the serve daemon (platform transport).
 
     Returns ``(reader, writer, token)``: the token is ``None`` on AF_UNIX and the
@@ -96,7 +97,7 @@ async def _connect(socket_path: str | Path, *, limit: int | None = None):
     """
     options = {} if limit is None else {"limit": limit}
     if _HAS_AF_UNIX:
-        reader, writer = await asyncio.open_unix_connection(str(socket_path), **options)
+        reader, writer = await getattr(asyncio, "open_unix_connection")(str(socket_path), **options)
         return reader, writer, None
     ep = _read_endpoint(socket_path)
     if ep is None:
@@ -120,9 +121,10 @@ async def _connect(socket_path: str | Path, *, limit: int | None = None):
                 raise
             await asyncio.sleep(delay)
             delay *= 2
+    raise OSError("serve connection attempts exhausted")
 
 
-async def request_via_socket(socket_path: str | Path, request: dict) -> dict | None:
+async def request_via_socket(socket_path: str | Path, request: dict[str, Any]) -> dict[str, Any] | None:
     """Send one op ``request`` to the serve daemon; return the parsed response.
 
     Handles the platform transport (AF_UNIX or loopback TCP) and injects the
@@ -136,12 +138,16 @@ async def request_via_socket(socket_path: str | Path, request: dict) -> dict | N
     if application:
         admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
         req.update(await asyncio.to_thread(
-            execution_context.request_fields, socket_path, req.get("bridge"),
+            execution_context.request_fields, socket_path, req.get("bridge", ""),
         ))
         if admission is not None:
             req["generation"] = admission.generation
             req["runtime_root"] = admission.root
-    reader, writer, token = await _connect(socket_path)
+    # Allow nested JSON escaping and the duplicated structured channel: up to
+    # 8x a 32 MiB upstream frame, including non-ASCII escape expansion.
+    reader, writer, token = await _connect(
+        socket_path, limit=256 * 1024 * 1024 if application else None,
+    )
     sent = False
     try:
         req = await _qualified_request(reader, writer, token, req)
@@ -167,29 +173,34 @@ async def request_via_socket(socket_path: str | Path, request: dict) -> dict | N
 
 async def _qualified_request(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-    token: str | None, request: dict,
-) -> dict:
+    token: str | None, request: dict[str, Any],
+) -> dict[str, Any]:
     req = dict(request)
     if req.get("op") not in BRIDGE_OPS:
         return req
-    hello: dict = {"op": "ping"}
+    hello: dict[str, Any] = {"op": "ping"}
     if token is not None:
         hello["token"] = token
     writer.write((json.dumps(hello) + "\n").encode())
     await writer.drain()
     line = await reader.readline()
     try:
-        capable = bool(line) and supports_context(json.loads(line))
+        hello_reply = json.loads(line) if line else {}
+        capable = bool(line) and supports_context(hello_reply)
     except (ValueError, TypeError):
         capable = False
     if not capable:
         raise OSError("resident does not support caller configuration context; use the direct bridge")
+    if req.get("op") == "call":
+        if hello_reply.get("call_result_format") != "mcp-result/v1":
+            raise OSError("resident cannot preserve non-text call results; use the direct bridge")
+        req["result_format"] = "mcp-result/v1"
     req.setdefault("configuration_context", capture_context(str(req.get("bridge", ""))))
     return req
 
 
 async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
-                          arguments: dict) -> dict:
+                          arguments: dict[str, Any]) -> dict[str, Any]:
     """Send one ``call`` over the serve socket and return the parsed response.
 
     Raises ``OSError`` if the socket can't be reached (caller falls back to the
@@ -201,7 +212,7 @@ async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
     )
     from .incoming import validate_call_reply
 
-    validate_call_reply(resp)
+    resp = validate_call_reply(resp)
     if resp["ok"] is False and resp.get("shared_execution") is False:
         from .execution_context import SharingUnavailable
 
@@ -209,7 +220,7 @@ async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
     return resp
 
 
-async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict:
+async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict[str, Any]:
     """Send one ``list`` over the serve socket and return the parsed response.
 
     Returns the bridge's tool catalog exactly as a live session would see it
@@ -229,7 +240,7 @@ async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict:
     return resp
 
 
-async def open_attached_session(socket_path: str | Path, bridge: str | Path):
+async def open_attached_session(socket_path: str | Path, bridge: str | Path) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Attach a full MCP session on the serve daemon; return ``(reader, writer)``.
 
     Sends the ``attach`` op and verifies the ack; thereafter the caller speaks
@@ -243,7 +254,7 @@ async def open_attached_session(socket_path: str | Path, bridge: str | Path):
     admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
     fields = await asyncio.to_thread(execution_context.request_fields, socket_path, bridge)
     reader, writer, token = await _connect(socket_path)
-    req: dict = {"op": "attach", "bridge": str(bridge)}
+    req: dict[str, Any] = {"op": "attach", "bridge": str(bridge)}
     req.update(fields)
     if admission is not None:
         req.update(generation=admission.generation, runtime_root=admission.root)

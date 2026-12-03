@@ -387,9 +387,19 @@ of speaking JSON-RPC.
   negotiates the configured protocol era (`server/discover` in modern/auto, or
   legacy `initialize`), invokes one tool, and prints the result. Arguments are
   the tool's **raw MCP `arguments` object** as JSON -- via an inline arg, `--arguments`,
-  `--request-file PATH`, or stdin. Output is **raw passthrough** (the upstream's
-  text content verbatim; the advertised `structuredContent` as JSON when there is
-  no text). A tool error is a non-zero exit + a stderr message -- never a hang
+  `--request-file PATH`, or stdin. Text-only output is verbatim; advertised
+  `structuredContent` is JSON when there is no text. Any non-text content
+  (including `resource` or `resource_link`) prints the complete upstream MCP
+  result as JSON, preserving mixed content, blob encodings and metadata in
+  both cold and resident calls. Redirect artifact results to an owned UTF-8
+  file before parsing/decoding. Updated clients negotiate this format through
+  the existing resident ping; older residents fall back to current cold
+  execution before effects, and older clients retain legacy replies. Do not
+  dump binary payloads into logs. Links
+  are not fetched automatically and confer no additional access. Resident call
+  replies accept up to 256 MiB of framed JSON for nested escaping and the
+  structured channel of a 32 MiB upstream frame; upstream limits still apply.
+  A tool error is a non-zero exit + a stderr message -- never a hang
   (the wait is bounded by the config `timeout`).
 
   ```sh

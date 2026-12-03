@@ -1,0 +1,1 @@
+{"comment":"Preserve embedded resources, resource links and other non-text MCP call results across cold and resident CLI delivery.","changes":[{"plugin":"agent-mcp","type":"patch"}]}
