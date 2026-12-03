@@ -15235,8 +15235,7 @@ real writes before freezing the candidate.
   continuity kernel, its 2 KB budget, the bounded 3 KB adjacent agent-worktrees
   compatibility catalog, plugin-root compatibility aliases, incomplete-payload
   failure-open behavior, oversized-catalog fallback, and cross-platform kernel
-  and catalog semantics; Node tests cover thresholds, configuration, session
-  event-log size thresholds and the throttled stat probe, successor
+  and catalog semantics; Node tests cover thresholds, configuration, successor
   seeds, storage, prompt-before-session candidate association, retry-safe
   acknowledgement/takeover, payload-local extension-free CLI parity, exact
   plugin-root resolution, and guidance. The identity-free
