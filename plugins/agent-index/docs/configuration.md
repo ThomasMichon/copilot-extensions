@@ -58,7 +58,7 @@ repository identities never become optional absence.
 | Model/core options | model_name string, batch_size integer=16, device, max_seq_length integer=1024, model_profiles keyed mappings, content_table=`chunks`; exact maintained defaults in `IndexConfig`. |
 | Streaming/search | stream_batch_size integer (500 GPU / 64 CPU unless explicit); search_in_process bool=false, query_device=`cpu`, fts_enabled=true, embed concurrency=0, max queue=8, search timeout=25 seconds. |
 | Clustering | enabled=true, threshold default=.92, thresholds per bucket mapping, minimum size=2; cluster_slice_row_budget optional Python-only integer, no implicit CLI preference alias. |
-| Host politeness/backup | indexer_nice=10, engine_nice=5; backup_dir path defaults under installation root, optional backup mount root; constructors/environment selectors remain native. |
+| Host politeness/backup | indexer_nice=10, engine_nice=5; backup_dir path defaults under installation root, optional backup mount root; constructors/environment selectors remain native. On POSIX, backup snapshot build/verify `tar`+`zstd` children run under `nice -n 19` and idle-class `ionice -c 3 -t` when those binaries exist (best-effort: a denied priority change never blocks the backup); `AGENT_INDEX_BACKUP_ZSTD_ARGS` (default `-T0`) tunes compression threads/level. |
 
 The authoritative source parser contains the complete option/default tree;
 the reference routes every family rather than inventing a second schema.
