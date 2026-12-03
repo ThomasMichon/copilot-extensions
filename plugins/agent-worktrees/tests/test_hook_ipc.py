@@ -3414,6 +3414,7 @@ def test_native_hooks_prefer_payload_without_legacy_install(monkeypatch: pytest.
     }
     environment.pop("COPILOT_EXTENSIONS_CONTEXT", None)
     environment.pop("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION", None)
+    environment.pop("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION", None)
     host = shutil.which("pwsh") if os.name == "nt" else shutil.which("bash")
     if not host:
         pytest.skip("native hook shell unavailable")

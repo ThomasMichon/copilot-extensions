@@ -4098,3 +4098,61 @@ ACP and other hosts without a qualified extension registration/lifecycle keep
 selects a qualified session launch, not a feature-detection or failover mechanism.
 ACP command-hook compatibility and measured whole-path gains remain transition
 gates, not inferred benefits of moving code into an extension.
+
+### Opt-in resident post-tool path
+
+`AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION` is a separate launch-time choice that
+the extension and the post-tool command entries share. Unset, empty or `command`
+registers no SDK post-tool callback. An invalid value keeps the command hook and
+reports a bounded diagnostic. Exact `resident` registers `onPostToolUse` only
+when `COPILOT_EXTENSIONS_CONTEXT` is empty. The command wrappers, the cached
+`post-tool-hook.ps1` entry and `hook_client.py postToolUse` apply the same test
+and return before reading input, discovery or IPC. `hook_client.py postToolUse
+--local-fallback` is the explicit local advisory entry and never skips.
+
+SDK post-tool callbacks fire for every successful tool, so the callback filters
+to the same tool set as the `hooks.json` matcher. For a matched tool it reads
+the default installation's `status-monitor.lock`, validates its TCP rendezvous
+and `native-tool-policy-v1` capability, and sends one `nativePolicy` request.
+Discovery and advisory roots mirror the command wrappers, which start in the
+home directory, so a relative `AGENT_HOME` never resolves against the
+workspace. On Windows the callback discovers the lock under `AGENT_HOME` when
+set, resolving a relative override against `USERPROFILE`. On POSIX it discovers
+under `$HOME`, as `hook_client.py` does, and the local fallback runs from
+`$HOME` with `AGENT_HOME` unchanged, so its advisory state matches the bash
+wrapper's.
+That request carries the SDK event (`workingDirectory` as `cwd`, with the tool
+result removed) and the forwarded advisory switches the command client sends.
+The monitor's existing post-tool handler performs accounting, target
+invalidation and nudge computation and returns optional `additionalContext`,
+which the callback relays unchanged. No permission decision is involved.
+
+The request, reply and lock reads use the command transport's bounds: a 500 ms
+budget, a 64 KiB message limit, no linked runtime-root ancestors on Windows and a
+stable lock read that never reads more than the lock limit plus one byte. Locks that describe a prepared installation are rejected rather
+than borrowed. A refusal, invalid reply, timeout or missing rendezvous is
+unavailable. On Windows the callback reports it once per reason and returns no
+context; a timed-out request may already have been delivered, so it is never
+replayed. On POSIX the callback runs `hook_client.py postToolUse
+--local-fallback`, the same local advisory the command client runs after a
+refused request. The request and that fallback share one two-second callback
+deadline, which reserves time to stop the fallback process. A fallback that would
+overrun receives SIGTERM, then SIGKILL after a short grace, and the callback
+returns only after the child's exit is observed (or, if exit cannot be confirmed
+within the reserve, reports it as unreaped). The overrun is reported once and
+returns no context, whereas the command
+client's fallback can run until the host's hook timeout. If the callback cannot be constructed, it is registered as a
+no-op and the failure is reported, because the command entries are already
+deselected for this launch.
+
+The callback runs in the extension process: it starts no shell, interpreter or
+helper process, and selection uses no discovery RPC, timer or file marker. The
+host still starts the matched command entry's shell, because a hook file has no
+conditional skip, and that entry exits before loading its script or Python. So
+the shell start remains per matched call, while the post-tool script,
+interpreter and IPC client work move into the extension. It is not the default for the same reasons as resident pre-tool.
+Command skipping depends on the extension loading, ACP and other hosts have no
+qualified extension lifecycle, and the host and its children must inherit one
+launch-time value. Enable it per qualified session launch, together with
+resident pre-tool when that is selected, and keep `command` through mixed-version
+upgrades. Older command helpers ignore the value and would still run.
