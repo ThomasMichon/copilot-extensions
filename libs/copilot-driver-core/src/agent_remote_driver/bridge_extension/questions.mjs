@@ -24,6 +24,7 @@ export class PendingQuestions {
     this.pending = new Map();
     this.tools = new Map();
     this.seen = new Set();
+    this.lastEmptyPoll = null;
   }
 
   remember(requestId) {
@@ -146,21 +147,33 @@ export class PendingQuestions {
   }
 }
 
+export const QUESTION_CAPABILITY_RECHECK_MS = 30_000;
+export const QUESTION_IDLE_POLL_MS = 30_000;
+
 export async function pollQuestions(sid, {
   questions, identity, session, request, isCurrent = () => true,
   endpointKey = () => "", now = Date.now, log = () => {},
+  getHealth = null,
+  idlePollMs = QUESTION_IDLE_POLL_MS,
 }) {
   if (!isCurrent() || questions.sessionId !== sid) return;
   const key = endpointKey();
   if (!questions.capability || questions.capability.key !== key
-    || now() - questions.capability.checkedAt >= 30_000) {
-    const health = await request("GET", "/health");
+    || now() - questions.capability.checkedAt >= QUESTION_CAPABILITY_RECHECK_MS) {
+    const health = getHealth ? await getHealth() : await request("GET", "/health");
     questions.capability = {
       key: endpointKey(), checkedAt: now(),
       supported: health?.capabilities?.live_question_answers === 1,
     };
   }
   if (!questions.capability.supported) return;
+  if (questions.pending.size === 0 && questions.acks.size === 0
+    && questions.lastEmptyPoll?.sid === sid
+    && questions.lastEmptyPoll?.generation === questions.generation
+    && questions.lastEmptyPoll?.key === key
+    && now() - questions.lastEmptyPoll.at < idlePollMs) {
+    return;
+  }
   const base = `/api/v1/live-sessions/${encodeURIComponent(sid)}/questions`;
   for (const [id, entry] of questions.acks) {
     const original = `/api/v1/live-sessions/${encodeURIComponent(entry.sid)}/questions`;
@@ -173,7 +186,13 @@ export async function pollQuestions(sid, {
     questions.acks.delete(id);
   }
   const result = await request("POST", `${base}/poll`, questions.snapshot(session, identity));
-  for (const control of result?.controls || []) {
+  const controls = result?.controls || [];
+  if (questions.pending.size === 0 && questions.acks.size === 0 && controls.length === 0) {
+    questions.lastEmptyPoll = { sid, generation: questions.generation, key, at: now() };
+  } else {
+    questions.lastEmptyPoll = null;
+  }
+  for (const control of controls) {
     if (!Number.isSafeInteger(control?.id) || control.id <= 0) continue;
     const ack = await questions.apply(control, session, { isCurrent });
     questions.acks.set(control.id, { sid, ack });

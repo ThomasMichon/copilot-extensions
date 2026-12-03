@@ -55,3 +55,36 @@ test("publisher gates new syntax on daemon support and retains mute state", asyn
   await publishDeliveryAttention({ ...options, isCurrent: () => false });
   assert.equal(calls.length, before);
 });
+
+test("unchanged delivery state republishes every 30s and reuses shared getHealth", async () => {
+  let clock = 5_000;
+  const attention = new DeliveryAttention();
+  attention.observe(event("assistant.idle"), "s1");
+  let posts = 0;
+  let healthCalls = 0;
+  const options = {
+    sid: "s1",
+    attention,
+    identity,
+    muted: false,
+    now: () => clock,
+    getHealth: async () => {
+      healthCalls += 1;
+      return { capabilities: { live_delivery_observation: 1 } };
+    },
+    request: async (method) => {
+      if (method === "POST") posts += 1;
+      return {};
+    },
+  };
+  await publishDeliveryAttention(options);
+  assert.equal(posts, 1);
+  assert.equal(healthCalls, 1);
+  clock += 10_000;
+  await publishDeliveryAttention(options);
+  assert.equal(posts, 1);
+  clock += 25_000;
+  await publishDeliveryAttention(options);
+  assert.equal(posts, 2);
+  assert.equal(healthCalls, 1);
+});

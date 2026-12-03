@@ -179,6 +179,34 @@ export async function activateBridgeExtension({
   let inboxSelection = null;
   let inboxHealthUntil = 0;
   let legacyControlsActive = false;
+  const HEALTH_CACHE_MS = 60_000;
+  const CONTROLS_IDLE_MS = 10_000;
+  let healthCache = null; // { base, fetchedAt, data }
+  let healthInFlight = null;
+  let controlsIdleUntil = 0;
+
+  async function getCachedHealth() {
+    if (!state.base || !state.token) return null;
+    const base = state.base;
+    const now = Date.now();
+    if (healthCache && healthCache.base === base && now - healthCache.fetchedAt < HEALTH_CACHE_MS) {
+      return healthCache.data;
+    }
+    if (healthInFlight && healthInFlight.base === base) {
+      return healthInFlight.promise;
+    }
+    const promise = (async () => {
+      const data = await bridgeGetJson("/health");
+      if (data && state.base === base) {
+        healthCache = { base, fetchedAt: Date.now(), data };
+      }
+      return data;
+    })().finally(() => {
+      if (healthInFlight?.promise === promise) healthInFlight = null;
+    });
+    healthInFlight = { base, promise };
+    return promise;
+  }
 
   function ensureBridgeEndpoint() {
     endpoint ??= makeBridgeEndpoint({
@@ -224,7 +252,7 @@ export async function activateBridgeExtension({
     if (inboxSelection) return inboxSelection;
     if (legacyControlsActive || state.delivering && !fromInbox) return true;
     inboxSelection = (async () => {
-      const health = await bridgeGetJson("/health");
+      const health = await getCachedHealth();
       if (!Number.isSafeInteger(health?.protocol_version)) return false;
       if (health.protocol_version >= 50 && health.capabilities?.compatible_native_inbox === 1
           && health.capabilities?.native_consumption_inbox === 1) {
@@ -446,6 +474,7 @@ export async function activateBridgeExtension({
   async function pollControls() {
     if (state.controlling) return;
     if (!state.sessionId || !state.registered) return;
+    if (RETAINED_INBOX && state.readinessTasks.size === 0 && Date.now() < controlsIdleUntil) return;
     state.controlling = true;
     const sid = state.sessionId;
     try {
@@ -456,6 +485,11 @@ export async function activateBridgeExtension({
         isCurrent: () => state.registered && state.sessionId === sid,
         readinessTasks: state.readinessTasks, readinessOnly: RETAINED_INBOX,
       });
+      if (RETAINED_INBOX && state.readinessTasks.size === 0) {
+        controlsIdleUntil = Date.now() + CONTROLS_IDLE_MS;
+      } else {
+        controlsIdleUntil = 0;
+      }
     } finally {
       legacyControlsActive = false;
       state.controlling = false;
@@ -470,6 +504,7 @@ export async function activateBridgeExtension({
       await pollQuestions(sid, {
         questions: state.questions, identity: processIdentity(), session,
         request: retainedBridgeRequest,
+        getHealth: getCachedHealth,
         endpointKey: () => state.base,
         log: extLog,
         isCurrent: () => state.registered && state.sessionId === sid && state.nativeSessionId === sid,
@@ -565,6 +600,7 @@ export async function activateBridgeExtension({
 
   retainedInbox = createRetainedInbox({
     session: createDeliverySession(session), request: retainedBridgeRequest,
+    getHealth: getCachedHealth,
     receivingApi: "native-sdk-v1",
     mainTurn: state.mainTurn,
     replayHistory,
@@ -695,6 +731,7 @@ export async function activateBridgeExtension({
         publishDeliveryAttention({
           sid, attention: state.deliveryAttention, identity: processIdentity(),
           muted: !state.deliveryEnabled, request: retainedBridgeRequest,
+          getHealth: getCachedHealth,
           isCurrent: () => state.registered && state.sessionId === sid && state.nativeSessionId === sid,
         }).catch(() => {}).finally(() => { state.observingDelivery = false; });
       }

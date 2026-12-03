@@ -199,3 +199,59 @@ test("missing original audit evidence is visible and cannot block a new snapshot
     assert.equal(f.calls.length, 0);
   }
 });
+
+test("idle empty question polls are throttled until a question arrives or cooldown elapses", async () => {
+  let clock = 1_000;
+  const f = fixture();
+  f.questions.reset("native-1");
+  const paths = [];
+  let healthCalls = 0;
+  const getHealth = async () => {
+    healthCalls += 1;
+    return { capabilities: { live_question_answers: 1 } };
+  };
+  const options = {
+    ...f,
+    identity: { pid: 123, process_started_at: 1 },
+    endpointKey: () => "http://127.0.0.1:9280",
+    now: () => clock,
+    getHealth,
+    request: async (_method, path) => {
+      paths.push(path);
+      return { controls: [] };
+    },
+  };
+  // First empty poll publishes snapshot.
+  await pollQuestions("native-1", options);
+  assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 1);
+  assert.equal(healthCalls, 1);
+
+  // Repeated empty polls inside the 30s idle window skip HTTP polling.
+  clock += 2_000;
+  await pollQuestions("native-1", options);
+  clock += 10_000;
+  await pollQuestions("native-1", options);
+  assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 1);
+
+  // Once a real question arrives, polling resumes immediately.
+  f.questions.observe({ type: "tool.execution_start", data: { toolCallId: "t1", toolName: "ask_user" } }, "native-1");
+  f.questions.observe({
+    type: "user_input.requested",
+    data: { requestId: "req-1", toolCallId: "t1", question: "Proceed?" },
+  }, "native-1");
+  clock += 2_000;
+  await pollQuestions("native-1", options);
+  assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 2);
+
+  // After question completes and one empty snapshot publishes, cooldown resumes until 30s passes.
+  f.questions.observe({ type: "user_input.completed", data: { requestId: "req-1" } }, "native-1");
+  clock += 2_000;
+  await pollQuestions("native-1", options);
+  assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 3);
+  clock += 5_000;
+  await pollQuestions("native-1", options);
+  assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 3);
+  clock += 30_000;
+  await pollQuestions("native-1", options);
+  assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 4);
+});
