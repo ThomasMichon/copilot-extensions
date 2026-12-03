@@ -470,10 +470,20 @@ jobs:
     # check-series reconciler. Open dev PRs sharing the signalled head are
     # reconciled too, which re-evaluates peers when one of them closes or is
     # retargeted, and the resolver adds peers still on the head a push just
-    # departed from (carried in the signal's run name).
+    # departed from (carried in the signal's run name). Runs are serialized
+    # per PR so an older run's superseded-failure write can never land after
+    # a newer run's result; a replaced pending run loses nothing because the
+    # surviving run re-reads the same PR's live state.
     name: evaluate-source-attribution
     needs: resolve
     if: github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: ${{ fromJSON(needs.resolve.outputs.pulls) }}
+    concurrency:
+      group: source-attribution-${{ github.repository }}-${{ matrix.pr.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -490,21 +500,13 @@ jobs:
       - name: Require public-safe source metadata
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          PULLS: ${{ needs.resolve.outputs.pulls }}
+          PR_NUMBER: ${{ matrix.pr.number }}
         with:
           retries: 0
           script: |
-            const attribution = require("./.github/actions/required-pr-attribution.cjs");
-            const failed = [];
-            for (const { number } of JSON.parse(process.env.PULLS)) {
-              try {
-                await attribution.backfill({ github, context, core, pullRequest: String(number) });
-              } catch (error) {
-                failed.push(number);
-                core.warning(`Source metadata reconciliation failed for PR ${number}: ${error.message}`);
-              }
-            }
-            if (failed.length) core.setFailed(`Source metadata reconciliation failed for PR(s) ${failed.join(", ")}; retry.`);
+            await require("./.github/actions/required-pr-attribution.cjs").backfill({
+              github, context, core, pullRequest: process.env.PR_NUMBER,
+            });
 
   refresh-source-attribution:
     if: >-
