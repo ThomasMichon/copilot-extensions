@@ -35,7 +35,7 @@ class PluginRef:
     enable: bool = True
     allow_missing: bool = False
 
-    def selection(self) -> dict:
+    def selection(self) -> dict[str, Any]:
         from plugin_resolve.reflection import selection_spec
 
         return selection_spec({
@@ -63,18 +63,18 @@ class SpawnTarget:
     caller_owner_ref: str | None = None
     elevated: bool = False
     spawn_command: list[str] | None = None
-    codespace: dict | None = None
-    container: dict | None = None
-    venue: dict | None = None
-    auth_hooks: list[dict] = field(default_factory=list)
+    codespace: dict[str, Any] | None = None
+    container: dict[str, Any] | None = None
+    venue: dict[str, Any] | None = None
+    auth_hooks: list[dict[str, Any]] = field(default_factory=list)
     mcp_servers: list[dict[str, Any]] = field(default_factory=list)
     remote_acp: dict[str, Any] | None = None
     remote_acp_capabilities: dict[str, Any] | None = None
     native_resume_id: str | None = None
     static_plugin_args: StaticPluginArgs | None = None
     local_plugin_preparation: bool = False
-    prepared_plugins: dict | None = None
-    plugin_preparation_request: dict | None = None
+    prepared_plugins: dict[str, Any] | None = None
+    plugin_preparation_request: dict[str, Any] | None = None
     # Launch-only: Bridge appended BRIDGE_PREAPPROVAL_ARG for this spawn.  It
     # is never persisted, so each start/resume re-derives the posture.
     bridge_preapproved: bool = field(default=False, compare=False)
