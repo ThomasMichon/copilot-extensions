@@ -10,6 +10,11 @@ from .runtime_custody import RuntimeCustodyError
 from .status_notices import deliver_notice
 from .status_store import Selection, StatusStore
 
+_POLL_INTERVAL = 5.0
+# Subscribe/ack/unsubscribe and remote pages set ``wake``; with no subscription
+# nothing can become deliverable, so idle waits only need a long backstop.
+_IDLE_BACKSTOP = 60.0
+
 
 class StatusRuntime:
     def __init__(self, app):
@@ -78,13 +83,14 @@ class StatusRuntime:
     async def run(self):
         while True:
             self.wake.clear()
+            idle = False
             if getattr(self.app.state, "ready", False):
                 try:
                     if getattr(self.app.state.session_manager, "is_draining", False):
                         if self.remote is not None:
                             await self.remote.close()
                             self.remote = None
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(_POLL_INTERVAL)
                         continue
                     self.dispatch()
                     if self.remote is None:
@@ -98,10 +104,15 @@ class StatusRuntime:
                             self.remote = HostFanout(self.app)
                     if self.remote is not None:
                         await self.remote.reconcile()
+                    idle = not self.app.state.db.execute_read(
+                        "SELECT 1 FROM bridge_status_subscriptions LIMIT 1",
+                    )
                     self.error = None
                 except (sqlite3.Error, RuntimeCustodyError, ValueError):
                     self.error = "status_runtime_unavailable"
             try:
-                await asyncio.wait_for(self.wake.wait(), timeout=5)
+                await asyncio.wait_for(
+                    self.wake.wait(), timeout=_IDLE_BACKSTOP if idle else _POLL_INTERVAL,
+                )
             except (TimeoutError, asyncio.TimeoutError):
                 pass

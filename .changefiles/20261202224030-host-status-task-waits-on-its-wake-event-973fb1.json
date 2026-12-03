@@ -1,0 +1,9 @@
+{
+  "comment": "Host-status task waits on its wake event with a 60s backstop instead of polling storage every 5s when there are no subscriptions (#15295)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
