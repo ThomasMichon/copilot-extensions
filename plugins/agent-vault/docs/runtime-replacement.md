@@ -206,7 +206,10 @@ Grace expiry alone does not end the exclusion: a refused retirement, such as
 with live database work is never overlapped. A generation superseded while
 that exclusion is outstanding keeps its writer lease, and sends no release
 receipt, until the pre-lease writer exits or is retired, so the exclusion
-carries across further replacements. A release receipt received before endpoint
+carries across further replacements. If a later generation must force-exit
+that intermediate generation after its own grace expires, the original
+pre-lease writer's identity is not yet carried forward; that residual remains
+part of the authoritative-replacement target. A release receipt received before endpoint
 publication completes is retained even if publication must be retried. Neither code publication nor
 a requested termination is reported as full replacement success.
 Interrupted requests have unknown outcomes, not permission

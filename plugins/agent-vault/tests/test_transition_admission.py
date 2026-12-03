@@ -276,6 +276,38 @@ def test_release_receipt_survives_failed_publication(
             incoming.writer.release()
 
 
+def test_settling_handoff_defers_predecessor_retirement_past_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    incoming.predecessor = cast(predecessor.Predecessor, SimpleNamespace(
+        custody=None, exited=lambda: False,
+    ))
+    retired: list[bool] = []
+
+    def retire_previous(*_: object) -> str:
+        retired.append(True)
+        return "cold-retired"
+
+    monkeypatch.setattr(incoming, "_retire_previous", retire_previous)
+    incoming.receiver = cast(AuthReceiver, SimpleNamespace(
+        task=SimpleNamespace(done=lambda: False), writer_released=lambda: True,
+    ))
+    try:
+        # Lease acquired just before grace expiry; the donor is still sending auth.
+        assert incoming._take_writer()
+        incoming.predecessor_deadline = time.monotonic() - 0.01
+        asyncio.run(incoming.tick())
+        assert not retired and not closed[0]
+        incoming.writer_acquired_at -= generation.HANDOFF_SETTLE_SECONDS + 1
+        asyncio.run(incoming.tick())
+        assert retired == [True]
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+
+
 def test_uncaptured_donor_handoff_wait_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

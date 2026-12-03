@@ -506,7 +506,10 @@ class ServiceGeneration:
         if recovery_settled and self.predecessor_retirement == "grace":
             if previous_exited:
                 self.predecessor_retirement = "exited"
-            elif time.monotonic() >= self.predecessor_deadline:
+            elif (
+                time.monotonic() >= self.predecessor_deadline
+                and not (self.has_writer and self._handoff_pending())
+            ):
                 self.predecessor_retirement = await settle_owned(asyncio.to_thread(
                     self._retire_previous,
                 ))
