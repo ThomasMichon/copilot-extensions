@@ -108,3 +108,16 @@ test("a threshold reload plus log growth keeps the newer, larger snapshot", () =
   assert.equal(resolveQueuedEventLogNudge(pending, raised, null).level, "advisory");
   assert.equal(mergeQueuedEventLogNudge(pending, eventLogPressure(10 * BYTES_PER_MB)), pending);
 });
+
+test("concurrent probes on a cold cache share a single stat()", async () => {
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const probe = createEventLogProbe({
+    statFn: async () => { calls += 1; await gate; return { isFile: () => true, size: 7 }; },
+  });
+  const pending = [probe.size("/x/events.jsonl"), probe.size("/x/events.jsonl")];
+  release();
+  assert.deepEqual(await Promise.all(pending), [7, 7]);
+  assert.equal(calls, 1);
+});

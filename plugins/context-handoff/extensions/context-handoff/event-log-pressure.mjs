@@ -122,6 +122,7 @@ export function createEventLogProbe({
   statFn = stat,
 } = {}) {
   let cached = null;  // { path, at, sizeBytes }
+  let inFlight = null;  // { path, promise } -- concurrent callers share one stat()
   return {
     async size(path, { fresh = false } = {}) {
       if (!path) return null;
@@ -129,15 +130,25 @@ export function createEventLogProbe({
       if (!fresh && cached && cached.path === path && at - cached.at < intervalMs) {
         return cached.sizeBytes;
       }
-      let sizeBytes = null;
+      if (inFlight && inFlight.path === path) return inFlight.promise;
+      const promise = (async () => {
+        let sizeBytes = null;
+        try {
+          const info = await statFn(path);
+          sizeBytes = info.isFile() ? info.size : null;
+        } catch {
+          sizeBytes = null;
+        }
+        cached = { path, at, sizeBytes };
+        return sizeBytes;
+      })();
+      const entry = { path, promise };
+      inFlight = entry;
       try {
-        const info = await statFn(path);
-        sizeBytes = info.isFile() ? info.size : null;
-      } catch {
-        sizeBytes = null;
+        return await promise;
+      } finally {
+        if (inFlight === entry) inFlight = null;
       }
-      cached = { path, at, sizeBytes };
-      return sizeBytes;
     },
   };
 }
