@@ -374,3 +374,46 @@ def test_non_ascii_match_value_without_prefilter_still_matches(tmp_path: Path, m
     path = tmp_path / "activity.jsonl"
     path.write_bytes(json.dumps({"event": "caf\u00e9/x"}).encode() + b'\n{"event":"other"}\n')
     assert [rec["event"] for rec in jsonl_cache.read_jsonl(path, match={"event": "caf\u00e9/x"})] == ["caf\u00e9/x"]
+
+
+def test_provisional_tails_count_against_the_retained_byte_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_TOTAL_RETAINED_BYTES", 250)
+    for i in range(10):
+        path = tmp_path / f"{i}.jsonl"
+        path.write_bytes(b'{"event":"unterminated","pad":"' + b"x" * 60 + b'"}')
+        assert len(jsonl_cache.read_jsonl(path)) == 1
+    assert sum(len(entry.visible.tail) for entry in jsonl_cache._cache.values()) <= 3
+
+
+def test_query_cache_is_bounded_by_bytes_not_only_record_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_BYTES", 4_000)
+    monkeypatch.setattr(jsonl_cache, "_MAX_TOTAL_QUERY_BYTES", 6_000)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b"".join(
+        json.dumps({"event": "hit", "worktree_id": f"wt-{i % 4}", "context": "x" * 1_000}).encode() + b"\n"
+        for i in range(12)
+    ) + b'{"event":"noise"}\n' * 100)
+    huge = jsonl_cache.read_jsonl(path, match={"event": "hit"})
+    assert len(huge) == 12
+    assert not jsonl_cache._queries
+    for sweep in range(20):
+        assert len(jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": f"wt-{sweep % 4}"})) == 3
+        assert sum(jsonl_cache._retained(query) for query in jsonl_cache._queries.values()) <= 6_000
+    assert len(jsonl_cache._queries) == 1
+    _append(path, json.dumps({"event": "hit", "worktree_id": "wt-3", "context": "y" * 900}).encode())
+    assert len(jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-3"})) == 4
+    assert sum(jsonl_cache._retained(query) for query in jsonl_cache._queries.values()) <= 6_000
+
+
+@pytest.mark.parametrize("threshold", [1 << 30, 16])
+def test_unicode_escaped_values_match_on_both_sides_of_the_size_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int,
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", threshold)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(
+        b'{"event":"h\\u0069t","i":1}\n{"event":"hit","i":2}\n{"event":"miss\\u00e9","i":3}\n'
+        b'{"event":"\\u0068it","i":4}'
+    )
+    assert [rec["i"] for rec in jsonl_cache.read_jsonl(path, match={"event": "hit"})] == [1, 2, 4]
