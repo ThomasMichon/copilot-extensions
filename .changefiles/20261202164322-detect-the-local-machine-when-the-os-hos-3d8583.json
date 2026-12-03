@@ -1,5 +1,5 @@
 {
-  "comment": "Detect the local machine when the OS hostname is an FQDN such as borealis.local",
+  "comment": "Detect the local machine when the OS hostname is an FQDN such as box.local",
   "changes": [
     {
       "plugin": "agent-bridge",
