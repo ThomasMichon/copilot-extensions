@@ -7,6 +7,7 @@ import builtins
 import inspect
 import json
 import logging
+import os
 import shutil
 import subprocess
 import time
@@ -21,9 +22,20 @@ from agent_procutil.metrics import CpuObservation
 from .agent_registry_common import NamespaceAgentInfo
 from .transport import PluginRef, SpawnTarget
 from .reader_admission import ReaderAdmission
+from .reader_command import OwnedReaderCommand
 from .reader_observation import ReaderCpuObservation
 
 log = logging.getLogger("agent-bridge")
+
+# Opt-in diagnostics: each CPU sample walks the host's whole process table.
+READER_CPU_OBSERVATION_ENV = "AGENT_BRIDGE_READER_CPU_OBSERVATION"
+
+
+def reader_cpu_observation_enabled() -> bool:
+    """Whether namespace-list reads run the per-read CPU sampler."""
+    value = os.environ.get(READER_CPU_OBSERVATION_ENV, "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
 
 _NS_NOT_FOUND_EXIT = 3
 _NS_BAD_STATE_EXIT = 4
@@ -113,6 +125,7 @@ class CliNamespaceResolver(NamespaceResolver):
         self._list_timed_out = False
         self._list_native_success = False
         self._cpu_observation = ReaderCpuObservation(prefix)
+        self._observe_cpu = reader_cpu_observation_enabled()
 
     def invalidate_list_cache(self) -> None:
         """Drop the cached ``list()`` result so the next call re-queries live."""
@@ -166,8 +179,10 @@ class CliNamespaceResolver(NamespaceResolver):
             )
 
         try:
-            if argv == ["namespace-list"]:
+            if argv == ["namespace-list"] and self._observe_cpu:
                 result = await self._cpu_observation.run(cmd, timeout=timeout)
+            elif argv == ["namespace-list"]:
+                result = await asyncio.to_thread(OwnedReaderCommand().run, cmd, timeout=timeout)
             else:
                 result = await asyncio.to_thread(_call)
         except subprocess.TimeoutExpired:

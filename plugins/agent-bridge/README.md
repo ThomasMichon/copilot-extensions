@@ -984,6 +984,14 @@ embodiment or relocate a foreign caller's origin ledger.
 
 ### Namespace reader observations
 
+Namespace reader CPU observation is an opt-in diagnostic. It is off by default
+because each sampled read walks the host process table; set
+`AGENT_BRIDGE_READER_CPU_OBSERVATION=1` (`true`/`yes`/`on` also accepted) in
+the bridge daemon's environment to enable it. When disabled, `namespace-list`
+reads keep the same owned-command timeout and kill semantics but start no
+sampler thread and emit neither event below. The rest of this section
+describes the enabled behavior.
+
 Only CLI `namespace-list` reads use optional procutil CPU metrics. Agent Bridge
 opts into the metrics backend; other procutil consumers remain stdlib-only.
 Each native read captures its owned PID and creation identity before waiting or
