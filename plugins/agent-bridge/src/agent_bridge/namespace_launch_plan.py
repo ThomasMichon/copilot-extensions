@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -51,6 +52,9 @@ log = logging.getLogger("agent-bridge")
 PLAN_CONTRACT = "copilot-extensions.launch-plan/v1"
 PLAN_REQUEST = "COPILOT_EXTENSIONS_LAUNCH_PLAN"
 GATE_MARKER = b"# Launch-plan contract: v1"
+# Gates source this copy, beside the payload in a source checkout, when
+# their own scripts/native_capture.sh is absent.
+_FALLBACK_CAPTURE = "../../libs/agent-procutil/src/agent_procutil/native_capture.sh"
 
 _T = TypeVar("_T")
 
@@ -154,19 +158,23 @@ def _stat(path: str | Path | None, *, follow: bool = True) -> tuple[int, ...] | 
 def _listing(directory: Path) -> tuple[Any, ...] | None:
     """Return the entries' lstat signatures, or ``None`` when the directory is absent.
 
-    Any other failure raises: a directory that can be searched but not listed
-    would otherwise hide gate edits behind a constant signature, so the
-    fingerprint must become unavailable instead.
+    Symlinked entries also carry their target's signature, because the gate's
+    file tests follow links. Any other failure raises: a directory that can be
+    searched but not listed would otherwise hide gate edits behind a constant
+    signature, so the fingerprint must become unavailable instead.
     """
     try:
         entries = os.scandir(directory)
     except (FileNotFoundError, NotADirectoryError):
         return None
     with entries:
-        return tuple(sorted(
-            (entry.name, _signature(os.stat(entry.path, follow_symlinks=False)))
-            for entry in entries
-        ))
+        return tuple(sorted(_entry(entry.name, entry.path) for entry in entries))
+
+
+def _entry(name: str, path: str) -> tuple[Any, ...]:
+    own = os.stat(path, follow_symlinks=False)
+    target = _stat(path) if stat.S_ISLNK(own.st_mode) else None
+    return name, _signature(own), target
 
 
 def _signature(value: os.stat_result) -> tuple[int, ...]:
@@ -361,6 +369,9 @@ class NamespaceLaunchPlanner:
             scripts / "_bootstrap_python",
         ):
             add(str(directory), _stat(directory, follow=False), _listing(directory))
+        # The binstub hands the gate its physical payload root, not ``payload``.
+        gate_root = Path(os.path.realpath(Path(command[0]).parent)).parent
+        add(_stat(gate_root / _FALLBACK_CAPTURE))
         module = self._context_module(scripts / "installation-context")
         for check in plan.checks:
             parsed = _parse_check(check)

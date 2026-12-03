@@ -134,7 +134,19 @@ class Runner:
 def provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Provider:
     monkeypatch.setenv("FAKE_AGENT", "agent")
     monkeypatch.delenv(PLAN_REQUEST, raising=False)
-    return Provider(tmp_path)
+    provider = Provider(tmp_path / "checkout" / "plugins")
+    # Shaped like a source checkout: the gate's fallback capture helper sits
+    # beside the payload, and a gate helper is a symlink into shared files.
+    capture = tmp_path / "checkout/libs/agent-procutil/src/agent_procutil/native_capture.sh"
+    capture.parent.mkdir(parents=True)
+    capture.write_text("", encoding="utf-8")
+    shared = tmp_path / "checkout/shared/bootstrap-uv.sh"
+    shared.parent.mkdir(parents=True)
+    shared.write_text("", encoding="utf-8")
+    helper = provider.payload / "scripts/_bootstrap_python/bootstrap-uv.sh"
+    helper.parent.mkdir(parents=True)
+    helper.symlink_to(shared)
+    return provider
 
 
 def _planner(provider: Provider) -> NamespaceLaunchPlanner:
@@ -184,9 +196,24 @@ def _change_environment(_provider: Provider, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("FAKE_AGENT", "other")
 
 
+def _remove_fallback_capture(provider: Provider, _monkeypatch: pytest.MonkeyPatch) -> None:
+    checkout = provider.payload.parent.parent
+    (checkout / "libs/agent-procutil/src/agent_procutil/native_capture.sh").unlink()
+
+
+def _change_symlinked_helper_target(
+    provider: Provider, _monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = (provider.payload / "scripts/_bootstrap_python/bootstrap-uv.sh").resolve()
+    target.write_text("changed\n", encoding="utf-8")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "change", [_change_check, _change_gate_file, _change_slot, _change_environment],
+    "change", [
+        _change_check, _change_gate_file, _change_slot, _change_environment,
+        _remove_fallback_capture, _change_symlinked_helper_target,
+    ],
 )
 async def test_admission_input_change_returns_to_gate(
     provider: Provider,
