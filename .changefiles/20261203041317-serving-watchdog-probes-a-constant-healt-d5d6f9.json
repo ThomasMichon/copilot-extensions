@@ -1,0 +1,9 @@
+{
+  "comment": "Serving watchdog probes a constant /health?probe=liveness form instead of the full health response, removing per-tick slot, carrier and worktree-writer observations while keeping listener-loss detection",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
