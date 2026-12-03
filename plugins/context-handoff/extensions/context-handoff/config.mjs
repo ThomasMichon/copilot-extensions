@@ -10,6 +10,10 @@ import { dirname, join, resolve } from "node:path";
 import { DEFAULT_THRESHOLDS, validateThresholds } from "./thresholds.mjs";
 import { DEFAULT_HANDOFF_MODE, validateHandoffMode } from "./mode.mjs";
 import { DEFAULT_NATIVE_PRESSURE, validateNativePressure } from "./native-pressure.mjs";
+import {
+  DEFAULT_EVENT_LOG_THRESHOLDS,
+  validateEventLogThresholds,
+} from "./event-log-pressure.mjs";
 
 export const CONFIG_RELATIVE_PATH = join(".context-handoff", "config.yaml");
 // Payload-only plugins in this repo commonly keep user-global configuration in
@@ -75,13 +79,20 @@ const THRESHOLD_KEY_MAP = Object.freeze({
   force_tokens: "forceTokens",
 });
 const THRESHOLD_TIERS = Object.freeze(["soft", "hard", "force"]);
+const EVENT_LOG_KEY_MAP = Object.freeze({
+  advisory_mb: "advisoryMb",
+  rollover_mb: "rolloverMb",
+});
 
 export function parseContextHandoffConfig(text, source = CONFIG_RELATIVE_PATH) {
   const configuredThresholds = {};
   let configuredMode;
   let configuredNativePressure;
+  const configuredEventLog = {};
   let inThresholds = false;
   let sawThresholds = false;
+  let inEventLog = false;
+  let sawEventLog = false;
   let sawSetting = false;
 
   for (const [index, rawLine] of text.split(/\r?\n/).entries()) {
@@ -91,6 +102,7 @@ export function parseContextHandoffConfig(text, source = CONFIG_RELATIVE_PATH) {
     }
     if (!rawLine.startsWith(" ")) {
       inThresholds = false;
+      inEventLog = false;
     }
     const modeMatch = rawLine.match(/^mode:\s*(\S+)\s*(?:#.*)?$/);
     if (modeMatch) {
@@ -121,13 +133,37 @@ export function parseContextHandoffConfig(text, source = CONFIG_RELATIVE_PATH) {
       sawSetting = true;
       continue;
     }
+    if (/^event_log:\s*(?:#.*)?$/.test(rawLine)) {
+      if (sawEventLog) {
+        throw new Error(`${source}:${lineNumber}: duplicate event_log block`);
+      }
+      sawEventLog = true;
+      inEventLog = true;
+      sawSetting = true;
+      continue;
+    }
+    const eventLogMatch = rawLine.match(/^  +(advisory_mb|rollover_mb):\s*(\d+)\s*(?:#.*)?$/);
+    if (inEventLog) {
+      if (!eventLogMatch) {
+        throw new Error(
+          `${source}:${lineNumber}: expected event_log block entries (advisory_mb|rollover_mb) ` +
+          "as whole megabytes",
+        );
+      }
+      const key = EVENT_LOG_KEY_MAP[eventLogMatch[1]];
+      if (Object.hasOwn(configuredEventLog, key)) {
+        throw new Error(`${source}:${lineNumber}: duplicate ${eventLogMatch[1]}`);
+      }
+      configuredEventLog[key] = Number(eventLogMatch[2]);
+      continue;
+    }
 
     const match = rawLine.match(
       /^  +(soft_percent|hard_percent|force_percent|soft_tokens|hard_tokens|force_tokens):\s*(\d+(?:\.\d+)?)\s*(?:#.*)?$/,
     );
     if (!inThresholds || !match) {
       throw new Error(
-        `${source}:${lineNumber}: expected top-level mode, native_pressure, or thresholds block entries ` +
+        `${source}:${lineNumber}: expected top-level mode, native_pressure, thresholds, or event_log block entries ` +
         "(soft_percent|hard_percent|force_percent|soft_tokens|hard_tokens|force_tokens)",
       );
     }
@@ -140,7 +176,7 @@ export function parseContextHandoffConfig(text, source = CONFIG_RELATIVE_PATH) {
   }
 
   if (!sawSetting) {
-    throw new Error(`${source}: missing mode, native_pressure, or thresholds block`);
+    throw new Error(`${source}: missing mode, native_pressure, thresholds, or event_log block`);
   }
 
   const result = {};
@@ -152,6 +188,9 @@ export function parseContextHandoffConfig(text, source = CONFIG_RELATIVE_PATH) {
   }
   if (Object.keys(configuredThresholds).length) {
     result.thresholds = configuredThresholds;
+  }
+  if (Object.keys(configuredEventLog).length) {
+    result.eventLog = configuredEventLog;
   }
   return Object.freeze(result);
 }
@@ -248,6 +287,7 @@ export function defaultConfig(configPath = null) {
     mode: DEFAULT_HANDOFF_MODE,
     nativePressure: DEFAULT_NATIVE_PRESSURE,
     thresholds: DEFAULT_THRESHOLDS,
+    eventLog: DEFAULT_EVENT_LOG_THRESHOLDS,
     configPath,
     warning: null,
   };
@@ -281,10 +321,15 @@ export function loadContextHandoffConfig(startDir, options = {}) {
       repoConfig?.nativePressure ?? userConfig?.nativePressure ?? DEFAULT_NATIVE_PRESSURE,
       repoConfig?.path || userConfig?.path || CONFIG_RELATIVE_PATH,
     );
+    const eventLog = validateEventLogThresholds(
+      { ...userConfig?.eventLog, ...repoConfig?.eventLog },
+      repoConfig?.path || userConfig?.path || CONFIG_RELATIVE_PATH,
+    );
     return {
       mode,
       nativePressure,
       thresholds,
+      eventLog,
       configPath: repoConfig?.path || userConfig?.path || null,
       warning: null,
     };
@@ -293,6 +338,7 @@ export function loadContextHandoffConfig(startDir, options = {}) {
       mode: DEFAULT_HANDOFF_MODE,
       nativePressure: DEFAULT_NATIVE_PRESSURE,
       thresholds: DEFAULT_THRESHOLDS,
+      eventLog: DEFAULT_EVENT_LOG_THRESHOLDS,
       configPath,
       warning:
         "Invalid context-handoff config; using defaults " +
@@ -341,10 +387,15 @@ export async function loadContextHandoffConfigAsync(startDir, options = {}) {
       repoConfig?.nativePressure ?? userConfig?.nativePressure ?? DEFAULT_NATIVE_PRESSURE,
       repoConfig?.path || userConfig?.path || CONFIG_RELATIVE_PATH,
     );
+    const eventLog = validateEventLogThresholds(
+      { ...userConfig?.eventLog, ...repoConfig?.eventLog },
+      repoConfig?.path || userConfig?.path || CONFIG_RELATIVE_PATH,
+    );
     return {
       mode,
       nativePressure,
       thresholds,
+      eventLog,
       configPath: repoConfig?.path || userConfig?.path || null,
       warning: null,
     };
@@ -353,6 +404,7 @@ export async function loadContextHandoffConfigAsync(startDir, options = {}) {
       mode: DEFAULT_HANDOFF_MODE,
       nativePressure: DEFAULT_NATIVE_PRESSURE,
       thresholds: DEFAULT_THRESHOLDS,
+      eventLog: DEFAULT_EVENT_LOG_THRESHOLDS,
       configPath,
       warning:
         "Invalid context-handoff config; using defaults " +

@@ -65,6 +65,14 @@ available in every mode. The remaining custom quiesce/sync/save/trigger flow is
 for actual responsibility transfer or diagnosed unsupported-native recovery,
 not a mandatory response to native token pressure.
 
+**Event-log size is a separate rollover signal.** The extension also nudges
+when this session's `events.jsonl` passes `event_log.advisory_mb` (50 MB) and
+`event_log.rollover_mb` (100 MB). Large logs slow every turn's bookkeeping and
+neither compaction nor a native context-only rollover (same session id)
+shrinks them, so on the rollover nudge hand off to a fresh session at the next
+clean boundary (save + trigger, or a new session resumed from a checkpoint).
+Never delete, truncate or edit `events.jsonl` yourself.
+
 ### Native checkpoint flow
 
 Follow the host's offered tools and built-in checkpoint instructions, including

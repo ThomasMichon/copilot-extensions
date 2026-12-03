@@ -1,0 +1,9 @@
+{
+  "comment": "Nudge a rollover to a fresh session when the session's events.jsonl grows past configurable advisory (50 MB) and rollover (100 MB) sizes",
+  "changes": [
+    {
+      "plugin": "context-handoff",
+      "type": "minor"
+    }
+  ]
+}
