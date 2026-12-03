@@ -4,7 +4,8 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
 from .tracking_session_activations import source_end_authoritative
 
@@ -23,7 +24,7 @@ _SESSION_REGISTER_REQUEST_DEADLINE_S = 1.5
 _SESSION_DEREGISTER_REQUEST_DEADLINE_S = 1.5
 
 
-def _tracking():
+def _tracking() -> ModuleType:
     from . import tracking as tracking_mod
 
     return tracking_mod
@@ -145,7 +146,9 @@ def _end_session_activation(
     return True
 
 
-def seal_worktree_identity(record: tracking.WorktreeRecord | None) -> dict:
+def seal_worktree_identity(
+    record: tracking.WorktreeRecord | None,
+) -> dict[str, Any]:
     tracking = _tracking()
     from . import sessions as _sessions
 
@@ -285,7 +288,12 @@ def stop_fsmonitor_daemon(worktree_path: str) -> None:
 
 
 _REPO_FRESHNESS_FILENAME = "repo-freshness.json"
-REPO_FRESHNESS_MAX_AGE_S = 120.0
+# Must exceed the resident monitor's per-repo sweep cooldown
+# (`session_catalog._REPO_FRESHNESS_SWEEP_COOLDOWN_S`, 300s): the sweep
+# re-checks each tick after its cooldown and fetches once the ledger lapses,
+# so an active repo is stale for at most one tick. It only ever confirms
+# `upstream_containment`; destructive dispositions also need fresh claims.
+REPO_FRESHNESS_MAX_AGE_S = 360.0
 
 
 def _repo_freshness_path() -> Path:
@@ -294,7 +302,7 @@ def _repo_freshness_path() -> Path:
     return registry_paths.registry_path(_REPO_FRESHNESS_FILENAME)
 
 
-def _load_repo_freshness(path: Path) -> dict:
+def _load_repo_freshness(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text("utf-8"))
     except (FileNotFoundError, OSError, ValueError):
@@ -358,7 +366,7 @@ def deregister_session(
     recorded_at: str | None = None,
     source_identity: str | None = None,
     end_reason: str | None = None,
-) -> dict | None:
+) -> dict[str, Any] | None:
     """Mark a Copilot session as ended on a worktree.
 
     Dispatches through the ``session_deregister`` verb (daemon write path
@@ -382,7 +390,7 @@ def deregister_session(
     tracking = _tracking()
     yaml_path = tracking._owning_tracking_dir(worktree_id) / f"{worktree_id}.yaml"
     if not yaml_path.exists():
-        return
+        return None
     from . import locks as _locks
     from . import status_monitor_runtime as _smr
     from . import tracking_write
