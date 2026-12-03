@@ -279,8 +279,14 @@ def _probe_host(bind: str) -> str:
 
 
 def _make_health_probe(bind: str, port: int, *, timeout: float = 2.0) -> Callable[[], bool]:
-    """A serving probe that GETs the unauthenticated ``/health`` endpoint."""
-    url = f"http://{_probe_host(bind)}:{port}/health"
+    """A serving probe that GETs the unauthenticated ``/health`` liveness form.
+
+    The request still crosses the listener, accept loop, middleware and event
+    loop, so it detects every wedge shape above. It skips the full response's
+    filesystem observations, which would otherwise run on every tick. A handler
+    without the parameter (such as the passive candidate app) ignores it.
+    """
+    url = f"http://{_probe_host(bind)}:{port}/health?probe=liveness"
 
     def _probe() -> bool:
         try:

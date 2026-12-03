@@ -8,6 +8,7 @@ sockets, or process exit.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -616,6 +617,57 @@ def test_startup_completes_late_then_serves() -> None:
 )
 def test_probe_host_maps_wildcard_to_loopback(bind: str, expected: str) -> None:
     assert _probe_host(bind) == expected
+
+
+def test_serving_probe_skips_full_health_observations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from agent_bridge import watchdog
+    from agent_bridge.routes import health
+
+    observed: list[str] = []
+
+    def observe_writer() -> dict[str, None]:
+        observed.append("writer")
+        return {"installation_root": None, "runtime_generation": None}
+
+    def slot(*_args: object, **_kwargs: object) -> dict[str, object]:
+        observed.append("slot")
+        return {}
+
+    def carriers() -> dict[str, object]:
+        observed.append("carriers")
+        return {}
+
+    monkeypatch.setattr(health, "observe_worktree_writer", observe_writer)
+    monkeypatch.setattr(health, "slot_descriptor", slot)
+    monkeypatch.setattr(
+        health, "get_default_manager", lambda: SimpleNamespace(carrier_diagnostics=carriers),
+    )
+    app = FastAPI()
+    app.include_router(health.router)
+    requested: list[str] = []
+    with TestClient(app) as http:
+        def urlopen(url: str, timeout: float) -> Any:
+            requested.append(url)
+            response = http.get(url)
+            assert response.json()["probe"] == "liveness"
+            return contextlib.nullcontext(SimpleNamespace(status=response.status_code))
+
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        assert watchdog._make_health_probe("0.0.0.0", 1234)() is True
+        assert requested == ["http://127.0.0.1:1234/health?probe=liveness"]
+        assert observed == []
+
+        full = http.get("/health").json()
+
+    assert full["worktree_record_writer"] == {
+        "installation_root": None, "runtime_generation": None,
+    }
+    assert sorted(observed) == ["carriers", "slot", "writer"]
 
 
 def test_watchdog_enabled_default_and_disable(monkeypatch: pytest.MonkeyPatch) -> None:
