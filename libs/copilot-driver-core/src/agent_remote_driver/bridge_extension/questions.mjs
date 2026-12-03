@@ -189,6 +189,7 @@ export async function pollQuestions(sid, {
   }
   const snapshot = questions.snapshot(session, identity);
   const sentEmpty = snapshot.requests.length === 0;
+  if (!sentEmpty) questions.lastEmptyPoll = null;
   const result = await request("POST", `${base}/poll`, snapshot);
   const controls = result?.controls || [];
   if (sentEmpty && questions.pending.size === 0 && questions.acks.size === 0 && controls.length === 0) {
