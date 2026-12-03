@@ -116,6 +116,10 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     assert guard["name"] == "evaluate-workflow-lockdown (#${{ matrix.pr.number }})"
     assert guard["needs"] == "resolve"
     assert guard["if"] == "needs.resolve.outputs.pulls != '[]'"
+    assert guard["concurrency"] == {
+        "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.pr.head_sha }}",
+        "cancel-in-progress": False,
+    }
     review = jobs["request-review"]
     assert review["name"] == "request-review-if-maintainer (#${{ matrix.pr.number }})"
     assert review["needs"] == "resolve"

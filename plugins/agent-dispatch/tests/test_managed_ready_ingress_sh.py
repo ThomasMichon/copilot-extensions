@@ -198,3 +198,28 @@ def test_posix_ready_gate_preserves_process_and_stream_ownership(
     discovery = json.loads(reader.stdout)
     assert discovery["automatic_reports"]["supported"] is False
     assert not discovery["records"], reader.stdout
+    if scenario == "ordinary":
+        # A namespace poller may request the admitted launch once and replay it.
+        evidence.unlink()
+        plain = {key: value for key, value in env.items() if key != "INHERITED_FD_TARGET"}
+        planned = subprocess.run(
+            [shell, str(entry), *arguments], env={**plain, "COPILOT_EXTENSIONS_LAUNCH_PLAN": "v1"},
+            cwd=tmp_path, capture_output=True, text=True, timeout=35,
+        )
+        assert planned.returncode == 0 and not evidence.exists(), planned.stdout + planned.stderr
+        plan = json.loads(planned.stdout)
+        assert plan["contract"] == "copilot-extensions.launch-plan/v1"
+        assert (plan["runtimeRoot"], plan["cwd"], plan["argv"][0]) == (
+            str(root), str(tmp_path), str(slot / "bin/python"),
+        )
+        assert [check[0] for check in plan["checks"]] == ["status"]
+        assert "COPILOT_EXTENSIONS_LAUNCH_PLAN" not in plan["environment"]
+        (scripts / "installation-context/installation-context.sh").write_text(
+            "#!/bin/sh\nexit 97\n", encoding="utf-8",
+        )
+        replayed = subprocess.run(
+            plan["argv"], env=plan["environment"], cwd=plan["cwd"], input="caller input\n",
+            capture_output=True, text=True, timeout=35,
+        )
+        assert replayed.returncode == 37 and replayed.stdout == "application stdout\n", replayed.stderr
+        assert json.loads(evidence.read_text(encoding="utf-8"))["argv"] == arguments

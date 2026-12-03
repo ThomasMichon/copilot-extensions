@@ -59,38 +59,47 @@ function core() {
   };
 }
 
-function headFixture(values) {
+// Commit statuses: `created` records every write in order; the list endpoint
+// returns them newest first, like GitHub.
+function statusApi(created) {
+  return {
+    createCommitStatus: async (status) => {
+      created.push(status);
+      return { data: { id: created.length } };
+    },
+    listCommitStatusesForRef: async ({ ref }) => ({ data: created
+      .map((status, index) => ({ id: index + 1, creator: { login: "github-actions[bot]" }, ...status }))
+      .filter((status) => status.sha === ref).reverse() }),
+  };
+}
+
+// Legacy API-created check runs: `runs` is the pre-existing set on each head
+// and `updates` records every repair.
+function checksApi(runs = [], updates = []) {
+  return {
+    listForRef: async ({ ref, check_name }) => ({ data: { check_runs: structuredClone(
+      runs.filter((run) => run.head_sha === ref && run.name === check_name)) } }),
+    update: async (update) => { updates.push(update); return { data: {} }; },
+  };
+}
+
+function headFixture(values, legacy = []) {
   const created = [];
+  const repaired = [];
   const github = {
-    paginate: paged(async (method, options) => {
-      if (method === github.rest.checks.listForRef) {
-        if (options.filter !== "all") throw new Error("Scoped fixture requires the complete check series.");
-        return (await github.rest.checks.listForRef(options)).data.check_runs;
-      }
-      return structuredClone(values.filter((value) =>
-        value.state === "open" && value.base.ref === "dev" &&
-        (!options.commit_sha || value.head.sha === options.commit_sha),
-      ));
-    }),
+    paginate: paged(async (method, options) => structuredClone(values.filter((value) =>
+      value.state === "open" && value.base.ref === "dev" &&
+      (!options.commit_sha || value.head.sha === options.commit_sha),
+    ))),
     rest: {
-      repos: { listPullRequestsAssociatedWithCommit() {} },
+      repos: { listPullRequestsAssociatedWithCommit() {}, ...statusApi(created) },
       pulls: { list() {}, get: async ({ pull_number }) => ({
         data: structuredClone(values.find((value) => value.number === pull_number)),
       }) },
-      checks: {
-        listForRef: async ({ ref }) => ({ data: { check_runs: created
-          .map((check, index) => ({ id: index + 1, app: { slug: "github-actions" }, ...check }))
-          .filter((check) => check.head_sha === ref) } }),
-        create: async (check) => { created.push(check); return { data: { id: created.length } }; },
-        get: async ({ check_run_id }) => ({ data: created[check_run_id - 1] }),
-        update: async (check) => {
-          if (!created[check.check_run_id - 1]) throw new Error("Unknown fixture check.");
-          Object.assign(created[check.check_run_id - 1], check);
-        },
-      },
+      checks: checksApi(legacy, repaired),
     },
   };
-  return { github, created };
+  return { github, created, repaired };
 }
 
-module.exports = { marker, context, pr, paged, countRequests, core, headFixture };
+module.exports = { marker, context, pr, paged, countRequests, core, headFixture, statusApi, checksApi };

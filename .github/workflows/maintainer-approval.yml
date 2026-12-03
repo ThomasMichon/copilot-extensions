@@ -27,14 +27,18 @@
 # reviewed definition on `dev` (`github.workflow_sha` is the pushed dev
 # commit) and still reads no PR content beyond API data.
 #
-# Check runs belong to a commit, so the decision is published per head SHA and
-# aggregates every open dev PR on that head. Both entrypoints resolve to heads
+# The decision is published as a commit status, not a check run: a check run
+# created through the API with GITHUB_TOKEN is attached to an arbitrary Actions
+# check suite on the commit, and it stops counting toward the required context
+# once that suite's workflow reruns (the signal workflow reruns on every PR
+# event). Statuses belong to a commit, so the decision is published per head
+# SHA and aggregates every open dev PR on that head. Both entrypoints resolve to heads
 # first and then serialize publication per head (a newer pending run for the
 # same head supersedes an older one, and always re-reads current state), so
 # an older evaluation can never settle after a newer one.
 #
 # The jobs are deliberately NOT named `maintainer-approval`: the required
-# context is the check run these jobs create, and a job of the same name would
+# context is the commit status these jobs publish, and a job of the same name would
 # report its own (always-successful) status under that context.
 name: Maintainer approval
 
@@ -49,13 +53,21 @@ on:
     inputs:
       pull_request_number:
         description: "Re-evaluate this open dev pull request"
-        required: true
+        required: false
         type: string
+      all_open:
+        description: "Re-evaluate all open dev heads from main for rollout"
+        required: false
+        default: false
+        type: boolean
 
+# `checks: write` only completes legacy maintainer-approval check runs on a
+# head, which would otherwise keep blocking alongside the commit status.
 permissions:
   contents: read
   pull-requests: read
   checks: write
+  statuses: write
 
 jobs:
   resolve:
