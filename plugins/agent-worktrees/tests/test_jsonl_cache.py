@@ -429,3 +429,18 @@ def test_invalid_bytes_match_alike_on_both_sides_of_the_size_threshold(
     path.write_bytes(b'{"event":"h\xffit","i":1}\n{"event":"hit","i":2}\n')
     expected = [1, 2] if errors == "ignore" else [2]
     assert [rec["i"] for rec in jsonl_cache.read_jsonl(path, errors=errors, match={"event": "hit"})] == expected
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"event":"miss\xff","i":1}\n{"event":"hit","i":2}\n',
+    b'{"event":"hit","i":2}\n{"event":"miss\xff","i":1}',
+])
+@pytest.mark.parametrize("threshold", [1 << 30, 16])
+def test_strict_rejects_invalid_nonmatching_bytes_on_both_sides_of_the_size_threshold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int, payload: bytes,
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", threshold)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(payload)
+    with pytest.raises(UnicodeDecodeError):
+        jsonl_cache.read_jsonl(path, match={"event": "hit"})

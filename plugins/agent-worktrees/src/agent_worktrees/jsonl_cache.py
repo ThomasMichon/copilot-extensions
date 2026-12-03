@@ -347,6 +347,9 @@ def _scan(
         data = carry + chunk
         boundary = data.rfind(b"\n") + 1
         if boundary:
+            if errors == "strict" and needles:
+                # Lines the prefilter skips must still fail like the small-file reader.
+                data[:boundary].decode("utf-8")
             for line in _candidates(data[:boundary], needles):
                 kept = keep(_decode(line, errors))
                 if kept:
@@ -355,7 +358,10 @@ def _scan(
             consumed += boundary
         carry = data[boundary:]
     tail: list[_Record] = []
-    if carry and (not needles or _ESCAPE in carry or all(needle in carry for needle in needles)):
+    if carry and (
+        not needles or errors == "strict"
+        or _ESCAPE in carry or all(needle in carry for needle in needles)
+    ):
         try:
             tail = keep(_decode(carry, errors))
         except UnicodeDecodeError as exc:
