@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from . import config as cfg
-from . import config_cache, reclaim, sessions, tracking, push_timeout, git_ops
+from . import config_cache, display_observation_memo, reclaim, sessions, tracking, push_timeout, git_ops
 from .monitor_projection_cache import SegmentOwner
 from .observation_progress import progress_scope
 from .status_monitor_content import ContentOwner, refresh_content_segments
@@ -244,7 +244,9 @@ def _publish_active_project(
                 exists=True, clients=entry["attached_clients"],
             )
     repo = cfg.load_config(cfg.project_dir(project) / "config.yaml", project=project).default_repo
-    with progress_scope(on_progress):
+    # Idle records reuse unchanged display observations; point refreshes do not.
+    reuse = display_observation_memo.tiers(records, session_ctx, mux_map if mux_observed else None)
+    with progress_scope(on_progress), display_observation_memo.display_scope(reuse, fresh=refreshed):
         state_map = core._classify_records_live(records, session_ctx, repo=repo)
     if content_paths is not None:
         for record in records:
@@ -266,16 +268,17 @@ def _publish_active_project(
         return result
 
     with config_cache.cached_load_config_scope():
-        rows = materialize(
-            records,
-            serialize=serialize if on_progress is not None else core._worktree_to_dict,
-            observed_at=observed_at,
-            state_map=state_map,
-            mux_map=mux_map,
-            session_ctx=session_ctx,
-            bare_orphan_wts=bare_orphan_wts,
-            bridge_live_wts=bridge_live_wts,
-        )
+        with display_observation_memo.display_scope(reuse, fresh=refreshed):
+            rows = materialize(
+                records,
+                serialize=serialize if on_progress is not None else core._worktree_to_dict,
+                observed_at=observed_at,
+                state_map=state_map,
+                mux_map=mux_map,
+                session_ctx=session_ctx,
+                bare_orphan_wts=bare_orphan_wts,
+                bridge_live_wts=bridge_live_wts,
+            )
         for row, record in zip(rows, records, strict=True):
             if not row.get("title") or row["title"] == "null":
                 row["title"] = session_ctx.latest_summary.get(
