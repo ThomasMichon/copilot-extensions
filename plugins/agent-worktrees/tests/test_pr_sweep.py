@@ -17,6 +17,8 @@ from machine_transport import LocalExecutionContext
 from agent_worktrees import claims_cli, config as cfg, obligations, pr_sweep, pr_sweep_cli, tracking
 from agent_worktrees import claims_find_cli, installer, machine_identity, pr_config, providers
 from agent_worktrees import record_reporting, repo_accounts, repos
+from agent_worktrees import legacy_wsl_record_locality
+from agent_worktrees.pr_ownership import OwnershipSnapshot
 from agent_worktrees import pr_sweep_transport as transport
 from agent_worktrees.providers.base import ProviderError
 
@@ -231,6 +233,7 @@ def local_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalRecor
 @pytest.mark.parametrize("root_machine", ["example-host", "example-host-wsl"])
 @pytest.mark.parametrize("child_machine,reference_machine", [
     ("example-host-wsl", "example-host-wsl"),
+    ("example-host-wsl", "guest-profile"),
     ("example-host", "example-host-wsl"),
     ("example-host-wsl", "native-profile"),
 ])
@@ -266,12 +269,17 @@ def test_historical_wsl_record_uses_receiving_project_locality(
             state=obligations.ACTIVE,
         ),
     ]
+    record.controllers = [tracking.ControllerRelation(
+        kind="worktree", source="explicit", relation_revision=1, created_at="2026-01-01",
+        controller_ref=tracking.format_claim_ref(reference_machine, "host", "child") + "#child-session",
+    )]
     tracking.save_record(record, directory / "legacy.yaml")
     child = tracking.create_new_record(
         "child", "worktree/child", str(tmp_path / "trees" / "child"),
         "host", child_machine, "wsl", directory,
     )
     child.resources = [tracking.ResourceClaim(kind="pr", ref=f"{REPO}#2", state=obligations.ACTIVE)]
+    child.sessions = [tracking.SessionEntry("child-session", "2026-01-01")]
     tracking.save_record(child, directory / "child.yaml")
     monkeypatch.setattr(cfg, "project_dir", lambda *_a: directory.parent)
     monkeypatch.setattr(cfg, "load_project_config", lambda *_a, **_k: conf)
@@ -283,16 +291,34 @@ def test_historical_wsl_record_uses_receiving_project_locality(
         data.update(machine=historical_machine, platform="wsl")
         path.write_text(yaml.safe_dump(data), encoding="utf-8")
     before = {path: path.read_bytes() for path in directory.glob("*.yaml")}
+    observe = OwnershipSnapshot.observe
+
+    def observe_without_record_reads(
+        snapshot: OwnershipSnapshot, record: tracking.WorktreeRecord,
+    ) -> dict[str, object]:
+        def forbidden(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("controller/claim projection reread the admitted snapshot")
+
+        monkeypatch.setattr(tracking, "load_record", forbidden)
+        monkeypatch.setattr(legacy_wsl_record_locality, "resolve_legacy_wsl_owner_ref", forbidden)
+        return observe(snapshot, record)
+
+    monkeypatch.setattr(OwnershipSnapshot, "observe", observe_without_record_reads)
     result = pr_sweep.collect_local(REPO, conf)
     root_claims = [claim for claim in result["claims"] if claim["worktree_id"] == "legacy"]
+    controller = root_claims[0]["ownership"]["controllers"][0]
     assert all(claim["machine"] == reporter.execution_machine for claim in root_claims)
     if reference_machine == "native-profile":
         assert [claim["number"] for claim in root_claims] == [1]
         assert result["errors"]
+        assert controller["status"] == "outside-snapshot"
+        assert controller["bound_session_id"] is None
     else:
         assert [claim["number"] for claim in root_claims] == [1, 2]
         assert root_claims[1]["path"] == ["legacy", "child"]
         assert not result["errors"]
+        assert controller["binding_status"] == "current"
+        assert controller["bound_session_id"] == "child-session"
     assert before == {path: path.read_bytes() for path in directory.glob("*.yaml")}
 
 
@@ -335,6 +361,42 @@ def test_missing_registered_source_store_keeps_the_sweep_partial(
         {"cell": CELL, "status": "ok", "observation": result},
     ])
     assert not joined["complete"]
+
+
+def test_source_controller_evidence_reaches_both_prs_without_replacing_claim_holder(
+    local_records: LocalRecords, tmp_path: Path,
+) -> None:
+    save, conf = local_records
+    parent = save("host", "root", [tracking.ResourceClaim(
+        kind="worktree", ref="worker-a/source/child", state=obligations.ACTIVE,
+    )])
+    parent.sessions = [tracking.SessionEntry("current", "2026-01-01")]
+    tracking.save_record(parent, tmp_path / "host" / "worktrees" / "root.yaml")
+    child = save("source", "child", [
+        tracking.ResourceClaim(kind="pr", ref=f"{REPO}#{number}", state=obligations.ACTIVE)
+        for number in (1, 2)
+    ], [
+        tracking.PRRecord(repo=REPO, number=number, url=f"https://github.com/{REPO}/pull/{number}")
+        for number in (1, 2)
+    ])
+    child.controllers = [tracking.ControllerRelation(
+        kind="worktree", source="explicit", relation_revision=1, created_at="2026-01-01",
+        controller_ref="worker-a/host/root#current",
+    )]
+    tracking.save_record(child, tmp_path / "source" / "worktrees" / "child.yaml")
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*.yaml")}
+    observation = pr_sweep.collect_local(REPO, conf)
+    inventory = provider([{**provider()["prs"][0], "number": number} for number in (1, 2)])
+    joined = pr_sweep.join_inventory(REPO, inventory, [cell(observation["claims"], observation["errors"])])
+    for pr in joined["prs"]:
+        candidate = pr["candidates"][0]
+        assert candidate["worktree_id"] == "child" and candidate["project"] == "source"
+        assert candidate["ownership"]["controllers"][0]["binding_status"] == "current"
+        assert candidate["ownership"]["controllers"][0]["bound_session_id"] == "current"
+        root_claim = next(claim for claim in pr["claimants"] if claim["worktree_id"] == "root")
+        assert root_claim["path"] == ["root", "child"]
+        assert root_claim["ownership"]["bound_session_id"] == "current"
+    assert before == {path: path.read_bytes() for path in tmp_path.rglob("*.yaml")}
 
 
 def test_unreadable_record_does_not_hide_valid_peer(local_records: LocalRecords, tmp_path: Path) -> None:

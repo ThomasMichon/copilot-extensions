@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 from . import config as cfg
 from . import session_projection
 from . import tracking
 
 RecordLoader = Callable[[str, str], tracking.WorktreeRecord | None]
-ProjectionReader = Callable[[str], dict | None]
+ProjectionReader = Callable[[str], dict[str, Any] | None]
+ControllerTarget = tuple[str, str, str | None, str | None]
+TargetResolver = Callable[
+    [tracking.WorktreeRecord, tracking.ControllerRelation], ControllerTarget
+]
 SessionIndex = dict[str, tracking.SessionEntry]
 SuccessorIndex = dict[str, set[str]]
 
@@ -207,8 +211,9 @@ def controller_findings(
     projection_reader: ProjectionReader = session_projection.read,
     local_machine: str | None = None,
     max_lineage_steps: int | None = None,
+    target_resolver: TargetResolver | None = None,
 ) -> list[dict[str, object]]:
-    """Resolve controller relations without mutating authoritative records."""
+    """Resolve relations, optionally using an admitted-snapshot target reader."""
     if local_machine is None:
         try:
             local_machine = cfg.load_config(
@@ -238,12 +243,15 @@ def controller_findings(
                 findings.append(finding)
                 continue
 
-            target_status, project, worktree_id, session_id = _controller_target(
-                child,
-                relation,
-                record_loader=record_loader,
-                projection_reader=projection_reader,
-                local_machine=local_machine,
+            target_status, project, worktree_id, session_id = (
+                target_resolver(child, relation) if target_resolver is not None
+                else _controller_target(
+                    child,
+                    relation,
+                    record_loader=record_loader,
+                    projection_reader=projection_reader,
+                    local_machine=local_machine,
+                )
             )
             finding["controller_project"] = project
             finding["controller_worktree_id"] = worktree_id
