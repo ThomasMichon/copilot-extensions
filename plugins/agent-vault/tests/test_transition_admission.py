@@ -308,6 +308,35 @@ def test_settling_handoff_defers_predecessor_retirement_past_grace(
             incoming.writer.release()
 
 
+def test_retirement_guard_acquires_newly_free_lease_before_retiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    incoming.predecessor = cast(predecessor.Predecessor, SimpleNamespace(
+        custody=None, exited=lambda: False,
+    ))
+    retired: list[bool] = []
+
+    def retire_previous(*_: object) -> str:
+        retired.append(True)
+        return "cold-retired"
+
+    monkeypatch.setattr(incoming, "_retire_previous", retire_previous)
+    incoming.receiver = cast(AuthReceiver, SimpleNamespace(
+        task=SimpleNamespace(done=lambda: False), writer_released=lambda: True,
+    ))
+    try:
+        # Grace expired, lease newly free, not yet acquired at tick start.
+        assert not incoming.has_writer
+        incoming.predecessor_deadline = time.monotonic() - 0.01
+        asyncio.run(incoming.tick())
+        assert incoming.has_writer and not retired and not closed[0]
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+
+
 def test_uncaptured_donor_handoff_wait_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
