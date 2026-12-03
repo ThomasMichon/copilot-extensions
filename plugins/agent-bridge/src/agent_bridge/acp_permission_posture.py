@@ -15,7 +15,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from .spawn_target import BRIDGE_PREAPPROVAL_ARG, SpawnTarget, without_bridge_preapproval
+from .spawn_target import (
+    BRIDGE_PREAPPROVAL_ARG,
+    SpawnTarget,
+    has_copilot_option,
+    with_bridge_preapproval,
+    without_bridge_preapproval,
+)
 
 ALLOW_ALL_ARG = BRIDGE_PREAPPROVAL_ARG
 PREAPPROVAL_ARGS = frozenset({ALLOW_ALL_ARG, "--yolo", "--allow-all-tools"})
@@ -34,8 +40,8 @@ def preapproved_target(target: SpawnTarget, *, manual_permissions: bool) -> Spaw
             target, copilot_args=without_bridge_preapproval(target.copilot_args),
             bridge_preapproved=False,
         )
-    if any(arg in PREAPPROVAL_ARGS for arg in target.copilot_args):
+    if has_copilot_option(target.copilot_args, PREAPPROVAL_ARGS):
         return target
     return replace(
-        target, copilot_args=[*target.copilot_args, ALLOW_ALL_ARG], bridge_preapproved=True,
+        target, copilot_args=with_bridge_preapproval(target.copilot_args), bridge_preapproved=True,
     )

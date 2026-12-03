@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from .acp_permission_posture import PREAPPROVAL_ARGS
+from .spawn_target import has_copilot_option
 
 log = logging.getLogger("agent-bridge")
 
@@ -32,7 +33,7 @@ def acp_call(method: str, **fields: Any) -> Iterator[None]:
 
 def launch_stall_details(client: Any, copilot_args: list[str]) -> dict[str, Any]:
     """Describe what a timed-out launch was (not) waiting on."""
-    preapproved = any(arg in PREAPPROVAL_ARGS for arg in copilot_args)
+    preapproved = has_copilot_option(copilot_args, PREAPPROVAL_ARGS)
     if getattr(client, "_on_permission", None) is not None:
         # Requests go to the caller's callback; Bridge cannot see whether one waits.
         return {"permission_pending": None, "permission_delegated": True,

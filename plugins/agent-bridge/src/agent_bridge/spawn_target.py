@@ -3,19 +3,48 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from typing_extensions import TypedDict
 
+from .local_launch_arguments import NATIVE_VALUE_OPTIONS
+
 REQUEST_OVERRIDES_KEY = "_agent_bridge_request_overrides"
 BRIDGE_PREAPPROVAL_ARG = "--allow-all"
 
 
+def copilot_option_layout(args: list[str]) -> tuple[list[int], int]:
+    """Return option-token indexes and the insertion point before any ``--`` terminator.
+
+    Values of value-taking options (``--name --allow-all``) and literal input
+    after ``--`` are not options.
+    """
+    indexes: list[int] = []
+    index = 0
+    while index < len(args) and args[index] != "--":
+        indexes.append(index)
+        index += 2 if args[index] in NATIVE_VALUE_OPTIONS else 1
+    return indexes, min(index, len(args))
+
+
+def has_copilot_option(args: list[str], names: Collection[str]) -> bool:
+    indexes, _ = copilot_option_layout(args)
+    return any(args[index] in names for index in indexes)
+
+
+def with_bridge_preapproval(args: list[str]) -> list[str]:
+    """Insert Bridge's pre-approval flag as an option, ahead of any ``--`` tail."""
+    _, end = copilot_option_layout(args)
+    return [*args[:end], BRIDGE_PREAPPROVAL_ARG, *args[end:]]
+
+
 def without_bridge_preapproval(args: list[str]) -> list[str]:
-    """Drop the last Bridge-appended pre-approval flag from ``args``."""
+    """Drop the last Bridge-inserted pre-approval option, keeping literal values."""
     result = list(args)
-    for index in range(len(result) - 1, -1, -1):
+    indexes, _ = copilot_option_layout(result)
+    for index in reversed(indexes):
         if result[index] == BRIDGE_PREAPPROVAL_ARG:
             del result[index]
             break

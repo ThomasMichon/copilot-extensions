@@ -26,6 +26,27 @@ def test_existing_preapproval_is_not_duplicated(existing: str) -> None:
     assert SpawnTarget.from_json(target.to_json()).copilot_args == [existing]
 
 
+def test_preapproval_is_inserted_before_literal_tail() -> None:
+    target = preapproved_target(
+        SpawnTarget(type="local", copilot_args=["--agent", "x", "--", "--allow-all"]),
+        manual_permissions=False,
+    )
+    assert target.copilot_args == ["--agent", "x", "--allow-all", "--", "--allow-all"]
+    assert launch_stall_details(object(), target.copilot_args)["launch_preapproved"] is True
+    restored = SpawnTarget.from_json(target.to_json()).copilot_args
+    assert restored == ["--agent", "x", "--", "--allow-all"]
+    manual = preapproved_target(target, manual_permissions=True)
+    assert manual.copilot_args == ["--agent", "x", "--", "--allow-all"]
+
+
+def test_option_value_is_not_preapproval() -> None:
+    original = SpawnTarget(type="local", copilot_args=["--name", "--allow-all"])
+    assert launch_stall_details(object(), original.copilot_args)["launch_preapproved"] is False
+    target = preapproved_target(original, manual_permissions=False)
+    assert target.copilot_args == ["--name", "--allow-all", "--allow-all"]
+    assert SpawnTarget.from_json(target.to_json()).copilot_args == ["--name", "--allow-all"]
+
+
 def test_manual_permission_launch_drops_bridge_flag() -> None:
     target = SpawnTarget(type="local", copilot_args=["--agent", "x"])
     assert preapproved_target(target, manual_permissions=True) is target
