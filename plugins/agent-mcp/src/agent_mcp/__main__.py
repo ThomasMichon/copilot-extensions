@@ -49,6 +49,8 @@ handler rather than imported at module load, so the light paths -- above all
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Sequence
 from agent_procutil.daemon_instances import daemon_entrypoint
 
 import argparse
@@ -58,6 +60,8 @@ import os
 import shutil
 import sys
 from pathlib import Path
+if TYPE_CHECKING:
+    from .config import BridgeConfig
 
 
 def _configure_logging(level: str) -> None:
@@ -252,8 +256,8 @@ def _cmd_clean_tool_cache(args: argparse.Namespace) -> int:
         print(f"  {len(stale)} stale entr{'y' if len(stale) == 1 else 'ies'} ({stale_bytes:,} bytes)")
         if args.apply:
             print(f"  Deleted {deleted} of {len(stale)} stale entries")
-            for error in delete_errors:
-                print(f"  \u2717 Failed to delete {error}")
+            for delete_error in delete_errors:
+                print(f"  \u2717 Failed to delete {delete_error}")
         elif stale:
             print("  Dry run -- pass --apply to actually delete these entries")
 
@@ -323,7 +327,7 @@ def _cmd_mcp_health(args: argparse.Namespace) -> int:
 # call -- one-shot invoke a single upstream tool
 # ---------------------------------------------------------------------------
 
-def _extract_args(obj: object, *, where: str) -> dict:
+def _extract_args(obj: object, *, where: str) -> dict[str, Any]:
     """Pull the MCP ``arguments`` object out of a parsed request payload.
 
     Accepts the bare arguments object, or a wrapper ``{"arguments": {...}}``
@@ -339,7 +343,7 @@ def _extract_args(obj: object, *, where: str) -> dict:
 
 
 def _resolve_arguments(inline: str | None, request_file: str | None,
-                       arguments_flag: str | None) -> dict:
+                       arguments_flag: str | None) -> dict[str, Any]:
     """Resolve the tool ``arguments`` from --arguments / --request-file / inline /
     stdin, in that precedence. Missing everywhere means an empty object."""
     if arguments_flag is not None:
@@ -382,7 +386,7 @@ def _emit_call_output(text: str, structured: object | None, is_error: bool,
     return 0
 
 
-async def _run_call(cfg, tool: str, arguments: dict) -> int:
+async def _run_call(cfg: BridgeConfig, tool: str, arguments: dict[str, Any]) -> int:
     from .incoming import require_selected
     from .client import (
         OneShotSession,
@@ -397,7 +401,7 @@ async def _run_call(cfg, tool: str, arguments: dict) -> int:
                              result_is_error(result), tool=tool)
 
 
-def _try_serve_call(bridge_ref: str, tool: str, arguments: dict,
+def _try_serve_call(bridge_ref: str, tool: str, arguments: dict[str, Any],
                     *, no_serve: bool) -> int | None:
     """Attempt the call via a running ``agent-mcp serve`` daemon.
 
@@ -482,7 +486,7 @@ def _cmd_call(args: argparse.Namespace) -> int:
 # materialize -- project the upstream catalog into a CLI stub fleet
 # ---------------------------------------------------------------------------
 
-async def _run_materialize(cfg) -> list[dict]:
+async def _run_materialize(cfg: BridgeConfig) -> list[dict[str, Any]]:
     from .client import OneShotSession
     from .incoming import require_selected
 
@@ -491,7 +495,7 @@ async def _run_materialize(cfg) -> list[dict]:
         return await sess.list_tools()
 
 
-def _try_serve_materialize(bridge_ref: str, *, no_serve: bool) -> list[dict] | None:
+def _try_serve_materialize(bridge_ref: str, *, no_serve: bool) -> list[dict[str, Any]] | None:
     """Attempt to fetch the upstream tool catalog via a running ``agent-mcp
     serve`` daemon instead of spawning a fresh upstream process.
 
@@ -750,12 +754,12 @@ class _LazyVersionAction(argparse.Action):
     the importlib.metadata cost the lazy ``__version__`` exists to avoid.
     """
 
-    def __init__(self, option_strings, dest, **kwargs) -> None:
+    def __init__(self, option_strings: Sequence[str], dest: str, **kwargs: Any) -> None:
         kwargs.setdefault("nargs", 0)
         kwargs.setdefault("help", "show the version and exit")
         super().__init__(option_strings, dest, **kwargs)
 
-    def __call__(self, parser, namespace, values, option_string=None) -> None:
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: str | Sequence[Any] | None, option_string: str | None = None) -> None:
         from . import __version__
         print(f"agent-mcp {__version__}")
         parser.exit()
@@ -973,7 +977,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _configure_logging(args.log_level)
-    return args.func(args)
+    command: Callable[[argparse.Namespace], int] = args.func
+    return command(args)
 
 
 def console_entry() -> None:

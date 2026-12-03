@@ -7,6 +7,8 @@ exercised over an actual transport, not a mock.
 
 from __future__ import annotations
 
+from typing import Any
+from pathlib import Path
 import asyncio
 import sys
 
@@ -75,7 +77,7 @@ for line in sys.stdin:
 """
 
 
-def _cfg(extra: dict | None = None):
+def _cfg(extra: dict[str, Any] | None = None) -> Any:
     data = {
         "server": {"type": "stdio", "command": [sys.executable, "-c", MCP_CHILD]},
         "auth": {"kind": "none"},
@@ -85,7 +87,7 @@ def _cfg(extra: dict | None = None):
     return parse_config(data)
 
 
-def _write_cfg(tmp_path, extra: dict | None = None):
+def _write_cfg(tmp_path: Path, extra: dict[str, Any] | None = None) -> Any:
     import json as _json
 
     data = {
@@ -99,7 +101,7 @@ def _write_cfg(tmp_path, extra: dict | None = None):
     return p
 
 
-async def test_oneshot_list_and_call():
+async def test_oneshot_list_and_call() -> None:
     async with OneShotSession(_cfg()) as sess:
         tools = await sess.list_tools()
         assert {t["name"] for t in tools} == {"greet", "boom", "structured"}
@@ -110,7 +112,7 @@ async def test_oneshot_list_and_call():
         assert not result_is_error(res)
 
 
-async def test_oneshot_error_and_structured():
+async def test_oneshot_error_and_structured() -> None:
     async with OneShotSession(_cfg()) as sess:
         err = await sess.call_tool("boom", {})
         assert result_is_error(err)
@@ -121,7 +123,7 @@ async def test_oneshot_error_and_structured():
         assert result_text(st) == ""
 
 
-async def test_oneshot_tool_filter():
+async def test_oneshot_tool_filter() -> None:
     async with OneShotSession(_cfg({"tools": {"allow": ["greet"]}})) as sess:
         tools = await sess.list_tools()
         assert [t["name"] for t in tools] == ["greet"]
@@ -129,7 +131,7 @@ async def test_oneshot_tool_filter():
             await sess.call_tool("boom", {})
 
 
-async def test_oneshot_call_tool_honors_input_gate():
+async def test_oneshot_call_tool_honors_input_gate() -> None:
     # The `agent-mcp call` one-shot path must not bypass an `input_gate`
     # decorator -- a config-declared write-protection has to hold regardless
     # of which surface (bridge daemon vs one-shot) invokes the tool.
@@ -148,7 +150,7 @@ async def test_oneshot_call_tool_honors_input_gate():
             await sess.call_tool("greet", {"name": "forbidden"})
 
 
-def test_call_verb_success(tmp_path, capsys):
+def test_call_verb_success(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cfg = _write_cfg(tmp_path)
     rc = main(["call", str(cfg), "greet", '{"name": "Cave"}'])
     out = capsys.readouterr().out
@@ -156,14 +158,14 @@ def test_call_verb_success(tmp_path, capsys):
     assert out.strip() == "hello Cave"
 
 
-def test_call_verb_arguments_flag(tmp_path, capsys):
+def test_call_verb_arguments_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cfg = _write_cfg(tmp_path)
     rc = main(["call", str(cfg), "greet", "--arguments", '{"name": "Mantis-Counter"}'])
     assert rc == 0
     assert capsys.readouterr().out.strip() == "hello Mantis-Counter"
 
 
-def test_call_verb_request_file(tmp_path, capsys):
+def test_call_verb_request_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cfg = _write_cfg(tmp_path)
     req = tmp_path / "req.json"
     req.write_text('{"arguments": {"name": "Iris"}}', encoding="utf-8")
@@ -172,7 +174,7 @@ def test_call_verb_request_file(tmp_path, capsys):
     assert capsys.readouterr().out.strip() == "hello Iris"
 
 
-def test_call_verb_tool_error_exit_code(tmp_path, capsys):
+def test_call_verb_tool_error_exit_code(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cfg = _write_cfg(tmp_path)
     rc = main(["call", str(cfg), "boom", "{}"])
     captured = capsys.readouterr()
@@ -180,7 +182,7 @@ def test_call_verb_tool_error_exit_code(tmp_path, capsys):
     assert "kaboom" in captured.err
 
 
-def test_call_verb_structured_output(tmp_path, capsys):
+def test_call_verb_structured_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cfg = _write_cfg(tmp_path)
     rc = main(["call", str(cfg), "structured", "{}"])
     assert rc == 0
@@ -188,7 +190,7 @@ def test_call_verb_structured_output(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("mixed", [False, True])
-async def test_artifact_delivery_real_stdio_and_resident_ipc(tmp_path, capsys, mixed):
+async def test_artifact_delivery_real_stdio_and_resident_ipc(tmp_path: Path, capsys: pytest.CaptureFixture[str], mixed: bool) -> None:
     import json
 
     from agent_mcp.__main__ import _emit_call_output, _run_call
@@ -221,7 +223,7 @@ async def test_artifact_delivery_real_stdio_and_resident_ipc(tmp_path, capsys, m
         await asyncio.wait_for(task, timeout=5)
 
 
-def test_call_verb_requires_bridge_and_tool(tmp_path, capsys):
+def test_call_verb_requires_bridge_and_tool(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     rc = main(["call", "only-one-arg"])
     assert rc == 2
     assert "required" in capsys.readouterr().err
@@ -233,7 +235,7 @@ SILENT_CHILD = "import sys\nfor _ in sys.stdin:\n    pass\n"
 
 
 @pytest.mark.parametrize("startup_delay", [0.0, 1.0])
-async def test_oneshot_times_out_on_silent_upstream(monkeypatch, startup_delay: float):
+async def test_oneshot_times_out_on_silent_upstream(monkeypatch: pytest.MonkeyPatch, startup_delay: float) -> None:
     import pytest
 
     from agent_mcp.client import UpstreamError
@@ -268,7 +270,7 @@ async def test_oneshot_times_out_on_silent_upstream(monkeypatch, startup_delay: 
     assert stages == ["auth", "transport-connect", "handshake"]
 
 
-async def test_oneshot_tears_down_transport_when_init_fails():
+async def test_oneshot_tears_down_transport_when_init_fails() -> None:
     """A handshake failure must still close the transport (no leaked child)."""
     import pytest
 
@@ -283,7 +285,7 @@ async def test_oneshot_tears_down_transport_when_init_fails():
         async def start(self) -> None:
             self.started = True
 
-        async def send(self, msg: dict) -> None:
+        async def send(self, msg: dict[str, Any]) -> None:
             pass  # never replies -> initialize times out
 
         async def end_input(self) -> None:
@@ -305,7 +307,7 @@ async def test_oneshot_tears_down_transport_when_init_fails():
     assert stuck.closed  # __aexit__ is skipped on __aenter__ failure; we clean up anyway
 
 
-async def test_oneshot_bounds_a_transport_start_that_never_returns():
+async def test_oneshot_bounds_a_transport_start_that_never_returns() -> None:
     """Regression test for the downstream tracker.
 
     ``_negotiate`` already bounds each individual JSON-RPC request via
@@ -336,7 +338,7 @@ async def test_oneshot_bounds_a_transport_start_that_never_returns():
             await asyncio.Event().wait()
             self.started = True  # unreachable
 
-        async def send(self, msg: dict) -> None:
+        async def send(self, msg: dict[str, Any]) -> None:
             pass
 
         async def end_input(self) -> None:

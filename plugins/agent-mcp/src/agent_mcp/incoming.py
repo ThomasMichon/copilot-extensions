@@ -7,8 +7,12 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+import socket
 
 from . import sockio
+if TYPE_CHECKING:
+    from .serve import Server
 
 CONTRACT = json.loads(Path(__file__).with_name("incoming-contract.json").read_text(encoding="utf-8"))
 
@@ -21,7 +25,7 @@ class OutcomeUnknown(OSError):
     """Application bytes may have been sent; do not replay through a cold path."""
 
 
-def validate_call_reply(reply):
+def validate_call_reply(reply: object) -> dict[str, Any]:
     if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
         raise OutcomeUnknown("warm call reply is invalid; no cold replay")
     if "shared_execution" in reply:
@@ -43,7 +47,7 @@ def validate_call_reply(reply):
     return reply
 
 
-def require_selected():
+def require_selected() -> tuple[Any, ...] | None:
     if launch_generation() is None:
         return None
     from .cutover import _installed_slot
@@ -54,7 +58,7 @@ def require_selected():
         raise AdmissionRefused("physical generation is not selected; no work accepted") from exc
 
 
-def supports(value):
+def supports(value: object) -> bool:
     return isinstance(value, dict) and value.get("name") == CONTRACT["name"] \
         and type(value.get("minimum")) is int and type(value.get("maximum")) is int \
         and value["minimum"] <= 1 <= value["maximum"]
@@ -66,7 +70,7 @@ class Admission:
     root: str
 
 
-def ping_reply(server) -> dict:
+def ping_reply(server: Server) -> dict[str, Any]:
     from .execution_context import descriptor
 
     return {
@@ -79,7 +83,7 @@ def ping_reply(server) -> dict:
     }
 
 
-def accepts(server, request) -> bool:
+def accepts(server: Server, request: dict[str, Any]) -> bool:
     """Revalidate fresh admission before accepting any application effects."""
     from . import source_serving
 
@@ -108,7 +112,7 @@ def launch_generation() -> str | None:
     return layout[0] if layout is not None else None
 
 
-def _ping(handle) -> dict:
+def _ping(handle: str | Path) -> dict[str, Any]:
     connection, token = sockio._connect(handle)
     try:
         connection.settimeout(2)
@@ -127,7 +131,7 @@ def _ping(handle) -> dict:
         sockio._close(connection)
 
 
-def ensure_current(handle) -> Admission | None:
+def ensure_current(handle: str | Path) -> Admission | None:
     """Never use a stale graph for a fresh call, including after skipped activation."""
     generation = launch_generation()
     if generation is None:
@@ -135,9 +139,11 @@ def ensure_current(handle) -> Admission | None:
     from .cutover import _require_selected, _run_slot_startup
 
     layout = require_selected()
+    if layout is None:
+        raise AdmissionRefused("physical generation changed during admission")
     root = str(layout[2])
 
-    def qualified(reply):
+    def qualified(reply: dict[str, Any]) -> bool:
         return reply.get("version") == generation and reply.get("runtime_root") == root \
             and supports(reply.get("fresh_admission")) \
             and reply.get("ready") is True and not reply.get("draining")
@@ -174,7 +180,7 @@ def ensure_current(handle) -> Admission | None:
     return Admission(generation, root)
 
 
-def attach(handle, bridge):
+def attach(handle: str | Path, bridge: str | Path) -> socket.socket:
     admission = ensure_current(handle)
     if admission is None:
         return sockio.attach(handle, bridge)

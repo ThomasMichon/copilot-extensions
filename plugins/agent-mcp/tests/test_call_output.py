@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+from pathlib import Path
 import asyncio
 import base64
 import io
@@ -13,10 +15,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agent_mcp import __main__ as cli
-from agent_mcp import client, execution_context, incoming, ipc, serve
+from agent_mcp import client, execution_context, incoming, ipc, serve, source_serving
+from agent_mcp.config import AuthSpec, BridgeConfig, ServerSpec
 
 
-def _artifact_result(kind):
+def _artifact_result(kind: str) -> dict[str, Any]:
+    block: dict[str, Any]
     if kind == "link":
         block = {"type": "resource_link", "uri": "https://example.com/archive.zip",
                  "name": "archive.zip", "mimeType": "application/zip", "size": 40_000_000}
@@ -39,8 +43,8 @@ def _artifact_result(kind):
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("is_error", [False, True])
 def test_complete_results_survive_both_cli_paths(
-    kind, mixed, is_error, monkeypatch, tmp_path, capsys,
-):
+    kind: str, mixed: bool, is_error: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     result = _artifact_result(kind)
     result["isError"] = is_error
     if mixed:
@@ -54,7 +58,8 @@ def test_complete_results_survive_both_cli_paths(
     selected = Mock()
     monkeypatch.setattr(incoming, "require_selected", selected)
 
-    rc = asyncio.run(cli._run_call(object(), "download", {}))
+    cfg = BridgeConfig(server=ServerSpec(type="stdio", command=["unused"]), auth=AuthSpec())
+    rc = asyncio.run(cli._run_call(cfg, "download", {}))
     cold = capsys.readouterr()
     selected.assert_called_once_with()
     assert rc == int(is_error)
@@ -67,12 +72,12 @@ def test_complete_results_survive_both_cli_paths(
             assert archive.read("report.txt") == b"synthetic report\n"
 
     # Execute the real resident renderer, then the real CLI's existing IPC consumer.
-    pool = SimpleNamespace(call=AsyncMock(return_value=result))
-    monkeypatch.setattr(serve.source_serving, "installed_generation", lambda version: (None, "test"))
+    pool = Mock(call=AsyncMock(return_value=result))
+    monkeypatch.setattr(source_serving, "installed_generation", lambda version: (None, "test"))
     server = serve.Server(tmp_path / "unused.sock", pool=pool, enable_lease=False)
     monkeypatch.setattr(serve, "request_root", lambda req: tmp_path)
-    cfg = SimpleNamespace(source_path=tmp_path / "bridge.yaml")
-    monkeypatch.setattr(execution_context, "load_config", lambda *a, **kw: cfg)
+    resident_cfg = SimpleNamespace(source_path=tmp_path / "bridge.yaml")
+    monkeypatch.setattr(execution_context, "load_config", lambda *a, **kw: resident_cfg)
     response = asyncio.run(server._dispatch({"op": "call", "bridge": "example", "tool": "download",
                                             "result_format": "mcp-result/v1"}))
     incoming.validate_call_reply(response)
@@ -98,29 +103,30 @@ def test_complete_results_survive_both_cli_paths(
     ({"content": [], "structuredContent": False}, 'false\n'),
     ({"content": []}, ""),
 ])
-def test_legacy_output_unchanged(result, expected, capsys):
+def test_legacy_output_unchanged(result: dict[str, Any], expected: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli._emit_call_output(client.result_output(result), client.result_structured(result),
                                  False, tool="example") == 0
     assert capsys.readouterr() == (expected, "")
 
 
-def test_unknown_non_text_content_is_preserved():
+def test_unknown_non_text_content_is_preserved() -> None:
     result = {"content": [{"type": "future", "data": {"unknown": True}}]}
     assert json.loads(client.result_output(result)) == result
 
 
-def test_cold_selection_refusal_precedes_session(monkeypatch):
+def test_cold_selection_refusal_precedes_session(monkeypatch: pytest.MonkeyPatch) -> None:
     factory = Mock()
     monkeypatch.setattr(client, "OneShotSession", factory)
     monkeypatch.setattr(incoming, "require_selected", Mock(side_effect=incoming.AdmissionRefused("stale")))
     with pytest.raises(incoming.AdmissionRefused, match="stale"):
-        asyncio.run(cli._run_call(object(), "download", {}))
+        cfg = BridgeConfig(server=ServerSpec(type="stdio", command=["unused"]), auth=AuthSpec())
+        asyncio.run(cli._run_call(cfg, "download", {}))
     factory.assert_not_called()
 
 
-def test_resident_authentication_refusal_precedes_pool(tmp_path, monkeypatch):
-    monkeypatch.setattr(serve.source_serving, "installed_generation", lambda version: (None, "test"))
-    pool = SimpleNamespace(call=AsyncMock())
+def test_resident_authentication_refusal_precedes_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source_serving, "installed_generation", lambda version: (None, "test"))
+    pool = Mock(call=AsyncMock())
     server = serve.Server(tmp_path / "unused.sock", pool=pool, enable_lease=False)
     server._token = "synthetic-secret"
     assert asyncio.run(server._dispatch({"op": "call"})) == {"ok": False, "error": "unauthorized"}
@@ -128,7 +134,7 @@ def test_resident_authentication_refusal_precedes_pool(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("escaped", [False, True])
-def test_large_resident_result_uses_artifact_sized_frame(monkeypatch, escaped):
+def test_large_resident_result_uses_artifact_sized_frame(monkeypatch: pytest.MonkeyPatch, escaped: bool) -> None:
     # Above asyncio's default 64 KiB, without logging any encoded artifact bytes.
     result = _artifact_result("text")
     result["content"][0]["resource"]["text"] = "synthetic" * 10_000
@@ -140,7 +146,7 @@ def test_large_resident_result_uses_artifact_sized_frame(monkeypatch, escaped):
                 "structured": client.result_structured(result), "isError": False}
     limits = []
 
-    async def connect(path, *, limit=None):
+    async def connect(path: Any, *, limit: Any=None) -> Any:
         limits.append(limit)
         reader = asyncio.StreamReader(limit=limit)
         frame = (json.dumps(response) + "\n").encode()
@@ -150,7 +156,7 @@ def test_large_resident_result_uses_artifact_sized_frame(monkeypatch, escaped):
         return reader, SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(),
                                       wait_closed=AsyncMock()), None
 
-    async def qualify(reader, writer, token, req):
+    async def qualify(reader: Any, writer: Any, token: Any, req: Any) -> Any:
         return req
 
     monkeypatch.setattr(ipc, "_connect", connect)
@@ -158,18 +164,19 @@ def test_large_resident_result_uses_artifact_sized_frame(monkeypatch, escaped):
     monkeypatch.setattr(incoming, "ensure_current", lambda path: None)
     monkeypatch.setattr(execution_context, "request_fields", lambda *a: {})
     reply = asyncio.run(ipc.request_via_socket("unused", {"op": "call", "bridge": "example"}))
+    assert reply is not None
     assert limits == [256 * 1024 * 1024]
     assert bool(json.loads(reply["content"]) == result)
     assert bool(reply["structured"] == result.get("structuredContent"))
 
 
 @pytest.mark.parametrize("advertised", [None, "future", "mcp-result/v1"])
-def test_call_format_negotiation_precedes_application(monkeypatch, advertised):
+def test_call_format_negotiation_precedes_application(monkeypatch: pytest.MonkeyPatch, advertised: str | None) -> None:
     monkeypatch.setattr(ipc, "supports_context", lambda reply: True)
     monkeypatch.setattr(ipc, "capture_context", lambda bridge: {"synthetic": True})
-    writer = SimpleNamespace(write=Mock(), drain=AsyncMock())
+    writer = Mock(write=Mock(), drain=AsyncMock())
 
-    async def qualify():
+    async def qualify() -> Any:
         reader = asyncio.StreamReader()
         reader.feed_data((json.dumps({"call_result_format": advertised}) + "\n").encode())
         return await ipc._qualified_request(reader, writer, None, {"op": "call"})
