@@ -246,7 +246,7 @@ def _detect_local_machine(
             and (not entry.hostname or entry.hostname.casefold() == observed)
         }
 
-    for spelling in spellings:
+    for index, spelling in enumerate(spellings):
         try:
             machine_config = find_machine_entry(machines, spelling, reject_ambiguous=True)
         except ValueError as exc:
@@ -254,6 +254,9 @@ def _detect_local_machine(
             return None, platform
         if machine_config is None:
             continue
+        declared = machine_config.hostname.casefold()
+        if index and declared and declared not in {hostname.casefold(), spelling.casefold()}:
+            continue  # A fallback label never claims an entry declaring another host.
         if is_local_machine(
             machine_config.key, config_machine="", load_entries=lambda: machines,
             real_hostname=spelling,

@@ -34,6 +34,17 @@ def test_full_fqdn_match_wins_over_its_first_label() -> None:
     assert current.key == "lab-box"
 
 
+@pytest.mark.parametrize(("declared", "expected"), [("remote-host", None), ("box", "box")])
+def test_unscoped_first_label_respects_an_explicit_hostname(
+    declared: str, expected: str | None,
+) -> None:
+    machines = {"box": MachineConfig(key="box", display_name="Box", hostname=declared)}
+    with patch.object(agent_registry, "_detect_platform", return_value="linux"), \
+            patch("socket.gethostname", return_value="box.local"):
+        current, _ = agent_registry._detect_local_machine(machines)
+    assert (current.key if current is not None else None) == expected
+
+
 def test_fqdn_first_label_does_not_match_a_different_host() -> None:
     machines = {"workstation": MachineConfig(
         key="workstation", display_name="Workstation", hostname="workstation",
