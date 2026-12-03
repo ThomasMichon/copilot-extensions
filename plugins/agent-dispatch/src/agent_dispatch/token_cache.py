@@ -18,20 +18,29 @@ on the next use rather than after the TTL.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 DEFAULT_TTL_SECONDS = 300.0
 TTL_ENV = "AGENT_DISPATCH_TOKEN_CACHE_TTL"
 
+
+class _Flight:
+    """One in-progress fetch, shared with the callers that arrive during it."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: str | None = None
+        self.error: BaseException | None = None
+
+
 _clock: Callable[[], float] = time.monotonic
 _lock = threading.Lock()
 _entries: dict[str, tuple[str, float]] = {}
-_fetch_locks: dict[str, threading.Lock] = {}
+_inflight: dict[str, _Flight] = {}
 
 
 def ttl_seconds() -> float:
@@ -46,54 +55,57 @@ def ttl_seconds() -> float:
     return ttl if math.isfinite(ttl) else DEFAULT_TTL_SECONDS
 
 
-def _cached(command: str) -> str | None:
-    with _lock:
-        entry = _entries.get(command)
-        if entry is None:
-            return None
-        if _clock() >= entry[1]:
-            del _entries[command]
-            return None
-        return entry[0]
-
-
 def cached_fetch(command: str, fetch: Callable[[], str | None]) -> str | None:
     """Return the cached value for ``command``, else run ``fetch`` once.
 
-    Concurrent callers for the same command share one in-flight fetch. Only a
-    non-empty result is cached; ``None`` is returned uncached.
+    Callers that arrive while a fetch for the same command is in flight share
+    its outcome -- including a failure -- instead of queueing their own
+    attempts. Only a non-empty result is cached; a failure is shared with
+    those waiters but not retained, so the next independent call retries.
     """
     ttl = ttl_seconds()
     if ttl <= 0:
         return fetch()
-    value = _cached(command)
-    if value is not None:
-        return value
     with _lock:
-        fetch_lock = _fetch_locks.setdefault(command, threading.Lock())
-    with fetch_lock:
-        value = _cached(command)
-        if value is not None:
-            return value
-        value = fetch()
-        if value:
-            with _lock:
-                _entries[command] = (value, _clock() + ttl)
-        return value
+        entry = _entries.get(command)
+        if entry is not None:
+            if _clock() < entry[1]:
+                return entry[0]
+            del _entries[command]
+        flight = _inflight.get(command)
+        leader = flight is None
+        if flight is None:
+            flight = _inflight[command] = _Flight()
+    if not leader:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.value
+    try:
+        flight.value = fetch()
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with _lock:
+            if flight.value:
+                _entries[command] = (flight.value, _clock() + ttl)
+            del _inflight[command]
+        flight.done.set()
+    return flight.value
 
 
-def forget_presented(*carriers: bytes) -> None:
-    """Evict every cached value that appears in any of ``carriers``.
+def forget_presented(values: Iterable[str]) -> None:
+    """Evict every cached entry whose value equals one of ``values``.
 
-    Called with a rejected request's header values and body, so only the
-    credentials that request actually presented are re-fetched.
+    Called with the complete credential values a rejected request presented,
+    so only those are re-fetched; a value that merely contains or prefixes
+    another cached credential never evicts it.
     """
+    presented = set(values)
     with _lock:
-        if not _entries:
-            return
         for command, (value, _expires) in list(_entries.items()):
-            needles = {value.encode(), json.dumps(value)[1:-1].encode()}
-            if any(needle in carrier for carrier in carriers for needle in needles):
+            if value in presented:
                 del _entries[command]
 
 

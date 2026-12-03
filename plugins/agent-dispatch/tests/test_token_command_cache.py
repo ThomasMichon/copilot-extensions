@@ -35,9 +35,17 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
 @pytest.fixture
 def runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Count fetch subprocesses; each run prints ``<command>-<n>``."""
+    # Direct values take precedence over their commands; keep ambient ones out.
+    for var in (
+        "AGENT_DISPATCH_CONTROL_TOKEN",
+        "AGENT_DISPATCH_SHARED_TOKEN",
+        "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
+        "AGENT_DISPATCH_PRODUCER_CAPABILITY",
+    ):
+        monkeypatch.delenv(var, raising=False)
     calls: list[str] = []
 
-    def fake_run(argv, **_kwargs):
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(argv[0])
         stdout = "" if argv[0] == "fail" else f"{argv[0]}-{len(calls)}\n"
         return subprocess.CompletedProcess(argv, 0 if stdout else 1, stdout, "")
@@ -74,10 +82,10 @@ def test_commands_are_cached_independently(clock: _Clock, runs: list[str]) -> No
     assert runs == ["a", "b"]
 
 
-def test_forget_presented_evicts_only_the_carried_value(clock: _Clock, runs: list[str]) -> None:
+def test_forget_presented_evicts_only_exact_values(clock: _Clock, runs: list[str]) -> None:
     config.run_token_command("a")
     config.run_token_command("b")
-    token_cache.forget_presented(b"Bearer a-1")
+    token_cache.forget_presented(["a-1", "b-2-admin", "b-"])
     assert config.run_token_command("a") == "a-3"
     assert config.run_token_command("b") == "b-2"
     assert runs == ["a", "b", "a"]
@@ -129,6 +137,53 @@ def test_concurrent_first_use_runs_the_command_once(clock: _Clock) -> None:
     assert len(calls) == 1
 
 
+def test_concurrent_callers_share_one_failed_fetch(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock,
+) -> None:
+    joined = threading.Semaphore(0)
+
+    class _Done(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            joined.release()
+            return super().wait(timeout)
+
+    class _Flight(token_cache._Flight):
+        def __init__(self) -> None:
+            super().__init__()
+            self.done = _Done()
+
+    monkeypatch.setattr(token_cache, "_Flight", _Flight)
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def fetch() -> str | None:
+        calls.append(1)
+        started.set()
+        release.wait(5)
+        return None
+
+    results: list[str | None] = []
+    leader = threading.Thread(target=lambda: results.append(token_cache.cached_fetch("cmd", fetch)))
+    leader.start()
+    assert started.wait(5)
+    waiters = [
+        threading.Thread(target=lambda: results.append(token_cache.cached_fetch("cmd", fetch)))
+        for _ in range(3)
+    ]
+    for thread in waiters:
+        thread.start()
+    for _ in waiters:
+        assert joined.acquire(timeout=5)
+    release.set()
+    for thread in [leader, *waiters]:
+        thread.join(5)
+    assert results == [None] * 4
+    assert len(calls) == 1
+    assert token_cache.cached_fetch("cmd", fetch) is None
+    assert len(calls) == 2
+
+
 def _client(status: int, *, token: str | None = None) -> DispatchClient:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status, json={"detail": "rejected"} if status >= 400 else {"ok": True})
@@ -151,16 +206,31 @@ def test_rejected_bearer_is_refetched_next_use(
     assert runs == ["shared", "control", "shared"]
 
 
+@pytest.mark.parametrize("ensure_ascii", [True, False])
 def test_rejected_body_capability_is_refetched_next_use(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, runs: list[str], ensure_ascii: bool,
+) -> None:
+    # Non-ASCII and quoted, so the JSON body escapes it either way.
+    monkeypatch.setenv("AGENT_DISPATCH_PRODUCER_CAPABILITY_COMMAND", 'cap\u00e9\\"x')
+    capability = config.producer_capability()
+    assert capability == 'cap\u00e9"x-1'
+    body = json.dumps({"producer_capability": capability}, ensure_ascii=ensure_ascii)
+    with _client(403) as client:
+        response = client._http.post("/tasks", content=body.encode())
+    assert response.status_code == 403
+    assert config.producer_capability() == 'cap\u00e9"x-2'
+
+
+def test_rejected_bearer_spares_a_cached_prefix(
     monkeypatch: pytest.MonkeyPatch, clock: _Clock, runs: list[str],
 ) -> None:
-    # Quoted so the value needs JSON escaping in the request body.
-    monkeypatch.setenv("AGENT_DISPATCH_PRODUCER_CAPABILITY_COMMAND", r'cap\"x')
-    capability = config.producer_capability()
-    with _client(403) as client:
-        response = client._http.post("/tasks", content=json.dumps({"producer_capability": capability}))
-    assert response.status_code == 403
-    assert config.producer_capability() == 'cap"x-2'
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_TOKEN_COMMAND", "shared")
+    cached = config.shared_token()
+    assert cached == "shared-1"
+    with _client(401, token=cached + "-admin") as client, pytest.raises(DispatchError):
+        client.health()
+    assert config.shared_token() == cached
+    assert runs == ["shared"]
 
 
 def test_accepted_request_keeps_the_cache(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -24,7 +26,9 @@ import agent_dispatch.single_instance  # noqa: F401
 
 
 @pytest.fixture
-def isolated_service_environment(monkeypatch):
+def isolated_service_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
     original = os.environ
     before = dict(original)
     monkeypatch.setattr(os, "environ", before.copy())
@@ -33,7 +37,7 @@ def isolated_service_environment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_discovery(monkeypatch, tmp_path):
+def _isolate_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Isolate endpoint discovery from ambient machine state, suite-wide.
 
     Without this, any test that resolves the local endpoint (``client_url`` /
@@ -91,7 +95,7 @@ def _isolate_discovery(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _clear_token_cache():
+def _clear_token_cache() -> Iterator[None]:
     """Token-command results are cached per process; never share across tests."""
     from agent_dispatch import token_cache
 
