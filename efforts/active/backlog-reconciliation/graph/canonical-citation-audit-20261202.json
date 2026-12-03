@@ -246,13 +246,53 @@
     "new_original_or_comment_body_admission": false,
     "new_final_metadata_units": 0
   },
+  "later_known_arrivals_observation": {
+    "observed_at": "2026-12-02T17:31:28.647586-08:00",
+    "previous_whole_open": 598,
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [6, 6],
+    "complete_equal_roster_members": 15,
+    "whole_open": 600,
+    "original_cohort_open": 278,
+    "inflow_open": 322,
+    "unresolved_cohort_ids": [],
+    "arrivals": [15291, 15292],
+    "departures": [],
+    "current_member_creators": 508,
+    "other_creators": 92,
+    "arrival_dispositions": [
+      {
+        "issue": 15291,
+        "state": "OPEN",
+        "assessment": "Useful unfinished Bridge CodeSpace launch-argument/environment request; existing unchanged qualified original reused, original author's active implementation claim preserved."
+      },
+      {
+        "issue": 15292,
+        "state": "OPEN",
+        "assessment": "Already-filed required-workflow policy report; current metadata only, existing report-and-route authority already fulfilled, no duplicate report or repair."
+      }
+    ],
+    "issue_effects": 0,
+    "new_final_metadata_units": 0,
+    "not_blanket_source_or_text_admission": true
+  },
+  "finite_local_commit_reference_scan": {
+    "source_revision": "d3f32beb81c2fbe9fe0adb119322b3ec25d14786",
+    "path_scope": "efforts/active/backlog-reconciliation",
+    "since": "2026-10-21",
+    "commits_examined": 724,
+    "explicit_closing_keyword_issue_references": 0,
+    "not_all_commit_references_or_remote_history": true,
+    "not_universal_unmarked_closure_completeness": true,
+    "issue_effects": 0
+  },
   "completion": {
     "effort_done": false,
     "remaining_plan_gates": 5,
     "remaining_global_validation_gates": 10,
     "new_whole_open_census_for_later_audit": false,
     "new_whole_open_census_after_verified_correction": true,
-    "latest_retained_whole_open_count": 598,
-    "latest_retained_observation": "2026-12-02T15:06:12.980574-08:00"
+    "latest_retained_whole_open_count": 600,
+    "latest_retained_observation": "2026-12-02T17:31:28.647586-08:00"
   }
 }

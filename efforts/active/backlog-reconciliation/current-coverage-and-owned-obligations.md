@@ -26,6 +26,17 @@ sources and containing copies. The older fifty-six marker-index gaps and the
 separately reported publication-policy blocker remain; this is neither a fresh
 whole-open census nor universal unmarked-closure proof.
 
+A later complete paired **17:31:28 America/Los_Angeles** observation is
+**600 OPEN: 278 original and 322 inflow**. Only #15291 and #15292 arrived
+since the 598 frame; no issue departed. Complete current actor/edit/comment
+and roster metadata qualifies both. #15291's unchanged qualified original
+describes useful unfinished Bridge CodeSpace launch-argument/environment work
+with an active original-author implementation claim. #15292 remains the
+already-filed publication-policy report, observed here through metadata only.
+Both remain OPEN, without a new comment, closure, final unit, takeover or
+policy repair. The exact frame above retains this additive observation
+separately from the historical correction and completed citation audit.
+
 The [two-arrival source correspondence and later assessment](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
 retain #15261's last-qualified startup-policy contract and #15268's actual source
 correspondence. One permitted final metadata unit was spent without an issue
