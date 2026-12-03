@@ -23,7 +23,7 @@ checkout snapshots are reused while file-only stamps are unchanged:
 Tiers follow demand: a live or unobservable session, an attached multiplexer
 client or recent activity is ``HOT`` (60-second dirty backstop, no upstream
 grace); idle records cool to ``WARM`` and ``DORMANT``. Point-refreshed
-records bypass reuse and replace their entries, and anything this reader
+records bypass reuse and discard their entries before recomputing, and anything this reader
 cannot model (detached or ambiguous names, reftable, replace refs, grafts,
 inherited repository selectors) is simply not memoized. Neither is an answer
 the classification memo refuses: a failed probe or a patch-ID-only
@@ -232,6 +232,7 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
             )
             if isinstance(hit, WorktreeStateInfo):
                 return dataclasses.replace(hit)
+        _discard(memo_key)
         before = _classify_stamp(path, active, upstream)
         with _refs.reuse_verdict() as verdict:
             info = compute()
@@ -269,6 +270,7 @@ def snapshot(path: str, worktree_id: str, compute: Callable[[str], dict[str, str
             raise ValueError(*hit.args)
         if isinstance(hit, dict):
             return dict(hit)
+    _discard(memo_key)
     before = _snapshot_stamp(checkout)
     try:
         result = compute(path)
@@ -327,6 +329,12 @@ def _store(memo_key: tuple[Any, ...], stamp: _Stamp, value: Any) -> None:
         _entries.move_to_end(memo_key)
         while len(_entries) > MAX_ENTRIES:
             _entries.popitem(last=False)
+
+
+def _discard(memo_key: tuple[Any, ...]) -> None:
+    """Forget ``memo_key`` before recomputing, so only a new answer can replace it."""
+    with _lock:
+        _entries.pop(memo_key, None)
 
 
 def _drop(memo_key: tuple[Any, ...], entry: _Entry) -> None:

@@ -376,6 +376,48 @@ def test_fetch_and_point_refresh_bypass_reuse(
 
 @pytest.mark.portfolio_tier("T1")
 @pytest.mark.effect("filesystem")
+def test_failed_point_refresh_leaves_no_stale_classification(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+) -> None:
+    _common, _git_dir, worktree = layout
+    assert _classify(worktree, tier=memo.DORMANT).state is WorktreeState.WIP
+    fake.failing.add("status")
+    _classify(worktree, tier=memo.DORMANT, fresh=(_ID,))
+    fake.failing.clear()
+    # The next sweep observes Git instead of restoring the pre-refresh answer.
+    assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_failed_point_refresh_leaves_no_stale_snapshot(
+    layout: tuple[Path, Path, Path], clock: _Clock,
+) -> None:
+    _common, _git_dir, worktree = layout
+    computed: list[str] = []
+
+    def observe(path: str) -> dict[str, str]:
+        computed.append(path)
+        return {"head": _TIP}
+
+    def failing(path: str) -> dict[str, str]:
+        computed.append(path)
+        raise go.GitError(["git", "status"], 128, "transient")
+
+    def snap(compute: typing.Callable[[str], dict[str, str]], fresh: tuple[str, ...] = ()) -> object:
+        with memo.display_scope({_ID: memo.DORMANT}, fresh=fresh):
+            try:
+                return memo.snapshot(str(worktree), _ID, compute)
+            except go.GitError as error:
+                return type(error)
+
+    assert snap(observe) == {"head": _TIP} and len(computed) == 1
+    assert snap(failing, fresh=(_ID,)) is go.GitError and len(computed) == 2
+    assert snap(observe) == {"head": _TIP} and len(computed) == 3
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
 def test_snapshot_reuse_is_bounded_and_skips_transient_failures(
     layout: tuple[Path, Path, Path], clock: _Clock,
 ) -> None:
