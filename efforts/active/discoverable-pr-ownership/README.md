@@ -102,30 +102,30 @@ ownership remain binding.
 - [x] Include registered source-only repositories in selected local reads
   without adopting them, enabling agents or probing additional venues.
   Report skipped, unavailable and unreadable stores separately.
-- [ ] Derive PR identity from its provider authority, repository and number;
+- [x] Derive PR identity from its provider authority, repository and number;
   retain source candidates, direct/transitive claims and their holder/path
   independently. Preserve multiple sources and ambiguous relationships.
-- [ ] Resolve the source's recorded controller chain and current bound
+- [x] Resolve the source's recorded controller chain and current bound
   session through existing owners. Label origin-only, current, stale,
   unavailable and ambiguous evidence; do not infer liveness from a stored ID.
-- [ ] Reuse the same selected snapshot and existing optional remote transport
+- [x] Reuse the same selected snapshot and existing optional remote transport
   for supported cross-cell observations. No request per historical PR,
   hidden first-use provisioning or new shared service.
 
 ### Phase 3 - Ordinary navigation and guidance
 
-- [ ] Expose the ownership summary from ordinary PR/worktree status or detail
+- [x] Expose the ownership summary from ordinary PR/worktree status or detail
   entry points, with a direct route to the existing full read-only report.
   Keep a cheap cached view distinct from an explicitly refreshed observation.
-- [ ] Show every open PR associated with a selected worktree, including more
+- [x] Show every open PR associated with a selected worktree, including more
   than one PR, without silently replacing the set with its latest PR.
-- [ ] Update owning CLI/claims guidance and document additive fields or
+- [x] Update owning CLI/claims guidance and document additive fields or
   capability changes. Preserve existing syntax and independently deployed
   callers; do not migrate consumers onto an undeclared new contract.
 
 ### Phase 4 - Validate and deliver
 
-- [ ] Run focused tests, source lint, install-contract and documentation
+- [x] Run focused tests, source lint, install-contract and documentation
   checks; add the required changefile for each changed plugin.
 - [ ] Drive implementation review and required CI through provider-confirmed
   merge; reconcile the source worktree and its own obligations.
@@ -140,17 +140,17 @@ ownership remain binding.
 - [x] A registered source-only repository contributes its source worktrees
   without a projects-registry entry, adoption write or agent launch; a
   duplicate registration is not double counted.
-- [ ] Same-looking PR numbers or branches on different provider authorities
+- [x] Same-looking PR numbers or branches on different provider authorities
   and repositories cannot cross-match. Missing/legacy attribution remains
   explicit; failed provider reads never prove no PRs or no owner.
-- [ ] Direct and transitive paths retain actual holder/project/depth and
+- [x] Direct and transitive paths retain actual holder/project/depth and
   origin/controller distinctions. Cycles, missing parents, ambiguous
   controllers and stale session records do not become live-owner proof.
-- [ ] Both directions agree for one worktree with two open PRs; closed or
+- [x] Both directions agree for one worktree with two open PRs; closed or
   merged tracked entries remain distinguishable from the open provider set.
-- [ ] Partial/truncated/unavailable observations expose their coverage and a
+- [x] Partial/truncated/unavailable observations expose their coverage and a
   supported full read; excluded cells receive no probe.
-- [ ] Ordinary status uses the shared snapshot economically, without a
+- [x] Ordinary status uses the shared snapshot economically, without a
   provider request per stale candidate, an unconditional fleet scan or a
   mandatory optional service.
 - [ ] Existing consumers accept the additive contract; focused tests and
@@ -166,6 +166,26 @@ Accepted through [#15360](https://github.com/ThomasMichon/copilot-extensions/pul
 Implementation retains the read-only slice and all existing effect boundaries.
 
 ## Journal
+
+- [2026-12-03 - Ordinary navigation implemented](journal/2026/12.03%20ordinary-navigation.md)
+
+### 2026-12-03 - Controller snapshot merged; ordinary navigation next
+
+The controller-evidence slice merged through
+[#15369](https://github.com/ThomasMichon/copilot-extensions/pull/15369)
+as `4556b1da1125d7382e024a5c344db66cbc1bd542`. Copilot approved the corrected
+head with all three findings resolved and no open issues. Required checks
+passed after refreshing an approval-status evaluation that preceded the
+review. Managed completion verified the merge without bypassing the review
+gate; source reconciliation and terminal claim settlement completed.
+
+The selected-observation phase is complete. The next slice adds economical
+recorded ownership and the complete recorded open-PR set to tracked
+`pr-status`, plus controller presentation in the existing human sweep.
+It reuses the named-record resolver and snapshot lineage rather than
+scanning every worktree from a status command. Session-only references outside
+the selected records remain unavailable. Release inclusion, packaged execution
+and the full effort's acceptance remain open.
 
 ### 2026-12-03 - Snapshot-constrained controller evidence implemented
 

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -37,8 +38,8 @@ def _config() -> cfg.Config:
     )
 
 
-def _args(*, no_live: bool) -> SimpleNamespace:
-    return SimpleNamespace(
+def _args(*, no_live: bool) -> argparse.Namespace:
+    return argparse.Namespace(
         config=None,
         worktree_id="wt",
         all=False,
@@ -49,7 +50,9 @@ def _args(*, no_live: bool) -> SimpleNamespace:
     )
 
 
-def _patch_status_shell(monkeypatch, config, captured):
+def _patch_status_shell(
+    monkeypatch: pytest.MonkeyPatch, config: cfg.Config, captured: dict[str, Any],
+) -> None:
     monkeypatch.setattr(cfg, "load_config", lambda path=None: config)
     monkeypatch.setattr(cfg, "tracking_dir", lambda: Path("/tracking"))
     monkeypatch.setattr(
@@ -60,17 +63,20 @@ def _patch_status_shell(monkeypatch, config, captured):
     monkeypatch.setattr(
         tracking,
         "load_record",
-        lambda path: SimpleNamespace(
-            active_pr=lambda: SimpleNamespace(repo="o/r"),
-            repo="o/r",
+        lambda path: tracking.WorktreeRecord(
+            worktree_id="wt", repo="repo", machine="host", platform="linux",
+            branch="worktree/wt", worktree_path="/worktrees/wt",
+            started_at="", last_resumed_at="", resume_count=0,
+            title=None, status="active", completed_at=None,
+            prs=[tracking.PRRecord(repo="o/r", state="open", number=1)],
         ),
     )
 
 
-def test_pr_status_reports_effective_actor_profile(monkeypatch):
+def test_pr_status_reports_effective_actor_profile(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config()
-    captured = {}
-    status_args = {}
+    captured: dict[str, Any] = {}
+    status_args: dict[str, Any] = {}
     _patch_status_shell(monkeypatch, config, captured)
     monkeypatch.setattr(providers, "get_provider", lambda name: object())
     monkeypatch.setattr(
@@ -84,7 +90,7 @@ def test_pr_status_reports_effective_actor_profile(monkeypatch):
         lambda *args, **kwargs: "maintain",
     )
 
-    def fake_status(worktree_id, **kwargs):
+    def fake_status(worktree_id: str, **kwargs: Any) -> dict[str, Any]:
         status_args.update(kwargs)
         return {"worktree_id": worktree_id, "has_pr": False, "pr_count": 0}
 
@@ -100,9 +106,9 @@ def test_pr_status_reports_effective_actor_profile(monkeypatch):
     assert status_args["prcfg"].merge_actor == "submitter-direct"
 
 
-def test_pr_status_no_live_stays_configured_and_offline(monkeypatch):
+def test_pr_status_no_live_stays_configured_and_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _config()
-    captured = {}
+    captured: dict[str, Any] = {}
     _patch_status_shell(monkeypatch, config, captured)
     monkeypatch.setattr(
         providers,
@@ -140,9 +146,11 @@ def test_pr_status_no_live_stays_configured_and_offline(monkeypatch):
         ("COMMENTED", "commented"),
     ],
 )
-def test_status_reminder_preserves_observed_review_state(monkeypatch, verdict, expected):
+def test_status_reminder_preserves_observed_review_state(
+    monkeypatch: pytest.MonkeyPatch, verdict: str, expected: str,
+) -> None:
     config = _config()
-    captured = {}
+    captured: dict[str, Any] = {}
     _patch_status_shell(monkeypatch, config, captured)
     monkeypatch.setattr(
         pr_ops, "pr_status", lambda *args, **kwargs: {
