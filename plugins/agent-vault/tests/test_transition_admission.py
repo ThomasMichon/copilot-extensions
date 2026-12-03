@@ -1,4 +1,4 @@
-"""Original exit, writer exclusion and sanitized native refusal diagnostics."""
+"""Writer exclusion independent of predecessor cleanup and diagnostics."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from agent_vault.service_connections import VaultConnections
 
 @pytest.mark.parametrize("original_exited", [False, True])
 @pytest.mark.parametrize("writer_busy", [False, True])
-def test_writer_admission_uses_original_exit_not_cleanup(
+def test_writer_admission_uses_exclusive_lease_not_predecessor_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original_exited: bool,
     writer_busy: bool,
 ) -> None:
@@ -45,9 +45,43 @@ def test_writer_admission_uses_original_exit_not_cleanup(
         incumbent.writer.acquire()
     try:
         asyncio.run(incoming.tick())
-        assert incoming.has_writer is (original_exited and not writer_busy)
+        assert incoming.has_writer is (not writer_busy)
         assert original.custody is custody
         assert asyncio.run(incoming._recover_predecessors()) is False
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+        if writer_busy:
+            incumbent.writer.release()
+
+
+@pytest.mark.parametrize("writer_busy", [False, True])
+def test_unowned_discovery_pid_does_not_veto_writer_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer_busy: bool,
+) -> None:
+    monkeypatch.setattr(service, "run_dir", lambda: tmp_path / "run")
+    monkeypatch.setattr(generation, "home_dir", lambda: tmp_path)
+    monkeypatch.setattr(generation, "pid_alive", lambda _: True)
+    incoming = generation.ServiceGeneration(
+        cast(service.VaultService, SimpleNamespace()),
+        cast(VaultConnections, SimpleNamespace()), [], [],
+    )
+    incoming.previous = cast(generation.Endpoint, SimpleNamespace(pid=os.getpid()))
+    incoming.legacy_predecessor = True
+    incoming.predecessor_retirement = "refused-owner"
+    incumbent = generation.ServiceGeneration(
+        cast(service.VaultService, SimpleNamespace()),
+        cast(VaultConnections, SimpleNamespace()), [], [],
+    )
+    if writer_busy:
+        incumbent.writer.acquire()
+    try:
+        assert incoming._take_writer() is (not writer_busy)
+        if writer_busy:
+            assert not incoming.has_writer
+            incumbent.writer.release()
+            writer_busy = False
+            assert incoming._take_writer()
     finally:
         if incoming.has_writer:
             incoming.writer.release()

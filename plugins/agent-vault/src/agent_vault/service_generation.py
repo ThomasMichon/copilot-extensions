@@ -192,18 +192,10 @@ class ServiceGeneration:
     def _take_writer(self) -> bool:
         if self.has_writer:
             return True
-        waiting_for_exit = (
-            self.legacy_predecessor and self.previous and pid_alive(self.previous.pid)
-            and not (self.receiver and self.receiver.writer_released())
-            and not (self.predecessor and self.predecessor.exited())
-        )
         try:
             self.writer.acquire()
         except AlreadyRunningError as error:
             self.writer_candidate_pid = error.holder_pid
-            return False
-        if waiting_for_exit:
-            self.writer.release()
             return False
         self.has_writer = True
         return True
@@ -443,7 +435,7 @@ class ServiceGeneration:
         )
 
     async def tick(self) -> None:
-        recovery_settled = await self._recover_predecessors(for_admission=True)
+        recovery_settled = await self._recover_predecessors()
         if self.retiring is not None:
             await self._retire()
             return
@@ -463,7 +455,7 @@ class ServiceGeneration:
             else:
                 self.superseded = 0
             return
-        if not recovery_settled or not selected() or endpoint is None:
+        if not selected() or endpoint is None:
             return
         previous_exited = self.predecessor_retirement in {"exited", "cold-retired"}
         if self.previous and not previous_exited:
@@ -473,7 +465,7 @@ class ServiceGeneration:
             )
             if previous_exited:
                 self.predecessor_retirement = "exited"
-        if self.predecessor_retirement == "grace":
+        if recovery_settled and self.predecessor_retirement == "grace":
             if previous_exited:
                 self.predecessor_retirement = "exited"
             elif time.monotonic() >= self.predecessor_deadline:
@@ -483,7 +475,10 @@ class ServiceGeneration:
                 previous_exited = bool(
                     self.predecessor and self.predecessor.exited()
                 )
-        if self.writer_predecessor_retirement == "grace" and self.writer_predecessor is not None:
+        if (
+            recovery_settled and self.writer_predecessor_retirement == "grace"
+            and self.writer_predecessor is not None
+        ):
             if self.writer_predecessor.exited():
                 self.writer_predecessor_retirement = "exited"
             elif time.monotonic() >= self.predecessor_deadline:
@@ -510,17 +505,16 @@ class ServiceGeneration:
         if not self.aliases_after_exit:
             self.aliases_after_exit = await self._legacy_aliases()
 
-    async def _recover_predecessors(self, *, for_admission: bool = False) -> bool:
+    async def _recover_predecessors(self) -> bool:
         settled = True
         for target, status in (
             (self.predecessor, "predecessor_retirement"),
             (self.writer_predecessor, "writer_predecessor_retirement"),
         ):
             if target is not None and getattr(target, "custody", None) is not None:
-                exited = getattr(target, "exited", None)
                 if await settle_owned(asyncio.to_thread(target.recover)):
                     setattr(self, status, "refused-native-retirement")
-                elif not for_admission or not (callable(exited) and exited()):
+                else:
                     settled = False
         return settled
 
