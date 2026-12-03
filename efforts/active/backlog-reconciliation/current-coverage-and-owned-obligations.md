@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [proven automation citation audit](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
+and [exact producer/assessment frame](graph/bare-automation-audit-20261202.json)
+assess all 63 report originals and 115 comments after actual publisher
+correspondence for 65 records across 61 distinct reporting steps. Fifty
+historical tracking explanations retain 43 TTY and seven publisher technical
+cases OPEN; thirteen source-owner outcomes are not new fulfillment credit.
+Current #13660's tracking retirement has its explicit accepted successor
+in OPEN #12078, not lost verifier acceptance. The cumulative bare route is
+226 whole originals/364 comments with 41 earlier-date identities still
+metadata-only. No further correction, tracker/credit/final-unit effect,
+protected-source or resource change follows; all primary gates remain open.
+
 The [remaining human-completion audit](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
 and [exact per-case frame](graph/bare-human-completed-audit-20261202.json)
 assess all 141 further human originals and all 206 comments: five supported
@@ -15,7 +27,7 @@ Twelve zero-comment records have actual public source-PR explanations, not
 an automatic need for more issue commentary. All 226 cited PRs are actually
 merged; that metadata does not repeat their tests or native/installed effects.
 The cumulative bare route now has 163 whole originals/249 comments assessed;
-104 earlier-date/automation records remain metadata-only. The same three
+At that checkpoint, 104 earlier-date/automation records remained metadata-only. The same three
 corrections and earlier seven proposals remain unapplied. No issue, credit,
 final-check unit, primary gate, protected source or resource custody changed.
 

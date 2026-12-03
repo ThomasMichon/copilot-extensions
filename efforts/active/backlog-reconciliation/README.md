@@ -6079,12 +6079,22 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [proven automation citation audit](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
+  assesses all 63 report originals and 115 comments after actual publisher
+  qualification for 65 records across 61 distinct reporting steps. Fifty
+  historical tracking explanations preserve OPEN technical cases and thirteen
+  owner/source outcomes add no new fulfillment credit. The cumulative bare
+  route is 226 whole originals/364 comments, leaving 41 earlier-date metadata
+  identities. #13660's actual later receiving in OPEN #12078 preserves the
+  verifier case and human keep-open condition. No new correction, issue,
+  credit, final-check unit, execution or custody change is claimed; current
+  publication, source/copy/resource and parent gates remain.
   The [remaining human citation audit](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
   assesses all 141 further whole originals and 206 comments: five supported
   historical campaign explanations and 136 attributed source-owner contexts,
   not new campaign fulfillment. Actual source-PR explanations account for
   twelve zero-comment records without adding issue commentary. The cumulative
-  bare route is 163 whole originals/249 comments, with 104 metadata-only
+  bare route at that checkpoint was 163 whole originals/249 comments, with 104 metadata-only
   earlier-date/automation leads. All 226 cited PRs are merged, not newly
   executed or deployed. No further correction, issue effect, credit change,
   final-check unit, source/copy/resource release or primary gate resolution

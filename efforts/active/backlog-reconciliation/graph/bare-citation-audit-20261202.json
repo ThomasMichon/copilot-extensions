@@ -108,16 +108,8 @@
       5637, 5731, 6320, 6419, 6512, 6610, 6780, 6824, 6848, 7094
     ],
     "on_or_after_date_human_completed": [],
-    "on_or_after_date_automation": [
-      8390, 8411, 8500, 9346, 10830, 10842, 10895, 11160, 11832,
-      12849, 12850, 12851, 12854, 12858, 12863, 12865, 12867, 12868,
-      12871, 12874, 12876, 12877, 12885, 13005, 13010, 13021, 13030,
-      13034, 13037, 13052, 13079, 13080, 13088, 13098, 13108, 13112,
-      13124, 13129, 13130, 13131, 13141, 13167, 13180, 13229, 13604,
-      13693, 13713, 13714, 13744, 13776, 13782, 13837, 13890, 13898,
-      13926, 13938, 13967, 14024, 14075, 14077, 14115, 14133, 14142
-    ],
-    "total_not_whole_original_assessed_here": 104,
+    "on_or_after_date_automation": [],
+    "total_not_whole_original_assessed_here": 41,
     "not_automatic_campaign_attribution_or_source_admission": true,
     "not_universal_unmarked_or_old_marker_completion": true
   },
@@ -130,6 +122,18 @@
     "new_corrections": [],
     "new_issue_effects": 0,
     "not_automatic_campaign_attribution": true
+  },
+  "later_automation_assessment": {
+    "frame": "bare-automation-audit-20261202.json",
+    "whole_originals_actually_read": 63,
+    "complete_comments_actually_read": 115,
+    "records_with_actual_publisher_match": 65,
+    "distinct_successful_reporting_steps": 61,
+    "supported_historical_not_planned_explanations": 50,
+    "owner_source_contexts_without_new_fulfillment_credit": 13,
+    "new_corrections": [],
+    "new_issue_effects": 0,
+    "not_universal_campaign_coverage": true
   },
   "effects": {
     "issue_comments": 0,
