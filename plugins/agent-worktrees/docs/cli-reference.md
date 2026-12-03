@@ -2811,12 +2811,15 @@ attached/detached, changes pushed, worktree finalized/reaped, and
 `~/.agent-worktrees/logs/activity.jsonl`. Unlike the per-PID launcher
 setup logs under `$TMPDIR/worktree-setup-logs` (capped at the 10 newest
 and wiped on reboot), this log persists across reboots and keeps a
-rolling 7-day window, so session-lifecycle anomalies can be reconstructed
-after the fact. Every event carries the worktree id and, where known, the
-session id. Long-lived readers such as the resident status monitor never keep
-a large log decoded in memory: a log over 8 MiB is streamed for exact-match
-filters, retaining only a cursor and the matching records, and the monitor's
-health response reports its own `memory.rss_bytes` / `memory.peak_rss_bytes`.
+rolling 7-day window (1 day for high-volume `boot_trace` launch timing), so
+session-lifecycle anomalies can be reconstructed after the fact. Every event
+carries the worktree id and, where known, the session id. Long-lived readers
+such as the resident status monitor never keep a large log decoded in memory:
+a log over 8 MiB is streamed for exact-match filters, retaining only a cursor
+and the matching records, and the monitor's health response reports its own
+`memory.rss_bytes` / `memory.peak_rss_bytes`. A combined worktree/launch and
+lifecycle-event filter reuses that event's incremental cursor, so per-worktree
+sweeps never rescan the whole log for each worktree.
 
 ```bash
 agent-worktrees activity                       # full retained log (table)

@@ -349,6 +349,53 @@ def test_prune_drops_old_lines(patch_install_dir: Path):
     assert remaining[0]["worktree_id"] == "new"
 
 
+def test_prune_applies_shorter_boot_trace_retention(patch_install_dir: Path):
+    log = activity.log_path()
+    log.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    two_days = (now - timedelta(days=2)).isoformat()
+    fresh = now.isoformat()
+    log.write_text(
+        f'{{"ts": "{two_days}", "event": "boot_trace", "phase": "old"}}\n'
+        f'{{"ts": "{fresh}", "event": "boot_trace", "phase": "new"}}\n'
+        f'{{"ts": "{two_days}", "event": "worktree_created", "worktree_id": "wt"}}\n'
+    )
+    assert activity._prune(log, retention_days=7) == 2
+    assert [(r["event"], r.get("phase")) for r in activity.read_events()] == [
+        ("boot_trace", "new"), ("worktree_created", None),
+    ]
+
+
+def test_per_worktree_reads_of_a_large_log_resume_from_shared_event_cursors(
+    patch_install_dir: Path, monkeypatch,
+):
+    """The resident monitor queries two events for every tracked worktree on
+    each sweep. Against a log too large to retain, those reads must reuse one
+    incremental cursor per event rather than rescanning per worktree."""
+    from agent_worktrees import jsonl_cache
+
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 0)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERIES", 4)
+    for index in range(10):
+        activity.log_event(
+            "handoff_cutover_spawn", worktree_id=f"wt-{index}", handoff_token=f"t{index}",
+        )
+    jsonl_cache.clear()
+    scans = []
+    real_scan = jsonl_cache._scan
+
+    def _spy(handle, offset, size, *args):
+        scans.append(offset)
+        return real_scan(handle, offset, size, *args)
+
+    monkeypatch.setattr(jsonl_cache, "_scan", _spy)
+    for _sweep in range(2):
+        for index in range(10):
+            got = activity.read_events(worktree_id=f"wt-{index}", event="handoff_cutover_spawn")
+            assert [r["handoff_token"] for r in got] == [f"t{index}"]
+    assert scans == [0]
+
+
 def test_prune_invalidates_this_path_s_jsonl_cache_entry(patch_install_dir: Path, monkeypatch):
     """``_prune()`` rewrites ``activity.jsonl`` in place at the same path --
     on a filesystem with coarse mtime resolution, the rewritten file can

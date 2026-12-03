@@ -147,6 +147,16 @@ from .worktree_identity import _infer_worktree_id_from_cwd
 # Rolling retention window. Lines older than this are dropped on prune.
 RETENTION_DAYS = 7
 
+# Shorter per-event retention for high-volume launcher timing. The shell
+# resolver appends several boot_trace lines per binstub resolution, which can
+# outnumber every lifecycle event by three orders of magnitude and keep the log
+# at hundreds of megabytes even inside the normal retention window.
+_EVENT_RETENTION_DAYS = {"boot_trace": 1}
+
+# Events too numerous to answer by scanning every record of that event name.
+# ``read_events`` keeps the exact worktree/launch filter in their cache key.
+_HIGH_VOLUME_EVENTS = frozenset(_EVENT_RETENTION_DAYS)
+
 # Prune is only attempted once the file grows past this size, keeping the
 # common append path cheap. Events are small and infrequent, so this
 # triggers rarely (hundreds of sessions).
@@ -504,6 +514,7 @@ def _dispatch_background_prune(path: Path) -> None:
 def _prune(path: Path, retention_days: int) -> int:
     """Rewrite the log keeping only lines within the retention window.
 
+    Events listed in ``_EVENT_RETENTION_DAYS`` use their shorter window.
     Returns the number of lines kept. Best-effort: a concurrent append
     during the rewrite could be lost, which is acceptable for a
     diagnostic log. Unparseable lines are kept.
@@ -518,7 +529,12 @@ def _prune(path: Path, retention_days: int) -> int:
     still converge on a valid (if redundant) prune of the same file; they
     simply never share a write target while doing it.
     """
-    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=retention_days)
+    event_cutoffs = {
+        name: now - timedelta(days=min(days, retention_days))
+        for name, days in _EVENT_RETENTION_DAYS.items()
+    }
     kept: list[str] = []
     try:
         with open(path, encoding="utf-8") as handle:
@@ -526,8 +542,8 @@ def _prune(path: Path, retention_days: int) -> int:
                 line = raw.rstrip("\n")
                 if not line:
                     continue
-                ts = _parse_ts(line)
-                if ts is None or ts >= cutoff:
+                ts, event = _parse_ts_event(line)
+                if ts is None or ts >= event_cutoffs.get(event, cutoff):
                     kept.append(line)
     except OSError:
         return 0
@@ -553,15 +569,16 @@ def _prune(path: Path, retention_days: int) -> int:
     return len(kept)
 
 
-def _parse_ts(line: str) -> datetime | None:
-    """Extract the UTC timestamp from a log line, or None if unparseable."""
+def _parse_ts_event(line: str) -> tuple[datetime | None, object]:
+    """Extract a log line's UTC timestamp (None if unparseable) and event name."""
     try:
-        ts = datetime.fromisoformat(json.loads(line)["ts"])
+        rec = json.loads(line)
+        ts = datetime.fromisoformat(rec["ts"])
     except Exception:
-        return None
+        return None, None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
-    return ts
+    return ts, rec.get("event")
 
 
 # ── Reader / viewer ────────────────────────────────────────────────────
@@ -622,7 +639,21 @@ def read_events(
             ("worktree_id", worktree_id), ("launch_id", launch_id), ("event", event),
         ) if value
     }
+    # Event names are a bounded vocabulary; worktree and launch IDs are not.
+    # Keying the shared reader by event alone keeps per-worktree sweeps (the
+    # resident monitor queries two events for every tracked worktree) inside
+    # its bounded query cache, so each key advances incrementally instead of
+    # evicting the others and rescanning a large log from the start.
+    post = {}
+    if event and event not in _HIGH_VOLUME_EVENTS and len(filters) > 1:
+        post = {name: value for name, value in filters.items() if name != "event"}
+        filters = {"event": event}
     records = _parse_all_events(path, match=filters)
+    if post:
+        records = [
+            rec for rec in records
+            if all(rec.get(name) == value for name, value in post.items())
+        ]
     if since is None and limit is not None and limit > 0:
         records = records[-limit:]
     matched: list[dict] = []
