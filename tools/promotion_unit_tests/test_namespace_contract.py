@@ -144,6 +144,7 @@ def contract(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> NamespaceContract:
     common = load(bridge, "agent_registry_common", "agent-bridge")
     load(bridge, "reader_admission", "agent-bridge")
     module(f"{bridge}.transport", PluginRef=object, SpawnTarget=object)
+    module(f"{bridge}.reader_command", OwnedReaderCommand=object)
     module(
         f"{bridge}.reader_observation",
         ReaderCpuObservation=lambda prefix: SimpleNamespace(),

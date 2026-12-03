@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import config as cfg
-from . import git_ops, tracking
+from . import display_observation_memo, git_ops, tracking
 from .checkout_hydration_catalog import is_dehydrated
 from .observation_progress import observation_boundary
 
@@ -180,7 +180,10 @@ def compute(
             {"observation_deadline": git_ops._observation_deadline()}
             if git_ops._windows_observation() else {}
         )
-        info = git_ops.classify_worktree(
+        # Reused only inside the resident roster's display scope; elsewhere
+        # this is ``git_ops.classify_worktree`` itself.
+        classify = display_observation_memo.classifier
+        info = classify(record.worktree_id, fetch=fetch)(
             record.worktree_path,
             record.branch,
             fetch=fetch,
@@ -192,7 +195,7 @@ def compute(
         if record.status == "finalized" and info.state == git_ops.WorktreeState.ACTIVE:
             # An attached concluding shell preserves FINAL, but ACTIVE's early
             # classifier return cannot conceal new dirtiness or checkout drift.
-            content = git_ops.classify_worktree(
+            content = classify(record.worktree_id, fetch=False)(
                 record.worktree_path, record.branch, fetch=False,
                 remote=repo.remote, default_branch=repo.default_branch,
                 active_paths=None,
