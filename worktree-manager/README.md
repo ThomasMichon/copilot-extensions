@@ -1508,8 +1508,10 @@ through the existing revision/incarnation-guarded tombstone path. Failed or
 malformed probes and same-name replacements do not authorize retirement.
 The existing attachment observer also reconciles discovered session identity
 without waiting for a new render, replacing rather than adding an attachment
-probe within its two-probe/two-second cycle and completion-based 20-second
-cadence. Exact tmux missing-server/missing-socket diagnostics with exit 1 and
+probe within its two-probe/two-second cycle and completion-based 60-second
+cadence. PSMux probes in one cycle share a single native process/registration
+inventory instead of each settling its own; an unavailable inventory is unknown
+for every probe in that cycle. Exact tmux missing-server/missing-socket diagnostics with exit 1 and
 empty output qualify terminal absence; other failures, including unqualified
 PSMux diagnostics, remain unknown.
 When Manager is absent,
@@ -3157,7 +3159,7 @@ refreshes but are not execution identity: rejoining the same execution cannot
 clear intentional closure or shutdown-interruption evidence.
 
 The daemon inspects previous evidence before admitting ordinary status requests,
-then samples at most one subject per 20 seconds with a four-second owner-query
+then samples at most one subject per 60 seconds with a four-second owner-query
 deadline. Sampling shares the existing active lease and drain fence; passive
 cutover generations do not sample. Last-positive evidence survives missing-mux
 display tombstones. The journal retains at most 16 events per worktree and

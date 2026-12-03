@@ -84,6 +84,16 @@ def _current_user_sid() -> str | None:
         return None
 
 
+def _current_uid() -> int:
+    """POSIX uid, resolved through this module's ``os`` binding at call time.
+
+    ``os.getuid`` does not exist on Windows; callers only reach this after the
+    ``os.name == "nt"`` branch has returned.
+    """
+    uid: int = getattr(os, "getuid")()
+    return uid
+
+
 def _pid_owned_by_current_user(pid: int, *, current_sid: str | None = "") -> bool:
     """Whether ``pid`` is owned by the OS account running this process.
 
@@ -113,15 +123,15 @@ def _pid_owned_by_current_user(pid: int, *, current_sid: str | None = "") -> boo
         # Both sides are required to be genuinely non-empty: a failed
         # lookup on either side must never compare equal to another failed
         # lookup (two blank strings would otherwise match each other).
-        return (
-            bool(owner_sid)
-            and bool(resolved_sid)
+        return bool(
+            owner_sid
+            and resolved_sid
             and owner_sid.lower() == resolved_sid.lower()
         )
     proc_dir = Path(f"/proc/{pid}")
     if proc_dir.is_dir():
         try:
-            return proc_dir.stat().st_uid == os.getuid()
+            return proc_dir.stat().st_uid == _current_uid()
         except OSError:
             return False
     try:
@@ -135,7 +145,7 @@ def _pid_owned_by_current_user(pid: int, *, current_sid: str | None = "") -> boo
     except (subprocess.TimeoutExpired, OSError):
         return False
     try:
-        return int((out.stdout or "").strip()) == os.getuid()
+        return int((out.stdout or "").strip()) == _current_uid()
     except ValueError:
         return False
 
@@ -358,10 +368,11 @@ def mapping_statuses(root: Path | None = None) -> list[dict[str, Any]]:
     ever passes ``--attached-clients`` at register() time, so normalization
     (``_normalize_mapping_entry``) defaults a brand-new mapping to ``0``.
     The resident daemon attempts refreshes (``list-clients``) on an independent
-    20-second cadence, even when the status monitor is absent or publications
+    60-second cadence, even when the status monitor is absent or publications
     fail, and independently of changes to status option values.
     At most two mappings are probed
-    per cycle, round-robin, within a shared two-second budget; large fleets
+    per cycle, round-robin, within a shared two-second budget, and PSMux probes
+    in one cycle share a single native inventory snapshot; large fleets
     converge over multiple cycles. This function still
     reports whatever is currently stored exactly as-is (it never invents
     or estimates); a brand-new mapping awaiting its first successful

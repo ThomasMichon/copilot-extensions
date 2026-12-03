@@ -1022,6 +1022,9 @@ thresholds:
   soft_percent: 65
   hard_tokens: 75000
   force_percent: 78
+event_log:          # session events.jsonl size signal (whole MiB)
+  advisory_mb: 50
+  rollover_mb: 100
 ```
 
 **The default mode is `manual-only`, not `auto`** -- the force-tier
@@ -1058,6 +1061,30 @@ deferred until then. Invalid config produces a visible warning and uses the
 55% / 70% / 79% defaults. If the runtime does not report a window size,
 percent-based tiers remain unknown, while absolute-token tiers still work.
 
+### Session event-log size
+
+Independently of the token window, the extension watches the current
+session's `events.jsonl` (under `~/.copilot/session-state/<session-id>/`).
+Long-lived sessions can grow that log to hundreds of MB or more, and the
+CLI's per-turn bookkeeping (`turn_end`) slows measurably as it grows --
+most visibly on Windows, where sessions of ~500 MB showed turn_end gaps of
+several seconds while sessions under ~50 MB stayed near 10 ms. Compaction
+and a context-only rollover that keeps the same session id do not shrink it.
+
+| Size (default) | Behavior |
+|----------------|----------|
+| `event_log.advisory_mb` (50 MB) | One advisory nudge: plan to continue in a fresh session at a clean boundary |
+| `event_log.rollover_mb` (100 MB) | One rollover nudge (warning): hand off to a fresh session now via `save_handoff_prompt` + `trigger_handoff`, or start a new session and resume from a checkpoint |
+
+The check is a single throttled `stat()` (at most once a minute; fresh on
+`/handoff-pressure status`) -- the file is never read, rotated, truncated or
+edited. If the session folder or file is unknown, the signal is silently
+skipped. Each tier nudges at most once per session (recorded in
+`context-handoff-event-log.json` beside the log, so a reload does not
+repeat it). It honors `mode: off` and `/handoff-pressure pause`, but is
+**not** suppressed by `native_pressure: defer`, because native context
+management cannot shrink the log.
+
 ### Live control within a session
 
 Edits to either config layer take effect mid-session: the extension re-reads
@@ -1071,7 +1098,7 @@ any config file, the operator can use `/handoff-pressure`:
 
 | Command | Effect |
 |---------|--------|
-| `/handoff-pressure` or `/handoff-pressure status` | Show config path, config vs. effective thresholds, pause state, and current utilization |
+| `/handoff-pressure` or `/handoff-pressure status` | Show config path, config vs. effective thresholds, pause state, current utilization, and the session event-log size |
 | `/handoff-pressure pause` | Suppress every automatic tier (soft/hard nudges and the force-tier auto-handoff) for this session; also lifts an active force-tier tool block |
 | `/handoff-pressure resume` | Re-enable automatic handling |
 | `/handoff-pressure set soft=60 hard=150k force=78%` | Override any subset of tiers; a bare number or `%` is a percent, `k`/`t`/`tokens` are tokens. Unnamed tiers keep following config |

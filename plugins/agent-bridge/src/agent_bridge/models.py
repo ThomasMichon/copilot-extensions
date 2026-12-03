@@ -780,8 +780,14 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         description="Seconds between periodic worktree discovery sweeps. "
         "0 disables periodic crawling (on-demand only).")
     agent_roster_cache_interval: float = Field(
-        default=12.0, ge=1.0, allow_inf_nan=False,
-        description="Agent-roster cache rescan interval (Phase 3b), seconds (floor 1.0).")
+        default=60.0, ge=1.0, allow_inf_nan=False,
+        description="Agent-roster cache rescan interval while the roster has "
+        "readers (Phase 3b), seconds (floor 1.0).")
+    agent_roster_cache_idle_interval: float = Field(
+        default=300.0, ge=0.0, allow_inf_nan=False,
+        description="Agent-roster cache rescan interval once no reader has "
+        "asked for the roster for 5 minutes, seconds. A value not above "
+        "agent_roster_cache_interval disables idle backoff.")
     idle_shutdown_seconds: int = Field(
         default=0,
         description="If > 0, the daemon exits after this many seconds with no "

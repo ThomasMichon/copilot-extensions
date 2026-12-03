@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
+import os
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from .private_state import protect, reject_links
@@ -98,7 +102,7 @@ class PositiveEvidence:
         ):
             raise ValueError("Invalid recovery observation time")
 
-    def identity(self) -> tuple:
+    def identity(self) -> tuple[Any, ...]:
         """The exact execution generation, excluding observation freshness."""
         return tuple(
             getattr(self, field.name) for field in dataclasses.fields(self)
@@ -114,7 +118,7 @@ class PositiveEvidence:
         """Historical capture proof only; current owner admission is still owed."""
         return self.lifecycle_qualified and self.worktree_incarnation is not None
 
-    def provider_identity(self) -> tuple:
+    def provider_identity(self) -> tuple[Any, ...]:
         """The enclosing host generation, independent of its native occupant."""
         return tuple(
             getattr(self, field.name) for field in dataclasses.fields(self)
@@ -150,7 +154,7 @@ def decode_recovery_json(payload: str) -> object:
         raise ValueError("Recovery JSON nesting exceeds the decoder budget") from exc
 
 
-def _decode(payload: str) -> dict:
+def _decode(payload: str) -> dict[str, Any]:
     row = decode_recovery_json(payload)
     legacy_keys = {"last_positive", "disposition", "detail", "notification_id"}
     if (
@@ -178,6 +182,33 @@ class RecoveryJournal:
 
     def __init__(self, root: Path) -> None:
         self.path = root / "restart-recovery" / "evidence.sqlite3"
+        self._snapshot_cache: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
+
+    def _snapshot_signature(self) -> tuple[Any, ...] | None:
+        """Cheap change proof for a quiescent journal; ``None`` disables reuse.
+
+        Any sidecar (a hot or in-flight rollback journal, or WAL state) or an
+        unreadable header refuses reuse, so recovery and locking stay with
+        SQLite. The header's file-change counter advances on every committed
+        rollback-journal transaction, independent of timestamp granularity.
+        """
+        try:
+            for suffix in ("-journal", "-wal", "-shm"):
+                if os.path.lexists(self.path.with_name(self.path.name + suffix)):
+                    return None
+            parent = self.path.parent.stat()
+            with open(self.path, "rb") as handle:
+                metadata = os.fstat(handle.fileno())
+                header = handle.read(100)
+        except OSError:
+            return None
+        if len(header) < 100:
+            return None
+        return (
+            parent.st_ino, parent.st_mode, parent.st_mtime_ns, parent.st_ctime_ns,
+            metadata.st_ino, metadata.st_mode, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns, header[24:28],
+        )
 
     def _protect(self) -> None:
         reject_links(self.path)
@@ -217,7 +248,8 @@ class RecoveryJournal:
         return True
 
     @contextmanager
-    def _transaction(self, *, deadline: float | None = None):
+    def _transaction(self, *, deadline: float | None = None) -> Iterator[sqlite3.Connection]:
+        self._snapshot_cache = None
         try:
             reject_links(self.path)
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,7 +270,7 @@ class RecoveryJournal:
             ) from exc
 
     @staticmethod
-    def _latest(conn: sqlite3.Connection, evidence: PositiveEvidence) -> dict | None:
+    def _latest(conn: sqlite3.Connection, evidence: PositiveEvidence) -> dict[str, Any] | None:
         row = conn.execute(
             "SELECT payload FROM journal WHERE project=? AND worktree_id=? "
             "ORDER BY id DESC LIMIT 1", (evidence.project, evidence.worktree_id),
@@ -246,7 +278,7 @@ class RecoveryJournal:
         return _decode(row[0]) if row else None
 
     @staticmethod
-    def _append(conn: sqlite3.Connection, evidence: PositiveEvidence, row: dict) -> None:
+    def _append(conn: sqlite3.Connection, evidence: PositiveEvidence, row: dict[str, Any]) -> None:
         conn.execute(
             "INSERT INTO journal(project, worktree_id, payload) VALUES (?, ?, ?)",
             (evidence.project, evidence.worktree_id, json.dumps(row, allow_nan=False)),
@@ -258,7 +290,7 @@ class RecoveryJournal:
              _HISTORY_PER_SUBJECT),
         )
 
-    def observe(self, evidence: PositiveEvidence) -> dict:
+    def observe(self, evidence: PositiveEvidence) -> dict[str, Any]:
         """Persist positive evidence without reopening a retired incarnation."""
         with self._transaction() as conn:
             current = self._latest(conn, evidence)
@@ -317,7 +349,7 @@ class RecoveryJournal:
     def record_exit(
         self, evidence: PositiveEvidence, *, reason: str, detail: str = "",
         end_consumed: bool = False,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Fence reasoned exit evidence to the exact last-positive generation."""
         if reason not in {"intentional", "unknown", "shutdown-interrupted"}:
             raise ValueError("Unsupported recovery exit reason")
@@ -435,18 +467,29 @@ class RecoveryJournal:
         )
         self._shutdown_event(platform, environment_id, boot_id, identifiers, cancelled=True)
 
-    def snapshot(self, *, recover_existing: bool = False) -> list[dict]:
+    def snapshot(self, *, recover_existing: bool = False) -> list[dict[str, Any]]:
         """Read evidence without creating absent storage or launch intent.
 
         Only the active daemon lease holder enables ``recover_existing``:
         SQLite may then roll back a hot journal before the read transaction.
         Report-only callers retain a genuinely read-only database connection.
+
+        A periodic reader of an unchanged, quiescent journal reuses its last
+        decoded rows instead of re-protecting and re-querying the database.
+        Reuse requires an identical signature before and after the original
+        read, and every local write invalidates it.
         """
         try:
             reject_links(self.path)
             if not self.path.exists():
+                self._snapshot_cache = None
                 return []
+            cached = self._snapshot_cache
+            if cached is not None and cached[0] == self._snapshot_signature():
+                return copy.deepcopy(cached[1])
+            self._snapshot_cache = None
             self._protect()
+            before = self._snapshot_signature()
             mode = "rw" if recover_existing else "ro"
             uri = self.path.absolute().as_uri() + f"?mode={mode}"
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
@@ -457,7 +500,10 @@ class RecoveryJournal:
                     "(SELECT max(id) FROM journal GROUP BY project, worktree_id) "
                     "ORDER BY project, worktree_id"
                 ).fetchall()
-                return [{**_decode(row[0]), "automatic_eligible": False} for row in rows]
+                decoded = [{**_decode(row[0]), "automatic_eligible": False} for row in rows]
+            if before is not None and before == self._snapshot_signature():
+                self._snapshot_cache = (before, copy.deepcopy(decoded))
+            return decoded
         except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
             raise RecoveryEvidenceError(
                 f"Could not read restart recovery evidence ({type(exc).__name__}): {exc}"
