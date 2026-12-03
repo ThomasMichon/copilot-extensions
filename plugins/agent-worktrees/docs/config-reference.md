@@ -473,7 +473,8 @@ With `expected`, each session start (including resume) adds an `Agenda:` block
 to the bound-session guidance and publishes the effective value for that
 worktree's post-tool hooks. The hooks re-check on the same call/minute cadence
 as the disposition nudge (`AGENT_WORKTREES_NUDGE_CALLS` /
-`AGENT_WORKTREES_NUDGE_MINUTES`) without resolving configuration themselves, so
+`AGENT_WORKTREES_NUDGE_MINUTES`, counted and checked on write/shell tool calls;
+see the README's tool hook scope) without resolving configuration themselves, so
 a changed setting reaches a running session at its next start, resume or
 `agent-worktrees status` disposition write. The
 reminder is emitted only while no agenda lane is detected, and

@@ -4,8 +4,9 @@
 Keeps the Worktree Picker's disposition (summary / title / follow-up) honest on a
 long run. The static ``sessionStart`` conduct is delivered exactly ONCE, so on a
 lengthy session the summary/title silently go stale -- only the agent knows the
-focus moved. This hook fires after each successful tool call, maintains a tiny
-per-worktree drift counter + timer sidecar, and injects a lean reminder to run
+focus moved. This hook fires after each successful write/shell tool call (the
+``hooks.json`` matcher skips read-only tools), maintains a tiny per-worktree
+drift counter + timer sidecar, and injects a lean reminder to run
 ``agent-worktrees status --summary`` (and ``--title`` when the focus changed) once
 the agent has drifted far enough from its last disposition write.
 
@@ -33,9 +34,10 @@ hook watches -- and when the worktree is finalized (``finalize`` removes the
 sidecar).
 
 Thresholds (defaults; env-overridable): nudge when the drift since the last
-disposition write reaches **>= AGENT_WORKTREES_NUDGE_CALLS** (25) tool calls OR
-**>= AGENT_WORKTREES_NUDGE_MINUTES** (20) minutes. After a nudge the window
-resets, so the next one needs another full threshold (no per-call spam).
+disposition write reaches **>= AGENT_WORKTREES_NUDGE_CALLS** (25) write/shell
+tool calls OR **>= AGENT_WORKTREES_NUDGE_MINUTES** (20) minutes, checked at the
+next write/shell call. After a nudge the window resets, so the next one needs
+another full threshold (no per-call spam).
 
 Kill switch: ``AGENT_WORKTREES_NUDGE=off`` (or ``0``/``false``/``no``).
 

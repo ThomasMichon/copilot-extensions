@@ -1,0 +1,9 @@
+{
+  "comment": "Scope the pre/post tool hooks to write and shell tools with a matcher so read-only tool calls start no hook process",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

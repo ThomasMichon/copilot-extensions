@@ -67,13 +67,18 @@ host, not a budget. The design budget is:
 
 | Hook kind | Budget for the hook's own work (after its shell started) |
 |---|---|
-| `preToolUse` / `postToolUse` (runs on every tool call) | 50 ms typical, 100 ms worst case |
+| `preToolUse` / `postToolUse` (runs on every matched tool call) | 50 ms typical, 100 ms worst case |
 | `sessionStart` / `sessionEnd` | 100 ms typical, 250 ms worst case |
 | Fire-and-forget daemon start | the detached spawn call only (under 30 ms); never the daemon's start-up |
 
 The shell start itself (about 210 ms for `powershell.exe` on Windows, see
 [cold-spawn-latency-budget](cold-spawn-latency-budget.md)) is paid once per
 declared hook entry, so merge sibling entries instead of adding new ones.
+A tool hook whose work applies only to some tools declares a `matcher` (a
+regular expression the whole tool name must match) so every other tool call
+starts no shell at all, and a test keeps that matcher equal to the tool sets
+its code acts on. `agent-worktrees` and `copilot-extensions-maintainer` show
+the shape.
 Measure changes with [performance-measurement](performance-measurement.md).
 
 ## Redirect chain
