@@ -12,7 +12,7 @@ import pytest
 from machine_transport import LocalExecutionContext
 
 from agent_worktrees import allocation_link_discovery, config as cfg
-from agent_worktrees import execution_spaces, git_ops, output, pr_config, pr_ops, pr_ownership_status as status
+from agent_worktrees import execution_spaces, git_ops, output, pr_ops, pr_ownership_status as status
 from agent_worktrees import pr_state_cli, pr_sweep, pr_sweep_cli, providers, session_projection
 from agent_worktrees import record_reporting, repos, tracking, worktree_identity
 from agent_worktrees.providers.github import GitHubProvider
@@ -91,6 +91,7 @@ def selected(
         (providers, "account_token_for_slug"), (providers, "actor_viewer_permission"),
         (GitHubProvider, "list_open_pull_records"), (GiteaProvider, "_curl"),
         (git_ops, "git"),
+        (cfg, "load_project_config"),
         (session_projection, "read"), (session_projection, "is_restored"),
         (execution_spaces, "resolve_owner_record_path"),
         (execution_spaces, "require_record_mutation"),
@@ -134,7 +135,7 @@ def test_selected_controller_and_all_prs_reuse_one_snapshot(
     assert binding["liveness"] == "not-observed"
     assert {row["authority"] for row in result["open_prs"]} == {"github.com", "forge.example"}
     assert [row["state"] for row in result["other_prs"]] == ["merged", "creating"]
-    assert result["refresh_commands"] == [["pr-sweep", "example/widgets", "--json"]]
+    assert result["refresh_commands"] == [["--project", "source", "pr-sweep", "example/widgets", "--json"]]
     routes = {route["authority"]: route for route in result["refresh_routes"] if route["authority"]}
     assert routes["github.com"]["status"] == "configured"
     assert routes["forge.example"]["status"] == "unavailable"
@@ -144,7 +145,7 @@ def test_selected_controller_and_all_prs_reuse_one_snapshot(
 
 
 @pytest.mark.parametrize("provider", ["github", "gitea"])
-def test_refresh_routes_resolve_each_slug_once_and_keep_authorities_distinct(
+def test_refresh_routes_share_registry_and_keep_authorities_distinct(
     selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
@@ -156,28 +157,109 @@ def test_refresh_routes_resolve_each_slug_once_and_keep_authorities_distinct(
     source.prs[1].provider = provider
     tracking.save_record(source, source_path)
     registry_reads: list[bool] = []
-    resolutions: list[str] = []
-    original = pr_config.resolve_repo_config_for_slug
 
     def entries(*, strict: bool = False) -> list[repos.RepoEntry]:
         registry_reads.append(strict)
         return [repos.RepoEntry(name="source", remote="https://forge.example/example/widgets")]
 
-    def resolve(current: cfg.Config, slug: str, **kwargs: Any) -> pr_config.ForeignRepoResolution:
-        assert kwargs["allow_git"] is False
-        assert kwargs["registry_entries"]
-        resolutions.append(slug)
-        return original(current, slug, **kwargs)
-
     monkeypatch.setattr(repos, "list_repos", entries)
-    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", resolve)
     result = status.read_status("source-wt", config)
     routes = {route["authority"]: route for route in result["refresh_routes"] if route["authority"]}
     assert routes["forge.example"]["status"] == ("configured" if provider == "github" else "unavailable")
     assert routes["github.com"]["status"] == "unavailable"
     assert routes["github.com"]["command"] is None
-    assert registry_reads == [True] and resolutions == ["example/widgets"]
+    assert registry_reads == [True]
     assert len(result["open_prs"]) == 2
+
+
+def test_mixed_case_registration_preserves_executable_target_spelling(
+    selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, source_path, _parent_path = selected
+    source = tracking.load_record(source_path)
+    source.prs = [source.prs[0]]
+    source.prs[0].repo = "Example/Widgets"
+    source.prs[0].url = "https://github.com/Example/Widgets/pull/7"
+    source_path.unlink()
+    tracking.save_record(source, source_path)
+    monkeypatch.setattr(repos, "list_repos", lambda **_kwargs: [
+        repos.RepoEntry(name="source", remote="https://github.com/Example/Widgets.git"),
+    ])
+    result = status.read_status("source-wt", config)
+    assert result["status"] == "ok"
+    assert result["refresh_routes"][0]["repo"] == "example/widgets"
+    assert result["refresh_commands"] == [["--project", "source", "pr-sweep", "Example/Widgets", "--json"]]
+
+
+@pytest.mark.parametrize("explicit_target", [False, True])
+def test_explicit_config_never_advertises_default_forge_route(
+    selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    explicit_target: bool,
+) -> None:
+    config, source_path, _parent_path = selected
+    override = replace(config.default_repo, pr=cfg.PRConfig(
+        provider="github", api_base="https://forge.example", repository="Example/Widgets",
+    ))
+    selected_config = replace(
+        config, repos={"source": override},
+        explicit_pr_target=override if explicit_target else None,
+    )
+    loaded: list[Path | None] = []
+
+    def load(path: Path | None = None) -> cfg.Config:
+        loaded.append(path)
+        return selected_config if path else config
+
+    monkeypatch.setattr(cfg, "load_config", load)
+    source = tracking.load_record(source_path)
+    source.prs = [tracking.PRRecord(
+        state="open", provider="github", repo="Example/Widgets", number=7,
+        url="https://forge.example/Example/Widgets/pull/7",
+    )]
+    source_path.unlink()
+    tracking.save_record(source, source_path)
+    args = argparse.Namespace(
+        worktree_id="source-wt", config="override.yaml", json=True, no_live=True,
+    )
+    with output.capture_json_output() as captured:
+        assert pr_state_cli.cmd_pr_status(args) == 0
+    ownership = json.loads(captured.getvalue())["ownership"]
+    assert loaded == [Path("override.yaml")]
+    assert ownership["status"] == "partial"
+    assert ownership["refresh_commands"] == []
+    assert ownership["refresh_routes"][0]["authority"] == "forge.example"
+    assert "explicitly selected PR configuration" in ownership["refresh_routes"][0]["error"]
+    if explicit_target:
+        direct = status.read_status("source-wt", selected_config)
+        assert direct["refresh_commands"] == []
+        assert "explicitly selected PR configuration" in direct["refresh_routes"][0]["error"]
+
+
+def test_foreign_and_case_ambiguous_routes_do_not_load_configs(
+    selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, source_path, _parent_path = selected
+    source = tracking.load_record(source_path)
+    source.prs = [source.prs[0], *[
+        tracking.PRRecord(state="open", provider="github", repo=f"Example/Foreign{number}",
+                          number=7, url=f"https://github.com/Example/Foreign{number}/pull/7")
+        for number in range(3)
+    ]]
+    source_path.unlink()
+    tracking.save_record(source, source_path)
+    monkeypatch.setattr(repos, "list_repos", lambda **_kwargs: [
+        repos.RepoEntry(name="source", remote="https://github.com/Example/Widgets"),
+        repos.RepoEntry(name="duplicate", remote="https://github.com/example/widgets"),
+        *[repos.RepoEntry(name=f"foreign{number}", remote=f"https://github.com/Example/Foreign{number}")
+          for number in range(3)],
+    ])
+    result = status.read_status("source-wt", config)
+    assert result["refresh_commands"] == []
+    assert len(result["open_prs"]) == 4
+    routes = {route["repo"]: route for route in result["refresh_routes"]}
+    assert routes["example/widgets"]["error"] == "Ambiguous registered PR repository"
+    assert all("Foreign project qualification is deferred" in routes[f"example/foreign{number}"]["error"]
+               for number in range(3))
 
 
 def test_refresh_rejects_conflicting_provider_type(
@@ -280,7 +362,7 @@ def test_ordinary_offline_cli_keeps_active_fields_and_exposes_all_open_prs(
     else:
         assert "Recorded open PRs (2)" in out
         assert "Controller: worker/control/parent#old [current; resolved]" in out
-        assert "Explicit full observation: pr-sweep example/widgets --json" in out
+        assert "Explicit full observation: --project source pr-sweep example/widgets --json" in out
         assert "Unpublished/unknown-state associations: 1" in out
 
 

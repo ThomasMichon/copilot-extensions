@@ -462,7 +462,9 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
         config=config,
         prcfg=actor_flow.pr_config,
     )
-    result["ownership"] = pr_ownership_status.read_status(worktree_id, config)
+    result["ownership"] = pr_ownership_status.read_status(
+        worktree_id, config, config_override=bool(args.config),
+    )
     flow = actor_flow.flow
     result["flow"] = {
         "profile": flow.profile,

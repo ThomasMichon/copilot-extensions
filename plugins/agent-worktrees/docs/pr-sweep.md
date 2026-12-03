@@ -189,9 +189,16 @@ not empty ones. Older runtimes may omit the object; that means not reported.
 Human status retains this recorded summary when active-PR observation fails,
 alongside the original diagnostic and nonzero exit status.
 
-Refresh routes retain each `(authority, repository, provider)` separately. A single strict
-repository-registry read and one offline binding resolution per distinct slug
-qualify the existing `pr-sweep` command against its configured provider authority.
+Refresh routes retain each `(authority, repository, provider)` separately. One
+strict registry snapshot and the already-loaded active project's configuration
+qualify the existing `pr-sweep` command against its provider authority.
+Matching uses normalized identities, while commands retain the registered
+repository's spelling and select the active `--project` explicitly. Duplicate
+normalized registrations remain ambiguous. Foreign project qualification is
+deferred to an explicit sweep, not performed during recorded status.
+Because `pr-sweep` cannot reproduce a `pr-status --config` override or an
+explicit worker-policy binding, those routes are unavailable rather than
+advertising a command that silently selects the default forge.
 `configured` means the authority matches and the provider supports inventories,
 not that credentials or a live request have succeeded. Missing or ambiguous
 bindings, unreadable registries, unknown recorded authorities and authority
@@ -206,9 +213,9 @@ named controllers through the existing read-only execution identity and
 named-record readers. It does not call mutation-oriented owner resolution,
 which may recover receiving metadata. Historical aliases that cannot pass this
 read-only fence, foreign/missing records and session-only controllers outside
-the selected snapshot stay unavailable. Apart from the bounded configuration
-read for refresh routing, it never scans other worktrees or session trees,
-performs Git remote discovery or credential/provider requests, starts a service,
+the selected snapshot stay unavailable. Refresh routing does not load any
+additional project configuration. It never scans other worktrees or session
+trees, performs Git discovery or credential/provider requests, starts a service,
 follows another controller's parents, or writes a record. The explicit `pr-sweep`
 route refreshes the registered target's
 provider census and selected ownership observations; it retains all existing
