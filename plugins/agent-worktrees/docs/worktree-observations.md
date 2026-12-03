@@ -93,7 +93,9 @@ It builds a real repository with linked worktrees (default rosters of 10 and
 writes `report.json` with per-sweep monotonic wall time, process CPU, reaped
 child CPU (unavailable on Windows) and Git starts, plus p50 and nearest-rank
 p95/p99/max for the warm sweeps (p95 needs 20 and p99 needs 100 samples,
-otherwise each is labeled insufficient for tail qualification). Indexes are
+otherwise each is labeled insufficient for tail qualification). Git starts are
+counted from the `subprocess.Popen` audit event, which both the standard
+library and the native Windows launcher raise. Indexes are
 settled before measuring so racy index rewrites do not masquerade as changed
 stamps. Any exception or state other than the fixture's expected WIP/UNUSED is
 recorded as an error and makes the probe exit non-zero. The display memo's

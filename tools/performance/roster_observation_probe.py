@@ -26,7 +26,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "plugins" / "agent-worktrees" / "src"))
@@ -45,30 +44,56 @@ _UNAVAILABLE = {
 _Worktree = tuple[str, Path, WorktreeState]
 
 
+def _launched_program(executable: object, args: object) -> str:
+    """Name the program in a ``subprocess.Popen`` audit event, lower-cased."""
+    target = executable
+    if target is None:
+        if isinstance(args, (str, bytes)):
+            # Windows audits the rendered command line; take its first token.
+            line = os.fsdecode(args).lstrip()
+            target = line[1:].split('"', 1)[0] if line.startswith('"') else (line.split() or [""])[0]
+        elif isinstance(args, (list, tuple)) and args:
+            target = args[0]
+        else:
+            target = args
+    if not isinstance(target, (str, bytes, os.PathLike)):
+        return ""
+    return os.fsdecode(target).replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+_ACTIVE_COUNTERS: list[_GitStarts] = []
+_AUDIT_HOOK_INSTALLED = False
+
+
+def _count_git_launch(event: str, args: tuple[Any, ...]) -> None:
+    if event != "subprocess.Popen" or not _ACTIVE_COUNTERS or len(args) < 2:
+        return
+    if _launched_program(args[0], args[1]) in {"git", "git.exe"}:
+        for counter in _ACTIVE_COUNTERS:
+            counter.count += 1
+
+
 class _GitStarts:
-    """Count Git processes this probe starts, whatever wrapper spawns them."""
+    """Count Git processes this probe starts, whatever wrapper spawns them.
+
+    Counts the ``subprocess.Popen`` audit event, which CPython's subprocess
+    module and the caller-owned native Windows launcher both raise, so Git
+    launched through either path is counted exactly once.
+    """
 
     def __init__(self) -> None:
         self.count = 0
-        self._patch: Any = None
 
     def __enter__(self) -> _GitStarts:
-        original = subprocess.Popen.__init__
-        counter = self
-
-        def counting(popen: Any, args: Any, *rest: Any, **options: Any) -> None:
-            argv = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
-            program = Path(os.fsdecode(argv[0])).name.lower() if argv else ""
-            if program in {"git", "git.exe"}:
-                counter.count += 1
-            original(popen, args, *rest, **options)
-
-        self._patch = mock.patch.object(subprocess.Popen, "__init__", counting)
-        self._patch.start()
+        global _AUDIT_HOOK_INSTALLED
+        if not _AUDIT_HOOK_INSTALLED:
+            sys.addaudithook(_count_git_launch)
+            _AUDIT_HOOK_INSTALLED = True
+        _ACTIVE_COUNTERS.append(self)
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        self._patch.stop()
+        _ACTIVE_COUNTERS.remove(self)
 
 
 def _child_cpu_ns() -> int | None:
