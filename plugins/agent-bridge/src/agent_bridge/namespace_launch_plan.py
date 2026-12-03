@@ -21,7 +21,8 @@ do reads while ``BASH_ENV`` is set (every gate run sources that script),
 without ``HOME`` (the checks' default durable home) or from inside the payload
 (the binstub then picks a working directory by which fallbacks exist).
 Eligibility checks and planning work run in one owned worker bounded by the
-read deadline; ``accepts()`` itself touches no files.
+read deadline; ``accepts()`` itself touches no files. Reads the planner
+declines then run with the caller's unchanged execution timeout.
 """
 
 from __future__ import annotations
@@ -240,13 +241,15 @@ class NamespaceLaunchPlanner:
 
         eligible, before = await bounded(partial(self._prepare, plan))
         if not eligible:
-            return await observed_run(cmd, timeout=max(0.0, deadline - time.monotonic()))
+            # Reads the planner declines keep the caller's execution timeout,
+            # as they had without it; a stalled check times out instead.
+            return await observed_run(cmd, timeout=timeout)
         if replayable and plan is not None and before is not None and before == recorded:
             return await self._launch(plan, cmd, observed_run, deadline)
         planned = await bounded(partial(self._request_plan, cmd, deadline))
         if planned is None:
             self._reset()
-            return await observed_run(cmd, timeout=max(0.0, deadline - time.monotonic()))
+            return await observed_run(cmd, timeout=timeout)
         fresh = parse_launch_plan(planned.stdout) if planned.returncode == 0 else None
         if fresh is None:
             self._reset()

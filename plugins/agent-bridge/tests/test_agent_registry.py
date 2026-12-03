@@ -911,8 +911,7 @@ class TestNamespaceResolvers:
         self, monkeypatch
     ):
         # The configured deadline reaches the owned command adapter, not
-        # merely the worker's cancellable awaiter. Launch planning may spend
-        # part of the same deadline before the read starts.
+        # merely the worker's cancellable awaiter.
         import shutil
         from unittest.mock import patch
 
@@ -930,7 +929,7 @@ class TestNamespaceResolvers:
              ) as mock_run:
             await resolver.list_agents_async()
 
-        assert 3.0 < mock_run.call_args.kwargs["timeout"] <= 3.5
+        assert mock_run.call_args.kwargs["timeout"] == 3.5
 
     @pytest.mark.asyncio
     async def test_list_agents_async_one_namespace_failure_does_not_block_others(self):

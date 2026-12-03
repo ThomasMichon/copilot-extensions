@@ -81,8 +81,7 @@ async def test_list_uses_cli():
 @pytest.mark.asyncio
 async def test_list_threads_timeout_into_owned_command():
     # The first caller's execution bound reaches the owned native adapter,
-    # rather than merely cancelling the thread's awaiter. Launch planning may
-    # spend part of the same deadline before the read starts.
+    # rather than merely cancelling the thread's awaiter.
     fb = _Fallback()
     payload = json.dumps([{"name": "cs-a", "state": "available"}])
     with patch("shutil.which", _which), patch(
@@ -91,7 +90,7 @@ async def test_list_threads_timeout_into_owned_command():
         await CliNamespaceResolver("codespace", "agent-codespaces", fb).list(
             timeout=3.5
         )
-    assert 3.0 < mock_run.call_args.kwargs["timeout"] <= 3.5
+    assert mock_run.call_args.kwargs["timeout"] == 3.5
 
 
 @pytest.mark.asyncio

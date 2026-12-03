@@ -110,6 +110,7 @@ class Runner:
 
     def __init__(self, fail_planned: bool = False) -> None:
         self.calls: list[tuple[list[str], dict[str, str] | None, str | None]] = []
+        self.timeouts: list[float] = []
         self.fail_planned = fail_planned
 
     async def __call__(
@@ -121,6 +122,7 @@ class Runner:
         cwd: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append((list(cmd), None if env is None else dict(env), cwd))
+        self.timeouts.append(timeout)
         if self.fail_planned and env is not None:
             raise FileNotFoundError(cmd[0])
         return await asyncio.to_thread(
@@ -244,6 +246,8 @@ async def test_gate_without_contract_runs_observed_binstub(
 
     assert provider.passes == 3
     assert [call[0] for call in runner.calls] == [provider.cmd] * 3
+    # Declined reads keep the caller's execution timeout, as without a planner.
+    assert runner.timeouts == [30] * 3
 
 
 @pytest.mark.asyncio
@@ -361,6 +365,7 @@ async def test_unfingerprinted_launch_context_keeps_gate(
 
     assert [call[0] for call in runner.calls] == [provider.cmd] * 3
     assert provider.passes == 3
+    assert runner.timeouts == [30] * 3
 
 
 def test_unset_home_keeps_gate(provider: Provider, monkeypatch: pytest.MonkeyPatch) -> None:
