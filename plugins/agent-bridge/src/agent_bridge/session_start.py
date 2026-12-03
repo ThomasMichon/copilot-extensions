@@ -662,15 +662,15 @@ class _SessionStartMixin:
                     self._db.update_session_target(session_id, target.to_json(), remote_cwd)
                     acp_command = cs_target["acp_command"]
                     if not parity_fault:
-                        from .session_host.codespace_transport import codespace_child_preparer
-                        cs_spawner.prepare_child = cast(
+                        from .session_host.codespace_transport import codespace_child_preparer as preparer
+                        codespace_child_preparer = cast(
                             Callable[..., Callable[[list[str]], Awaitable[list[str]]]],
-                            codespace_child_preparer,
-                        )(
+                            preparer,
+                        )
+                        cs_spawner.prepare_child = codespace_child_preparer(
                             cs_target, cs_spawner.transport, prelude=relay_prelude,
                             controller_cwd=controller_cwd, prepare_plugins=prepare_venue_plugins,
                             append_plugin_dirs=_append_plugin_dirs,
-                            copilot_args=target.copilot_args,
                         )
                     if parity_fault:
                         acp_command = _failed_acp_handshake_command()

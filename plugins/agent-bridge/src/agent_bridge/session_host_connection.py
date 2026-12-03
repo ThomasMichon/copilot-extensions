@@ -153,9 +153,14 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         verify_selected_instance(args, expected_instance)
         prepare_child = getattr(spawner, "prepare_child", None)
         if prepare_child is not None:
+            session_args = tuple(target.copilot_args)
 
             async def prepare_bound_child(argv: list[str]) -> list[str]:
                 prepared = await step("plugin-sync", prepare_child(argv))
+                if getattr(spawner, "boundary", None) == "codespace":
+                    from .session_host.codespace_launch import apply_child_settings
+
+                    prepared = apply_child_settings(prepared, session_args, child_env)
                 bound = bind_launch_purpose(
                     prepared, preference_options["preference_source"], preserving=preserving,
                 )

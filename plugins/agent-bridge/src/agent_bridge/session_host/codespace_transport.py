@@ -435,10 +435,8 @@ async def provision_execution_checkout(target: dict, transport, *, prelude: str 
 
 
 def codespace_child_preparer(target, transport, *, prelude, controller_cwd,
-                             prepare_plugins, append_plugin_dirs, copilot_args=None):
+                             prepare_plugins, append_plugin_dirs):
     """Share the authenticated checkout/preparation barrier across fresh/recovery."""
-    session_args = tuple(copilot_args or ())
-
     async def prepare_codespace_child(argv):
         await provision_execution_checkout(target, transport, prelude=prelude)
         workspace = target.get("workspace_folder") or ""
@@ -455,10 +453,7 @@ def codespace_child_preparer(target, transport, *, prelude, controller_cwd,
             target, transport, target.get("workspace_folder") or None,
             prelude=prelude, controller_cwd=controller_cwd,
         )
-        command = append_plugin_dirs(target["acp_command"], directories)
-        if session_args:
-            command += " " + shlex.join(session_args)
-        return ["bash", "-lc", prelude + command]
+        return ["bash", "-lc", prelude + append_plugin_dirs(target["acp_command"], directories)]
     return prepare_codespace_child
 
 
