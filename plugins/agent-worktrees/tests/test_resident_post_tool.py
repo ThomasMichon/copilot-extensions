@@ -248,7 +248,7 @@ def test_posix_resident_timeout_and_slow_fallback_share_one_deadline(
         with pytest.raises(ProcessLookupError):
             os.kill(int(pid_file.read_text()), 0)
     finally:
-        if pid_file.exists():
+        if sys.platform != "win32" and pid_file.exists():
             try:
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
             except ProcessLookupError:
