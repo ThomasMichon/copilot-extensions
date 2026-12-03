@@ -8,14 +8,16 @@ being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
 The [plain-issue-link audit](journal/2026/12.02-plain-issue-links-and-seven-proposed-corrections.md)
-and [exact finite frame](graph/plain-issue-url-audit-20261202.json) identify
-36 additional CLOSED issue leads. Seven whole original/discussion comparisons
-support proposed corrections to other-contributor tracking retirements, not
+and [exact finite frame](graph/plain-issue-url-audit-20261202.json) classify
+all 36 additional CLOSED issue leads after whole original/discussion reads:
+24 supported historical explanations, five owner contexts and seven proposed
+corrections to other-contributor tracking retirements, not
 performed effects: #8773/#8774/#8775/#8777/#8780/#8781/#9025. Current receiving
 metadata preserves four OPEN parents and the actual prior #10852 amendment.
 Review, fresh effect guards and the required-workflow policy boundary remain;
-no issue or credit has changed. Twenty-eight human leads and one automation
-report lead still require individual research.
+no issue or credit has changed. The actual later #13136 successor retains
+#9387 after #4681's tracking retirement; no new whole-ROOT qualification follows.
+The #11506 producer and settled source completion are reused without a new unit.
 
 The [canonical citation audit and verified author correction](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
 and [exact finite frame](graph/canonical-citation-audit-20261202.json) distinguish
