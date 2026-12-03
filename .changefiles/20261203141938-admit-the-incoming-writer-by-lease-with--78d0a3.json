@@ -1,0 +1,9 @@
+{
+  "comment": "Admit the incoming writer by lease with bounded legacy-writer exclusion and auth-handoff completion",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
