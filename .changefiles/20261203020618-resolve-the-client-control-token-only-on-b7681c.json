@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve the client control token only on the first request that needs control authority, so emitter ticks and other non-control commands no longer run the control-token command on every invocation, and trim the queue engine from the CLI parser import path.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
