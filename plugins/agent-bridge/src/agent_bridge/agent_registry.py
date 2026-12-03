@@ -191,7 +191,7 @@ def _detect_local_machine(
 
     The full OS hostname is tried first; its first DNS label is a fallback only
     when the full spelling matches nothing, so an mDNS/FQDN hostname such as
-    ``borealis.local`` still finds a registry entry keyed ``borealis``.
+    ``box.local`` still finds a registry entry keyed ``box``.
     """
     import socket
 

@@ -11,11 +11,11 @@ from agent_bridge.topology import MachineConfig, SshEnvironment
 @pytest.mark.parametrize("platform", ["linux", ""])
 def test_fqdn_hostname_falls_back_to_its_first_label(platform: str) -> None:
     machine = MachineConfig(
-        key="borealis", display_name="Borealis", execution_platform=platform,
-        ssh_environments=[SshEnvironment("linux", "borealis", shell="bash")],
+        key="box", display_name="Box", execution_platform=platform,
+        ssh_environments=[SshEnvironment("linux", "box", shell="bash")],
     )
     with patch.object(agent_registry, "_detect_platform", return_value="linux"), \
-            patch("socket.gethostname", return_value="borealis.local"):
+            patch("socket.gethostname", return_value="box.local"):
         current, _ = agent_registry._detect_local_machine({machine.key: machine})
     assert current is machine
 
