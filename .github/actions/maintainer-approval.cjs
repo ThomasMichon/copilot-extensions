@@ -109,20 +109,13 @@ function digest(value) {
   return "maintainer-approval:" + crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-// Publishes one completed check on the head and settles every earlier owned
-// run to the same conclusion, so a stale success never coexists with a newer
-// failure.
-async function settle({ github, context, headSha, conclusion, output, external }) {
-  const existing = (await github.paginate(github.rest.checks.listForRef, {
-    ...context.repo, ref: headSha, check_name: CONTEXT, filter: "all", per_page: 100,
-  })).filter(ownedCheck);
-  await github.rest.checks.create({
-    ...context.repo, name: CONTEXT, head_sha: headSha, external_id: external,
-    status: "completed", conclusion, output,
-    details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-  });
-  for (const check of existing) {
-    if (check.conclusion === conclusion && check.external_id === external) continue;
+// Completes this run's pending check and settles every earlier owned run on
+// the head to the same conclusion, so a stale success never coexists with a
+// newer failure.
+async function settle({ github, context, existing, startedId, conclusion, output, external }) {
+  const checks = [{ id: startedId }, ...existing.filter((check) => check.id !== startedId)];
+  for (const check of checks) {
+    if (check.status === "completed" && check.conclusion === conclusion && check.external_id === external) continue;
     await github.rest.checks.update({
       ...context.repo, check_run_id: check.id, external_id: external,
       status: "completed", conclusion, output,
@@ -144,10 +137,23 @@ async function stableEvaluation(github, context, headSha, attempts) {
 }
 
 // Publishes the aggregate decision for one head; callers serialize per head.
-// If the evaluation itself fails, the head fails closed: any earlier owned
-// success is settled to failure before the error is rethrown.
+// A pending check is created before anything is read, so the head fails
+// closed if the evaluation errors or the job dies: an error settles it (and
+// any earlier owned success) to failure before rethrowing, and a killed job
+// leaves it pending.
 async function publishHead({ github, context, core, headSha, attempts = 3 }) {
   if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
+  const existing = (await github.paginate(github.rest.checks.listForRef, {
+    ...context.repo, ref: headSha, check_name: CONTEXT, filter: "all", per_page: 100,
+  })).filter(ownedCheck);
+  const { data: started } = await github.rest.checks.create({
+    ...context.repo, name: CONTEXT, head_sha: headSha, status: "in_progress",
+    external_id: digest({ head: headSha, run: context.runId, pending: true }),
+    output: { title: "Evaluating maintainer approval", summary: "Re-reading the pull request and its reviews." },
+    details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+  });
+  const finish = (conclusion, output, external) =>
+    settle({ github, context, existing, startedId: started.id, conclusion, output, external });
   let evaluated;
   try {
     evaluated = await stableEvaluation(github, context, headSha, attempts);
@@ -155,24 +161,26 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
     const summary = `The maintainer-approval evaluation failed: ${error.message} ` +
       "Re-run the workflow or wait for the next pull request signal.";
     try {
-      await settle({ github, context, headSha, conclusion: "failure",
-        output: { title: "Maintainer approval could not be evaluated", summary },
-        external: digest({ head: headSha, error: error.message }) });
+      await finish("failure", { title: "Maintainer approval could not be evaluated", summary },
+        digest({ head: headSha, error: error.message }));
       core.info(`${headSha}: failure - ${summary}`);
     } catch (settleError) {
-      core.warning?.(`Could not fail ${headSha} closed: ${settleError.message}`);
+      core.warning?.(`Could not settle ${headSha} as failed (its pending check still blocks): ${settleError.message}`);
     }
     throw error;
   }
   if (!evaluated) {
-    core.info(`No open ${BASE} pull request currently has head ${headSha}; nothing to publish.`);
+    const summary = `No open ${BASE} pull request currently has this head; reopening one re-evaluates it.`;
+    await finish("failure", { title: "No open pull request on this head", summary },
+      digest({ head: headSha, open: false }));
+    core.info(`${headSha}: failure - ${summary}`);
     return null;
   }
   const conclusion = evaluated.ok ? "success" : "failure";
   const output = { title: evaluated.ok ? "Maintainer approval satisfied" : "Maintainer approval required",
     summary: evaluated.summary };
-  await settle({ github, context, headSha, conclusion, output,
-    external: digest({ snapshot: evaluated.snapshot, ok: evaluated.ok, summary: evaluated.summary }) });
+  await finish(conclusion, output,
+    digest({ snapshot: evaluated.snapshot, ok: evaluated.ok, summary: evaluated.summary }));
   core.info(`${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")}): ${conclusion} - ${evaluated.summary}`);
   return { head: headSha, numbers: evaluated.numbers, conclusion };
 }

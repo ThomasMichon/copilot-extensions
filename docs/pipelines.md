@@ -1159,10 +1159,11 @@ evaluated per head: when several open Dev PRs share a head, it passes only if
 every one of them passes, and its summary names each PR. Evaluations of one
 head are serialized, and each re-reads the live reviews until two consecutive
 snapshots agree before publishing, so a review landing mid-evaluation cannot
-be overwritten by a stale result. If an evaluation itself fails (an API
-error, or reviews that keep changing), the head fails closed: a failing
-check is published and any earlier success on that head is settled to
-failure. A push re-evaluates PRs left on the departed head as well as the
+be overwritten by a stale result. Each evaluation first publishes a pending
+check, so the head fails closed: an evaluation error (an API failure, or
+reviews that keep changing) settles it and any earlier success on that head
+to failure, a killed job leaves it pending, and a head no open PR uses any
+more fails until a reopened PR re-evaluates it. A push re-evaluates PRs left on the departed head as well as the
 new one, and a merged change to `dev`'s `.github/CODEOWNERS` (the roster)
 re-evaluates every open Dev head, running the reviewed definition on `dev`.
 
