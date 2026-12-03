@@ -1,0 +1,87 @@
+{
+  "schema": "backlog-reconciliation.plain-issue-url-audit",
+  "attribution": "The following contribution was assisted using Copilot.",
+  "version": 1,
+  "date": "2026-12-02",
+  "journal": "../journal/2026/12.02-plain-issue-links-and-seven-proposed-corrections.md",
+  "scope": "A finite plain-issue-URL lead set and seven proposed authorship corrections, not universal campaign coverage or performed tracker effects.",
+  "index": {
+    "source_revision": "acb4d99b1b6c38c1f55f470444fb8159cee8703b",
+    "source_path": "efforts/active/backlog-reconciliation",
+    "distinct_public_issue_and_comment_urls": 1511,
+    "comment_cited_issue_ids": 688,
+    "plain_cited_issue_ids": 742,
+    "already_audited_positive_reference_case_not_repeated": [9327],
+    "additional_typed_closed_issues": [
+      8689, 8702, 8735, 8773, 8774, 8775, 8777, 8780, 8781,
+      8862, 8951, 9025, 9048, 9056, 9082, 9095, 9233, 9255,
+      9277, 9333, 9348, 9358, 9364, 9387, 11506, 11766,
+      11798, 11803, 12049, 12117, 12272, 12276, 12928, 12939,
+      15205, 15216
+    ],
+    "actual_pull_requests": 0,
+    "complete_current_roster_members": 15,
+    "human_actor_metadata_qualified": 35,
+    "automation_origin_qualification_pending": [11506],
+    "not_body_admission_or_campaign_attribution": true
+  },
+  "seven_case_reassessment": {
+    "whole_originals_read": 7,
+    "complete_comments_read": 7,
+    "row_columns": ["issue", "actual_prior_campaign_comment", "preserved_receiver"],
+    "rows": [
+      [8773, 6672599047, 4193],
+      [8774, 6672601571, 4193],
+      [8775, 6670658996, 4023],
+      [8777, 6672608118, 8776],
+      [8780, 6675987621, "effort:dispatch-fleet-reliability-recovery"],
+      [8781, 6675990711, "effort:dispatch-fleet-reliability-recovery"],
+      [9025, 6671166980, 2464]
+    ],
+    "current_state": "CLOSED",
+    "current_state_reason": "NOT_PLANNED",
+    "judgment": "Other contributors' requests were explicitly retired as subordinate tracking, not fulfilled product outcomes. Planned receiving does not satisfy the campaign's fulfilled-request rule.",
+    "proposed_state": "OPEN",
+    "proposed_state_reason": "REOPENED",
+    "proposed_disclosed_corrections": 7,
+    "historical_retirement_credits_to_withdraw_after_verified_effects": 7,
+    "reviewed_proposal_and_fresh_effect_guards_required": true,
+    "actual_corrections": 0,
+    "actual_reopens": 0,
+    "actual_credit_withdrawals": 0,
+    "not_a_current_code_failure_or_no_fix_claim": true
+  },
+  "preserved_receiving_metadata": {
+    "open_issue_receivers": [4193, 4023, 8776, 2464],
+    "actual_prior_receiving_pr": 10852,
+    "actual_prior_receiving_merge": "81c9efeadfc2eb26c3a0cb97a4e85295802c671c",
+    "receiver_or_effort_root_bodies_read_here": 0,
+    "not_new_whole_root_qualification_or_custody_transfer": true
+  },
+  "remaining_finite_research": {
+    "human_leads": [
+      8689, 8702, 8735, 8862, 8951, 9048, 9056, 9082, 9095,
+      9233, 9255, 9277, 9333, 9348, 9358, 9364, 9387, 11766,
+      11798, 11803, 12049, 12117, 12272, 12276, 12928, 12939,
+      15205, 15216
+    ],
+    "automation_report_leads": [11506],
+    "individual_original_and_source_controls_still_required": true
+  },
+  "effects": {
+    "issue_comments": 0,
+    "issue_state_changes": 0,
+    "new_completion_check_units": 0,
+    "product_or_native_execution": 0,
+    "workflow_or_security_policy_changes": 0,
+    "source_or_resource_custody_changes": 0
+  },
+  "completion": {
+    "effort_done": false,
+    "remaining_plan_gates": 5,
+    "remaining_global_validation_gates": 10,
+    "publication_policy_report": 15292,
+    "new_whole_open_census": false,
+    "last_complete_whole_open_count": 600
+  }
+}

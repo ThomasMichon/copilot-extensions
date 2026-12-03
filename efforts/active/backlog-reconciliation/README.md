@@ -7866,6 +7866,9 @@ incumbent parent check state remains unchanged.
   identities with disjoint explicit judgments. This is not completion of the
   older marker-index gaps or the separately reported required-workflow policy
   blocker; parent publication and universal historical gates remain open.
+  The distinct [plain-issue-link frontier](journal/2026/12.02-plain-issue-links-and-seven-proposed-corrections.md)
+  identifies 36 further leads and seven proposed other-contributor corrections;
+  review and fresh effect gates remain, with no tracker or credit changes.
   The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
   and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
   support 151 existing explanations, not new closures or product acceptance.
