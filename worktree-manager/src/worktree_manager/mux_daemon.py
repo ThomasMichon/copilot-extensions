@@ -176,8 +176,9 @@ def publish_live_observation(
     ensure_monitor: bool = True,
     request_deadline_s: float = mux_daemon_live.LIVE_REQUEST_DEADLINE_S,
     boot_wait_s: float = mux_daemon_live.LIVE_BOOT_WAIT_S,
+    status_monitor_lock: Callable[[], Path | None] | None = None,
 ) -> dict[str, Any]:
-    lock = _status_monitor_lock_path()
+    lock = (status_monitor_lock or _status_monitor_lock_path)()
     if lock is None:
         return _monitor_unavailable()
     return mux_live_with_boot(
@@ -229,12 +230,13 @@ def remove_managed_mapping(
 
 
 def _republish_live_mappings(
-    registry: MuxMappingRegistry,
-    *,
-    ensure_monitor: bool,
+    registry: MuxMappingRegistry, *, ensure_monitor: bool,
+    status_monitor_lock: Callable[[], Path | None] | None = None,
 ) -> bool:
+    extra = {} if status_monitor_lock is None else {"status_monitor_lock": status_monitor_lock}
     return mux_daemon_live.republish_live_mappings(
-        registry, ensure_monitor=ensure_monitor, publish=publish_live_observation,
+        registry, ensure_monitor=ensure_monitor,
+        publish=lambda entry, **kwargs: publish_live_observation(entry, **kwargs, **extra),
     )
 
 
@@ -859,6 +861,8 @@ def run_daemon_foreground(
         iterations = 0
         published_monitor_generation: str | None = None
         last_live_republish_at: float | None = None
+        monitor_lock = mux_daemon_live.StatusMonitorLockCache(_status_monitor_lock_path)
+        lock_refresher = mux_daemon_process.LockRefresher(lock, write_lock_data)
         try:
             while True:
                 if lease is None:
@@ -902,7 +906,7 @@ def run_daemon_foreground(
                                 # Evidence/configuration I/O never holds routing authority.
                                 runtime.activate_restart_recovery()
                 if lease is not None:
-                    write_lock_data(lock, runtime.lock_extra())
+                    lock_refresher.refresh(runtime.lock_extra())
                 runtime.sync_self_retire()
                 if lease is not None:
                     runtime.picker_sessions.pump()
@@ -915,7 +919,7 @@ def run_daemon_foreground(
                                 runtime.recovery_observer.observe(runtime.registry)
                 else:
                     runtime.restart_notifications.pause()
-                status_monitor_lock = _status_monitor_lock_path()
+                status_monitor_lock = monitor_lock()
                 status_monitor_data = (
                     mux_daemon_live.read_lock_data(status_monitor_lock)
                     if status_monitor_lock is not None
@@ -935,7 +939,7 @@ def run_daemon_foreground(
                     with runtime.loop_mutation():
                         republished = runtime.republish_enabled and _republish_live_mappings(
                             runtime.registry,
-                            ensure_monitor=False,
+                            ensure_monitor=False, status_monitor_lock=monitor_lock,
                         )
                     if republished:
                         last_live_republish_at = now

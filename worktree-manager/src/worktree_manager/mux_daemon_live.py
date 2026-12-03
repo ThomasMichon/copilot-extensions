@@ -58,6 +58,49 @@ def status_monitor_lock_path() -> Path | None:
     return None if root is None else root / "status-monitor.lock"
 
 
+STATUS_MONITOR_LOCK_TTL_S = 60.0
+STATUS_MONITOR_LOCK_MISS_TTL_S = 10.0
+
+
+class StatusMonitorLockCache:
+    """Resident-loop memo of :func:`status_monitor_lock_path`.
+
+    Resolving the installed agent-worktrees slot evaluates installation
+    policy, reads version markers and probes every candidate slot, so a
+    once-per-second poll must not repeat it on every tick. The lock lives in
+    the plugin root, which a version cutover does not move; a TTL bounds
+    staleness for rarer root moves, and a vanished root directory forces an
+    early re-resolve. A missing status-monitor lock file is an ordinary
+    "monitor not running" state and deliberately does not invalidate.
+    """
+
+    def __init__(
+        self,
+        resolve: Callable[[], Path | None] = status_monitor_lock_path,
+        *,
+        ttl_s: float = STATUS_MONITOR_LOCK_TTL_S,
+        miss_ttl_s: float = STATUS_MONITOR_LOCK_MISS_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._resolve = resolve
+        self._ttl_s = ttl_s
+        self._miss_ttl_s = miss_ttl_s
+        self._clock = clock
+        self._path: Path | None = None
+        self._resolved_at: float | None = None
+
+    def __call__(self) -> Path | None:
+        now = self._clock()
+        if self._resolved_at is not None:
+            path = self._path
+            ttl = self._miss_ttl_s if path is None else self._ttl_s
+            if now - self._resolved_at < ttl and (path is None or path.parent.is_dir()):
+                return path
+        self._path = self._resolve()
+        self._resolved_at = now
+        return self._path
+
+
 def status_monitor_generation(data: dict | None) -> str | None:
     if not isinstance(data, dict):
         return None
