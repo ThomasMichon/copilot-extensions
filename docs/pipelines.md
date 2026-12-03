@@ -1144,13 +1144,15 @@ directly, as a check run on the PR's current head:
   the check until that Maintainer approves or the review is dismissed.
 
 The Maintainer roster is the root `*` entry of `.github/CODEOWNERS` on
-`dev`, never the PR head. The workflow runs from the default branch
-(`pull_request_target` / `workflow_run`) and loads the evaluator from
-`github.workflow_sha`; it never executes PR content. Review events reach it
-through the token-less "Maintainer approval review signal" workflow, because
-fork-PR review runs cannot write check runs. If a first-time contributor's
-signal run waits for Actions approval, run **Maintainer approval** manually
-with the PR number.
+`dev`, never the PR head. PR activity and review events fire the token-less
+"Maintainer approval signal" workflow; **Maintainer approval** then runs via
+`workflow_run` from the default branch and loads the evaluator from
+`github.workflow_sha`, so it never executes PR content. It deliberately avoids
+`pull_request_target`, which public repositories restrict unless an Actions
+policy allows it. Editing the signal workflow in a PR can only withhold the
+signal, leaving the check missing rather than passing. If a first-time
+contributor's signal run waits for Actions approval, run **Maintainer
+approval** manually with the PR number.
 
 **Rollout (staged):** until the ruleset switch below, the check is advisory
 and the CODEOWNERS review gate above still applies. The switch happens only
@@ -1457,6 +1459,8 @@ contributions do not restart an executing source-admission run.
 | `unit-effect-guard-native.yml` | Path-gated `pull_request` → `dev`, `workflow_dispatch` | Fixed Linux/Windows routes qualify real audit-guard thread interleaving under a 120-second caller-owned boundary, with exact-source and cleanup checks. Ordinary units still refuse thread starts. |
 | `copilot-code-review.yml` | `workflow_dispatch`; official Copilot Code Review setup after default-branch publication | The `copilot-setup-steps` job preserves hosted review capacity with literal `ubuntu-latest`, with no checkout or dependency setup; Copilot supplies its own checkout afterward. It does not change the coding-agent fallback. The independently guarded `copilot-extensions-review` ARC role remains available only for an explicit reviewed route change, not additive overflow. A default-branch selector change requires an activation decision and an observed managed-review canary. |
 | `workflow-lockdown-guard.yml` | `pull_request_target` → `dev` (including body/label edits), `push` → `main`, `workflow_dispatch` | Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, Maintainer-only review fallback, and synchronize-only departed-head refresh. Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
+| `maintainer-approval-signal.yml` | `pull_request` → `dev`, `pull_request_review` | Token-less signal with no permissions; wakes `maintainer-approval.yml`. |
+| `maintainer-approval.yml` | `workflow_run` (signal), `workflow_dispatch` | Publishes the author-aware `maintainer-approval` check run on the PR head from the default-branch evaluator. No PR code executes. |
 | `source-attribution-departures.yml` | `pull_request_target` (`closed`, `edited`) | Trusted metadata-only refresh for closed dev PRs and retargets away from dev, without a new-base filter. Synchronize refresh shares the existing trusted Dev entrypoint. Publishes no required-context skipped jobs and never executes PR content. |
 | `base-branch-reminder.yml` | `pull_request_target` → `main` | Hosts the trusted `main source gate`, the existing one-time retarget reminder, and identifier reporting for owner-authored PRs that pass admission. Gate permissions are contents-read only; any checkout is pinned trusted main, and PR commits are fetched only as Git data. No PR code executes. This replaces main-PR CI admission and post-CI scanning. |
 | `trusted-ci.yml` | `workflow_dispatch` | Routing metadata only: the old self-hosted PR integration route is retired; hardened periodic Linux integration belongs to `windows-coverage-rotation.yml`. |

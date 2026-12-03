@@ -10,19 +10,17 @@
 #                              approval) on the current head is enough;
 #   * a Maintainer's latest CHANGES_REQUESTED review blocks either case.
 #
-# Trust model (same as workflow-lockdown-guard.yml): `pull_request_target`
-# and `workflow_run` always run the definition from the default branch
-# (`main`), and the evaluator is loaded from `github.workflow_sha`, never the
-# PR head. PR content is only read as inert API data. The Maintainer roster is
-# read from the base branch's CODEOWNERS.
-#
-# Review events: a `pull_request_review` run from a fork PR gets a read-only
-# token and cannot publish a check run, so reviews are bridged through the
-# token-less "Maintainer approval review signal" workflow and re-evaluated
-# here via `workflow_run`. The bridge payload only selects which PRs to
-# re-evaluate; every decision re-reads the PR and its reviews from the API.
-# If a first-time contributor's review-signal run is waiting for approval,
-# dispatch this workflow manually with the PR number.
+# Trust model: the token-less "Maintainer approval signal" workflow fires on
+# PR activity and reviews; this workflow then runs via `workflow_run`, which
+# always uses the definition from the default branch (`main`) and loads the
+# evaluator from `github.workflow_sha`, never the PR head. The signal payload
+# only selects which PRs to re-evaluate; every decision re-reads the PR and
+# its reviews from the API, and the Maintainer roster comes from the base
+# branch's CODEOWNERS. PR content is only read as inert API data.
+# `pull_request_target` is deliberately not used: public repositories restrict
+# it unless an Actions policy allows it, and the check must not depend on that.
+# If a first-time contributor's signal run is waiting for approval, dispatch
+# this workflow manually with the PR number.
 #
 # The job is deliberately NOT named `maintainer-approval`: the required
 # context is the check run this job creates, and a job of the same name would
@@ -30,11 +28,8 @@
 name: Maintainer approval
 
 on:
-  pull_request_target:
-    branches: [dev]
-    types: [opened, reopened, synchronize, edited, ready_for_review]
   workflow_run:
-    workflows: ["Maintainer approval review signal"]
+    workflows: ["Maintainer approval signal"]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -51,7 +46,6 @@ permissions:
 concurrency:
   group: >-
     maintainer-approval-${{ github.repository }}-${{
-      github.event.pull_request.number ||
       inputs.pull_request_number ||
       github.event.workflow_run.head_sha }}
   cancel-in-progress: false
@@ -78,9 +72,7 @@ jobs:
               await gate.reconcileHead({ github, context, core, headSha: run.head_sha, numbers });
               return;
             }
-            const raw = context.eventName === "workflow_dispatch" ?
-              context.payload.inputs.pull_request_number :
-              String(context.payload.pull_request.number);
+            const raw = context.payload.inputs.pull_request_number;
             if (!/^[1-9][0-9]*$/.test(String(raw || "").trim())) {
               core.setFailed(`Invalid pull request number: ${raw}`);
               return;

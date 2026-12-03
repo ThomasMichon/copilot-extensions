@@ -1,0 +1,23 @@
+# Token-less bridge: PR activity and reviews only need to wake the trusted
+# "Maintainer approval" workflow, which re-evaluates via `workflow_run`.
+# This runs from the PR head (fork runs get a read-only token), so it does no
+# work, reads no PR content and requests no permissions. Editing it can only
+# withhold the signal, which leaves the required check missing rather than
+# passing.
+name: Maintainer approval signal
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "Pull request activity on the current head."
