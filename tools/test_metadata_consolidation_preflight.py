@@ -95,7 +95,8 @@ const scenarios = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
       },
     };
     const context = { eventName: "workflow_run", repo: { owner: "owner", repo: "project" },
-      payload: { workflow_run: { name: signal.SIGNAL, head_sha: NEW,
+      payload: { workflow_run: { path: signal.SIGNAL_PATH, head_sha: NEW,
+        name: "Pull request signal " + (action === "synchronize" ? OLD : ""),
         display_title: "Pull request signal " + (action === "synchronize" ? OLD : ""),
         pull_requests: [{ number: 1 }] } } };
     const { pulls: selected } = await signal.resolvePulls({ github, context, base: "dev" });

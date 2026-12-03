@@ -29,7 +29,7 @@ function pr(number, sha, { state = "open", base = "dev", login = "someone" } = {
 }
 
 function runContext(run) {
-  return { eventName: "workflow_run", repo, payload: { workflow_run: { name: signal.SIGNAL, ...run } },
+  return { eventName: "workflow_run", repo, payload: { workflow_run: { name: `${signal.SIGNAL} `, path: signal.SIGNAL_PATH, ...run } },
     serverUrl: "https://github.com", runId: 1 };
 }
 
@@ -62,8 +62,15 @@ test("a push away from a shared head also selects the peer left on the departed 
   }
 });
 
+test("accepts the signal by workflow path whatever its run name", () => {
+  for (const name of ["Pull request signal ", `Pull request signal ${HEAD}`]) {
+    assert.equal(signal.selection(runContext({ name, head_sha: OTHER })).headSha, OTHER);
+  }
+});
+
 test("rejects other triggering workflows, malformed heads and dispatch numbers", () => {
-  assert.throws(() => signal.selection({ eventName: "workflow_run", payload: { workflow_run: { name: "CI", head_sha: HEAD } } }));
+  assert.throws(() => signal.selection({ eventName: "workflow_run", payload: { workflow_run: { name: "CI", path: ".github/workflows/ci.yml", head_sha: HEAD } } }));
+  assert.throws(() => signal.selection({ eventName: "workflow_run", payload: { workflow_run: { name: signal.SIGNAL, head_sha: HEAD } } }));
   assert.throws(() => signal.selection(runContext({ head_sha: "main" })));
   assert.throws(() => signal.selection({ eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "1;x" } } }));
   assert.throws(() => signal.selection({ eventName: "pull_request_target", payload: {} }));
