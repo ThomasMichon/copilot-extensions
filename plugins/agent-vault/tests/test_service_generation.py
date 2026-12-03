@@ -189,7 +189,7 @@ def test_ready_writer_supersedes_while_retaining_unsettled_resume_custody(
             predecessor.custody = None
         return recovered
 
-    predecessor = SimpleNamespace(custody=pin, recover=recover)
+    predecessor = SimpleNamespace(custody=pin, recover=recover, exited=lambda: True)
     monkeypatch.setattr(controller, "predecessor", predecessor)
     transfers = []
 

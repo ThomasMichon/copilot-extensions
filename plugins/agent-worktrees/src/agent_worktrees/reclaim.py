@@ -252,10 +252,22 @@ def _session_cwd(entry: Path) -> str:
 
 
 def _lock_pids(entry: Path) -> list[int]:
-    """Parse the pids from a session dir's ``inuse.<pid>.lock`` files."""
+    """Parse the pids from a session dir's ``inuse.<pid>.lock`` files.
+
+    One ``scandir`` pass rather than a ``glob`` (the resident monitor runs this
+    over every session-state directory each sweep); ``normcase`` keeps the
+    platform case rules ``Path.glob`` applied."""
     pids: list[int] = []
-    for lock_file in entry.glob("inuse.*.lock"):
-        parts = lock_file.stem.split(".")
+    try:
+        with os.scandir(entry) as items:
+            names = [item.name for item in items]
+    except OSError:
+        return pids
+    for name in names:
+        folded = os.path.normcase(name)
+        if not (folded.startswith("inuse.") and folded.endswith(".lock")):
+            continue
+        parts = Path(name).stem.split(".")
         if len(parts) >= 2:
             try:
                 pids.append(int(parts[1]))
