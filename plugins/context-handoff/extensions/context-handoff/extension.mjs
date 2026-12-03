@@ -94,6 +94,20 @@ import {
 import { createEmergencyLog, installEmergencyDiagnostics } from "./crash-diagnostics.mjs";
 import { createNativeContextObserver, nativePressurePrompt } from "./native-context.mjs";
 import { nativePressureDeferred } from "./native-pressure.mjs";
+import {
+  DEFAULT_EVENT_LOG_THRESHOLDS,
+  EVENT_LOG_SIDECAR_FILE_NAME,
+  createEventLogProbe,
+  eventLogLevelRank,
+  eventLogPath,
+  eventLogPressure,
+  eventLogRecommendation,
+  mergeQueuedEventLogNudge,
+  resolveQueuedEventLogNudge,
+  formatEventLogSize,
+  readNotifiedEventLogLevel,
+  writeNotifiedEventLogLevel,
+} from "./event-log-pressure.mjs";
 import { registerNativePromptReceiptObservation } from "./prompt-receipt.mjs";
 import { registerIntentObservation } from "./intent-observation.mjs";
 import { readCanonicalGoal, resolveIntentCwd } from "./intent-goal.mjs";
@@ -229,6 +243,86 @@ let sessionOverride = null;
 let sessionOverrideFor = undefined;
 let overrideWarningShown = false;
 let configRefreshInFlight = null;
+
+// Session event-log size pressure (see event-log-pressure.mjs). Independent of
+// token pressure and of native deferral: compaction and context-only rollover
+// never shrink events.jsonl. One throttled stat() per evaluation; fail-open.
+const eventLogProbe = createEventLogProbe();
+let eventLogNotified = null;
+let eventLogNotifiedFor = undefined;
+let pendingEventLogNudge = null;
+
+function eventLogSidecarPath() {
+  return state.sessionId
+    ? join(SESSION_STATE_ROOT, state.sessionId, EVENT_LOG_SIDECAR_FILE_NAME)
+    : null;
+}
+
+function notifiedEventLogLevel() {
+  const sid = state.sessionId ?? null;
+  if (eventLogNotifiedFor !== sid) {
+    eventLogNotifiedFor = sid;
+    const sidecar = eventLogSidecarPath();
+    eventLogNotified = sidecar ? readNotifiedEventLogLevel(sidecar) : null;
+  }
+  return eventLogNotified;
+}
+
+async function currentEventLogPressure({ fresh = false } = {}) {
+  const sizeBytes = await eventLogProbe.size(
+    eventLogPath(SESSION_STATE_ROOT, state.sessionId),
+    { fresh },
+  );
+  try {
+    return eventLogPressure(sizeBytes, handoffConfig.eventLog ?? DEFAULT_EVENT_LOG_THRESHOLDS);
+  } catch {
+    return eventLogPressure(sizeBytes);
+  }
+}
+
+async function queueEventLogNudge() {
+  const pressure = await currentEventLogPressure();
+  if (!pressure.level) return;
+  const rank = eventLogLevelRank(pressure.level);
+  if (rank <= eventLogLevelRank(notifiedEventLogLevel())) return;
+  pendingEventLogNudge = mergeQueuedEventLogNudge(pendingEventLogNudge, pressure);
+}
+
+// Delivered at most once per tier per session (the sidecar survives module
+// reloads). Mode off and a session pause suppress it like the token nudges.
+function deliverEventLogNudge() {
+  const pending = pendingEventLogNudge;
+  pendingEventLogNudge = null;
+  if (!pending) return;
+  if (!automaticPressureHandlingEnabled(handoffConfig.mode) || currentOverride().paused) return;
+  const nudge = resolveQueuedEventLogNudge(
+    pending,
+    handoffConfig.eventLog ?? DEFAULT_EVENT_LOG_THRESHOLDS,
+    notifiedEventLogLevel(),
+  );
+  if (!nudge) return;
+  // Recorded up front so concurrent idles cannot double-deliver; rolled back
+  // below if the prompt never reaches the agent, so a later update retries.
+  const previous = notifiedEventLogLevel();
+  eventLogNotified = nudge.level;
+  const sidecar = eventLogSidecarPath();
+  if (sidecar) writeNotifiedEventLogLevel(sidecar, nudge.level, nudge.sizeBytes);
+  const recommendation = eventLogRecommendation(nudge);
+  session.log(
+    `[Context Handoff] ${recommendation}`,
+    nudge.level === "rollover" ? { level: "warning" } : undefined,
+  );
+  session.send({
+    prompt: `[Context Handoff -- automated] ${recommendation}`,
+    source: "system",
+  }).catch((e) => {
+    if (eventLogNotified === nudge.level) {
+      eventLogNotified = previous;
+      if (sidecar) writeNotifiedEventLogLevel(sidecar, previous, null);
+    }
+    session.log(`[Context Handoff] event-log nudge send failed: ${e.message}`, { level: "warning" });
+  });
+}
 async function observeNativeContext(fresh = false) {
   const revision = state.windowRevision;
   const observation = await nativeObserver.observe(state.cwd || process.cwd(), { fresh });
@@ -1204,7 +1298,9 @@ const session = await joinSession({
         "force as a percent like '65' / '65%', or tokens like '160k' / '160000t'). " +
         "Lowering thresholds, resuming, and clearing are operator-only via the " +
         "/handoff-pressure command. Changes last for this session only and are " +
-        "never written to config. Manual handoff tools are unaffected.",
+        "never written to config. Manual handoff tools are unaffected. 'status' " +
+        "also reports this session's events.jsonl size against its advisory/" +
+        "rollover thresholds.",
       skipPermission: true,
       parameters: {
         type: "object",
@@ -1747,7 +1843,9 @@ async function refreshHandoffConfig() {
           session.log(
             `[Context Handoff] Reloaded config from ${result.config.configPath ?? "defaults"}: ` +
             `mode ${result.config.mode}, native_pressure ${result.config.nativePressure}, ` +
-            `thresholds ${describeThresholds(result.config.thresholds)}.`,
+            `thresholds ${describeThresholds(result.config.thresholds)}, ` +
+            `event_log ${result.config.eventLog?.advisoryMb ?? DEFAULT_EVENT_LOG_THRESHOLDS.advisoryMb}/` +
+            `${result.config.eventLog?.rolloverMb ?? DEFAULT_EVENT_LOG_THRESHOLDS.rolloverMb} MB.`,
           );
           rearmTiersAboveUsage();
           revalidatePendingNudge();
@@ -1797,7 +1895,15 @@ function automaticHandlingStatus(override, by) {
   return "active";
 }
 
-function pressureStatusText() {
+function eventLogStatusLine(pressure) {
+  const thresholds = `advisory ${pressure.advisoryMb} MB, rollover ${pressure.rolloverMb} MB`;
+  if (pressure.sizeBytes == null) return `- Session event log: size unknown (${thresholds}).`;
+  const line = `- Session event log: ${formatEventLogSize(pressure.sizeBytes)} (${thresholds}).`;
+  const recommendation = eventLogRecommendation(pressure);
+  return recommendation ? `${line} ${recommendation}` : line;
+}
+
+function pressureStatusText(eventLog = null) {
   const override = currentOverride();
   const usage = formatContextUsage(state.currentTokens, state.tokenLimit);
   const by = override.updatedBy ? ` (set by the ${override.updatedBy})` : "";
@@ -1812,6 +1918,7 @@ function pressureStatusText() {
     `- Automatic pressure handling: ${automaticHandlingStatus(override, by)}.`,
     `- Context: ${usage.utilization} (${usage.tokens}).`,
   ];
+  if (eventLog) lines.push(eventLogStatusLine(eventLog));
   if (overrideActive(override)) {
     lines.push("- The override applies to this session only; `/handoff-pressure clear` removes it.");
   }
@@ -1830,7 +1937,9 @@ async function applyPressureOverride(request, actor) {
   });
   if (!result.ok) return { ok: false, text: result.message };
   const action = String(request.action).toLowerCase();
-  if (action === "status") return { ok: true, text: pressureStatusText() };
+  if (action === "status") {
+    return { ok: true, text: pressureStatusText(await currentEventLogPressure({ fresh: true })) };
+  }
 
   sessionOverride = result.override;
   sessionOverrideFor = state.sessionId ?? null;
@@ -1852,7 +1961,7 @@ async function applyPressureOverride(request, actor) {
   revalidatePendingNudge();
   retryLatestUsage();
   const note = persisted ? "" : "\n- Note: kept in memory only (session folder unavailable).";
-  return { ok: true, text: `${pressureStatusText()}${note}` };
+  return { ok: true, text: `${pressureStatusText(await currentEventLogPressure())}${note}` };
 }
 
 session.on("session.idle", async (event) => {
@@ -1874,6 +1983,7 @@ session.on("session.idle", async (event) => {
       return;
     }
   }
+  deliverEventLogNudge();
   if (!pendingNudge) return;
   if (currentOverride().paused) {
     dropPendingNudge();
@@ -1962,6 +2072,8 @@ async function handleUsage(event) {
     persistState();
     return;
   }
+  await queueEventLogNudge();
+  if (revision !== state.windowRevision) return;
   const settings = liveSettingsRevision;
   const observation = await observeNativeContext();
   if (revision !== state.windowRevision) return;

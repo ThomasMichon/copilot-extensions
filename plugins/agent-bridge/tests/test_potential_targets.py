@@ -75,7 +75,7 @@ def placement_state(monkeypatch: pytest.MonkeyPatch) -> Any:
         provider, _NamespaceState.OK,
         [{"name": "container:venue", "supports_worktrees": False, "state": "stopped",
           "env": {"private": "do-not-project"}, "copilot_args": ["private"]}],
-        time.monotonic() - 120,
+        time.monotonic() - 3600,
     )
     monkeypatch.setattr(roster, "get_snapshot", forbidden)
     session = SimpleNamespace(

@@ -7,7 +7,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, cast
 from uuid import UUID
 
 from machine_transport import detect_platform
@@ -20,6 +20,11 @@ from .restart_evidence import (
 
 
 log = logging.getLogger(__name__)
+
+# Completion-based owner-probe cadence. Evidence has no age-based freshness
+# contract; each cycle samples one subject round-robin, so this only bounds how
+# soon a newly live mapping's first positive evidence is captured.
+RESTART_OBSERVATION_INTERVAL_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -58,7 +63,7 @@ def native_epoch() -> HostEpoch:
         raise RecoveryEvidenceError("Native boot/environment identity is unavailable.") from exc
 
 
-def _owner_probe(project: str, worktree_id: str, native_session_id: str | None) -> dict:
+def _owner_probe(project: str, worktree_id: str, native_session_id: str | None) -> dict[str, Any]:
     args = ["session-role", "--hosting-evidence", "--worktree-id", worktree_id, "--json"]
     if native_session_id is not None:
         args.extend(("--session-id", native_session_id))
@@ -67,7 +72,7 @@ def _owner_probe(project: str, worktree_id: str, native_session_id: str | None) 
     )
 
 
-def _mapping_identity(entry: dict) -> tuple:
+def _mapping_identity(entry: dict[str, Any]) -> tuple[Any, ...]:
     return tuple(entry.get(key) for key in (
         "project", "worktree_id", "worktree_path", "mux_session",
         "session_incarnation", "mapping_revision", "live",
@@ -75,23 +80,23 @@ def _mapping_identity(entry: dict) -> tuple:
 
 
 class RestartObserver:
-    """At most one owner probe per 20 seconds, inside the active daemon lease."""
+    """At most one owner probe per 60 seconds, inside the active daemon lease."""
 
     def __init__(
         self, root: Path, *, epoch: HostEpoch | None = None,
-        owner_probe: Callable[[str, str, str | None], dict] = _owner_probe,
+        owner_probe: Callable[[str, str, str | None], dict[str, Any]] = _owner_probe,
     ) -> None:
         self.journal = RecoveryJournal(root)
         self.epoch = epoch
         self.owner_probe = owner_probe
-        self.last_result: dict = {"applied": False, "reason": "not-observed"}
-        self.startup_result: dict = {"candidates": [], "automatic_eligible": False}
+        self.last_result: dict[str, Any] = {"applied": False, "reason": "not-observed"}
+        self.startup_result: dict[str, Any] = {"candidates": [], "automatic_eligible": False}
         self._next_attempt_at = 0.0
         self._last_key: tuple[str, str] | None = None
         self._startup_complete = False
         self._storage_recovery = False
 
-    def startup(self, *, recover_existing: bool = False) -> dict:
+    def startup(self, *, recover_existing: bool = False) -> dict[str, Any]:
         """Freeze previous-epoch evidence before ordinary mux reconciliation.
 
         Inspection creates no launch intent, claims or enrollment. Incomplete
@@ -131,7 +136,7 @@ class RestartObserver:
             log.warning("Restart evidence startup blocked: %s", exc)
         return self.startup_result
 
-    def _lifecycle_exit(self, owner: dict, row: dict) -> dict:
+    def _lifecycle_exit(self, owner: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
         evidence = PositiveEvidence(**row["last_positive"])
         if (
             not evidence.lifecycle_qualified
@@ -199,7 +204,7 @@ class RestartObserver:
         started = time.monotonic() if now is None else now
         if started < self._next_attempt_at:
             return
-        self._next_attempt_at = started + 20.0
+        self._next_attempt_at = started + RESTART_OBSERVATION_INTERVAL_S
         try:
             if not self._startup_complete:
                 self.startup(recover_existing=self._storage_recovery)
@@ -211,11 +216,11 @@ class RestartObserver:
                 key: entry for key, entry in mappings.items()
                 if entry["live"] and entry.get("session_incarnation")
             }
-            rows = {
+            rows: dict[tuple[str, str], dict[str, Any]] = {
                 (row["last_positive"]["project"], row["last_positive"]["worktree_id"]): row
                 for row in self.journal.snapshot()
             }
-            keys = sorted(entries.keys() | {
+            keys: list[tuple[str, str]] = sorted(entries.keys() | {
                 key for key, row in rows.items()
                 if row["disposition"] != "intentional" and not row["end_consumed"]
             })
@@ -230,7 +235,9 @@ class RestartObserver:
             entry = entries.get(key)
             previous_row = rows.get(key)
             previous = previous_row["last_positive"] if previous_row is not None else None
-            owner = self.owner_probe(*key, previous["native_session_id"] if previous else None)
+            owner = self.owner_probe(
+                key[0], key[1], previous["native_session_id"] if previous else None,
+            )
             if not isinstance(owner, dict):
                 self.last_result = {"applied": False, "reason": "owner-unconfirmed"}
                 return
@@ -238,7 +245,8 @@ class RestartObserver:
                 owner.get("schema") != "native-hosting-evidence"
                 or type(owner.get("version")) is not int or owner["version"] != 1
                 or owner.get("worktree_id") != key[1]
-                or owner.get("worktree_path") != (entry or previous)["worktree_path"]
+                or owner.get("worktree_path")
+                != cast("dict[str, Any]", entry or previous)["worktree_path"]
                 or owner.get("platform") != self.epoch.platform
             ):
                 raise ValueError("Native hosting owner returned incompatible evidence")
@@ -295,4 +303,4 @@ class RestartObserver:
             # Real slow probes do not pull the next attempt closer; test clocks
             # use explicit monotonic values without sleeping.
             if now is None:
-                self._next_attempt_at = time.monotonic() + 20.0
+                self._next_attempt_at = time.monotonic() + RESTART_OBSERVATION_INTERVAL_S
