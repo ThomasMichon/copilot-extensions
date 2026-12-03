@@ -29,8 +29,10 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, BinaryIO
 
 from .source_config import default_root
 from .mux_file_lock import _try_lock_file_once as _try_lock_file_once, _unlock_file
@@ -70,7 +72,7 @@ _LOCK_RETRY_INTERVAL_S = 0.2
 if sys.platform == "win32":
     import msvcrt
 
-    def _lock_file(fh) -> None:
+    def _lock_file(fh: BinaryIO) -> None:
         fh.seek(0, os.SEEK_END)
         if fh.tell() == 0:
             fh.write(b"\0")
@@ -89,7 +91,7 @@ if sys.platform == "win32":
 else:
     import fcntl
 
-    def _lock_file(fh) -> None:
+    def _lock_file(fh: BinaryIO) -> None:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
 
 _UNCONDITIONAL = object()
@@ -100,7 +102,7 @@ def registry_path(root: Path | None = None) -> Path:
     return (root if root is not None else default_root()) / "mux-mapping.json"
 
 
-def _normalize_mapping_entry(payload: dict) -> dict:
+def _normalize_mapping_entry(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate + normalize one mapping-registration payload. Raises
     ``ValueError`` for anything structurally malformed. Shape mirrors the
     documented ``mux-live-v1`` payload plus ``mux_bin`` -- the one field
@@ -166,7 +168,7 @@ def _normalize_mapping_entry(payload: dict) -> dict:
     return entry
 
 
-def _normalize_panes(raw) -> list[dict]:
+def _normalize_panes(raw: object) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
     normalized = []
@@ -200,9 +202,9 @@ class MuxMappingRegistry:
     def _lock_file_path(self) -> Path:
         return self._path.with_suffix(self._path.suffix + ".lock")
 
-    def _interprocess_lock(self):
+    def _interprocess_lock(self) -> contextlib.AbstractContextManager[None]:
         @contextlib.contextmanager
-        def _cm():
+        def _cm() -> Iterator[None]:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with open(self._lock_file_path(), "a+b") as fh:
                 _lock_file(fh)
@@ -213,7 +215,7 @@ class MuxMappingRegistry:
 
         return _cm()
 
-    def _read_all(self, *, strict: bool = False) -> dict[tuple[str, str], dict]:
+    def _read_all(self, *, strict: bool = False) -> dict[tuple[str, str], dict[str, Any]]:
         try:
             raw = self._path.read_text(encoding="utf-8")
             data = json.loads(raw)
@@ -227,7 +229,7 @@ class MuxMappingRegistry:
             if strict:
                 raise ValueError("mux registry is not a mapping list")
             return {}
-        entries: dict[tuple[str, str], dict] = {}
+        entries: dict[tuple[str, str], dict[str, Any]] = {}
         for entry in data:
             if not isinstance(entry, dict):
                 if strict:
@@ -245,7 +247,7 @@ class MuxMappingRegistry:
                 entries[key] = normalized
         return entries
 
-    def _write_all(self, entries: dict[tuple[str, str], dict]) -> None:
+    def _write_all(self, entries: dict[tuple[str, str], dict[str, Any]]) -> None:
         payload = list(entries.values())
         tmp_fd, tmp_path = tempfile.mkstemp(
             prefix=self._path.name + ".", suffix=".tmp", dir=str(self._path.parent)
@@ -261,7 +263,7 @@ class MuxMappingRegistry:
                 pass
             raise
 
-    def _register_locked(self, payload: dict, entries: dict[tuple[str, str], dict]) -> dict:
+    def _register_locked(self, payload: dict[str, Any], entries: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
         entry = _normalize_mapping_entry(payload)
         key = (entry["project"], entry["worktree_id"])
         current = entries.get(key)
@@ -292,14 +294,14 @@ class MuxMappingRegistry:
         self._write_all(entries)
         return {"applied": True, "revision": entry["mapping_revision"]}
 
-    def register(self, payload: dict) -> dict:
+    def register(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Validate, apply the monotonic-revision guard, and persist one
         mapping entry. Returns ``{"applied": bool, ...}``."""
         with self._interprocess_lock():
             entries = self._read_all()
             return self._register_locked(payload, entries)
 
-    def register_next(self, payload: dict, *, expected: object = _UNCONDITIONAL) -> dict:
+    def register_next(self, payload: dict[str, Any], *, expected: object = _UNCONDITIONAL) -> dict[str, Any]:
         """Like :meth:`register`, but allocate ``mapping_revision`` under the
         registry lock. Explicit ``expected`` fences the reconciled snapshot;
         ``None`` fences absence. Omission preserves unconditional registration."""
@@ -348,7 +350,7 @@ class MuxMappingRegistry:
                 payload["mapping_revision"] = next_revision
             return self._register_locked(payload, entries)
 
-    def discover(self, payload: dict, *, expected: dict | None = None) -> dict:
+    def discover(self, payload: dict[str, Any], *, expected: dict[str, Any] | None = None) -> dict[str, Any]:
         """CAS admission after native proof, retaining same-incarnation tombstones."""
         entry = _normalize_mapping_entry(dict(
             payload, mapping_revision=1,
@@ -367,7 +369,7 @@ class MuxMappingRegistry:
             )
             if (
                 (current is None) != (expected is None)
-                or (current is not None and any(
+                or (current is not None and expected is not None and any(
                     current.get(field) != expected.get(field) for field in identity
                 ))
             ):
@@ -408,7 +410,7 @@ class MuxMappingRegistry:
         session_incarnation: str | None = None,
         pane_id: str | None = None,
         exit_code: int | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Tombstone (``live: false``) rather than delete a mapping entry
         (Copilot review finding): deleting it outright loses the
         monotonic-revision high-water mark the wire contract depends on --
@@ -569,7 +571,7 @@ class MuxMappingRegistry:
         mapping_revision: int,
         mux_session: str,
         session_incarnation: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Atomically update just the ``attached_clients`` field on an
         existing mapping entry, under this registry's own interprocess lock
         -- guarded by identity (``mapping_revision`` + ``mux_session`` +
@@ -609,7 +611,7 @@ class MuxMappingRegistry:
             self._write_all(entries)
             return {"applied": True, "changed": True}
 
-    def get(self, project: str, worktree_id: str, *, strict: bool = False) -> dict | None:
+    def get(self, project: str, worktree_id: str, *, strict: bool = False) -> dict[str, Any] | None:
         with self._interprocess_lock():
             entries = self._read_all(strict=strict)
         entry = entries.get((project, worktree_id))
@@ -638,7 +640,7 @@ class MuxMappingRegistry:
             entries[key] = current
             self._write_all(entries)
 
-    def snapshot(self) -> dict[tuple[str, str], dict]:
+    def snapshot(self) -> dict[tuple[str, str], dict[str, Any]]:
         with self._interprocess_lock():
             entries = self._read_all()
         return {key: dict(entry) for key, entry in entries.items()}
@@ -655,7 +657,7 @@ class MuxMappingRegistry:
 # ---------------------------------------------------------------------------
 
 
-def register_mapping(payload: dict, root: Path | None = None) -> dict:
+def register_mapping(payload: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
     """Register or update one worktree's mux mapping. Pure disk operation
     (see the module docstring for why this never talks to the resident
     daemon process) -- safe to call whether or not a daemon is currently
@@ -665,8 +667,8 @@ def register_mapping(payload: dict, root: Path | None = None) -> dict:
 
 
 def register_next_mapping(
-    payload: dict, root: Path | None = None, *, expected: object = _UNCONDITIONAL,
-) -> dict:
+    payload: dict[str, Any], root: Path | None = None, *, expected: object = _UNCONDITIONAL,
+) -> dict[str, Any]:
     """Register with an optional lookup-snapshot fence; omitted means unconditional."""
     registry = MuxMappingRegistry(registry_path(root))
     return registry.register_next(payload, expected=expected)
@@ -682,7 +684,7 @@ def remove_mapping(
     pane_id: str | None = None,
     exit_code: int | None = None,
     root: Path | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Remove one worktree's mux mapping (see :meth:`MuxMappingRegistry.remove`)."""
     registry = MuxMappingRegistry(registry_path(root))
     return registry.remove(
@@ -698,16 +700,19 @@ def remove_mapping(
 
 def get_mapping(
     project: str, worktree_id: str, root: Path | None = None, *, strict: bool = False,
-) -> dict | None:
+) -> dict[str, Any] | None:
     registry = MuxMappingRegistry(registry_path(root))
     return registry.get(project, worktree_id, strict=strict)
 
 
 #: Live-mapping keep-alive cadence: republish was restart-only (generation
 #: change), aging a mapping out of the monitor's 45s-stale cache forever
-#: absent a restart. Kept well under (no in-process import -- see
-#: mux_daemon's own docstring) ``mux_link.MAPPING_STALE_AFTER_SECONDS`` (45.0).
-LIVE_MAPPING_BACKSTOP_INTERVAL_S = 20.0
+#: absent a restart. Kept under (no in-process import -- see mux_daemon's
+#: own docstring) ``mux_link.MAPPING_STALE_AFTER_SECONDS`` (45.0) with room
+#: for the daemon's 1s tick and a failed pass (which leaves the timestamp
+#: unchanged so the next tick retries). Generation changes still republish
+#: immediately; this only bounds the keep-alive, so it must not approach 45s.
+LIVE_MAPPING_BACKSTOP_INTERVAL_S = 30.0
 
 
 def live_mapping_republish_due(

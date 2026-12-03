@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, cast
 
 from agent_procutil import spawn_daemon
 from agent_procutil.daemon_instances import DaemonInstanceSpec
@@ -29,16 +29,101 @@ from .. import engine_client
 from ..manager_config import automatic_maintenance_enabled
 from ..mux_daemon_process import scrub_session_credentials, selected_root
 
+#: The agent-worktrees status monitor prunes ``picker-*.json`` roots older
+#: than its own 30s threshold and idle-exits without one, so the writer
+#: cadence must stay well inside that reader's window. Raising it needs the
+#: engine-side reader raised first and deployed everywhere (readers before
+#: writers), or a mixed install would flap the monitor between exit and
+#: respawn.
 _PICKER_HEARTBEAT_INTERVAL = 10.0
 _PICKER_STALE_AFTER = 30.0
 _LOCK_SCHEMA = 1
+ENGINE_SLOT_TTL_S = 60.0
+ENGINE_SLOT_MISS_TTL_S = 10.0
 
 
-def _engine_runtime_home() -> Path:
-    slot = agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
+def _resolve_engine_slot() -> Path | None:
+    return agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
+
+
+def _runtime_home_for(slot: Path | None) -> Path:
     if slot is not None:
         return slot.parent.parent
     return agent_plugin_runtime.legacy_plugin_root("agent-worktrees")
+
+
+def _engine_prefix_for(slot: Path | None) -> str | None:
+    if slot is None:
+        return None
+    python = agent_plugin_runtime._slot_python(slot)
+    return os.path.realpath(python.parent.parent) if python is not None else None
+
+
+def _marker_signature(slot: Path | None) -> tuple[int, int, int] | None:
+    if slot is None:
+        return None
+    try:
+        stat = (slot.parent.parent / "current-version").stat()
+    except OSError:
+        return None
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+class EngineSlotCache:
+    """Heartbeat-lifetime memo of the installed agent-worktrees slot.
+
+    Resolving the slot evaluates installation policy, reads version markers
+    and probes candidate slots; the Picker heartbeat used to repeat that
+    twice on every tick. A version cutover rewrites the install root's
+    ``current-version`` marker, so every use re-stats that marker and the
+    slot directory and re-resolves immediately when either changed. The TTL
+    only bounds rarer changes that leave the marker alone (installation
+    policy), and :meth:`refresh` lets a caller force a fresh answer before
+    acting on a mismatch.
+    """
+
+    def __init__(
+        self,
+        resolve: Callable[[], Path | None] = _resolve_engine_slot,
+        *,
+        ttl_s: float = ENGINE_SLOT_TTL_S,
+        miss_ttl_s: float = ENGINE_SLOT_MISS_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._resolve = resolve
+        self._ttl_s = ttl_s
+        self._miss_ttl_s = miss_ttl_s
+        self._clock = clock
+        self._slot: Path | None = None
+        self._prefix: str | None = None
+        self._marker: tuple[int, int, int] | None = None
+        self._resolved_at: float | None = None
+
+    def _fresh(self, now: float) -> bool:
+        if self._resolved_at is None:
+            return False
+        slot = self._slot
+        ttl = self._miss_ttl_s if slot is None else self._ttl_s
+        if now - self._resolved_at >= ttl:
+            return False
+        return slot is None or (slot.is_dir() and _marker_signature(slot) == self._marker)
+
+    def refresh(self) -> tuple[Path | None, str | None]:
+        slot = self._resolve()
+        self._slot = slot
+        self._prefix = _engine_prefix_for(slot)
+        self._marker = _marker_signature(slot)
+        self._resolved_at = self._clock()
+        return slot, self._prefix
+
+    def __call__(self) -> tuple[Path | None, str | None]:
+        if self._fresh(self._clock()):
+            return self._slot, self._prefix
+        return self.refresh()
+
+
+def _engine_runtime_home() -> Path:
+    return _runtime_home_for(_resolve_engine_slot())
 
 
 def _roots_dir() -> Path:
@@ -50,11 +135,7 @@ def _status_monitor_lock_path() -> Path:
 
 
 def _current_engine_prefix() -> str | None:
-    slot = agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
-    if slot is None:
-        return None
-    python = agent_plugin_runtime._slot_python(slot)
-    return os.path.realpath(python.parent.parent) if python is not None else None
+    return _engine_prefix_for(_resolve_engine_slot())
 
 
 def status_monitor_enabled() -> bool:
@@ -79,15 +160,17 @@ def _caller_has_mux() -> bool:
     return bool(shutil.which("psmux") or shutil.which("tmux"))
 
 
-def _monitor_lock_satisfies_current_runtime(data: dict | None) -> bool:
+def _monitor_lock_satisfies_current_runtime(
+    data: dict[str, Any] | None, *, current_prefix: Callable[[], str | None] | None = None,
+) -> bool:
     if not (_lock_is_live(data) and isinstance(data, dict)):
         return False
     if data.get("mux") is False and _caller_has_mux():
         return False
-    current_prefix = _current_engine_prefix()
+    prefix = (current_prefix or _current_engine_prefix)()
     other_prefix = data.get("prefix")
-    if current_prefix and isinstance(other_prefix, str) and other_prefix:
-        return os.path.realpath(other_prefix) == os.path.realpath(current_prefix)
+    if prefix and isinstance(other_prefix, str) and other_prefix:
+        return os.path.realpath(other_prefix) == os.path.realpath(prefix)
     return True
 
 
@@ -111,10 +194,27 @@ def _spawn_status_monitor(base: list[str]) -> bool:
         return False
 
 
-def ensure_status_monitor_running() -> bool:
+def _cached_monitor_satisfies(slot_cache: EngineSlotCache) -> bool:
+    slot, prefix = slot_cache()
+    data = _read_lock(_runtime_home_for(slot) / "status-monitor.lock")
+    if _monitor_lock_satisfies_current_runtime(data, current_prefix=lambda: prefix):
+        return True
+    # Never spawn on a memoized answer: re-resolve so a replacement decision
+    # always compares against the runtime selected right now.
+    fresh_slot, fresh_prefix = slot_cache.refresh()
+    if fresh_slot == slot and fresh_prefix == prefix:
+        return False
+    data = _read_lock(_runtime_home_for(fresh_slot) / "status-monitor.lock")
+    return _monitor_lock_satisfies_current_runtime(data, current_prefix=lambda: fresh_prefix)
+
+
+def ensure_status_monitor_running(*, slot_cache: EngineSlotCache | None = None) -> bool:
     if not automatic_maintenance_enabled() or not status_monitor_enabled():
         return False
-    if _monitor_lock_satisfies_current_runtime(_read_lock(_status_monitor_lock_path())):
+    if slot_cache is not None:
+        if _cached_monitor_satisfies(slot_cache):
+            return True
+    elif _monitor_lock_satisfies_current_runtime(_read_lock(_status_monitor_lock_path())):
         return True
     base = engine_client.engine_base_command()
     if not base:
@@ -126,13 +226,14 @@ def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        windows_ctypes = cast(Any, ctypes)
+        kernel32 = windows_ctypes.WinDLL("kernel32", use_last_error=True)
         handle = kernel32.OpenProcess(0x1000, False, pid)
         if handle:
             kernel32.CloseHandle(handle)
             return True
-        error = ctypes.get_last_error()
-        return error == 5
+        error = windows_ctypes.get_last_error()
+        return bool(error == 5)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -156,7 +257,7 @@ def _start_time_windows(pid: int) -> str | None:
     from ctypes import wintypes
 
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -210,9 +311,9 @@ def _start_time_posix(pid: int) -> str | None:
     return token if token.isdigit() else None
 
 
-def _write_lock(path: Path, *, pid: int | None = None, extra: dict | None = None) -> bool:
+def _write_lock(path: Path, *, pid: int | None = None, extra: dict[str, Any] | None = None) -> bool:
     owner = os.getpid() if pid is None else pid
-    payload: dict = {
+    payload: dict[str, Any] = {
         "schema": _LOCK_SCHEMA,
         "pid": owner,
         "start_time": _process_start_time(owner),
@@ -238,7 +339,7 @@ def _write_lock(path: Path, *, pid: int | None = None, extra: dict | None = None
         return False
 
 
-def _read_lock(path: Path) -> dict | None:
+def _read_lock(path: Path) -> dict[str, Any] | None:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -250,7 +351,7 @@ def _read_lock(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _lock_is_live(data: dict | None) -> bool:
+def _lock_is_live(data: dict[str, Any] | None) -> bool:
     if not isinstance(data, dict):
         return False
     pid = data.get("pid")
@@ -345,7 +446,7 @@ def live_picker_projects(*, now: float | None = None, stale_after: float = _PICK
         project = data.get("project") if isinstance(data, dict) else None
         created_at = data.get("created_at") if isinstance(data, dict) else None
         try:
-            fresh = now - float(created_at) <= stale_after
+            fresh = now - float(cast(Any, created_at)) <= stale_after
         except (TypeError, ValueError):
             fresh = False
         if (
@@ -362,11 +463,15 @@ def live_picker_projects(*, now: float | None = None, stale_after: float = _PICK
     return projects
 
 
-def start_picker_monitor_root(project: str | None = None):
+def start_picker_monitor_root(project: str | None = None) -> PickerHeartbeat | None:
     if not automatic_maintenance_enabled() or not status_monitor_enabled():
         return None
     try:
-        root = PickerHeartbeat(project or context.project(), ensure_monitor=ensure_status_monitor_running)
+        slot_cache = EngineSlotCache()
+        root = PickerHeartbeat(
+            project or context.project(),
+            ensure_monitor=lambda: ensure_status_monitor_running(slot_cache=slot_cache),
+        )
         if not root.start():
             return None
         return root

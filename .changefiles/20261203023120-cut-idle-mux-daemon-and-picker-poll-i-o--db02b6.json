@@ -1,0 +1,9 @@
+{
+  "comment": "Cut idle mux-daemon and Picker poll I/O: 60 s attached-client and restart observation cycles with one shared native inventory per cycle, journal snapshot reuse while unchanged, 30 s live-mapping backstop, and a revalidated Picker engine-slot memo.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
