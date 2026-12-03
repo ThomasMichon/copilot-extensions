@@ -16,7 +16,8 @@ re-evaluated in process with the provider's own installation-context module,
 the payload's gate files, the runtime-slot markers, the selected interpreter,
 uv and the bridge's environment. Any difference, error or unreadable input
 sends the read back through the gate. Replayed reads skip only the gate's own
-boot-trace records. Windows and non-payload commands always use the gate.
+boot-trace records. Windows and non-payload commands always use the gate, as
+do reads while ``BASH_ENV`` is set, since every gate run sources that script.
 """
 
 from __future__ import annotations
@@ -173,6 +174,9 @@ class NamespaceLaunchPlanner:
     def accepts(self, command: Sequence[str], arguments: Sequence[str]) -> bool:
         """Whether this read targets a payload binstub whose gate offers plans."""
         if os.name != "posix" or list(arguments) != ["namespace-list"] or len(command) != 1:
+            return False
+        if os.environ.get("BASH_ENV"):
+            # Every gate run sources this script; its contents are not fingerprinted.
             return False
         if tuple(command) != self._command:
             self._command, self._payload = tuple(command), None

@@ -348,3 +348,24 @@ async def test_resolver_list_replays_through_active_reader(
 
     assert names == [["agent@payload:clean"]] * 3
     assert provider.passes == 2
+
+
+@pytest.mark.asyncio
+async def test_bash_env_keeps_reads_on_gate(
+    provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    startup = tmp_path / "bash-env.sh"
+    startup.write_text("export FAKE_AGENT=agent\n", encoding="utf-8")
+    monkeypatch.setenv("BASH_ENV", str(startup))
+    resolver = CliNamespaceResolver("codespace", "fake", None, command=[str(provider.shim)])
+
+    async def names() -> list[str]:
+        resolver.invalidate_list_cache()
+        return [agent.name for agent in await resolver.list()]
+
+    for _ in range(3):
+        assert await names() == ["agent@payload:clean"]
+    startup.write_text("export FAKE_AGENT=other\n", encoding="utf-8")
+
+    assert await names() == ["other@payload:clean"]
+    assert provider.passes == 4
