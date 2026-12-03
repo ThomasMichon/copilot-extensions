@@ -7,16 +7,18 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, ContextManager, Iterable
+from typing import Any, Callable, ContextManager, Iterable
 
 import yaml
 
 from . import allocation_link_discovery as discovery, owned_worktree as allocation
-from . import config as cfg, tracking
+from . import tracking
+from .config_cache import ConfigCacheSession
 from .tracking_allocation_write import apply_worktree_allocation
 
 CAPABILITY = "worktree-allocation-linker-v1"
 _LOG = logging.getLogger(__name__)
+_LINK_POLL_S = 60.0
 _DISCOVERY_FAILURES = (
     OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError, yaml.YAMLError,
 )
@@ -35,6 +37,10 @@ def _may_hold_allocation(claim: tracking.ResourceClaim) -> bool:
     )
 
 
+def _backoff(failures: int) -> float:
+    return min(_LINK_POLL_S, 5.0 * (1 << min(failures, 4)))
+
+
 @dataclass(frozen=True)
 class Candidate:
     project: str
@@ -42,7 +48,7 @@ class Candidate:
     path: Path
     token: str
 
-    def request(self) -> dict:
+    def request(self) -> dict[str, Any]:
         return {
             "schema": allocation.SCHEMA, "version": allocation.VERSION,
             "operation": "reconcile", "input": {"token": self.token},
@@ -54,7 +60,7 @@ class AllocationLinkRuntime:
     """Only retries exact existing responsibility; never creates or cancels."""
 
     def __init__(
-        self, *, elected: Callable[[], bool], context_lock: ContextManager,
+        self, *, elected: Callable[[], bool], context_lock: ContextManager[object],
         wake: threading.Event, now: Callable[[], float] = time.monotonic,
     ) -> None:
         self._elected, self._context_lock, self._wake, self._now = elected, context_lock, wake, now
@@ -66,7 +72,8 @@ class AllocationLinkRuntime:
         self._finished = threading.Event()
         self._finished.set()
         self._candidates: dict[tuple[str, str], Candidate] = {}
-        self._retry: dict[tuple[str, str], tuple[float, int]] = {}
+        # key -> (next attempt due, consecutive unproductive attempts, last phase)
+        self._retry: dict[tuple[str, str], tuple[float, int, str | None]] = {}
         self._discover: dict[str, float] = {}
         self._startup_pending: set[str] = set()
         self._initialized = False
@@ -112,7 +119,10 @@ class AllocationLinkRuntime:
                     malformed = True
                     _LOG.warning("Allocation creator authority unavailable for %s: %s", project, type(exc).__name__)
                     continue
-                if claim.metadata_opaque or not allocation.valid_metadata(metadata):
+                if (
+                    claim.metadata_opaque or not isinstance(metadata, dict)
+                    or not allocation.valid_metadata(metadata)
+                ):
                     malformed = True
                     continue
                 creator = tracking.format_claim_ref(record.execution_machine, record.repo, record.worktree_id)
@@ -171,14 +181,14 @@ class AllocationLinkRuntime:
                 self._next_registry_refresh = self._now() + 60.0
                 self._discovery_error = None
         with self._lock:
-            projects = [
+            due_projects = [
                 project for due, project in sorted(
                     (due, project) for project, due in self._discover.items()
                 ) if due <= self._now()
             ][:budget]
-        for project in projects:
+        for project in due_projects:
             try:
-                with cfg.ConfigCacheSession().scope():
+                with ConfigCacheSession().scope():
                     complete = self.observe(
                         project, discovery.current_records(project), inventory_complete=True,
                     )
@@ -197,10 +207,11 @@ class AllocationLinkRuntime:
         with self._lock:
             if not self._admitting or not self._finished.is_set():
                 return
+            now = self._now()
             due = [
-                (self._retry.get(key, (0.0, 0))[0], key, candidate)
+                (self._retry[key][0] if key in self._retry else 0.0, key, candidate)
                 for key, candidate in self._candidates.items()
-                if self._retry.get(key, (0.0, 0))[0] <= self._now()
+                if key not in self._retry or self._retry[key][0] <= now
             ]
             if not due:
                 return
@@ -240,26 +251,37 @@ class AllocationLinkRuntime:
                 self._wake.set()
 
     def _complete_attempt(
-        self, key: tuple[str, str], candidate: Candidate, result: dict | None, error: str | None,
+        self, key: tuple[str, str], candidate: Candidate, result: dict[str, Any] | None,
+        error: str | None,
     ) -> None:
         with self._lock:
             if self._candidates.get(key) != candidate:
                 return
-            failures = self._retry.get(key, (0.0, 0))[1]
+            _, failures, previous = self._retry.get(key, (0.0, 0, None))
+            phase = result.get("phase") if isinstance(result, dict) else None
+            phase = phase if isinstance(phase, str) else None
             if error is not None:
                 failures += 1
                 self._claim_errors[key] = error
             else:
-                failures = 0
                 self._claim_errors.pop(key, None)
-            delay = min(60.0, 5.0 * 2 ** min(failures, 4)) if error else 60.0
-            if isinstance(result, dict) and result.get("phase") == "bound":
-                delay = 0.0
-            if isinstance(result, dict) and result.get("phase") == "closed":
+            if error is None and phase == "bound" and previous != "bound":
+                # Ask the receiver to acknowledge a fresh binding at once.
+                failures, delay = 0, 0.0
+            elif error is None and phase == "bound":
+                # The receiver has not acknowledged yet; each retry is a remote
+                # round trip that also wakes a full resident sweep, so back off.
+                failures += 1
+                delay = _backoff(failures)
+            elif error is not None:
+                delay = _backoff(failures)
+            else:
+                failures, delay = 0, _LINK_POLL_S
+            if phase == "closed":
                 self._candidates.pop(key, None)
                 self._retry.pop(key, None)
             else:
-                self._retry[key] = (self._now() + delay, failures)
+                self._retry[key] = (self._now() + delay, failures, phase or previous)
         if error is not None:
             _LOG.warning("%s: %s", candidate.owner_ref, error)
 
@@ -275,7 +297,7 @@ class AllocationLinkRuntime:
                 or not self._finished.is_set()
             )
 
-    def health(self) -> dict:
+    def health(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "capabilities": [CAPABILITY],

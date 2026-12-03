@@ -1,0 +1,9 @@
+{
+  "comment": "Resident allocation linker backs off (5s doubling to 60s) while a remote receiver has not yet acknowledged a binding, instead of re-running the remote confirm and a full resident sweep back to back.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
