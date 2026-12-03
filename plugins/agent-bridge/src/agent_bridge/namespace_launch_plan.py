@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import importlib.util
 import json
 import logging
 import os
@@ -293,6 +292,17 @@ class NamespaceLaunchPlanner:
             _stat(slot / "pyvenv.cfg"),
             _stat(slot / ".venv/pyvenv.cfg"),
         )
+        # The gate takes the first executable of these, so a candidate ahead of
+        # the cached interpreter becoming executable must change the plan.
+        for environment in (slot / ".venv", slot):
+            for name in ("bin/python", "Scripts/python.exe"):
+                candidate = environment / name
+                add(
+                    str(candidate),
+                    _stat(candidate, follow=False),
+                    _stat(candidate),
+                    os.access(candidate, os.X_OK),
+                )
         real = os.path.realpath(interpreter)
         add(_stat(interpreter, follow=False), real, _stat(real))
         uv = shutil.which("uv", path=dict(plan.environment).get("PATH", os.defpath))
@@ -306,13 +316,14 @@ class NamespaceLaunchPlanner:
                 return self._module[1]
             name = f"_agent_bridge_launch_plan_ic_{id(self)}"
             path = directory / "installation_context.py"
-            spec = importlib.util.spec_from_file_location(name, path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"installation context is unavailable: {path}")
-            module = importlib.util.module_from_spec(spec)
+            # Compiled in memory: an import loader would cache bytecode inside the
+            # provider's payload snapshot, changing the hash its receipts validate.
+            code = compile(path.read_bytes(), str(path), "exec", dont_inherit=True)
+            module = ModuleType(name)
+            module.__file__ = str(path)
             sys.modules[name] = module
             try:
-                spec.loader.exec_module(module)
+                exec(code, module.__dict__)  # noqa: S102 - the provider's own helper module.
             except BaseException:
                 sys.modules.pop(name, None)
                 raise

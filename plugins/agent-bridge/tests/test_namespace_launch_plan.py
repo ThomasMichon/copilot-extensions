@@ -197,6 +197,37 @@ async def test_admission_input_change_returns_to_gate(
 
 
 @pytest.mark.asyncio
+async def test_preferred_interpreter_becoming_executable_returns_to_gate(
+    provider: Provider,
+) -> None:
+    preferred = provider.slot / ".venv" / "bin" / "python"
+    preferred.parent.mkdir(parents=True)
+    preferred.write_text("", encoding="utf-8")
+    preferred.chmod(0o644)
+    planner, runner = _planner(provider), Runner()
+    await _calls(planner, provider, runner, 3)
+    assert provider.passes == 2
+
+    preferred.chmod(0o755)
+    await planner.run(list(provider.cmd), runner, timeout=30)
+
+    assert provider.passes == 3
+
+
+@pytest.mark.asyncio
+async def test_check_evaluation_writes_no_bytecode_into_payload(
+    provider: Provider, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    planner, runner = _planner(provider), Runner()
+    await _calls(planner, provider, runner, 3)
+
+    assert provider.passes == 2
+    assert not list(provider.payload.rglob("__pycache__"))
+
+
+@pytest.mark.asyncio
 async def test_gate_without_contract_runs_observed_binstub(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
