@@ -131,3 +131,26 @@ def test_end_to_end_a_plugin_contributed_kind_ranks_and_labels_correctly(tmp_pat
     # coincidentally winning a tie on ledger order.
     assert order["bug"] == -1
     assert summary == "ADO bug #2 \u00b7 #1"
+
+
+def test_discover_shares_one_scan_inside_config_cache_scope(tmp_path, monkeypatch):
+    from agent_worktrees import config_cache
+
+    _write(tmp_path, "acme-org/p1", "bug.json", {"kind": "bug", "priority": 1})
+    scans = []
+    original = claim_kinds_registry._scan_claim_kind_contributions
+    monkeypatch.setattr(
+        claim_kinds_registry, "_scan_claim_kind_contributions",
+        lambda root: scans.append(root) or original(root),
+    )
+
+    with config_cache.ConfigCacheSession(ttl=None).scope():
+        first = claim_kinds_registry.effective_pecking_order(tmp_path)
+        first.clear()
+        assert claim_kinds_registry.effective_pecking_order(tmp_path)["bug"] == 1
+        assert claim_kinds_registry.discover_claim_kind_contributions(tmp_path)[0].kind == "bug"
+    assert len(scans) == 1
+
+    claim_kinds_registry.discover_claim_kind_contributions(tmp_path)
+    claim_kinds_registry.discover_claim_kind_contributions(tmp_path)
+    assert len(scans) == 3

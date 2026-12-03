@@ -385,6 +385,20 @@ class TestResolveBoundCopilots:
         rows = reclaim.resolve_bound_copilots()
         assert [r["pid"] for r in rows] == [111]
 
+    def test_fleet_scan_reads_only_lock_names_in_sorted_session_order(self, monkeypatch, tmp_path):
+        _mk_session(tmp_path, "s2", "/w/b", [2])
+        sess = _mk_session(tmp_path, "s1", "/w/a", [1])
+        (sess / "inuse.notapid.lock").write_text("x", encoding="utf-8")
+        (sess / "inuse.3.lock.tmp").write_text("x", encoding="utf-8")
+        (sess / "other.4.lock").write_text("x", encoding="utf-8")
+        (tmp_path / "loose-file").write_text("x", encoding="utf-8")
+        table = {n: {"ppid": 0, "name": "copilot"} for n in (1, 2, 3, 4)}
+        self._patch(monkeypatch, tmp_path, alive={1, 2, 3, 4}, copilots={1, 2, 3, 4},
+                    wt_map={"/w/a": "a", "/w/b": "b"}, table=table)
+        assert reclaim._lock_pids(sess) == [1]
+        rows = reclaim.resolve_bound_copilots()
+        assert [(r["session_id"], r["pid"]) for r in rows] == [("s1", 1), ("s2", 2)]
+
     def test_session_id_prefix_filter(self, monkeypatch, tmp_path):
         _mk_session(tmp_path, "aaaa1111", "/w/a", [1])
         _mk_session(tmp_path, "bbbb2222", "/w/b", [2])

@@ -141,15 +141,24 @@ def discover_claim_kind_contributions(
     """Every valid ``claim-kinds/*.json`` drop-in across every installed
     plugin, in deterministic (sorted plugin path, then sorted filename)
     order. Never raises; an absent/unreadable plugins root or claim-kinds
-    subdirectory simply yields no contributions from that plugin."""
-    root = installed_plugins_dir(plugins_root)
+    subdirectory simply yields no contributions from that plugin.
+
+    Inside an opted-in config-cache scope (the resident status monitor's
+    TTL-bounded per-project session) one scan is shared by every roster row;
+    every other caller scans fresh."""
+    return list(cfg.memoize_in_scope(
+        _scan_claim_kind_contributions, installed_plugins_dir(plugins_root),
+    ))
+
+
+def _scan_claim_kind_contributions(root: Path) -> tuple[ClaimKindContribution, ...]:
     contributions: list[ClaimKindContribution] = []
     if not root.is_dir():
-        return contributions
+        return ()
     try:
         plugin_dirs = sorted(p for p in root.glob("*/*") if p.is_dir())
     except OSError:
-        return contributions
+        return ()
     for plugin_dir in plugin_dirs:
         claim_kinds_dir = plugin_dir / CLAIM_KINDS_SUBDIR
         snapshot = scan_directory(
@@ -161,7 +170,7 @@ def discover_claim_kind_contributions(
         for decision in snapshot.decisions.values():
             if decision.value is not None:
                 contributions.append(decision.value)
-    return contributions
+    return tuple(contributions)
 
 
 def effective_pecking_order(
