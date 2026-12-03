@@ -1092,10 +1092,31 @@ behavior; an already-loaded older extension is not retroactively changed.
 
 | Hook | Trigger | What it does |
 |------|---------|--------------|
-| `preToolUse` | Managed-session tool calls | Runs statelessness, cross-repo, and anchor-write guards from the selected payload/runtime |
-| `postToolUse` | Managed-session tool results | Delivers disposition/binding advisories and invalidates affected resident observations |
+| `preToolUse` | Managed-session write/shell tool calls | Runs statelessness, cross-repo, and anchor-write guards from the selected payload/runtime |
+| `postToolUse` | Managed-session write/shell tool results | Delivers disposition/binding advisories and invalidates affected resident observations |
 | `sessionStart` | Managed-session start | Emits worktree/account/machine context, reload guidance, runtime bootstrap hints, repo-plugin provisioning, project hooks, session registration, anchor hygiene, and provision checks |
 | `sessionEnd` | Managed-session end | Uses original source evidence to close the matching activation, not a replacement; legacy unqualified records retain their prior behavior. Ending an interval does not conclude the resumable session |
+
+### Tool hook scope
+
+Both tool hooks declare a `matcher` naming exactly the guards' write and shell
+tools (`create`, `edit`, `apply_patch`, ..., `bash`, `powershell`, ...). The
+host full-matches it against each tool name before starting the hook, so
+read-only and coordination tools (`view`, `grep`, `glob`, `sql`, `read_bash`,
+`read_agent`, `task`, ...) start no shell, Python or monitor round-trip. A
+plugin test keeps the matcher equal to the guards' tool sets, so no policy
+decision or mutation invalidation is lost. Advisory signals change fidelity:
+
+- The disposition nudge's call counter counts write/shell calls only, so
+  `AGENT_WORKTREES_NUDGE_CALLS` is a write/shell call budget.
+- The time threshold, the late-guidance notice and the binding reminder are
+  delivered at the next write/shell call instead of the next tool call.
+- Read-only stretches no longer renew the resident monitor's idle grace; an
+  idle-exited monitor restarts on the next demand.
+- Contextual-installation diagnostics appear on write/shell calls only.
+
+The opt-in resident pre-tool implementation registers through the SDK and is
+unaffected by the command-hook matcher.
 
 The standalone hook client disables bytecode writes before loading its first
 payload helper, including when session admission returns no-op. Importing the

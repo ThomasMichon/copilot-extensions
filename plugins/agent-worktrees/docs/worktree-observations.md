@@ -272,7 +272,10 @@ advertises `read-hook-demand-v1` in `hook_capabilities` and its process-local
 `hook_generation` through the same bounded discovery record. This support is
 independent of advisory-row availability, reminder opt-out and late guidance.
 It is selected for native Windows prepared read events, including the
-qualified installation-cell subset below.
+qualified installation-cell subset below. Because the tool hooks' `matcher`
+selects only write and shell tools (see the README's tool hook scope), `view`,
+`rg` and `glob` no longer start the hook; recognized read-only shell commands
+still reach this path.
 
 The version-1 notification contains only `version`, `kind`, `token`,
 `hook_generation` and `deadline`; it carries no tool arguments, session content
