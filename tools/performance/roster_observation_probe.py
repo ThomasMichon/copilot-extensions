@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import statistics
@@ -31,6 +32,7 @@ sys.path.insert(0, str(ROOT / "plugins" / "agent-worktrees" / "src"))
 
 from agent_worktrees import display_observation_memo as memo
 from agent_worktrees import git_classification_memo
+from agent_worktrees.git_state_types import WorktreeState
 
 _TIERS = {"hot": memo.HOT, "warm": memo.WARM, "dormant": memo.DORMANT}
 _TAIL_MINIMUM = {"p95": 20, "p99": 100}
@@ -38,6 +40,8 @@ _UNAVAILABLE = {
     "producer_composition": "session, multiplexer, configuration and publication stages are not exercised",
     "visible_frame": "no Picker or roster consumer is attached",
 }
+
+_Worktree = tuple[str, Path, WorktreeState]
 
 
 class _GitStarts:
@@ -78,7 +82,7 @@ def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
-def _fixture(base: Path, count: int) -> list[tuple[str, Path]]:
+def _fixture(base: Path, count: int) -> list[_Worktree]:
     repo = base / "repo"
     repo.mkdir(parents=True)
     _git(repo, "init", "-q", "-b", "main")
@@ -88,22 +92,24 @@ def _fixture(base: Path, count: int) -> list[tuple[str, Path]]:
     _git(repo, "add", "base.txt")
     _git(repo, "commit", "-q", "-m", "base")
     _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-    worktrees: list[tuple[str, Path]] = []
+    worktrees: list[_Worktree] = []
     for index in range(count):
         name = f"wt-{index:03d}"
         path = base / name
         _git(repo, "worktree", "add", "-q", "-b", f"worktree/{name}", str(path), "origin/main")
+        expected = WorktreeState.UNUSED
         if index % 2 == 0:
             (path / f"{name}.txt").write_text(f"{name}\n", encoding="utf-8")
             _git(path, "add", f"{name}.txt")
             _git(path, "commit", "-q", "-m", name)
-        worktrees.append((name, path))
+            expected = WorktreeState.WIP
+        worktrees.append((name, path, expected))
     return worktrees
 
 
-def _index_stamps(worktrees: list[tuple[str, Path]]) -> list[int]:
+def _index_stamps(worktrees: list[_Worktree]) -> list[int]:
     stamps = []
-    for _name, path in worktrees:
+    for _name, path, _expected in worktrees:
         index = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-path", "index"],
             cwd=path, check=True, capture_output=True, text=True,
@@ -112,7 +118,7 @@ def _index_stamps(worktrees: list[tuple[str, Path]]) -> list[int]:
     return stamps
 
 
-def _settle(worktrees: list[tuple[str, Path]]) -> bool:
+def _settle(worktrees: list[_Worktree]) -> bool:
     """Let index refreshes finish so warm sweeps measure reuse, not racy rewrites.
 
     Files written in the same second as their index stay "racily clean", and
@@ -121,10 +127,10 @@ def _settle(worktrees: list[tuple[str, Path]]) -> bool:
     leaves every index untouched.
     """
     time.sleep(1.1)
-    for _name, path in worktrees:
+    for _name, path, _expected in worktrees:
         _git(path, "status", "--porcelain")
     before = _index_stamps(worktrees)
-    for _name, path in worktrees:
+    for _name, path, _expected in worktrees:
         _git(path, "status", "--porcelain")
     return before == _index_stamps(worktrees)
 
@@ -135,7 +141,8 @@ def _summary(values: list[float]) -> dict[str, Any]:
     ordered = sorted(values)
 
     def quantile(q: float) -> float:
-        return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
+        rank = math.ceil(q * len(ordered))
+        return ordered[min(len(ordered), max(1, rank)) - 1]
 
     return {
         "count": len(ordered),
@@ -143,7 +150,7 @@ def _summary(values: list[float]) -> dict[str, Any]:
         "p95": quantile(0.95),
         "p99": quantile(0.99),
         "max": ordered[-1],
-        "quantile_method": "nearest-rank (lower)",
+        "quantile_method": "nearest-rank",
         "tail_qualification": {
             name: "sufficient" if len(ordered) >= minimum else "insufficient"
             for name, minimum in _TAIL_MINIMUM.items()
@@ -151,7 +158,7 @@ def _summary(values: list[float]) -> dict[str, Any]:
     }
 
 
-def _series(worktrees: list[tuple[str, Path]], tier: memo.Tier | None, sweeps: int,
+def _series(worktrees: list[_Worktree], tier: memo.Tier | None, sweeps: int,
             interval: float) -> dict[str, Any]:
     memo.clear()
     git_classification_memo.clear()
@@ -166,22 +173,28 @@ def _series(worktrees: list[tuple[str, Path]], tier: memo.Tier | None, sweeps: i
             cpu_before = time.process_time_ns()
             started = time.perf_counter_ns()
             with _GitStarts() as starts:
-                for name, path in worktrees:
+                for name, path, expected in worktrees:
                     try:
                         if tier is None:
-                            classify = memo.classifier(name, fetch=False)
-                            classify(
+                            info = memo.classifier(name, fetch=False)(
                                 str(path), f"worktree/{name}", fetch=False, remote="origin",
                                 default_branch="main", active_paths=set(),
                             )
                         else:
                             with memo.display_scope({name: tier}):
-                                memo.classifier(name, fetch=False)(
+                                info = memo.classifier(name, fetch=False)(
                                     str(path), f"worktree/{name}", fetch=False, remote="origin",
                                     default_branch="main", active_paths=set(),
                                 )
                     except Exception as exc:  # noqa: BLE001 - reported, never a pass
                         errors.append(f"sweep {sweep} {name}: {type(exc).__name__}: {exc}")
+                        continue
+                    if info.state is not expected:
+                        # An UNKNOWN or otherwise wrong state is incomplete work, not a fast pass.
+                        errors.append(
+                            f"sweep {sweep} {name}: classified {info.state.value}, "
+                            f"expected {expected.value}"
+                        )
             wall_ns = time.perf_counter_ns() - started
             cpu_ns = time.process_time_ns() - cpu_before
             child_after = _child_cpu_ns()
@@ -231,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tiers", default="warm,hot,dormant",
                         help="display tiers to compare with the direct path")
     options = parser.parse_args(argv)
+    # Git resolves relative worktree paths from the fixture repository, not this cwd.
+    options.run_dir = options.run_dir.resolve()
     if options.sweeps < 2:
         parser.error("--sweeps must include at least one warm sweep")
     sizes = [int(size) for size in options.roster_sizes.split(",") if size]

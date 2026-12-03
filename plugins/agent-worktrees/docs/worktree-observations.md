@@ -91,10 +91,12 @@ platform interpreter, then run against a **fresh** directory:
 It builds a real repository with linked worktrees (default rosters of 10 and
 40), classifies each one per sweep directly and under each display tier, and
 writes `report.json` with per-sweep monotonic wall time, process CPU, reaped
-child CPU (unavailable on Windows) and Git starts, plus p50/p95/p99/max for the
-warm sweeps (p95 needs 20 and p99 needs 100 samples, otherwise each is labeled
-insufficient for tail qualification). Indexes are settled before measuring so
-racy index rewrites do not masquerade as changed stamps. The display memo's
+child CPU (unavailable on Windows) and Git starts, plus p50 and nearest-rank
+p95/p99/max for the warm sweeps (p95 needs 20 and p99 needs 100 samples,
+otherwise each is labeled insufficient for tail qualification). Indexes are
+settled before measuring so racy index rewrites do not masquerade as changed
+stamps. Any exception or state other than the fixture's expected WIP/UNUSED is
+recorded as an error and makes the probe exit non-zero. The display memo's
 clock advances by `--interval` per sweep; the classification memo keeps real
 time. Session, multiplexer, configuration and publication stages and any
 visible frame are reported unavailable.
