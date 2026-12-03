@@ -85,7 +85,7 @@ def cmd_daemons(rest: list[str]) -> int:
         print("   session can retain live: true until the next real probe. Shared")
         print("   across every resident daemon for this root, not attributable to")
         print("   one specific pid)")
-        print("  (attached_clients refreshes are attempted every 20 seconds,")
+        print("  (attached_clients refreshes are attempted every 60 seconds,")
         print("   independently of status-option changes and monitor availability.")
         print("   Two mappings per cycle share a two-second probe budget, round-robin.")
         print("   Failed probes preserve the last count; a new mapping may read 0")

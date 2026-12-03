@@ -5,25 +5,30 @@ from __future__ import annotations
 import importlib
 from dataclasses import asdict, replace
 import json
+from pathlib import Path
 import subprocess
 import sys
+from types import ModuleType
+from typing import Any
 
 import pytest
 from agent_procutil import no_window_kwargs
 
+from worktree_manager.mux_attached_clients import AttachedClientObserver
 from worktree_manager.mux_mapping_registry import MuxMappingRegistry
+from worktree_manager.restart_observer import HostEpoch, RestartObserver
 
 
 NATIVE_ID = "00000000-0000-4000-8000-000000000001"
 
 
 @pytest.fixture
-def observer_module():
+def observer_module() -> ModuleType:
     return importlib.import_module("worktree_manager.restart_observer")
 
 
 @pytest.fixture
-def mapping(tmp_path):
+def mapping(tmp_path: Path) -> MuxMappingRegistry:
     registry = MuxMappingRegistry(tmp_path / "mux-mapping.json")
     registry.register({
         "project": "example", "worktree_id": "worktree-one",
@@ -34,7 +39,7 @@ def mapping(tmp_path):
     return registry
 
 
-def owner_result():
+def owner_result() -> dict[str, Any]:
     return {
         "schema": "native-hosting-evidence", "version": 1,
         "confirmed": True, "native_session_id": NATIVE_ID,
@@ -47,7 +52,9 @@ def owner_result():
     }
 
 
-def source_bound_owner(*, ended_at=None, end_reason=None, **changes):
+def source_bound_owner(
+    *, ended_at: str | None = None, end_reason: str | None = None, **changes: Any,
+) -> dict[str, Any]:
     return {
         **owner_result(),
         "activation_ordinal": 1, "source_identity": "native:original",
@@ -65,14 +72,22 @@ def source_bound_owner(*, ended_at=None, end_reason=None, **changes):
     }
 
 
-def build_observer(module, tmp_path, **kwargs):
+def _current(mapping: MuxMappingRegistry) -> dict[str, Any]:
+    entry = mapping.get("example", "worktree-one")
+    assert entry is not None
+    return entry
+
+
+def build_observer(module: ModuleType, tmp_path: Path, **kwargs: Any) -> Any:
     return module.RestartObserver(
         tmp_path, epoch=module.HostEpoch("linux", "environment-one", "boot-one"),
         **kwargs,
     )
 
 
-def test_detached_live_session_is_checkpointed(tmp_path, observer_module, mapping):
+def test_detached_live_session_is_checkpointed(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     observer = build_observer(
         observer_module, tmp_path, owner_probe=lambda *_: owner_result(),
     )
@@ -84,8 +99,8 @@ def test_detached_live_session_is_checkpointed(tmp_path, observer_module, mappin
 
 
 def test_checkpoint_preserves_qualified_worktree_incarnation_and_head_revision(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     owner = source_bound_owner(
         recovery_binding_capability="worktree-head-v1",
         worktree_incarnation="0123456789abcdef", head_revision=17,
@@ -98,8 +113,8 @@ def test_checkpoint_preserves_qualified_worktree_incarnation_and_head_revision(
 
 
 def test_new_owner_binding_metadata_cannot_clear_cancelled_shutdown(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     owner = source_bound_owner()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: owner)
     observer.observe(mapping, now=10.0)
@@ -113,26 +128,30 @@ def test_new_owner_binding_metadata_cannot_clear_cancelled_shutdown(
         recovery_binding_capability="worktree-head-v1",
         worktree_incarnation="0123456789abcdef", head_revision=17,
     )
-    observer.observe(mapping, now=31.0)
+    observer.observe(mapping, now=73.0)
     row = observer.journal.snapshot()[0]
     assert row["last_positive"]["head_revision"] == 17
     assert row["detail"] == "shutdown-cancelled"
 
 
-def test_failed_owner_probe_preserves_last_positive(tmp_path, observer_module, mapping):
+def test_failed_owner_probe_preserves_last_positive(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = owner_result()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
     original = observer.journal.snapshot()[0]
     result.update(confirmed=False, liveness="unknown")
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     assert observer.journal.snapshot()[0] == original
     assert observer.last_result["reason"] == "owner-unconfirmed"
 
 
-def test_replacement_during_owner_probe_is_not_checkpointed(tmp_path, observer_module, mapping):
-    def probe(*_):
-        current = mapping.get("example", "worktree-one")
+def test_replacement_during_owner_probe_is_not_checkpointed(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
+    def probe(*_: object) -> dict[str, Any]:
+        current = _current(mapping)
         current.update(session_incarnation="mux:2:200", mapping_revision=2)
         mapping.register(current)
         return owner_result()
@@ -143,38 +162,44 @@ def test_replacement_during_owner_probe_is_not_checkpointed(tmp_path, observer_m
     assert observer.last_result["reason"] == "mapping-changed"
 
 
-def test_cadence_is_independent_of_publication(tmp_path, observer_module, mapping):
-    seen = []
-    observer = build_observer(
-        observer_module, tmp_path,
-        owner_probe=lambda *_: seen.append(True) or owner_result(),
-    )
+def test_cadence_is_independent_of_publication(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
+    seen: list[bool] = []
+
+    def probe(*_: object) -> dict[str, Any]:
+        seen.append(True)
+        return owner_result()
+
+    observer = build_observer(observer_module, tmp_path, owner_probe=probe)
     observer.observe(mapping, now=10.0)
-    observer.observe(mapping, now=11.0)
+    observer.observe(mapping, now=13.0)
     assert len(seen) == 1
-    observer.observe(mapping, now=31.0)
+    observer.observe(mapping, now=73.0)
     assert len(seen) == 2
     assert observer.journal.snapshot()[0]["last_positive"]["observation_sequence"] == 2
 
 
-def test_reasonless_tombstone_cannot_erase_journal(tmp_path, observer_module, mapping):
+def test_reasonless_tombstone_cannot_erase_journal(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     observer = build_observer(
         observer_module, tmp_path, owner_probe=lambda *_: owner_result(),
     )
     observer.observe(mapping, now=10.0)
     original = observer.journal.snapshot()[0]["last_positive"]
     mapping.remove("example", "worktree-one")
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     assert observer.journal.snapshot()[0]["last_positive"] == original
 
 
 def test_exact_lifecycle_closure_is_observed_after_mapping_tombstone(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = source_bound_owner()
-    calls = []
+    calls: list[tuple[object, ...]] = []
 
-    def probe(*args):
+    def probe(*args: object) -> dict[str, Any]:
         calls.append(args)
         return result
 
@@ -185,7 +210,7 @@ def test_exact_lifecycle_closure_is_observed_after_mapping_tombstone(
     result = source_bound_owner(
         confirmed=False, ended_at="exit", end_reason="user_exit", liveness="dead",
     )
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     row = observer.journal.snapshot()[0]
     assert row["last_positive"] == original
     assert row["disposition"] == "intentional"
@@ -199,20 +224,20 @@ def test_exact_lifecycle_closure_is_observed_after_mapping_tombstone(
 
 @pytest.mark.parametrize("reason", ["complete", "error", "abort", "timeout", None])
 def test_other_native_end_reasons_are_not_intentional(
-    tmp_path, observer_module, mapping, reason,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, reason: str | None,
+) -> None:
     result = source_bound_owner()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
     result = source_bound_owner(confirmed=False, ended_at="end", end_reason=reason)
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     assert observer.journal.snapshot()[0]["disposition"] == "unknown"
 
 
 @pytest.mark.parametrize("count", [256, 257])
 def test_retained_lifecycle_budget_accepts_latest_high_ordinal_exit(
-    tmp_path, observer_module, mapping, count,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, count: int,
+) -> None:
     result = source_bound_owner()
     ordinal = 1000
     result["activation_ordinal"] = ordinal
@@ -232,7 +257,7 @@ def test_retained_lifecycle_budget_accepts_latest_high_ordinal_exit(
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
     before = observer.journal.snapshot()[0]
-    observer.observe(mapping, now=50.0)
+    observer.observe(mapping, now=130.0)
     if count == 256:
         assert observer.journal.snapshot()[0]["last_positive"]["observation_sequence"] == 2
     else:
@@ -240,7 +265,7 @@ def test_retained_lifecycle_budget_accepts_latest_high_ordinal_exit(
         assert observer.last_result["reason"] == "evidence-unavailable"
     latest.update(ended_at="exit", end_reason="user_exit", end_source="hook")
     result["confirmed"] = False
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     row = observer.journal.snapshot()[0]
     if count == 256:
         assert row["disposition"] == "intentional"
@@ -255,15 +280,15 @@ def test_retained_lifecycle_budget_accepts_latest_high_ordinal_exit(
     {"source_ambiguous": None},
 ])
 def test_uncorroborated_lifecycle_cannot_retire_last_positive(
-    tmp_path, observer_module, mapping, change,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, change: dict[str, Any],
+) -> None:
     result = source_bound_owner()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
     before = observer.journal.snapshot()[0]
     result = source_bound_owner(confirmed=False, ended_at="end", end_reason="user_exit")
     result["lifecycle"]["activations"][0].update(change)
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     assert observer.journal.snapshot()[0] == before
 
 
@@ -272,23 +297,23 @@ def test_uncorroborated_lifecycle_cannot_retire_last_positive(
     {"end_source": "hook\nunsafe"}, {"ended_at": []},
 ])
 def test_invalid_end_metadata_is_reported_not_applied(
-    tmp_path, observer_module, mapping, change,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, change: dict[str, Any],
+) -> None:
     result = source_bound_owner()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
     before = observer.journal.snapshot()[0]
     result = source_bound_owner(confirmed=False, ended_at="end", end_reason="user_exit")
     result["lifecycle"]["activations"][0].update(change)
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     assert observer.journal.snapshot()[0] == before
     assert observer.last_result["reason"] == "evidence-unavailable"
     assert "Invalid native lifecycle" in observer.last_result["error"]
 
 
 def test_delayed_old_end_cannot_retire_same_uuid_replacement(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = source_bound_owner()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
@@ -301,11 +326,11 @@ def test_delayed_old_end_cannot_retire_same_uuid_replacement(
         "ordinal": 2, "source_identity": "native:replacement",
         "source_ambiguous": False, "ended_at": None, "end_reason": None, "end_source": None,
     })
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     result["lifecycle"]["activations"][0].update(
         ended_at="old-exit", end_reason="user_exit", end_source="hook",
     )
-    observer.observe(mapping, now=200.0)
+    observer.observe(mapping, now=580.0)
     row = observer.journal.snapshot()[0]
     assert row["disposition"] == "live"
     assert row["last_positive"]["activation_ordinal"] == 2
@@ -313,13 +338,13 @@ def test_delayed_old_end_cannot_retire_same_uuid_replacement(
 
 
 def test_shutdown_notification_racing_native_end_wins_inside_journal_transaction(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = source_bound_owner()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
 
-    def probe(*_):
+    def probe(*_: object) -> dict[str, Any]:
         observer.journal.shutdown_pending(
             "linux", "environment-one", "boot-one", notification_id="shutdown-one",
         )
@@ -328,15 +353,15 @@ def test_shutdown_notification_racing_native_end_wins_inside_journal_transaction
         )
 
     observer.owner_probe = probe
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     row = observer.journal.snapshot()[0]
     assert row["disposition"] == "shutdown-interrupted"
     assert row["notification_id"] == "shutdown-one"
 
 
 def test_inferred_end_after_cancel_cannot_make_delayed_user_exit_intentional(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = source_bound_owner()
     observer = build_observer(observer_module, tmp_path, owner_probe=lambda *_: result)
     observer.observe(mapping, now=10.0)
@@ -348,20 +373,22 @@ def test_inferred_end_after_cancel_cannot_make_delayed_user_exit_intentional(
     )
     result = source_bound_owner(confirmed=False, ended_at="inferred")
     result["lifecycle"]["activations"][0]["end_source"] = "inferred:next-start"
-    observer.observe(mapping, now=50.0)
+    observer.observe(mapping, now=130.0)
     result = source_bound_owner(confirmed=False, ended_at="exit", end_reason="user_exit")
-    observer.observe(mapping, now=100.0)
+    observer.observe(mapping, now=280.0)
     assert observer.journal.snapshot()[0]["disposition"] == "unknown"
     assert observer.journal.snapshot()[0]["detail"] == "native-end-after-cancel-unconfirmed"
 
 
 def test_closed_unmapped_history_does_not_dilute_live_polling(
-    tmp_path, observer_module, mapping,
-):
-    calls = []
-    observer = build_observer(
-        observer_module, tmp_path, owner_probe=lambda *args: calls.append(args) or owner_result(),
-    )
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
+    calls: list[tuple[object, ...]] = []
+    def probe(*args: object) -> dict[str, Any]:
+        calls.append(args)
+        return owner_result()
+
+    observer = build_observer(observer_module, tmp_path, owner_probe=probe)
     observer.observe(mapping, now=10.0)
     original = observer.journal.snapshot()[0]
     evidence = observer_module.PositiveEvidence(**original["last_positive"])
@@ -372,7 +399,7 @@ def test_closed_unmapped_history_does_not_dilute_live_polling(
         )
         observer.journal.observe(closed)
         observer.journal.record_exit(closed, reason="intentional", detail="operator-stop")
-    for now in (30.0, 50.0, 70.0):
+    for now in (70.0, 130.0, 190.0):
         observer.observe(mapping, now=now)
     assert [args[1] for args in calls] == ["worktree-one"] * 4
     rows = observer.journal.snapshot()
@@ -382,24 +409,26 @@ def test_closed_unmapped_history_does_not_dilute_live_polling(
 
 
 def test_closed_subject_is_polled_when_a_live_mapping_returns(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = owner_result()
-    calls = []
-    observer = build_observer(
-        observer_module, tmp_path, owner_probe=lambda *args: calls.append(args) or result,
-    )
+    calls: list[tuple[object, ...]] = []
+    def probe(*args: object) -> dict[str, Any]:
+        calls.append(args)
+        return result
+
+    observer = build_observer(observer_module, tmp_path, owner_probe=probe)
     observer.observe(mapping, now=10.0)
     evidence = observer_module.PositiveEvidence(**observer.journal.snapshot()[0]["last_positive"])
     observer.journal.record_exit(evidence, reason="intentional", detail="operator-stop")
-    entry = mapping.get("example", "worktree-one")
+    entry = _current(mapping)
     mapping.remove("example", "worktree-one")
-    observer.observe(mapping, now=30.0)
+    observer.observe(mapping, now=70.0)
     assert len(calls) == 1
-    entry["mapping_revision"] = mapping.get("example", "worktree-one")["mapping_revision"] + 1
+    entry["mapping_revision"] = _current(mapping)["mapping_revision"] + 1
     assert mapping.register(entry)["applied"]
     result = {**owner_result(), "native_incarnation": "native:replacement", "owner_revision": 2}
-    observer.observe(mapping, now=50.0)
+    observer.observe(mapping, now=130.0)
     assert len(calls) == 2
     row = observer.journal.snapshot()[0]
     assert row["disposition"] == "live"
@@ -408,13 +437,14 @@ def test_closed_subject_is_polled_when_a_live_mapping_returns(
 
 @pytest.mark.parametrize("reason", ["complete", "error", "abort", "timeout"])
 def test_consumed_unknown_hook_end_history_does_not_dilute_live_polling(
-    tmp_path, observer_module, mapping, reason,
-):
-    calls = []
-    observer = build_observer(
-        observer_module, tmp_path,
-        owner_probe=lambda *args: calls.append(args) or source_bound_owner(),
-    )
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, reason: str | None,
+) -> None:
+    calls: list[tuple[object, ...]] = []
+    def probe(*args: object) -> dict[str, Any]:
+        calls.append(args)
+        return source_bound_owner()
+
+    observer = build_observer(observer_module, tmp_path, owner_probe=probe)
     observer.observe(mapping, now=10.0)
     evidence = observer_module.PositiveEvidence(**observer.journal.snapshot()[0]["last_positive"])
     for index in range(32):
@@ -427,7 +457,7 @@ def test_consumed_unknown_hook_end_history_does_not_dilute_live_polling(
         assert observer._lifecycle_exit(source_bound_owner(
             confirmed=False, ended_at="end", end_reason=reason,
         ), row)["applied"]
-    for now in (30.0, 50.0, 70.0):
+    for now in (70.0, 130.0, 190.0):
         observer.observe(mapping, now=now)
     assert [args[1] for args in calls] == ["worktree-one"] * 4
     rows = observer.journal.snapshot()
@@ -437,23 +467,25 @@ def test_consumed_unknown_hook_end_history_does_not_dilute_live_polling(
 
 
 def test_consumed_unknown_subject_returns_to_rotation_with_live_mapping(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = source_bound_owner()
-    calls = []
-    observer = build_observer(
-        observer_module, tmp_path, owner_probe=lambda *args: calls.append(args) or result,
-    )
+    calls: list[tuple[object, ...]] = []
+    def probe(*args: object) -> dict[str, Any]:
+        calls.append(args)
+        return result
+
+    observer = build_observer(observer_module, tmp_path, owner_probe=probe)
     observer.observe(mapping, now=10.0)
     observer._lifecycle_exit(
         source_bound_owner(confirmed=False, ended_at="end", end_reason="error"),
         observer.journal.snapshot()[0],
     )
-    entry = mapping.get("example", "worktree-one")
+    entry = _current(mapping)
     mapping.remove("example", "worktree-one")
-    observer.observe(mapping, now=30.0)
+    observer.observe(mapping, now=70.0)
     assert len(calls) == 1
-    entry["mapping_revision"] = mapping.get("example", "worktree-one")["mapping_revision"] + 1
+    entry["mapping_revision"] = _current(mapping)["mapping_revision"] + 1
     assert mapping.register(entry)["applied"]
     result = source_bound_owner()
     result["native_incarnation"] = "native:replacement"
@@ -462,7 +494,7 @@ def test_consumed_unknown_subject_returns_to_rotation_with_live_mapping(
     result["owner_revision"] = 2
     result["lifecycle"]["activations"] = []
     result["lifecycle"]["owner_revision"] = 2
-    observer.observe(mapping, now=50.0)
+    observer.observe(mapping, now=130.0)
     assert len(calls) == 2
     row = observer.journal.snapshot()[0]
     assert row["disposition"] == "live"
@@ -470,27 +502,31 @@ def test_consumed_unknown_subject_returns_to_rotation_with_live_mapping(
 
 
 def test_inferred_end_still_gets_later_hook_corroboration(
-    tmp_path, observer_module, mapping,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     result = source_bound_owner()
-    calls = []
-    observer = build_observer(
-        observer_module, tmp_path, owner_probe=lambda *args: calls.append(args) or result,
-    )
+    calls: list[tuple[object, ...]] = []
+    def probe(*args: object) -> dict[str, Any]:
+        calls.append(args)
+        return result
+
+    observer = build_observer(observer_module, tmp_path, owner_probe=probe)
     observer.observe(mapping, now=10.0)
     mapping.remove("example", "worktree-one")
     result = source_bound_owner(confirmed=False, ended_at="inferred")
     result["lifecycle"]["activations"][0]["end_source"] = "inferred:next-start"
-    observer.observe(mapping, now=30.0)
+    observer.observe(mapping, now=70.0)
     assert observer.journal.snapshot()[0]["disposition"] == "unknown"
     assert observer.journal.snapshot()[0]["end_consumed"] is False
     result = source_bound_owner(confirmed=False, ended_at="end", end_reason="user_exit")
-    observer.observe(mapping, now=50.0)
+    observer.observe(mapping, now=130.0)
     assert len(calls) == 3
     assert observer.journal.snapshot()[0]["disposition"] == "intentional"
 
 
-def test_owner_live_mux_incarnation_must_match_registry(tmp_path, observer_module, mapping):
+def test_owner_live_mux_incarnation_must_match_registry(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     observer = build_observer(
         observer_module, tmp_path,
         owner_probe=lambda *_: {**owner_result(), "session_incarnation": "mux:replacement:200"},
@@ -516,8 +552,8 @@ def test_owner_live_mux_incarnation_must_match_registry(tmp_path, observer_modul
     {"liveness": "unknown"},
 ])
 def test_malformed_or_foreign_owner_evidence_is_visible(
-    tmp_path, observer_module, mapping, change,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, change: dict[str, Any],
+) -> None:
     observer = build_observer(
         observer_module, tmp_path, owner_probe=lambda *_: {**owner_result(), **change},
     )
@@ -526,7 +562,9 @@ def test_malformed_or_foreign_owner_evidence_is_visible(
     assert observer.last_result["applied"] is False
 
 
-def test_read_only_startup_keeps_previous_boot_evidence(tmp_path, observer_module, mapping):
+def test_read_only_startup_keeps_previous_boot_evidence(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+) -> None:
     first = build_observer(
         observer_module, tmp_path, owner_probe=lambda *_: owner_result(),
     )
@@ -540,7 +578,9 @@ def test_read_only_startup_keeps_previous_boot_evidence(tmp_path, observer_modul
     assert second.journal.snapshot()[0]["last_positive"]["boot_id"] == "boot-one"
 
 
-def test_existing_runtime_owns_observer_not_a_second_worker(tmp_path, observer_module):
+def test_existing_runtime_owns_observer_not_a_second_worker(
+    tmp_path: Path, observer_module: ModuleType,
+) -> None:
     from worktree_manager.mux_daemon import MuxDaemonRuntime
 
     runtime = MuxDaemonRuntime(tmp_path / "mux-mapping.json", root=tmp_path)
@@ -548,21 +588,23 @@ def test_existing_runtime_owns_observer_not_a_second_worker(tmp_path, observer_m
     assert runtime.recovery_observer.journal.path.is_relative_to(tmp_path)
 
 
-def test_startup_inspection_precedes_status_server(tmp_path, observer_module, monkeypatch):
+def test_startup_inspection_precedes_status_server(
+    tmp_path: Path, observer_module: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from worktree_manager import mux_daemon
 
-    events = []
+    events: list[str] = []
     original = mux_daemon.start_server
     monkeypatch.setattr(observer_module, "native_epoch", lambda: observer_module.HostEpoch(
         "linux", "environment-one", "boot-one",
     ))
-    startup = observer_module.RestartObserver.startup
+    startup = RestartObserver.startup
 
-    def inspect(self, **kwargs):
+    def inspect(self: RestartObserver, **kwargs: Any) -> dict[str, Any]:
         events.append("inspect")
         return startup(self, **kwargs)
 
-    def start(*args, **kwargs):
+    def start(*args: Any, **kwargs: Any) -> Any:
         assert events == ["inspect"]
         events.append("server")
         return original(*args, **kwargs)
@@ -577,14 +619,14 @@ def test_startup_inspection_precedes_status_server(tmp_path, observer_module, mo
 
 
 def test_unqualified_epoch_preserves_visible_stored_evidence(
-    tmp_path, observer_module, mapping, monkeypatch,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     observer = build_observer(
         observer_module, tmp_path, owner_probe=lambda *_: owner_result(),
     )
     observer.observe(mapping, now=10.0)
 
-    def unavailable():
+    def unavailable() -> None:
         raise observer_module.RecoveryEvidenceError("unsupported epoch")
 
     monkeypatch.setattr(observer_module, "native_epoch", unavailable)
@@ -596,7 +638,9 @@ def test_unqualified_epoch_preserves_visible_stored_evidence(
 
 
 @pytest.mark.parametrize("platform", ["win32", "darwin"])
-def test_native_epoch_refuses_unqualified_platforms(observer_module, monkeypatch, platform):
+def test_native_epoch_refuses_unqualified_platforms(
+    observer_module: ModuleType, monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
     monkeypatch.setattr(observer_module.sys, "platform", platform)
     with pytest.raises(observer_module.RecoveryEvidenceError, match="not qualified"):
         observer_module.native_epoch()
@@ -604,8 +648,8 @@ def test_native_epoch_refuses_unqualified_platforms(observer_module, monkeypatch
 
 @pytest.mark.parametrize("platform", ["linux", "wsl"])
 def test_native_epoch_uses_native_boot_and_distro_init(
-    observer_module, monkeypatch, platform,
-):
+    observer_module: ModuleType, monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
     boot = "00000000-0000-4000-8000-000000000099"
     files = {
         "/proc/1/cgroup": "",
@@ -615,13 +659,13 @@ def test_native_epoch_uses_native_boot_and_distro_init(
     }
 
     class NativePath:
-        def __init__(self, value):
+        def __init__(self, value: str) -> None:
             self.value = value
 
-        def exists(self):
+        def exists(self) -> bool:
             return False
 
-        def read_text(self, **_kwargs):
+        def read_text(self, **_kwargs: Any) -> str:
             return files[self.value]
 
     monkeypatch.setattr(observer_module.sys, "platform", "linux")
@@ -634,8 +678,8 @@ def test_native_epoch_uses_native_boot_and_distro_init(
 
 
 def test_active_daemon_recovers_hot_journal_before_sampling(
-    tmp_path, observer_module, mapping, monkeypatch, capsys,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     from worktree_manager import mux_daemon, self_install
     from worktree_manager.__main__ import main
 
@@ -675,19 +719,19 @@ def test_active_daemon_recovers_hot_journal_before_sampling(
     assert "readonly" in json.loads(capsys.readouterr().out)["blocker"].lower()
     assert (first.journal.path.read_bytes(), hot.read_bytes()) == before_report
 
-    observed = []
+    observed: list[RestartObserver] = []
 
-    class CapturingObserver(observer_module.RestartObserver):
-        def __init__(self, root):
+    class CapturingObserver(RestartObserver):
+        def __init__(self, root: Path) -> None:
             super().__init__(
-                root, epoch=observer_module.HostEpoch("linux", "environment-one", "boot-one"),
+                root, epoch=HostEpoch("linux", "environment-one", "boot-one"),
                 owner_probe=lambda *_: owner_result(),
             )
             observed.append(self)
 
     monkeypatch.setattr(mux_daemon, "RestartObserver", CapturingObserver)
     monkeypatch.setattr(mux_daemon, "_status_monitor_lock_path", lambda: None)
-    monkeypatch.setattr(mux_daemon.AttachedClientObserver, "observe", lambda *_: None)
+    monkeypatch.setattr(AttachedClientObserver, "observe", lambda *_: None)
     assert mux_daemon.run_daemon_foreground(
         tmp_path, passive=True, max_iterations=1, poll_interval_s=0,
     ) == 0
@@ -705,19 +749,20 @@ def test_active_daemon_recovers_hot_journal_before_sampling(
 
 
 def test_authorized_storage_recovery_is_retained_across_startup_retry(
-    tmp_path, observer_module, mapping, monkeypatch,
-):
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     observer = build_observer(
         observer_module, tmp_path, owner_probe=lambda *_: owner_result(),
     )
     snapshot = observer.journal.snapshot
-    attempts = []
+    attempts: list[bool] = []
 
-    def interrupted(*, recover_existing=False):
+    def interrupted(*, recover_existing: bool = False) -> list[dict[str, Any]]:
         attempts.append(recover_existing)
         if len(attempts) == 1:
             raise observer_module.RecoveryEvidenceError("temporarily unavailable")
-        return snapshot(recover_existing=recover_existing)
+        rows: list[dict[str, Any]] = snapshot(recover_existing=recover_existing)
+        return rows
 
     monkeypatch.setattr(observer.journal, "snapshot", interrupted)
     assert observer.startup(recover_existing=True).get("blocker")
