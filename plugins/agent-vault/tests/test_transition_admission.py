@@ -90,6 +90,98 @@ def test_unowned_discovery_pid_does_not_veto_writer_lease(
             incumbent.writer.release()
 
 
+def _gated_incoming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, alive: list[bool],
+    closed: list[bool],
+) -> generation.ServiceGeneration:
+    monkeypatch.setattr(service, "run_dir", lambda: tmp_path / "run")
+    monkeypatch.setattr(generation, "home_dir", lambda: tmp_path)
+    monkeypatch.setattr(generation, "selected", lambda: True)
+    monkeypatch.setattr(generation, "pid_alive", lambda _: alive[0])
+    monkeypatch.setattr(generation, "read_endpoint", lambda _: SimpleNamespace(pid=os.getpid()))
+    incoming = generation.ServiceGeneration(
+        cast(service.VaultService, SimpleNamespace(_runtime_can_work=False)),
+        cast(VaultConnections, SimpleNamespace()), [], [],
+    )
+    incoming.previous = cast(Endpoint, SimpleNamespace(pid=os.getpid() + 1))
+    incoming.aliases_after_exit = True
+    incoming.predecessor_retirement = "grace"
+    incoming.predecessor_deadline = generation.time.monotonic() + 30
+
+    async def close_handoff() -> None:
+        closed[0] = True
+
+    monkeypatch.setattr(incoming, "close_handoff", close_handoff)
+    monkeypatch.setattr(incoming, "_publish_writer_pid", lambda: False)
+    return incoming
+
+
+def test_captured_legacy_writer_outside_lease_is_excluded_until_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    exited = [False]
+    incoming.predecessor = cast(predecessor.Predecessor, SimpleNamespace(
+        custody=None, exited=lambda: exited[0],
+    ))
+    try:
+        asyncio.run(incoming.tick())
+        assert incoming.has_writer and not closed[0]
+        assert incoming.service._runtime_can_work is False
+        incoming.predecessor_deadline = generation.time.monotonic() - 1
+        assert not incoming._legacy_writer_pending()
+        incoming.predecessor_deadline = generation.time.monotonic() + 30
+        exited[0] = True
+        asyncio.run(incoming.tick())
+        assert closed[0]
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+
+
+def test_successor_waits_for_donor_auth_sent_after_lease_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    done = [False]
+    released = [True]
+    incoming.receiver = cast(generation.AuthReceiver, SimpleNamespace(
+        task=SimpleNamespace(done=lambda: done[0]),
+        writer_released=lambda: released[0],
+    ))
+    try:
+        # Donor released the lease, so the lease is free, but auth is still in flight.
+        asyncio.run(incoming.tick())
+        assert incoming.has_writer and not closed[0]
+        done[0] = True
+        asyncio.run(incoming.tick())
+        assert closed[0]
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+
+
+def test_uncaptured_donor_handoff_wait_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    incoming.receiver = cast(generation.AuthReceiver, SimpleNamespace(
+        task=SimpleNamespace(done=lambda: False), writer_released=lambda: False,
+    ))
+    try:
+        asyncio.run(incoming.tick())
+        assert incoming.has_writer and not closed[0]
+        incoming.writer_acquired_at -= generation.HANDOFF_SETTLE_SECONDS + 1
+        asyncio.run(incoming.tick())
+        assert closed[0]
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+
+
 def test_native_refusal_reports_phase_not_private_error_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:

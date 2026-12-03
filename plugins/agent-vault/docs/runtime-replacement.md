@@ -196,11 +196,14 @@ Health's additive `predecessor_retirement` and
 `cold-retired` or a specific `refused-*` outcome independently of
 `accepting_work`. A healthy incoming service is not rolled back for refused
 cleanup. Credential admission requires acquisition of the shared writer lease;
-unavailable owner/exit proof does not independently block readiness. This does
-not make a nonparticipating legacy process obey the lease or qualify its
-retirement: bounded activation-time exclusion of such conflicting old writers
-remains part of the authoritative-replacement target, not a guarantee of
-discovery or this lease-only admission correction. Neither code publication nor
+unavailable owner/exit proof does not independently block readiness. A bare
+discovery PID never defers admission. An identity-captured predecessor service
+that has neither exited nor sent a release receipt may predate the lease, so the
+incoming generation holds the lease but defers mutable work until that
+predecessor exits, sends the receipt or reaches its retirement grace deadline.
+This bounded exclusion does not qualify an unretired legacy process's later
+behavior; full activation-time exclusion of such writers remains part of the
+authoritative-replacement target. Neither code publication nor
 a requested termination is reported as full replacement success.
 Interrupted requests have unknown outcomes, not permission
 for blind mutation replay.
@@ -217,8 +220,13 @@ donor establishes settled writer custody; missing or malformed values do not.
 The sender includes it only after closing admission, settling credential work
 and releasing its lease. Prior readers tolerate and ignore the additive field;
 prior senders omit it. Both mixed directions retain auth transfer and shared
-writer-lease exclusion. Older incoming readers may still require original
-process exit when no receipt is available. No CLI syntax or auth-payload version is retired.
+writer-lease exclusion. A donor releases its lease before sending auth state, so
+lease acquisition does not end reception: while the private receive is still
+pending and the donor is alive, the incoming generation defers closing the
+handoff until the predecessor grace deadline (or a short settle window when the
+donor's identity could not be captured). Older incoming readers may still
+require original process exit when no receipt is available. No CLI syntax or
+auth-payload version is retired.
 
 Each fixed Unix bind atomically records its installation, native owner birth
 and socket device/inode in a private `legacy-unix-owner.json` under the run

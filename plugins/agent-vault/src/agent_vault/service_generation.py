@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 PROTOCOL = 1
+# Bound for an uncaptured live donor to finish its post-release auth send.
+HANDOFF_SETTLE_SECONDS = 5.0
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -166,6 +168,7 @@ class ServiceGeneration:
         self.generation_lease = generation_lease(home_dir())
         self.has_generation = False
         self.has_writer = False
+        self.writer_acquired_at = 0.0
         self.socket: str | None = None
         self.pipe: str | None = None
         self.port: int | None = None
@@ -198,7 +201,38 @@ class ServiceGeneration:
             self.writer_candidate_pid = error.holder_pid
             return False
         self.has_writer = True
+        self.writer_acquired_at = time.monotonic()
         return True
+
+    def _legacy_writer_pending(self) -> bool:
+        """Bounded exclusion of an identity-captured predecessor outside the lease.
+
+        A bare discovery PID never blocks; a captured service owner that has
+        neither released its writer nor exited defers mutable work only until
+        its retirement grace deadline.
+        """
+        predecessor = self.predecessor
+        if (
+            predecessor is None
+            or self.predecessor_retirement not in {"not-requested", "grace"}
+            or (self.receiver is not None and self.receiver.writer_released())
+            or predecessor.exited()
+        ):
+            return False
+        return not self.predecessor_deadline or time.monotonic() < self.predecessor_deadline
+
+    def _handoff_pending(self) -> bool:
+        """Let a donor that released its lease finish sending auth state."""
+        receiver = self.receiver
+        if (
+            receiver is None or receiver.task is None or receiver.task.done()
+            or self.previous is None or not pid_alive(self.previous.pid)
+            or (self.predecessor is not None and self.predecessor.exited())
+        ):
+            return False
+        if self.predecessor is not None:
+            return time.monotonic() < self.predecessor_deadline
+        return time.monotonic() < self.writer_acquired_at + HANDOFF_SETTLE_SECONDS
 
     async def _tcp(self, port: int) -> None:
         listener = await asyncio.start_server(
@@ -258,7 +292,10 @@ class ServiceGeneration:
                 except Exception:
                     self.handoff_result = "private-channel-unavailable"
             replacing = bool(self.previous and pid_alive(self.previous.pid))
-            self.service._runtime_can_work = self._take_writer()
+            self.service._runtime_can_work = (
+                self._take_writer() and self.receiver is None
+                and not self._legacy_writer_pending()
+            )
             await self._capture_writer()
             suffix = f".{os.getpid()}"
             if not api.IS_WINDOWS:
@@ -487,6 +524,10 @@ class ServiceGeneration:
                 ))
         if not self._take_writer():
             await self._capture_writer()
+            return
+        if not self.hooks_started and (
+            self._legacy_writer_pending() or self._handoff_pending()
+        ):
             return
         if not self.hooks_started:
             await self.close_handoff()
