@@ -6079,6 +6079,16 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [remaining human citation audit](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
+  assesses all 141 further whole originals and 206 comments: five supported
+  historical campaign explanations and 136 attributed source-owner contexts,
+  not new campaign fulfillment. Actual source-PR explanations account for
+  twelve zero-comment records without adding issue commentary. The cumulative
+  bare route is 163 whole originals/249 comments, with 104 metadata-only
+  earlier-date/automation leads. All 226 cited PRs are merged, not newly
+  executed or deployed. No further correction, issue effect, credit change,
+  final-check unit, source/copy/resource release or primary gate resolution
+  follows; the existing proposals and publication-policy hold remain.
   The [typed bare-citation audit](journal/2026/12.02-bare-citations-and-three-proposed-corrections.md)
   separates 267 actual CLOSED identities from 2,777 numeric leads.
   Twenty-two whole originals and all 43 comments support eight historical
@@ -6090,7 +6100,7 @@ sources, transferring owners or turning partial/planning gains into completion.
   historical reported tests are not newly executed. All three corrections
   remain proposals, additional to the earlier seven, with no issue effect,
   credit change, final-unit renewal or new whole-open census. The remaining
-  245 identities stay metadata-only; attribution, admission and older
+  245 identities stayed metadata-only at that checkpoint; attribution, admission and older
   historical verification gaps remain distinct.
   The [canonical citation audit and verified author correction](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
   support twelve historical campaign explanations, distinguish three

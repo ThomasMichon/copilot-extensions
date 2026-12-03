@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [remaining human-completion audit](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
+and [exact per-case frame](graph/bare-human-completed-audit-20261202.json)
+assess all 141 further human originals and all 206 comments: five supported
+historical campaign explanations and 136 attributed owner/source contexts.
+Twelve zero-comment records have actual public source-PR explanations, not
+an automatic need for more issue commentary. All 226 cited PRs are actually
+merged; that metadata does not repeat their tests or native/installed effects.
+The cumulative bare route now has 163 whole originals/249 comments assessed;
+104 earlier-date/automation records remain metadata-only. The same three
+corrections and earlier seven proposals remain unapplied. No issue, credit,
+final-check unit, primary gate, protected source or resource custody changed.
+
 The [bare-citation audit](journal/2026/12.02-bare-citations-and-three-proposed-corrections.md)
 and [exact finite frame](graph/bare-citation-audit-20261202.json) distinguish
 267 actual CLOSED identities from 2,777 untyped numeric leads. Twenty-two
@@ -15,7 +27,7 @@ explanations and eleven independent owner contexts, with three corrections
 still proposed: restore #9726/#10499 and correct #9468 to `COMPLETED` against
 its actual merged and released bounded repair. Source head/merge/release blobs
 match for the two complete #9474 files read; no product/native test was run.
-The remaining 245 identities stay metadata-only, not campaign attribution or
+At that checkpoint, 245 identities stayed metadata-only, not campaign attribution or
 body admission. The earlier seven restoration proposals and every publication,
 source/copy/resource and spent-procedure boundary remain. No issue, credit or
 primary completion gate changed, and this is not a fresh whole-open census.
