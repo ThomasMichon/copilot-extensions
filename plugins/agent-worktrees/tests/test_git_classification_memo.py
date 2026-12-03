@@ -149,3 +149,39 @@ def test_ambiguous_branch_name_is_not_memoized(
     _info, calls = _classify(monkeypatch, worktree)
 
     assert "rev-list" in calls
+
+
+def test_failed_dirty_check_neither_reads_nor_writes_the_memo(
+    monkeypatch: pytest.MonkeyPatch, checkout: tuple[Path, Path],
+) -> None:
+    _repo, worktree = checkout
+    _classify(monkeypatch, worktree, fail="status")
+    _cold, cold_calls = _classify(monkeypatch, worktree)
+    _failed, failed_calls = _classify(monkeypatch, worktree, fail="status")
+
+    assert "rev-list" in cold_calls
+    assert "rev-list" in failed_calls
+
+
+def test_inherited_storage_selector_disables_the_memo(
+    monkeypatch: pytest.MonkeyPatch, checkout: tuple[Path, Path],
+) -> None:
+    _repo, worktree = checkout
+    monkeypatch.setenv("GIT_REPLACE_REF_BASE", "refs/alternate-replace/")
+    _classify(monkeypatch, worktree)
+    _info, calls = _classify(monkeypatch, worktree)
+
+    assert "rev-list" in calls
+
+
+def test_changed_config_injection_is_part_of_the_memo_key(
+    monkeypatch: pytest.MonkeyPatch, checkout: tuple[Path, Path],
+) -> None:
+    _repo, worktree = checkout
+    _classify(monkeypatch, worktree)
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.abbrev'='12'")
+    _changed, changed_calls = _classify(monkeypatch, worktree)
+    _warm, warm_calls = _classify(monkeypatch, worktree)
+
+    assert "rev-list" in changed_calls
+    assert warm_calls == ["status"]

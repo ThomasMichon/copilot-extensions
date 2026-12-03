@@ -445,8 +445,10 @@ def _classify_git_state(
     )
 
     # Branch-level probes depend only on refs the memo key reads from files,
-    # so an idle worktree reuses its last settled answer with zero spawns.
+    # so an idle worktree reuses its last settled answer with zero spawns. A
+    # failed dirty check is not evidence of a clean, readable repository.
     memo_key = git_classification_memo.key(path, effective_branch, upstream, dirty_count > 0)
+    memo_key = memo_key if result.returncode == 0 else None
     cached = git_classification_memo.lookup(memo_key, dirty=dirty_count, **fields)
     if cached is not None:
         return cached

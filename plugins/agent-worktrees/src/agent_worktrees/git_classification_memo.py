@@ -10,7 +10,10 @@ identical probes for every idle worktree on every refresh.
 The memo key is read from files alone -- loose refs, ``packed-refs`` and the
 reflog's stat -- so a hit spawns no Git process. Anything this reader cannot
 model with certainty (symbolic or ambiguous names, reftable storage, replace
-refs or grafts) yields no key, which only means the result is not memoized.
+refs, grafts or inherited selectors such as ``GIT_DIR`` that redirect
+repository/history storage) yields no key, which only means the result is not
+memoized. Inherited config injection (``GIT_CONFIG_*``) is ambient like global
+config and is part of the key, so a changed injection is never reused.
 Only settled states are stored; ``ORPHAN`` and ``UNKNOWN`` are always
 recomputed, and the caller stores nothing when any probe failed.
 """
@@ -19,10 +22,12 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import os
 import threading
 from pathlib import Path
 from typing import Any
 
+from .git_repository_environment import _REPOSITORY_CONTEXT_ENV
 from .git_state_types import WorktreeState, WorktreeStateInfo
 
 #: Bounded LRU size; one entry per (worktree, branch, upstream, dirty) shape.
@@ -39,6 +44,7 @@ _RULES = (
 )
 _PER_WORKTREE = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
 _UNSAFE = ("@{", "..", "^", "~", ":", "?", "*", "[", "\\", " ", "\t")
+_CONFIG_ENV = frozenset({"GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"})
 
 _lock = threading.Lock()
 _entries: collections.OrderedDict[Key, WorktreeStateInfo] = collections.OrderedDict()
@@ -46,6 +52,9 @@ _entries: collections.OrderedDict[Key, WorktreeStateInfo] = collections.OrderedD
 
 def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
     """File-only fingerprint of every input the branch-level probes read."""
+    inherited = _inherited_config()
+    if inherited is None:
+        return None
     dirs = _git_dirs(path)
     if dirs is None:
         return None
@@ -61,7 +70,7 @@ def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
         return None
     return (
         str(path), branch, upstream, dirty, branch_ref, upstream_ref,
-        _stamp(common / "logs" / branch_ref[0]), _stamp(common / "shallow"),
+        _stamp(common / "logs" / branch_ref[0]), _stamp(common / "shallow"), inherited,
     )
 
 
@@ -93,6 +102,19 @@ def store(memo_key: Key | None, info: WorktreeStateInfo) -> None:
 def clear() -> None:
     with _lock:
         _entries.clear()
+
+
+def _inherited_config() -> tuple[tuple[str, str], ...] | None:
+    """Inherited config injection, or ``None`` when probes would inherit a
+    storage selector (``GIT_DIR``, ``GIT_SHALLOW_FILE``, ...) this reader ignores."""
+    config: list[tuple[str, str]] = []
+    for name, value in os.environ.items():
+        upper = name.upper()
+        if upper in _CONFIG_ENV or upper.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            config.append((upper, value))
+        elif upper in _REPOSITORY_CONTEXT_ENV:
+            return None
+    return tuple(sorted(config))
 
 
 def _git_dirs(path: Path) -> tuple[Path, Path] | None:
