@@ -406,6 +406,160 @@ def test_query_cache_is_bounded_by_bytes_not_only_record_count(tmp_path: Path, m
     assert sum(jsonl_cache._retained(query) for query in jsonl_cache._queries.values()) <= 6_000
 
 
+def test_shared_field_cursor_matches_unshared_results_across_appends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    path = tmp_path / "activity.jsonl"
+    _large_log(path, 600)
+
+    def both(worktree: str) -> list[jsonl_cache._Record]:
+        match = {"event": "hit", "worktree_id": worktree}
+        shared = list(jsonl_cache.read_jsonl(path, match=match, shared=("event",)))
+        assert shared == list(jsonl_cache.read_jsonl(path, match=match))
+        return shared
+
+    assert len(both("wt-1")) == 20
+    _append(path, b'{"event":"hit","worktree_id":"wt-1","i":"new"}\n{"event":"hit","worktree_id":"wt-1","i":"part')
+    assert both("wt-1")[-1]["i"] == "new"
+    _append(path, b'ial"}\n')
+    assert [rec["i"] for rec in both("wt-1")[-2:]] == ["new", "partial"]
+    assert both("wt-missing") == []
+    path.write_bytes(b'{"event":"hit","worktree_id":"wt-1","i":"replaced"}\n' + b'{"event":"noise"}\n' * 100)
+    assert [rec["i"] for rec in both("wt-1")] == ["replaced"]
+
+
+@pytest.mark.parametrize(("limit", "value"), [("_MAX_QUERY_RECORDS", 100), ("_MAX_QUERY_BYTES", 4_000)])
+def test_oversized_shared_scan_falls_back_to_bounded_per_value_cursors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, value: int,
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, limit, value)
+    path = tmp_path / "activity.jsonl"
+    _large_log(path, 1_500)
+    scanned: list[tuple[str, ...]] = []
+    scan = jsonl_cache._scan
+
+    def counted_scan(handle: BinaryIO, offset: int, size: int, errors: str, fields: tuple[str, ...], values: tuple[str, ...]) -> Any:
+        scanned.append(fields)
+        return scan(handle, offset, size, errors, fields, values)
+
+    monkeypatch.setattr(jsonl_cache, "_scan", counted_scan)
+    for _ in range(3):
+        for worktree in ("wt-0", "wt-1"):
+            got = jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": worktree}, shared=("event",))
+            assert len(got) == 50 and {rec["worktree_id"] for rec in got} == {worktree}
+    # One shared scan proves the event's 150 hits too large to retain; each
+    # worktree then keeps its own bounded cursor instead of retrying it.
+    assert scanned == [("event",), ("event", "worktree_id"), ("event", "worktree_id")]
+    assert sorted(len(query.records) for query in jsonl_cache._queries.values()) == [50, 50]
+    path.write_bytes(b'{"event":"hit","worktree_id":"wt-0"}\n' + b'{"event":"noise"}\n' * 100)
+    assert len(jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-0"}, shared=("event",))) == 1
+    assert scanned[-1] == ("event",)
+
+
+@pytest.mark.parametrize("shared", [(), ("event",)])
+@pytest.mark.parametrize("threshold", [1 << 30, 16])
+def test_non_object_records_never_match_exact_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int, shared: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", threshold)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b'["hit"]\n{"event":"hit","worktree_id":"wt-1","i":1}\n"hit"\n{"event":"hit","worktree_id":"wt-2"}\n')
+    got = jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-1"}, shared=shared)
+    assert [rec["i"] for rec in got] == [1]
+
+
+@pytest.mark.parametrize(("per_event", "expected"), [
+    # Both shared cursors fit within their share of the aggregate budget.
+    (18, [("event",)] * 2),
+    # Each fits a per-query cursor but not both together: fall back to
+    # per-worktree cursors instead of evicting one another on every call.
+    (60, [("event",)] * 2 + [("event", "worktree_id")] * 4),
+])
+def test_alternating_shared_cursors_stay_within_the_aggregate_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, per_event: int, expected: list[tuple[str, ...]],
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_RECORDS", 100)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b"".join(
+        json.dumps({"event": event, "worktree_id": f"wt-{i % 6}", "i": i}).encode() + b"\n"
+        for i in range(per_event) for event in ("spawn", "retire")
+    ) + b'{"event":"noise"}\n' * 100)
+    scanned: list[tuple[str, ...]] = []
+    scan = jsonl_cache._scan
+
+    def counted_scan(handle: BinaryIO, offset: int, size: int, errors: str, fields: tuple[str, ...], values: tuple[str, ...]) -> Any:
+        scanned.append(fields)
+        return scan(handle, offset, size, errors, fields, values)
+
+    monkeypatch.setattr(jsonl_cache, "_scan", counted_scan)
+    for _ in range(3):
+        for worktree in ("wt-0", "wt-1"):
+            for event in ("spawn", "retire"):
+                got = jsonl_cache.read_jsonl(path, match={"event": event, "worktree_id": worktree}, shared=("event",))
+                assert len(got) == per_event // 6
+    assert scanned == expected
+
+
+def _counting_scans(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    scanned: list[tuple[str, ...]] = []
+    scan = jsonl_cache._scan
+
+    def counted_scan(handle: BinaryIO, offset: int, size: int, errors: str, fields: tuple[str, ...], values: tuple[str, ...]) -> Any:
+        scanned.append(fields)
+        return scan(handle, offset, size, errors, fields, values)
+
+    monkeypatch.setattr(jsonl_cache, "_scan", counted_scan)
+    return scanned
+
+
+def test_five_shared_cursors_that_fit_alone_but_not_together_stop_rescanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pending-handoff monitoring reads five event names; each history fits a
+    # single shared cursor but all five exceed the aggregate query budget.
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_RECORDS", 100)
+    events = [f"e{n}" for n in range(5)]
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b"".join(
+        json.dumps({"event": event, "worktree_id": f"wt-{i % 2}", "i": i}).encode() + b"\n"
+        for i in range(22) for event in events
+    ) + b'{"event":"noise"}\n' * 100)
+    scanned = _counting_scans(monkeypatch)
+    for _ in range(4):
+        for event in events:
+            got = jsonl_cache.read_jsonl(path, match={"event": event, "worktree_id": "wt-0"}, shared=("event",))
+            assert len(got) == 11 and {rec["event"] for rec in got} == {event}
+        assert sum(len(query.visible) for query in jsonl_cache._queries.values()) <= 100
+    assert scanned == [("event",)] * 5 + [("event", "worktree_id")] * 3
+
+
+def test_shared_cursor_evicted_by_other_cursors_is_not_rebuilt_each_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_RECORDS", 100)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(b"".join(
+        json.dumps({"event": "hit", "worktree_id": f"wt-{i % 2}", "i": i}).encode() + b"\n" for i in range(40)
+    ) + b'{"event":"other"}\n' * 70)
+    scanned = _counting_scans(monkeypatch)
+    for _ in range(4):
+        got = jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-0"}, shared=("event",))
+        assert len(got) == 20
+        assert len(jsonl_cache.read_jsonl(path, match={"event": "other"})) == 70
+    # The unshared cursor evicts the shared one; it then narrows to its value
+    # instead of rebuilding and evicting the other cursor on every sweep.
+    assert scanned == [("event",), ("event",), ("event", "worktree_id")]
+    _append(path, b'{"event":"hit","worktree_id":"wt-0","i":"new"}\n')
+    got = jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-0"}, shared=("event",))
+    assert got[-1]["i"] == "new"
+    path.write_bytes(b'{"event":"hit","worktree_id":"wt-0"}\n' + b'{"event":"noise"}\n' * 100)
+    assert len(jsonl_cache.read_jsonl(path, match={"event": "hit", "worktree_id": "wt-0"}, shared=("event",))) == 1
+    assert scanned[-1] == ("event",)
+
+
 @pytest.mark.parametrize("threshold", [1 << 30, 16])
 def test_unicode_escaped_values_match_on_both_sides_of_the_size_threshold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: int,

@@ -1,0 +1,9 @@
+{
+  "comment": "Prune boot_trace activity events after 1 day and let per-worktree activity reads reuse one incremental cursor per lifecycle event, so the resident status monitor no longer rescans a large activity log for every worktree.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
