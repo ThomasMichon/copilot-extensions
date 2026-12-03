@@ -877,6 +877,11 @@ def main(argv: list[str] | None = None) -> int:
     if (kind == "preToolUse" and not strict_policy
             and os.environ.get("AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION") == "resident"):
         return 0
+    if (kind == "postToolUse" and "--local-fallback" not in argv[1:]
+            and os.environ.get("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION") == "resident"
+            and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")):
+        # The extension's resident hook owns this event; it invokes --local-fallback itself.
+        return 0
     journal: ModuleType | None = None
     journal_run: object | None = None
     journal_error: BaseException | None = None

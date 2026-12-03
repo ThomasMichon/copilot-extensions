@@ -50,7 +50,7 @@ def test_cold_raw_hook_preserves_payload_without_a_managed_session(tmp_path: Pat
     for key in (
         "COPILOT_EXTENSIONS_CONTEXT", "AGENT_RT_ROOT", "WORKTREE_ID", "WORKTREE_PROJECT",
         "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX",
-        "AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION",
+        "AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION", "AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION",
     ):
         env.pop(key, None)
     hook = json.loads((root / "hooks.json").read_text())["hooks"][event][0]

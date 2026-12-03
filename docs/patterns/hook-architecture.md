@@ -78,7 +78,11 @@ A tool hook whose work applies only to some tools declares a `matcher` (a
 regular expression the whole tool name must match) so every other tool call
 starts no shell at all, and a test keeps that matcher equal to the tool sets
 its code acts on. `agent-worktrees` and `copilot-extensions-maintainer` show
-the shape.
+the shape. A plugin with an SDK extension can also serve matched calls in
+the extension process. A hook file cannot skip an entry conditionally, so the
+matched command entry still starts its shell, but it exits before loading
+its script or interpreter under the same launch-time selection.
+`agent-worktrees`' opt-in resident pre-tool and post-tool paths do this.
 Measure changes with [performance-measurement](performance-measurement.md).
 
 ## Redirect chain

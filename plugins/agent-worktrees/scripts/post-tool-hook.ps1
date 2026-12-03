@@ -252,6 +252,8 @@ function Invoke-SelectedResidentToolHook {
 
 function Invoke-PostToolHook {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw)
+    # The extension's resident hook owns this event outside prepared contexts.
+    if ($env:AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION -ceq 'resident' -and -not $env:COPILOT_EXTENSIONS_CONTEXT) { return }
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
     $OutputEncoding = $utf8
     [Console]::OutputEncoding = $utf8

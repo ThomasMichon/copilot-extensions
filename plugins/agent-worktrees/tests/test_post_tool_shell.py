@@ -302,6 +302,7 @@ def test_real_python_post_fallback_preserves_accounting_and_binding(tmp_path: Pa
         AGENT_WORKTREES_NUDGE_MINUTES="999",
     )
     env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+    env.pop("AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION", None)
     payload = json.dumps({"sessionId": "post-fixture", "cwd": str(root), "toolName": "view"})
 
     def invoke() -> str:
