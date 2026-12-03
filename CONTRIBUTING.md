@@ -270,6 +270,13 @@ of this repository's expected Maintainer flow. It does not waive blocking
 feedback or checks, authorize raw bypass commands, or grant an unlisted actor
 Maintainer rights. Contributor PRs retain their separate human-acceptance gate.
 
+The `maintainer-approval` check states that policy for the current head: it
+passes for a Contributor PR only after a Maintainer approves the exact current
+head, and for a Maintainer's PR once Copilot has reviewed the current head.
+Once it is a required check (see [docs/pipelines.md § Author-aware
+`maintainer-approval` check](docs/pipelines.md#author-aware-maintainer-approval-check)),
+read it rather than `reviewDecision`/`REVIEW_REQUIRED`.
+
 > **TL;DR (the shared stopping rule both the author and reviewer converge
 > on for Copilot's own verdict — a separate gate from required status checks
 > and from merge authorization, see below):** `Approve` satisfies Copilot's

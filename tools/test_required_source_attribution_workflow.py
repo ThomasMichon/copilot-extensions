@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -10,6 +11,7 @@ from test_metadata_consolidation_preflight import (
     baseline_fixture as baseline_fixture,
     metadata_snapshot as metadata_snapshot,
     metadata_workflows as metadata_workflows,
+    resolved_pulls as resolved_pulls,
     test_actual_selected_main_gate_on_real_git_candidate as test_actual_selected_main_gate_on_real_git_candidate,
     test_source_keeps_job_permissions_and_promotion_consumer as test_source_keeps_job_permissions_and_promotion_consumer,
     test_source_partition_keeps_current_and_departed_head_obligations as test_source_partition_keeps_current_and_departed_head_obligations,
@@ -19,21 +21,25 @@ from test_metadata_consolidation_preflight import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load(name):
+def load(name: str) -> Any:
     text = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
     if name.endswith(".md"):
         text = text.removeprefix("---\n").split("\n---\n", 1)[0]
     return yaml.load(text, Loader=yaml.BaseLoader)
 
 
-def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content():
+def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> None:
     workflow = load("workflow-lockdown-guard.yml")
-    trigger = workflow["on"]["pull_request_target"]
-    assert trigger["branches"] == ["dev"]
-    assert {"opened", "reopened", "synchronize", "edited", "labeled", "unlabeled"} <= set(trigger["types"])
+    assert "pull_request_target" not in workflow["on"]
+    assert workflow["on"]["workflow_run"] == {
+        "workflows": ["Pull request signal"], "types": ["completed"],
+    }
     source = workflow["jobs"]["source-attribution"]
-    assert source["name"] == "source-attribution"
-    assert source["if"] == "github.event_name == 'pull_request_target'"
+    assert source["name"] == "evaluate-source-attribution"
+    assert source["needs"] == "resolve"
+    assert source["if"] == (
+        "github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'"
+    )
     checkout = source["steps"][0]
     assert checkout["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
     assert checkout["with"] == {"ref": "${{ github.workflow_sha }}", "persist-credentials": "false"}
@@ -43,14 +49,31 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content():
         "python worktree-manager/scripts/picker-snapshot/install.py --directory .github/actions "
         "--health-module commonmark --health-module parse5"
     )
-    assert "required-pr-attribution.cjs" in source["steps"][2]["with"]["script"]
-    assert source["steps"][2]["with"]["retries"] == "0"
+    assert source["strategy"]["matrix"]["group"] == "${{ fromJSON(needs.resolve.outputs.heads) }}"
+    assert source["concurrency"] == {
+        "group": "source-attribution-${{ github.repository }}-${{ matrix.group.head }}",
+        "cancel-in-progress": "false",
+    }
+    assert workflow["jobs"]["resolve"]["outputs"]["heads"] == "${{ steps.resolve.outputs.heads }}"
+    reconcile = source["steps"][2]
+    assert reconcile["env"] == {
+        "PR_NUMBERS": "${{ toJSON(matrix.group.numbers) }}",
+        "BOUND_HEAD": "${{ matrix.group.head }}",
+    }
+    assert "boundHead: process.env.BOUND_HEAD" in reconcile["with"]["script"]
+    assert "required-pr-attribution.cjs" in reconcile["with"]["script"]
+    assert ".backfill(" in reconcile["with"]["script"]
+    assert reconcile["with"]["retries"] == "0"
     protected = workflow["jobs"]["workflow-lockdown-guard"]
-    assert protected["if"] == "github.event_name == 'pull_request_target'"
-    assert "protectedPrefixes" in protected["steps"][0]["with"]["script"]
+    assert protected["needs"] == "resolve"
+    assert protected["if"] == "needs.resolve.outputs.pulls != '[]'"
+    assert any(
+        "protectedPrefixes" in step.get("with", {}).get("script", "")
+        for step in protected["steps"]
+    )
 
 
-def test_existing_heads_refresh_from_default_branch_or_verified_promotion():
+def test_existing_heads_refresh_from_default_branch_or_verified_promotion() -> None:
     workflow = load("workflow-lockdown-guard.yml")
     refresh = workflow["jobs"]["refresh-source-attribution"]
     assert workflow["on"]["push"]["branches"] == ["main"]
@@ -74,55 +97,30 @@ def test_existing_heads_refresh_from_default_branch_or_verified_promotion():
     )
     assert ".backfill(" in backfill["with"]["script"]
     assert workflow["on"]["workflow_dispatch"]["inputs"]["pull_request_number"] == {
-        "description": "Reconcile only this open dev PR's owned source checks (not a promotion)",
+        "description": "Re-evaluate only this open dev PR's required checks (not a promotion)",
         "required": "false", "type": "string",
     }
     assert backfill["env"] == {"SOURCE_PULL_REQUEST": "${{ inputs.pull_request_number }}"}
     assert "pullRequest: process.env.SOURCE_PULL_REQUEST || undefined" in backfill["with"]["script"]
     assert backfill["with"]["retries"] == "0"
-    assert "labeled" in workflow["jobs"]["request-review"]["if"]
-    assert "unlabeled" in workflow["jobs"]["request-review"]["if"]
+    # Review nudges follow the PR signal only; refreshes never bill a review.
+    assert "workflow_run" in workflow["jobs"]["request-review"]["if"]
 
 
-def test_departures_observe_retargets_without_skipped_required_contexts():
-    workflow = load("source-attribution-departures.yml")
-    trigger = workflow["on"]["pull_request_target"]
-    assert "branches" not in trigger
-    assert set(trigger["types"]) == {"closed", "edited"}
-    assert set(workflow["jobs"]) == {"refresh-departed-source-attribution"}
-    job = workflow["jobs"]["refresh-departed-source-attribution"]
-    assert "github.event.changes.base.ref.from == 'dev'" in job["if"]
-    assert job["permissions"] == {"contents": "read", "pull-requests": "read", "checks": "write"}
-    assert job["concurrency"]["cancel-in-progress"] == "false"
-    assert job["steps"][0]["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
-    assert job["steps"][0]["with"] == {"ref": "${{ github.workflow_sha }}", "persist-credentials": "false"}
-    assert job["steps"][1].get("working-directory", ".") == "."
-    assert job["steps"][1]["run"] == (
-        "python worktree-manager/scripts/picker-snapshot/install.py --directory .github/actions "
-        "--health-module commonmark --health-module parse5"
-    )
-    assert job["steps"][2]["with"]["retries"] == "0"
-    assert ".departed(" in job["steps"][2]["with"]["script"]
-
-
-def test_synchronize_refresh_shares_the_dev_entrypoint_without_changing_required_jobs():
+def test_departed_heads_are_signalled_without_a_privileged_departures_workflow() -> None:
+    signal = load("pr-signal.yml")
+    # A push's previous head rides along so consumers re-evaluate PRs left on it.
+    assert "github.event.before" in signal["run-name"]
+    assert "branches" not in signal["on"]["pull_request"]
+    assert {"synchronize", "edited", "closed"} <= set(signal["on"]["pull_request"]["types"])
+    assert signal["permissions"] == {}
+    assert not (ROOT / ".github" / "workflows" / "source-attribution-departures.yml").exists()
     workflow = load("workflow-lockdown-guard.yml")
-    job = workflow["jobs"]["refresh-departed-source-attribution"]
-    assert job["if"].split() == (
-        "github.event_name == 'pull_request_target' && "
-        "github.event.action == 'synchronize' && "
-        "github.event.pull_request.base.ref == 'dev'"
-    ).split()
-    original = load("source-attribution-departures.yml")["jobs"]["refresh-departed-source-attribution"]
-    assert {key: value for key, value in job.items() if key != "if"} == {
-        key: value for key, value in original.items() if key != "if"
-    }
-    assert workflow["jobs"]["source-attribution"]["if"] == "github.event_name == 'pull_request_target'"
-    assert workflow["jobs"]["workflow-lockdown-guard"]["if"] == "github.event_name == 'pull_request_target'"
+    assert "refresh-departed-source-attribution" not in workflow["jobs"]
+    assert "matrix.pr.number" in workflow["jobs"]["workflow-lockdown-guard"]["name"]
 
 
-
-def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin():
+def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin() -> None:
     workflow = load("ci.yml")
     assert set(workflow["on"]) == {"pull_request", "push", "workflow_dispatch"}
     assert workflow["on"]["push"]["branches"] == ["main", "dev"]
@@ -130,7 +128,9 @@ def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin():
     assert workflow["env"]["PROMOTION_UNIT_PROFILE"] == "copilot-extensions.promotion-units/v1"
     steps = workflow["jobs"]["checks"]["steps"]
     assert steps[0]["uses"] == "actions/checkout@v4"
-    assert steps[0]["with"] == {"fetch-depth": "0"}
+    assert steps[0]["with"] == {
+        "fetch-depth": "0", "ref": "${{ github.event.pull_request.head.sha || github.sha }}",
+    }
     spec = importlib.util.spec_from_file_location(
         "metadata_trusted_ci_contract", ROOT / "tools" / "check-trusted-ci.py",
     )
@@ -145,7 +145,7 @@ def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin():
     assert agentic["safe-outputs"]["create-pull-request"]["base-branch"] == "dev"
 
 
-def test_metadata_parser_is_exactly_pinned_with_integrity():
+def test_metadata_parser_is_exactly_pinned_with_integrity() -> None:
     directory = ROOT / ".github" / "actions"
     manifest = json.loads((directory / "package.json").read_text(encoding="utf-8"))
     lock = json.loads((directory / "package-lock.json").read_text(encoding="utf-8"))
