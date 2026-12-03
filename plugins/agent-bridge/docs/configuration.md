@@ -156,7 +156,8 @@ All defaults/types below come from `ServiceConfig` and its nested models:
 | `timeouts.codespace_boot`, `.ssh_connect`, `.session_start`, `.session_new`, `.command`, `.session_host_ready` | Numeric seconds `300`, `120`, `240`, `1200`, `1800`, `90`. |
 | `retention.enabled`, `.max_age_hours`, `.statuses`, `.vacuum`, `.vacuum_min_free_mb`, `.sweep_interval_hours` | true, numeric `168`, list `ended/failed/stopped`, true, numeric `128`, numeric `12`. Live sessions remain protected by native GC admission. |
 | `worktree_discovery_interval` | Numeric seconds `0` (on-demand). |
-| `agent_roster_cache_interval` | Finite numeric seconds `12`, minimum `1`. |
+| `agent_roster_cache_interval` | Finite numeric seconds `60`, minimum `1`; background roster rescan cadence while readers are active. |
+| `agent_roster_cache_idle_interval` | Finite numeric seconds `300`; rescan cadence after 5 minutes without a roster reader. A value not above `agent_roster_cache_interval` disables idle backoff. The published freshness bound stays three active intervals; a reader after it waits briefly for a fresh scan. Provider discovery is reconciled on its own age bound, not on every tick. |
 | `idle_shutdown_seconds` | Integer `0` (disabled). |
 | `enable_credential_relay` | Boolean true; service startup, not configuration reading, owns relay activation. |
 | `session_host_stale_reap_seconds` | Integer `0` (age bound disabled). |

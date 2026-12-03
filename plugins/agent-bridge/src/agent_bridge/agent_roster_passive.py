@@ -60,6 +60,11 @@ def cached_snapshot(cache: Any) -> dict[str, Any]:
             "rows": [], "sources": {}, "complete": False,
             "discovery_fresh": False, "reason": "cache-unsupported",
         }
+    note_demand = getattr(cache, "note_demand", None)
+    if callable(note_demand):
+        # A passive reader is still a consumer: keep the owner's refresh
+        # cadence active without running a scan on this read path.
+        note_demand()
     return snapshot(
         cache.resolver.namespace_resolvers, cache._entries,
         discovery_ok_at=cache._discovery_ok_at, discovery_ever_ok=cache._discovery_ever_ok,

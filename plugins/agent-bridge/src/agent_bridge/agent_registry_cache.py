@@ -34,6 +34,7 @@ from enum import Enum
 from typing import Any
 
 from .agent_registry_resolver import AgentResolver
+from .agent_roster_cadence import DEFAULT_IDLE_AFTER, _CadenceMixin
 from .agent_roster_discovery import _DiscoveryMixin
 from .reader_ownership import ProviderReaderOwnership
 from .remote_acp_catalog import reconcile_remote_rows
@@ -48,10 +49,19 @@ log = logging.getLogger("agent-bridge")
 #: first (see :meth:`AgentRosterCache.get_snapshot`).
 DEFAULT_FRESHNESS_MULTIPLIER = 3.0
 
-#: Default seconds between background refresh cycles. Mirrors the per-
-#: namespace-resolver result TTL (`agent_registry_common._NAMESPACE_LIST_
-#: DEFAULT_TTL`, 12s) this cache supersedes as the authoritative scan cadence.
-DEFAULT_REFRESH_INTERVAL = 12.0
+#: Default seconds between background refresh cycles while the roster has
+#: recent demand. Each cycle spawns one ``namespace-list`` reader per
+#: namespace, so this cadence directly sets the daemon's idle process and
+#: disk-read rate; readers that need a newer view use ``force_refresh`` or
+#: the stale-request join in :meth:`AgentRosterCache.get_snapshot`.
+DEFAULT_REFRESH_INTERVAL = 60.0
+
+#: Upper bound on the cadence the derived watchdog timeout scales from.
+#: Hang detection, the discovery abandon bound and a request's discovery join
+#: bound all derive from the watchdog timeout, so a longer refresh cadence
+#: must not stretch them; this keeps the derived default at its historical
+#: ``12 * 5`` seconds.
+_WATCHDOG_CADENCE_CAP = 12.0
 
 #: Upper bound on how long a single `get_snapshot()` call will wait for an
 #: incomplete/stale namespace's opportunistic single-flight refresh before
@@ -132,7 +142,7 @@ class AgentRosterSnapshot:
     complete: bool
 
 
-class AgentRosterCache(_DiscoveryMixin):
+class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
     """Supervised, background-refreshed cache fronting one ``AgentResolver``.
 
     Owns a periodic refresh loop (restarted if it ever crashes -- "a
@@ -159,6 +169,9 @@ class AgentRosterCache(_DiscoveryMixin):
     #: force-fail escape hatch indefinitely.
     _CANCELLATION_GRACE = 2.0
 
+    #: Hosting custody attached by ``app_agent_roster`` (absent on a bare cache).
+    _hosting_custody: Any
+
     def __init__(
         self,
         resolver: AgentResolver,
@@ -167,10 +180,13 @@ class AgentRosterCache(_DiscoveryMixin):
         freshness_multiplier: float = DEFAULT_FRESHNESS_MULTIPLIER,
         watchdog_timeout: float | None = None,
         opportunistic_join_budget: float | None = None,
+        idle_refresh_interval: float | None = None,
+        idle_after: float = DEFAULT_IDLE_AFTER,
     ) -> None:
         self._resolver = resolver
         self._refresh_interval = max(1.0, refresh_interval)
         self._freshness_deadline = self._refresh_interval * freshness_multiplier
+        self._init_cadence(idle_refresh_interval, idle_after)
         self._entries: dict[str, _NamespaceEntry] = {}
         self._inflight: dict[str, asyncio.Task[None]] = {}
         self._inflight_token: dict[str, object | None] = {}
@@ -242,7 +258,8 @@ class AgentRosterCache(_DiscoveryMixin):
 
     def _default_watchdog_timeout(self) -> float:
         """Derive the default watchdog bound from the refresh cadence
-        (``refresh_interval * 5``), floored at the configured per-resolver
+        (``min(refresh_interval, _WATCHDOG_CADENCE_CAP) * 5``), floored at
+        the configured per-resolver
         ``list()`` timeout (``AGENT_BRIDGE_NAMESPACE_LIST_RESOLVER_
         TIMEOUT``, default 8s) when that timeout is enabled (not disabled
         via ``0``/``off``).
@@ -254,10 +271,11 @@ class AgentRosterCache(_DiscoveryMixin):
         get cancelled by the watchdog on every single cycle before it ever
         completes, and eventually force-failed at the warm-up bound too.
         Changing the rescan interval must never also silently shorten how
-        long an individual scan is allowed to take."""
+        long an individual scan is allowed to take -- nor, past the cap,
+        lengthen how long a hung cycle or discovery scan goes unnoticed."""
         from . import agent_registry as compat
 
-        cadence_based = self._refresh_interval * 5
+        cadence_based = min(self._refresh_interval, _WATCHDOG_CADENCE_CAP) * 5
         resolver_timeout = compat._namespace_list_resolver_timeout()
         if resolver_timeout <= 0:
             return cadence_based
@@ -400,9 +418,11 @@ class AgentRosterCache(_DiscoveryMixin):
         been running for longer than ``watchdog_timeout`` -- the
         independent progress check a loop that merely *hangs* (never
         raises, never returns) needs, since :meth:`_on_loop_done` only ever
-        fires once a task actually completes."""
+        fires once a task actually completes. Wakes at most every
+        ``_WATCHDOG_CADENCE_CAP`` seconds so a longer refresh interval never
+        delays hang detection."""
         while True:
-            await asyncio.sleep(self._refresh_interval)
+            await asyncio.sleep(min(self._refresh_interval, _WATCHDOG_CADENCE_CAP))
             if self._stopping:
                 return
             started = self._cycle_started_at
@@ -644,13 +664,21 @@ class AgentRosterCache(_DiscoveryMixin):
                     self._cycle_started_at = None
 
     async def _refresh_cycle(self) -> None:
-        await self._maybe_refresh_discovery(force=True)
+        # Discovery runs on the first tick and again only before its age
+        # could cross the freshness deadline (readers still force it via
+        # ``get_snapshot(force_refresh=True)``); namespace sweeps follow the
+        # demand-aware cadence in ``agent_roster_cadence``.
+        if self._take_discovery_force(time.monotonic()):
+            await self._maybe_refresh_discovery(force=True)
+        if not self._sweep_due(time.monotonic()):
+            return
         self._reconcile_namespace_set()
         namespaces = list(self._entries)
         await asyncio.gather(
             *(self._refresh_namespace(ns) for ns in namespaces),
             return_exceptions=True,
         )
+        self._last_sweep_at = time.monotonic()
 
     def _reconcile_namespace_set(self) -> None:
         """Track ``refresh_provider_resolvers()``'s own dynamic namespace
@@ -852,6 +880,7 @@ class AgentRosterCache(_DiscoveryMixin):
         exactly one timeout would give a transient single-hang-then-
         recover case (the common, benign shape) no time at all for its
         recovering second attempt."""
+        self.note_demand()
         await self._maybe_refresh_discovery(
             force=force_refresh, max_wait=self._watchdog_timeout * 2,
         )
