@@ -210,3 +210,34 @@ def test_command_entry_never_launches_python(
             assert len(seen) == 1
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("engine", ["powershell.exe", "pwsh"])
+def test_missing_monitor_requests_one_detached_wake(tmp_path: Path, engine: str) -> None:
+    shell = shutil.which(engine)
+    if not shell:
+        pytest.skip(f"{engine} is unavailable")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    marker = tmp_path / "woke"
+    fake = tmp_path / "python.cmd"
+    fake.write_text(f"@echo woke>>\"{marker}\"\r\n", encoding="utf-8")
+    script = tmp_path / "wake.ps1"
+    scripts = PLUGIN / "scripts"
+    script.write_text(
+        f". '{scripts / 'managed-session.ps1'}'\n. '{scripts / 'hook-facts.ps1'}'\n"
+        f"Request-PostToolMonitorWake -RuntimeRoot '{runtime}'\n"
+        f"Request-PostToolMonitorWake -RuntimeRoot '{runtime}'\n",
+        encoding="utf-8",
+    )
+    environment = dict(os.environ, AGENT_WORKTREES_RESIDENT_PRE_TOOL_PYTHON=str(fake))
+    subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        capture_output=True, timeout=30, env=environment, check=True, **no_window_kwargs(),
+    )
+    deadline = time.monotonic() + 10
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    time.sleep(1)
+    assert marker.read_text().splitlines() == ["woke"]
+    assert (runtime / "status-monitor-wake.claim").exists()

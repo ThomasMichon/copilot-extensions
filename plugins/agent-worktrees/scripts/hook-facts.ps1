@@ -437,6 +437,28 @@ function Send-PostToolReadDemand {
     }
 }
 
+function Request-PostToolMonitorWake {
+    <# The resident monitor exits when it sees no demand, and only CLI commands
+       restarted it, so plain sessions kept warning until a new one started.
+       Ask the CLI's own idempotent ensure (wake gate, superseded-runtime check,
+       singleton lock) to run, detached and never waited on. The claim file keeps
+       concurrent hooks from each launching one while a start is still binding;
+       its window is the monitor's start-and-publish time, not a demand limit. #>
+    param([string]$RuntimeRoot)
+    try {
+        $claim = [IO.Path]::Combine($RuntimeRoot, 'status-monitor-wake.claim')
+        $info = [IO.FileInfo]::new($claim)
+        if ($info.Exists -and ([DateTime]::UtcNow - $info.LastWriteTimeUtc).TotalSeconds -lt 30) { return }
+        [IO.File]::WriteAllText($claim, [string]$PID)
+        $python = Get-ManagedWorktreesPython
+        if (-not $python -or -not [IO.File]::Exists($python)) { return }
+        Start-Process -FilePath 'conhost.exe' -WindowStyle Hidden -ErrorAction Stop -ArgumentList @(
+            '--headless', "`"$python`"", '-I', '-c',
+            '"from agent_worktrees.status_monitor_runtime import _ensure_status_monitor as f; f()"'
+        ) | Out-Null
+    } catch {}
+}
+
 function Get-PostToolRuntimeRoot {
     if ($env:COPILOT_EXTENSIONS_CONTEXT) {
         $pointer = $env:COPILOT_EXTENSIONS_CONTEXT

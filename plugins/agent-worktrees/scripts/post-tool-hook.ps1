@@ -241,7 +241,10 @@ function Invoke-SelectedResidentToolHook {
     $runtime = Get-PostToolRuntimeRoot
     $snapshot = $null
     $endpoint = Read-PostToolBoundedJson ([IO.Path]::Combine($runtime, 'status-monitor.lock')) 16384 ([ref]$snapshot)
-    if ($null -eq $endpoint) { throw 'Selected resident rendezvous is unavailable' }
+    if ($null -eq $endpoint) {
+        Request-PostToolMonitorWake -RuntimeRoot $runtime
+        throw 'Selected resident rendezvous is unavailable'
+    }
     $endpoint = ConvertFrom-ManagedWorktreesJson $snapshot
     if (-not (Test-PostToolDiscoveryContext -Discovery $endpoint -RuntimeRoot $runtime)) {
         throw 'Selected resident installation does not match'

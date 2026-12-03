@@ -360,6 +360,15 @@ def cmd_backfill_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resident_monitor_report() -> dict[str, Any]:
+    try:
+        from .status_monitor_runtime import resident_monitor_report
+
+        return resident_monitor_report()
+    except Exception as error:
+        return {"enabled": True, "running": False, "error": str(error)}
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Diagnose (and with ``--fix``, repair) worktree/session health for this project."""
     from .doctor_dispatch import dispatch_targeted
@@ -598,6 +607,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         },
         "config_d": config_d_report.to_dict(),
         "daemon_health": daemon_health.doctor_report(apply=apply_daemon_health),
+        "resident_monitor": _resident_monitor_report(),
         "python_cache": python_cache_diagnostics.report(),
     }
 
@@ -734,6 +744,7 @@ def _render_doctor_report(
         print(f"  {chk} No active records disagree with their real state")
 
     doctor_render.render_daemon_health_report(report.get("daemon_health") or {})
+    doctor_render.render_resident_monitor(report.get("resident_monitor"))
     doctor_render.render_retirement_holds(report.get("retirement_holds"))
 
     empty_sessions = report["empty_sessions"]

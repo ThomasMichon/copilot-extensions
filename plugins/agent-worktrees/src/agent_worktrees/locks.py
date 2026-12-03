@@ -200,7 +200,10 @@ def write_lock(
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
-            os.replace(tmp, str(p))
+            # A concurrent Python reader (no FILE_SHARE_DELETE) makes a plain
+            # replace fail on Windows; the status-monitor lock is read often.
+            from .tracking import _replace_with_retry
+            _replace_with_retry(tmp, str(p))
         except OSError:
             try:
                 os.unlink(tmp)

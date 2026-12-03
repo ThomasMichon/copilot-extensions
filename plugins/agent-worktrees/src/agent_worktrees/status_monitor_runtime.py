@@ -723,6 +723,26 @@ def _restart_status_monitor(
     return result
 
 
+def resident_monitor_report() -> dict[str, Any]:
+    """Whether a resident monitor currently owns the host, for ``doctor``.
+
+    The native pre-/post-tool hooks read their policy endpoint from
+    ``status-monitor.lock``; with no live owner they can't evaluate policy."""
+    if not _status_monitor_enabled():
+        return {"enabled": False}
+    from . import locks as _locks
+
+    lock = _monitor_lock_path()
+    data = _locks.read_lock(lock)
+    running = isinstance(data, dict) and _locks.lock_is_running(data)
+    return {
+        "enabled": True,
+        "running": running,
+        "pid": data.get("pid") if running and isinstance(data, dict) else None,
+        "lock": str(lock),
+    }
+
+
 def cmd_status_monitor_restart(args: argparse.Namespace) -> int:
     """``status-monitor-restart`` -- reap+respawn the resident monitor.
 
