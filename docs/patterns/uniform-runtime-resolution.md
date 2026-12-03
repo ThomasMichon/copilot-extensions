@@ -159,7 +159,9 @@ Notes:
 
 - **`agent-worktrees`** reuses the existing `activity.jsonl` rolling-retention
   policy from `plugins/agent-worktrees/src/agent_worktrees/activity.py`:
-  pruning begins once the log exceeds 512 KiB and keeps a 7-day window.
+  pruning begins once the log exceeds 512 KiB and keeps a 7-day window, but
+  `boot_trace` records keep only 1 day because resolver-only invocations can
+  otherwise outnumber lifecycle events by three orders of magnitude.
 - **All other plugins' new `logs/boot-trace.jsonl` files are currently
   append-only and unrotated.** That is intentional for this first landing so
   the earliest shell-only phases can persist without spawning another process or
