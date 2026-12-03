@@ -17,6 +17,8 @@ from machine_transport import LocalExecutionContext
 from agent_worktrees import claims_cli, config as cfg, obligations, pr_sweep, pr_sweep_cli, tracking
 from agent_worktrees import claims_find_cli, installer, machine_identity, pr_config, providers
 from agent_worktrees import record_reporting, repo_accounts, repos
+from agent_worktrees import legacy_wsl_record_locality
+from agent_worktrees.pr_ownership import OwnershipSnapshot
 from agent_worktrees import pr_sweep_transport as transport
 from agent_worktrees.providers.base import ProviderError
 
@@ -231,6 +233,7 @@ def local_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LocalRecor
 @pytest.mark.parametrize("root_machine", ["example-host", "example-host-wsl"])
 @pytest.mark.parametrize("child_machine,reference_machine", [
     ("example-host-wsl", "example-host-wsl"),
+    ("example-host-wsl", "guest-profile"),
     ("example-host", "example-host-wsl"),
     ("example-host-wsl", "native-profile"),
 ])
@@ -288,6 +291,19 @@ def test_historical_wsl_record_uses_receiving_project_locality(
         data.update(machine=historical_machine, platform="wsl")
         path.write_text(yaml.safe_dump(data), encoding="utf-8")
     before = {path: path.read_bytes() for path in directory.glob("*.yaml")}
+    observe = OwnershipSnapshot.observe
+
+    def observe_without_record_reads(
+        snapshot: OwnershipSnapshot, record: tracking.WorktreeRecord,
+    ) -> dict[str, object]:
+        def forbidden(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("controller/claim projection reread the admitted snapshot")
+
+        monkeypatch.setattr(tracking, "load_record", forbidden)
+        monkeypatch.setattr(legacy_wsl_record_locality, "resolve_legacy_wsl_owner_ref", forbidden)
+        return observe(snapshot, record)
+
+    monkeypatch.setattr(OwnershipSnapshot, "observe", observe_without_record_reads)
     result = pr_sweep.collect_local(REPO, conf)
     root_claims = [claim for claim in result["claims"] if claim["worktree_id"] == "legacy"]
     controller = root_claims[0]["ownership"]["controllers"][0]

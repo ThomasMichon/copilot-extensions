@@ -117,20 +117,33 @@ def collect_local(repo: str, config: cfg.Config) -> dict[str, Any]:
             local.append((project, record))
 
     admitted_records = {(project, record.worktree_id): record for project, record in local}
+    resolved_records: dict[tuple[str, str, str], tracking.WorktreeRecord | None] = dict(records)
+    # Capture named alias proofs in the read cohort, before projecting its snapshot.
+    for project, record in local:
+        references = [claim.ref for claim in record.resources
+                      if claim.kind == "worktree" and claim.is_unsettled]
+        references.extend(relation.controller_ref for relation in record.controllers
+                          if relation.state == "active" and relation.controller_ref)
+        for reference in references:
+            ref = tracking.parse_claim_ref(reference)
+            if ref is None:
+                continue
+            target_project = ref.project or project
+            key = (ref.machine or record.execution_machine, target_project, ref.worktree_id)
+            if key in resolved_records:
+                continue
+            resolved_records[key] = None
+            target = admitted_records.get((target_project, ref.worktree_id))
+            if target is None:
+                continue
+            proved_path = legacy_wsl_record_locality.resolve_legacy_wsl_owner_ref(
+                ref, project_configs[target_project],
+            )
+            if proved_path == record_paths[(target_project, ref.worktree_id)]:
+                resolved_records[key] = target
 
     def resolve_record(machine: str, project: str, identity: str) -> tracking.WorktreeRecord | None:
-        record = admitted_records.get((project, identity))
-        if record is None:
-            return None
-        if machine == record.execution_machine:
-            return record
-        ref = tracking.parse_claim_ref(tracking.format_claim_ref(machine, project, identity))
-        if ref is None:
-            return None
-        proved_path = legacy_wsl_record_locality.resolve_legacy_wsl_owner_ref(
-            ref, project_configs[project],
-        )
-        return record if proved_path == record_paths[(project, identity)] else None
+        return resolved_records.get((machine, project, identity))
 
     ownership = OwnershipSnapshot(admitted_records, resolve_record, local_machine=config.machine)
     for project, record in local:

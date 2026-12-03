@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
+import yaml
 
 from agent_worktrees import config, controller_lineage, pr_sweep, pr_sweep_transport, session_projection, tracking
 from agent_worktrees.pr_ownership import OwnershipSnapshot, RecordKey
@@ -58,10 +60,12 @@ def test_recorded_controller_successor_is_not_origin_or_live_process() -> None:
                     tracking.SessionEntry("old", "2026-01-01", state="handed-off", successor="current"),
                     tracking.SessionEntry("current", "2026-01-02"))
     child = record("child")
-    child.owner_ref = "worker/host/creator#origin"
+    child.owner_ref = "worker/host/recipient#current"
     child.parent_session = "origin"
     child.controllers = [relation("worker/host/parent#old")]
     result = observe(child, parent)
+    assert result["claim_owner_ref"] == "worker/host/recipient#current"
+    assert "origin_owner_ref" not in result
     assert result["origin_session_id"] == "origin"
     assert result["bound_session_id"] is None
     assert result["liveness"] == "not-observed"
@@ -70,6 +74,37 @@ def test_recorded_controller_successor_is_not_origin_or_live_process() -> None:
     assert finding["lineage"] == ["old", "current"]
     assert finding["terminal_session_id"] == finding["bound_session_id"] == "current"
     assert finding["binding_status"] == "current"
+
+
+@pytest.mark.parametrize("metadata", [
+    {"controllers": "unsupported"},
+    {"controllers": [{"kind": "future-controller"}]},
+    {"controller_revision": "invalid"},
+])
+def test_incomplete_controller_metadata_survives_record_loading(
+    tmp_path: Path, metadata: dict[str, object],
+) -> None:
+    path = tmp_path / "child.yaml"
+    tracking.save_record(record("child"), path)
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data.update(metadata)
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    loaded = tracking.load_record(path)
+    result = observe(loaded)
+    assert result["controllers"] == []
+    assert result["controller_metadata_opaque"] is True
+    assert observe(record("complete"))["controller_metadata_opaque"] is False
+
+
+def test_incomplete_metadata_preserves_parsed_controller_findings() -> None:
+    parent = record("parent", tracking.SessionEntry("current", "2026-01-01"))
+    child = record("child")
+    child.controllers = [relation("worker/host/parent#current")]
+    child.controller_metadata_opaque = True
+    result = observe(child, parent)
+    assert result["controller_metadata_opaque"] is True
+    assert isinstance(result["controllers"], list)
+    assert result["controllers"][0]["binding_status"] == "current"
 
 
 @pytest.mark.parametrize("case,expected", [
@@ -115,7 +150,9 @@ def test_session_only_controller_requires_unique_admitted_binding() -> None:
         assert result["controllers"][0]["status"] == expected
 
 
-@pytest.mark.parametrize("mutation", ["legacy", "current", "bad-version", "bad-controller", "live"])
+@pytest.mark.parametrize("mutation", [
+    "legacy", "current", "opaque", "bad-opacity", "bad-owner", "bad-version", "bad-controller", "live",
+])
 def test_transport_round_trip_preserves_legacy_and_rejects_malformed_ownership(mutation: str) -> None:
     child = record("child")
     child.controllers = [relation("worker/host/missing#session")]
@@ -127,6 +164,12 @@ def test_transport_round_trip_preserves_legacy_and_rejects_malformed_ownership(m
         ownership["controllers"][0]["bound_session_id"] = ["not-an-id"]
     elif mutation == "live":
         ownership["liveness"] = "live"
+    elif mutation == "opaque":
+        ownership["controller_metadata_opaque"] = True
+    elif mutation == "bad-opacity":
+        ownership["controller_metadata_opaque"] = "false"
+    elif mutation == "bad-owner":
+        ownership["claim_owner_ref"] = ["not-an-owner"]
     root: dict[str, object] = {"worktree_id": "child"}
     if mutation != "legacy":
         root["ownership"] = ownership
@@ -135,7 +178,7 @@ def test_transport_round_trip_preserves_legacy_and_rejects_malformed_ownership(m
         "cell": "worker/linux", "checked_utc": "2026-01-01T00:00:00Z",
         "roots": [root], "claims": [], "errors": [],
     }))
-    if mutation in ("legacy", "current"):
+    if mutation in ("legacy", "current", "opaque"):
         assert pr_sweep_transport.validate_observation(payload, repo="example/widgets") == payload
     else:
         with pytest.raises(ValueError, match="ownership|controller"):

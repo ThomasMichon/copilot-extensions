@@ -170,13 +170,18 @@ Implementation retains the read-only slice and all existing effect boundaries.
 ### 2026-12-03 - Snapshot-constrained controller evidence implemented
 
 The local sweep now attaches version-one ownership evidence to each root and
-its claims/candidates. Creation provenance, recorded head, explicit controller
+its claims/candidates. Recorded claim owner, parent session, head, explicit controller
 relations and successor lineage remain separate facts. The existing controller
 resolver accepts an injected target reader; ordinary callers keep their prior
 behavior, while the sweep resolves only admitted records and never reads a
 session tree or additional venue. A session-only relation needs one unique
 admitted binding. Foreign, missing, stale and ambiguous evidence stays visible,
 and no stored session ID becomes process-liveness proof.
+
+Review corrections keep mutable claim ownership separate from parent-session
+provenance and preserve an explicit incomplete-controller-metadata flag beside
+parsed findings. Named alias proofs are captured before snapshot projection,
+so neither controller resolution nor repeated claim traversal rereads a ledger.
 
 The optional response field preserves the existing sweep syntax and outer
 version. Older peers may omit it; receivers validate supplied ownership without

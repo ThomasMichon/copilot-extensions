@@ -90,11 +90,12 @@ class OwnershipSnapshot:
         return {
             "version": 1,
             "liveness": "not-observed",
-            "origin_owner_ref": record.owner_ref,
+            "claim_owner_ref": record.owner_ref,
             "origin_session_id": record.parent_session,
             "bound_session_id": head,
             "bound_session_state": entry.state if entry else None,
             "head_revision": record.head_revision,
+            "controller_metadata_opaque": record.controller_metadata_opaque,
             "controllers": findings,
         }
 
@@ -106,9 +107,10 @@ def validate_ownership(value: object) -> None:
     if (
         value.get("liveness") != "not-observed"
         or type(value.get("head_revision")) is not int
+        or type(value.get("controller_metadata_opaque")) is not bool
         or not isinstance(value.get("controllers"), list)
         or any(value.get(key) is not None and not isinstance(value[key], str) for key in (
-            "origin_owner_ref", "origin_session_id", "bound_session_id", "bound_session_state",
+            "claim_owner_ref", "origin_session_id", "bound_session_id", "bound_session_state",
         ))
     ):
         raise ValueError("The selected cell returned invalid PR ownership data")

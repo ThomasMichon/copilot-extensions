@@ -139,15 +139,23 @@ Existing readers may ignore it. Its absence on older peers means **not
 reported**, not unbound or orphaned; neither upgrade nor rollback requires a
 new command, probe or synchronized deployment.
 
-`origin_owner_ref` and `origin_session_id` retain creation provenance.
+`claim_owner_ref` reports the recorded claim owner, which may change after an
+accepted handoff. It is not creation provenance. `origin_session_id` retains
+the recorded parent session independently.
 `bound_session_id`, `bound_session_state` and `head_revision` describe the
 worktree's recorded head. `controllers` reuses the existing explicit-controller
 and successor-lineage resolver, retaining each relation's status and lineage.
 Each finding additionally reports the controller's recorded `bound_session_id`
 and `binding_status`: `current`, `stale`, `ambiguous`, `ended` or `unavailable`.
 These fields describe the row's worktree, not a transfer of its held claims.
+`controller_metadata_opaque: true` means some controller metadata could not be
+interpreted. Parsed findings remain available, but an empty `controllers` list
+then cannot prove the worktree has no controllers.
 
 Resolution uses only the already admitted machine/environment records.
+Named historical-alias proofs are captured during the source-read cohort and
+cached for both controller and claim projection; projection never reopens a
+target ledger to resolve an alias.
 Session-only references require a unique binding in that snapshot; missing or
 foreign targets remain `outside-snapshot`. No session-tree read, remote probe,
 backfill or lifecycle write follows a controller reference. Unavailable
