@@ -34,12 +34,6 @@ def has_copilot_option(args: list[str], names: Collection[str]) -> bool:
     return any(args[index] in names for index in indexes)
 
 
-def with_bridge_preapproval(args: list[str]) -> list[str]:
-    """Insert Bridge's pre-approval flag as an option, ahead of any ``--`` tail."""
-    _, end = copilot_option_layout(args)
-    return [*args[:end], BRIDGE_PREAPPROVAL_ARG, *args[end:]]
-
-
 def without_bridge_preapproval(args: list[str]) -> list[str]:
     """Drop the last Bridge-inserted pre-approval option, keeping literal values."""
     result = list(args)
@@ -121,14 +115,17 @@ class SpawnTarget:
                 or value is not None
             )
         }
+        plugin_args = self.static_plugin_args
         if self.bridge_preapproved:
             data["copilot_args"] = without_bridge_preapproval(self.copilot_args)
+            if plugin_args is not None:
+                plugin_args = {**plugin_args, "base": without_bridge_preapproval(plugin_args["base"])}
         venue = data["venue"] or {}
         overrides = venue.get(REQUEST_OVERRIDES_KEY, {})
         overrides.pop("plugin_preparation", None)
-        if self.static_plugin_args is not None or self.local_plugin_preparation:
+        if plugin_args is not None or self.local_plugin_preparation:
             overrides["plugin_preparation"] = {
-                "static_plugin_args": self.static_plugin_args,
+                "static_plugin_args": plugin_args,
                 "local_plugin_preparation": self.local_plugin_preparation,
             }
         if overrides or REQUEST_OVERRIDES_KEY in venue:

@@ -406,7 +406,7 @@ class _SessionResumeMixin:
 
             session.target = preapproved_target(session.target, manual_permissions=bool(
                 permission_callback or recovery_operation is not None
-                or cold_outage is not None or _permission_held(self._db, session.target)
+                or _permission_held(self._db, session.target)
             ))
             original_target = session.target
             resume_target = original_target

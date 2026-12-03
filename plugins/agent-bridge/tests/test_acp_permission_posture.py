@@ -47,6 +47,41 @@ def test_option_value_is_not_preapproval() -> None:
     assert SpawnTarget.from_json(target.to_json()).copilot_args == ["--name", "--allow-all"]
 
 
+def test_preapproval_inside_static_prefix_keeps_plugin_provenance() -> None:
+    from agent_bridge.transport import _prepared_plugin_args
+
+    original = SpawnTarget(
+        type="local",
+        static_plugin_args={"base": ["--agent", "x", "--", "tail"], "automatic": []},
+        copilot_args=["--agent", "x", "--", "tail"],
+    )
+    target = preapproved_target(original, manual_permissions=False)
+    assert target.copilot_args == ["--agent", "x", "--allow-all", "--", "tail"]
+    assert _prepared_plugin_args(target, ["--plugin-dir", "p"]) == [
+        "--agent", "x", "--allow-all", "--", "tail", "--plugin-dir", "p",
+    ]
+    manual = preapproved_target(target, manual_permissions=True)
+    assert manual.copilot_args == original.copilot_args
+    assert manual.static_plugin_args == original.static_plugin_args
+    reloaded = SpawnTarget.from_json(target.to_json())
+    assert reloaded.copilot_args == original.copilot_args
+    assert reloaded.static_plugin_args == original.static_plugin_args
+
+
+def test_preapproval_before_automatic_span_keeps_plugin_provenance() -> None:
+    from agent_bridge.transport import _prepared_plugin_args
+
+    target = preapproved_target(SpawnTarget(
+        type="local",
+        static_plugin_args={"base": ["--agent", "x"], "automatic": ["--", "old"]},
+        copilot_args=["--agent", "x", "--", "old"],
+    ), manual_permissions=False)
+    assert target.copilot_args == ["--agent", "x", "--allow-all", "--", "old"]
+    assert _prepared_plugin_args(target, ["--plugin-dir", "p"]) == [
+        "--agent", "x", "--allow-all", "--plugin-dir", "p",
+    ]
+
+
 def test_manual_permission_launch_drops_bridge_flag() -> None:
     target = SpawnTarget(type="local", copilot_args=["--agent", "x"])
     assert preapproved_target(target, manual_permissions=True) is target
