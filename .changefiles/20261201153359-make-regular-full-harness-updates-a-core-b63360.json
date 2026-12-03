@@ -1,0 +1,13 @@
+{
+  "comment": "Make regular full-harness updates a core infrastructure-maintainer duty and document <repo> update as the preferred keep-current flow",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
