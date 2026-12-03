@@ -4130,7 +4130,10 @@ replayed. On POSIX the callback runs `hook_client.py postToolUse
 --local-fallback`, the same local advisory the command client runs after a
 refused request. The request and that fallback share one two-second callback
 deadline, which reserves time to stop the fallback process. A fallback that would
-overrun is stopped, reported once and returns no context, whereas the command
+overrun receives SIGTERM, then SIGKILL after a short grace, and the callback
+returns only after the child's exit is observed (or, if exit cannot be confirmed
+within the reserve, reports it as unreaped). The overrun is reported once and
+returns no context, whereas the command
 client's fallback can run until the host's hook timeout. If the callback cannot be constructed, it is registered as a
 no-op and the failure is reported, because the command entries are already
 deselected for this launch.

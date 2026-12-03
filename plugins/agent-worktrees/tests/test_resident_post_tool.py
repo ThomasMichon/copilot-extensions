@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -223,18 +224,35 @@ def test_posix_resident_timeout_and_slow_fallback_share_one_deadline(
     _, _, home = resident
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / "hook_client.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
-    output = _run_hook(
-        HOOK_SCRIPT,
-        _environment(AGENT_HOME=str(home)),
-        json.dumps([_input(tmp_path, toolArgs={"delay": 0.8})]),
-        str(scripts),
+    pid_file = tmp_path / "fallback.pid"
+    # The fallback ignores SIGTERM, so only escalation can stop it.
+    (scripts / "hook_client.py").write_text(
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
     )
-    assert output["results"][0]["result"] == {}
-    assert output["results"][0]["elapsed"] < 2100, "IPC and fallback share one 2 s ceiling"
-    assert len(output["reports"]) == 1
-    assert "resident-timeout" in output["reports"][0]
-    assert "local-fallback-timeout" in output["reports"][0]
+    try:
+        output = _run_hook(
+            HOOK_SCRIPT,
+            _environment(AGENT_HOME=str(home)),
+            json.dumps([_input(tmp_path, toolArgs={"delay": 0.8})]),
+            str(scripts),
+        )
+        assert output["results"][0]["result"] == {}
+        assert output["results"][0]["elapsed"] < 2100, "IPC and fallback share one 2 s ceiling"
+        assert len(output["reports"]) == 1
+        assert "resident-timeout" in output["reports"][0]
+        assert "local-fallback-timeout" in output["reports"][0]
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_lock_read_never_allocates_past_the_limit(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
@@ -16,6 +16,9 @@ const BUDGET_MS = 500;
 // One ceiling per dispatch covers IPC, the POSIX fallback and its cleanup.
 const CALLBACK_BUDGET_MS = 2000;
 const CLEANUP_RESERVE_MS = 250;
+// Within that reserve: SIGTERM, SIGKILL after the grace, then give up waiting for exit.
+const KILL_GRACE_MS = 100;
+const REAP_MS = 200;
 const MESSAGE_LIMIT = 65536;
 const LOCK_LIMIT = 16384;
 const FORWARDED = [
@@ -193,24 +196,68 @@ async function residentPost({ input, environment, connect }) {
 }
 
 // POSIX command hooks run their local advisory when the resident is unavailable.
+// A fallback that overruns is terminated, escalated to SIGKILL, and only
+// released once its exit is observed, so repeated calls cannot accumulate children.
 export function createLocalPostFallback({ scriptsRoot, environment = process.env }) {
-  return (payload, { timeoutMs = CALLBACK_BUDGET_MS } = {}) => new Promise((resolvePromise, reject) => {
-    const child = execFile("python3", [join(scriptsRoot, "hook_client.py"), "postToolUse", "--local-fallback"], {
-      windowsHide: true, cwd: homedir(), env: { ...environment, PYTHONDONTWRITEBYTECODE: "1" },
-      encoding: "utf8", timeout: Math.max(1, timeoutMs), maxBuffer: MESSAGE_LIMIT,
-    }, (error, stdout) => {
-      child.stdin?.destroy();
-      if (error) return reject(new Error(error.killed ? "local-fallback-timeout" : "local-fallback-failed"));
-      try {
-        const result = stdout.trim() ? JSON.parse(stdout) : {};
-        if (!object(result) || (result.additionalContext !== undefined &&
-            typeof result.additionalContext !== "string")) throw new Error();
-        resolvePromise(result.additionalContext ? { additionalContext: result.additionalContext } : {});
-      } catch { reject(new Error("local-fallback-invalid")); }
+  return (payload, { timeoutMs = CALLBACK_BUDGET_MS, reapMs = REAP_MS } = {}) =>
+    new Promise((resolvePromise, reject) => {
+      const child = spawn("python3", [join(scriptsRoot, "hook_client.py"), "postToolUse", "--local-fallback"], {
+        windowsHide: true, cwd: homedir(), env: { ...environment, PYTHONDONTWRITEBYTECODE: "1" },
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const chunks = [];
+      let size = 0;
+      let failure = null;
+      let exited = false;
+      let settled = false;
+      const timers = [];
+      const finish = (error, value) => {
+        if (settled) return;
+        settled = true;
+        for (const timer of timers) clearTimeout(timer);
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        if (error) reject(error); else resolvePromise(value);
+      };
+      const stop = reason => {
+        if (failure) return;
+        failure = new Error(reason);
+        if (exited) return finish(failure);
+        try { child.kill("SIGTERM"); } catch { /* The exit handler settles. */ }
+        timers.push(setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch { /* The exit handler settles. */ }
+        }, KILL_GRACE_MS));
+        timers.push(setTimeout(() => finish(new Error("local-fallback-unreaped")), Math.max(0, reapMs)));
+      };
+      timers.push(setTimeout(() => stop("local-fallback-timeout"), Math.max(1, timeoutMs)));
+      child.on("error", () => {
+        if (child.pid === undefined) return finish(new Error("local-fallback-failed"));
+        stop("local-fallback-failed");
+      });
+      child.on("exit", () => {
+        exited = true;
+        if (failure) finish(failure);
+      });
+      child.on("close", (code, signal) => {
+        if (failure) return finish(failure);
+        if (code !== 0 || signal) return finish(new Error("local-fallback-failed"));
+        try {
+          const stdout = Buffer.concat(chunks).toString("utf8");
+          const result = stdout.trim() ? JSON.parse(stdout) : {};
+          if (!object(result) || (result.additionalContext !== undefined &&
+              typeof result.additionalContext !== "string")) throw new Error();
+          finish(null, result.additionalContext ? { additionalContext: result.additionalContext } : {});
+        } catch { finish(new Error("local-fallback-invalid")); }
+      });
+      child.stdout?.on("data", chunk => {
+        size += chunk.length;
+        if (size > MESSAGE_LIMIT) return stop("local-fallback-invalid");
+        chunks.push(chunk);
+      });
+      child.stdout?.on("error", () => {});
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(JSON.stringify(payload), "utf8");
     });
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(JSON.stringify(payload), "utf8");
-  });
 }
 
 function withinDeadline(promise, deadlineAt) {

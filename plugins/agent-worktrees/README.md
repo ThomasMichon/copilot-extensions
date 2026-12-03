@@ -1476,7 +1476,8 @@ When the resident is unreachable, refuses the request or exceeds the 500 ms
 budget, Windows reports the condition once per reason and does not replay the
 call, matching the command hook's no-replay rule after a possibly delivered send.
 POSIX runs the same local advisory fallback as the command hook, within one
-two-second deadline shared with the request. A slower fallback is stopped and
+two-second deadline shared with the request. A slower fallback is terminated
+(escalating to SIGKILL) and reaped before the call returns, the overrun is
 reported, and the call returns no advisory. Like resident
 pre-tool, this needs the extension to load in the session. ACP and other hosts
 without extension hooks keep `command`, and the value is set for a qualified
