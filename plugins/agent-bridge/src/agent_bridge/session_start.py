@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from repository_policy import AgentHostingError
 
+from .acp_call_log import acp_call, launch_stall_details
 from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
@@ -182,6 +183,10 @@ class _SessionStartMixin:
                 target,
                 copilot_args=[*target.copilot_args, *copilot_args],
             )
+        from .acp_permission_posture import preapproved_target
+
+        # Launch-only: request provenance and persisted targets never carry it.
+        target = preapproved_target(target, manual_permissions=permission_callback is not None)
         privileged_relay = relay_agent(target) is not None
         if self._provider_backed_target(target) or privileged_relay:
             target = replace(
@@ -747,10 +752,12 @@ class _SessionStartMixin:
                         client.auto_approve = False
                     try:
                         step_started = time.monotonic()
-                        await asyncio.wait_for(
-                            start_client(client, agent_proc.proc, session),
-                            timeout=self._timeouts.session_start,
-                        )
+                        launch_pid = getattr(agent_proc.proc, "pid", None)
+                        with acp_call("initialize", pid=launch_pid):
+                            await asyncio.wait_for(
+                                start_client(client, agent_proc.proc, session),
+                                timeout=self._timeouts.session_start,
+                            )
                         timing.add("acp_initialize", time.monotonic() - step_started)
                         # Create ACP session -- binstub agents resolve CWD
                         # remotely, so target.cwd may be None.  The ACP spec
@@ -764,14 +771,15 @@ class _SessionStartMixin:
                             or _default_cwd(target)
                         )
                         step_started = time.monotonic()
-                        acp_sid = await asyncio.wait_for(
-                            client.new_session(
-                                cwd=session_cwd,
-                                mcp_servers=mcp_servers,
-                                timing_callback=timing.add,
-                            ),
-                            timeout=self._timeouts.session_new,
-                        )
+                        with acp_call("session/new", cwd=session_cwd, pid=launch_pid):
+                            acp_sid = await asyncio.wait_for(
+                                client.new_session(
+                                    cwd=session_cwd,
+                                    mcp_servers=mcp_servers,
+                                    timing_callback=timing.add,
+                                ),
+                                timeout=self._timeouts.session_new,
+                            )
                         timing.add("session_new_total", time.monotonic() - step_started)
                         log.info("ACP launch timing: result=ok %s", timing.summary())
                     except (TimeoutError, asyncio.TimeoutError) as exc:
@@ -787,6 +795,7 @@ class _SessionStartMixin:
                                 "session_new_timeout_s": self._timeouts.session_new,
                                 "stderr_tail": client.stderr_tail(),
                                 "timing_ms": timing.step_map_ms(),
+                                **launch_stall_details(client, list(target.copilot_args)),
                             })
                         log.warning("ACP launch timing: result=timeout %s", timing.summary())
                         raise ConnectError(

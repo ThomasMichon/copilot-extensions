@@ -378,7 +378,25 @@ test("trusted dispatch rejects mixed inputs before requiring a legacy global-onl
   assert.equal(globalWrites, 0);
 });
 
+test("head-bound scoped refresh skips a pull request that moved off the bound head", async () => {
+  const bound = "a".repeat(40);
+  const moved = headFixture([{ ...pr(marker), number: 1 }]);
+  await gate.backfill({ github: moved.github, context, core: core(), pullRequest: 1, boundHead: bound });
+  assert.equal(moved.created.length, 0);
+
+  const current = headFixture([{ ...pr(marker), number: 1, head: { sha: bound } }]);
+  await gate.backfill({ github: current.github, context, core: core(), pullRequest: 1, boundHead: bound });
+  assert.equal(current.created.at(-1).head_sha, bound);
+  assert.equal(current.created.at(-1).conclusion, "success");
+});
+
 test("scoped refresh rejects invalid selectors and promotion mixing before any API call", async () => {
+  for (const boundHead of ["", "x", "A".repeat(40), 1]) {
+    await assert.rejects(gate.backfill({ github: {}, context, core: core(), pullRequest: 1, boundHead }),
+      /Invalid or conflicting/);
+  }
+  await assert.rejects(gate.backfill({ github: {}, context, core: core(), boundHead: "a".repeat(40) }),
+    /Invalid or conflicting/);
   for (const pullRequest of ["", "0", "-1", "1.5", "01", "9007199254740992", "x"]) {
     await assert.rejects(gate.backfill({ github: {}, context, core: core(), pullRequest }), /Invalid or conflicting/);
   }

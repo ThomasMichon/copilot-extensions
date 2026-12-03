@@ -118,6 +118,60 @@ def test_snapshot_entry_does_not_export_or_hide_verification_failure(
     assert calls == ["snapshot"]
 
 
+@pytest.mark.parametrize(("components", "flags", "expected"), [
+    (["chat-service"], [], {"chat-service": ()}),
+    (["chat-service"], ["--chat-host"], {"chat-service": ("service",)}),
+    (["agent-index", "chat-service"], ["--index-host", "--chat-host"],
+     {"agent-index": ("server", "store"), "chat-service": ("service",)}),
+    (["agent-index", "chat-service"], ["--index-host"],
+     {"agent-index": ("server", "store"), "chat-service": ()}),
+])
+def test_host_flags_select_only_their_component_extras(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    components: list[str], flags: list[str], expected: dict[str, tuple[str, ...]],
+) -> None:
+    import application_footprint
+
+    seen: dict[str, tuple[str, ...]] = {}
+
+    def prepare(*_args: Any, component: str, extras: tuple[str, ...]) -> Path:
+        seen[component] = extras
+        return tmp_path / component
+
+    monkeypatch.setattr(release, "prepare_snapshot", prepare)
+    monkeypatch.setattr(application_footprint, "export", lambda *_args, **_kwargs: "footprint")
+    arguments = [
+        "--checkout", str(tmp_path), "--commit", "a" * 40,
+        "--repository", "example/repository", "--output", str(tmp_path / "output"),
+        "--uv", str(tmp_path / "uv"), "--deadline", str(time.monotonic() + 60), *flags,
+    ]
+    for component in components:
+        arguments.extend(["--component", component])
+    assert release.main(arguments) == 0
+    assert seen == expected
+    assert capsys.readouterr().out.strip() == "footprint"
+
+
+@pytest.mark.parametrize(("flag", "component", "message"), [
+    ("--chat-host", "agent-index", "--chat-host requires chat-service"),
+    ("--index-host", "chat-service", "--index-host requires agent-index"),
+])
+def test_host_flag_requires_its_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    flag: str, component: str, message: str,
+) -> None:
+    monkeypatch.setattr(release, "prepare_snapshot", lambda *_a, **_k: pytest.fail("refused first"))
+    with pytest.raises(SystemExit) as caught:
+        release.main([
+            "--checkout", str(tmp_path), "--commit", "a" * 40,
+            "--repository", "example/repository", "--output", str(tmp_path / "output"),
+            "--uv", str(tmp_path / "uv"), "--component", component, flag,
+        ])
+    assert caught.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "output").exists()
+
+
 @pytest.mark.parametrize("binary", [False, True])
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
 @pytest.mark.parametrize("warning", [

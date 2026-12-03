@@ -250,11 +250,14 @@ function ownedCheck(check, context) {
       (check.details_url.startsWith(runPrefix) && /^[0-9]+$/.test(check.details_url.slice(runPrefix.length))));
 }
 
-async function reconcilePR(github, context, number, budget, pause) {
+// With boundHead, the caller holds that head's lock: a PR that has moved to
+// another head is left untouched rather than written outside the lock.
+async function reconcilePR(github, context, number, budget, pause, boundHead) {
   const initial = await currentPR(github, context, number, budget);
   if (initial.state !== "open" || initial.base.ref !== "dev") {
     throw new Error("Scoped source refresh requires a current open dev pull request.");
   }
+  if (boundHead !== undefined && initial.head.sha !== boundHead) return false;
   const observed = await headPolicy(github, context, number, initial.head.sha, budget);
   if (observed.pr.head.sha !== initial.head.sha || observed.pr.state !== "open" ||
       observed.pr.base.ref !== "dev") throw new Error("Scoped pull request metadata changed; retry the check.");
@@ -363,17 +366,24 @@ async function reconcilePR(github, context, number, budget, pause) {
       }
     } finally { budget.release(); }
   }
+  return true;
 }
 
-async function backfill({ github, context, core, head, pullRequest, requestLimit = 950,
+async function backfill({ github, context, core, head, pullRequest, boundHead, requestLimit = 950,
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  if (boundHead !== undefined && (pullRequest === undefined ||
+      typeof boundHead !== "string" || !/^[a-f0-9]{40}$/.test(boundHead))) {
+    throw new Error("Invalid or conflicting scoped pull request metadata.");
+  }
   if (pullRequest !== undefined) {
     if (!/^[1-9][0-9]*$/.test(String(pullRequest)) || !Number.isSafeInteger(Number(pullRequest)) ||
         head !== undefined || context.payload.inputs?.promotion_sha || context.payload.inputs?.promotion_run) {
       throw new Error("Invalid or conflicting scoped pull request metadata.");
     }
-    await reconcilePR(github, context, Number(pullRequest), new RefreshBudget(requestLimit), pause);
-    core.info("Selected dev pull request source metadata checks reconciled.");
+    const reconciled = await reconcilePR(github, context, Number(pullRequest),
+      new RefreshBudget(requestLimit), pause, boundHead);
+    core.info(reconciled ? "Selected dev pull request source metadata checks reconciled." :
+      "Selected dev pull request moved off the bound head; its new head's own signal reconciles it.");
     return;
   }
   if (head !== undefined && (typeof head !== "string" || !/^[a-f0-9]{40}$/.test(head))) {

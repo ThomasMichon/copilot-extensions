@@ -163,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deadline", type=float)
     parser.add_argument("--github-command", type=json.loads)
     parser.add_argument("--index-host", action="store_true")
+    parser.add_argument("--chat-host", action="store_true")
     parser.add_argument("--frozen-seeds", nargs=2, metavar=("MAIN", "DEV"))
     args = parser.parse_args(argv)
     if args.snapshot and (
@@ -178,7 +179,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--github-command requires a bounded command vector and --snapshot")
     if args.index_host and "agent-index" not in (args.component or []):
         parser.error("--index-host requires agent-index")
+    if args.chat_host and "chat-service" not in (args.component or []):
+        parser.error("--chat-host requires chat-service")
     extras: dict[str, tuple[str, ...]] = {"agent-index": ("server", "store")} if args.index_host else {}
+    if args.chat_host:
+        extras["chat-service"] = ("service",)
     uv = str(args.uv) if args.uv is not None else shutil.which("uv")
     if not uv:
         parser.error("Manager preparation requires uv")

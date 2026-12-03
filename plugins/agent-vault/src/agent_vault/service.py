@@ -27,12 +27,14 @@ from . import cache_warm_selection
 from .credential_fields import canonical_field
 from . import __version__ as _PROCESS_VERSION
 from .config import (
+    CONFIG_ENV,
     DEFAULT_TCP_PORT as DEFAULT_TCP_PORT,
     ENDPOINT_ENV,
     IS_WINDOWS as IS_WINDOWS,
     LOG_FILE,
     PID_FILE as PID_FILE,
     SOCKET_PATH as SOCKET_PATH,
+    _global_config_path,
     load_config,
     normalize_entry,
     resolve_kpdb,
@@ -117,6 +119,7 @@ class VaultService:
         self._cache_observation_receiver = uuid4().hex
         self._default_kpdb: str | None = None
         self.ttl_override: int | None = None  # 0 = persistent (never expire)
+        self.password_ttl = PASSWORD_TTL
         self._unlock_lock = threading.Lock()  # prevents concurrent GUI prompts
         self._credential_lock = threading.RLock()
         self._unlock_failed_at: dict[str, float] = {}
@@ -318,7 +321,7 @@ class VaultService:
         return self.ttl <= 0
 
     def _password_expiration(self, kpdb: str, set_at: float) -> float | None:
-        deadline = set_at + PASSWORD_TTL if PASSWORD_TTL > 0 else None
+        deadline = set_at + self.password_ttl if self.password_ttl > 0 else None
         inherited = self._password_handoff_deadlines.get(kpdb)
         return (
             min(deadline, inherited) if deadline is not None and inherited is not None
@@ -436,7 +439,7 @@ class VaultService:
                     self, kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
                 )
                 log.info("CLI backend unlocked via provider %r (TTL %ds)%s",
-                         provider_name, PASSWORD_TTL, f" [{reason}]" if reason else "")
+                         provider_name, self.password_ttl, f" [{reason}]" if reason else "")
                 return True
 
             # Fail-fast: inline resolution (providers) did not unlock and the
@@ -504,7 +507,7 @@ class VaultService:
                         self, kpdb, getattr(self._request_ctx, "group", None), confirmed=True,
                     )
                     log.info("CLI backend unlocked (TTL %ds)%s",
-                             PASSWORD_TTL, f" [{reason}]" if reason else "")
+                             self.password_ttl, f" [{reason}]" if reason else "")
                     return True
 
                 wrong_streak += 1
@@ -679,10 +682,12 @@ class VaultService:
         if action == "handoff-export":
             # Drain-safe cutover (#743): hand the unlocked master secret to an
             # incoming generation, but ONLY over the owner-gated local transport
-            # (AF_UNIX / pipe). The response carries the plaintext master
+            # (AF_UNIX). The response carries the plaintext master
             # password(s) -- never log it, never serve it over loopback TCP.
             from .cutover import handoff_export_response
-            return handoff_export_response(self, transport=transport)
+            return handoff_export_response(
+                self, transport=transport, receiver_versions=request.get("auth_state_versions"),
+            )
 
         if action == "identity-key-setup":
             from .identity_key import IdentityKeyError, provision
@@ -762,7 +767,7 @@ class VaultService:
             from .service_unlock import handle_unlock
 
             return handle_unlock(
-                self, request, kpdb, group, vault_name, reason, password_ttl=PASSWORD_TTL, logger=log,
+                self, request, kpdb, group, vault_name, reason, password_ttl=self.password_ttl, logger=log,
             )
 
         if action == "search":
@@ -1247,11 +1252,16 @@ def daemonize_windows(argv: list[str]) -> None:
 
 def _prepare_service(
     args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
+    password_ttl: int | None = None,
 ) -> VaultService:
+    from .password_lifetime import configured_password_ttl
     from .service_logging import configure_logging
 
+    if password_ttl is None:
+        password_ttl = configured_password_ttl(PASSWORD_TTL)
     configure_logging(log, str(LOG_FILE), verbose=args.verbose)
     service = VaultService()
+    service.password_ttl = password_ttl
     if args.persistent:
         service.ttl_override = 0
         log.info("Persistent mode - inactivity timeout disabled")
@@ -1269,11 +1279,13 @@ def _prepare_service(
 
 def _run_resident(
     args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
+    password_ttl: int | None = None,
 ) -> None:
     """Admit the actual resident before initialization and retain it through shutdown."""
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production"):
         service = _prepare_service(
             args, handoff_payload=handoff_payload, handoff_consumed=handoff_consumed,
+            password_ttl=password_ttl,
         )
         if args.foreground:
             print(
@@ -1347,8 +1359,11 @@ def main() -> None:
         print("Vault runtime generation already running or starting")
         return
 
+    from .password_lifetime import configured_password_ttl
+
+    password_ttl = configured_password_ttl(PASSWORD_TTL)
     if args.foreground:
-        _run_resident(args)
+        _run_resident(args, password_ttl=password_ttl)
         return
 
     handoff_payload = None
@@ -1356,6 +1371,8 @@ def main() -> None:
         from .cutover import consume_pending_handoff
 
         handoff_payload = consume_pending_handoff(environ=os.environ, stdin=sys.stdin)
+    if not IS_WINDOWS and os.environ.get(CONFIG_ENV):
+        os.environ[CONFIG_ENV] = str(_global_config_path())
     if IS_WINDOWS:
         try:
             if handoff_payload is not None:
@@ -1373,6 +1390,7 @@ def main() -> None:
     elif daemonize_unix():
         _run_resident(
             args, handoff_payload=handoff_payload, handoff_consumed=True,
+            password_ttl=password_ttl,
         )
     else:
         time.sleep(0.3)
