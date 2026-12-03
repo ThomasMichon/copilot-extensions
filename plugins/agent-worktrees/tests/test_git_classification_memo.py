@@ -138,6 +138,30 @@ def test_moved_or_ambiguous_ref_recomputes(
 
 @pytest.mark.portfolio_tier("T1")
 @pytest.mark.effect("filesystem")
+def test_packed_ref_names_are_matched_exactly(
+    monkeypatch: pytest.MonkeyPatch, layout: tuple[Path, Path, Path],
+) -> None:
+    # Git allows Unicode whitespace in ref names; a twin must not shadow the upstream.
+    common, _git_dir, worktree = layout
+    (common / "refs" / "remotes" / "origin" / "main").unlink()
+
+    def pack(upstream: str) -> None:
+        (common / "packed-refs").write_text(
+            f"{upstream} refs/remotes/origin/main\n{_BLOB} refs/remotes/origin/main\u00a0\n",
+            encoding="utf-8",
+        )
+
+    pack(_BASE)
+    fake = _FakeGit()
+    _classify(monkeypatch, worktree, fake)
+    pack(_MOVED)
+    _info, calls = _classify(monkeypatch, worktree, fake)
+
+    assert "rev-list" in calls
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
 def test_dirty_count_is_current_on_a_memo_hit(
     monkeypatch: pytest.MonkeyPatch, layout: tuple[Path, Path, Path],
 ) -> None:

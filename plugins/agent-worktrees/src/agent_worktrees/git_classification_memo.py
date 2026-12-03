@@ -59,6 +59,8 @@ _RULES = (
 )
 _PER_WORKTREE = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
 _UNSAFE = ("@{", "..", "^", "~", ":", "?", "*", "[", "\\", " ", "\t")
+#: Git trims only ASCII whitespace; ref names may contain Unicode whitespace.
+_WS = " \t\r\n"
 _CONFIG_ENV = frozenset({
     "GIT_ATTR_NOSYSTEM", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
@@ -172,10 +174,10 @@ def _settings(git_dir: Path, common: Path) -> tuple[Any, ...] | None:
 def _head(git_dir: Path) -> str | None:
     """The branch ``HEAD`` symbolically names, or ``None`` when detached/unreadable."""
     try:
-        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip(_WS)
     except (OSError, UnicodeDecodeError):
         return None
-    return head[len("ref:"):].strip() if head.startswith("ref:") else None
+    return head[len("ref:"):].strip(_WS) if head.startswith("ref:") else None
 
 
 def _git_dirs(path: Path) -> tuple[Path, Path] | None:
@@ -184,14 +186,14 @@ def _git_dirs(path: Path) -> tuple[Path, Path] | None:
         if dot_git.is_dir():
             git_dir = dot_git
         else:
-            pointer = dot_git.read_text(encoding="utf-8").strip()
+            pointer = dot_git.read_text(encoding="utf-8").strip(_WS)
             if not pointer.startswith("gitdir:"):
                 return None
-            git_dir = Path(pointer[len("gitdir:"):].strip())
+            git_dir = Path(pointer[len("gitdir:"):].strip(_WS))
             if not git_dir.is_absolute():
                 git_dir = path / git_dir
         try:
-            shared = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+            shared = (git_dir / "commondir").read_text(encoding="utf-8").strip(_WS)
         except FileNotFoundError:
             shared = ""
     except (OSError, UnicodeDecodeError):
@@ -210,10 +212,10 @@ def _packed_refs(common: Path) -> dict[str, str] | None:
     except (OSError, UnicodeDecodeError):
         return None
     refs: dict[str, str] = {}
-    for line in text.splitlines():
+    for line in text.split("\n"):
         oid, _, name = line.partition(" ")
-        if _is_object_id(oid) and name.strip():
-            refs[name.strip()] = oid
+        if _is_object_id(oid) and name:
+            refs[name] = oid
     return refs
 
 
@@ -235,7 +237,7 @@ def _resolve(
             continue
         loose = common / refname
         try:
-            value = None if loose.is_dir() else loose.read_text(encoding="utf-8").strip()
+            value = None if loose.is_dir() else loose.read_text(encoding="utf-8").strip(_WS)
         except (FileNotFoundError, NotADirectoryError):
             value = None
         except (OSError, UnicodeDecodeError):
