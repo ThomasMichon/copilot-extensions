@@ -10,6 +10,14 @@ records before returning them. Each file read stops at its opening size, even
 when another process keeps appending. Unterminated lines remain provisional and
 are revisited on the next append, preserving visibility of valid EOF records
 without losing records completed across multiple writes.
+
+Retained history is bounded by bytes, not just by file count. A log larger
+than ``_MAX_RETAINED_BYTES`` (the machine-global activity log is routinely
+hundreds of megabytes) is never decoded into the shared history cache: a
+long-lived resident would otherwise hold every decoded record for the life of
+the process. Exact-match reads of such a log instead stream it in chunks,
+decode only candidate lines, and retain an incremental cursor plus the
+matching records for a bounded number of recent queries.
 """
 
 from __future__ import annotations
@@ -31,6 +39,11 @@ _Stamp = tuple[int, int, int, int]
 _cache_lock = threading.Lock()
 _MAX_FILES = 64
 _MAX_INDEXES = 8
+_MAX_RETAINED_BYTES = 8 * 1024 * 1024
+_MAX_TOTAL_RETAINED_BYTES = 32 * 1024 * 1024
+_MAX_QUERIES = 256
+_MAX_QUERY_RECORDS = 50_000
+_SCAN_CHUNK_BYTES = 4 * 1024 * 1024
 log = logging.getLogger(__name__)
 
 
@@ -80,7 +93,16 @@ class _Snapshot(Sequence[dict]):
         yield from self.tail
 
 
+@dataclass
+class _Query:
+    stamp: _Stamp
+    offset: int
+    records: list[dict]
+    visible: _Snapshot
+
+
 _cache: OrderedDict[tuple[str, str], _Entry] = OrderedDict()
+_queries: OrderedDict[tuple[str, str, tuple[str, ...], tuple[str, ...]], _Query] = OrderedDict()
 
 
 @lru_cache(maxsize=1)
@@ -187,6 +209,9 @@ def read_jsonl(
         try:
             with path.open("rb") as handle:
                 stamp = _stamp(handle)
+                if stamp[3] > _MAX_RETAINED_BYTES:
+                    _cache.pop(key, None)
+                    return _read_unretained(handle, key, stamp, match)
                 if previous is not None and previous.stamp == stamp:
                     _cache.move_to_end(key)
                     return _matching_snapshot(previous, match)
@@ -199,9 +224,11 @@ def read_jsonl(
                 raw = _read_snapshot(handle, offset, stamp[3])
         except FileNotFoundError:
             _cache.pop(key, None)
+            _drop_queries(str(path))
             return []
         except OSError:
             _cache.pop(key, None)
+            _drop_queries(str(path))
             log.warning("Unable to read lifecycle log %s", path, exc_info=True)
             return []
         # A truncation racing the bounded read cannot publish a misleading
@@ -233,15 +260,132 @@ def read_jsonl(
         )
         _cache[key] = entry
         _cache.move_to_end(key)
-        while len(_cache) > _MAX_FILES:
-            _cache.popitem(last=False)
+        _drop_queries(str(path))
+        retained = sum(cached.offset for cached in _cache.values())
+        while len(_cache) > _MAX_FILES or (len(_cache) > 1 and retained > _MAX_TOTAL_RETAINED_BYTES):
+            retained -= _cache.popitem(last=False)[1].offset
         return _matching_snapshot(entry, match)
+
+
+def _needle(value: str) -> bytes | None:
+    """Quoted raw bytes every JSON encoding of ``value`` must contain, if knowable."""
+    if value.isascii() and value.isprintable() and not any(c in value for c in '"\\/'):
+        return b'"' + value.encode("ascii") + b'"'
+    return None
+
+
+def _candidates(data: bytes, needles: list[bytes]) -> Iterator[bytes]:
+    """Yield complete lines of ``data`` containing every needle."""
+    if not needles:
+        yield from data.split(b"\n")
+        return
+    first, rest = needles[0], needles[1:]
+    position = data.find(first)
+    while position >= 0:
+        start = data.rfind(b"\n", 0, position) + 1
+        end = data.find(b"\n", position)
+        end = len(data) if end < 0 else end
+        line = data[start:end]
+        if all(needle in line for needle in rest):
+            yield line
+        position = data.find(first, end + 1)
+
+
+def _scan(
+    handle: BinaryIO, offset: int, size: int, errors: str,
+    fields: tuple[str, ...], values: tuple[str, ...],
+) -> tuple[list[dict], int, list[dict]] | None:
+    """Decode matching records between ``offset`` and ``size`` without retaining the rest.
+
+    Returns ``(complete, new_offset, tail)``, or ``None`` when the file shrank
+    while being read.
+    """
+    needles = [needle for needle in map(_needle, values) if needle is not None]
+    handle.seek(offset)
+    remaining = max(0, size - offset)
+    carry = b""
+    complete: list[dict] = []
+    consumed = offset
+
+    def keep(records: list[dict]) -> list[dict]:
+        return [rec for rec in records if not fields or _index_key(rec, fields) == values]
+
+    while remaining:
+        chunk = handle.read(min(_SCAN_CHUNK_BYTES, remaining))
+        if not chunk:
+            return None
+        remaining -= len(chunk)
+        data = carry + chunk
+        boundary = data.rfind(b"\n") + 1
+        if boundary:
+            complete.extend(keep(_decode(b"\n".join(_candidates(data[:boundary], needles)), errors)))
+            consumed += boundary
+        carry = data[boundary:]
+    tail: list[dict] = []
+    if carry and (not needles or all(needle in carry for needle in needles)):
+        try:
+            tail = keep(_decode(carry, errors))
+        except UnicodeDecodeError as exc:
+            if exc.reason != "unexpected end of data":
+                raise
+    return complete, consumed, tail
+
+
+def _read_unretained(
+    handle: BinaryIO, key: tuple[str, str], stamp: _Stamp, match: dict[str, str] | None,
+) -> Sequence[dict]:
+    """Read a log too large to retain; caller holds ``_cache_lock``."""
+    if not match:
+        scanned = _scan(handle, 0, stamp[3], key[1], (), ())
+        if scanned is None:
+            log.warning("Lifecycle log changed size while reading %s", key[0])
+            return []
+        complete, _, tail = scanned
+        return _Snapshot(complete, len(complete), tuple(tail))
+    fields = tuple(sorted(match))
+    values = tuple(match[name] for name in fields)
+    query_key = (*key, fields, values)
+    previous = _queries.get(query_key)
+    if previous is not None and previous.stamp == stamp:
+        _queries.move_to_end(query_key)
+        return previous.visible
+    append = (
+        previous is not None
+        and previous.stamp[:2] == stamp[:2]
+        and stamp[3] > previous.stamp[3]
+    )
+    offset = previous.offset if append else 0
+    scanned = _scan(handle, offset, stamp[3], key[1], fields, values)
+    if scanned is None:
+        _queries.pop(query_key, None)
+        log.warning("Lifecycle log changed size while reading %s", key[0])
+        return []
+    decoded, consumed, tail = scanned
+    records = previous.records if append else []
+    records.extend(decoded)
+    visible = _Snapshot(records, len(records), tuple(tail))
+    if len(records) > _MAX_QUERY_RECORDS:
+        _queries.pop(query_key, None)
+        return visible
+    _queries[query_key] = _Query(stamp, consumed, records, visible)
+    _queries.move_to_end(query_key)
+    retained = sum(len(query.records) for query in _queries.values())
+    while len(_queries) > _MAX_QUERIES or retained > _MAX_QUERY_RECORDS:
+        retained -= len(_queries.popitem(last=False)[1].records)
+    return visible
+
+
+def _drop_queries(path: str) -> None:
+    for query_key in tuple(_queries):
+        if query_key[0] == path:
+            _queries.pop(query_key, None)
 
 
 def clear() -> None:
     """Drop all process-local reader state."""
     with _cache_lock:
         _cache.clear()
+        _queries.clear()
 
 
 def invalidate(path: Path) -> None:
@@ -250,3 +394,4 @@ def invalidate(path: Path) -> None:
         for key in tuple(_cache):
             if key[0] == str(path):
                 _cache.pop(key, None)
+        _drop_queries(str(path))

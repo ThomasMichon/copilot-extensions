@@ -2813,7 +2813,10 @@ setup logs under `$TMPDIR/worktree-setup-logs` (capped at the 10 newest
 and wiped on reboot), this log persists across reboots and keeps a
 rolling 7-day window, so session-lifecycle anomalies can be reconstructed
 after the fact. Every event carries the worktree id and, where known, the
-session id.
+session id. Long-lived readers such as the resident status monitor never keep
+a large log decoded in memory: a log over 8 MiB is streamed for exact-match
+filters, retaining only a cursor and the matching records, and the monitor's
+health response reports its own `memory.rss_bytes` / `memory.peak_rss_bytes`.
 
 ```bash
 agent-worktrees activity                       # full retained log (table)

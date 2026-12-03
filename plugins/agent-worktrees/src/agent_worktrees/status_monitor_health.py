@@ -123,6 +123,28 @@ def prepared_check(handle, directory, client_factory, *, supported_capabilities=
     return check
 
 
+def process_memory(status_path: Path = Path("/proc/self/status")) -> dict[str, int]:
+    """Best-effort resident and peak memory of this process, in bytes."""
+    memory: dict[str, int] = {}
+    try:
+        for line in status_path.read_text(encoding="ascii", errors="replace").splitlines():
+            name, _, value = line.partition(":")
+            fields = value.split()
+            if name in {"VmRSS", "VmHWM"} and len(fields) == 2 and fields[1] == "kB" and fields[0].isdigit():
+                memory["rss_bytes" if name == "VmRSS" else "peak_rss_bytes"] = int(fields[0]) * 1024
+    except OSError:
+        pass
+    if "peak_rss_bytes" not in memory:
+        try:
+            import resource
+
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            memory["peak_rss_bytes"] = peak if sys.platform == "darwin" else peak * 1024
+        except (ImportError, OSError, ValueError):
+            pass
+    return memory
+
+
 def response(
     *, worktrees: HealthSurface, receipts: HealthSurface,
     repositories: HealthSurface, allocations: HealthSurface,
@@ -154,4 +176,5 @@ def response(
         "runtime_slot": slot.name,
         "runtime_prefix": os.path.realpath(sys.prefix),
         "predecessorRetirement": retirements,
+        "memory": process_memory(),
     }

@@ -290,3 +290,79 @@ def test_windows_identity_binding_and_pointer_type_are_reused():
     for _ in range(100):
         assert jsonl_cache._windows_identity_api() is first
     assert jsonl_cache._windows_identity_api.cache_info().currsize == 1
+
+
+def _large_log(path: Path, count: int) -> None:
+    path.write_bytes(b"".join(
+        json.dumps({"event": "noise" if i % 10 else "hit", "worktree_id": f"wt-{i % 3}", "i": i}).encode() + b"\n"
+        for i in range(count)
+    ))
+
+
+def test_large_log_is_never_retained_but_exact_matches_stay_correct(tmp_path, monkeypatch):
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_SCAN_CHUNK_BYTES", 97)
+    path = tmp_path / "activity.jsonl"
+    _large_log(path, 2_000)
+    match = {"event": "hit", "worktree_id": "wt-1"}
+    expected = [rec for rec in map(json.loads, path.read_bytes().splitlines())
+                if rec["event"] == "hit" and rec["worktree_id"] == "wt-1"]
+    for _ in range(50):
+        assert list(jsonl_cache.read_jsonl(path, match=match)) == expected
+    assert not jsonl_cache._cache
+    assert sum(len(query.records) for query in jsonl_cache._queries.values()) == len(expected)
+    assert len(jsonl_cache.read_jsonl(path)) == 2_000
+    assert not jsonl_cache._cache
+
+
+def test_large_log_query_appends_scan_only_new_bytes_and_keep_provisional_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    path = tmp_path / "activity.jsonl"
+    _large_log(path, 500)
+    match = {"event": "hit", "worktree_id": "wt-0"}
+    before = len(jsonl_cache.read_jsonl(path, match=match))
+    scanned = []
+    scan = jsonl_cache._scan
+    monkeypatch.setattr(jsonl_cache, "_scan", lambda handle, offset, size, *rest: (
+        scanned.append(size - offset) or scan(handle, offset, size, *rest)
+    ))
+    _append(path, b'{"event":"hit","worktree_id":"wt-0","i":"new"}\n{"event":"hit","worktree_id":"wt-0","i":"part')
+    snapshot = jsonl_cache.read_jsonl(path, match=match)
+    assert len(snapshot) == before + 1 and snapshot[-1]["i"] == "new"
+    _append(path, b'ial"}\n')
+    snapshot = jsonl_cache.read_jsonl(path, match=match)
+    assert [rec["i"] for rec in snapshot[-2:]] == ["new", "partial"]
+    assert max(scanned) < 200
+
+
+def test_large_log_queries_are_bounded_over_many_distinct_sweeps(tmp_path, monkeypatch):
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 1024)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERIES", 8)
+    monkeypatch.setattr(jsonl_cache, "_MAX_QUERY_RECORDS", 100)
+    path = tmp_path / "activity.jsonl"
+    _large_log(path, 1_000)
+    for sweep in range(40):
+        jsonl_cache.read_jsonl(path, match={"worktree_id": f"wt-{sweep % 3}", "event": f"hit-{sweep}"})
+        _append(path, json.dumps({"event": f"hit-{sweep}", "worktree_id": f"wt-{sweep % 3}"}).encode() + b"\n")
+    assert len(jsonl_cache._queries) <= 8
+    assert len(jsonl_cache.read_jsonl(path, match={"event": "noise"})) == 900
+    assert sum(len(query.records) for query in jsonl_cache._queries.values()) <= 100
+    jsonl_cache.invalidate(path)
+    assert not jsonl_cache._queries
+
+
+def test_small_logs_share_a_total_retained_byte_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(jsonl_cache, "_MAX_TOTAL_RETAINED_BYTES", 250)
+    for i in range(10):
+        path = tmp_path / f"{i}.jsonl"
+        path.write_bytes(b'{"event":"x"}\n' * 7)
+        assert len(jsonl_cache.read_jsonl(path)) == 7
+    assert sum(entry.offset for entry in jsonl_cache._cache.values()) <= 250
+    assert (str(tmp_path / "9.jsonl"), "strict") in jsonl_cache._cache
+
+
+def test_non_ascii_match_value_without_prefilter_still_matches(tmp_path, monkeypatch):
+    monkeypatch.setattr(jsonl_cache, "_MAX_RETAINED_BYTES", 16)
+    path = tmp_path / "activity.jsonl"
+    path.write_bytes(json.dumps({"event": "caf\u00e9/x"}).encode() + b'\n{"event":"other"}\n')
+    assert [rec["event"] for rec in jsonl_cache.read_jsonl(path, match={"event": "caf\u00e9/x"})] == ["caf\u00e9/x"]

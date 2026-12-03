@@ -6500,3 +6500,11 @@ class TestWaitForTrackingWriteIdle:
         # Gave up once the deadline passed -- never spun forever on a
         # permanently-busy/wedged compute.
         assert clock["t"] >= 100.25
+
+
+def test_health_reports_process_memory_from_proc_status(tmp_path: Path) -> None:
+    from agent_worktrees.status_monitor_health import process_memory
+
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\n")
+    assert process_memory(status) == {"rss_bytes": 1024 * 1024, "peak_rss_bytes": 2048 * 1024}
