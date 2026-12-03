@@ -77,8 +77,24 @@ review summaries and the cached `candidate`/`conflict` causes. An unobserved
 number reports `not_observed` rather than an empty record. A `reviewer`
 requires `number` and the selected activity storage; it adds the same ranked
 `next_actions` rows and `unavailable` reasons for that pull that `next-actions`
-would return, with the page cursor. Author follow-up actions and per-actor
-dispatcher groupings are later slices.
+would return, with the page cursor.
+
+An observed pull also carries `pull.perspectives.author` (root-qualified,
+distinct from the `pull.facts.author` login): the author's single next action
+derived from the cached facts alone, with `action`, `reason`, `actor`,
+`actor_role: author` and the cited review `evidence` (`id`, `user`, `state`, `commit_id`).
+Actions are `none` (merged or closed), `rebase` (conflict), `mark_ready`
+(draft), `address_review` (changes requested on the current head),
+`re_request_review` (changes requested only on an earlier head), `fix_checks`,
+`await_review`, `await_checks` and `merge_consent` (approved on the current
+head with checks complete and explicitly successful). Each reviewer's latest standing verdict counts;
+comments, pending and dismissed reviews and the author's own reviews do not.
+Missing review coverage, author or ordering evidence, or a failed latest
+refresh, or an observation outside the `max_age_seconds` freshness window
+(default 1800), reports `unknown` with a reason, never a guessed action.
+
+The capability lists the supported `perspectives`; per-actor dispatcher
+groupings are a later slice.
 
 ## Evidence and action ownership
 
