@@ -1,0 +1,9 @@
+{
+  "comment": "Reuse roster display observations for idle worktrees by activity tier instead of re-running git status/rev-parse on every status sweep",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

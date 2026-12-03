@@ -66,6 +66,19 @@ heartbeat therefore does not create an event or advance the history cursor.
 `observed_at` describes the accepted roster observation; it is not the canonical
 record's commit time, proof of activity or a rigid freshness deadline.
 
+A roster row's Git disposition may also be reused from an earlier sweep. While
+file-only stamps (HEAD, branch ref and reflog, index, checkout root, ignore and
+configuration files) are unchanged, the resident producer reuses its
+classification and finalized-checkout snapshot. Reuse is bounded by demand
+tier: live, attached or recently active worktrees re-check dirtiness at least
+every 60 seconds; idle and finalized worktrees use longer backstops. An in-place
+edit of a tracked file, or an untracked file created below the checkout root,
+can therefore appear only when that backstop elapses. Point refreshes bypass
+reuse. Finalize, cleanup, closeout and readiness gates never use this reuse and
+always observe Git directly (`display_observation_memo`). Its tests budget Git
+starts for an hour of unchanged 30-second sweeps per tier and check that each
+stamp change, the dirty backstop and point refreshes observe Git again.
+
 Selected facts also omit machine/environment naming snapshots. The selected
 record's observation incarnation uses project, exact worktree ID and its required
 creation nonce, not reporter names. Renaming or withdrawing row names therefore
