@@ -148,7 +148,8 @@ export class PendingQuestions {
 }
 
 export const QUESTION_CAPABILITY_RECHECK_MS = 30_000;
-export const QUESTION_IDLE_POLL_MS = 30_000;
+// Keep below the daemon's 15s empty-observation freshness TTL (live_questions.py).
+export const QUESTION_IDLE_POLL_MS = 10_000;
 
 export async function pollQuestions(sid, {
   questions, identity, session, request, isCurrent = () => true,
@@ -161,9 +162,10 @@ export async function pollQuestions(sid, {
   if (!questions.capability || questions.capability.key !== key
     || now() - questions.capability.checkedAt >= QUESTION_CAPABILITY_RECHECK_MS) {
     const health = getHealth ? await getHealth() : await request("GET", "/health");
+    if (!health || typeof health !== "object") return;
     questions.capability = {
       key: endpointKey(), checkedAt: now(),
-      supported: health?.capabilities?.live_question_answers === 1,
+      supported: health.capabilities?.live_question_answers === 1,
     };
   }
   if (!questions.capability.supported) return;
@@ -185,9 +187,11 @@ export async function pollQuestions(sid, {
     }
     questions.acks.delete(id);
   }
-  const result = await request("POST", `${base}/poll`, questions.snapshot(session, identity));
+  const snapshot = questions.snapshot(session, identity);
+  const sentEmpty = snapshot.requests.length === 0;
+  const result = await request("POST", `${base}/poll`, snapshot);
   const controls = result?.controls || [];
-  if (questions.pending.size === 0 && questions.acks.size === 0 && controls.length === 0) {
+  if (sentEmpty && questions.pending.size === 0 && questions.acks.size === 0 && controls.length === 0) {
     questions.lastEmptyPoll = { sid, generation: questions.generation, key, at: now() };
   } else {
     questions.lastEmptyPoll = null;

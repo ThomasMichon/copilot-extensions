@@ -56,7 +56,7 @@ test("publisher gates new syntax on daemon support and retains mute state", asyn
   assert.equal(calls.length, before);
 });
 
-test("unchanged delivery state republishes every 30s and reuses shared getHealth", async () => {
+test("unchanged delivery state republishes every 10s (under 15s daemon TTL) and reuses shared getHealth", async () => {
   let clock = 5_000;
   const attention = new DeliveryAttention();
   attention.observe(event("assistant.idle"), "s1");
@@ -80,10 +80,10 @@ test("unchanged delivery state republishes every 30s and reuses shared getHealth
   await publishDeliveryAttention(options);
   assert.equal(posts, 1);
   assert.equal(healthCalls, 1);
-  clock += 10_000;
+  clock += 5_000;
   await publishDeliveryAttention(options);
   assert.equal(posts, 1);
-  clock += 25_000;
+  clock += 6_000;
   await publishDeliveryAttention(options);
   assert.equal(posts, 2);
   assert.equal(healthCalls, 1);

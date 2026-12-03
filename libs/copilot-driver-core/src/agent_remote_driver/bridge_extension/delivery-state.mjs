@@ -50,8 +50,9 @@ export class DeliveryAttention {
   }
 }
 
-export const DELIVERY_STATE_REPUBLISH_MS = 30_000;
-export const DELIVERY_STATE_CAPABILITY_RECHECK_MS = 60_000;
+// Keep below the daemon's 15s freshness TTL (live_delivery_state.py).
+export const DELIVERY_STATE_REPUBLISH_MS = 10_000;
+export const DELIVERY_STATE_CAPABILITY_RECHECK_MS = 30_000;
 
 export async function publishDeliveryAttention({
   sid, attention, identity, muted, request, isCurrent = () => true,
@@ -66,8 +67,9 @@ export async function publishDeliveryAttention({
   if (!attention.capability
       || now() - attention.capability.checkedAt >= DELIVERY_STATE_CAPABILITY_RECHECK_MS) {
     const health = getHealth ? await getHealth() : await request("GET", "/health");
+    if (!health || typeof health !== "object") return;
     attention.capability = {
-      supported: health?.capabilities?.live_delivery_observation === 1,
+      supported: health.capabilities?.live_delivery_observation === 1,
       checkedAt: now(),
     };
   }

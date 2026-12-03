@@ -226,10 +226,10 @@ test("idle empty question polls are throttled until a question arrives or cooldo
   assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 1);
   assert.equal(healthCalls, 1);
 
-  // Repeated empty polls inside the 30s idle window skip HTTP polling.
+  // Repeated empty polls inside the 10s idle window skip HTTP polling.
   clock += 2_000;
   await pollQuestions("native-1", options);
-  clock += 10_000;
+  clock += 4_000;
   await pollQuestions("native-1", options);
   assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 1);
 
@@ -243,7 +243,7 @@ test("idle empty question polls are throttled until a question arrives or cooldo
   await pollQuestions("native-1", options);
   assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 2);
 
-  // After question completes and one empty snapshot publishes, cooldown resumes until 30s passes.
+  // After question completes and one empty snapshot publishes, cooldown resumes until 10s passes.
   f.questions.observe({ type: "user_input.completed", data: { requestId: "req-1" } }, "native-1");
   clock += 2_000;
   await pollQuestions("native-1", options);
@@ -251,7 +251,35 @@ test("idle empty question polls are throttled until a question arrives or cooldo
   clock += 5_000;
   await pollQuestions("native-1", options);
   assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 3);
-  clock += 30_000;
+  clock += 6_000;
   await pollQuestions("native-1", options);
   assert.equal(paths.filter((p) => p.endsWith("/questions/poll")).length, 4);
+});
+
+test("transient null health does not cache unsupported capability for questions", async () => {
+  let clock = 1_000;
+  const f = fixture();
+  f.questions.reset("native-1");
+  let healthAttempts = 0;
+  let polls = 0;
+  const options = {
+    ...f,
+    identity: { pid: 123, process_started_at: 1 },
+    endpointKey: () => "http://127.0.0.1:9280",
+    now: () => clock,
+    getHealth: async () => {
+      healthAttempts += 1;
+      return healthAttempts === 1 ? null : { capabilities: { live_question_answers: 1 } };
+    },
+    request: async () => {
+      polls += 1;
+      return { controls: [] };
+    },
+  };
+  await pollQuestions("native-1", options);
+  assert.equal(polls, 0);
+  clock += 2_000;
+  await pollQuestions("native-1", options);
+  assert.equal(healthAttempts, 2);
+  assert.equal(polls, 1);
 });

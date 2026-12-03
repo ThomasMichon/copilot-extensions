@@ -179,7 +179,7 @@ export async function activateBridgeExtension({
   let inboxSelection = null;
   let inboxHealthUntil = 0;
   let legacyControlsActive = false;
-  const HEALTH_CACHE_MS = 60_000;
+  const HEALTH_CACHE_MS = 30_000;
   const CONTROLS_IDLE_MS = 10_000;
   let healthCache = null; // { base, fetchedAt, data }
   let healthInFlight = null;
@@ -206,6 +206,11 @@ export async function activateBridgeExtension({
     });
     healthInFlight = { base, promise };
     return promise;
+  }
+
+  function bridgeGetJsonCachedHealth(path) {
+    if (path === "/health") return getCachedHealth();
+    return bridgeGetJson(path);
   }
 
   function ensureBridgeEndpoint() {
@@ -481,7 +486,7 @@ export async function activateBridgeExtension({
       if (!await selectInbox()) return;
       legacyControlsActive = !RETAINED_INBOX;
       await drainControls(sid, {
-        getJson: bridgeGetJson, post: bridgeFetch, session, replayHistory, log: extLog,
+        getJson: bridgeGetJsonCachedHealth, post: bridgeFetch, session, replayHistory, log: extLog,
         isCurrent: () => state.registered && state.sessionId === sid,
         readinessTasks: state.readinessTasks, readinessOnly: RETAINED_INBOX,
       });
