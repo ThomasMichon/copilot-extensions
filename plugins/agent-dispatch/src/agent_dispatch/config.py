@@ -31,6 +31,10 @@ lone dev box or against a designated coordinator host on a shared network:
 - ``AGENT_DISPATCH_PRODUCER_CAPABILITY_COMMAND`` -- preferred on-demand command
   that prints the current producer capability; the raw
   ``AGENT_DISPATCH_PRODUCER_CAPABILITY`` remains a fallback.
+- ``AGENT_DISPATCH_TOKEN_CACHE_TTL`` -- seconds a successful ``*_COMMAND``
+  credential fetch is reused from process memory (default 300; ``0`` re-runs
+  the command on every use). Failures are never cached, and a coordinator
+  ``401``/``403`` evicts the credentials the rejected request carried.
 - ``AGENT_DISPATCH_NO_AUTOSTART`` -- set to any value to disable the CLI's
   lazy on-demand coordinator start (a client command that finds no live local
   coordinator otherwise starts one detached, then proceeds).
@@ -224,7 +228,8 @@ def resolve_control_token(
     (non-shared) control token, so a deployment can fetch it **on demand**
     from an external store (e.g. a credential/vault CLI) via
     ``<command_var>`` instead of persisting the raw secret in the
-    environment -- fetch, use, let go.
+    environment -- fetch, use, let go (a successful fetch is reused from
+    process memory only, for a bounded TTL; see :func:`run_token_command`).
 
     Deliberately **not** called from :func:`load_config` -- a command fetch
     can shell out (and even prompt interactively), so it must run only where
@@ -616,7 +621,9 @@ def shared_token() -> str | None:
     ``AGENT_DISPATCH_SHARED_TOKEN_COMMAND`` is set, by running that command and
     using its stdout. The command indirection lets a deployment fetch the secret
     **on demand** from an external store (e.g. a credential/vault CLI) so it is
-    never persisted in the environment -- fetch, use, let go. Returns ``None``
+    never persisted in the environment -- fetch, use, let go (a successful fetch
+    is reused from process memory only, for at most
+    ``AGENT_DISPATCH_TOKEN_CACHE_TTL`` seconds). Returns ``None``
     when neither is set, or when the command fails or yields nothing.
     """
     direct = os.environ.get("AGENT_DISPATCH_SHARED_TOKEN")
@@ -663,12 +670,19 @@ def run_token_command(command: str) -> str | None:
     command, non-zero exit, timeout, empty output -- degrades to ``None`` so a
     missing/broken fetcher never crashes the CLI; the request then proceeds
     tokenless and fails loudly at the coordinator if a token was required.
+
+    A successful result is reused from process memory for a bounded TTL (see
+    :mod:`agent_dispatch.token_cache`) so a long-lived loop does not re-run
+    the command on every operation; failures are never cached.
     """
-    return run_token_command_detailed(command)[0]
+    from .token_cache import cached_fetch
+
+    return cached_fetch(command, lambda: run_token_command_detailed(command)[0])
 
 
 def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
-    """Like :func:`run_token_command`, plus a secret-free failure reason.
+    """Like :func:`run_token_command` (always a fresh, uncached run), plus a
+    secret-free failure reason.
 
     Returns ``(token, None)`` on success or ``(None, reason)`` where ``reason``
     names only the failure class (exit code, timeout, empty output) -- never

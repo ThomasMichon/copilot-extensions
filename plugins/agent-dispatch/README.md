@@ -1237,7 +1237,11 @@ credential. Keep it out of process arguments; set it directly, or resolve it
 `AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND` for `--shared`) -- a fetch
 command (e.g. a credential/vault CLI) so the secret need not persist in the
 environment, mirroring `AGENT_DISPATCH_SHARED_TOKEN_COMMAND`'s pattern for the
-ordinary shared bearer. The coordinator never fetches the control token at
+ordinary shared bearer. On the client side, a successful command result is
+reused from process memory only for `AGENT_DISPATCH_TOKEN_CACHE_TTL` seconds
+(default 300; `0` re-runs the command on every use), so a long-lived loop does
+not re-run the fetch per operation; failures are never cached, and a `401`/`403`
+evicts the credentials the rejected request carried. The coordinator never fetches the control token at
 startup: a configured command only marks control authority as *configured*
 (enabling pool publication, periodic relevance and the advertised
 capabilities), and the secret is resolved on first use by a single
