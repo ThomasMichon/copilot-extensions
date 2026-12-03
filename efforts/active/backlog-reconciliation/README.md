@@ -6079,6 +6079,13 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
+  accounts for all 267 typed leads through 226 whole originals/364 comments
+  and 41 pre-baseline metadata contexts, not new bugs or campaign effects.
+  The later paired 19:30:20 PST census is unchanged at 600 whole open;
+  the sole new updated-metadata reply corroborates the publication failure,
+  not clearance. No unclassified lead remains in this finite route, but
+  older marker/source-copy gaps, all proposed effects and parent gates remain.
   The [proven automation citation audit](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
   assesses all 63 report originals and 115 comments after actual publisher
   qualification for 65 records across 61 distinct reporting steps. Fifty

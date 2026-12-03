@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
+accounts for all 267 typed CLOSED leads: 226 whole originals/364 comments
+plus 41 metadata-only closures predating the campaign. Those 41 are outside
+the fixed baseline, not unresolved campaign closures requiring content reads.
+The later complete paired **19:30:20 America/Los_Angeles** census remains
+**600 OPEN: 278 original and 322 inflow**, with no arrival or departure.
+A separate updated-metadata frontier finds only a newly qualified #15292
+reply corroborating another author's missing trusted checks; it establishes
+no policy resolution. The finite route has no unclassified lead, but existing
+proposals, older marker/source-copy gaps, publication and all primary gates
+remain. No tracker, credit, final-check unit or custody effect occurred.
+
 The [proven automation citation audit](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
 and [exact producer/assessment frame](graph/bare-automation-audit-20261202.json)
 assess all 63 report originals and 115 comments after actual publisher

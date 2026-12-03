@@ -4,7 +4,7 @@
   "version": 1,
   "date": "2026-12-02",
   "journal": "../journal/2026/12.02-bare-citations-and-three-proposed-corrections.md",
-  "scope": "A finite metadata intersection and twenty-two whole human-original assessments, not attribution of all cited closures to this campaign or performed tracker effects.",
+  "scope": "A finite citation route with 226 whole-original assessments and 41 pre-baseline historical metadata contexts, not attribution of every cited closure to this campaign or performed tracker effects.",
   "index": {
     "source_revision": "acb4d99b1b6c38c1f55f470444fb8159cee8703b",
     "source_path": "efforts/active/backlog-reconciliation",
@@ -135,6 +135,62 @@
     "new_issue_effects": 0,
     "not_universal_campaign_coverage": true
   },
+  "earlier_date_metadata_disposition": {
+    "classification": "PRE_BASELINE_HISTORICAL_METADATA_NOT_CAMPAIGN_CLOSURES",
+    "count": 41,
+    "earliest_closure_utc": "2026-08-11T03:33:17Z",
+    "latest_closure_utc": "2026-10-19T21:32:53Z",
+    "first_recorded_campaign_observation_utc": "2026-10-21T08:32:20.765930+00:00",
+    "first_recorded_whole_open_count": 1459,
+    "fixed_original_baseline_count": 1458,
+    "first_snapshot_is_not_the_fixed_baseline_count": true,
+    "exact_existing_campaign_ledger_matches": 0,
+    "whole_original_or_discussion_reads": 0,
+    "content_read_not_required_for_this_chronological_scope_exclusion": true,
+    "not_new_bugs_or_campaign_closure_effects": true,
+    "not_content_admission_or_universal_unmarked_coverage": true
+  },
+  "finite_route_accounting": {
+    "typed_closed_identities": 267,
+    "whole_originals_actually_read": 226,
+    "complete_comments_actually_read": 364,
+    "pre_baseline_metadata_contexts": 41,
+    "remaining_unclassified_leads_in_this_finite_route": [],
+    "supported_completed_campaign_explanations": 9,
+    "supported_not_planned_campaign_explanations": 54,
+    "owner_source_contexts_without_new_fulfillment_credit": 160,
+    "proposed_open_corrections": [9726,10499],
+    "proposed_completed_reason_corrections": [9468],
+    "all_proposed_effects_unperformed": true,
+    "older_marker_and_universal_historical_gates_remain": true
+  },
+  "later_current_open_observation": {
+    "observed_at": "2026-12-02T19:30:20.571391-08:00",
+    "whole_open": 600,
+    "original_cohort_open": 278,
+    "inflow_open": 322,
+    "current_member_creators": 508,
+    "other_creators": 92,
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [6,6],
+    "complete_equal_roster_members": 15,
+    "unresolved_cohort_ids": [],
+    "arrivals_since_prior600": [],
+    "departures_since_prior600": [],
+    "new_issue_effects": 0,
+    "new_final_units": 0,
+    "not_body_admission_or_complete_current_source_qualification": true
+  },
+  "later_changed_acceptance_frontier": {
+    "observed_at_utc": "2026-12-03T03:34:18.958132+00:00",
+    "current_open_total": 600,
+    "returned_recent_records": 20,
+    "only_newer_issue_metadata": [15292],
+    "qualified_whole_new_reply": 7365011413,
+    "reply_created_at_utc": "2026-12-03T02:02:07Z",
+    "judgment": "Another affected author reports missing required trusted checks, startup failure and nonretryable run with no settings/check changes. Corroboration, not an authorized policy resolution or check-production proof.",
+    "not_a_publication_retry_or_shared_reviewer_diagnosis": true
+  },
   "effects": {
     "issue_comments": 0,
     "issue_state_or_reason_changes": 0,
@@ -149,7 +205,8 @@
     "remaining_plan_gates": 5,
     "remaining_global_validation_gates": 10,
     "publication_policy_report": 15292,
-    "new_whole_open_census": false,
-    "last_complete_whole_open_count": 600
+    "new_whole_open_census": true,
+    "last_complete_whole_open_count": 600,
+    "last_complete_whole_open_observed_at": "2026-12-02T19:30:20.571391-08:00"
   }
 }

@@ -3,7 +3,7 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
-- [2026-12-02 - All 63 proven automation citation leads assessed, fifty OPEN technical-case receivings preserved and verifier succession verified](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
+- [2026-12-02 - All 267 typed citation leads accounted, proven automation cases retained, earlier closures distinguished and complete 600-open frame unchanged](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
 
 - [2026-12-02 - All 141 further human citation leads assessed, five historical explanations and 136 source-owner contexts with no effects](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
 
