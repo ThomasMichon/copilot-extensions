@@ -184,6 +184,29 @@ def test_concurrent_callers_share_one_failed_fetch(
     assert len(calls) == 2
 
 
+def test_rejection_during_refresh_is_not_republished(clock: _Clock) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def fetch() -> str:
+        calls.append(1)
+        started.set()
+        release.wait(5)
+        return "stale"
+
+    results: list[str | None] = []
+    refresh = threading.Thread(target=lambda: results.append(token_cache.cached_fetch("cmd", fetch)))
+    refresh.start()
+    assert started.wait(5)
+    token_cache.forget_presented(["stale"])
+    release.set()
+    refresh.join(5)
+    assert results == ["stale"]
+    assert token_cache.cached_fetch("cmd", fetch) == "stale"
+    assert len(calls) == 2
+
+
 def _client(status: int, *, token: str | None = None) -> DispatchClient:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status, json={"detail": "rejected"} if status >= 400 else {"ok": True})

@@ -35,6 +35,8 @@ class _Flight:
         self.done = threading.Event()
         self.value: str | None = None
         self.error: BaseException | None = None
+        # Values rejected while this fetch ran; a matching result is not cached.
+        self.rejected: set[str] = set()
 
 
 _clock: Callable[[], float] = time.monotonic
@@ -88,7 +90,7 @@ def cached_fetch(command: str, fetch: Callable[[], str | None]) -> str | None:
         raise
     finally:
         with _lock:
-            if flight.value:
+            if flight.value and flight.value not in flight.rejected:
                 _entries[command] = (flight.value, _clock() + ttl)
             del _inflight[command]
         flight.done.set()
@@ -100,13 +102,17 @@ def forget_presented(values: Iterable[str]) -> None:
 
     Called with the complete credential values a rejected request presented,
     so only those are re-fetched; a value that merely contains or prefixes
-    another cached credential never evicts it.
+    another cached credential never evicts it. A fetch already in flight
+    records the values too, so a refresh that returns a just-rejected value
+    hands it to its callers without caching it for another TTL.
     """
     presented = set(values)
     with _lock:
         for command, (value, _expires) in list(_entries.items()):
             if value in presented:
                 del _entries[command]
+        for flight in _inflight.values():
+            flight.rejected |= presented
 
 
 def clear() -> None:
