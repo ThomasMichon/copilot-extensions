@@ -392,7 +392,10 @@ of speaking JSON-RPC.
   (including `resource` or `resource_link`) prints the complete upstream MCP
   result as JSON, preserving mixed content, blob encodings and metadata in
   both cold and resident calls. Redirect artifact results to an owned UTF-8
-  file before parsing/decoding; do not dump binary payloads into logs. Links
+  file before parsing/decoding. Updated clients negotiate this format through
+  the existing resident ping; older residents fall back to current cold
+  execution before effects, and older clients retain legacy replies. Do not
+  dump binary payloads into logs. Links
   are not fetched automatically and confer no additional access. Resident call
   replies accept up to 64 MiB of framed JSON; upstream limits still apply.
   A tool error is a non-zero exit + a stderr message -- never a hang

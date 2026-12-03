@@ -182,11 +182,16 @@ async def _qualified_request(
     await writer.drain()
     line = await reader.readline()
     try:
-        capable = bool(line) and supports_context(json.loads(line))
+        hello_reply = json.loads(line) if line else {}
+        capable = bool(line) and supports_context(hello_reply)
     except (ValueError, TypeError):
         capable = False
     if not capable:
         raise OSError("resident does not support caller configuration context; use the direct bridge")
+    if req.get("op") == "call":
+        if hello_reply.get("call_result_format") != "mcp-result/v1":
+            raise OSError("resident cannot preserve non-text call results; use the direct bridge")
+        req["result_format"] = "mcp-result/v1"
     req.setdefault("configuration_context", capture_context(str(req.get("bridge", ""))))
     return req
 

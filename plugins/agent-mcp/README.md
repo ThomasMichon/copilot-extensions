@@ -1441,6 +1441,10 @@ cold path with `--no-serve` or `AGENT_MCP_NO_SERVE=1`.
   output is the complete upstream MCP result as JSON, including mixed text,
   structured content, metadata and unknown fields. Both cold and resident
   calls use this format; no resources are fetched or blobs decoded automatically.
+  Updated clients negotiate `mcp-result/v1` through the existing resident ping
+  before sending a call. Older residents cause direct cold execution before
+  application effects; older clients retain their legacy text/structured reply
+  rather than receiving unexpectedly larger non-text responses.
   Redirect artifact results to an owned UTF-8 file, parse its `content` array,
   and decode an embedded resource's `blob` as base64 or use its `text` verbatim.
   A `resource_link` remains a link, not proof its contents were downloaded;

@@ -47,6 +47,7 @@ from .client import (
     result_is_error,
     result_output,
     result_structured,
+    result_text,
     tool_visible,
 )
 from .config import BridgeConfig, load_config
@@ -427,6 +428,7 @@ class Server:
         if op == "ping":
             return {
                 **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
+                "call_result_format": "mcp-result/v1",
                 **backend.capability(self),
             }
         if op == "shutdown":
@@ -448,10 +450,13 @@ class Server:
                 tool = req.get("tool")
                 if not tool:
                     return {"ok": False, "error": "missing 'tool'"}
+                output_format = req.get("result_format")
+                if output_format not in (None, "mcp-result/v1"):
+                    return {"ok": False, "error": "unsupported call result format"}
                 result = await self.pool.call(key, cfg, tool, req.get("arguments") or {})
                 return {
                     "ok": True,
-                    "content": result_output(result),
+                    "content": result_output(result) if output_format else result_text(result),
                     "structured": result_structured(result),
                     "isError": result_is_error(result),
                 }

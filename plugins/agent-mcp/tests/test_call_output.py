@@ -73,12 +73,22 @@ def test_complete_results_survive_both_cli_paths(
     monkeypatch.setattr(serve, "request_root", lambda req: tmp_path)
     cfg = SimpleNamespace(source_path=tmp_path / "bridge.yaml")
     monkeypatch.setattr(execution_context, "load_config", lambda *a, **kw: cfg)
-    response = asyncio.run(server._dispatch({"op": "call", "bridge": "example", "tool": "download"}))
+    response = asyncio.run(server._dispatch({"op": "call", "bridge": "example", "tool": "download",
+                                            "result_format": "mcp-result/v1"}))
     incoming.validate_call_reply(response)
     monkeypatch.setattr(ipc, "serve_socket_if_available", lambda: tmp_path / "unused.sock")
     monkeypatch.setattr(ipc, "call_via_socket", AsyncMock(return_value=response))
     assert cli._try_serve_call("example", "download", {}, no_serve=False) == rc
     assert capsys.readouterr() == cold
+
+    # Older clients retain their original small text-only response contract.
+    legacy = asyncio.run(server._dispatch({"op": "call", "bridge": "example", "tool": "download"}))
+    assert legacy["content"] == ("artifact ready" if mixed else "")
+    pool.call.reset_mock()
+    refused = asyncio.run(server._dispatch({"op": "call", "bridge": "example", "tool": "download",
+                                           "result_format": "unsupported"}))
+    assert refused == {"ok": False, "error": "unsupported call result format"}
+    pool.call.assert_not_called()
 
 
 @pytest.mark.parametrize("result,expected", [
@@ -142,3 +152,23 @@ def test_large_resident_result_uses_artifact_sized_frame(monkeypatch):
     reply = asyncio.run(ipc.request_via_socket("unused", {"op": "call", "bridge": "example"}))
     assert limits == [64 * 1024 * 1024]
     assert json.loads(reply["content"]) == result
+
+
+@pytest.mark.parametrize("advertised", [None, "future", "mcp-result/v1"])
+def test_call_format_negotiation_precedes_application(monkeypatch, advertised):
+    monkeypatch.setattr(ipc, "supports_context", lambda reply: True)
+    monkeypatch.setattr(ipc, "capture_context", lambda bridge: {"synthetic": True})
+    writer = SimpleNamespace(write=Mock(), drain=AsyncMock())
+
+    async def qualify():
+        reader = asyncio.StreamReader()
+        reader.feed_data((json.dumps({"call_result_format": advertised}) + "\n").encode())
+        return await ipc._qualified_request(reader, writer, None, {"op": "call"})
+
+    if advertised == "mcp-result/v1":
+        assert asyncio.run(qualify())["result_format"] == advertised
+    else:
+        with pytest.raises(OSError, match="cannot preserve non-text"):
+            asyncio.run(qualify())
+    assert writer.write.call_count == 1
+    assert json.loads(writer.write.call_args.args[0]) == {"op": "ping"}
