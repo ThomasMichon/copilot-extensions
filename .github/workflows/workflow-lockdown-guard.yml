@@ -505,6 +505,7 @@ jobs:
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           PR_NUMBERS: ${{ toJSON(matrix.group.numbers) }}
+          BOUND_HEAD: ${{ matrix.group.head }}
         with:
           retries: 0
           script: |
@@ -512,7 +513,9 @@ jobs:
             const failed = [];
             for (const number of JSON.parse(process.env.PR_NUMBERS)) {
               try {
-                await attribution.backfill({ github, context, core, pullRequest: String(number) });
+                await attribution.backfill({
+                  github, context, core, pullRequest: String(number), boundHead: process.env.BOUND_HEAD,
+                });
               } catch (error) {
                 failed.push(number);
                 core.warning(`Source metadata reconciliation failed for PR ${number}: ${error.message}`);

@@ -56,7 +56,11 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
     }
     assert workflow["jobs"]["resolve"]["outputs"]["heads"] == "${{ steps.resolve.outputs.heads }}"
     reconcile = source["steps"][2]
-    assert reconcile["env"] == {"PR_NUMBERS": "${{ toJSON(matrix.group.numbers) }}"}
+    assert reconcile["env"] == {
+        "PR_NUMBERS": "${{ toJSON(matrix.group.numbers) }}",
+        "BOUND_HEAD": "${{ matrix.group.head }}",
+    }
+    assert "boundHead: process.env.BOUND_HEAD" in reconcile["with"]["script"]
     assert "required-pr-attribution.cjs" in reconcile["with"]["script"]
     assert ".backfill(" in reconcile["with"]["script"]
     assert reconcile["with"]["retries"] == "0"

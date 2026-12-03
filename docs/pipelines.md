@@ -1307,7 +1307,9 @@ same head; repository automation and manually opened PRs are covered too.
 Because the check is shared by every PR on a head, signal-driven evaluations
 run one matrix job per head, serialized on that head, and reconcile its PRs in
 order, so an older run's superseded result can never land after a newer run's
-verdict. A replaced pending run loses nothing: any run selecting a head
+verdict. Each job is bound to its resolved head: a PR that has since moved
+to another head is skipped there, and its new head's own signal reconciles
+it. A replaced pending run loses nothing: any run selecting a head
 selects every open PR on it. Both native enforcement and refresh fail closed when multiple open dev PRs
 share a head commit: GitHub's commit-scoped checks cannot safely express
 independent per-PR results. Each PR needs a distinct head. Refresh snapshots
