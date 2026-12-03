@@ -586,6 +586,19 @@ it picks up both markers automatically; the Picker does not yet consume
 `compact` (still a separate, unstarted slice -- see the 2026-09-15 Journal
 entry on Picker label parity).
 
+The resident status monitor keeps the per-repo fetch-freshness ledger warm
+only for repos that still have an **active** worktree on this machine, and
+fetches each such repo at most once per 300s. The ledger's freshness window
+is 360s; after its cooldown the sweep re-checks the ledger whenever its
+bounded record scan next visits one of the repo's active records, and
+fetches once the ledger has lapsed. An active repo is therefore unconfirmed
+only until that revisit: one tick while the catalog fits the per-tick record
+budget, or one full catalog pass when it does not. A repo whose worktrees
+are all finalized, archived or completed is no longer fetched in the
+background, so its records can carry `U*` until an on-demand caller --
+`status`, the status bar, `sync`, `finalize`, or a PR command -- fetches it
+again. This only withholds confirmation; it never upgrades a label.
+
 ##### Cross-machine held claims (worktree-claims-transitive-finalization, Phase 4)
 
 An outbound `worktree`-kind claim whose ref names a **different** machine
