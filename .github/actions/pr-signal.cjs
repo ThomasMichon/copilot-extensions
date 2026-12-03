@@ -77,32 +77,35 @@ function runUrl(context) {
   return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
 }
 
-async function startCheck({ github, context, name, headSha }) {
+// Required results are commit statuses: an API-created check run is attached
+// to an arbitrary Actions check suite on the commit and stops counting toward
+// the required context once that suite's workflow reruns.
+async function startStatus({ github, context, name, headSha }) {
   if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
-  const { data } = await github.rest.checks.create({
-    ...context.repo, name, head_sha: headSha, status: "in_progress",
-    details_url: runUrl(context), output: { title: name, summary: "Evaluating the current head." },
+  const { data } = await github.rest.repos.createCommitStatus({
+    ...context.repo, sha: headSha, context: name, state: "pending",
+    target_url: runUrl(context), description: "Evaluating the current head.",
   });
   return data.id;
 }
 
-// Completes a check started by startCheck. The result only counts while the
-// PR is still open on `base` at the evaluated head; otherwise it fails as
-// superseded and the newer head's own signal re-evaluates it.
-async function finishCheck({ github, context, core, id, name, number, headSha, base, outcome }) {
+// Publishes the final status for a head started by startStatus. The result only
+// counts while the PR is still open on `base` at the evaluated head; otherwise
+// it fails as superseded and the newer head's own signal re-evaluates it.
+async function finishStatus({ github, context, core, name, number, headSha, base, outcome }) {
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
   const current = pr.state === "open" && pr.base.ref === base && pr.head.sha === headSha;
   const ok = current && outcome === "success";
   const summary = !current ?
     "The pull request changed during evaluation; this result is superseded." :
     ok ? `${name} passed on the current head.` :
-    `${name} failed on the current head (job outcome: ${outcome}). See the workflow run for details.`;
-  await github.rest.checks.update({
-    ...context.repo, check_run_id: id, status: "completed",
-    conclusion: ok ? "success" : "failure", output: { title: name, summary },
+    `${name} failed on the current head (job outcome: ${outcome}). See the workflow run.`;
+  await github.rest.repos.createCommitStatus({
+    ...context.repo, sha: headSha, context: name, state: ok ? "success" : "failure",
+    target_url: runUrl(context), description: summary.slice(0, 140),
   });
   core.info(`PR #${number} ${headSha}: ${name} ${ok ? "success" : "failure"} - ${summary}`);
   return ok;
 }
 
-module.exports = { SIGNAL, SIGNAL_PATH, selection, resolvePulls, groupByHead, startCheck, finishCheck };
+module.exports = { SIGNAL, SIGNAL_PATH, selection, resolvePulls, groupByHead, startStatus, finishStatus };

@@ -7,7 +7,7 @@ const OTHER = "b".repeat(40);
 const repo = { owner: "o", repo: "r" };
 
 function fakeGithub(prs) {
-  const calls = { created: [], updated: [] };
+  const calls = { statuses: [] };
   const github = {
     paginate: async (fn, args) => (await fn(args)).data,
     rest: {
@@ -15,9 +15,8 @@ function fakeGithub(prs) {
         list: async ({ state, base }) => ({ data: prs.filter((p) => p.state === state && p.base.ref === base) }),
         get: async ({ pull_number }) => ({ data: prs.find((p) => p.number === pull_number) }),
       },
-      checks: {
-        create: async (args) => { calls.created.push(args); return { data: { id: 7 } }; },
-        update: async (args) => { calls.updated.push(args); return { data: {} }; },
+      repos: {
+        createCommitStatus: async (args) => { calls.statuses.push(args); return { data: { id: 7 } }; },
       },
     },
   };
@@ -78,19 +77,21 @@ test("rejects other triggering workflows, malformed heads and dispatch numbers",
     { headSha: null, departedSha: null, numbers: [12] });
 });
 
-test("finishCheck passes only when the PR is still open on the evaluated head", async () => {
+test("finishStatus passes only when the PR is still open on the evaluated head", async () => {
   const { github, calls } = fakeGithub([pr(1, HEAD), pr(2, OTHER)]);
-  const base = { github, context: runContext({ head_sha: HEAD }), core, id: 7, name: "guard", base: "dev" };
-  assert.equal(await signal.finishCheck({ ...base, number: 1, headSha: HEAD, outcome: "success" }), true);
-  assert.equal(await signal.finishCheck({ ...base, number: 1, headSha: HEAD, outcome: "failure" }), false);
-  assert.equal(await signal.finishCheck({ ...base, number: 2, headSha: HEAD, outcome: "success" }), false);
-  assert.deepEqual(calls.updated.map((c) => c.conclusion), ["success", "failure", "failure"]);
-  assert.match(calls.updated[2].output.summary, /superseded/);
+  const base = { github, context: runContext({ head_sha: HEAD }), core, name: "guard", base: "dev" };
+  assert.equal(await signal.finishStatus({ ...base, number: 1, headSha: HEAD, outcome: "success" }), true);
+  assert.equal(await signal.finishStatus({ ...base, number: 1, headSha: HEAD, outcome: "failure" }), false);
+  assert.equal(await signal.finishStatus({ ...base, number: 2, headSha: HEAD, outcome: "success" }), false);
+  assert.deepEqual(calls.statuses.map((c) => [c.sha, c.context, c.state]),
+    [[HEAD, "guard", "success"], [HEAD, "guard", "failure"], [HEAD, "guard", "failure"]]);
+  assert.match(calls.statuses[2].description, /superseded/);
+  assert.ok(calls.statuses.every((c) => c.description.length <= 140));
 });
 
-test("startCheck creates an in-progress run on the head", async () => {
+test("startStatus publishes a pending commit status on the head", async () => {
   const { github, calls } = fakeGithub([]);
-  assert.equal(await signal.startCheck({ github, context: runContext({}), name: "guard", headSha: HEAD }), 7);
-  assert.equal(calls.created[0].status, "in_progress");
-  await assert.rejects(signal.startCheck({ github, context: runContext({}), name: "guard", headSha: "x" }));
+  assert.equal(await signal.startStatus({ github, context: runContext({}), name: "guard", headSha: HEAD }), 7);
+  assert.deepEqual([calls.statuses[0].sha, calls.statuses[0].context, calls.statuses[0].state], [HEAD, "guard", "pending"]);
+  await assert.rejects(signal.startStatus({ github, context: runContext({}), name: "guard", headSha: "x" }));
 });

@@ -59,7 +59,7 @@ test("Maintainer author passes with a Copilot review on the current head only", 
 
 // `state` is consulted on every API call, so tests can mutate it between reads.
 function fakeGithub(state) {
-  const calls = { created: [], updated: [], reads: 0 };
+  const calls = { statuses: [], reads: 0 };
   const list = (fn) => Object.assign(async (args) => ({ data: fn(args) }), { fn });
   const rest = {
     pulls: {
@@ -77,11 +77,7 @@ function fakeGithub(state) {
         assert.equal(ref, "dev");
         return { data: { content: Buffer.from("* @alice @bob\n").toString("base64"), encoding: "base64" } };
       },
-    },
-    checks: {
-      listForRef: list(() => state.checks || []),
-      create: async (args) => { calls.created.push(args); return { data: { id: 100 + calls.created.length } }; },
-      update: async (args) => { calls.updated.push(args); },
+      createCommitStatus: async (args) => { calls.statuses.push(args); return { data: { id: calls.statuses.length } }; },
     },
   };
   const github = { rest, paginate: async (method, args) => (await method(args)).data };
@@ -90,32 +86,21 @@ function fakeGithub(state) {
 
 const context = { repo: { owner: "o", repo: "r" }, serverUrl: "https://github.com", runId: 1 };
 const core = { info() {} };
-// The run's own pending check is the first one it creates (id 101).
-const final = (calls) => calls.updated.find((u) => u.check_run_id === 101);
-const settled = (calls) => calls.updated.map((u) => [u.check_run_id, u.conclusion]);
+// GitHub counts only the latest status for a context.
+const final = (calls) => calls.statuses.at(-1);
+const states = (calls) => calls.statuses.map((status) => status.state);
 
-const owned = (id, extra) => ({ id, name: gate.CONTEXT, app: { slug: "github-actions" },
-  external_id: "maintainer-approval:" + "0".repeat(64), status: "completed", conclusion: "success", ...extra });
-
-test("publishHead starts a pending check, then settles it and older owned runs on the head", async () => {
-  const foreign = { id: 12, name: gate.CONTEXT, app: { slug: "github-actions" }, external_id: "", conclusion: "success" };
-  const abandoned = owned(13, { status: "in_progress", conclusion: null });
-  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
-    checks: [owned(11), foreign, abandoned] });
+test("publishHead publishes a pending status, then the decision, on the head commit", async () => {
+  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
   const result = await gate.publishHead({ github, context, core, headSha: HEAD });
   assert.equal(result.conclusion, "failure");
-  assert.deepEqual(calls.created.map((c) => [c.head_sha, c.status]), [[HEAD, "in_progress"]]);
-  assert.match(calls.created[0].external_id, /^maintainer-approval:[a-f0-9]{64}$/);
-  assert.deepEqual(settled(calls), [[101, "failure"], [11, "failure"], [13, "failure"]]);
-});
-
-test("an earlier run with the same completed result is left untouched", async () => {
-  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
-  await gate.publishHead({ github, context, core, headSha: HEAD });
-  const same = owned(11, { conclusion: "failure", external_id: final(calls).external_id });
-  const again = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }], checks: [same] });
-  await gate.publishHead({ github: again.github, context, core, headSha: HEAD });
-  assert.deepEqual(settled(again.calls), [[101, "failure"]]);
+  assert.deepEqual(states(calls), ["pending", "failure"]);
+  for (const status of calls.statuses) {
+    assert.equal(status.sha, HEAD);
+    assert.equal(status.context, gate.CONTEXT);
+    assert.equal(status.target_url, "https://github.com/o/r/actions/runs/1");
+    assert.ok(status.description.length <= 140);
+  }
 });
 
 test("publishHead succeeds on a current-head Maintainer approval and ignores other heads", async () => {
@@ -125,7 +110,7 @@ test("publishHead succeeds on a current-head Maintainer approval and ignores oth
   ] });
   const result = await gate.publishHead({ github, context, core, headSha: HEAD });
   assert.deepEqual([result.conclusion, result.numbers], ["success", [7]]);
-  assert.equal(final(calls).conclusion, "success");
+  assert.equal(final(calls).state, "success");
 });
 
 test("every open PR sharing the head must pass, whichever PR triggered the run", async () => {
@@ -135,7 +120,8 @@ test("every open PR sharing the head must pass, whichever PR triggered the run",
   ] });
   const result = await gate.publishHead({ github, context, core, headSha: HEAD });
   assert.deepEqual([result.conclusion, result.numbers], ["failure", [7, 8]]);
-  assert.match(final(calls).output.summary, /#8: PR author dave is not a Maintainer/);
+  assert.match(final(calls).description, /#8: PR author dave is not a Maintainer/);
+  assert.ok(final(calls).description.length <= 140);
 });
 
 test("a review landing mid-evaluation is settled from the newer snapshot", async () => {
@@ -145,35 +131,37 @@ test("a review landing mid-evaluation is settled from the newer snapshot", async
   } };
   const { github, calls } = fakeGithub(state);
   assert.equal((await gate.publishHead({ github, context, core, headSha: HEAD })).conclusion, "failure");
-  assert.equal(calls.created.length, 1);
-  assert.match(final(calls).output.summary, /bob/);
+  assert.deepEqual(states(calls), ["pending", "failure"]);
+  assert.match(final(calls).description, /bob/);
 });
 
 test("publishHead gives up rather than settling while reviews keep changing", async () => {
   const pr7 = { number: 7, author: "carol", head: HEAD, reviews: [] };
   const { github, calls } = fakeGithub({ prs: [pr7], onRead: (n) => { pr7.reviews = [review("dave", "APPROVED", HEAD + n)]; } });
   await assert.rejects(gate.publishHead({ github, context, core, headSha: HEAD }), /kept changing/);
-  assert.deepEqual(settled(calls), [[101, "failure"]]);
-  assert.match(final(calls).output.summary, /kept changing/);
-  assert.match(final(calls).external_id, /^maintainer-approval:[a-f0-9]{64}$/);
+  assert.deepEqual(states(calls), ["pending", "failure"]);
+  assert.match(final(calls).description, /kept changing/);
 });
 
-test("an evaluation error settles an earlier owned success to failure and rethrows", async () => {
-  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }], checks: [owned(11)],
+test("an evaluation error publishes a failure over any earlier success and rethrows", async () => {
+  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
     onRead: () => { throw new Error("API unavailable"); } });
   await assert.rejects(gate.publishHead({ github, context, core, headSha: HEAD }), /API unavailable/);
-  assert.equal(calls.created[0].status, "in_progress");
-  assert.deepEqual(settled(calls), [[101, "failure"], [11, "failure"]]);
+  assert.deepEqual(states(calls), ["pending", "failure"]);
 });
 
 test("the original evaluation error surfaces even when failing closed also fails", async () => {
   const { github } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }],
     onRead: () => { throw new Error("API unavailable"); } });
-  github.rest.checks.update = async () => { throw new Error("checks down"); };
+  const create = github.rest.repos.createCommitStatus;
+  github.rest.repos.createCommitStatus = async (args) => {
+    if (args.state === "failure") throw new Error("statuses down");
+    return create(args);
+  };
   const warnings = [];
   await assert.rejects(gate.publishHead({ github, context, core: { info() {}, warning: (m) => warnings.push(m) },
     headSha: HEAD }), /API unavailable/);
-  assert.match(warnings[0], /checks down/);
+  assert.match(warnings[0], /statuses down/);
 });
 
 test("a roster push to dev re-evaluates every open dev head; other refs are rejected", async () => {
@@ -193,9 +181,9 @@ test("signal and dispatch events defer to the shared PR-signal selection", async
 });
 
 test("a head no open PR uses any more fails rather than keeping an earlier success", async () => {
-  const { github, calls } = fakeGithub({ prs: [{ number: 8, author: "carol", head: OLD }], checks: [owned(11)] });
+  const { github, calls } = fakeGithub({ prs: [{ number: 8, author: "carol", head: OLD }] });
   assert.equal(await gate.publishHead({ github, context, core, headSha: HEAD }), null);
-  assert.deepEqual(settled(calls), [[101, "failure"], [11, "failure"]]);
-  assert.match(final(calls).output.summary, /No open dev pull request/);
+  assert.deepEqual(states(calls), ["pending", "failure"]);
+  assert.match(final(calls).description, /No open dev pull request/);
   await assert.rejects(gate.publishHead({ github, context, core, headSha: "not-a-sha" }), /Invalid head/);
 });

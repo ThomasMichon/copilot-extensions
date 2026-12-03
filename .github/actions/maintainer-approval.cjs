@@ -9,8 +9,6 @@
 //   * a Maintainer's latest CHANGES_REQUESTED review blocks either case.
 // The Maintainer roster is the root `*` entry of .github/CODEOWNERS on the
 // base branch, never the PR head. Nothing from the PR head is executed.
-const crypto = require("node:crypto");
-
 const CONTEXT = "maintainer-approval";
 const BASE = "dev";
 const COPILOT_LOGINS = new Set(["copilot", "copilot-pull-request-reviewer[bot]"]);
@@ -73,12 +71,7 @@ async function readRoster(github, context, ref) {
   return parseRoster(Buffer.from(data.content, data.encoding || "base64").toString("utf8"));
 }
 
-function ownedCheck(check) {
-  return check.name === CONTEXT && check.app?.slug === "github-actions" &&
-    /^maintainer-approval:[a-f0-9]{64}$/.test(check.external_id || "");
-}
-
-// Check runs belong to a commit, not a pull request, so every open dev PR
+// Commit statuses belong to a commit, not a pull request, so every open dev PR
 // whose head is this commit must pass for the shared check to succeed.
 async function evaluateHead(github, context, headSha) {
   const open = await github.paginate(github.rest.pulls.list, {
@@ -105,22 +98,11 @@ async function evaluateHead(github, context, headSha) {
   return { ok, summary, numbers: decisions.map((d) => d.number), snapshot };
 }
 
-function digest(value) {
-  return "maintainer-approval:" + crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-// Completes this run's pending check and settles every earlier owned run on
-// the head to the same conclusion, so a stale success never coexists with a
-// newer failure.
-async function settle({ github, context, existing, startedId, conclusion, output, external }) {
-  const checks = [{ id: startedId }, ...existing.filter((check) => check.id !== startedId)];
-  for (const check of checks) {
-    if (check.status === "completed" && check.conclusion === conclusion && check.external_id === external) continue;
-    await github.rest.checks.update({
-      ...context.repo, check_run_id: check.id, external_id: external,
-      status: "completed", conclusion, output,
-    });
-  }
+// Commit statuses cap descriptions at 140 characters; the full summary is
+// logged in the workflow run that target_url links to.
+function describe(text) {
+  const value = String(text).replace(/\s+/g, " ").trim();
+  return value.length > 140 ? value.slice(0, 137) + "..." : value;
 }
 
 // Evaluates until two consecutive reads agree, so a review that lands
@@ -136,24 +118,19 @@ async function stableEvaluation(github, context, headSha, attempts) {
   return evaluated;
 }
 
-// Publishes the aggregate decision for one head; callers serialize per head.
-// A pending check is created before anything is read, so the head fails
-// closed if the evaluation errors or the job dies: an error settles it (and
-// any earlier owned success) to failure before rethrowing, and a killed job
-// leaves it pending.
+// Publishes the aggregate decision for one head as a commit status; callers
+// serialize per head. The latest status for the context is the one GitHub
+// counts, so a newer result always replaces an older one. A pending status is
+// written before anything is read, so the head fails closed if the evaluation
+// errors or the job dies: an error publishes a failure before rethrowing, and
+// a killed job leaves it pending.
 async function publishHead({ github, context, core, headSha, attempts = 3 }) {
   if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
-  const existing = (await github.paginate(github.rest.checks.listForRef, {
-    ...context.repo, ref: headSha, check_name: CONTEXT, filter: "all", per_page: 100,
-  })).filter(ownedCheck);
-  const { data: started } = await github.rest.checks.create({
-    ...context.repo, name: CONTEXT, head_sha: headSha, status: "in_progress",
-    external_id: digest({ head: headSha, run: context.runId, pending: true }),
-    output: { title: "Evaluating maintainer approval", summary: "Re-reading the pull request and its reviews." },
-    details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+  const publish = (state, description) => github.rest.repos.createCommitStatus({
+    ...context.repo, sha: headSha, context: CONTEXT, state, description: describe(description),
+    target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
   });
-  const finish = (conclusion, output, external) =>
-    settle({ github, context, existing, startedId: started.id, conclusion, output, external });
+  await publish("pending", "Re-reading the pull request and its reviews.");
   let evaluated;
   try {
     evaluated = await stableEvaluation(github, context, headSha, attempts);
@@ -161,28 +138,23 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
     const summary = `The maintainer-approval evaluation failed: ${error.message} ` +
       "Re-run the workflow or wait for the next pull request signal.";
     try {
-      await finish("failure", { title: "Maintainer approval could not be evaluated", summary },
-        digest({ head: headSha, error: error.message }));
+      await publish("failure", summary);
       core.info(`${headSha}: failure - ${summary}`);
-    } catch (settleError) {
-      core.warning?.(`Could not settle ${headSha} as failed (its pending check still blocks): ${settleError.message}`);
+    } catch (publishError) {
+      core.warning?.(`Could not publish ${headSha} as failed (its pending status still blocks): ${publishError.message}`);
     }
     throw error;
   }
   if (!evaluated) {
     const summary = `No open ${BASE} pull request currently has this head; reopening one re-evaluates it.`;
-    await finish("failure", { title: "No open pull request on this head", summary },
-      digest({ head: headSha, open: false }));
+    await publish("failure", summary);
     core.info(`${headSha}: failure - ${summary}`);
     return null;
   }
-  const conclusion = evaluated.ok ? "success" : "failure";
-  const output = { title: evaluated.ok ? "Maintainer approval satisfied" : "Maintainer approval required",
-    summary: evaluated.summary };
-  await finish(conclusion, output,
-    digest({ snapshot: evaluated.snapshot, ok: evaluated.ok, summary: evaluated.summary }));
-  core.info(`${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")}): ${conclusion} - ${evaluated.summary}`);
-  return { head: headSha, numbers: evaluated.numbers, conclusion };
+  const state = evaluated.ok ? "success" : "failure";
+  await publish(state, evaluated.summary);
+  core.info(`${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")}): ${state} - ${evaluated.summary}`);
+  return { head: headSha, numbers: evaluated.numbers, conclusion: state };
 }
 
 // Resolves the heads to (re-)evaluate. A push to the base branch can only be

@@ -90,9 +90,10 @@
 # public repositories now restrict it unless an Actions policy allows it, so
 # it is not used. The signal payload only selects which PRs to evaluate;
 # .github/actions/pr-signal.cjs re-reads each open `dev` PR (number, head,
-# base, author) from the API. Required checks are published through the
-# Checks API on the PR head: jobs here are deliberately not named after the
-# contexts they publish. PR commits are fetched only as inert Git objects and
+# base, author) from the API. Required checks are published as commit
+# statuses on the PR head (an API-created check run would join an arbitrary
+# Actions check suite and stop counting once that workflow reruns): jobs here
+# are deliberately not named after the contexts they publish. PR commits are fetched only as inert Git objects and
 # are never checked out or executed. If a first-time contributor's signal run
 # awaits approval, dispatch this workflow with `pull_request_number`.
 #
@@ -315,14 +316,16 @@ jobs:
             );
 
   workflow-lockdown-guard:
-    # Publishes the required `workflow-lockdown-guard` check on the PR head.
+    # Publishes the required `workflow-lockdown-guard` commit status on the PR
+    # head. A commit status, unlike an API-created check run, is not attached to
+    # an Actions check suite, so later signal reruns cannot uncount it.
     name: evaluate-workflow-lockdown (#${{ matrix.pr.number }})
     needs: resolve
     if: needs.resolve.outputs.pulls != '[]'
     permissions:
       contents: read
       pull-requests: read
-      checks: write
+      statuses: write
     strategy:
       fail-fast: false
       matrix:
@@ -336,14 +339,14 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Start workflow-lockdown-guard check
+      - name: Start workflow-lockdown-guard status
         id: check
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           PR_HEAD: ${{ matrix.pr.head_sha }}
         with:
           script: |
-            const id = await require("./.github/actions/pr-signal.cjs").startCheck({
+            const id = await require("./.github/actions/pr-signal.cjs").startStatus({
               github, context, name: "workflow-lockdown-guard", headSha: process.env.PR_HEAD,
             });
             core.setOutput("id", String(id));
@@ -456,24 +459,22 @@ jobs:
         if: always() && steps.check.outputs.id != ''
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
-          CHECK_ID: ${{ steps.check.outputs.id }}
           PR_NUMBER: ${{ matrix.pr.number }}
           PR_HEAD: ${{ matrix.pr.head_sha }}
           OUTCOME: ${{ job.status }}
         with:
           script: |
-            await require("./.github/actions/pr-signal.cjs").finishCheck({
-              github, context, core, id: Number(process.env.CHECK_ID), name: "workflow-lockdown-guard",
+            await require("./.github/actions/pr-signal.cjs").finishStatus({
+              github, context, core, name: "workflow-lockdown-guard",
               number: Number(process.env.PR_NUMBER), headSha: process.env.PR_HEAD, base: "dev",
               outcome: process.env.OUTCOME,
             });
 
   source-attribution:
-    # Publishes the required `source-attribution` check through the owned
-    # check-series reconciler. Open dev PRs sharing the signalled head are
+    # Publishes the required `source-attribution` commit status. Open dev PRs sharing the signalled head are
     # reconciled too, which re-evaluates peers when one of them closes or is
     # retargeted, and the resolver adds peers still on the head a push just
-    # departed from (carried in the signal's run name). The check is shared
+    # departed from (carried in the signal's run name). The status is shared
     # by every PR on a head, so runs are serialized per head and reconcile
     # that head's PRs in order: an older run's superseded-failure write can
     # never land after a newer run's result. A replaced pending run loses
@@ -493,7 +494,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      checks: write
+      statuses: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -535,7 +536,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      checks: write
+      statuses: write
     steps:
       - name: Verify the dispatched promotion snapshot before checkout
         if: github.event_name == 'workflow_dispatch' && (inputs.promotion_sha != '' || inputs.promotion_run != '')
