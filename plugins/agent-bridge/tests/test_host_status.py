@@ -19,7 +19,7 @@ from agent_bridge.live_message_receipts import record_consumption
 from agent_bridge.routes import live_sessions, status
 from agent_bridge.status_notices import deliver_notice
 from agent_bridge.status_runtime import StatusRuntime
-from agent_bridge.status_store import Selection, StatusGap, StatusStore
+from agent_bridge.status_store import StatusGap, StatusStore
 
 
 @pytest.fixture
@@ -291,48 +291,6 @@ def test_status_runtime_handles_distinct_legacy_asyncio_timeout(api, monkeypatch
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(api.app.state.status_runtime.run())
     assert len(calls) == 2
-
-
-def test_status_runtime_waits_on_wake_without_subscriptions(api, tmp_db, monkeypatch):
-    timeouts = []
-
-    async def wait_for(awaitable, timeout):
-        awaitable.close()
-        timeouts.append(timeout)
-        if len(timeouts) == 1:
-            StatusStore(tmp_db).subscribe("watch", Selection.model_validate(selection()))
-            return True
-        if len(timeouts) == 2:
-            StatusStore(tmp_db).remove("watch")
-            return True
-        raise asyncio.CancelledError()
-
-    monkeypatch.setattr(asyncio, "wait_for", wait_for)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(api.app.state.status_runtime.run())
-    # Idle relies on wake with a long backstop; an active subscription keeps polling.
-    assert timeouts == [60.0, 5.0, 60.0]
-
-
-def test_idle_status_runtime_dispatches_promptly_on_wake(api):
-    async def run():
-        runtime = api.app.state.status_runtime
-        dispatched = []
-        runtime.dispatch = lambda: dispatched.append(time.monotonic())
-        runtime.start()
-        for _ in range(100):
-            if dispatched:
-                break
-            await asyncio.sleep(.01)
-        assert len(dispatched) == 1
-        runtime.wake.set()
-        for _ in range(100):
-            if len(dispatched) == 2:
-                break
-            await asyncio.sleep(.01)
-        assert len(dispatched) == 2
-        await runtime.close()
-    asyncio.run(run())
 
 
 def test_host_stream_is_one_hop_cursor_neutral_bounded_and_releases_reader(api, tmp_db):

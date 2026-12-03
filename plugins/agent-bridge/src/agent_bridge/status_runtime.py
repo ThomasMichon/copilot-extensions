@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from typing import TYPE_CHECKING, Any, Callable, cast
 
 from .runtime_custody import RuntimeCustodyError
 from .status_notices import deliver_notice
 from .status_store import Selection, StatusStore
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 _POLL_INTERVAL = 5.0
 # Subscribe/ack/unsubscribe and remote pages set ``wake``; with no subscription
@@ -17,19 +21,23 @@ _IDLE_BACKSTOP = 60.0
 
 
 class StatusRuntime:
-    def __init__(self, app):
+    def __init__(self, app: FastAPI) -> None:
         self.app = app
         self.wake = asyncio.Event()
-        self.task = None
-        self.remote = None
-        self.error = None
+        self.task: asyncio.Task[None] | None = None
+        self.remote: Any = None
+        self.error: str | None = None
         self.streams = 0
 
-    def start(self):
+    def _fanout(self) -> Any:
+        from .status_remote import HostFanout
+        return cast("Callable[[FastAPI], Any]", HostFanout)(self.app)
+
+    def start(self) -> None:
         if self.task is None:
             self.task = asyncio.create_task(self.run())
 
-    async def close(self):
+    async def close(self) -> None:
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
@@ -39,13 +47,13 @@ class StatusRuntime:
 
     async def prepare(self, selection: Selection) -> Selection:
         if any(a.host != "local" for a in selection.agents):
-            from .status_remote import HostFanout
             if self.remote is None:
-                self.remote = HostFanout(self.app)
-            return await self.remote.prepare(selection)
+                self.remote = self._fanout()
+            prepared: Selection = await self.remote.prepare(selection)
+            return prepared
         return selection
 
-    def dispatch(self):
+    def dispatch(self) -> None:
         state = self.app.state
         if (
             not getattr(state, "ready", False) or getattr(state, "shutting_down", False)
@@ -80,7 +88,7 @@ class StatusRuntime:
                     evidence="silence_observation",
                 )
 
-    async def run(self):
+    async def run(self) -> None:
         while True:
             self.wake.clear()
             idle = False
@@ -100,8 +108,7 @@ class StatusRuntime:
                             for agent in Selection.model_validate_json(row["selection"]).agents
                         )
                         if remote_selected:
-                            from .status_remote import HostFanout
-                            self.remote = HostFanout(self.app)
+                            self.remote = self._fanout()
                     if self.remote is not None:
                         await self.remote.reconcile()
                     idle = not self.app.state.db.execute_read(
