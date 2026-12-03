@@ -85,5 +85,16 @@ def _isolate_discovery(monkeypatch, tmp_path):
         "AGENT_DISPATCH_SHARED_TOKEN_COMMAND",
         "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
         "AGENT_DISPATCH_TASK_AUTHORITY",
+        "AGENT_DISPATCH_TOKEN_CACHE_TTL",
     ):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _clear_token_cache():
+    """Token-command results are cached per process; never share across tests."""
+    from agent_dispatch import token_cache
+
+    token_cache.clear()
+    yield
+    token_cache.clear()

@@ -21,6 +21,7 @@ Its absence preserves the existing `telemetry.json` factory/spool configuration.
 | `DB` | Path; installation-owned `tasks.db` |
 | `TOKEN`, `CONTROL_TOKEN` | Secret string; absent; never source portable YAML |
 | `CONTROL_TOKEN_COMMAND`, `SHARED_TOKEN_COMMAND`, `SHARED_CONTROL_TOKEN_COMMAND` | On-demand credential command; never fetched by unrelated configuration reads. The coordinator never fetches `CONTROL_TOKEN_COMMAND` at startup: it resolves on first use in a background fetch that no request waits on, caches only success, retries failures after a bounded backoff, and answers control requests with a retryable `503` while unavailable |
+| `TOKEN_CACHE_TTL` | Number; 300 seconds; `0` re-runs the command on every use. Client-side reuse of a successful `*_TOKEN_COMMAND` / `PRODUCER_CAPABILITY_COMMAND` result, in process memory only; failures are never cached, and a coordinator `401`/`403` evicts the credentials the rejected request carried |
 | `GC_INTERVAL` | Number; 60 seconds; 0 disables; canonical name |
 | `SWEEP_INTERVAL` | Deprecated alias; used only when `GC_INTERVAL` absent/empty |
 | `ORPHAN_GRACE` | Number; 86400 seconds |

@@ -1,0 +1,174 @@
+"""In-memory TTL cache for ``*_TOKEN_COMMAND`` / ``*_CAPABILITY_COMMAND`` fetches.
+
+A long-lived client resolves its credentials on every coordinator operation;
+without the cache each resolution re-runs the fetch subprocess.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+
+import httpx
+import pytest
+
+from agent_dispatch import config, token_cache
+from agent_dispatch.client import DispatchClient, DispatchError
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+    monkeypatch.setattr(token_cache, "_clock", fake)
+    return fake
+
+
+@pytest.fixture
+def runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Count fetch subprocesses; each run prints ``<command>-<n>``."""
+    calls: list[str] = []
+
+    def fake_run(argv, **_kwargs):
+        calls.append(argv[0])
+        stdout = "" if argv[0] == "fail" else f"{argv[0]}-{len(calls)}\n"
+        return subprocess.CompletedProcess(argv, 0 if stdout else 1, stdout, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def test_repeat_within_ttl_reuses_the_result(clock: _Clock, runs: list[str]) -> None:
+    assert config.run_token_command("tok") == "tok-1"
+    clock.now += token_cache.DEFAULT_TTL_SECONDS - 1
+    assert config.run_token_command("tok") == "tok-1"
+    assert runs == ["tok"]
+
+
+def test_expiry_refetches(clock: _Clock, runs: list[str]) -> None:
+    assert config.run_token_command("tok") == "tok-1"
+    clock.now += token_cache.DEFAULT_TTL_SECONDS
+    assert config.run_token_command("tok") == "tok-2"
+    assert runs == ["tok", "tok"]
+
+
+def test_failures_are_never_cached(clock: _Clock, runs: list[str]) -> None:
+    assert config.run_token_command("fail") is None
+    assert config.run_token_command("fail") is None
+    assert runs == ["fail", "fail"]
+
+
+def test_commands_are_cached_independently(clock: _Clock, runs: list[str]) -> None:
+    assert config.run_token_command("a") == "a-1"
+    assert config.run_token_command("b") == "b-2"
+    assert config.run_token_command("a") == "a-1"
+    assert config.run_token_command("b") == "b-2"
+    assert runs == ["a", "b"]
+
+
+def test_forget_presented_evicts_only_the_carried_value(clock: _Clock, runs: list[str]) -> None:
+    config.run_token_command("a")
+    config.run_token_command("b")
+    token_cache.forget_presented(b"Bearer a-1")
+    assert config.run_token_command("a") == "a-3"
+    assert config.run_token_command("b") == "b-2"
+    assert runs == ["a", "b", "a"]
+
+
+@pytest.mark.parametrize("ttl", ["0", "-5"])
+def test_non_positive_ttl_disables_caching(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, runs: list[str], ttl: str,
+) -> None:
+    monkeypatch.setenv(token_cache.TTL_ENV, ttl)
+    assert config.run_token_command("tok") == "tok-1"
+    assert config.run_token_command("tok") == "tok-2"
+
+
+@pytest.mark.parametrize("ttl", ["soon", "nan", "inf"])
+def test_invalid_ttl_uses_default(monkeypatch: pytest.MonkeyPatch, ttl: str) -> None:
+    monkeypatch.setenv(token_cache.TTL_ENV, ttl)
+    assert token_cache.ttl_seconds() == token_cache.DEFAULT_TTL_SECONDS
+
+
+def test_detailed_variant_stays_uncached(clock: _Clock, runs: list[str]) -> None:
+    assert config.run_token_command_detailed("tok") == ("tok-1", None)
+    assert config.run_token_command_detailed("tok") == ("tok-2", None)
+
+
+def test_concurrent_first_use_runs_the_command_once(clock: _Clock) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def fetch() -> str:
+        calls.append(1)
+        started.set()
+        release.wait(5)
+        return "value"
+
+    results: list[str | None] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(token_cache.cached_fetch("cmd", fetch)))
+        for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    started.wait(5)
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert results == ["value"] * 4
+    assert len(calls) == 1
+
+
+def _client(status: int, *, token: str | None = None) -> DispatchClient:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"detail": "rejected"} if status >= 400 else {"ok": True})
+
+    return DispatchClient("http://coordinator.test", token=token, transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_rejected_bearer_is_refetched_next_use(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, runs: list[str], status: int,
+) -> None:
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_TOKEN_COMMAND", "shared")
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND", "control")
+    bearer = config.shared_token()
+    config.shared_control_token()
+    with _client(status, token=bearer) as client, pytest.raises(DispatchError):
+        client.health()
+    assert config.shared_token() == "shared-3"
+    assert config.shared_control_token() == "control-2"
+    assert runs == ["shared", "control", "shared"]
+
+
+def test_rejected_body_capability_is_refetched_next_use(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, runs: list[str],
+) -> None:
+    # Quoted so the value needs JSON escaping in the request body.
+    monkeypatch.setenv("AGENT_DISPATCH_PRODUCER_CAPABILITY_COMMAND", r'cap\"x')
+    capability = config.producer_capability()
+    with _client(403) as client:
+        response = client._http.post("/tasks", content=json.dumps({"producer_capability": capability}))
+    assert response.status_code == 403
+    assert config.producer_capability() == 'cap"x-2'
+
+
+def test_accepted_request_keeps_the_cache(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, runs: list[str],
+) -> None:
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", "control")
+    bearer = config.client_control_token()
+    with _client(200, token=bearer) as client:
+        client.health()
+    assert config.client_control_token() == "control-1"
+    assert runs == ["control"]

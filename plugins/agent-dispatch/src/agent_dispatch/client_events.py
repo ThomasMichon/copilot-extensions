@@ -42,6 +42,9 @@ class EventStreamClientMixin:
         ) as client:
             async with client.stream("GET", "/events", params={"ready_frame": "1"}) as resp:
                 if resp.status_code >= 400:
+                    from .client_transport import forget_rejected_credentials
+
+                    forget_rejected_credentials(resp)
                     await resp.aread()
                     raise DispatchError(resp.status_code, resp.text)
                 async for line in resp.aiter_lines():

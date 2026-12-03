@@ -92,6 +92,24 @@ def default_idempotent_retries() -> int:
         return 2
 
 
+def forget_rejected_credentials(response: httpx.Response) -> None:
+    """On a ``401``/``403``, evict cached command-fetched credentials the
+    request carried (bearer header or body field such as a producer
+    capability), so the next use re-fetches instead of reusing a rotated or
+    revoked value until the cache TTL expires."""
+    if response.status_code not in (401, 403):
+        return
+    from .token_cache import forget_presented
+
+    request = response.request
+    carriers = [value for _name, value in request.headers.raw]
+    try:
+        carriers.append(request.content)
+    except httpx.RequestNotRead:
+        pass
+    forget_presented(*carriers)
+
+
 class ConnectRetryClient(httpx.Client):
     """``httpx.Client`` that retries a bare connect failure a bounded number
     of times before giving up.
@@ -119,10 +137,13 @@ class ConnectRetryClient(httpx.Client):
         delay = 0.1
         for attempt in range(attempts):
             try:
-                return super().send(request, **kwargs)
+                response = super().send(request, **kwargs)
             except httpx.ConnectError:
                 if attempt == attempts - 1:
                     raise
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
+                continue
+            forget_rejected_credentials(response)
+            return response
         raise AssertionError("unreachable")  # pragma: no cover
