@@ -522,6 +522,7 @@ control envelope instead of changing the aggregate response shape.
 
 ```
 GET    /health                           # Service health (no auth); includes aggregate ssh_carriers health/counts, never payloads or SSH details
+GET    /health?probe=liveness            # Constant liveness body for the serving watchdog; no slot, carrier or writer observation
 ```
 
 ### Admin / Deployment
@@ -1077,6 +1078,12 @@ the watchdog retries after a doubling wait (capped at 300s), resetting the wait
 and decline count after any healthy probe. After four consecutive declines with
 no healthy probe it hard-exits without a replacement, and recovery then waits
 for a later ensure.
+The watchdog's probe requests `/health?probe=liveness`. It still crosses the
+listener, accept loop, middleware and event loop, so listener loss and loop
+stalls fail it exactly as before, but it skips the full response's slot,
+carrier and worktree-writer observations and does not wait on the default
+thread pool. The 5-second Windows cadence therefore costs one loopback request
+per tick instead of a full filesystem observation (720 per hour).
 The delayed Windows helper runs the module in its already-admitted process,
 preserving its native PID and instance custody; Windows CRT `exec` would create
 a different PID carrying stale admission metadata. POSIX retains `exec`.
