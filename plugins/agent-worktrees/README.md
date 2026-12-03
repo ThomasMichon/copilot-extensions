@@ -1115,8 +1115,9 @@ decision or mutation invalidation is lost. Advisory signals change fidelity:
   idle-exited monitor restarts on the next demand.
 - Contextual-installation diagnostics appear on write/shell calls only.
 
-The opt-in resident pre-tool implementation registers through the SDK and is
-unaffected by the command-hook matcher.
+The opt-in resident pre-tool and post-tool implementations register through
+the SDK, which does not apply the command-hook matcher. The resident post-tool
+callback returns immediately for tools outside the same matched set.
 
 The standalone hook client disables bytecode writes before loading its first
 payload helper, including when session admission returns no-op. Importing the
@@ -1454,6 +1455,31 @@ ACP and other hosts without a qualified extension registration/lifecycle keep
 selects a qualified session launch, not a feature-detection or failover mechanism.
 ACP command-hook compatibility and measured whole-path gains remain transition
 gates, not inferred benefits of moving code into an extension.
+
+### Post-tool implementation selection
+
+`AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION=command` is the default. Exact
+`resident` (with no `COPILOT_EXTENSIONS_CONTEXT`) makes the extension send each
+matched post-tool event straight to the running status monitor over its existing
+hook transport, and makes both command wrappers, the cached PowerShell entry and
+`hook_client.py postToolUse` exit before reading input. The host still starts
+the matched command entry's shell, because a hook file cannot skip an entry
+conditionally, but the entry exits before loading its script or Python. This
+removes the post-tool script, interpreter and IPC client work from each matched
+write/shell call. Accounting, target invalidation,
+disposition and agenda nudges, and the binding reminder are computed by the same
+monitor code as the command path. Any other value is reported and keeps the
+command hook. A prepared installation context also keeps the command hook,
+because the extension cannot verify that context's resident.
+
+When the resident is unreachable, refuses the request or exceeds the 500 ms
+budget, Windows reports the condition once per reason and does not replay the
+call, matching the command hook's no-replay rule after a possibly delivered send.
+POSIX runs the same local advisory fallback as the command hook. Like resident
+pre-tool, this needs the extension to load in the session. ACP and other hosts
+without extension hooks keep `command`, and the value is set for a qualified
+session launch rather than exported machine-wide. See the
+[resident post-tool contract](docs/architecture.md#opt-in-resident-post-tool-path).
 
 ## Read-only state-root request API
 
