@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any, Callable
+
+import pytest
 
 from worktree_manager import mux_daemon
 from worktree_manager.mux_daemon_live import StatusMonitorLockCache
@@ -23,10 +26,12 @@ class _Clock:
         return self.now
 
 
-def _counting(result):
-    calls = []
+def _counting(
+    result: Path | None,
+) -> tuple[Callable[[], Path | None], list[None]]:
+    calls: list[None] = []
 
-    def resolve():
+    def resolve() -> Path | None:
         calls.append(None)
         return result
 
@@ -73,11 +78,13 @@ def test_status_monitor_lock_cache_retries_unresolved_slot_sooner(tmp_path: Path
     assert len(calls) == 2
 
 
-def _refresher(tmp_path: Path, clock: _Clock):
+def _refresher(
+    tmp_path: Path, clock: _Clock,
+) -> tuple[Path, list[dict[str, Any]], LockRefresher]:
     lock = tmp_path / "mux-daemon.lock"
-    writes = []
+    writes: list[dict[str, Any]] = []
 
-    def write(path: Path, extra: dict) -> bool:
+    def write(path: Path, extra: dict[str, Any]) -> bool:
         writes.append(dict(extra))
         return mux_daemon.write_lock_data(path, extra)
 
@@ -92,7 +99,8 @@ def test_lock_refresher_skips_unchanged_rewrites_until_heartbeat(tmp_path: Path)
         refresher.refresh(extra)
         clock.now += 1.0
     assert len(writes) == 1
-    assert mux_daemon.read_lock_data(lock)["manager_mux_generation"] == 1
+    data = mux_daemon.read_lock_data(lock)
+    assert data is not None and data["manager_mux_generation"] == 1
     clock.now += 1.0
     assert refresher.refresh(extra)
     assert len(writes) == 2
@@ -111,25 +119,31 @@ def test_lock_refresher_rewrites_on_change_deletion_replacement_or_failure(tmp_p
     replacement.write_text('{"pid": 1}', encoding="utf-8")
     os.replace(replacement, lock)
     assert refresher.refresh({"manager_mux_generation": 2})
-    assert mux_daemon.read_lock_data(lock)["pid"] == os.getpid()
+    data = mux_daemon.read_lock_data(lock)
+    assert data is not None and data["pid"] == os.getpid()
     assert len(writes) == 4
 
-    attempts = []
-    failing = LockRefresher(
-        tmp_path / "other.lock", lambda path, extra: attempts.append(path) and False, clock=clock,
-    )
+    attempts: list[Path] = []
+
+    def fail(path: Path, extra: dict[str, Any]) -> bool:
+        attempts.append(path)
+        return False
+
+    failing = LockRefresher(tmp_path / "other.lock", fail, clock=clock)
     assert not failing.refresh({"manager_mux_generation": 1})
     assert not failing.refresh({"manager_mux_generation": 1})
     assert len(attempts) == 2
 
 
-def test_daemon_loop_resolves_slot_and_writes_lock_once_across_ticks(tmp_path, monkeypatch):
+def test_daemon_loop_resolves_slot_and_writes_lock_once_across_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     resolve, resolutions = _counting(tmp_path / "absent.lock")
     monkeypatch.setattr(mux_daemon, "_status_monitor_lock_path", resolve)
-    writes = []
+    writes: list[Path] = []
     real_write = mux_daemon.write_lock_data
 
-    def write(path, extra):
+    def write(path: Path, extra: dict[str, Any]) -> bool:
         writes.append(path)
         return real_write(path, extra)
 
@@ -141,7 +155,9 @@ def test_daemon_loop_resolves_slot_and_writes_lock_once_across_ticks(tmp_path, m
     assert writes == [mux_daemon.lock_path(tmp_path)]
 
 
-def test_republish_reuses_the_loop_cache_for_every_mapping(tmp_path, monkeypatch):
+def test_republish_reuses_the_loop_cache_for_every_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     registry = mux_daemon.MuxMappingRegistry(tmp_path / "mux-mapping.json")
     for i in range(5):
         registry.register({
@@ -153,11 +169,13 @@ def test_republish_reuses_the_loop_cache_for_every_mapping(tmp_path, monkeypatch
         })
     resolve, resolutions = _counting(tmp_path / "status-monitor.lock")
     monkeypatch.setattr(mux_daemon, "_status_monitor_lock_path", resolve)
-    published = []
-    monkeypatch.setattr(
-        mux_daemon, "mux_live_with_boot",
-        lambda **kwargs: published.append(kwargs["payload"]) or {"applied": True},
-    )
+    published: list[Any] = []
+
+    def publish(**kwargs: Any) -> dict[str, Any]:
+        published.append(kwargs["payload"])
+        return {"applied": True}
+
+    monkeypatch.setattr(mux_daemon, "mux_live_with_boot", publish)
     cache = StatusMonitorLockCache(resolve, clock=_Clock())
     assert mux_daemon._republish_live_mappings(
         registry, ensure_monitor=False, status_monitor_lock=cache,

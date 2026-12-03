@@ -233,7 +233,8 @@ def _republish_live_mappings(
     registry: MuxMappingRegistry, *, ensure_monitor: bool,
     status_monitor_lock: Callable[[], Path | None] | None = None,
 ) -> bool:
-    extra = {} if status_monitor_lock is None else {"status_monitor_lock": status_monitor_lock}
+    extra: dict[str, Any] = {} if status_monitor_lock is None else {
+        "status_monitor_lock": status_monitor_lock}
     return mux_daemon_live.republish_live_mappings(
         registry, ensure_monitor=ensure_monitor,
         publish=lambda entry, **kwargs: publish_live_observation(entry, **kwargs, **extra),

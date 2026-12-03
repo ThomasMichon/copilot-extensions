@@ -15,7 +15,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from work_coalescing_singleton import client as wcs_client
 
@@ -32,7 +32,7 @@ LIVE_BOOT_WAIT_S = 6.0
 _SESSION_CREDENTIAL_ENV_KEYS = {"GH_TOKEN", "GITHUB_TOKEN", "AGENT_WORKTREES_AHP_AUTH_TOKEN"}
 
 
-def read_lock_data(path: Path) -> dict | None:
+def read_lock_data(path: Path) -> dict[str, Any] | None:
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -101,14 +101,14 @@ class StatusMonitorLockCache:
         return self._path
 
 
-def status_monitor_generation(data: dict | None) -> str | None:
+def status_monitor_generation(data: dict[str, Any] | None) -> str | None:
     if not isinstance(data, dict):
         return None
     generation = data.get("managed_mux_generation")
     return generation if isinstance(generation, str) and generation else None
 
 
-def _status_monitor_endpoint_from_rendezvous(data: dict | None) -> tuple[str, int, str] | None:
+def _status_monitor_endpoint_from_rendezvous(data: dict[str, Any] | None) -> tuple[str, int, str] | None:
     if not isinstance(data, dict):
         return None
     endpoint = data.get("managed_mux_endpoint")
@@ -145,7 +145,7 @@ def ensure_status_monitor_running() -> bool:
     if not base:
         return False
     env = _scrub_session_credentials(engine_client._engine_environment())
-    kwargs: dict = {
+    kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
         "timeout": 30,
@@ -162,7 +162,7 @@ def ensure_status_monitor_running() -> bool:
     return proc.returncode == 0
 
 
-def live_push_key(payload: dict) -> str:
+def live_push_key(payload: dict[str, Any]) -> str:
     project = payload.get("project")
     worktree_id = payload.get("worktree_id")
     revision = payload.get("mapping_revision")
@@ -176,12 +176,12 @@ def live_push_key(payload: dict) -> str:
 
 
 def mux_live_via_daemon(
-    lock_data: dict | None,
+    lock_data: dict[str, Any] | None,
     *,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = LIVE_REQUEST_DEADLINE_S,
-) -> dict:
+) -> dict[str, Any]:
     endpoint = _status_monitor_endpoint_from_rendezvous(lock_data)
     if endpoint is None:
         return fallback()
@@ -207,14 +207,14 @@ def mux_live_via_daemon(
 
 def mux_live_with_boot(
     *,
-    read_lock_data: Callable[[], dict | None],
+    read_lock_data: Callable[[], dict[str, Any] | None],
     ensure_monitor: Callable[[], bool] | None,
-    payload: dict,
-    fallback: Callable[[], dict],
+    payload: dict[str, Any],
+    fallback: Callable[[], dict[str, Any]],
     request_deadline_s: float = LIVE_REQUEST_DEADLINE_S,
     boot_wait_s: float = LIVE_BOOT_WAIT_S,
     poll_interval_s: float = 0.1,
-) -> dict:
+) -> dict[str, Any]:
     started = time.time()
 
     def _dial() -> tuple[str, int, str] | None:
@@ -248,7 +248,7 @@ def mux_live_with_boot(
         wcs_client.release(host, port, token, client_id, timeout=request_deadline_s)
 
 
-def _mapping_to_observation(entry: dict) -> dict:
+def _mapping_to_observation(entry: dict[str, Any]) -> dict[str, Any]:
     return {
         "project": entry["project"],
         "worktree_id": entry["worktree_id"],
@@ -263,17 +263,17 @@ def _mapping_to_observation(entry: dict) -> dict:
     }
 
 
-def _monitor_unavailable() -> dict:
+def _monitor_unavailable() -> dict[str, Any]:
     return {"applied": False, "reason": "monitor-unavailable"}
 
 
 def publish_live_observation(
-    entry: dict,
+    entry: dict[str, Any],
     *,
     ensure_monitor: bool = True,
     request_deadline_s: float = LIVE_REQUEST_DEADLINE_S,
     boot_wait_s: float = LIVE_BOOT_WAIT_S,
-) -> dict:
+) -> dict[str, Any]:
     lock = status_monitor_lock_path()
     if lock is None:
         return _monitor_unavailable()
@@ -288,11 +288,11 @@ def publish_live_observation(
 
 
 def register_managed_mapping(
-    payload: dict,
+    payload: dict[str, Any],
     *,
     root: Path | None,
     ensure_daemon_running: Callable[[Path | None], bool],
-) -> dict:
+) -> dict[str, Any]:
     ensure_daemon_running(root)
     result = register_next_mapping(payload, root=root)
     project = payload.get("project")
@@ -312,7 +312,7 @@ def remove_managed_mapping(
     mux_session: str | None = None,
     session_incarnation: str | None = None,
     root: Path | None = None,
-) -> dict:
+) -> dict[str, Any]:
     result = remove_mapping(
         project,
         worktree_id,
@@ -332,7 +332,7 @@ def republish_live_mappings(
     registry: MuxMappingRegistry,
     *,
     ensure_monitor: bool,
-    publish: Callable | None = None,
+    publish: Callable[..., dict[str, Any]] | None = None,
 ) -> bool:
     publish = publish if publish is not None else publish_live_observation
     published_any = False
