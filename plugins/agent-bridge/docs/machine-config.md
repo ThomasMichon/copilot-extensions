@@ -268,7 +268,11 @@ the registered keys, including the native Windows entry.
 Bridge startup does not require a source repository, a configured source-project
 machine binding, or Worktrees' `get execution-identity` reader. It matches the
 current hostname against the adopted topology and filters by the actual runtime
-platform, keeping native Windows, WSL and Linux spaces distinct. No match leaves
+platform, keeping native Windows, WSL and Linux spaces distinct. When the OS
+reports a DNS-qualified or mDNS hostname (for example `box.local`) that matches
+nothing, its first label (`box`) is tried as a fallback; a full-name match always
+wins, and the fallback never claims an entry whose explicit `hostname` names a
+different host. No match leaves
 the daemon without a local machine selection; named remote targets remain
 available. Ambiguous matches are reported rather than choosing an arbitrary
 space. Automatic discovery considers all same-platform host-family candidates,
