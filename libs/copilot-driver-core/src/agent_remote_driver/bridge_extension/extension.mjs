@@ -180,10 +180,8 @@ export async function activateBridgeExtension({
   let inboxHealthUntil = 0;
   let legacyControlsActive = false;
   const HEALTH_CACHE_MS = 30_000;
-  const CONTROLS_IDLE_MS = 10_000;
   let healthCache = null; // { base, fetchedAt, data }
   let healthInFlight = null;
-  let controlsIdleUntil = 0;
 
   async function getCachedHealth() {
     if (!state.base || !state.token) return null;
@@ -479,7 +477,6 @@ export async function activateBridgeExtension({
   async function pollControls() {
     if (state.controlling) return;
     if (!state.sessionId || !state.registered) return;
-    if (RETAINED_INBOX && state.readinessTasks.size === 0 && Date.now() < controlsIdleUntil) return;
     state.controlling = true;
     const sid = state.sessionId;
     try {
@@ -490,11 +487,6 @@ export async function activateBridgeExtension({
         isCurrent: () => state.registered && state.sessionId === sid,
         readinessTasks: state.readinessTasks, readinessOnly: RETAINED_INBOX,
       });
-      if (RETAINED_INBOX && state.readinessTasks.size === 0) {
-        controlsIdleUntil = Date.now() + CONTROLS_IDLE_MS;
-      } else {
-        controlsIdleUntil = 0;
-      }
     } finally {
       legacyControlsActive = false;
       state.controlling = false;
