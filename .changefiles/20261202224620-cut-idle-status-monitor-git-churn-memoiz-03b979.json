@@ -1,0 +1,9 @@
+{
+  "comment": "Cut idle status-monitor git churn: memoize branch-level worktree classification on file-read ref state and sweep every 30s instead of 10s",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

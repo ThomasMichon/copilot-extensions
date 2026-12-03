@@ -218,7 +218,10 @@ def rendezvous_fields(server: CoalescingServer) -> dict:
 #: ``worktree_status_cache.WorktreeStatusCache.sweep_due``). Independent of
 #: the cache's own TTL -- this only needs to run often enough that a
 #: demanded worktree rarely goes stale between sweeps, not on every request.
-SWEEP_INTERVAL_SECONDS = 10.0
+#: Entries only come due every ``DEFAULT_TTL_SECONDS`` (180s), so a 30s
+#: cadence keeps the staleness overshoot small while cutting the saturated
+#: refresh rate -- and its Git process spawns -- to a third of a 10s cadence.
+SWEEP_INTERVAL_SECONDS = 30.0
 
 
 def start_sweep_thread(
