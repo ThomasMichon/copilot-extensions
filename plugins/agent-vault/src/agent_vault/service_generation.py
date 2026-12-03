@@ -180,6 +180,7 @@ class ServiceGeneration:
         self.hooks_started = False
         self.receiver: AuthReceiver | None = None
         self.handoff_result = "not-requested"
+        self.predecessor_writer_released = False
         self.predecessor: Predecessor | None = None
         self.predecessor_deadline = 0.0
         self.predecessor_retirement = "not-requested"
@@ -215,6 +216,7 @@ class ServiceGeneration:
         return not (
             predecessor is None
             or self.predecessor_retirement in {"exited", "cold-retired"}
+            or self.predecessor_writer_released
             or (self.receiver is not None and self.receiver.writer_released())
             or predecessor.exited()
         )
@@ -572,6 +574,10 @@ class ServiceGeneration:
             await settle_owned(relay.pause())
         if self.connections.work:
             return
+        if self._legacy_writer_pending():
+            # Keep the lease (and so the exclusion) until the pre-lease writer is gone;
+            # releasing now would let a successor overlap it.
+            return
         expected = selected_generation()
         if expected is None or self.retiring.get("runtime_generation") == expected:
             from .cutover import build_auth_state
@@ -637,6 +643,10 @@ class ServiceGeneration:
 
             receiver, self.receiver = self.receiver, None
             await receiver.close()
+            # Retain the receipt beyond the receiver so a failed publication cannot lose it.
+            self.predecessor_writer_released = (
+                self.predecessor_writer_released or receiver.writer_released()
+            )
             payload = receiver.take()
             if payload is not None and selected():
                 warmed = apply_auth_state(self.service, payload)

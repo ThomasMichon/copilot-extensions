@@ -194,6 +194,88 @@ def test_captured_donor_released_after_grace_still_gets_settle_window(
             incoming.writer.release()
 
 
+def test_superseded_generation_keeps_lease_while_legacy_writer_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    b = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    exited = [False]
+    b.predecessor = cast(predecessor.Predecessor, SimpleNamespace(
+        custody=None, exited=lambda: exited[0],
+    ))
+    b.connections = cast(VaultConnections, SimpleNamespace(work=0))
+    sent: list[bool] = []
+    monkeypatch.setattr(generation, "selected_generation", lambda: None)
+    monkeypatch.setattr(
+        generation, "send_auth_state",
+        lambda _status, _payload, *, writer_released: sent.append(writer_released),
+    )
+    import agent_vault.cutover as cutover
+
+    monkeypatch.setattr(cutover, "build_auth_state", lambda _service: {})
+    assert b._take_writer()
+    b.retiring = {"runtime_generation": "c"}
+    c = generation.ServiceGeneration(
+        cast(service.VaultService, SimpleNamespace()),
+        cast(VaultConnections, SimpleNamespace()), [], [],
+    )
+    try:
+        asyncio.run(b._retire())
+        assert b.has_writer and not sent
+        assert not c._take_writer()
+        exited[0] = True
+        asyncio.run(b._retire())
+        assert not b.has_writer and sent == [True]
+        assert c._take_writer()
+    finally:
+        for gen in (b, c):
+            if gen.has_writer:
+                gen.writer.release()
+
+
+def test_release_receipt_survives_failed_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    incoming.predecessor = cast(predecessor.Predecessor, SimpleNamespace(
+        custody=None, exited=lambda: False,
+    ))
+    receiver = SimpleNamespace(
+        task=SimpleNamespace(done=lambda: True), writer_released=lambda: True,
+        close=None, take=lambda: None,
+    )
+
+    async def close() -> None:
+        return None
+
+    receiver.close = close
+    incoming.receiver = cast(AuthReceiver, receiver)
+    monkeypatch.undo()
+    monkeypatch.setattr(service, "run_dir", lambda: tmp_path / "run")
+    monkeypatch.setattr(generation, "home_dir", lambda: tmp_path)
+    monkeypatch.setattr(generation, "selected", lambda: True)
+    monkeypatch.setattr(generation, "pid_alive", lambda _: True)
+    monkeypatch.setattr(generation, "read_endpoint", lambda _: SimpleNamespace(pid=os.getpid()))
+    published = [False, True]
+    monkeypatch.setattr(incoming, "_publish_writer_pid", lambda: published.pop(0))
+    started: list[bool] = []
+    monkeypatch.setattr(incoming, "api", SimpleNamespace(
+        resolve_context=lambda: SimpleNamespace(kpdb="", group="", vault_name=""),
+        get_registry=lambda: SimpleNamespace(run_startup=lambda *_: started.append(True)),
+        StartupContext=lambda **_: None,
+    ))
+    try:
+        asyncio.run(incoming.tick())
+        assert incoming.receiver is None and not started
+        assert not incoming._legacy_writer_pending()
+        asyncio.run(incoming.tick())
+        assert started == [True] and incoming.service._runtime_can_work
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+
+
 def test_uncaptured_donor_handoff_wait_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

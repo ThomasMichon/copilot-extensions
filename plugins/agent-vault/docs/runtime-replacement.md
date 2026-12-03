@@ -203,7 +203,11 @@ incoming generation holds the lease but defers mutable work until that
 predecessor exits, sends the receipt or is retired (`exited`/`cold-retired`).
 Grace expiry alone does not end the exclusion: a refused retirement, such as
 `refused-live-workers`, keeps credential work disabled so a pre-lease writer
-with live database work is never overlapped. Neither code publication nor
+with live database work is never overlapped. A generation superseded while
+that exclusion is outstanding keeps its writer lease, and sends no release
+receipt, until the pre-lease writer exits or is retired, so the exclusion
+carries across further replacements. A release receipt received before endpoint
+publication completes is retained even if publication must be retried. Neither code publication nor
 a requested termination is reported as full replacement success.
 Interrupted requests have unknown outcomes, not permission
 for blind mutation replay.
