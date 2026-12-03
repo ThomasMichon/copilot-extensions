@@ -81,6 +81,10 @@ permit releasing unsettled resources without the affirmative handoff above.
 > See the **`tracing-claimant-graphs`**
 > skill for the full walk (including chaining multiple hops back to a root).
 
+For quick PR-to-worktree/controller navigation, use ordinary `pr-status` or
+the explicit [repository PR sweep](../../../docs/pr-sweep.md). Their recorded
+ownership evidence is not a liveness verdict or permission to settle a claim.
+
 Use the explicit form only when the executing `claims --help` advertises
 `--worktree-id`; the older-runtime read is `claims <id> --json`. The
 [CLI compatibility contract](../../../docs/cli-reference.md#provider-first-compatibility-and-rollback)

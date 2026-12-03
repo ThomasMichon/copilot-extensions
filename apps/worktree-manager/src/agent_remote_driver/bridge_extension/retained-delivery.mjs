@@ -136,6 +136,7 @@ export function createRetainedInbox({
   validateSendContext,
   replayHistory,
   mainTurn,
+  getHealth = null,
 }) {
   if (receivingApi !== undefined && receivingApi !== "native-sdk-v1") {
     throw new Error("unsupported native receiving API");
@@ -149,6 +150,7 @@ export function createRetainedInbox({
   let enrolled = false;
   let frontendStale = false;
   let healthUntil = 0;
+  let recoveryIdleUntil = 0;
   let nativeConsumptionInbox = false;
   let historyAt = 0;
   let after = 0;
@@ -503,6 +505,16 @@ export function createRetainedInbox({
   }
 
   async function recover(sid) {
+    const idleAtPre = idleEpisode();
+    const hasNativeInputs = [...nativeInputs.values()].some((input) => input.sid === sid);
+    if (
+      after === 0 && !pendingReport && !sweepUnsettled && !nativeInputOverflow
+      && verified.size === 0 && deferred.size === 0 && !hasNativeInputs
+      && now() < recoveryIdleUntil
+      && (idleAtPre === null || idleAtPre === 0 || episode?.id === idleAtPre)
+    ) {
+      return false;
+    }
     const response = await request("GET", `${base(sid)}/recovery?limit=100&after=${after}`);
     if (!Array.isArray(response?.messages) || response.messages.length > 100
         || !(response.next_after === null
@@ -576,7 +588,18 @@ export function createRetainedInbox({
         onSubmitted(sid, receipt.message_id);
       }
     }
-    if (managed) return recoverManaged(sid, response, attempts);
+    if (managed) {
+      const heldManaged = await recoverManaged(sid, response, attempts);
+      if (
+        !heldManaged && receipts.length === 0 && response.next_after === null
+        && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferred.size === 0
+      ) {
+        recoveryIdleUntil = now() + RECHECK_MS;
+      } else {
+        recoveryIdleUntil = 0;
+      }
+      return heldManaged;
+    }
     onPending(sid, attempts.filter((row) => row.stage !== "sdk_accepted")
       .map((row) => ({ id: row.message_id })));
     let events = [];
@@ -621,12 +644,20 @@ export function createRetainedInbox({
       }
     }
     after = response.next_after ?? 0;
+    if (
+      !held && receipts.length === 0 && response.next_after === null
+      && liveIds.length === 0 && !sweepUnsettled && verified.size === 0 && deferred.size === 0
+    ) {
+      recoveryIdleUntil = now() + RECHECK_MS;
+    } else {
+      recoveryIdleUntil = 0;
+    }
     return held;
   }
 
   async function drain(sid, allowSend) {
     if (now() >= healthUntil) {
-      const health = await request("GET", "/health");
+      const health = getHealth ? await getHealth() : await request("GET", "/health");
       if (!Number.isSafeInteger(health?.protocol_version) || health.protocol_version < PROTOCOL) {
         throw new Error(`protocol ${PROTOCOL} recovery support required; legacy downgrade refused`);
       }
@@ -659,6 +690,7 @@ export function createRetainedInbox({
       negotiation = null;
       enrolled = false;
       frontendStale = false;
+      recoveryIdleUntil = 0;
       after = 0;
       historyAt = 0;
       verified.clear();
@@ -740,6 +772,7 @@ export function createRetainedInbox({
       await nudge(sid, allowSend);
       return;
     }
+    recoveryIdleUntil = 0;
     if (context.consumer.message_base === 1) {
       if (!positive(msg.id)) throw new Error("message correlation unavailable; no effects");
       const disposition = (state, code, reason) => currentRequest(sid, "disposition", {
@@ -994,6 +1027,7 @@ export function createRetainedInbox({
         nativeInputOverflow = true;
       }
       nativeInputs.set(key, { sid, id: input.id, event: input.event });
+      recoveryIdleUntil = 0;
     },
     consumerIncarnation(sid) {
       return current(sid) && context?.sid === sid ? context.consumer.incarnation : null;

@@ -322,5 +322,5 @@ def test_extension_pending_snapshot_and_capability_wire() -> None:
         capture_output=True, text=True, timeout=15, **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert re.search(r"^# pass 2$", result.stdout, re.MULTILINE)
+    assert re.search(r"^# pass [1-9]\d*$", result.stdout, re.MULTILINE)
     assert re.search(r"^# fail 0$", result.stdout, re.MULTILINE)

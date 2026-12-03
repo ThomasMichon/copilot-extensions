@@ -7,25 +7,16 @@ import json
 import math
 from pathlib import Path
 import sys
-import unicodedata
+from typing import Any
 
 import yaml
 
 from . import config as cfg, pr_sweep, pr_sweep_transport as transport
+from .pr_ownership_status import emit_binding, print_human as _print_human
 from .providers.base import ProviderError
 
 
-def _print_human(message: str, *, file=None) -> None:
-    safe = "".join(
-        character.encode("unicode_escape").decode("ascii")
-        if unicodedata.category(character) in ("Cc", "Cf", "Cs", "Zl", "Zp")
-        else character
-        for character in message
-    )
-    print(safe, file=file)
-
-
-def emit_human(result: dict) -> None:
+def emit_human(result: dict[str, Any]) -> None:
     summary = result["summary"]
     count = summary["open_count"]
     _print_human(f"{result['repo']}: {count if count is not None else 'unknown'} open PRs"
@@ -59,17 +50,20 @@ def emit_human(result: dict) -> None:
             _print_human(f"  {claim['cell']} {claim['project']}/{claim['worktree_id']}"
                   f" [{claim['evidence']}; {claim['checked_utc']}]"
                   f" {' -> '.join(claim['path'])}")
+            emit_binding(claim.get("ownership"), prefix="    ")
         for candidate in pr["candidates"]:
             _print_human(f"  Candidate only: {candidate['cell']} "
                   f"{candidate['project']}/{candidate['worktree_id']}; not a held-claim proof.")
+            emit_binding(candidate.get("ownership"), prefix="    ")
     retained = [claim for claim in result["associations"] if claim["provider_state"] != "open"]
     for claim in retained:
         label = "Retained claim" if claim["evidence"] == "unsettled-transitive-claim" else "Candidate only"
         _print_human(f"{label} {claim['url']}: {claim['cell']} "
               f"{claim['project']}/{claim['worktree_id']} [{claim['provider_state']}]")
+        emit_binding(claim.get("ownership"), prefix="  ")
 
 
-def _command_pairs(pairs: list[tuple[str, object]]) -> dict:
+def _command_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
         if key in result:
