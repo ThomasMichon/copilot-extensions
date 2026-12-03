@@ -248,3 +248,44 @@ def test_cli_prune_reasoning_session_dry_run_and_apply(
     reloaded = [json.loads(line) for line in ev_file.read_text(encoding="utf-8").splitlines()]
     assert "reasoningBlocks" not in reloaded[1]["data"]
     assert "reasoningBlocks" in reloaded[3]["data"]
+
+
+def test_preserves_plaintext_reasoning_blocks_and_requires_applied_outcome(tmp_path: Path) -> None:
+    events_path = tmp_path / "events.jsonl"
+    mixed_data: dict[str, object] = {
+        "messageId": "msg-mixed",
+        "content": "hi",
+        "reasoningBlocks": {
+            "blocks": [
+                {"type": "thinking", "thinking": "visible reasoning", "signature": "S" * 512},
+                {"type": "redacted_thinking", "encrypted_content": "E" * 2048},
+            ]
+        },
+        "encryptedContent": "X" * 2048,
+    }
+    lines = [
+        _event(0, "session.start", {}),
+        _event(1, "assistant.message", mixed_data),
+        # Missing outcome must NOT qualify as an applied compaction boundary.
+        _event(2, "session.compaction_complete", {"success": True}),
+    ]
+    events_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _age_file(events_path)
+
+    skipped = events_prune.truncate_superseded_reasoning(events_path, compaction_tail_keep=0)
+    assert skipped.skipped_reason == "no_superseded_boundary"
+
+    # Append a real context_cleared boundary and verify plaintext thinking survives.
+    lines.append(_event(3, "session.context_cleared", {"messagesCleared": 1}))
+    events_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _age_file(events_path)
+
+    res = events_prune.truncate_superseded_reasoning(events_path)
+    assert res.skipped_reason is None
+    assert res.messages_truncated == 1
+    reloaded = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    msg_data = reloaded[1]["data"]
+    assert "encryptedContent" not in msg_data
+    assert msg_data["reasoningBlocks"] == {
+        "blocks": [{"type": "thinking", "thinking": "visible reasoning"}]
+    }

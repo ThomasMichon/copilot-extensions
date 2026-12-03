@@ -856,6 +856,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_health.add_argument("--json", action="store_true", help="emit JSON")
     sub.add_parser("doctor", help="check the target is reachable/usable")
 
+    from agent_logger.sync.events_prune_cli import (
+        add_compact_finalized_args,
+        register_prune_subparser,
+    )
+
     p_compact = sub.add_parser(
         "compact",
         help="archive cold on-device sessions into the compressed store",
@@ -864,83 +869,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="list what would be archived"
     )
     p_compact.add_argument("--verbose", action="store_true", help="verbose output")
-    p_compact.add_argument(
-        "--finalized-worktrees",
-        action="store_true",
-        help="also compress events.jsonl in place for sessions belonging to worktrees "
-        "no longer in the active worktree roster",
-    )
-    p_compact.add_argument(
-        "--min-size-mb",
-        type=float,
-        default=10.0,
-        help="minimum events.jsonl size in MB for --finalized-worktrees (default: 10)",
-    )
-    p_compact.add_argument(
-        "--min-idle-seconds",
-        type=float,
-        default=300.0,
-        help="minimum idle seconds since last events.jsonl write (default: 300)",
-    )
-    p_compact.add_argument(
-        "--backup-dir",
-        type=Path,
-        default=None,
-        help="optional directory to write pre-edit events.jsonl backups",
-    )
-
-    p_prune = sub.add_parser(
-        "prune-reasoning",
-        help="truncate opaque encrypted reasoning blocks from superseded events.jsonl branches",
-    )
-    p_prune.add_argument(
-        "--file",
-        type=Path,
-        default=None,
-        help="explicit path to a single events.jsonl file",
-    )
-    p_prune.add_argument(
-        "--session",
-        default=None,
-        help="single session ID under ~/.copilot/session-state/<id>/events.jsonl",
-    )
-    p_prune.add_argument(
-        "--finalized-worktrees",
-        action="store_true",
-        help="compress events.jsonl in place for sessions of worktrees absent from the roster",
-    )
-    p_prune.add_argument(
-        "--include-active-window",
-        action="store_true",
-        help="also strip encrypted reasoning in the active window (use only for finalized/retired sessions)",
-    )
-    p_prune.add_argument(
-        "--compaction-tail-keep",
-        type=int,
-        default=20,
-        help="assistant messages immediately before compaction_complete to keep intact (default: 20)",
-    )
-    p_prune.add_argument(
-        "--min-size-mb",
-        type=float,
-        default=10.0,
-        help="minimum events.jsonl size in MB when scanning finalized worktrees (default: 10)",
-    )
-    p_prune.add_argument(
-        "--min-idle-seconds",
-        type=float,
-        default=300.0,
-        help="minimum idle seconds since last events.jsonl write (default: 300)",
-    )
-    p_prune.add_argument(
-        "--backup-dir",
-        type=Path,
-        default=None,
-        help="optional directory to save original events.jsonl backup(s) before in-place edit",
-    )
-    p_prune.add_argument("--dry-run", action="store_true", help="report savings without modifying files")
-    p_prune.add_argument("--json", action="store_true", help="emit JSON summary")
-    p_prune.add_argument("--verbose", action="store_true", help="verbose output")
+    add_compact_finalized_args(p_compact)
+    register_prune_subparser(sub)
 
     p_logs = sub.add_parser(
         "compact-logs",
@@ -1036,6 +966,7 @@ def main(argv: list[str] | None = None) -> int:
             return do_doctor(cfg)
         if args.command == "compact":
             from agent_logger.sync.compact import run_compact
+            from agent_logger.sync.events_prune_cli import run_compact_finalized
 
             result = run_compact(cfg, dry_run=args.dry_run, verbose=args.verbose)
             rc = 0
@@ -1053,130 +984,13 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     rc = 1
             if getattr(args, "finalized_worktrees", False):
-                from agent_logger.sync.events_prune import compress_finalized_worktree_events
-
-                fw = compress_finalized_worktree_events(
-                    cfg,
-                    include_active_window=True,
-                    min_size_mb=args.min_size_mb,
-                    min_idle_seconds=args.min_idle_seconds,
-                    backup_dir=args.backup_dir,
-                    dry_run=args.dry_run,
-                    verbose=args.verbose,
-                )
-                if fw.roster_unresolved:
-                    print(
-                        "session-sync compact --finalized-worktrees: worktree roster "
-                        "unavailable; skipped safely",
-                        file=sys.stderr,
-                    )
-                    return 1
-                verb = "would compress" if args.dry_run else "compressed"
-                saved_mb = fw.bytes_saved / (1024 * 1024)
-                print(
-                    f"session-sync compact --finalized-worktrees: {verb} "
-                    f"{fw.compressed}/{fw.eligible} finalized-worktree session(s), "
-                    f"saved {saved_mb:.1f} MB"
-                )
-                if fw.failed:
-                    print(
-                        f"session-sync compact --finalized-worktrees: {len(fw.failed)} failed: "
-                        f"{'; '.join(fw.failed)}",
-                        file=sys.stderr,
-                    )
+                if run_compact_finalized(cfg, args) != 0:
                     rc = 1
             return rc
         if args.command == "prune-reasoning":
-            from agent_logger import sessions
-            from agent_logger.sync.events_prune import (
-                compress_finalized_worktree_events,
-                truncate_superseded_reasoning,
-            )
+            from agent_logger.sync.events_prune_cli import run_prune_command
 
-            if args.file is not None or args.session is not None:
-                target_path = (
-                    args.file
-                    if args.file is not None
-                    else (
-                        cfg.sync_source
-                        / sessions.SESSION_STATE_SUBDIR
-                        / args.session
-                        / "events.jsonl"
-                    )
-                )
-                res = truncate_superseded_reasoning(
-                    target_path,
-                    compaction_tail_keep=args.compaction_tail_keep,
-                    include_active_window=args.include_active_window,
-                    min_idle_seconds=args.min_idle_seconds,
-                    backup_dir=args.backup_dir,
-                    dry_run=args.dry_run,
-                )
-                if args.json:
-                    print(json.dumps(res.to_dict(), indent=2))
-                else:
-                    saved_mb = res.bytes_saved / (1024 * 1024)
-                    orig_mb = res.original_bytes / (1024 * 1024)
-                    verb = "would save" if args.dry_run else "saved"
-                    status = (
-                        f"skipped ({res.skipped_reason})"
-                        if res.skipped_reason
-                        else f"{verb} {saved_mb:.1f} MB of {orig_mb:.1f} MB "
-                        f"({res.messages_truncated} messages, boundary={res.boundary_type})"
-                    )
-                    print(f"session-sync prune-reasoning: {target_path}: {status}")
-                return 0
-            if args.finalized_worktrees:
-                fw = compress_finalized_worktree_events(
-                    cfg,
-                    include_active_window=args.include_active_window,
-                    compaction_tail_keep=args.compaction_tail_keep,
-                    min_size_mb=args.min_size_mb,
-                    min_idle_seconds=args.min_idle_seconds,
-                    backup_dir=args.backup_dir,
-                    dry_run=args.dry_run,
-                    verbose=args.verbose,
-                )
-                if args.json:
-                    print(
-                        json.dumps(
-                            {
-                                "scanned": fw.scanned,
-                                "eligible": fw.eligible,
-                                "compressed": fw.compressed,
-                                "bytes_saved": fw.bytes_saved,
-                                "skipped_tracked": fw.skipped_tracked,
-                                "skipped_not_worktree": fw.skipped_not_worktree,
-                                "skipped_active": fw.skipped_active,
-                                "skipped_small": fw.skipped_small,
-                                "skipped_unclassified": fw.skipped_unclassified,
-                                "skipped_unchanged": fw.skipped_unchanged,
-                                "roster_unresolved": fw.roster_unresolved,
-                                "failed": fw.failed,
-                                "results": [r.to_dict() for r in fw.results],
-                            },
-                            indent=2,
-                        )
-                    )
-                else:
-                    if fw.roster_unresolved:
-                        print(
-                            "session-sync prune-reasoning: worktree roster unavailable; aborted safely",
-                            file=sys.stderr,
-                        )
-                        return 1
-                    verb = "would compress" if args.dry_run else "compressed"
-                    saved_mb = fw.bytes_saved / (1024 * 1024)
-                    print(
-                        f"session-sync prune-reasoning: {verb} {fw.compressed}/{fw.eligible} "
-                        f"finalized-worktree session(s), saved {saved_mb:.1f} MB"
-                    )
-                return 1 if (fw.roster_unresolved or fw.failed) else 0
-            print(
-                "session-sync prune-reasoning: specify --file, --session, or --finalized-worktrees",
-                file=sys.stderr,
-            )
-            return 2
+            return run_prune_command(cfg, args)
         if args.command == "compact-hub":
             return do_compact_hub(
                 cfg, dry_run=args.dry_run, verbose=args.verbose

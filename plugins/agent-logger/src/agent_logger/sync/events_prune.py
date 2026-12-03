@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -41,10 +42,20 @@ from agent_logger.sync.lock import sync_lock
 
 log = logging.getLogger("agent-logger.events-prune")
 
-ENCRYPTED_REASONING_KEYS: tuple[str, ...] = (
-    "reasoningBlocks",
+TOP_LEVEL_ENCRYPTED_KEYS: tuple[str, ...] = (
     "encryptedContent",
     "reasoningOpaque",
+)
+BLOCK_ENCRYPTED_KEYS: tuple[str, ...] = (
+    "encrypted",
+    "encrypted_content",
+    "encryptedContent",
+    "opaque",
+    "signature",
+)
+ENCRYPTED_REASONING_KEYS: tuple[str, ...] = (
+    "reasoningBlocks",
+    *TOP_LEVEL_ENCRYPTED_KEYS,
 )
 DEFAULT_COMPACTION_TAIL_KEEP = 20
 DEFAULT_MIN_IDLE_SECONDS = 300.0
@@ -127,8 +138,6 @@ def is_worktree_session(session_dir: Path, ws: dict[str, str]) -> tuple[bool, st
             )
             if sidecar_path:
                 return True, sidecar_path
-            if data.get("worktree_id") and cwd:
-                return True, cwd
     if not cwd:
         return False, ""
     parts = Path(cwd).parts
@@ -136,6 +145,20 @@ def is_worktree_session(session_dir: Path, ws: dict[str, str]) -> tuple[bool, st
         if part.lower().endswith(".worktrees"):
             return True, cwd
     return False, cwd
+
+
+def _path_is_tracked(norm_cwd: str, roster: set[str]) -> bool:
+    """Return ``True`` when ``norm_cwd`` equals or lies under a tracked root."""
+    if norm_cwd in roster:
+        return True
+    cwd_path = Path(norm_cwd)
+    for root in roster:
+        try:
+            if cwd_path.is_relative_to(Path(root)):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def session_is_idle(
@@ -161,10 +184,7 @@ def _is_applied_compaction(ev: dict[str, object]) -> bool:
     data = ev.get("data")
     if not isinstance(data, dict):
         return False
-    if data.get("success") is not True:
-        return False
-    outcome = data.get("outcome")
-    return outcome is None or outcome == "applied"
+    return data.get("success") is True and data.get("outcome") == "applied"
 
 
 def _scan_cutoff(
@@ -258,6 +278,64 @@ def _scan_cutoff(
     return total_lines, 0, "none", malformed_lines, first_sig, last_sig
 
 
+def _has_plaintext_reasoning(block: dict[str, object]) -> bool:
+    return (
+        isinstance(block.get("text"), str)
+        or isinstance(block.get("thinking"), str)
+        or isinstance(block.get("summary"), list)
+    )
+
+
+def _prune_reasoning_blocks(data: dict[str, object]) -> int:
+    """Strip opaque encrypted payloads inside ``data['reasoningBlocks']`` while
+    preserving any plaintext ``text``, ``thinking``, or ``summary`` blocks."""
+    rb = data.get("reasoningBlocks")
+    if rb is None:
+        return 0
+    if isinstance(rb, dict):
+        blocks = rb.get("blocks")
+        if isinstance(blocks, list):
+            kept: list[object] = []
+            removed = 0
+            for block in blocks:
+                if not isinstance(block, dict):
+                    kept.append(block)
+                    continue
+                if _has_plaintext_reasoning(block):
+                    cleaned = dict(block)
+                    for key in BLOCK_ENCRYPTED_KEYS:
+                        if key in cleaned:
+                            del cleaned[key]
+                            removed += 1
+                    kept.append(cleaned)
+                elif any(k in block for k in BLOCK_ENCRYPTED_KEYS) or block.get("type") in (
+                    "redacted_thinking",
+                    "encrypted",
+                ):
+                    removed += 1
+                else:
+                    kept.append(block)
+            if removed == 0:
+                return 0
+            if kept:
+                updated_rb = dict(rb)
+                updated_rb["blocks"] = kept
+                data["reasoningBlocks"] = updated_rb
+            else:
+                del data["reasoningBlocks"]
+            return removed
+        if not _has_plaintext_reasoning(rb):
+            del data["reasoningBlocks"]
+            return 1
+        removed = 0
+        for key in BLOCK_ENCRYPTED_KEYS:
+            if key in rb:
+                del rb[key]
+                removed += 1
+        return removed
+    return 0
+
+
 def _strip_reasoning_line(raw_line: bytes) -> tuple[bytes, int]:
     """Return ``(possibly_rewritten_bytes, fields_removed)`` for one line."""
     try:
@@ -269,8 +347,8 @@ def _strip_reasoning_line(raw_line: bytes) -> tuple[bytes, int]:
     data = ev.get("data")
     if not isinstance(data, dict):
         return raw_line, 0
-    removed = 0
-    for key in ENCRYPTED_REASONING_KEYS:
+    removed = _prune_reasoning_blocks(data)
+    for key in TOP_LEVEL_ENCRYPTED_KEYS:
         if key in data:
             del data[key]
             removed += 1
@@ -412,7 +490,12 @@ def truncate_superseded_reasoning(
     messages_truncated = 0
     fields_removed = 0
     try:
-        with events_path.open("rb") as src, staged_path.open("wb") as dst:
+        fd = os.open(
+            str(staged_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        with events_path.open("rb") as src, os.fdopen(fd, "wb") as dst:
             for idx, raw_line in enumerate(src):
                 if idx < cutoff_line:
                     rewritten, removed = _strip_reasoning_line(raw_line)
@@ -429,6 +512,9 @@ def truncate_superseded_reasoning(
             staged_path.unlink(missing_ok=True)
             result.skipped_reason = "no_reasoning_found"
             return result
+
+        if os.name != "nt":
+            os.chmod(staged_path, stat.S_IMODE(original_stat.st_mode))
 
         staged_size = _verify_staged(
             staged_path,
@@ -454,6 +540,14 @@ def truncate_superseded_reasoning(
             backup_path = backup_dir / f"{session_label}.events.jsonl.bak"
             shutil.copy2(events_path, backup_path)
             result.backup_path = backup_path
+            current_stat = events_path.stat()
+            if (
+                current_stat.st_size != original_stat.st_size
+                or current_stat.st_mtime_ns != original_stat.st_mtime_ns
+            ):
+                staged_path.unlink(missing_ok=True)
+                result.skipped_reason = "modified_concurrently"
+                return result
 
         os.replace(staged_path, events_path)
         result.new_bytes = staged_size
@@ -525,8 +619,16 @@ def compress_finalized_worktree_events(
         if not is_wt:
             summary.skipped_not_worktree += 1
             continue
-        if norm_cwd in roster:
+        if _path_is_tracked(norm_cwd, roster):
             summary.skipped_tracked += 1
+            continue
+        try:
+            if Path(norm_cwd).exists():
+                # Checkout directory still exists on disk (may belong to another project).
+                summary.skipped_tracked += 1
+                continue
+        except OSError:
+            summary.skipped_unclassified += 1
             continue
         try:
             size = events_path.stat().st_size
@@ -575,7 +677,8 @@ def compress_finalized_worktree_events(
                 print(
                     f"finalized-worktree {ref.id}: {verb} {saved_mb:.1f} MB "
                     f"of {orig_mb:.1f} MB ({res.messages_truncated} messages, "
-                    f"boundary={res.boundary_type})"
+                    f"boundary={res.boundary_type})",
+                    file=sys.stderr,
                 )
 
     if dry_run:
