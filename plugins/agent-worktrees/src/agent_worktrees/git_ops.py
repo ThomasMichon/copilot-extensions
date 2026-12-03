@@ -24,7 +24,7 @@ from typing import cast, overload
 from plugin_resolve.git import resolve_git
 
 
-from . import env_scrub, git_acquisition_budget, git_tree_diff, push_timeout
+from . import env_scrub, git_acquisition_budget, git_classification_memo, git_tree_diff, push_timeout
 from .git_process import (
     ProcessRunner as _ProcessRunner, TextRunner as _TextRunner,
     execute as _execute_git, current_branch as _probe_current_branch,
@@ -439,7 +439,38 @@ def _classify_git_state(
     result = _g("status", "--porcelain")
     dirty_lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
     dirty_count = len(dirty_lines)
+    fields: _GitStateFields = dict(
+        current_branch=actual_branch, branch_drift=drift,
+        fetch_requested=fetch, fetch_failed=fetch_failed,
+    )
 
+    # Branch-level probes depend only on refs the memo key reads from files,
+    # so an idle worktree reuses its last settled answer with zero spawns. A
+    # failed dirty check is not evidence of a clean, readable repository.
+    memo_key = git_classification_memo.key(path, effective_branch, upstream, dirty_count > 0)
+    memo_key = memo_key if result.returncode == 0 else None
+    cached = git_classification_memo.lookup(memo_key, dirty=dirty_count, **fields)
+    if cached is not None:
+        return cached
+    reusable = True
+
+    def _probe(*args: str) -> subprocess.CompletedProcess[str]:
+        nonlocal reusable
+        probe = _g(*args)
+        reusable = reusable and git_classification_memo.reusable(args, probe)
+        return probe
+
+    info = _classify_branch(_probe, path, effective_branch, upstream, dirty_count, fields)
+    if reusable:
+        git_classification_memo.store(memo_key, info)
+    return info
+
+
+def _classify_branch(
+    _g: Callable[..., subprocess.CompletedProcess[str]], path: Path, effective_branch: str,
+    upstream: str, dirty_count: int, fields: _GitStateFields,
+) -> WorktreeStateInfo:
+    """Branch-level classification after the dirty check (memoizable)."""
     # Ahead / behind in one spawn.  A symmetric-difference count also lets us
     # defer merge-base: unrelated histories necessarily have commits on both
     # sides, while an all-ahead or all-behind pair already shares an ancestor.
@@ -470,8 +501,7 @@ def _classify_git_state(
     if (not counts_ok or (ahead > 0 and behind > 0)) and _merge_base() is None:
         return WorktreeStateInfo(
             state=WorktreeState.ORPHAN, dirty=dirty_count,
-            current_branch=actual_branch, branch_drift=drift,
-            fetch_requested=fetch, fetch_failed=fetch_failed,
+            **fields,
         )
 
     if not counts_ok:
@@ -480,8 +510,7 @@ def _classify_git_state(
         # Retain UNKNOWN until a later uncontended observation.
         return WorktreeStateInfo(
             state=WorktreeState.UNKNOWN, dirty=dirty_count,
-            current_branch=actual_branch, branch_drift=drift,
-            fetch_requested=fetch, fetch_failed=fetch_failed,
+            **fields,
         )
 
     # Last commit subject as fallback title
@@ -495,16 +524,11 @@ def _classify_git_state(
             if len(title) > 60:
                 title = title[:57] + "..."
 
-    _drift_fields: _GitStateFields = dict(
-        current_branch=actual_branch, branch_drift=drift,
-        fetch_requested=fetch, fetch_failed=fetch_failed,
-    )
-
     if dirty_count > 0:
         return WorktreeStateInfo(
             state=WorktreeState.DIRTY,
             ahead=ahead, behind=behind, dirty=dirty_count, title=title,
-            **_drift_fields,
+            **fields,
         )
 
     if ahead == 0:
@@ -519,7 +543,7 @@ def _classify_git_state(
         state = WorktreeState.COMPLETED if has_commits else WorktreeState.UNUSED
         return WorktreeStateInfo(
             state=state, ahead=0, behind=behind, title="",
-            **_drift_fields,
+            **fields,
         )
 
     # Branch has commits -- check if changes already in master (squash-merged).
@@ -536,7 +560,7 @@ def _classify_git_state(
             return WorktreeStateInfo(
                 state=WorktreeState.COMPLETED,
                 ahead=ahead, behind=behind, title=title,
-                **_drift_fields,
+                **fields,
             )
 
     # Fallback: direct blob comparison for cases git-cherry can't match
@@ -545,8 +569,7 @@ def _classify_git_state(
     if merge_base is None:
         return WorktreeStateInfo(
             state=WorktreeState.ORPHAN, dirty=dirty_count,
-            current_branch=actual_branch, branch_drift=drift,
-            fetch_requested=fetch, fetch_failed=fetch_failed,
+            **fields,
         )
     try:
         branch_changes = git_tree_diff.read(_g, merge_base, effective_branch)
@@ -554,7 +577,7 @@ def _classify_git_state(
             return WorktreeStateInfo(
                 state=WorktreeState.UNUSED,
                 ahead=ahead, behind=behind, title=title,
-                **_drift_fields,
+                **fields,
             )
         upstream_objects = git_tree_diff.read_objects(_g, upstream, branch_changes)
     except git_tree_diff.TreeDiffError as exc:
@@ -562,7 +585,7 @@ def _classify_git_state(
         return WorktreeStateInfo(
             state=WorktreeState.UNKNOWN,
             ahead=ahead, behind=behind, title=title,
-            **_drift_fields,
+            **fields,
         )
 
     # Upstream-only changes do not make this branch WIP. Compare object IDs
@@ -574,7 +597,7 @@ def _classify_git_state(
     return WorktreeStateInfo(
         state=WorktreeState.WIP if has_unmerged else WorktreeState.COMPLETED,
         ahead=ahead, behind=behind, title=title,
-        **_drift_fields,
+        **fields,
     )
 
 
