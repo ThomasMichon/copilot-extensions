@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
 
-from . import claims_find_cli, claims_rank, claims_transitive_cli
-from . import config as cfg, installer, machine_identity, pr_config, providers, repo_accounts, tracking
+from . import allocation_link_discovery, claims_find_cli, claims_rank, claims_transitive_cli
+from . import config as cfg, machine_identity, pr_config, providers, repo_accounts, tracking
 from . import legacy_wsl_record_locality
 from .providers.base import ProviderError
 
@@ -21,7 +22,7 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def pr_identity(url: str) -> tuple[str, str, int] | None:
+def pr_identity(url: str | None) -> tuple[str, str, int] | None:
     if not isinstance(url, str):
         return None
     try:
@@ -51,15 +52,12 @@ def pr_identity(url: str) -> tuple[str, str, int] | None:
     return None
 
 
-def collect_local(repo: str, config: cfg.Config) -> dict:
+def collect_local(repo: str, config: cfg.Config) -> dict[str, Any]:
     read_started = utc_now()
-    registry = installer.read_projects_registry(strict=True)
-    projects = registry.get("projects") if isinstance(registry, dict) else None
-    if not isinstance(projects, dict):
-        raise ValueError("The project registry has no projects mapping")
-    claims: list[dict] = []
-    roots: list[dict] = []
-    errors: list[dict] = []
+    projects = allocation_link_discovery.registered_projects()
+    claims: list[dict[str, Any]] = []
+    roots: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
     records: dict[tuple[str, str, str], tracking.WorktreeRecord] = {}
     record_paths = {}
     local: list[tuple[str, tracking.WorktreeRecord]] = []
@@ -68,7 +66,7 @@ def collect_local(repo: str, config: cfg.Config) -> dict:
     authorities = {}
     for project in sorted(projects):
         try:
-            directory = cfg.project_dir(project) / "worktrees"
+            directory = cfg.tracking_dir(project)
             if not directory.is_dir():
                 raise ValueError("its tracking directory is unavailable")
             files = sorted(directory.glob("*.yaml"))
@@ -88,15 +86,21 @@ def collect_local(repo: str, config: cfg.Config) -> dict:
                         project, include_control_plane_related_pr=False,
                     )
                 receiving = project_configs[project]
-                identity = (project, machine)
-                if identity not in local_machines:
-                    local_machines[identity] = machine_identity.is_local_machine(machine, receiving)
+                locality_key = (project, machine)
+                if locality_key not in local_machines:
+                    local_machines[locality_key] = machine_identity.is_local_machine(machine, receiving)
+                owner_ref = (
+                    tracking.parse_claim_ref(
+                        tracking.format_claim_ref(machine, project, record.worktree_id),
+                    ) if not local_machines[locality_key] else None
+                )
                 admitted = record.platform == config.platform and (
-                    local_machines[identity] or
-                    legacy_wsl_record_locality.resolve_legacy_wsl_owner_ref(
-                        tracking.parse_claim_ref(tracking.format_claim_ref(machine, project, record.worktree_id)),
-                        receiving,
-                    ) == path
+                    local_machines[locality_key] or (
+                        owner_ref is not None and
+                        legacy_wsl_record_locality.resolve_legacy_wsl_owner_ref(
+                            owner_ref, receiving,
+                        ) == path
+                    )
                 )
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, yaml.YAMLError) as error:
                 errors.append({"project": project, "record": path.name, "error": str(error)})
@@ -120,6 +124,8 @@ def collect_local(repo: str, config: cfg.Config) -> dict:
         if machine == record.execution_machine:
             return record
         ref = tracking.parse_claim_ref(tracking.format_claim_ref(machine, project, identity))
+        if ref is None:
+            return None
         proved_path = legacy_wsl_record_locality.resolve_legacy_wsl_owner_ref(
             ref, project_configs[project],
         )
@@ -188,7 +194,7 @@ def collect_local(repo: str, config: cfg.Config) -> dict:
     }
 
 
-def provider_inventory(repo: str, config: cfg.Config) -> dict:
+def provider_inventory(repo: str, config: cfg.Config) -> dict[str, Any]:
     resolution = pr_config.resolve_repo_config_for_slug(config, repo)
     if not resolution.resolved or resolution.repo_config is None:
         raise ProviderError(resolution.error or "The target repository has no registered PR binding")
@@ -224,13 +230,15 @@ def provider_inventory(repo: str, config: cfg.Config) -> dict:
     }
 
 
-def join_inventory(repo: str, provider: dict, cells: list[dict], author: str | None = None) -> dict:
+def join_inventory(
+    repo: str, provider: dict[str, Any], cells: list[dict[str, Any]], author: str | None = None,
+) -> dict[str, Any]:
     known = provider.get("complete") is True
     authority = provider.get("authority")
     inventory = provider.get("prs") if known else None
     open_prs = {row["number"]: row for row in inventory or []}
-    associations: list[dict] = []
-    seen: set[tuple] = set()
+    associations: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
     for cell in cells:
         for claim in (cell.get("observation") or {}).get("claims", []):
             identity = (
@@ -285,7 +293,7 @@ def join_inventory(repo: str, provider: dict, cells: list[dict], author: str | N
         "complete": complete, "provider": provider, "cells": cells,
         "prs": prs, "associations": associations,
         "summary": {
-            "author_filter": author, "all_author_open_count": len(prs) if known else None,
+            "author_filter": author, "all_author_open_count": len(prs) if prs is not None else None,
             "author_filter_complete": author_complete if known else False,
             "known_matching_open_count": len(selected) if known else None,
             "open_count": len(selected) if known and author_complete else None,

@@ -1,0 +1,9 @@
+{
+  "comment": "Include registered source-only repositories in read-only PR ownership discovery",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
