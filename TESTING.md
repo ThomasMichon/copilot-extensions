@@ -14318,10 +14318,9 @@ Agent-worktrees' tree-comparison policy tests also run in-process. The opt-in
 `AGENT_WORKTREES_TREE_DIFF_NATIVE=1` lane in `test_git_tree_diff.py` requires
 `--allow-explicit-tiers` and constructs isolated fresh Git repositories. It
 measures two unchanged divergent-WIP cycles with one and twenty changed
-paths, requiring eight direct classifier Git starts on the cold cycle and
-only the current-branch and dirty checks (two) on the warm cycle, whose
-branch-level probes are memoized, excluding fixture setup, with 500 unrelated upstream paths excluded from the
-actual lookup output. It also checks dirty/ref changes, Unicode names, replacement
+paths, requiring eight direct classifier Git starts cold and two warm, excluding
+fixture setup, with 500 unrelated upstream paths excluded from the actual
+lookup output. It also checks dirty/ref changes, Unicode names, replacement
 objects, exact ancestor/descendant lookups and differently shaped landed content.
 These are direct Git-launch
 budgets, not a host-wide spawn/window census or a deployed-daemon measurement.

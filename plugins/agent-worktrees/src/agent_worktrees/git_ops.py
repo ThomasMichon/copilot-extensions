@@ -452,16 +452,16 @@ def _classify_git_state(
     cached = git_classification_memo.lookup(memo_key, dirty=dirty_count, **fields)
     if cached is not None:
         return cached
-    probe_failed = False
+    reusable = True
 
     def _probe(*args: str) -> subprocess.CompletedProcess[str]:
-        nonlocal probe_failed
+        nonlocal reusable
         probe = _g(*args)
-        probe_failed = probe_failed or probe.returncode != 0
+        reusable = reusable and git_classification_memo.reusable(args, probe)
         return probe
 
     info = _classify_branch(_probe, path, effective_branch, upstream, dirty_count, fields)
-    if not probe_failed:
+    if reusable:
         git_classification_memo.store(memo_key, info)
     return info
 

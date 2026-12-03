@@ -3,24 +3,30 @@
 After its dirty check, ``git_ops._classify_git_state`` spawns up to seven
 branch-level probes (``rev-list``, ``merge-base``, ``log``, ``reflog``,
 ``cherry`` and the tree comparison). Their answer depends on the branch and
-upstream commits, the branch reflog, repository-wide history rewrites and the
-attributes/diff configuration behind ``git cherry`` patch IDs, so a long-lived
-caller such as the resident status monitor used to respawn identical probes
-for every idle worktree on every refresh.
+upstream commits, the branch reflog and repository-wide history rewrites, so a
+long-lived caller such as the resident status monitor used to respawn
+identical probes for every idle worktree on every refresh.
 
-The memo key is read from files alone -- loose refs, ``packed-refs``, the
-reflog's stat and the repository, global and XDG attribute/config files -- so
-a hit spawns no Git process. In-tree ``.gitattributes`` of a clean worktree
-are pinned by the branch commit and the dirty bit. Inherited config injection
-(``GIT_CONFIG_*``) is ambient like global config and is part of the key.
-System config, config includes and a redirected ``core.attributesFile`` are
-not read, so reuse is also bounded by ``MAX_AGE_SECONDS``. Anything this
-reader cannot model with certainty (symbolic or ambiguous names, reftable
-storage, replace refs, grafts or inherited selectors such as ``GIT_DIR`` that
-redirect repository/history storage) yields no key, which only means the
-result is not memoized. Only settled states are stored; ``ORPHAN`` and
-``UNKNOWN`` are always recomputed, and the caller stores nothing when any
-probe failed.
+The memo key is read from files alone -- ``HEAD``, loose refs, ``packed-refs``,
+the reflog's stat and the repository, global and XDG attribute/config files --
+so a hit spawns no Git process. Inherited config injection (``GIT_CONFIG_*``)
+is ambient like global config and is part of the key. Reuse is also bounded by
+``MAX_AGE_SECONDS``. Anything this reader cannot model with certainty (a
+``HEAD`` that is detached or not on the keyed branch, symbolic or ambiguous
+names, reftable storage, replace refs, grafts or inherited selectors such as
+``GIT_DIR`` that redirect repository/history storage) yields no key, which
+only means the result is not memoized.
+
+Only settled states are stored; ``ORPHAN`` and ``UNKNOWN`` are always
+recomputed, and the caller stores nothing when a probe failed or when
+``git cherry`` proved patch equivalence (see :func:`reusable`). ``git cherry``
+patch IDs are the only probe output that attributes and diff configuration can
+change (the tree comparison reads object IDs with textconv and external diff
+disabled), and some attribute sources -- an ignored ``.gitattributes``,
+system config, includes -- are invisible to the key. Without stored
+equivalence, such a change can only turn a reused ``WIP``/``UNUSED`` answer
+into a fresh ``COMPLETED`` one, so a stale hit never claims merged work that
+fresh Git would deny.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -80,7 +87,7 @@ def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
         return None
     branch_ref = _resolve(branch, git_dir, common, packed)
     upstream_ref = _resolve(upstream, git_dir, common, packed)
-    if branch_ref is None or upstream_ref is None:
+    if branch_ref is None or upstream_ref is None or _head(git_dir) != branch_ref[0]:
         return None
     return (
         str(path), branch, upstream, dirty, branch_ref, upstream_ref,
@@ -117,6 +124,18 @@ def store(memo_key: Key | None, info: WorktreeStateInfo) -> None:
             _entries.popitem(last=False)
 
 
+def reusable(args: tuple[str, ...], probe: subprocess.CompletedProcess[str]) -> bool:
+    """Whether a branch-level probe's answer may be memoized.
+
+    Failed probes are never reused. A ``git cherry`` that found no unmerged
+    (``+``) patch decides ``COMPLETED`` by patch ID, which depends on
+    attributes the key cannot fully observe, so it is always recomputed.
+    """
+    if probe.returncode != 0:
+        return False
+    return args[0] != "cherry" or any(line.startswith("+") for line in probe.stdout.splitlines())
+
+
 def clear() -> None:
     with _lock:
         _entries.clear()
@@ -148,6 +167,15 @@ def _settings(git_dir: Path, common: Path) -> tuple[Any, ...] | None:
         Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
     )
     return tuple((str(target), _stamp(target)) for target in files)
+
+
+def _head(git_dir: Path) -> str | None:
+    """The branch ``HEAD`` symbolically names, or ``None`` when detached/unreadable."""
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return head[len("ref:"):].strip() if head.startswith("ref:") else None
 
 
 def _git_dirs(path: Path) -> tuple[Path, Path] | None:
