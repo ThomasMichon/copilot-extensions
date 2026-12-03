@@ -174,11 +174,25 @@ def _detect_platform() -> str:
     return "linux"
 
 
+def _observed_hostnames(hostname: str) -> list[str]:
+    """The OS hostname, then its first DNS label (e.g. ``host.local`` -> ``host``)."""
+    names = [hostname]
+    short = hostname.split(".", 1)[0]
+    if short and short.casefold() != hostname.casefold():
+        names.append(short)
+    return names
+
+
 def _detect_local_machine(
     machines: dict[str, MachineConfig],
     local_execution_space: str | None = None,
 ) -> tuple[MachineConfig | None, str]:
-    """Match the local hostname to a machine in topology."""
+    """Match the local hostname to a machine in topology.
+
+    The full OS hostname is tried first; its first DNS label is a fallback only
+    when the full spelling matches nothing, so an mDNS/FQDN hostname such as
+    ``borealis.local`` still finds a registry entry keyed ``borealis``.
+    """
     import socket
 
     from machine_transport import (
@@ -187,6 +201,7 @@ def _detect_local_machine(
     )
 
     hostname = socket.gethostname()
+    spellings = _observed_hostnames(hostname)
     platform = _detect_platform()
     scoped = any(machine.execution_platform for machine in machines.values())
     if local_execution_space is not None:
@@ -199,12 +214,18 @@ def _detect_local_machine(
             raise ValueError("local_execution_space does not match this daemon's execution platform")
         return selected, platform
     if scoped:
+        families: set[str] = set()
         observed = hostname.casefold()
-        families = {
-            entry_physical_host(entry).casefold()
-            for entry in machines.values()
-            if observed == (entry.hostname or entry_physical_host(entry)).casefold()
-        }
+        for spelling in spellings:
+            observed = spelling.casefold()
+            families = {
+                entry_physical_host(entry).casefold()
+                for entry in machines.values()
+                if observed == (entry.hostname or entry_physical_host(entry)).casefold()
+            }
+            if families:
+                spellings = [spelling]
+                break
         candidates = [
             entry for entry in machines.values()
             if entry.execution_platform == platform
@@ -225,16 +246,23 @@ def _detect_local_machine(
             and (not entry.hostname or entry.hostname.casefold() == observed)
         }
 
-    try:
-        machine_config = find_machine_entry(machines, hostname, reject_ambiguous=True)
-    except ValueError as exc:
-        log.error("Cannot determine local machine: %s", exc)
+    for index, spelling in enumerate(spellings):
+        try:
+            machine_config = find_machine_entry(machines, spelling, reject_ambiguous=True)
+        except ValueError as exc:
+            log.error("Cannot determine local machine: %s", exc)
+            return None, platform
+        if machine_config is None:
+            continue
+        declared = machine_config.hostname.casefold()
+        if index and declared and declared not in {hostname.casefold(), spelling.casefold()}:
+            continue  # A fallback label never claims an entry declaring another host.
+        if is_local_machine(
+            machine_config.key, config_machine="", load_entries=lambda: machines,
+            real_hostname=spelling,
+        ):
+            return machine_config, platform
         return None, platform
-    if machine_config and is_local_machine(
-        machine_config.key, config_machine="", load_entries=lambda: machines,
-        real_hostname=hostname,
-    ):
-        return machine_config, platform
     return None, platform
 
 
