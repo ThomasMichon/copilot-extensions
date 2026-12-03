@@ -66,6 +66,21 @@ export function eventLogLevelRank(level) {
   return LEVEL_RANK[level] ?? 0;
 }
 
+// Re-evaluate a nudge queued earlier against the thresholds in force at
+// delivery, so a live config change between queueing and the idle boundary
+// drops or downgrades it instead of announcing (and recording) a stale tier.
+export function resolveQueuedEventLogNudge(pending, thresholds, notifiedLevel) {
+  if (!pending?.level) return null;
+  let current;
+  try {
+    current = eventLogPressure(pending.sizeBytes, thresholds);
+  } catch {
+    current = eventLogPressure(pending.sizeBytes);
+  }
+  if (eventLogLevelRank(current.level) <= eventLogLevelRank(notifiedLevel)) return null;
+  return current;
+}
+
 export function eventLogRecommendation(pressure) {
   if (!pressure?.level) return null;
   const size = formatEventLogSize(pressure.sizeBytes);

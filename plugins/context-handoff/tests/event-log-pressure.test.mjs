@@ -11,6 +11,7 @@ import {
   eventLogPressure,
   eventLogRecommendation,
   readNotifiedEventLogLevel,
+  resolveQueuedEventLogNudge,
   writeNotifiedEventLogLevel,
 } from "../extensions/context-handoff/event-log-pressure.mjs";
 
@@ -84,4 +85,16 @@ test("notified tier sidecar round-trips and tolerates missing or corrupt files",
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a queued nudge is reclassified against thresholds changed before delivery", () => {
+  const queued = eventLogPressure(120 * BYTES_PER_MB);
+  assert.equal(queued.level, "rollover");
+  assert.equal(resolveQueuedEventLogNudge(queued, { advisoryMb: 200, rolloverMb: 300 }, null), null);
+  const downgraded = resolveQueuedEventLogNudge(queued, { advisoryMb: 100, rolloverMb: 300 }, null);
+  assert.equal(downgraded.level, "advisory");
+  assert.match(eventLogRecommendation(downgraded), /100 MB advisory threshold/);
+  assert.equal(resolveQueuedEventLogNudge(queued, { advisoryMb: 100, rolloverMb: 300 }, "advisory"), null);
+  assert.equal(resolveQueuedEventLogNudge(queued, { advisoryMb: 50, rolloverMb: 100 }, "advisory").level, "rollover");
+  assert.equal(resolveQueuedEventLogNudge(null, undefined, null), null);
 });

@@ -102,6 +102,7 @@ import {
   eventLogPath,
   eventLogPressure,
   eventLogRecommendation,
+  resolveQueuedEventLogNudge,
   formatEventLogSize,
   readNotifiedEventLogLevel,
   writeNotifiedEventLogLevel,
@@ -293,14 +294,19 @@ function deliverEventLogNudge() {
   pendingEventLogNudge = null;
   if (!pending) return;
   if (!automaticPressureHandlingEnabled(handoffConfig.mode) || currentOverride().paused) return;
-  if (eventLogLevelRank(pending.level) <= eventLogLevelRank(notifiedEventLogLevel())) return;
-  eventLogNotified = pending.level;
+  const nudge = resolveQueuedEventLogNudge(
+    pending,
+    handoffConfig.eventLog ?? DEFAULT_EVENT_LOG_THRESHOLDS,
+    notifiedEventLogLevel(),
+  );
+  if (!nudge) return;
+  eventLogNotified = nudge.level;
   const sidecar = eventLogSidecarPath();
-  if (sidecar) writeNotifiedEventLogLevel(sidecar, pending.level, pending.sizeBytes);
-  const recommendation = eventLogRecommendation(pending);
+  if (sidecar) writeNotifiedEventLogLevel(sidecar, nudge.level, nudge.sizeBytes);
+  const recommendation = eventLogRecommendation(nudge);
   session.log(
     `[Context Handoff] ${recommendation}`,
-    pending.level === "rollover" ? { level: "warning" } : undefined,
+    nudge.level === "rollover" ? { level: "warning" } : undefined,
   );
   session.send({
     prompt: `[Context Handoff -- automated] ${recommendation}`,
