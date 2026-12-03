@@ -1,0 +1,9 @@
+{
+  "comment": "Evaluate matched resident pre-tool events in the running status monitor on Windows instead of starting the Python policy per call, falling back to the local policy on any doubt",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

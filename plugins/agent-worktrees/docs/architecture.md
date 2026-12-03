@@ -4025,6 +4025,31 @@ that settles during first access. The shared pre-tool stop remains a hot read,
 not a startup-cached boolean. Explicit installation contexts never use the
 default-installation read exemption.
 
+The read exemption covers every tool outside the `hooks.json` preToolUse
+matcher, not only `view`, `rg` and `glob`. Each guard returns no objection for
+those tools, and the exemption stays bound to the attested guard sources.
+
+On Windows a matched event is first evaluated by the selected resident, with the
+same `nativePolicy` request the Windows command hook sends. Discovery, the
+rendezvous and capability checks and the transport bounds are those of the
+resident post-tool path below. The request forwards the same switches as the
+command hook, plus `callerElevated`. That answer comes from one `IsUserAnAdmin`
+probe run with the configured interpreter. It is cached for the process because a
+running token cannot change, and an unknown answer is never guessed. A refusal,
+invalid reply, timeout, missing rendezvous or unknown elevation is unavailable.
+So is a non-deny reply carrying a boundary advisory, such as a guard the resident
+could not evaluate. Unavailable evaluation falls through to the strict Python
+policy below for the same event. Each outcome is therefore either the resident's
+complete evaluation, as the default command hook accepts it, or the full local
+evaluation. A deny is accepted as is.
+
+Events that need the caller's own context skip the resident and use the Python
+policy. These are installation contexts (`COPILOT_EXTENSIONS_CONTEXT`),
+`apply_patch`, `multi_edit` and multi-call events. They also include shell
+commands whose arguments contain `close` or a `\u` escape, a superset of the
+commands the supersede guard must observe through `gh`. POSIX keeps the Python
+policy for every matched event.
+
 Non-exempt operations enter `hook_policy_process.py`, which uses the existing
 owning runtime's `agent_procutil.owned_process.run_caller_owned` API to run only
 the standalone `hook_client.py`. SDK `workingDirectory` is passed as

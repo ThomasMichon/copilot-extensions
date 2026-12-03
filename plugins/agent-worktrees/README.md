@@ -1116,8 +1116,9 @@ decision or mutation invalidation is lost. Advisory signals change fidelity:
 - Contextual-installation diagnostics appear on write/shell calls only.
 
 The opt-in resident pre-tool and post-tool implementations register through
-the SDK, which does not apply the command-hook matcher. The resident post-tool
-callback returns immediately for tools outside the same matched set.
+the SDK, which does not apply the command-hook matcher. Both resident
+callbacks return immediately for tools outside the same matched set (pre-tool
+only while the attested guard sources are current).
 
 The standalone hook client disables bytecode writes before loading its first
 payload helper, including when session admission returns no-op. Importing the
@@ -1449,6 +1450,13 @@ outcomes. No live settings are changed and automatic hot handback is not provide
 matched complete-path measurements demonstrate a gain and the host's lifecycle
 is qualified. See the [resident pre-tool contract](docs/architecture.md#opt-in-resident-pre-tool-pilot)
 for selection, conservative failure behavior and lifetime limitations.
+
+On Windows, resident mode sends each matched event that needs no caller-only
+context to the running status monitor, with the same request and guard
+evaluation as the Windows command hook, instead of starting the Python policy.
+Any unavailable, refused or partial (boundary) evaluation falls back to the
+Python policy for that event, so no guard decision is relaxed. POSIX keeps the
+Python policy.
 
 ACP and other hosts without a qualified extension registration/lifecycle keep
 `command` mode. Do not export `resident` as a machine-wide default: the ENV value
