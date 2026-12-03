@@ -469,8 +469,8 @@ jobs:
     # Publishes the required `source-attribution` check through the owned
     # check-series reconciler. Open dev PRs sharing the signalled head are
     # reconciled too, which re-evaluates peers when one of them closes or is
-    # retargeted. Peers left on a head another PR just pushed away from are
-    # refreshed by the next main push or a scoped dispatch.
+    # retargeted, and the resolver adds peers still on the head a push just
+    # departed from (carried in the signal's run name).
     name: evaluate-source-attribution
     needs: resolve
     if: github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'

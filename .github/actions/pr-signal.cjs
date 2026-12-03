@@ -13,12 +13,16 @@ function selection(context) {
     if (!SHA.test(String(run.head_sha || ""))) throw new Error("Invalid head commit.");
     const numbers = (run.pull_requests || []).map((pr) => pr.number)
       .filter((n) => Number.isSafeInteger(n) && n > 0);
-    return { headSha: run.head_sha, numbers };
+    // The signal's run name carries the push's previous head (an unverified
+    // hint), so peers left on a head another PR pushed away from re-evaluate.
+    const hint = /^Pull request signal ([0-9a-f]{40})$/.exec(String(run.display_title || ""));
+    const departedSha = hint && hint[1] !== run.head_sha ? hint[1] : null;
+    return { headSha: run.head_sha, departedSha, numbers };
   }
   if (context.eventName === "workflow_dispatch") {
     const raw = String(context.payload.inputs?.pull_request_number || "").trim();
     if (!/^[1-9][0-9]*$/.test(raw)) throw new Error(`Invalid pull request number: ${raw}`);
-    return { headSha: null, numbers: [Number(raw)] };
+    return { headSha: null, departedSha: null, numbers: [Number(raw)] };
   }
   throw new Error(`Unsupported event: ${context.eventName}`);
 }
@@ -34,16 +38,18 @@ function summarize(pr) {
 }
 
 // Returns the open pull requests into `base` that the event selects: the
-// signal's own PR numbers plus every open `base` PR whose current head is the
-// signalled commit (fork runs carry no PR numbers). Dispatch selects one PR.
+// signal's own PR numbers, every open `base` PR whose current head is the
+// signalled commit (fork runs carry no PR numbers), and every open `base` PR
+// still on the head a push just departed from. Dispatch selects one PR.
 async function resolvePulls({ github, context, base }) {
-  const { headSha, numbers } = selection(context);
+  const { headSha, departedSha, numbers } = selection(context);
   const selected = new Set(numbers);
-  if (headSha) {
+  const heads = new Set([headSha, departedSha].filter(Boolean));
+  if (heads.size) {
     const open = await github.paginate(github.rest.pulls.list, {
       ...context.repo, state: "open", base, per_page: 100,
     });
-    for (const pr of open) if (pr.head.sha === headSha) selected.add(pr.number);
+    for (const pr of open) if (heads.has(pr.head.sha)) selected.add(pr.number);
   }
   const pulls = [];
   for (const number of [...selected].sort((a, b) => a - b)) {

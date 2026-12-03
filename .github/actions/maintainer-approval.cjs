@@ -15,6 +15,7 @@ const CONTEXT = "maintainer-approval";
 const BASE = "dev";
 const COPILOT_LOGINS = new Set(["copilot", "copilot-pull-request-reviewer[bot]"]);
 const DECISIVE = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+const SHA = /^[0-9a-f]{40}$/;
 
 function parseRoster(text) {
   const root = String(text).split("\n").map((line) => line.trim())
@@ -77,47 +78,65 @@ function ownedCheck(check) {
     /^maintainer-approval:[a-f0-9]{64}$/.test(check.external_id || "");
 }
 
-async function evaluatePR(github, context, number) {
-  const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
-  if (pr.state !== "open" || pr.base.ref !== BASE) return null;
-  const roster = await readRoster(github, context, BASE);
-  const reviews = await github.paginate(github.rest.pulls.listReviews, {
-    ...context.repo, pull_number: number, per_page: 100,
+// Check runs belong to a commit, not a pull request, so every open dev PR
+// whose head is this commit must pass for the shared check to succeed.
+async function evaluateHead(github, context, headSha) {
+  const open = await github.paginate(github.rest.pulls.list, {
+    ...context.repo, state: "open", base: BASE, per_page: 100,
   });
-  const result = decide(pr, reviews, roster);
-  const external = "maintainer-approval:" + crypto.createHash("sha256").update(JSON.stringify({
-    head: pr.head.sha, author: pr.user?.login, ok: result.ok, summary: result.summary,
-    reviews: reviews.map((review) => [review.id, review.state, review.commit_id]),
-  })).digest("hex");
-  return { pr, result, external };
+  const roster = await readRoster(github, context, BASE);
+  const decisions = [];
+  for (const { number } of open.filter((pr) => pr.head.sha === headSha).sort((a, b) => a.number - b.number)) {
+    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+    if (pr.state !== "open" || pr.base.ref !== BASE || pr.head.sha !== headSha) continue;
+    const reviews = await github.paginate(github.rest.pulls.listReviews, {
+      ...context.repo, pull_number: number, per_page: 100,
+    });
+    decisions.push({ number, author: pr.user?.login, result: decide(pr, reviews, roster),
+      reviews: reviews.map((review) => [review.id, review.state, review.commit_id]) });
+  }
+  if (!decisions.length) return null;
+  const ok = decisions.every((d) => d.result.ok);
+  const summary = decisions.length === 1 ? decisions[0].result.summary :
+    decisions.map((d) => `#${d.number}: ${d.result.summary}`).join("\n") +
+    (ok ? "" : "\nEvery open pull request sharing this commit must satisfy the policy.");
+  const snapshot = JSON.stringify({ head: headSha, roster: [...roster].sort(),
+    decisions: decisions.map(({ number, author, reviews }) => ({ number, author, reviews })) });
+  return { ok, summary, numbers: decisions.map((d) => d.number), snapshot };
 }
 
-// Publishes the result as a check run on the current head and settles any
-// earlier owned runs on that head to the same conclusion, so a stale success
-// can never coexist with a newer failure.
-async function publish({ github, context, core, number }) {
-  const evaluated = await evaluatePR(github, context, number);
+// Publishes the aggregate decision for one head. The evaluation is repeated
+// until two consecutive reads agree, so a review that lands mid-evaluation is
+// never settled from the older snapshot; callers serialize per head.
+async function publishHead({ github, context, core, headSha, attempts = 3 }) {
+  if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
+  let evaluated = await evaluateHead(github, context, headSha);
+  for (let attempt = 1; evaluated; attempt++) {
+    const again = await evaluateHead(github, context, headSha);
+    if (again?.snapshot === evaluated.snapshot) break;
+    evaluated = again;
+    if (attempt >= attempts) throw new Error(`Reviews on ${headSha} kept changing; the next signal re-evaluates it.`);
+  }
   if (!evaluated) {
-    core.info(`PR #${number} is not an open ${BASE} pull request; nothing to publish.`);
+    core.info(`No open ${BASE} pull request currently has head ${headSha}; nothing to publish.`);
     return null;
   }
-  const { pr, result, external } = evaluated;
-  const { data: current } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
-  if (current.head.sha !== pr.head.sha) {
-    core.info(`PR #${number} head moved during evaluation; the newer head's own event re-evaluates it.`);
-    return null;
-  }
-  const conclusion = result.ok ? "success" : "failure";
-  const output = { title: result.ok ? "Maintainer approval satisfied" : "Maintainer approval required",
-    summary: result.summary };
+  const external = "maintainer-approval:" + crypto.createHash("sha256")
+    .update(JSON.stringify({ snapshot: evaluated.snapshot, ok: evaluated.ok, summary: evaluated.summary }))
+    .digest("hex");
+  const conclusion = evaluated.ok ? "success" : "failure";
+  const output = { title: evaluated.ok ? "Maintainer approval satisfied" : "Maintainer approval required",
+    summary: evaluated.summary };
   const existing = (await github.paginate(github.rest.checks.listForRef, {
-    ...context.repo, ref: pr.head.sha, check_name: CONTEXT, filter: "all", per_page: 100,
+    ...context.repo, ref: headSha, check_name: CONTEXT, filter: "all", per_page: 100,
   })).filter(ownedCheck);
   await github.rest.checks.create({
-    ...context.repo, name: CONTEXT, head_sha: pr.head.sha, external_id: external,
+    ...context.repo, name: CONTEXT, head_sha: headSha, external_id: external,
     status: "completed", conclusion, output,
     details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
   });
+  // Settle earlier owned runs on this head so a stale success never coexists
+  // with a newer failure.
   for (const check of existing) {
     if (check.conclusion === conclusion && check.external_id === external) continue;
     await github.rest.checks.update({
@@ -125,25 +144,8 @@ async function publish({ github, context, core, number }) {
       status: "completed", conclusion, output,
     });
   }
-  core.info(`PR #${number} ${pr.head.sha}: ${conclusion} - ${result.summary}`);
-  return { number, head: pr.head.sha, conclusion };
+  core.info(`${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")}): ${conclusion} - ${evaluated.summary}`);
+  return { head: headSha, numbers: evaluated.numbers, conclusion };
 }
 
-// Review events arrive through a workflow_run bridge whose payload is not
-// trusted for decisions; it only selects which open dev PRs to re-evaluate.
-async function reconcileHead({ github, context, core, headSha, numbers = [] }) {
-  if (!/^[0-9a-f]{40}$/.test(String(headSha || ""))) throw new Error("Invalid head commit.");
-  const open = await github.paginate(github.rest.pulls.list, {
-    ...context.repo, state: "open", base: BASE, per_page: 100,
-  });
-  const selected = new Set(numbers.filter((n) => Number.isSafeInteger(n) && n > 0));
-  for (const pr of open) if (pr.head.sha === headSha) selected.add(pr.number);
-  const results = [];
-  for (const number of [...selected].sort((a, b) => a - b)) {
-    results.push(await publish({ github, context, core, number }));
-  }
-  if (!results.length) core.info(`No open ${BASE} pull request currently has head ${headSha}.`);
-  return results;
-}
-
-module.exports = { CONTEXT, parseRoster, decide, publish, reconcileHead };
+module.exports = { CONTEXT, parseRoster, decide, publishHead };

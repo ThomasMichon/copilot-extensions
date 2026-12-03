@@ -6,7 +6,12 @@
 # can only withhold the signal, which leaves required checks missing rather
 # than passing. `pull_request_target` is deliberately not used: public
 # repositories restrict it unless an Actions policy allows it.
+#
+# The run name carries a push's previous head so consumers can re-evaluate
+# pull requests left on it. It is only a selection hint: consumers validate
+# its shape and re-read every PR from the API.
 name: Pull request signal
+run-name: Pull request signal ${{ github.event.before }}
 
 on:
   pull_request:

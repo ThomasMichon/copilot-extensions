@@ -22,8 +22,14 @@
 # If a first-time contributor's signal run is waiting for approval, dispatch
 # this workflow manually with the PR number.
 #
-# The job is deliberately NOT named `maintainer-approval`: the required
-# context is the check run this job creates, and a job of the same name would
+# Check runs belong to a commit, so the decision is published per head SHA and
+# aggregates every open dev PR on that head. Both entrypoints resolve to heads
+# first and then serialize publication per head (a newer pending run for the
+# same head supersedes an older one, and always re-reads current state), so
+# an older evaluation can never settle after a newer one.
+#
+# The jobs are deliberately NOT named `maintainer-approval`: the required
+# context is the check run these jobs create, and a job of the same name would
 # report its own (always-successful) status under that context.
 name: Maintainer approval
 
@@ -43,16 +49,38 @@ permissions:
   pull-requests: read
   checks: write
 
-concurrency:
-  group: >-
-    maintainer-approval-${{ github.repository }}-${{
-      inputs.pull_request_number ||
-      github.event.workflow_run.head_sha }}
-  cancel-in-progress: false
-
 jobs:
+  resolve:
+    name: resolve-maintainer-approval-heads
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      heads: ${{ steps.resolve.outputs.heads }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions
+      - name: Resolve open dev pull request heads from the API
+        id: resolve
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const { pulls } = await require("./.github/actions/pr-signal.cjs").resolvePulls({ github, context, base: "dev" });
+            core.setOutput("heads", JSON.stringify([...new Set(pulls.map((pr) => pr.head_sha))].sort()));
+
   evaluate:
     name: evaluate-maintainer-approval
+    needs: resolve
+    if: needs.resolve.outputs.heads != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        head: ${{ fromJSON(needs.resolve.outputs.heads) }}
+    concurrency:
+      group: maintainer-approval-${{ github.repository }}-${{ matrix.head }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -63,18 +91,10 @@ jobs:
           sparse-checkout: .github/actions
       - name: Publish maintainer-approval check
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          HEAD_SHA: ${{ matrix.head }}
         with:
           script: |
-            const gate = require("./.github/actions/maintainer-approval.cjs");
-            if (context.eventName === "workflow_run") {
-              const run = context.payload.workflow_run;
-              const numbers = (run.pull_requests || []).map((pr) => pr.number);
-              await gate.reconcileHead({ github, context, core, headSha: run.head_sha, numbers });
-              return;
-            }
-            const raw = context.payload.inputs.pull_request_number;
-            if (!/^[1-9][0-9]*$/.test(String(raw || "").trim())) {
-              core.setFailed(`Invalid pull request number: ${raw}`);
-              return;
-            }
-            await gate.publish({ github, context, core, number: Number(raw) });
+            await require("./.github/actions/maintainer-approval.cjs").publishHead({
+              github, context, core, headSha: process.env.HEAD_SHA,
+            });

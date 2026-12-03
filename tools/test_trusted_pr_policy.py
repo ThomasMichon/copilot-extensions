@@ -66,14 +66,12 @@ const github = {
 };
 github.constructor = function() { return github; };
 global.setTimeout = resolve => { resolve(); return 0; };
-const context = {
-  repo: { owner: "owner", repo: "project" },
-  payload: { pull_request: {
-    number: 1, user: { login: input.author }, base: { ref: "dev" }, head: { sha: "a".repeat(40) },
-    updated_at: new Date(Date.now() - 300_000).toISOString(),
-  } },
-};
-process.env.ALLOWED_LOGIN = "owner";
+// The guard runs from workflow_run, so the PR identity arrives as step env
+// resolved from the API, never from an event payload.
+const context = { repo: { owner: "owner", repo: "project" }, payload: {} };
+Object.assign(process.env, {
+  ALLOWED_LOGIN: "owner", PR_AUTHOR: input.author, PR_NUMBER: "1", PR_HEAD: "a".repeat(40),
+});
 const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
 new AsyncFunction("github", "core", "context", input.script)(github, core, context)
   .then(() => process.stdout.write(JSON.stringify(result)))
@@ -89,33 +87,54 @@ new AsyncFunction("github", "core", "context", input.script)(github, core, conte
     return result
 
 
+def step(job, name):
+    return next(s for s in job["steps"] if s.get("name") == name)
+
+
+GUARD_STEP = "Check protected-path changes are submitted by the repo owner"
+STATUS_STEP = "Determine collaborator / Maintainer status"
+REQUEST_STEP = "Request Copilot review as a licensed Maintainer account"
+
+
 def test_one_trusted_entry_point_preserves_both_checks(workflow):
     triggers = workflow.get("on", workflow.get(True))
-    assert set(triggers) == {"pull_request_target", "push", "workflow_dispatch"}
+    assert set(triggers) == {"workflow_run", "push", "workflow_dispatch"}
     assert workflow["name"] == "Workflow lockdown guard"
-    assert triggers["pull_request_target"]["branches"] == ["dev"]
-    assert set(triggers["pull_request_target"]["types"]) == {
-        "opened", "reopened", "synchronize", "edited", "ready_for_review", "labeled", "unlabeled",
+    assert triggers["workflow_run"] == {
+        "workflows": ["Pull request signal"], "types": ["completed"],
     }
     assert not (WORKFLOW.parent / "copilot-review-gate.yml").exists()
     assert "concurrency" not in workflow
     assert workflow["permissions"] == {"contents": "read", "pull-requests": "read"}
-    guard = workflow["jobs"]["workflow-lockdown-guard"]
-    assert guard["name"] == "workflow-lockdown-guard"
-    assert "needs" not in guard
-    assert guard["if"] == "github.event_name == 'pull_request_target'"
-    assert all("uses" not in step or "checkout" not in step["uses"] for step in guard["steps"])
-    review = workflow["jobs"]["request-review"]
-    assert review["name"] == "request-review-if-maintainer"
+    jobs = workflow["jobs"]
+    resolve = jobs["resolve"]
+    assert resolve["name"] == "resolve-pull-requests"
+    assert "github.event_name == 'workflow_run'" in resolve["if"]
+    guard = jobs["workflow-lockdown-guard"]
+    assert guard["name"] == "evaluate-workflow-lockdown (#${{ matrix.pr.number }})"
+    assert guard["needs"] == "resolve"
+    assert guard["if"] == "needs.resolve.outputs.pulls != '[]'"
+    review = jobs["request-review"]
+    assert review["name"] == "request-review-if-maintainer (#${{ matrix.pr.number }})"
+    assert review["needs"] == "resolve"
+    assert review["if"] == (
+        "github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'"
+    )
     assert review["concurrency"]["cancel-in-progress"] is False
-    assert "github.event.pull_request.number" in review["concurrency"]["group"]
-    assert "github.event.changes.base" in review["if"]
+    assert "matrix.pr.number" in review["concurrency"]["group"]
     assert review["permissions"] == {
         "contents": "read", "issues": "read", "pull-requests": "read",
     }
-    assert all("uses" not in step or "checkout" not in step["uses"] for step in review["steps"])
-    assert review["steps"][1]["if"] == "steps.status.outputs.is_maintainer == 'true'"
-    assert review["steps"][1]["with"]["github-token"] == "${{ secrets.MAINTAINER_REVIEW_PAT }}"
+    # Every checkout is the trusted workflow revision; PR content is never checked out.
+    for job in jobs.values():
+        for item in job["steps"]:
+            if "checkout" in item.get("uses", ""):
+                assert "workflow_sha" in item["with"]["ref"]
+                assert item["with"]["persist-credentials"] is False
+    assert all("checkout" not in item.get("uses", "") for item in review["steps"])
+    request = step(review, REQUEST_STEP)
+    assert request["if"] == "steps.status.outputs.is_maintainer == 'true'"
+    assert request["with"]["github-token"] == "${{ secrets.MAINTAINER_REVIEW_PAT }}"
 
 
 @pytest.mark.parametrize("file", [
@@ -125,13 +144,13 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow):
     {"filename": "moved.yml", "previous_filename": ".github/workflows/ci.yml"},
 ])
 def test_outsider_cannot_modify_or_rename_protected_content(workflow, file):
-    script = workflow["jobs"]["workflow-lockdown-guard"]["steps"][0]["with"]["script"]
+    script = step(workflow["jobs"]["workflow-lockdown-guard"], GUARD_STEP)["with"]["script"]
     assert execute_script(script, files=[file])["failures"]
     assert not execute_script(script, files=[file], author="owner")["failures"]
 
 
 def test_ordinary_contribution_and_file_cap_preserve_admission(workflow):
-    script = workflow["jobs"]["workflow-lockdown-guard"]["steps"][0]["with"]["script"]
+    script = step(workflow["jobs"]["workflow-lockdown-guard"], GUARD_STEP)["with"]["script"]
     assert not execute_script(script, files=[{"filename": "src/feature.py"}])["failures"]
     files = [{"filename": f"src/{i}.py"} for i in range(3000)]
     assert execute_script(script, files=files, author="owner")["failures"]
@@ -144,13 +163,13 @@ def test_ordinary_contribution_and_file_cap_preserve_admission(workflow):
 def test_review_billing_stays_limited_to_invited_maintainers(
     workflow, author, collaborator, expected,
 ):
-    script = workflow["jobs"]["request-review"]["steps"][0]["with"]["script"]
+    script = step(workflow["jobs"]["request-review"], STATUS_STEP)["with"]["script"]
     result = execute_script(script, author=author, collaborator=collaborator)
     assert result["outputs"]["is_maintainer"] == expected
 
 
 def test_review_request_failure_reports_backoff_and_fails_the_step(workflow):
-    script = workflow["jobs"]["request-review"]["steps"][1]["with"]["script"]
+    script = step(workflow["jobs"]["request-review"], REQUEST_STEP)["with"]["script"]
     result = execute_script(script, request_error=True)
     assert result["failures"] == ["Could not request Copilot review: rate limited"]
     assert len(result["warnings"]) == 1
@@ -159,7 +178,7 @@ def test_review_request_failure_reports_backoff_and_fails_the_step(workflow):
 
 
 def test_review_request_success_uses_the_same_embedded_script(workflow):
-    script = workflow["jobs"]["request-review"]["steps"][1]["with"]["script"]
+    script = step(workflow["jobs"]["request-review"], REQUEST_STEP)["with"]["script"]
     result = execute_script(script)
     assert not result["failures"]
     assert result["requested"] is True

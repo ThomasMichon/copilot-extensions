@@ -48,13 +48,25 @@ test("signal PR numbers are re-read and dropped once closed or retargeted", asyn
   assert.deepEqual(pulls.map((p) => [p.number, p.head_sha]), [[5, OTHER]]);
 });
 
+test("a push away from a shared head also selects the peer left on the departed head", async () => {
+  const NEW = "c".repeat(40);
+  const { github } = fakeGithub([pr(1, NEW), pr(2, HEAD), pr(3, OTHER)]);
+  const context = runContext({ head_sha: NEW, pull_requests: [{ number: 1 }],
+    display_title: `Pull request signal ${HEAD}` });
+  const { pulls } = await signal.resolvePulls({ github, context, base: "dev" });
+  assert.deepEqual(pulls.map((p) => [p.number, p.head_sha]), [[1, NEW], [2, HEAD]]);
+  for (const display_title of ["Pull request signal ", "Pull request signal main", `x ${HEAD}`]) {
+    assert.equal(signal.selection(runContext({ head_sha: NEW, display_title })).departedSha, null);
+  }
+});
+
 test("rejects other triggering workflows, malformed heads and dispatch numbers", () => {
   assert.throws(() => signal.selection({ eventName: "workflow_run", payload: { workflow_run: { name: "CI", head_sha: HEAD } } }));
   assert.throws(() => signal.selection(runContext({ head_sha: "main" })));
   assert.throws(() => signal.selection({ eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "1;x" } } }));
   assert.throws(() => signal.selection({ eventName: "pull_request_target", payload: {} }));
   assert.deepEqual(signal.selection({ eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "12" } } }),
-    { headSha: null, numbers: [12] });
+    { headSha: null, departedSha: null, numbers: [12] });
 });
 
 test("finishCheck passes only when the PR is still open on the evaluated head", async () => {

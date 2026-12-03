@@ -57,17 +57,20 @@ test("Maintainer author passes with a Copilot review on the current head only", 
   assert.equal(gate.decide(pr("alice"), [review("Copilot", "COMMENTED", HEAD, "User")], ROSTER).ok, false);
 });
 
-function fakeGithub({ author = "carol", head = HEAD, heads, reviews = [], checks = [], open } = {}) {
-  const calls = { created: [], updated: [] };
-  const sequence = heads || [head, head];
-  let pulls = 0;
-  const list = (data) => Object.assign(async () => ({ data }), { data });
+// `state` is consulted on every API call, so tests can mutate it between reads.
+function fakeGithub(state) {
+  const calls = { created: [], updated: [], reads: 0 };
+  const list = (fn) => Object.assign(async (args) => ({ data: fn(args) }), { fn });
   const rest = {
     pulls: {
-      get: async () => ({ data: { state: "open", base: { ref: "dev" }, user: user(author),
-        head: { sha: sequence[Math.min(pulls++, sequence.length - 1)] } } }),
-      listReviews: list(reviews),
-      list: list(open || [{ number: 7, head: { sha: head } }]),
+      list: list(() => state.prs.map((p) => ({ number: p.number, head: { sha: p.head } }))),
+      get: async ({ pull_number }) => {
+        calls.reads++;
+        state.onRead?.(calls.reads);
+        const p = state.prs.find((x) => x.number === pull_number);
+        return { data: { state: "open", base: { ref: "dev" }, user: user(p.author), head: { sha: p.head } } };
+      },
+      listReviews: list(({ pull_number }) => state.prs.find((x) => x.number === pull_number).reviews || []),
     },
     repos: {
       getContent: async ({ ref }) => {
@@ -76,24 +79,24 @@ function fakeGithub({ author = "carol", head = HEAD, heads, reviews = [], checks
       },
     },
     checks: {
-      listForRef: list(checks),
+      listForRef: list(() => state.checks || []),
       create: async (args) => { calls.created.push(args); },
       update: async (args) => { calls.updated.push(args); },
     },
   };
-  const github = { rest, paginate: async (method) => method.data };
+  const github = { rest, paginate: async (method, args) => (await method(args)).data };
   return { github, calls };
 }
 
 const context = { repo: { owner: "o", repo: "r" }, serverUrl: "https://github.com", runId: 1 };
 const core = { info() {} };
 
-test("publish creates a failing check and settles older owned runs on the head", async () => {
+test("publishHead creates a failing check and settles older owned runs on the head", async () => {
   const owned = { id: 11, name: gate.CONTEXT, app: { slug: "github-actions" },
     external_id: "maintainer-approval:" + "0".repeat(64), conclusion: "success" };
   const foreign = { id: 12, name: gate.CONTEXT, app: { slug: "github-actions" }, external_id: "", conclusion: "success" };
-  const { github, calls } = fakeGithub({ checks: [owned, foreign] });
-  const result = await gate.publish({ github, context, core, number: 7 });
+  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }], checks: [owned, foreign] });
+  const result = await gate.publishHead({ github, context, core, headSha: HEAD });
   assert.equal(result.conclusion, "failure");
   assert.equal(calls.created.length, 1);
   assert.equal(calls.created[0].head_sha, HEAD);
@@ -101,22 +104,47 @@ test("publish creates a failing check and settles older owned runs on the head",
   assert.deepEqual(calls.updated.map((u) => [u.check_run_id, u.conclusion]), [[11, "failure"]]);
 });
 
-test("publish succeeds on a current-head Maintainer approval", async () => {
-  const { github, calls } = fakeGithub({ reviews: [review("alice", "APPROVED")] });
-  assert.equal((await gate.publish({ github, context, core, number: 7 })).conclusion, "success");
+test("publishHead succeeds on a current-head Maintainer approval and ignores other heads", async () => {
+  const { github, calls } = fakeGithub({ prs: [
+    { number: 7, author: "carol", head: HEAD, reviews: [review("alice", "APPROVED")] },
+    { number: 8, author: "carol", head: OLD },
+  ] });
+  const result = await gate.publishHead({ github, context, core, headSha: HEAD });
+  assert.deepEqual([result.conclusion, result.numbers], ["success", [7]]);
   assert.equal(calls.created[0].conclusion, "success");
 });
 
-test("publish skips when the head moves during evaluation", async () => {
-  const { github, calls } = fakeGithub({ heads: [HEAD, OLD] });
-  assert.equal(await gate.publish({ github, context, core, number: 7 }), null);
+test("every open PR sharing the head must pass, whichever PR triggered the run", async () => {
+  const { github, calls } = fakeGithub({ prs: [
+    { number: 7, author: "carol", head: HEAD, reviews: [review("alice", "APPROVED")] },
+    { number: 8, author: "dave", head: HEAD },
+  ] });
+  const result = await gate.publishHead({ github, context, core, headSha: HEAD });
+  assert.deepEqual([result.conclusion, result.numbers], ["failure", [7, 8]]);
+  assert.match(calls.created[0].output.summary, /#8: PR author dave is not a Maintainer/);
+});
+
+test("a review landing mid-evaluation is settled from the newer snapshot", async () => {
+  const pr7 = { number: 7, author: "carol", head: HEAD, reviews: [review("alice", "APPROVED")] };
+  const state = { prs: [pr7], onRead: (n) => {
+    if (n === 2) pr7.reviews = [review("alice", "APPROVED"), review("bob", "CHANGES_REQUESTED")];
+  } };
+  const { github, calls } = fakeGithub(state);
+  assert.equal((await gate.publishHead({ github, context, core, headSha: HEAD })).conclusion, "failure");
+  assert.equal(calls.created.length, 1);
+  assert.match(calls.created[0].output.summary, /bob/);
+});
+
+test("publishHead gives up rather than settling while reviews keep changing", async () => {
+  const pr7 = { number: 7, author: "carol", head: HEAD, reviews: [] };
+  const { github, calls } = fakeGithub({ prs: [pr7], onRead: (n) => { pr7.reviews = [review("dave", "APPROVED", HEAD + n)]; } });
+  await assert.rejects(gate.publishHead({ github, context, core, headSha: HEAD }), /kept changing/);
   assert.equal(calls.created.length, 0);
 });
 
-test("reconcileHead re-evaluates open dev PRs matching the reviewed head", async () => {
-  const { github, calls } = fakeGithub({ open: [{ number: 7, head: { sha: HEAD } }, { number: 8, head: { sha: OLD } }] });
-  const results = await gate.reconcileHead({ github, context, core, headSha: HEAD });
-  assert.deepEqual(results.map((r) => r.number), [7]);
-  assert.equal(calls.created.length, 1);
-  await assert.rejects(gate.reconcileHead({ github, context, core, headSha: "not-a-sha" }), /Invalid head/);
+test("publishHead publishes nothing once no open PR has the head", async () => {
+  const { github, calls } = fakeGithub({ prs: [{ number: 8, author: "carol", head: OLD }] });
+  assert.equal(await gate.publishHead({ github, context, core, headSha: HEAD }), null);
+  assert.equal(calls.created.length, 0);
+  await assert.rejects(gate.publishHead({ github, context, core, headSha: "not-a-sha" }), /Invalid head/);
 });

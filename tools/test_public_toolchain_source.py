@@ -507,7 +507,6 @@ def test_ci_artifact_scopes_keep_existing_bounded_platform_recipes() -> None:
 
 @pytest.mark.parametrize("workflow,job_name,step_name", [
     ("ci.yml", "checks", "Required source metadata contract tests"),
-    ("source-attribution-departures.yml", "refresh-departed-source-attribution", "Install locked metadata parser without lifecycle scripts"),
     ("workflow-lockdown-guard.yml", "source-attribution", "Install locked metadata parser without lifecycle scripts"),
     ("workflow-lockdown-guard.yml", "refresh-source-attribution", "Install locked metadata parser without lifecycle scripts"),
 ])
