@@ -297,7 +297,7 @@ def build_runtimes(
                 "'accepted':len(self.accepted),'settlers':len(self._settlers)})+'\\n')\n"
                 "            while self._settlers:",
             )
-            needle = "    async def output(self, message):\n"
+            needle = "    async def output(self, message: dict[str, Any]) -> None:\n"
             assert body.count(needle) == 1
             backend.write_text(body.replace(
                 needle,
