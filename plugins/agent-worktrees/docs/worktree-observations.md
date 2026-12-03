@@ -79,6 +79,26 @@ always observe Git directly (`display_observation_memo`). Its tests budget Git
 starts for an hour of unchanged 30-second sweeps per tier and check that each
 stamp change, the dirty backstop and point refreshes observe Git again.
 
+Native cold/warm cost of that observation stage is an explicit diagnostic, not
+a CI gate. Prepare the isolated environment with
+`python tools/run-plugin-tests.py agent-worktrees --prepare-only`, select its
+platform interpreter, then run against a **fresh** directory:
+
+```text
+<isolated-python> tools/performance/roster_observation_probe.py --run-dir <new-owned-directory>
+```
+
+It builds a real repository with linked worktrees (default rosters of 10 and
+40), classifies each one per sweep directly and under each display tier, and
+writes `report.json` with per-sweep monotonic wall time, process CPU, reaped
+child CPU (unavailable on Windows) and Git starts, plus p50/p95/p99/max for the
+warm sweeps (p95 needs 20 and p99 needs 100 samples, otherwise each is labeled
+insufficient for tail qualification). Indexes are settled before measuring so
+racy index rewrites do not masquerade as changed stamps. The display memo's
+clock advances by `--interval` per sweep; the classification memo keeps real
+time. Session, multiplexer, configuration and publication stages and any
+visible frame are reported unavailable.
+
 Selected facts also omit machine/environment naming snapshots. The selected
 record's observation incarnation uses project, exact worktree ID and its required
 creation nonce, not reporter names. Renaming or withdrawing row names therefore
