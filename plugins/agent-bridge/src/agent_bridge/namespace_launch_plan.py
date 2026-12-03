@@ -146,20 +146,31 @@ def _stat(path: str | Path | None, *, follow: bool = True) -> tuple[int, ...] | 
     if path is None:
         return None
     try:
-        value = os.stat(path, follow_symlinks=follow)
+        return _signature(os.stat(path, follow_symlinks=follow))
     except OSError:
         return None
-    return (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns)
 
 
 def _listing(directory: Path) -> tuple[Any, ...] | None:
+    """Return the entries' lstat signatures, or ``None`` when the directory is absent.
+
+    Any other failure raises: a directory that can be searched but not listed
+    would otherwise hide gate edits behind a constant signature, so the
+    fingerprint must become unavailable instead.
+    """
     try:
-        with os.scandir(directory) as entries:
-            return tuple(sorted(
-                (entry.name, _stat(entry.path, follow=False)) for entry in entries
-            ))
-    except OSError:
+        entries = os.scandir(directory)
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    with entries:
+        return tuple(sorted(
+            (entry.name, _signature(os.stat(entry.path, follow_symlinks=False)))
+            for entry in entries
+        ))
+
+
+def _signature(value: os.stat_result) -> tuple[int, ...]:
+    return (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns)
 
 
 def _read(path: Path) -> str | None:
@@ -349,7 +360,7 @@ class NamespaceLaunchPlanner:
             scripts / "installation-context",
             scripts / "_bootstrap_python",
         ):
-            add(str(directory), _listing(directory))
+            add(str(directory), _stat(directory, follow=False), _listing(directory))
         module = self._context_module(scripts / "installation-context")
         for check in plan.checks:
             parsed = _parse_check(check)

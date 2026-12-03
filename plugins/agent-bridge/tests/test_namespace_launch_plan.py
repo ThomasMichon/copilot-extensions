@@ -224,6 +224,21 @@ async def test_preferred_interpreter_becoming_executable_returns_to_gate(
 
 
 @pytest.mark.asyncio
+async def test_unlistable_gate_directory_never_replays(provider: Provider) -> None:
+    if sys.platform != "win32" and os.geteuid() == 0:
+        pytest.skip("root bypasses directory read permission")
+    scripts = provider.payload / "scripts"
+    scripts.chmod(0o311)
+    try:
+        planner, runner = _planner(provider), Runner()
+        await _calls(planner, provider, runner, 4)
+    finally:
+        scripts.chmod(0o755)
+
+    assert provider.passes == 4
+
+
+@pytest.mark.asyncio
 async def test_check_evaluation_writes_no_bytecode_into_payload(
     provider: Provider, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
