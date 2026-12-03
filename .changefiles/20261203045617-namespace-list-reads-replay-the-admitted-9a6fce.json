@@ -1,0 +1,21 @@
+{
+  "comment": "Namespace-list reads replay the admitted runtime launch while the gate's reported admission inputs are unchanged, instead of re-running the full shell runtime gate on every periodic poll; runtime gates honor an opt-in launch-plan request.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

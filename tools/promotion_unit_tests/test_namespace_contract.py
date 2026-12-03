@@ -146,6 +146,11 @@ def contract(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> NamespaceContract:
     module(f"{bridge}.transport", PluginRef=object, SpawnTarget=object)
     module(f"{bridge}.reader_command", OwnedReaderCommand=object)
     module(
+        f"{bridge}.namespace_launch_plan",
+        NamespaceLaunchPlanner=lambda: SimpleNamespace(),
+        ObservedRun=object,
+    )
+    module(
         f"{bridge}.reader_observation",
         ReaderCpuObservation=lambda prefix: SimpleNamespace(),
     )
