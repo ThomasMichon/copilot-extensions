@@ -141,9 +141,10 @@ async def request_via_socket(socket_path: str | Path, request: dict) -> dict | N
         if admission is not None:
             req["generation"] = admission.generation
             req["runtime_root"] = admission.root
-    # A 32 MiB embedded artifact expands under base64 and JSON framing.
+    # Allow nested JSON escaping and the duplicated structured channel: up to
+    # 8x a 32 MiB upstream frame, including non-ASCII escape expansion.
     reader, writer, token = await _connect(
-        socket_path, limit=64 * 1024 * 1024 if application else None,
+        socket_path, limit=256 * 1024 * 1024 if application else None,
     )
     sent = False
     try:

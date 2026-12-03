@@ -90,7 +90,7 @@ def test_lost_reply_after_application_write_preserves_uncertainty(monkeypatch, c
             pass
 
     async def connect(handle, *, limit=None):
-        assert limit == 64 * 1024 * 1024
+        assert limit == 256 * 1024 * 1024
         return Reader(), Writer(), None
 
     monkeypatch.setattr(ipc, "_connect", connect)

@@ -1449,8 +1449,9 @@ cold path with `--no-serve` or `AGENT_MCP_NO_SERVE=1`.
   and decode an embedded resource's `blob` as base64 or use its `text` verbatim.
   A `resource_link` remains a link, not proof its contents were downloaded;
   retrieving it requires the caller's normal authorization. Avoid printing
-  binary artifact payloads into logs. Resident call replies accept up to 64 MiB
-  of framed JSON; upstream transport limits still apply.
+  binary artifact payloads into logs. Resident call replies accept up to 256 MiB
+  of framed JSON, allowing nested escaping and the structured channel for a
+  32 MiB upstream frame; upstream transport limits still apply.
 - **Errors** are a non-zero exit + a stderr message. The wait is bounded by the
   config `timeout`, so a dead or silent upstream fails fast instead of hanging.
 - **Honors the full `decorators:` stack**, including `gate`/`input_gate`'s

@@ -397,7 +397,8 @@ of speaking JSON-RPC.
   execution before effects, and older clients retain legacy replies. Do not
   dump binary payloads into logs. Links
   are not fetched automatically and confer no additional access. Resident call
-  replies accept up to 64 MiB of framed JSON; upstream limits still apply.
+  replies accept up to 256 MiB of framed JSON for nested escaping and the
+  structured channel of a 32 MiB upstream frame; upstream limits still apply.
   A tool error is a non-zero exit + a stderr message -- never a hang
   (the wait is bounded by the config `timeout`).
 

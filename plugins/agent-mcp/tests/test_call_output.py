@@ -127,17 +127,25 @@ def test_resident_authentication_refusal_precedes_pool(tmp_path, monkeypatch):
     pool.call.assert_not_called()
 
 
-def test_large_resident_result_uses_artifact_sized_frame(monkeypatch):
+@pytest.mark.parametrize("escaped", [False, True])
+def test_large_resident_result_uses_artifact_sized_frame(monkeypatch, escaped):
     # Above asyncio's default 64 KiB, without logging any encoded artifact bytes.
     result = _artifact_result("text")
     result["content"][0]["resource"]["text"] = "synthetic" * 10_000
-    response = {"ok": True, "content": client.result_output(result), "structured": None, "isError": False}
+    if escaped:
+        result = _artifact_result("link")
+        result["structuredContent"] = {"escaped": '"' * (12 * 1024 * 1024)}
+        assert len(json.dumps(result).encode()) < 32 * 1024 * 1024
+    response = {"ok": True, "content": client.result_output(result),
+                "structured": client.result_structured(result), "isError": False}
     limits = []
 
     async def connect(path, *, limit=None):
         limits.append(limit)
         reader = asyncio.StreamReader(limit=limit)
-        reader.feed_data((json.dumps(response) + "\n").encode())
+        frame = (json.dumps(response) + "\n").encode()
+        assert not escaped or len(frame) > 64 * 1024 * 1024
+        reader.feed_data(frame)
         reader.feed_eof()
         return reader, SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(),
                                       wait_closed=AsyncMock()), None
@@ -150,8 +158,9 @@ def test_large_resident_result_uses_artifact_sized_frame(monkeypatch):
     monkeypatch.setattr(incoming, "ensure_current", lambda path: None)
     monkeypatch.setattr(execution_context, "request_fields", lambda *a: {})
     reply = asyncio.run(ipc.request_via_socket("unused", {"op": "call", "bridge": "example"}))
-    assert limits == [64 * 1024 * 1024]
-    assert json.loads(reply["content"]) == result
+    assert limits == [256 * 1024 * 1024]
+    assert bool(json.loads(reply["content"]) == result)
+    assert bool(reply["structured"] == result.get("structuredContent"))
 
 
 @pytest.mark.parametrize("advertised", [None, "future", "mcp-result/v1"])
