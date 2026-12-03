@@ -1,0 +1,9 @@
+{
+  "comment": "Index rare spawn-reservation and execution-wake states so supervisor polls stop reading the full reservation history on every tick.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

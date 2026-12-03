@@ -742,6 +742,23 @@ def run_queue_schema_migrations(
         "CREATE INDEX IF NOT EXISTS idx_spawn_res_allocation"
         " ON spawn_reservations(allocation_reservation_key)"
     )
+    # Supervisors poll for reservations awaiting native release or holding a
+    # conclusion. Both are rare, so these indexes keep each poll from reading
+    # every historical reservation that shares the requested state.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_native_release_pending"
+        " ON spawn_reservations(native_release_pending, state)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_conclusion"
+        " ON spawn_reservations(conclusion_state, state) WHERE conclusion_state IS NOT NULL"
+    )
+    # Pool accountability groups all reservation history by task; covering the
+    # grouped columns avoids one table-row read per historical reservation.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_spawn_res_task_creation"
+        " ON spawn_reservations(task_id, creation_key)"
+    )
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute("DROP INDEX IF EXISTS idx_spawn_res_exclusive_active")
