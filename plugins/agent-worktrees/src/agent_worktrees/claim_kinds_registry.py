@@ -42,6 +42,7 @@ from dropin_registry import EntryDecision, Finding, scan_directory
 
 from . import config as cfg
 from .claims_rank import DEFAULT_PECKING_ORDER
+from .config_cache import memoize_in_scope
 
 #: Same env-var name the Worktree Picker's own pivot registry uses for the
 #: installed-plugins root (`pivot_manifest.PLUGINS_ROOT_ENV`) -- not
@@ -146,7 +147,7 @@ def discover_claim_kind_contributions(
     Inside an opted-in config-cache scope (the resident status monitor's
     TTL-bounded per-project session) one scan is shared by every roster row;
     every other caller scans fresh."""
-    return list(cfg.memoize_in_scope(
+    return list(memoize_in_scope(
         _scan_claim_kind_contributions, installed_plugins_dir(plugins_root),
     ))
 
