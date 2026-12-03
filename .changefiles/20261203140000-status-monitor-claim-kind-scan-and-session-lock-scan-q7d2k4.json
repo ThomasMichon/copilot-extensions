@@ -1,0 +1,9 @@
+{
+  "comment": "Share one claim-kind drop-in scan per resident status-monitor roster publish instead of two scans per worktree row, and read session-state lock names with one scandir pass, cutting the monitor's per-sweep CPU.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
