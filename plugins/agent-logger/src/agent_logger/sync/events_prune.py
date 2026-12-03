@@ -231,6 +231,10 @@ def _scan_cutoff(
                 first_sig = sig
             last_sig = sig
 
+            # Only root-session (non-sub-agent) events advance main-session boundaries.
+            if ev.get("agentId"):
+                continue
+
             if ev_type == "assistant.message":
                 if compaction_tail_keep > 0:
                     recent_assistant.append(idx)
@@ -239,12 +243,13 @@ def _scan_cutoff(
                 recent_assistant.clear()
             elif _is_applied_compaction(ev):
                 last_compaction_line = idx
+                floor = last_clear_line if last_clear_line is not None else 0
                 if compaction_tail_keep <= 0:
-                    last_compaction_cutoff = idx
+                    last_compaction_cutoff = max(floor, idx)
                 elif len(recent_assistant) >= compaction_tail_keep:
-                    last_compaction_cutoff = recent_assistant[0]
+                    last_compaction_cutoff = max(floor, recent_assistant[0])
                 else:
-                    last_compaction_cutoff = 0
+                    last_compaction_cutoff = floor
 
     if include_active_window:
         return (
