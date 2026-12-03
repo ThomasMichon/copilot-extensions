@@ -298,3 +298,25 @@ def test_ready_command_admits_exact_prepared_application(
         "samples_seconds": samples, "network": "disabled", "runtime_python": "3.10.20",
         "bootstrap_python": "3.11.18", "uv_calls": len(lookups),
     }))
+    if host == "bash" and scenario == "namespaced" and os.name != "nt":
+        # A namespace poller may request the admitted launch once and replay it.
+        proof.unlink()
+        planned = subprocess.run(
+            command, env={**env, "COPILOT_EXTENSIONS_LAUNCH_PLAN": "v1"}, cwd=tmp_path,
+            capture_output=True, text=True, encoding="utf-8", timeout=35, creationflags=HEADLESS,
+        )
+        assert planned.returncode == 0 and not proof.exists(), planned.stdout + planned.stderr
+        plan = json.loads(planned.stdout)
+        assert plan["contract"] == "copilot-extensions.launch-plan/v1"
+        assert (plan["runtimeRoot"], plan["cwd"], plan["argv"][0]) == (str(root), str(tmp_path), str(python))
+        assert [check[0] for check in plan["checks"]] == ["status", "validate"]
+        assert "COPILOT_EXTENSIONS_LAUNCH_PLAN" not in plan["environment"]
+        admitted = uv_log.read_text(encoding="utf-8"), calls.read_text(encoding="utf-8")
+        replayed = subprocess.run(
+            plan["argv"], env=plan["environment"], cwd=plan["cwd"], input=native_input,
+            capture_output=True, text=True, encoding="utf-8", timeout=35, creationflags=HEADLESS,
+        )
+        assert replayed.returncode == int(env["APPLICATION_RESULT"]), replayed.stdout + replayed.stderr
+        assert replayed.stdout.strip() == "application stdout"
+        assert (uv_log.read_text(encoding="utf-8"), calls.read_text(encoding="utf-8")) == admitted
+        assert json.loads(proof.read_text(encoding="utf-8"))["context"] == str(context)

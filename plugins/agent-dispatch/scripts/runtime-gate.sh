@@ -27,6 +27,15 @@ trap 'dispatch_entry_unhandled "$?"' ERR
 
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
+# Launch-plan contract: v1
+# A namespace poller may request this, then replay the reported launch while
+# every reported admission input is unchanged; never inherit the request.
+LAUNCH_PLAN="${COPILOT_EXTENSIONS_LAUNCH_PLAN:-}"
+unset COPILOT_EXTENSIONS_LAUNCH_PLAN
+LAUNCH_PLAN_EMITTER='import json,os,sys
+a=sys.argv[1:];n=int(a[1]);s=a[2:2+n];m=int(a[2+n]);v=a[3+n:3+n+m]
+e={k:x for k,x in os.environ.items() if k not in ("COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS","__PYVENV_LAUNCHER__")}
+sys.stdout.write(json.dumps({"contract":"copilot-extensions.launch-plan/v1","runtimeRoot":a[0],"checks":[s]+([v] if v else []),"argv":a[3+n+m:],"cwd":os.getcwd(),"environment":e}))'
 CONFIGURATION_ONLY=0
 READINESS_PROBE=0
 SERVICE_LAUNCH=0
@@ -119,6 +128,7 @@ legacy_invocation_allowed() {
 CONTEXT=""
 RUNTIME_ROOT="$LEGACY_ROOT"
 STATUS_ARGS=(status --payload-root "$PAYLOAD_ROOT" --plugin-id agent-dispatch --legacy-root "$LEGACY_ROOT")
+VALIDATE_ARGS=()
 if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
     DURABLE_HOME="$COPILOT_EXTENSIONS_CONTEXT"
     for _part in 1 2 3 4 5; do DURABLE_HOME="$(dirname -- "$DURABLE_HOME")"; done
@@ -139,9 +149,9 @@ elif [[ "$ACTUAL_MODE" == namespaced ]] &&
     [[ -n "$CONTEXT" ]] || fail_context 'active context is incomplete'
     DURABLE_HOME="$CONTEXT"
     for _part in 1 2 3 4 5; do DURABLE_HOME="$(dirname -- "$DURABLE_HOME")"; done
-    VALIDATION="$(bash "$MODE_RUNNER" validate --context "$CONTEXT" --durable-home "$DURABLE_HOME" \
-        --expected-plugin-id agent-dispatch --expected-payload-root "$PAYLOAD_ROOT")" ||
-        fail_context 'validation failed'
+    VALIDATE_ARGS=(validate --context "$CONTEXT" --durable-home "$DURABLE_HOME"
+        --expected-plugin-id agent-dispatch --expected-payload-root "$PAYLOAD_ROOT")
+    VALIDATION="$(bash "$MODE_RUNNER" "${VALIDATE_ARGS[@]}")" || fail_context 'validation failed'
     [[ "$(value "$VALIDATION" generation)" == "$INSTALL_GENERATION" &&
        "$(value "$VALIDATION" pluginRoot)" == "$RUNTIME_ROOT" ]] ||
         fail_context 'generation does not match governance'
@@ -169,6 +179,12 @@ resolve_runtime() {
         dispatch_entry_fail 126
     fi
 }
+launch_runtime() {
+    [[ "$LAUNCH_PLAN" == v1 ]] || exec "$@"
+    exec "$1" -I -S -c "$LAUNCH_PLAN_EMITTER" "$RUNTIME_ROOT" \
+        "${#STATUS_ARGS[@]}" "${STATUS_ARGS[@]}" \
+        "${#VALIDATE_ARGS[@]}" ${VALIDATE_ARGS[@]+"${VALIDATE_ARGS[@]}"} "$@"
+}
 run_runtime() {
     local selector="$SCRIPT_DIR/_bootstrap_python/bootstrap-uv.sh"
     [[ -f "$selector" ]] || {
@@ -189,7 +205,7 @@ run_runtime() {
     local evidence_scripts="$SCRIPT_DIR"
     if [[ "$GLOBAL" == 1 ]]; then evidence_scripts="$PAYLOAD_ROOT/scripts"; fi
     if [[ -f "$evidence_scripts/command-errors.pyz" ]]; then
-        exec "$AGENT_RT_PY" "$evidence_scripts/command-errors.pyz" run agent-dispatch agent-dispatch-runtime "$MODULE" -- "$@"
+        launch_runtime "$AGENT_RT_PY" "$evidence_scripts/command-errors.pyz" run agent-dispatch agent-dispatch-runtime "$MODULE" -- "$@"
     fi
     printf '[agent-dispatch] command evidence support unavailable; original command continues.\n' >&2
     exec "$AGENT_RT_PY" -m "$MODULE" "$@"

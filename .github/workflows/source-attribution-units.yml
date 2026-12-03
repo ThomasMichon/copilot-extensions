@@ -8,9 +8,9 @@ on:
       - .github/workflows/source-attribution-units.yml
       - .github/actions/required-pr-attribution.cjs
       - .github/actions/required-pr-attribution.test.cjs
-      - .github/actions/required-pr-attribution-visibility.test.cjs
       - .github/actions/source-attribution-test-fixture.cjs
       - .github/actions/source-refresh-budget.cjs
+      - .github/actions/legacy-check-runs.cjs
       - .github/actions/package.json
       - .github/actions/package-lock.json
 
@@ -36,4 +36,3 @@ jobs:
           node --test --experimental-test-coverage
           --test-coverage-include=.github/actions/required-pr-attribution.cjs
           .github/actions/required-pr-attribution.test.cjs
-          .github/actions/required-pr-attribution-visibility.test.cjs

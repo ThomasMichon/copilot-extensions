@@ -169,6 +169,38 @@ Notes:
   existing local log-management story rather than inventing a new one per
   surface.
 
+### Admitted launch plans
+
+A POSIX runtime gate whose source carries `# Launch-plan contract: v1`
+(currently `agent-dispatch`, `agent-containers` and `agent-codespaces`) honors
+`COPILOT_EXTENSIONS_LAUNCH_PLAN=v1`. It runs its full admission unchanged,
+then prints one JSON object instead of exec'ing the runtime:
+
+```json
+{
+  "contract": "copilot-extensions.launch-plan/v1",
+  "runtimeRoot": "<admitted runtime root>",
+  "checks": [["status", "--payload-root", "..."], ["validate", "--context", "..."]],
+  "argv": ["<slot>/bin/python", "<scripts>/command-errors.pyz", "run", "..."],
+  "cwd": "<caller cwd>",
+  "environment": {"...": "..."}
+}
+```
+
+`checks` are the installation-context commands the gate evaluated (`validate`
+only for a namespaced context); `environment` is the exact exec environment,
+never including the request variable. A gate without the evidence wrapper
+ignores the request and runs the command normally. The request is strictly
+opt-in: binstub and service callers never set it.
+
+The only consumer is Agent Bridge's periodic `namespace-list` read, which
+replays the plan while it can prove the admission inputs unchanged and
+otherwise re-enters the gate (see the
+[Agent Bridge README](../../plugins/agent-bridge/README.md#namespace-reader-observations)).
+A replay still launches the one resolved slot interpreter: it skips the
+gate's repeated admission work, never the uniform resolution result. A replay
+emits no gate boot-trace records.
+
 ### Gotchas this pattern encodes
 
 - **The durable runtime is exempt.** A heavy engine's own venv *outside* the
