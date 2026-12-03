@@ -10,15 +10,17 @@ from pathlib import PurePosixPath, PureWindowsPath
 import shlex
 import subprocess
 from datetime import datetime
+from typing import Any
 
 from agent_procutil.owned_process import run_owned
 from machine_transport.registry import find_machine_entry, machine_identity_names
 
 from . import config as cfg, machine_identity
 from .pr_sweep import SCHEMA, VERSION, utc_now
+from .pr_ownership import validate_ownership
 
 
-def targets(config: cfg.Config, fleet: bool) -> list[dict]:
+def targets(config: cfg.Config, fleet: bool) -> list[dict[str, Any]]:
     local = f"{config.machine}/{config.platform}"
     selected = {
         local: {"cell": local, "local": True, "available": True, "shell": "", "alias": ""},
@@ -64,7 +66,9 @@ def targets(config: cfg.Config, fleet: bool) -> list[dict]:
     return list(selected.values())
 
 
-def select_targets(cells: list[dict], include: list[str], exclude: list[str]) -> list[dict]:
+def select_targets(
+    cells: list[dict[str, Any]], include: list[str], exclude: list[str],
+) -> list[dict[str, Any]]:
     names = {cell["cell"] for cell in cells}
     unknown = (set(include) | set(exclude)) - names
     if unknown:
@@ -78,7 +82,9 @@ def select_targets(cells: list[dict], include: list[str], exclude: list[str]) ->
     ]
 
 
-def validate_command_map(commands: object, cells: list[dict]) -> dict[str, dict[str, str]]:
+def validate_command_map(
+    commands: object, cells: list[dict[str, Any]],
+) -> dict[str, dict[str, str]]:
     if not isinstance(commands, dict):
         raise ValueError("Cell commands must be an object keyed by configured cell")
     names = {cell["cell"] for cell in cells}
@@ -127,7 +133,7 @@ def remote_command(shell: str, command: str, project: str, repo: str) -> str:
     return f"{shell} -lc {shlex.quote(script)}"
 
 
-def validate_observation(payload: object, *, repo: str) -> dict:
+def validate_observation(payload: object, *, repo: str) -> dict[str, Any]:
     if (
         not isinstance(payload, dict) or payload.get("schema") != SCHEMA
         or type(payload.get("version")) is not int or payload["version"] != VERSION
@@ -155,12 +161,15 @@ def validate_observation(payload: object, *, repo: str) -> dict:
             or (claim.get("number") is not None and type(claim["number"]) is not int)
         ):
             raise ValueError("The selected cell returned invalid claim data")
+    for row in [*payload["roots"], *payload["claims"]]:
+        if isinstance(row, dict) and "ownership" in row:
+            validate_ownership(row["ownership"])
     return payload
 
 
 def observe_remote(
-    cell: dict, command: str, *, project: str, repo: str, timeout: float,
-) -> dict:
+    cell: dict[str, Any], command: str, *, project: str, repo: str, timeout: float,
+) -> dict[str, Any]:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("The cell observation timeout must be finite and positive")
     try:

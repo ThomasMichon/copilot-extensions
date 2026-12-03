@@ -130,6 +130,41 @@ Malformed tracked candidates add root-scoped errors without hiding valid peers.
 Historical associations and monthly retention belong to the caller's own report,
 not this stateless one-shot operation.
 
+### Recorded controller evidence
+
+Local roots and their claim/candidate rows include optional `ownership` version
+`1`. This additive response field declares support in the runtime that actually
+performed the observation; the outer sweep contract remains version `1`.
+Existing readers may ignore it. Its absence on older peers means **not
+reported**, not unbound or orphaned; neither upgrade nor rollback requires a
+new command, probe or synchronized deployment.
+
+`claim_owner_ref` reports the recorded claim owner, which may change after an
+accepted handoff. It is not creation provenance. `origin_session_id` retains
+the recorded parent session independently.
+`bound_session_id`, `bound_session_state` and `head_revision` describe the
+worktree's recorded head. `controllers` reuses the existing explicit-controller
+and successor-lineage resolver, retaining each relation's status and lineage.
+Each finding additionally reports the controller's recorded `bound_session_id`
+and `binding_status`: `current`, `stale`, `ambiguous`, `ended` or `unavailable`.
+These fields describe the row's worktree, not a transfer of its held claims.
+`controller_metadata_opaque: true` means some controller metadata could not be
+interpreted. Parsed findings remain available, but an empty `controllers` list
+then cannot prove the worktree has no controllers.
+
+Resolution uses only the already admitted machine/environment records.
+Named historical-alias proofs are captured during the source-read cohort and
+cached for both controller and claim projection; projection never reopens a
+target ledger to resolve an alias.
+Session-only references require a unique binding in that snapshot; missing or
+foreign targets remain `outside-snapshot`. No session-tree read, remote probe,
+backfill or lifecycle write follows a controller reference. Unavailable
+controller evidence remains explicit independently of provider census and
+claim-graph coverage. `liveness` is always `not-observed`: even a current
+recorded session is not proof of a running agent. Receivers validate supplied
+ownership data; malformed or unsupported versions fail that cell's observation
+without changing provider truth.
+
 Exit `0` means the requested census and all described cell observations are
 complete, `1` preserves a partial result with errors/coverage, `2` means invalid
 configuration/arguments, and `130` means cancellation.
