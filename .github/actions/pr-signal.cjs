@@ -4,12 +4,18 @@
 // payload only selects which pull requests to re-evaluate: every value used
 // for a decision is re-read from the API here.
 const SIGNAL = "Pull request signal";
+// A workflow_run payload's `name` is the rendered `run-name` (which carries a
+// SHA hint, or a trailing space when there is none), not the workflow name,
+// so identify the signal by its workflow path.
+const SIGNAL_PATH = ".github/workflows/pr-signal.yml";
 const SHA = /^[0-9a-f]{40}$/;
 
 function selection(context) {
   if (context.eventName === "workflow_run") {
     const run = context.payload.workflow_run || {};
-    if (run.name !== SIGNAL) throw new Error(`Unexpected triggering workflow: ${run.name}`);
+    if (run.path !== SIGNAL_PATH) {
+      throw new Error(`Unexpected triggering workflow: ${run.path || run.name}`);
+    }
     if (!SHA.test(String(run.head_sha || ""))) throw new Error("Invalid head commit.");
     const numbers = (run.pull_requests || []).map((pr) => pr.number)
       .filter((n) => Number.isSafeInteger(n) && n > 0);
