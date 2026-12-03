@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from repository_policy import AgentHostingError
 
-from .acp_call_log import launch_stall_details
+from .acp_call_log import acp_call, launch_stall_details
 from .caller_session import normalize_caller_session_id
 from .connect import ConnectError, ConnectStage, ConnectTracker
 from .events import EventLog
@@ -755,10 +755,12 @@ class _SessionStartMixin:
                         client.auto_approve = False
                     try:
                         step_started = time.monotonic()
-                        await asyncio.wait_for(
-                            start_client(client, agent_proc.proc, session),
-                            timeout=self._timeouts.session_start,
-                        )
+                        launch_pid = getattr(agent_proc.proc, "pid", None)
+                        with acp_call("initialize", pid=launch_pid):
+                            await asyncio.wait_for(
+                                start_client(client, agent_proc.proc, session),
+                                timeout=self._timeouts.session_start,
+                            )
                         timing.add("acp_initialize", time.monotonic() - step_started)
                         # Create ACP session -- binstub agents resolve CWD
                         # remotely, so target.cwd may be None.  The ACP spec
@@ -772,14 +774,15 @@ class _SessionStartMixin:
                             or _default_cwd(target)
                         )
                         step_started = time.monotonic()
-                        acp_sid = await asyncio.wait_for(
-                            client.new_session(
-                                cwd=session_cwd,
-                                mcp_servers=mcp_servers,
-                                timing_callback=timing.add,
-                            ),
-                            timeout=self._timeouts.session_new,
-                        )
+                        with acp_call("session/new", cwd=session_cwd, pid=launch_pid):
+                            acp_sid = await asyncio.wait_for(
+                                client.new_session(
+                                    cwd=session_cwd,
+                                    mcp_servers=mcp_servers,
+                                    timing_callback=timing.add,
+                                ),
+                                timeout=self._timeouts.session_new,
+                            )
                         timing.add("session_new_total", time.monotonic() - step_started)
                         log.info("ACP launch timing: result=ok %s", timing.summary())
                     except (TimeoutError, asyncio.TimeoutError) as exc:

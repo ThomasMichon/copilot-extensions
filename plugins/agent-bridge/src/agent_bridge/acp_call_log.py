@@ -32,15 +32,15 @@ def acp_call(method: str, **fields: Any) -> Iterator[None]:
 
 def launch_stall_details(client: Any, copilot_args: list[str]) -> dict[str, Any]:
     """Describe what a timed-out launch was (not) waiting on."""
-    seen = int(getattr(client, "permission_requests_seen", 0) or 0)
+    pending = getattr(client, "_pending_permission_future", None) is not None
     preapproved = any(arg in PREAPPROVAL_ARGS for arg in copilot_args)
     details: dict[str, Any] = {
-        "permission_requests_seen": seen,
+        "permission_pending": pending,
         "launch_preapproved": preapproved,
     }
-    if not seen and not preapproved:
+    if not pending and not preapproved:
         details["hint"] = (
-            "No ACP permission request arrived and the launch was not pre-approved; "
+            "No ACP permission request is pending and the launch was not pre-approved; "
             "Copilot may be waiting on an approval it does not forward over ACP "
             "(for example a repository extension launch)."
         )

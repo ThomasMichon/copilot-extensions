@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any
 
 from acp import Client, RequestError
@@ -19,8 +18,6 @@ from acp.schema import (
 if TYPE_CHECKING:
     from .acp_client import AcpClient
 
-log = logging.getLogger("agent-bridge")
-
 
 class _BridgeClientImpl(Client):
     """Route SDK callbacks into the owning client's existing lifecycle."""
@@ -32,11 +29,6 @@ class _BridgeClientImpl(Client):
         self, options: list[PermissionOption], session_id: str,
         tool_call: ToolCallUpdate, **kwargs: Any,
     ) -> RequestPermissionResponse:
-        self._owner.permission_requests_seen += 1
-        log.info(
-            "ACP session/request_permission received: session=%s tool_call=%s",
-            session_id, getattr(tool_call, "tool_call_id", None),
-        )
         if self._owner._remote_transport is not None:
             return await self._owner._remote_permission(options, session_id, tool_call, kwargs)
         return await self._owner._handle_permission_request(
@@ -108,11 +100,10 @@ class _BridgeClientImpl(Client):
         raise RequestError.method_not_found("terminal/kill")
 
     async def ext_method(self, method: str, params: dict) -> dict:
-        log.info("ACP extension method %s from agent is unsupported", method)
         raise RequestError.method_not_found(method)
 
     async def ext_notification(self, method: str, params: dict) -> None:
-        log.info("ACP extension notification %s from agent ignored", method)
+        pass
 
     def on_connect(self, conn: Any) -> None:
         pass

@@ -29,12 +29,22 @@ def test_manual_permission_launch_keeps_prompts() -> None:
 
 def test_stall_details_flag_unforwarded_approval() -> None:
     class Client:
-        permission_requests_seen = 0
+        _pending_permission_future = None
 
     details = launch_stall_details(Client(), [])
+    assert details["permission_pending"] is False
     assert details["launch_preapproved"] is False
     assert "extension launch" in details["hint"]
     assert "hint" not in launch_stall_details(Client(), ["--allow-all"])
+
+
+def test_stall_details_report_pending_manual_permission() -> None:
+    class Client:
+        _pending_permission_future = object()
+
+    details = launch_stall_details(Client(), [])
+    assert details["permission_pending"] is True
+    assert "hint" not in details
 
 
 def test_acp_call_logs_outcome(caplog: pytest.LogCaptureFixture) -> None:
