@@ -7,6 +7,19 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [bare-citation audit](journal/2026/12.02-bare-citations-and-three-proposed-corrections.md)
+and [exact finite frame](graph/bare-citation-audit-20261202.json) distinguish
+267 actual CLOSED identities from 2,777 untyped numeric leads. Twenty-two
+whole originals and all 43 comments support eight historical campaign
+explanations and eleven independent owner contexts, with three corrections
+still proposed: restore #9726/#10499 and correct #9468 to `COMPLETED` against
+its actual merged and released bounded repair. Source head/merge/release blobs
+match for the two complete #9474 files read; no product/native test was run.
+The remaining 245 identities stay metadata-only, not campaign attribution or
+body admission. The earlier seven restoration proposals and every publication,
+source/copy/resource and spent-procedure boundary remain. No issue, credit or
+primary completion gate changed, and this is not a fresh whole-open census.
+
 The [plain-issue-link audit](journal/2026/12.02-plain-issue-links-and-seven-proposed-corrections.md)
 and [exact finite frame](graph/plain-issue-url-audit-20261202.json) classify
 all 36 additional CLOSED issue leads after whole original/discussion reads:

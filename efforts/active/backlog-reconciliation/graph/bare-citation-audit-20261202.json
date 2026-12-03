@@ -1,0 +1,158 @@
+{
+  "schema": "backlog-reconciliation.bare-citation-audit",
+  "attribution": "The following contribution was assisted using Copilot.",
+  "version": 1,
+  "date": "2026-12-02",
+  "journal": "../journal/2026/12.02-bare-citations-and-three-proposed-corrections.md",
+  "scope": "A finite metadata intersection and twenty-two whole human-original assessments, not attribution of all cited closures to this campaign or performed tracker effects.",
+  "index": {
+    "source_revision": "acb4d99b1b6c38c1f55f470444fb8159cee8703b",
+    "source_path": "efforts/active/backlog-reconciliation",
+    "distinct_bare_cited_numbers": 5046,
+    "distinct_issue_url_identities": 1220,
+    "remaining_untyped_numeric_leads_after_exact_exclusions": 2777,
+    "closed_issue_connection_observed_at": "2026-12-03T02:14:40.068087+00:00",
+    "closed_issue_connection_pages": 31,
+    "closed_issue_connection_stable_total": 3063,
+    "closed_issue_connection_unique_received": 3063,
+    "matched_closed_issue_count": 267,
+    "not_matched_to_closed_connection_count": 2510,
+    "not_matched_is_not_pr_or_absence_proof": true,
+    "not_body_admission_or_campaign_attribution": true
+  },
+  "assessed": {
+    "whole_originals_actually_read": 22,
+    "complete_comments_actually_read": 43,
+    "complete_current_roster_members": 15,
+    "supported_completed_campaign_explanations": [9412, 9414, 9489, 10737],
+    "supported_not_planned_campaign_explanations": [10827, 10965, 10966, 10967],
+    "independent_owner_contexts_without_new_campaign_credit": [
+      5610, 7461, 7619, 10752, 12053, 12886, 12943,
+      13366, 13473, 13792, 14036
+    ],
+    "proposed_open_corrections": [9726, 10499],
+    "proposed_completed_reason_corrections": [9468],
+    "remaining_unclassified_in_this_twenty_two_case_set": []
+  },
+  "proposed_corrections": [
+    {
+      "issue": 9468,
+      "actual_tracking_only_comment": 6675186617,
+      "preserved_receiver": 7117,
+      "observed_state": "CLOSED",
+      "observed_reason": "NOT_PLANNED",
+      "proposed_state": "CLOSED",
+      "proposed_reason": "COMPLETED",
+      "basis": "The tracking-only explanation does not prove fulfillment, but the original contributor's actual merged and released bounded reservation-recovery helper independently does. Do not invent a production-host repair or whole-installer requirement.",
+      "actual_source_pr": 9474,
+      "actual_source_merge": "b513abf2352242a7a6c20a3802ea6b4b67676a63",
+      "actual_release_pr": 9490,
+      "actual_release_merge": "8d7865c61191ca62803bce9a3071de01afe2add3",
+      "whole_source_lines_read": 147,
+      "whole_regression_lines_read": 281,
+      "source_head_merge_and_release_blobs_match": true,
+      "reported_test_results_are_not_new_execution": true,
+      "review_and_available_fresh_final_disposition_required": true,
+      "actual_effects": 0
+    },
+    {
+      "issue": 9726,
+      "actual_tracking_only_comment": 6675188776,
+      "preserved_receiver": 7117,
+      "observed_state": "CLOSED",
+      "observed_reason": "NOT_PLANNED",
+      "proposed_state": "OPEN",
+      "proposed_reason": "REOPENED",
+      "basis": "The sole response retires another contributor's concrete legacy-admission request as tracking only, expressly leaving implementation and product acceptance unfinished. No current-code absence claim follows.",
+      "review_and_fresh_effect_guards_required": true,
+      "actual_effects": 0
+    },
+    {
+      "issue": 10499,
+      "actual_tracking_only_comment": 6675191296,
+      "preserved_receiver": 7117,
+      "observed_state": "CLOSED",
+      "observed_reason": "NOT_PLANNED",
+      "proposed_state": "OPEN",
+      "proposed_reason": "REOPENED",
+      "basis": "The original five-caller Windows lifetime and ordinary interruption-recovery report is not fulfilled by bounded MCP prerequisite/bootstrap source progress or planned receiving. Keep those earned source/release milestones and their separate owners.",
+      "actual_reported_source_pr": 10574,
+      "actual_reported_release_prs": [10626, 10825],
+      "review_and_fresh_effect_guards_required": true,
+      "actual_effects": 0
+    }
+  ],
+  "retained_evidence": {
+    "open_issue_receivers": [7117, 5839, 10968],
+    "independent_prior_whole_receiving_studies_reused": true,
+    "new_receiving_root_reads": 0,
+    "independent_prior_completed_source_and_provider_studies_reused": true,
+    "current_qualified_source_pr_originals_read": [9474],
+    "new_product_or_native_execution": 0,
+    "historical_9489_main_local_helper_bodies_remain_protected_unread": true,
+    "historical_9489_wholesale_promotion_not_dev_to_main_ancestry": true,
+    "independent_5610_completion_explicit_in_original_campaign_journal": true,
+    "same_posting_identity_is_not_campaign_attribution": true,
+    "actual_other_causal_or_release_prs_confirmed_merged": [
+      7549, 7554, 7558, 7607, 7609, 7623, 7632, 9416, 9419,
+      9501, 10738, 12065, 12072, 13371, 13479, 13809,
+      13865, 13882, 14008, 14033, 14459, 14477
+    ],
+    "superseded_prs_confirmed_closed_unmerged": [7514, 13795]
+  },
+  "remaining_metadata_only": {
+    "before_2026_10_21_utc_date": [
+      26, 352, 618, 743, 786, 824, 987, 1284, 1312, 1409, 1410,
+      1418, 1424, 1468, 2595, 2596, 2631, 3132, 3359, 3390, 3994,
+      4653, 5010, 5011, 5130, 5475, 5527, 5620, 5628, 5632, 5633,
+      5637, 5731, 6320, 6419, 6512, 6610, 6780, 6824, 6848, 7094
+    ],
+    "on_or_after_date_human_completed": [
+      6380, 6721, 7741, 7742, 7890, 8267, 8670, 8672, 8673, 8678,
+      8709, 8754, 8787, 8864, 8877, 9040, 9329, 9443, 9444, 9495,
+      9510, 9567, 9605, 9609, 9911, 10118, 10188, 10215, 10239,
+      10265, 10301, 10315, 10364, 10381, 10383, 10409, 10410, 10451,
+      10474, 10521, 10564, 10575, 10591, 10601, 10615, 10632, 10638,
+      10639, 10745, 10763, 10778, 10829, 10864, 10881, 10894, 10903,
+      10914, 10927, 10932, 10959, 10971, 10975, 10996, 11070, 11073,
+      11080, 11088, 11097, 11099, 11107, 11109, 11119, 11143, 11150,
+      11157, 11169, 11195, 11231, 11245, 11255, 11290, 11326, 11371,
+      11403, 11468, 11537, 11544, 11664, 11680, 12039, 12050, 12171,
+      12210, 12253, 12379, 12482, 12522, 12536, 12583, 12695, 12725,
+      12775, 12889, 12896, 12914, 12985, 12986, 12992, 13000, 13003,
+      13009, 13013, 13018, 13040, 13057, 13140, 13147, 13216, 13342,
+      13350, 13357, 13376, 13392, 13428, 13489, 13539, 13545, 13547,
+      13626, 13849, 14001, 14047, 14048, 14049, 14277, 14613, 14684,
+      14697, 14823, 14979, 14983
+    ],
+    "on_or_after_date_automation": [
+      8390, 8411, 8500, 9346, 10830, 10842, 10895, 11160, 11832,
+      12849, 12850, 12851, 12854, 12858, 12863, 12865, 12867, 12868,
+      12871, 12874, 12876, 12877, 12885, 13005, 13010, 13021, 13030,
+      13034, 13037, 13052, 13079, 13080, 13088, 13098, 13108, 13112,
+      13124, 13129, 13130, 13131, 13141, 13167, 13180, 13229, 13604,
+      13693, 13713, 13714, 13744, 13776, 13782, 13837, 13890, 13898,
+      13926, 13938, 13967, 14024, 14075, 14077, 14115, 14133, 14142
+    ],
+    "total_not_whole_original_assessed_here": 245,
+    "not_automatic_campaign_attribution_or_source_admission": true,
+    "not_universal_unmarked_or_old_marker_completion": true
+  },
+  "effects": {
+    "issue_comments": 0,
+    "issue_state_or_reason_changes": 0,
+    "credit_withdrawals": 0,
+    "new_completion_check_units": 0,
+    "product_or_native_execution": 0,
+    "workflow_or_security_policy_changes": 0,
+    "source_or_resource_custody_changes": 0
+  },
+  "completion": {
+    "effort_done": false,
+    "remaining_plan_gates": 5,
+    "remaining_global_validation_gates": 10,
+    "publication_policy_report": 15292,
+    "new_whole_open_census": false,
+    "last_complete_whole_open_count": 600
+  }
+}
