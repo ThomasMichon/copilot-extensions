@@ -49,13 +49,14 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
         "python worktree-manager/scripts/picker-snapshot/install.py --directory .github/actions "
         "--health-module commonmark --health-module parse5"
     )
-    assert source["strategy"]["matrix"]["pr"] == "${{ fromJSON(needs.resolve.outputs.pulls) }}"
+    assert source["strategy"]["matrix"]["group"] == "${{ fromJSON(needs.resolve.outputs.heads) }}"
     assert source["concurrency"] == {
-        "group": "source-attribution-${{ github.repository }}-${{ matrix.pr.number }}",
+        "group": "source-attribution-${{ github.repository }}-${{ matrix.group.head }}",
         "cancel-in-progress": "false",
     }
+    assert workflow["jobs"]["resolve"]["outputs"]["heads"] == "${{ steps.resolve.outputs.heads }}"
     reconcile = source["steps"][2]
-    assert reconcile["env"] == {"PR_NUMBER": "${{ matrix.pr.number }}"}
+    assert reconcile["env"] == {"PR_NUMBERS": "${{ toJSON(matrix.group.numbers) }}"}
     assert "required-pr-attribution.cjs" in reconcile["with"]["script"]
     assert ".backfill(" in reconcile["with"]["script"]
     assert reconcile["with"]["retries"] == "0"

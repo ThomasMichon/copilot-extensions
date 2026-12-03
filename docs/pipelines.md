@@ -1304,10 +1304,11 @@ account — it's an Enterprise-only feature.)
 `github.workflow_sha`, never the PR head, and reads the current description
 through the GitHub API. Body/base edits and metadata changes reevaluate the
 same head; repository automation and manually opened PRs are covered too.
-Signal-driven evaluations run one PR per matrix job and are serialized per PR,
-so an older run's superseded result can never land after a newer run's
-verdict; a replaced pending run loses nothing because the surviving run
-rereads that PR's live state. Both native enforcement and refresh fail closed when multiple open dev PRs
+Because the check is shared by every PR on a head, signal-driven evaluations
+run one matrix job per head, serialized on that head, and reconcile its PRs in
+order, so an older run's superseded result can never land after a newer run's
+verdict. A replaced pending run loses nothing: any run selecting a head
+selects every open PR on it. Both native enforcement and refresh fail closed when multiple open dev PRs
 share a head commit: GitHub's commit-scoped checks cannot safely express
 independent per-PR results. Each PR needs a distinct head. Refresh snapshots
 include current same-head PR membership, so a peer joining or leaving during

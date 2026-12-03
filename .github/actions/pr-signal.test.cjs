@@ -55,6 +55,8 @@ test("a push away from a shared head also selects the peer left on the departed 
     display_title: `Pull request signal ${HEAD}` });
   const { pulls } = await signal.resolvePulls({ github, context, base: "dev" });
   assert.deepEqual(pulls.map((p) => [p.number, p.head_sha]), [[1, NEW], [2, HEAD]]);
+  assert.deepEqual(signal.groupByHead([...pulls, { number: 4, head_sha: HEAD }]),
+    [{ head: NEW, numbers: [1] }, { head: HEAD, numbers: [2, 4] }]);
   for (const display_title of ["Pull request signal ", "Pull request signal main", `x ${HEAD}`]) {
     assert.equal(signal.selection(runContext({ head_sha: NEW, display_title })).departedSha, null);
   }

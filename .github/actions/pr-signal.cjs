@@ -59,6 +59,17 @@ async function resolvePulls({ github, context, base }) {
   return { headSha, pulls };
 }
 
+// Commit-scoped checks are shared by every PR on a head, so consumers that
+// publish them serialize per head and reconcile that head's PRs in order.
+function groupByHead(pulls) {
+  const groups = new Map();
+  for (const pr of pulls) {
+    if (!groups.has(pr.head_sha)) groups.set(pr.head_sha, []);
+    groups.get(pr.head_sha).push(pr.number);
+  }
+  return [...groups].map(([head, numbers]) => ({ head, numbers }));
+}
+
 function runUrl(context) {
   return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
 }
@@ -91,4 +102,4 @@ async function finishCheck({ github, context, core, id, name, number, headSha, b
   return ok;
 }
 
-module.exports = { SIGNAL, selection, resolvePulls, startCheck, finishCheck };
+module.exports = { SIGNAL, selection, resolvePulls, groupByHead, startCheck, finishCheck };
