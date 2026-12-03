@@ -185,3 +185,28 @@ def test_changed_config_injection_is_part_of_the_memo_key(
 
     assert "rev-list" in changed_calls
     assert warm_calls == ["status"]
+
+
+def test_attributes_change_invalidates_the_memo(
+    monkeypatch: pytest.MonkeyPatch, checkout: tuple[Path, Path],
+) -> None:
+    repo, worktree = checkout
+    _classify(monkeypatch, worktree)
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("*.txt binary\n", encoding="utf-8")
+    _changed, changed_calls = _classify(monkeypatch, worktree)
+    _warm, warm_calls = _classify(monkeypatch, worktree)
+
+    assert "cherry" in changed_calls
+    assert warm_calls == ["status"]
+
+
+def test_entries_expire_after_the_maximum_age(
+    monkeypatch: pytest.MonkeyPatch, checkout: tuple[Path, Path],
+) -> None:
+    _repo, worktree = checkout
+    _classify(monkeypatch, worktree)
+    monkeypatch.setattr(git_classification_memo, "MAX_AGE_SECONDS", 0.0)
+    _info, calls = _classify(monkeypatch, worktree)
+
+    assert "rev-list" in calls

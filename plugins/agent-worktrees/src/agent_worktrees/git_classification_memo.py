@@ -2,20 +2,25 @@
 
 After its dirty check, ``git_ops._classify_git_state`` spawns up to seven
 branch-level probes (``rev-list``, ``merge-base``, ``log``, ``reflog``,
-``cherry`` and the tree comparison). Their answer depends only on the branch
-and upstream commits, the branch reflog and repository-wide history rewrites,
-so a long-lived caller such as the resident status monitor used to respawn
-identical probes for every idle worktree on every refresh.
+``cherry`` and the tree comparison). Their answer depends on the branch and
+upstream commits, the branch reflog, repository-wide history rewrites and the
+attributes/diff configuration behind ``git cherry`` patch IDs, so a long-lived
+caller such as the resident status monitor used to respawn identical probes
+for every idle worktree on every refresh.
 
-The memo key is read from files alone -- loose refs, ``packed-refs`` and the
-reflog's stat -- so a hit spawns no Git process. Anything this reader cannot
-model with certainty (symbolic or ambiguous names, reftable storage, replace
-refs, grafts or inherited selectors such as ``GIT_DIR`` that redirect
-repository/history storage) yields no key, which only means the result is not
-memoized. Inherited config injection (``GIT_CONFIG_*``) is ambient like global
-config and is part of the key, so a changed injection is never reused.
-Only settled states are stored; ``ORPHAN`` and ``UNKNOWN`` are always
-recomputed, and the caller stores nothing when any probe failed.
+The memo key is read from files alone -- loose refs, ``packed-refs``, the
+reflog's stat and the repository, global and XDG attribute/config files -- so
+a hit spawns no Git process. In-tree ``.gitattributes`` of a clean worktree
+are pinned by the branch commit and the dirty bit. Inherited config injection
+(``GIT_CONFIG_*``) is ambient like global config and is part of the key.
+System config, config includes and a redirected ``core.attributesFile`` are
+not read, so reuse is also bounded by ``MAX_AGE_SECONDS``. Anything this
+reader cannot model with certainty (symbolic or ambiguous names, reftable
+storage, replace refs, grafts or inherited selectors such as ``GIT_DIR`` that
+redirect repository/history storage) yields no key, which only means the
+result is not memoized. Only settled states are stored; ``ORPHAN`` and
+``UNKNOWN`` are always recomputed, and the caller stores nothing when any
+probe failed.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import collections
 import dataclasses
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +38,8 @@ from .git_state_types import WorktreeState, WorktreeStateInfo
 
 #: Bounded LRU size; one entry per (worktree, branch, upstream, dirty) shape.
 MAX_ENTRIES = 256
+#: Upper bound on reuse, for ambient inputs the key cannot stat.
+MAX_AGE_SECONDS = 600.0
 
 Key = tuple[Any, ...]
 
@@ -44,10 +52,13 @@ _RULES = (
 )
 _PER_WORKTREE = ("refs/bisect/", "refs/worktree/", "refs/rewritten/")
 _UNSAFE = ("@{", "..", "^", "~", ":", "?", "*", "[", "\\", " ", "\t")
-_CONFIG_ENV = frozenset({"GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"})
+_CONFIG_ENV = frozenset({
+    "GIT_ATTR_NOSYSTEM", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM",
+})
 
 _lock = threading.Lock()
-_entries: collections.OrderedDict[Key, WorktreeStateInfo] = collections.OrderedDict()
+_entries: collections.OrderedDict[Key, tuple[float, WorktreeStateInfo]] = collections.OrderedDict()
 
 
 def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
@@ -61,6 +72,9 @@ def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
     git_dir, common = dirs
     if any((common / name).exists() for name in ("reftable", "info/grafts", "refs/replace")):
         return None
+    settings = _settings(git_dir, common)
+    if settings is None:
+        return None
     packed = _packed_refs(common)
     if packed is None or any(name.startswith("refs/replace/") for name in packed):
         return None
@@ -70,7 +84,8 @@ def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
         return None
     return (
         str(path), branch, upstream, dirty, branch_ref, upstream_ref,
-        _stamp(common / "logs" / branch_ref[0]), _stamp(common / "shallow"), inherited,
+        _stamp(common / "logs" / branch_ref[0]), _stamp(common / "shallow"),
+        inherited, settings,
     )
 
 
@@ -79,11 +94,14 @@ def lookup(memo_key: Key | None, **current: Any) -> WorktreeStateInfo | None:
     if memo_key is None:
         return None
     with _lock:
-        cached = _entries.get(memo_key)
-        if cached is None:
+        entry = _entries.get(memo_key)
+        if entry is None:
+            return None
+        if time.monotonic() - entry[0] >= MAX_AGE_SECONDS:
+            del _entries[memo_key]
             return None
         _entries.move_to_end(memo_key)
-    return dataclasses.replace(cached, **current)
+    return dataclasses.replace(entry[1], **current)
 
 
 def store(memo_key: Key | None, info: WorktreeStateInfo) -> None:
@@ -93,7 +111,7 @@ def store(memo_key: Key | None, info: WorktreeStateInfo) -> None:
     if key(Path(memo_key[0]), memo_key[1], memo_key[2], memo_key[3]) != memo_key:
         return
     with _lock:
-        _entries[memo_key] = dataclasses.replace(info)
+        _entries[memo_key] = (time.monotonic(), dataclasses.replace(info))
         _entries.move_to_end(memo_key)
         while len(_entries) > MAX_ENTRIES:
             _entries.popitem(last=False)
@@ -112,9 +130,24 @@ def _inherited_config() -> tuple[tuple[str, str], ...] | None:
         upper = name.upper()
         if upper in _CONFIG_ENV or upper.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
             config.append((upper, value))
-        elif upper in _REPOSITORY_CONTEXT_ENV:
+        elif upper in _REPOSITORY_CONTEXT_ENV or upper == "GIT_ATTR_SOURCE":
             return None
     return tuple(sorted(config))
+
+
+def _settings(git_dir: Path, common: Path) -> tuple[Any, ...] | None:
+    """Stamps of the attribute and config files that can change patch IDs."""
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return None
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
+    files = (
+        common / "info" / "attributes", common / "config", git_dir / "config.worktree",
+        xdg / "attributes", xdg / "config",
+        Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
+    )
+    return tuple((str(target), _stamp(target)) for target in files)
 
 
 def _git_dirs(path: Path) -> tuple[Path, Path] | None:
