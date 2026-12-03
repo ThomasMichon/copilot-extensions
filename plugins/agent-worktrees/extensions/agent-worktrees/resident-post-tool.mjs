@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -79,15 +79,17 @@ export function readBounded(path, limit) {
   }
 }
 
-// The command client applies os.path.abspath to AGENT_HOME in its launch
-// directory, the session working directory the SDK reports.
-export function resolveAgentHome(environment, workingDirectory) {
+// Mirrors the command wrappers, which start in the home directory: Windows hooks
+// discover the monitor under AGENT_HOME (a relative override resolves against
+// home), while hook_client.py always discovers it under home.
+export function resolveDiscoveryHome(environment, platform = process.platform, home = homedir()) {
+  if (platform !== "win32") return home;
   const override = environment.AGENT_HOME?.trim();
-  return override ? resolve(workingDirectory, override) : null;
+  return override ? resolve(home, override) : home;
 }
 
-function readLock(agentHome) {
-  const runtime = join(agentHome || homedir(), ".agent-worktrees");
+function readLock(discoveryHome) {
+  const runtime = join(discoveryHome, ".agent-worktrees");
   if (!isAbsolute(runtime)) throw new Unavailable("runtime-root-unavailable");
   const path = join(runtime, "status-monitor.lock");
   if (process.platform === "win32") unlinkedAncestors(path);
@@ -165,9 +167,9 @@ function exchange({ connect, port, bytes, deadlineAt }) {
   });
 }
 
-async function residentPost({ input, environment, connect, agentHome }) {
+async function residentPost({ input, environment, connect, discoveryHome }) {
   const started = Date.now();
-  const { port, token, generation } = endpointOf(readLock(agentHome));
+  const { port, token, generation } = endpointOf(readLock(discoveryHome));
   // SDK input carries workingDirectory; the resident's payload contract reads cwd.
   const payload = { ...input, cwd: input.cwd ?? input.workingDirectory };
   // Accounting and target invalidation consume the invocation, never its output.
@@ -202,14 +204,21 @@ async function residentPost({ input, environment, connect, agentHome }) {
 }
 
 // POSIX command hooks run their local advisory when the resident is unavailable.
+// Like the bash wrapper (`cd "$HOME" || cd /`), it starts in home with AGENT_HOME
+// unchanged, so a relative override names the same advisory root.
 // A fallback that overruns is terminated, escalated to SIGKILL, and only
 // released once its exit is observed, so repeated calls cannot accumulate children.
+function wrapperDirectory(home = homedir()) {
+  try { if (statSync(home).isDirectory()) return home; } catch { /* Falls back like the wrapper. */ }
+  return "/";
+}
+
 export function createLocalPostFallback({ scriptsRoot, environment = process.env }) {
-  return (payload, { timeoutMs = CALLBACK_BUDGET_MS, reapMs = REAP_MS, agentHome = null } = {}) =>
+  return (payload, { timeoutMs = CALLBACK_BUDGET_MS, reapMs = REAP_MS } = {}) =>
     new Promise((resolvePromise, reject) => {
       const child = spawn("python3", [join(scriptsRoot, "hook_client.py"), "postToolUse", "--local-fallback"], {
-        windowsHide: true, cwd: homedir(),
-        env: { ...environment, ...(agentHome ? { AGENT_HOME: agentHome } : {}), PYTHONDONTWRITEBYTECODE: "1" },
+        windowsHide: true, cwd: wrapperDirectory(),
+        env: { ...environment, PYTHONDONTWRITEBYTECODE: "1" },
         stdio: ["pipe", "pipe", "ignore"],
       });
       const chunks = [];
@@ -296,9 +305,8 @@ export function createResidentPostToolHook({
       return {};
     }
     if (!RESIDENT_POST_TOOLS.has(input.toolName)) return {};
-    const agentHome = resolveAgentHome(environment, input.workingDirectory);
     try {
-      return await residentPost({ input, environment, connect, agentHome });
+      return await residentPost({ input, environment, connect, discoveryHome: resolveDiscoveryHome(environment) });
     } catch (error) {
       // A timed-out request may have been delivered; Windows never replays it.
       const reason = error instanceof Unavailable ? error.message : "resident-failed";
@@ -313,7 +321,7 @@ export function createResidentPostToolHook({
       const remaining = deadlineAt - CLEANUP_RESERVE_MS - Date.now();
       try {
         if (remaining <= 0) throw new Error("local-fallback-timeout");
-        return await withinDeadline(localFallback(payload, { timeoutMs: remaining, agentHome }), deadlineAt);
+        return await withinDeadline(localFallback(payload, { timeoutMs: remaining }), deadlineAt);
       } catch (fallbackError) {
         once(`resident unavailable (${reason}) and local fallback failed (${fallbackError.message}); ` +
           "advisory/accounting completion is unconfirmed");

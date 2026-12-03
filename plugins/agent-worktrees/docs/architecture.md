@@ -4114,9 +4114,13 @@ SDK post-tool callbacks fire for every successful tool, so the callback filters
 to the same tool set as the `hooks.json` matcher. For a matched tool it reads
 the default installation's `status-monitor.lock`, validates its TCP rendezvous
 and `native-tool-policy-v1` capability, and sends one `nativePolicy` request.
-A relative `AGENT_HOME` override is resolved against the SDK
-`workingDirectory`, the directory the command client resolves it from, and the
-POSIX local fallback receives that absolute value.
+Discovery and advisory roots mirror the command wrappers, which start in the
+home directory, so a relative `AGENT_HOME` never resolves against the
+workspace. On Windows the callback discovers the lock under `AGENT_HOME` when
+set, resolving a relative override against `USERPROFILE`. On POSIX it discovers
+under `$HOME`, as `hook_client.py` does, and the local fallback runs from
+`$HOME` with `AGENT_HOME` unchanged, so its advisory state matches the bash
+wrapper's.
 That request carries the SDK event (`workingDirectory` as `cwd`, with the tool
 result removed) and the forwarded advisory switches the command client sends.
 The monitor's existing post-tool handler performs accounting, target

@@ -46,6 +46,10 @@ def _environment(**updates: str) -> dict[str, str]:
     return env
 
 
+def _home(home: Path) -> dict[str, str]:
+    return {"HOME": str(home), "USERPROFILE": str(home)}
+
+
 def _run_hook(script: str, env: dict[str, str], *args: str) -> Any:
     result = subprocess.run(
         [_node(), "--input-type=module", "-", str(MODULE), *args],
@@ -135,7 +139,7 @@ def test_resident_post_forwards_invocation_and_returns_advisory(
     resident: tuple[HookIpcServer, list[tuple[str, dict[str, Any]]], Path],
 ) -> None:
     _, seen, home = resident
-    env = _environment(AGENT_HOME=str(home), AGENT_WORKTREES_NUDGE="0")
+    env = _environment(**_home(home), AGENT_WORKTREES_NUDGE="0")
     inputs = [_input(tmp_path), _input(tmp_path, "view"), _input(tmp_path, "bash", cwd=str(home))]
     output = _run_hook(HOOK_SCRIPT, env, json.dumps(inputs), "none")
     assert [item["result"] for item in output["results"]] == [
@@ -157,21 +161,79 @@ def test_resident_post_forwards_invocation_and_returns_advisory(
     assert seen[1][1]["cwd"] == str(home)
 
 
-def test_relative_agent_home_resolves_against_the_session_directory(
+def test_discovery_home_mirrors_the_command_wrappers(tmp_path: Path) -> None:
+    script = r"""
+import { pathToFileURL } from "node:url";
+const [module, home, absolute] = process.argv.slice(2);
+const { resolveDiscoveryHome } = await import(pathToFileURL(module));
+const cases = [{}, { AGENT_HOME: " state " }, { AGENT_HOME: absolute }];
+process.stdout.write(JSON.stringify(["linux", "darwin", "win32"].map(
+  platform => cases.map(environment => resolveDiscoveryHome(environment, platform, home)))));
+"""
+    home, absolute = str(tmp_path / "home"), str(tmp_path / "abs")
+    linux, darwin, windows = _run_hook(script, _environment(), home, absolute)
+    # hook_client.py discovers under home regardless of AGENT_HOME.
+    assert linux == darwin == [home, home, home]
+    # The PowerShell wrapper starts in USERPROFILE and discovers under AGENT_HOME.
+    assert windows == [home, os.path.join(home, "state"), absolute]
+
+
+def test_relative_agent_home_never_resolves_against_the_workspace(
     tmp_path: Path,
     resident: tuple[HookIpcServer, list[tuple[str, dict[str, Any]]], Path],
 ) -> None:
     _, seen, home = resident
-    assert Path.cwd() != tmp_path, "the hook process directory must differ from the session's"
+    if sys.platform == "win32":
+        (home / "agent").mkdir()
+        shutil.move(home / ".agent-worktrees", home / "agent" / ".agent-worktrees")
+    workspace = tmp_path / "workspace"
+    (workspace / "agent" / ".agent-worktrees").mkdir(parents=True)
     output = _run_hook(
         HOOK_SCRIPT,
-        _environment(AGENT_HOME=f" {home.name} "),
-        json.dumps([_input(tmp_path)]),
+        _environment(**_home(home), AGENT_HOME=" agent "),
+        json.dumps([_input(workspace)]),
         "none",
     )
     assert output["reports"] == []
     assert output["results"][0]["result"] == {"additionalContext": "resident advisory"}
     assert [kind for kind, _ in seen] == ["postToolUse"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX command hooks own the local fallback")
+def test_posix_fallback_matches_the_bash_wrapper_launch(tmp_path: Path, native_bash: str) -> None:
+    plugin = tmp_path / "plugin"
+    (plugin / "scripts").mkdir(parents=True)
+    (plugin / "scripts" / "hook_client.py").write_text(
+        "import json, os, sys\n"
+        "json.load(sys.stdin)\n"
+        "home = os.environ['AGENT_HOME']\n"
+        "echo = {'cwd': os.getcwd(), 'home': home, 'root': os.path.abspath(home)}\n"
+        "print(json.dumps({'additionalContext': json.dumps(echo)}))\n",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _environment(**_home(tmp_path / "home"), AGENT_HOME="state")
+    (tmp_path / "home").mkdir()
+    entry = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))["hooks"][
+        "postToolUse"
+    ][0]
+    wrapper = subprocess.run(
+        [native_bash, "-c", entry["bash"]],
+        input=json.dumps({"cwd": str(workspace)}),
+        capture_output=True,
+        text=True,
+        cwd=workspace,
+        env={**env, "COPILOT_PLUGIN_ROOT": str(plugin)},
+        timeout=15,
+        **no_window_kwargs(),
+    )
+    assert wrapper.returncode == 0, wrapper.stderr
+    expected = json.loads(json.loads(wrapper.stdout)["additionalContext"])
+    assert Path(expected["root"]).resolve() == (tmp_path / "home" / "state").resolve()
+    output = _run_hook(HOOK_SCRIPT, env, json.dumps([_input(workspace)]), str(plugin / "scripts"))
+    assert output["reports"] == []
+    assert json.loads(output["results"][0]["result"]["additionalContext"]) == expected
 
 
 def test_windows_failures_report_once_and_never_replay(
@@ -181,7 +243,7 @@ def test_windows_failures_report_once_and_never_replay(
     server, seen, home = resident
     slow = _input(tmp_path, toolArgs={"delay": 0.8})
     output = _run_hook(
-        HOOK_SCRIPT, _environment(AGENT_HOME=str(home)), json.dumps([slow, slow]), "none"
+        HOOK_SCRIPT, _environment(**_home(home)), json.dumps([slow, slow]), "none"
     )
     assert [item["result"] for item in output["results"]] == [{}, {}]
     assert all(item["elapsed"] < 700 for item in output["results"])
@@ -192,14 +254,14 @@ def test_windows_failures_report_once_and_never_replay(
 
     server.close_admission()
     output = _run_hook(
-        HOOK_SCRIPT, _environment(AGENT_HOME=str(home)), json.dumps([_input(tmp_path)]), "none"
+        HOOK_SCRIPT, _environment(**_home(home)), json.dumps([_input(tmp_path)]), "none"
     )
     assert output["results"][0]["result"] == {} and seen == []
     assert "resident-refused:superseded" in output["reports"][0]
 
     output = _run_hook(
         HOOK_SCRIPT,
-        _environment(AGENT_HOME=str(tmp_path / "absent")),
+        _environment(**_home(tmp_path / "absent")),
         json.dumps([_input(tmp_path), _input(tmp_path)]),
         "none",
     )
@@ -222,7 +284,7 @@ def test_posix_failure_runs_the_command_local_fallback(tmp_path: Path) -> None:
     )
     output = _run_hook(
         HOOK_SCRIPT,
-        _environment(AGENT_HOME="absent"),
+        _environment(**_home(tmp_path / "absent-home"), AGENT_HOME="absent"),
         json.dumps([_input(tmp_path)]),
         str(scripts),
     )
@@ -230,7 +292,7 @@ def test_posix_failure_runs_the_command_local_fallback(tmp_path: Path) -> None:
     fallback = json.loads(output["results"][0]["result"]["additionalContext"])
     assert fallback["argv"] == ["postToolUse", "--local-fallback"]
     assert fallback["bytecode"] == "1"
-    assert fallback["home"] == str(tmp_path / "absent"), "the fallback runs from the home dir"
+    assert fallback["home"] == "absent", "AGENT_HOME reaches the fallback unchanged"
     assert "toolResult" not in fallback["payload"] and "_agentWorktrees" not in fallback["payload"]
     assert fallback["payload"]["cwd"] == str(tmp_path)
 
@@ -255,7 +317,7 @@ def test_posix_resident_timeout_and_slow_fallback_share_one_deadline(
     try:
         output = _run_hook(
             HOOK_SCRIPT,
-            _environment(AGENT_HOME=str(home)),
+            _environment(**_home(home)),
             json.dumps([_input(tmp_path, toolArgs={"delay": 0.8})]),
             str(scripts),
         )
