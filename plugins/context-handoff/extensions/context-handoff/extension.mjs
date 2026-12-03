@@ -295,8 +295,6 @@ function deliverEventLogNudge() {
   pendingEventLogNudge = null;
   if (!pending) return;
   if (!automaticPressureHandlingEnabled(handoffConfig.mode) || currentOverride().paused) return;
-  // A handoff already underway is the remedy; don't ask for another one.
-  if (state.forceTriggered || state.handoffGenerated) return;
   const nudge = resolveQueuedEventLogNudge(
     pending,
     handoffConfig.eventLog ?? DEFAULT_EVENT_LOG_THRESHOLDS,
