@@ -86,6 +86,8 @@ class _FakeGit:
     def __init__(self) -> None:
         self.status = ""
         self.branch = "worktree/x"
+        self.overrides: dict[str, str] = {}
+        self.failing: set[str] = set()
         self.calls: list[str] = []
 
     def __call__(self, *args: str, **_options: typing.Any) -> subprocess.CompletedProcess[str]:
@@ -102,7 +104,9 @@ class _FakeGit:
             "ls-tree": f"100644 blob {_MOVED}\tfeature.txt\0",
             "reflog": "",
         }[command]
-        return subprocess.CompletedProcess(["git", *args], 0, stdout, "")
+        stdout = self.overrides.get(command, stdout)
+        code = 1 if command in self.failing else 0
+        return subprocess.CompletedProcess(["git", *args], code, stdout, "")
 
 
 @pytest.fixture
@@ -268,6 +272,45 @@ def test_upstream_move_is_tolerated_only_within_tier_grace(
     assert "rev-parse" not in _calls(fake, lambda: _classify(worktree, tier=memo.WARM))
     clock.now += 1
     assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.WARM))
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+@pytest.mark.parametrize(
+    ("shape", "expected"),
+    [
+        ("failed_reflog", WorktreeState.UNUSED),
+        ("failed_status", WorktreeState.WIP),
+        ("patch_equivalent", WorktreeState.COMPLETED),
+    ],
+)
+def test_answers_the_branch_memo_refuses_are_not_stored(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+    shape: str, expected: WorktreeState,
+) -> None:
+    _common, _git_dir, worktree = layout
+    if shape == "failed_reflog":
+        fake.overrides["rev-list"] = "0\t0\n"
+        fake.failing.add("reflog")
+    elif shape == "failed_status":
+        fake.failing.add("status")
+    else:
+        fake.overrides["cherry"] = f"- {_TIP}\n"
+    assert _classify(worktree, tier=memo.DORMANT).state is expected
+    assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT))
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_ambiguous_upstream_is_not_stored(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], clock: _Clock,
+) -> None:
+    common, _git_dir, worktree = layout
+    # ``origin/main`` now names both a tag and a remote-tracking ref.
+    _ref(common, "refs/tags/origin/main", _BASE)
+    _classify(worktree, tier=memo.HOT)
+    _ref(common, "refs/remotes/origin/main", _MOVED)
+    assert "rev-parse" in _calls(fake, lambda: _classify(worktree, tier=memo.HOT))
 
 
 @pytest.mark.portfolio_tier("T1")

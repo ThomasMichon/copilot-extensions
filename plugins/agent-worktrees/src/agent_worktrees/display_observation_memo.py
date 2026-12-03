@@ -25,7 +25,9 @@ client or recent activity is ``HOT`` (60-second dirty backstop, no upstream
 grace); idle records cool to ``WARM`` and ``DORMANT``. Point-refreshed
 records bypass reuse and replace their entries, and anything this reader
 cannot model (detached or ambiguous names, reftable, replace refs, grafts,
-inherited repository selectors) is simply not memoized.
+inherited repository selectors) is simply not memoized. Neither is an answer
+the classification memo refuses: a failed probe or a patch-ID-only
+``COMPLETED``.
 
 This is a display memo for the advisory roster only. Lifecycle gates --
 finalize, cleanup, closeout and readiness -- call the classifier and
@@ -231,9 +233,10 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
             if isinstance(hit, WorktreeStateInfo):
                 return dataclasses.replace(hit)
         before = _classify_stamp(path, active, upstream)
-        info = compute()
+        with _refs.reuse_verdict() as verdict:
+            info = compute()
         if (
-            before is not None and info.state in _STORABLE
+            verdict.reusable and before is not None and info.state in _STORABLE
             and before.short is not _UNMODELLED and info.current_branch == before.short
             and _classify_stamp(path, active, upstream) == before
         ):
@@ -409,11 +412,16 @@ def _classify_stamp(path: Path, active: bool, upstream: str) -> _Stamp | None:
     content = _content(path, git_dir, common)
     if branch is None or branch[0] != _HEADS + short or content is None:
         return None
+    # An ambiguous or missing upstream resolves to nothing, so its moves would
+    # be invisible to the stamp.
+    resolved_upstream = _refs._resolve(upstream, git_dir, common, packed)
+    if resolved_upstream is None:
+        return None
     local = (
         head, inherited, branch, _refs._stamp(common / "logs" / branch[0]),
         _refs._stamp(common / "shallow"), content,
     )
-    return _Stamp(local, _refs._resolve(upstream, git_dir, common, packed), short)
+    return _Stamp(local, resolved_upstream, short)
 
 
 def _snapshot_stamp(path: Path) -> _Stamp | None:
