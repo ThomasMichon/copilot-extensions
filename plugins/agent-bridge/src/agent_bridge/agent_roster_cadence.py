@@ -4,8 +4,9 @@ Every namespace sweep spawns one ``namespace-list`` reader per namespace, so
 the sweep cadence sets the daemon's idle process and disk-read rate. The
 loop ticks at the active interval; a tick sweeps namespaces only when the
 current sweep interval has elapsed -- the active interval while a reader has
-asked within ``idle_after`` seconds, otherwise the idle interval. A reader
-after an idle stretch is therefore picked up by the next tick.
+asked within ``idle_after`` seconds or since the last sweep started, otherwise
+the idle interval. A reader after an idle stretch is therefore picked up by the
+next tick, even when the configured tick interval exceeds ``idle_after``.
 
 Discovery freshness is deliberately separate from sweep freshness. The
 published freshness deadline keeps its active-cadence derivation, so an idle
@@ -13,7 +14,11 @@ stretch never makes older rows report as complete: a reader arriving after
 the deadline follows the existing stale-request join. Discovery is an
 in-process manifest read that graceful-cutover readiness depends on, so a
 tick reconciles it before its age could cross the deadline instead of
-forcing it on every tick.
+forcing it on every tick. Ticks are one active interval apart *plus* the
+previous tick's work, so the reconcile bound keeps half an interval of
+allowance for sweep duration and scheduler jitter: with the defaults
+discovery runs on every other tick while a sweep stays under 30 seconds, and
+on every tick once sweeps take longer.
 """
 
 from __future__ import annotations
@@ -46,11 +51,13 @@ class _CadenceMixin:
         self._idle_after = max(0.0, idle_after)
         self._last_demand_at: float | None = None
         self._last_sweep_at: float | None = None
+        self._last_sweep_started_at: float | None = None
         #: A tick reconciles discovery once its age passes this bound,
-        #: leaving one tick plus the scan's own duration before the age
-        #: could cross ``_freshness_deadline``.
+        #: leaving one tick interval plus half an interval (the previous
+        #: tick's sweep and discovery duration, and scheduler jitter)
+        #: before the age could cross ``_freshness_deadline``.
         self._discovery_reconcile_age = max(
-            0.0, self._freshness_deadline - 2 * self._refresh_interval,
+            0.0, self._freshness_deadline - 1.5 * self._refresh_interval,
         )
         self._force_discovery_next_cycle = True
 
@@ -61,12 +68,19 @@ class _CadenceMixin:
 
     def _sweep_interval(self, now: float) -> float:
         """Active cadence while a reader asked within ``idle_after``
-        seconds, otherwise the idle cadence (if enabled)."""
+        seconds or after the last sweep started (demand no sweep has
+        serviced yet), otherwise the idle cadence (if enabled)."""
         idle = self._idle_refresh_interval
         last = self._last_demand_at
-        if idle is None or (last is not None and now - last < self._idle_after):
+        if idle is None or (last is not None and (
+            now - last < self._idle_after or self._demand_unserviced(last)
+        )):
             return self._refresh_interval
         return idle
+
+    def _demand_unserviced(self, demand_at: float) -> bool:
+        started = self._last_sweep_started_at
+        return started is None or demand_at >= started
 
     def _sweep_due(self, now: float) -> bool:
         last = self._last_sweep_at

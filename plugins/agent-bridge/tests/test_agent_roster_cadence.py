@@ -48,7 +48,9 @@ class _CountingNamespace(NamespaceResolver):
 
 
 class _Harness:
-    def __init__(self, *, idle_refresh_interval: float | None) -> None:
+    def __init__(
+        self, *, idle_refresh_interval: float | None, refresh_interval: float = 60.0,
+    ) -> None:
         self.resolver = AgentResolver({}, {})
         self.namespace = _CountingNamespace()
         self.resolver.register_namespace_resolver(self.namespace)
@@ -60,7 +62,8 @@ class _Harness:
 
         setattr(self.resolver, "_scan_provider_report", scan)
         self.cache = AgentRosterCache(
-            self.resolver, idle_refresh_interval=idle_refresh_interval,
+            self.resolver, refresh_interval=refresh_interval,
+            idle_refresh_interval=idle_refresh_interval,
         )
 
     async def tick(self) -> None:
@@ -68,13 +71,23 @@ class _Harness:
 
     def age_sweep(self, seconds: float) -> None:
         last = self.cache._last_sweep_at
-        assert last is not None
+        started = self.cache._last_sweep_started_at
+        assert last is not None and started is not None
         self.cache._last_sweep_at = last - seconds
+        self.cache._last_sweep_started_at = started - seconds
 
     def age_discovery(self, seconds: float) -> None:
         ok_at = self.cache._discovery_ok_at
         assert ok_at is not None
         self.cache._discovery_ok_at = ok_at - seconds
+
+    def advance(self, seconds: float) -> None:
+        """Let ``seconds`` pass for every recorded timestamp."""
+        self.age_sweep(seconds)
+        self.age_discovery(seconds)
+        demand = self.cache._last_demand_at
+        if demand is not None:
+            self.cache._last_demand_at = demand - seconds
 
 
 def test_defaults_keep_the_active_freshness_and_watchdog_bounds() -> None:
@@ -113,8 +126,11 @@ async def test_only_the_first_tick_forces_discovery() -> None:
 async def test_discovery_reconciles_before_crossing_the_freshness_deadline() -> None:
     h = _Harness(idle_refresh_interval=300.0)
     await h.tick()
-    assert h.cache._discovery_reconcile_age == 60.0
-    h.age_discovery(61.0)
+    assert h.cache._discovery_reconcile_age == 90.0
+    h.age_discovery(89.0)
+    await h.tick()
+    assert h.discovery_calls == 1
+    h.age_discovery(2.0)
     await h.tick()
     assert h.discovery_calls == 2
     ok_at = h.cache._discovery_ok_at
@@ -164,3 +180,52 @@ async def test_snapshot_reader_records_demand() -> None:
     last = h.cache._last_demand_at
     assert last is not None
     assert time.monotonic() - last < 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sweep_seconds", [0.0, 5.0, 25.0])
+async def test_discovery_skips_alternate_ticks_despite_sweep_duration(
+    sweep_seconds: float,
+) -> None:
+    # Ticks are one loop sleep plus the previous tick's work apart; a
+    # nonzero sweep must not push every tick past the reconcile bound.
+    h = _Harness(idle_refresh_interval=300.0)
+    await h.tick()
+    ages: list[float] = []
+    for _ in range(10):
+        h.cache.note_demand()
+        h.advance(60.0 + sweep_seconds)
+        ok_at = h.cache._discovery_ok_at
+        assert ok_at is not None
+        ages.append(time.monotonic() - ok_at)
+        await h.tick()
+    assert h.namespace.list_calls == 11
+    assert h.discovery_calls == 1 + 5
+    assert max(ages) < h.cache._freshness_deadline
+
+
+@pytest.mark.asyncio
+async def test_slow_sweeps_reconcile_discovery_every_tick_within_the_deadline() -> None:
+    h = _Harness(idle_refresh_interval=300.0)
+    await h.tick()
+    for _ in range(4):
+        h.cache.note_demand()
+        h.advance(60.0 + 40.0)
+        await h.tick()
+    assert h.discovery_calls == 1 + 4
+
+
+@pytest.mark.asyncio
+async def test_unserviced_demand_keeps_active_cadence_past_idle_after() -> None:
+    # A tick interval longer than ``idle_after``: a reader just after a
+    # tick is older than ``idle_after`` by the next tick, which must still
+    # run the overdue active sweep rather than wait for the idle one.
+    h = _Harness(idle_refresh_interval=3600.0, refresh_interval=600.0)
+    await h.tick()
+    h.cache.note_demand()
+    h.advance(600.0)
+    await h.tick()
+    assert h.namespace.list_calls == 2
+    h.advance(600.0)
+    await h.tick()
+    assert h.namespace.list_calls == 2, "serviced demand ages into the idle cadence"

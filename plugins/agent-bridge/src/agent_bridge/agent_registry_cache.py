@@ -672,6 +672,7 @@ class AgentRosterCache(_DiscoveryMixin, _CadenceMixin):
             await self._maybe_refresh_discovery(force=True)
         if not self._sweep_due(time.monotonic()):
             return
+        self._last_sweep_started_at = time.monotonic()
         self._reconcile_namespace_set()
         namespaces = list(self._entries)
         await asyncio.gather(
