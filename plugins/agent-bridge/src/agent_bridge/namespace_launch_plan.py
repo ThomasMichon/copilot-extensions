@@ -168,6 +168,7 @@ class NamespaceLaunchPlanner:
         self._replayable = False
         self._module_lock = threading.Lock()
         self._module: tuple[tuple[Any, ...] | None, ModuleType] | None = None
+        self._fingerprint_worker: asyncio.Future[str | None] | None = None
 
     def accepts(self, command: Sequence[str], arguments: Sequence[str]) -> bool:
         """Whether this read targets a payload binstub whose gate offers plans."""
@@ -194,7 +195,7 @@ class NamespaceLaunchPlanner:
     ) -> subprocess.CompletedProcess[str]:
         deadline = time.monotonic() + timeout
         plan, recorded, replayable = self._plan, self._fingerprint, self._replayable
-        before = await asyncio.to_thread(self._fingerprint_for, plan) if plan is not None else None
+        before = await self._bounded_fingerprint(plan, deadline) if plan is not None else None
         if replayable and plan is not None and before is not None and before == recorded:
             return await self._launch(plan, cmd, observed_run, deadline)
         planned = await asyncio.to_thread(self._request_plan, cmd, deadline)
@@ -205,10 +206,29 @@ class NamespaceLaunchPlanner:
         if fresh is None:
             self._reset()
             return planned
-        after = await asyncio.to_thread(self._fingerprint_for, fresh)
+        after = await self._bounded_fingerprint(fresh, deadline)
         self._replayable = before is not None and before == after and plan == fresh
         self._plan, self._fingerprint = fresh, after
         return await self._launch(fresh, cmd, observed_run, deadline)
+
+    async def _bounded_fingerprint(self, plan: LaunchPlan, deadline: float) -> str | None:
+        """Fingerprint ``plan`` in one owned worker, bounded by the read deadline.
+
+        A worker that outlives its deadline stays owned here; until it finishes,
+        reads go through the gate instead of stacking more workers behind it.
+        """
+        worker = self._fingerprint_worker
+        if worker is not None and not worker.done():
+            return None
+        worker = asyncio.ensure_future(asyncio.to_thread(self._fingerprint_for, plan))
+        self._fingerprint_worker = worker
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(worker), max(0.0, deadline - time.monotonic()),
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            log.debug("Namespace launch plan fingerprint outlived the read deadline")
+            return None
 
     async def _launch(
         self, plan: LaunchPlan, cmd: list[str], observed_run: ObservedRun, deadline: float,

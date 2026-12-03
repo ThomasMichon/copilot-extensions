@@ -7,13 +7,15 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
 
 from agent_bridge.agent_registry import CliNamespaceResolver
-from agent_bridge.namespace_launch_plan import PLAN_REQUEST, NamespaceLaunchPlanner
+from agent_bridge.namespace_launch_plan import PLAN_REQUEST, LaunchPlan, NamespaceLaunchPlanner
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="launch plans are POSIX-only")
 
@@ -285,6 +287,38 @@ async def test_plan_request_timeout_propagates(
     provider = Provider(tmp_path, plan_delay=5)
     with pytest.raises(subprocess.TimeoutExpired):
         await _planner(provider).run(list(provider.cmd), Runner(), timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_stalled_fingerprint_is_bounded_and_never_stacked(
+    provider: Provider, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planner, runner = _planner(provider), Runner()
+    await _calls(planner, provider, runner, 3)
+    release, started = threading.Event(), []
+    compute = NamespaceLaunchPlanner._compute_fingerprint
+
+    def stalled(self: NamespaceLaunchPlanner, plan: LaunchPlan) -> str | None:
+        started.append(plan)
+        release.wait(10)
+        return compute(self, plan)
+
+    monkeypatch.setattr(NamespaceLaunchPlanner, "_compute_fingerprint", stalled)
+    begin = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        await planner.run(list(provider.cmd), runner, timeout=0.5)
+    assert time.monotonic() - begin < 5
+
+    output = (await planner.run(list(provider.cmd), runner, timeout=30)).stdout
+    assert json.loads(output)[0]["name"] == "agent@payload:clean"
+    assert len(started) == 1
+
+    release.set()
+    worker = planner._fingerprint_worker
+    assert worker is not None
+    await asyncio.wait_for(asyncio.shield(worker), 10)
+    await planner.run(list(provider.cmd), runner, timeout=30)
+    assert len(started) == 3
 
 
 @pytest.mark.parametrize("command, arguments", [
