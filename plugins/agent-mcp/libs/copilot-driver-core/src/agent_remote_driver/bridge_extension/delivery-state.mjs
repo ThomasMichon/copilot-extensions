@@ -50,19 +50,27 @@ export class DeliveryAttention {
   }
 }
 
+// Keep below the daemon's 15s freshness TTL (live_delivery_state.py).
+export const DELIVERY_STATE_REPUBLISH_MS = 10_000;
+export const DELIVERY_STATE_CAPABILITY_RECHECK_MS = 30_000;
+
 export async function publishDeliveryAttention({
   sid, attention, identity, muted, request, isCurrent = () => true,
+  getHealth = null, now = Date.now,
+  republishMs = DELIVERY_STATE_REPUBLISH_MS,
 }) {
   if (!sid || attention.sessionId !== sid || !isCurrent()) return;
   const body = attention.snapshot(identity, muted);
   const fingerprint = JSON.stringify(body);
   if (attention.lastPublished?.fingerprint === fingerprint
-      && Date.now() - attention.lastPublished.at < 6_000) return;
-  if (!attention.capability || Date.now() - attention.capability.checkedAt >= 30_000) {
-    const health = await request("GET", "/health");
+      && now() - attention.lastPublished.at < republishMs) return;
+  if (!attention.capability
+      || now() - attention.capability.checkedAt >= DELIVERY_STATE_CAPABILITY_RECHECK_MS) {
+    const health = getHealth ? await getHealth() : await request("GET", "/health");
+    if (!health || typeof health !== "object") return;
     attention.capability = {
-      supported: health?.capabilities?.live_delivery_observation === 1,
-      checkedAt: Date.now(),
+      supported: health.capabilities?.live_delivery_observation === 1,
+      checkedAt: now(),
     };
   }
   if (!attention.capability.supported || !isCurrent()) return;
@@ -70,5 +78,5 @@ export async function publishDeliveryAttention({
     "POST", `/api/v1/live-sessions/${encodeURIComponent(sid)}/delivery-state`,
     body,
   );
-  if (isCurrent()) attention.lastPublished = { fingerprint, at: Date.now() };
+  if (isCurrent()) attention.lastPublished = { fingerprint, at: now() };
 }

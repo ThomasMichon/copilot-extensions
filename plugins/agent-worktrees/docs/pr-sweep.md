@@ -165,6 +165,62 @@ recorded session is not proof of a running agent. Receivers validate supplied
 ownership data; malformed or unsupported versions fail that cell's observation
 without changing provider truth.
 
+Human output presents this evidence beneath each claimant/candidate, including
+recorded head, origin, claim owner and controller status. Legacy rows without
+the field explicitly say ownership was not reported.
+
+### Ordinary tracked status
+
+`pr-status [worktree-id]` also reports recorded ownership and **every recorded
+open PR** for that worktree, even without `--all`. The active PR's existing
+provider/flow fields and `--all` history are unchanged. `--no-live` keeps this
+view offline; default status still performs its existing active-PR reconciliation
+before reading the ownership snapshot. It does not refresh every historical
+association or claim that cached open states are a provider census.
+
+The additive `ownership` object declares version `1`, scope `selected-record`,
+read time, status (`ok`, `partial`, `unavailable`), source identity, the shared
+`binding` evidence above, `open_prs`, `other_prs`, errors, `refresh_commands`
+and authority-specific `refresh_routes`.
+Open/active records enter `open_prs`; creating, unknown and terminal states
+remain in `other_prs`. URLs retain provider authority even when repository
+names or PR numbers coincide. An unreadable selected record yields null sets,
+not empty ones. Older runtimes may omit the object; that means not reported.
+Human status retains this recorded summary when active-PR observation fails,
+alongside the original diagnostic and nonzero exit status.
+
+Refresh routes retain each `(authority, repository, provider)` separately. One
+strict registry snapshot and the already-loaded active project's configuration
+qualify the existing `pr-sweep` command against its provider authority.
+Matching uses normalized identities, while commands retain the registered
+repository's spelling and select the active `--project` explicitly. Duplicate
+normalized registrations remain ambiguous. Foreign project qualification is
+deferred to an explicit sweep, not performed during recorded status.
+Because `pr-sweep` cannot reproduce a `pr-status --config` override or an
+explicit worker-policy binding, those routes are unavailable rather than
+advertising a command that silently selects the default forge.
+`configured` means the authority matches and the provider supports inventories,
+not that credentials or a live request have succeeded. Missing or ambiguous
+bindings, unreadable registries, unknown recorded authorities and authority
+mismatches (including contradictory provider types) are explicitly `unavailable`,
+with no advertised command; they also
+make the overall ownership result `partial`. `refresh_commands` contains only
+the qualified routes. Two forges sharing a repository slug never become one
+purportedly complete refresh route.
+
+This cheap view reads the selected tracking record and deduplicated directly
+named controllers through the existing read-only execution identity and
+named-record readers. It does not call mutation-oriented owner resolution,
+which may recover receiving metadata. Historical aliases that cannot pass this
+read-only fence, foreign/missing records and session-only controllers outside
+the selected snapshot stay unavailable. Refresh routing does not load any
+additional project configuration. It never scans other worktrees or session
+trees, performs Git discovery or credential/provider requests, starts a service,
+follows another controller's parents, or writes a record. The explicit `pr-sweep`
+route refreshes the registered target's
+provider census and selected ownership observations; it retains all existing
+cell exclusions and account/authority bindings. Discovery grants no custody.
+
 Exit `0` means the requested census and all described cell observations are
 complete, `1` preserves a partial result with errors/coverage, `2` means invalid
 configuration/arguments, and `130` means cancellation.

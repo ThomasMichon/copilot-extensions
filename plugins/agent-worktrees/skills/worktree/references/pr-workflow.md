@@ -957,7 +957,11 @@ After the sub-agent returns the PR URL and number:
 Inspect tracked PR state any time with
 `<agent-worktrees catalog argv[0]> pr-status [--json]`.
 Add `--all` to list every tracked PR (serial/parallel), not just the active
-one. When a worktree tracks several PRs, `set-pr` updates the **active** PR by
+one. Ordinary status also includes recorded ownership, all recorded open
+associations and an explicit route to the full report; `--no-live` keeps that
+view offline. See [ownership evidence and coverage](../../../docs/pr-sweep.md#ordinary-tracked-status)
+for the additive contract and unknown/stale distinctions.
+When a worktree tracks several PRs, `set-pr` updates the **active** PR by
 default; target a specific one with `--pr <number>` or
 `--select-branch <branch>`.
 
