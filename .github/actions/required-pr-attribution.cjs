@@ -295,11 +295,16 @@ async function reconcilePR(github, context, number, budget, boundHead, core) {
   const unchanged = async () =>
     (await headPolicy(github, context, number, sha, budget)).snapshot === observed.snapshot;
   const result = target(context, observed);
+  const repair = () => repairLegacyCheckRuns({
+    github, context, core, sha, name: CONTEXT, ok: result.state === "success", summary: result.description,
+    invoke: (operation) => budget.request(operation),
+  });
   budget.protectPending();
   let stable = false;
   try {
     if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
     await setStatus(github, context, budget, sha, { state: "pending", description: PENDING });
+    if (result.state === "success") await repair();
     if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
     await setStatus(github, context, budget, sha, result);
     // A concurrent writer's newer status would silently replace this result.
@@ -322,10 +327,7 @@ async function reconcilePR(github, context, number, budget, boundHead, core) {
       }
     } finally { budget.release(); }
   }
-  await repairLegacyCheckRuns({
-    github, context, core, sha, name: CONTEXT, ok: result.state === "success", summary: result.description,
-    invoke: (operation) => budget.request(operation),
-  });
+  if (result.state !== "success") await repair();
   return true;
 }
 

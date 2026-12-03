@@ -53,8 +53,13 @@ on:
     inputs:
       pull_request_number:
         description: "Re-evaluate this open dev pull request"
-        required: true
+        required: false
         type: string
+      all_open:
+        description: "Re-evaluate all open dev heads from main for rollout"
+        required: false
+        default: false
+        type: boolean
 
 # `checks: write` only completes legacy maintainer-approval check runs on a
 # head, which would otherwise keep blocking alongside the commit status.

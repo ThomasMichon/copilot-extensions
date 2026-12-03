@@ -1171,7 +1171,9 @@ re-evaluates every open Dev head, running the reviewed definition on `dev`.
 **Rollout (staged):** until the ruleset switch below, the check is advisory
 and the CODEOWNERS review gate above still applies. The switch happens only
 after the check has reported correctly on a real PR post-promotion (the same
-bootstrap order as the workflow/CODEOWNERS lockdown): the review-required
+bootstrap order as the workflow/CODEOWNERS lockdown). Dispatch **Maintainer
+approval** from `main` with `all_open=true` and no PR number to populate the
+status for existing Dev PR heads without individual author action. The review-required
 ruleset drops `require_code_owner_review` and sets
 `required_approving_review_count` to 0, and `maintainer-approval` joins the
 no-bypass required-check ruleset pinned to the GitHub Actions integration.
@@ -1365,10 +1367,11 @@ wins.
 
 When a check run and a commit status share a required name, both must pass,
 so heads evaluated before the switch could still carry a failed or unfinished
-check run. After publishing a status, each publisher completes those earlier
-API-created `github-actions` check runs of the same name on the head with the
-same decision; it never turns a failure into a success, and a failed repair is
-only a warning. That is why these jobs keep `checks: write` beside
+check run. Each publisher repairs those earlier API-created `github-actions`
+check runs of the same name on the head while the passing status is still
+pending, then rechecks live state before publishing success. A failing
+evaluation never repairs a run to success; a failed repair is logged and a
+remaining failed run can still block merging. That is why these jobs keep `checks: write` beside
 `statuses: write`; the promotion refresh also keeps it because it can run an
 older promoted snapshot that still publishes check runs. Guard evaluations are
 serialized per head, like the source-attribution and maintainer-approval jobs,

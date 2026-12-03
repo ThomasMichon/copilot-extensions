@@ -206,6 +206,20 @@ test("legacy maintainer-approval check runs on the head take the published decis
   assert.match(warnings[0], /legacy maintainer-approval/);
 });
 
+test("a change request during legacy repair blocks success", async () => {
+  const pr7 = { number: 7, author: "carol", head: HEAD, reviews: [review("alice", "APPROVED")] };
+  const { github, calls } = fakeGithub({ legacy: [legacyRun(1)], prs: [pr7] });
+  const update = github.rest.checks.update;
+  github.rest.checks.update = async (args) => {
+    assert.deepEqual(states(calls), ["pending"]);
+    pr7.reviews.push(review("bob", "CHANGES_REQUESTED"));
+    return update(args);
+  };
+  await gate.publishHead({ github, context, core, headSha: HEAD });
+  assert.deepEqual(states(calls), ["pending", "failure"]);
+  assert.match(final(calls).description, /Changes requested by Maintainer\(s\): bob/);
+});
+
 test("a roster push to dev re-evaluates every open dev head; other refs are rejected", async () => {
   const { github } = fakeGithub({ prs: [
     { number: 7, author: "carol", head: OLD }, { number: 8, author: "dave", head: HEAD },
@@ -220,6 +234,22 @@ test("signal and dispatch events defer to the shared PR-signal selection", async
   const { github } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD }] });
   const dispatch = { ...context, eventName: "workflow_dispatch", payload: { inputs: { pull_request_number: "7" } } };
   assert.deepEqual(await gate.resolveHeads({ github, context: dispatch }), [HEAD]);
+});
+
+test("rollout dispatch from main resolves all open dev heads without individual PR inputs", async () => {
+  const { github } = fakeGithub({ prs: [
+    { number: 7, author: "carol", head: OLD }, { number: 8, author: "dave", head: HEAD },
+    { number: 9, author: "erin", head: OLD },
+  ] });
+  const dispatch = (ref, inputs) => ({ ...context, eventName: "workflow_dispatch", ref, payload: { inputs } });
+  assert.deepEqual(await gate.resolveHeads({ github,
+    context: dispatch("refs/heads/main", { all_open: "true" }) }), [HEAD, OLD]);
+  for (const [ref, inputs] of [
+    ["refs/heads/dev", { all_open: "true" }],
+    ["refs/heads/main", { all_open: "true", pull_request_number: "7" }],
+  ]) {
+    await assert.rejects(gate.resolveHeads({ github, context: dispatch(ref, inputs) }), /all-open refresh/);
+  }
 });
 
 test("a head no open PR uses any more fails rather than keeping an earlier success", async () => {

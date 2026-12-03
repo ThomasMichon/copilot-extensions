@@ -301,6 +301,20 @@ test("scoped refresh completes legacy source-attribution check runs with the sam
   assert.equal(repaired[0].output.summary, created.at(-1).description);
 });
 
+test("a same-head peer joining during legacy repair does not get a green source status", async () => {
+  const values = [{ ...pr(marker), number: 1 }];
+  const { github, created } = headFixture(values, [legacyRun(1)]);
+  const update = github.rest.checks.update;
+  github.rest.checks.update = async (args) => {
+    assert.equal(created.at(-1).state, "pending");
+    values.push({ ...pr(marker), number: 2 });
+    return update(args);
+  };
+  await assert.rejects(gate.backfill({ github, context, core: core(), pullRequest: 1 }), /metadata changed/);
+  assert.deepEqual(created.map((status) => status.state), ["pending", "failure"]);
+  assert.equal(created.at(-1).description, SUPERSEDED);
+});
+
 test("legacy repair never upgrades a failure and its errors keep the failure status", async () => {
   const legacy = [legacyRun(1), legacyRun(2, { status: "queued", conclusion: null })];
   const failed = headFixture([{ ...pr(""), number: 1 }], legacy);

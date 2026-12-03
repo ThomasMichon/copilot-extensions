@@ -94,12 +94,22 @@ async function startStatus({ github, context, name, headSha }) {
 // counts while the PR is still open on `base` at the evaluated head; otherwise
 // it fails as superseded and the newer head's own signal re-evaluates it.
 async function finishStatus({ github, context, core, name, number, headSha, base, outcome }) {
-  const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
-  const current = pr.state === "open" && pr.base.ref === base && pr.head.sha === headSha;
+  const isCurrent = async () => {
+    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+    return pr.state === "open" && pr.base.ref === base && pr.head.sha === headSha;
+  };
+  const repair = (ok, summary) =>
+    repairLegacyCheckRuns({ github, context, core, sha: headSha, name, ok, summary });
+  const passed = `${name} passed on the current head.`;
+  let current = await isCurrent();
+  if (current && outcome === "success") {
+    await repair(true, passed);
+    current = await isCurrent();
+  }
   const ok = current && outcome === "success";
   const summary = !current ?
     "The pull request changed during evaluation; this result is superseded." :
-    ok ? `${name} passed on the current head.` :
+    ok ? passed :
     `${name} failed on the current head (job outcome: ${outcome}). See the workflow run.`;
   const publish = (state, description) => github.rest.repos.createCommitStatus({
     ...context.repo, sha: headSha, context: name, state,
@@ -116,7 +126,7 @@ async function finishStatus({ github, context, core, name, number, headSha, base
     }
     throw error;
   }
-  await repairLegacyCheckRuns({ github, context, core, sha: headSha, name, ok, summary });
+  if (!ok) await repair(false, summary);
   core.info(`PR #${number} ${headSha}: ${name} ${ok ? "success" : "failure"} - ${summary}`);
   return ok;
 }

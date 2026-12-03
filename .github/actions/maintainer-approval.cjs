@@ -131,6 +131,8 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
     ...context.repo, sha: headSha, context: CONTEXT, state, description: describe(description),
     target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
   });
+  const repair = (ok, summary) =>
+    repairLegacyCheckRuns({ github, context, core, sha: headSha, name: CONTEXT, ok, summary });
   // A final write whose response is lost may still have been accepted, so it
   // is superseded with a failure before the error propagates.
   const finish = async (state, summary, label = headSha) => {
@@ -145,12 +147,18 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
       throw error;
     }
     core.info(`${label}: ${state} - ${summary}`);
-    await repairLegacyCheckRuns({ github, context, core, sha: headSha, name: CONTEXT, ok: state === "success", summary });
+    if (state !== "success") await repair(false, summary);
   };
   await publish("pending", "Re-reading the pull request and its reviews.");
   let evaluated;
   try {
     evaluated = await stableEvaluation(github, context, headSha, attempts);
+    if (evaluated?.ok) {
+      // Keep the status pending through legacy repair, then read the live
+      // roster, reviews and same-head PRs again before releasing the gate.
+      await repair(true, evaluated.summary);
+      evaluated = await stableEvaluation(github, context, headSha, attempts);
+    }
   } catch (error) {
     const summary = `The maintainer-approval evaluation failed: ${error.message} ` +
       "Re-run the workflow or wait for the next pull request signal.";
@@ -172,12 +180,18 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
 }
 
 // Resolves the heads to (re-)evaluate. A push to the base branch can only be
-// a reviewed CODEOWNERS (roster) change, which affects every open base PR;
-// every other event defers to the shared PR-signal selection.
+// a reviewed CODEOWNERS (roster) change and a scoped rollout dispatch can
+// affect every open base PR. Other events use the shared PR-signal selection.
 async function resolveHeads({ github, context }) {
+  const inputs = context.payload.inputs;
+  const allOpen = context.eventName === "workflow_dispatch" &&
+    [true, "true"].includes(inputs?.all_open);
+  if (allOpen && (context.ref !== "refs/heads/main" || String(inputs?.pull_request_number || "").trim())) {
+    throw new Error("An all-open refresh requires main and cannot select a PR number.");
+  }
   let pulls;
-  if (context.eventName === "push") {
-    if (context.ref !== `refs/heads/${BASE}`) throw new Error(`Unexpected push ref: ${context.ref}`);
+  if (context.eventName === "push" || allOpen) {
+    if (!allOpen && context.ref !== `refs/heads/${BASE}`) throw new Error(`Unexpected push ref: ${context.ref}`);
     pulls = (await github.paginate(github.rest.pulls.list, {
       ...context.repo, state: "open", base: BASE, per_page: 100,
     })).map((pr) => ({ head_sha: pr.head.sha }));

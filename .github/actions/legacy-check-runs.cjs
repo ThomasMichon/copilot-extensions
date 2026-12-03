@@ -1,8 +1,8 @@
 // Required contexts used to be API-created check runs and are now commit
 // statuses. When a check run and a status share a required name, GitHub
 // requires both to pass, so a legacy failed or unfinished run on a head keeps
-// blocking. After a status is published, this completes those legacy runs with
-// the same decision. Only runs this workflow created through the API are
+// blocking. Publishers repair legacy results while success is still pending.
+// Only runs these workflows created through the API are
 // touched: github-actions runs whose details URL is a bare Actions run URL or
 // the check run's own page (workflow job check runs link to `/job/<id>`).
 //

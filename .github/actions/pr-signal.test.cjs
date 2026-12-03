@@ -121,6 +121,24 @@ test("finishStatus completes legacy check runs of the same name with its decisio
   assert.deepEqual(calls.repaired.slice(1).map((r) => [r.check_run_id, r.conclusion]), [[1, "success"], [2, "success"]]);
 });
 
+test("finishStatus does not report success when the PR moves during legacy repair", async () => {
+  const pull = pr(1, HEAD);
+  const { github, calls } = fakeGithub([pull], [{ id: 1, name: "guard", head_sha: HEAD,
+    app: { slug: "github-actions" }, status: "completed", conclusion: "failure",
+    details_url: "https://github.com/o/r/actions/runs/3" }]);
+  const context = runContext({ head_sha: HEAD });
+  const update = github.rest.checks.update;
+  github.rest.checks.update = async (args) => {
+    assert.deepEqual(calls.statuses.map((status) => status.state), ["pending"]);
+    pull.head = { sha: OTHER };
+    return update(args);
+  };
+  await signal.startStatus({ github, context, name: "guard", headSha: HEAD });
+  assert.equal(await signal.finishStatus({ github, context, core, name: "guard",
+    base: "dev", number: 1, headSha: HEAD, outcome: "success" }), false);
+  assert.deepEqual(calls.statuses.map((status) => [status.sha, status.state]), [[HEAD, "pending"], [HEAD, "failure"]]);
+});
+
 test("startStatus publishes a pending commit status on the head", async () => {
   const { github, calls } = fakeGithub([]);
   assert.equal(await signal.startStatus({ github, context: runContext({}), name: "guard", headSha: HEAD }), 7);
