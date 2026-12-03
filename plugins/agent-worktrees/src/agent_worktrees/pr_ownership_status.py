@@ -8,7 +8,8 @@ import unicodedata
 
 import yaml
 
-from . import config as cfg, controller_lineage, execution_spaces, tracking
+from . import config as cfg, controller_lineage, execution_spaces, pr_config, providers, repos, tracking
+from .claims_find_cli import canonical_authority
 from .pr_ownership import OwnershipSnapshot, RecordKey, validate_ownership
 from .pr_sweep import pr_identity
 
@@ -40,13 +41,74 @@ def _pr_row(pr: tracking.PRRecord) -> dict[str, Any]:
     }
 
 
+def _refresh_routes(prs: list[tracking.PRRecord], config: cfg.Config) -> list[dict[str, Any]]:
+    identities = {
+        (*identity[:2], pr.provider) if (identity := pr_identity(pr.url)) else (None, pr.repo, pr.provider)
+        for pr in prs
+    }
+    if not identities:
+        return []
+    routes: list[dict[str, Any]] = []
+    bindings: dict[str, tuple[str | None, str, str]] = {}
+    registry_error = ""
+    try:
+        entries = [] if config.explicit_pr_target is not None else repos.list_repos(strict=True)
+    except _READ_ERRORS as failure:
+        entries = []
+        registry_error = f"Repository registry unavailable: {failure}"
+    for authority, repo, recorded_provider in sorted(
+        identities, key=lambda item: (item[0] or "", item[1], item[2]),
+    ):
+        route: dict[str, Any] = {
+            "authority": authority, "repo": repo, "provider": recorded_provider, "status": "unavailable",
+            "configured_authority": None, "command": None, "error": "",
+        }
+        routes.append(route)
+        if not authority:
+            route["error"] = "Recorded PR authority is unavailable"
+            continue
+        if repo not in bindings:
+            configured_authority = None
+            configured_provider = ""
+            error = registry_error
+            if not error:
+                try:
+                    resolution = pr_config.resolve_repo_config_for_slug(
+                        config, repo, allow_git=False, registry_entries=entries,
+                    )
+                    if not resolution.resolved or resolution.repo_config is None:
+                        error = resolution.error or "No registered PR binding"
+                    else:
+                        binding = resolution.repo_config.pr
+                        provider = providers.get_provider(binding.provider or "github")
+                        configured_provider = provider.name
+                        configured_authority = canonical_authority(
+                            provider.authority_endpoint(binding.api_base or ""),
+                        )
+                        if not callable(getattr(provider, "list_open_pull_records", None)):
+                            error = "Configured provider does not support repository PR inventories"
+                except (*_READ_ERRORS, providers.ProviderError) as failure:
+                    error = str(failure)
+            bindings[repo] = configured_authority, configured_provider, error
+        configured_authority, configured_provider, error = bindings[repo]
+        route["configured_authority"] = configured_authority
+        if error or configured_authority != authority:
+            route["error"] = error or "Configured provider authority does not match this association"
+        elif recorded_provider and recorded_provider != configured_provider:
+            route["error"] = "Configured provider type does not match this association"
+        else:
+            route.update(status="configured", command=["pr-sweep", repo, "--json"])
+    return routes
+
+
 def read_status(worktree_id: str, config: cfg.Config) -> dict[str, Any]:
     """Read one record and its directly named local controllers, never a census."""
     result: dict[str, Any] = {
         "version": 1, "scope": "selected-record", "status": "unavailable",
         "checked_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "liveness": "not-observed", "binding": None, "source": None,
-        "open_prs": None, "other_prs": None, "refresh_commands": [], "errors": [],
+        "open_prs": None, "other_prs": None, "refresh_commands": [],
+        "refresh_routes": [], "errors": [],
     }
     errors: list[str] = result["errors"]
     try:
@@ -89,13 +151,11 @@ def read_status(worktree_id: str, config: cfg.Config) -> dict[str, Any]:
     binding = snapshot.observe(record)
     findings = binding["controllers"]
     assert isinstance(findings, list)
+    routes = _refresh_routes(record.prs, config)
     partial = bool(errors or record.controller_metadata_opaque or any(
         finding["binding_status"] == "unavailable" for finding in findings
-    ))
+    ) or any(route["status"] == "unavailable" for route in routes))
     prs = [_pr_row(pr) for pr in record.prs]
-    repositories = sorted({
-        identity[1] for pr in record.prs if (identity := pr_identity(pr.url)) is not None
-    })
     result.update(
         status="partial" if partial else "ok",
         source={
@@ -105,7 +165,8 @@ def read_status(worktree_id: str, config: cfg.Config) -> dict[str, Any]:
         binding=binding,
         open_prs=[pr for pr in prs if pr["state"] in ("open", "active")],
         other_prs=[pr for pr in prs if pr["state"] not in ("open", "active")],
-        refresh_commands=[["pr-sweep", repo, "--json"] for repo in repositories],
+        refresh_commands=[route["command"] for route in routes if route["command"] is not None],
+        refresh_routes=routes,
     )
     return result
 
@@ -177,3 +238,9 @@ def emit_status(result: dict[str, Any]) -> None:
             print_human(f"    Unpublished/unknown-state associations: {len(pending)} (not counted as open).")
     for argv in result["refresh_commands"]:
         print_human("    Explicit full observation: " + " ".join(argv))
+    for route in result["refresh_routes"]:
+        if route["status"] == "unavailable":
+            print_human(
+                f"    Refresh unavailable for {route['authority'] or '(unknown authority)'}/{route['repo']}: "
+                f"{route['error']}"
+            )

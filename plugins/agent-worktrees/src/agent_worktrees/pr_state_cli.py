@@ -502,11 +502,9 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
         if result.get("live_error") or result.get("error"):
             return 1
         return 0 if result.get("has_pr") or "error" not in result else 1
-    if result.get("error"):
-        output.err(result["error"])
-        return 1
-    if result.get("live_error"):
-        output.err("PR live observation unavailable: " + result["live_error"])
+    if result.get("error") or result.get("live_error"):
+        output.err(result.get("error") or "PR live observation unavailable: " + result["live_error"])
+        pr_ownership_status.emit_status(result["ownership"])
         return 1
     flow_detail = flow.profile
     if actor_flow.resolution != "configured":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 from typing import Any
@@ -11,9 +12,11 @@ import pytest
 from machine_transport import LocalExecutionContext
 
 from agent_worktrees import allocation_link_discovery, config as cfg
-from agent_worktrees import execution_spaces, output, pr_ops, pr_ownership_status as status
+from agent_worktrees import execution_spaces, git_ops, output, pr_config, pr_ops, pr_ownership_status as status
 from agent_worktrees import pr_state_cli, pr_sweep, pr_sweep_cli, providers, session_projection
-from agent_worktrees import record_reporting, tracking, worktree_identity
+from agent_worktrees import record_reporting, repos, tracking, worktree_identity
+from agent_worktrees.providers.github import GitHubProvider
+from agent_worktrees.providers.gitea import GiteaProvider
 from agent_worktrees.pr_ownership import OwnershipSnapshot
 
 
@@ -34,6 +37,7 @@ def selected(
         srcroot=str(tmp_path), machine="worker", platform="linux", repo_name="source",
         repos={"source": cfg.RepoConfig(
             anchor=str(tmp_path), worktree_root=str(tmp_path / "checkouts"),
+            pr=cfg.PRConfig(provider="github", api_base="https://github.com"),
         )},
     )
     source_path = tmp_path / "source" / "worktrees" / "source-wt.yaml"
@@ -70,6 +74,9 @@ def selected(
     monkeypatch.setattr(cfg, "tracking_dir", lambda: source_path.parent)
     monkeypatch.setattr(cfg, "project_dir", lambda project: tmp_path / project)
     monkeypatch.setattr(cfg, "load_config", lambda _path=None: config)
+    monkeypatch.setattr(repos, "list_repos", lambda **_kwargs: [
+        repos.RepoEntry(name="source", remote="https://github.com/example/widgets"),
+    ])
     monkeypatch.setattr(execution_spaces, "require_owner_identity",
                         lambda machine, _config: machine == "worker")
     monkeypatch.setattr(worktree_identity, "_infer_worktree_id", lambda value, _config: value)
@@ -80,7 +87,10 @@ def selected(
 
     for module, name in [
         (allocation_link_discovery, "registered_projects"), (pr_sweep, "collect_local"),
-        (pr_sweep, "provider_inventory"), (providers, "get_provider"),
+        (pr_sweep, "provider_inventory"), (providers, "resolve_token"),
+        (providers, "account_token_for_slug"), (providers, "actor_viewer_permission"),
+        (GitHubProvider, "list_open_pull_records"), (GiteaProvider, "_curl"),
+        (git_ops, "git"),
         (session_projection, "read"), (session_projection, "is_restored"),
         (execution_spaces, "resolve_owner_record_path"),
         (execution_spaces, "require_record_mutation"),
@@ -112,7 +122,7 @@ def test_selected_controller_and_all_prs_reuse_one_snapshot(
 
     monkeypatch.setattr(OwnershipSnapshot, "observe", observe)
     result = status.read_status("source-wt", config)
-    assert result["status"] == "ok"
+    assert result["status"] == "partial"
     assert reads == [source_path, parent_path]
     assert result["source"]["project"] == "source"
     binding = result["binding"]
@@ -125,7 +135,81 @@ def test_selected_controller_and_all_prs_reuse_one_snapshot(
     assert {row["authority"] for row in result["open_prs"]} == {"github.com", "forge.example"}
     assert [row["state"] for row in result["other_prs"]] == ["merged", "creating"]
     assert result["refresh_commands"] == [["pr-sweep", "example/widgets", "--json"]]
+    routes = {route["authority"]: route for route in result["refresh_routes"] if route["authority"]}
+    assert routes["github.com"]["status"] == "configured"
+    assert routes["forge.example"]["status"] == "unavailable"
+    assert routes["forge.example"]["configured_authority"] == "github.com"
+    assert routes["forge.example"]["command"] is None
     assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("provider", ["github", "gitea"])
+def test_refresh_routes_resolve_each_slug_once_and_keep_authorities_distinct(
+    selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    config, source_path, _parent_path = selected
+    config = replace(config, repos={"source": replace(
+        config.default_repo, pr=cfg.PRConfig(provider=provider, api_base="https://forge.example"),
+    )})
+    source = tracking.load_record(source_path)
+    source.prs[1].provider = provider
+    tracking.save_record(source, source_path)
+    registry_reads: list[bool] = []
+    resolutions: list[str] = []
+    original = pr_config.resolve_repo_config_for_slug
+
+    def entries(*, strict: bool = False) -> list[repos.RepoEntry]:
+        registry_reads.append(strict)
+        return [repos.RepoEntry(name="source", remote="https://forge.example/example/widgets")]
+
+    def resolve(current: cfg.Config, slug: str, **kwargs: Any) -> pr_config.ForeignRepoResolution:
+        assert kwargs["allow_git"] is False
+        assert kwargs["registry_entries"]
+        resolutions.append(slug)
+        return original(current, slug, **kwargs)
+
+    monkeypatch.setattr(repos, "list_repos", entries)
+    monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug", resolve)
+    result = status.read_status("source-wt", config)
+    routes = {route["authority"]: route for route in result["refresh_routes"] if route["authority"]}
+    assert routes["forge.example"]["status"] == ("configured" if provider == "github" else "unavailable")
+    assert routes["github.com"]["status"] == "unavailable"
+    assert routes["github.com"]["command"] is None
+    assert registry_reads == [True] and resolutions == ["example/widgets"]
+    assert len(result["open_prs"]) == 2
+
+
+def test_refresh_rejects_conflicting_provider_type(
+    selected: tuple[cfg.Config, Path, Path],
+) -> None:
+    config, _source_path, _parent_path = selected
+    config = replace(config, repos={"source": replace(
+        config.default_repo, pr=cfg.PRConfig(provider="github", api_base="https://forge.example"),
+    )})
+    result = status.read_status("source-wt", config)
+    assert result["refresh_commands"] == []
+    route = next(route for route in result["refresh_routes"] if route["authority"] == "forge.example")
+    assert route["error"] == "Configured provider type does not match this association"
+
+
+def test_unavailable_registry_does_not_advertise_unverified_refresh(
+    selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unreadable(**_kwargs: object) -> list[repos.RepoEntry]:
+        raise OSError("registry unreadable")
+
+    monkeypatch.setattr(repos, "list_repos", unreadable)
+    result = status.read_status("source-wt", selected[0])
+    assert result["refresh_commands"] == []
+    assert result["status"] == "partial" and len(result["open_prs"]) == 2
+    assert all(route["status"] == "unavailable" for route in result["refresh_routes"])
+    status.emit_status(result)
+    rendered = capsys.readouterr().out
+    assert "Refresh unavailable for github.com/example/widgets: Repository registry unavailable" in rendered
+    assert "Refresh unavailable for forge.example/example/widgets: Repository registry unavailable" in rendered
+    assert "Explicit full observation:" not in rendered
 
 
 @pytest.mark.parametrize("kind", ["foreign", "session-only", "missing", "missing-session"])
@@ -219,6 +303,33 @@ def test_status_is_captured_after_existing_reconciliation(
     result = json.loads(captured.getvalue())
     assert result["state"] == "merged"
     assert len(result["ownership"]["open_prs"]) == 1
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+@pytest.mark.parametrize("failure", ["error", "live_error"])
+def test_observation_failure_preserves_recorded_ownership(
+    selected: tuple[cfg.Config, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], as_json: bool, failure: str,
+) -> None:
+    monkeypatch.setattr(pr_ops, "pr_status", lambda *_args, **_kwargs: {
+        "has_pr": True, failure: "provider unavailable",
+    })
+    args = argparse.Namespace(
+        worktree_id="source-wt", config=None, json=as_json, no_live=True,
+        all=False, threads=False, resolve_threads=False,
+    )
+    with output.capture_json_output() as captured:
+        assert pr_state_cli.cmd_pr_status(args) == 1
+    rendered = capsys.readouterr()
+    if as_json:
+        result = json.loads(captured.getvalue())
+        assert result[failure] == "provider unavailable"
+        assert len(result["ownership"]["open_prs"]) == 2
+    else:
+        assert "provider unavailable" in rendered.out
+        assert "Recorded open PRs (2)" in rendered.out
+        assert "Controller: worker/control/parent#old [current; resolved]" in rendered.out
+        assert "Refresh unavailable for forge.example/example/widgets:" in rendered.out
 
 
 def test_shared_human_evidence_preserves_opaque_legacy_and_control_boundaries(
