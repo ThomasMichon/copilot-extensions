@@ -1,0 +1,176 @@
+# Discoverable PR Ownership
+
+## Goal
+
+> We'll also want to improve the way we track such PRs, to make it significantly easier to identify which agent-bound worktrees have each open (the `claims show` or equivalent commands *should* reveal this, but it's a bit clunky any agents don't go straight to it).
+
+- **Slug:** `discoverable-pr-ownership`
+- **Repo:** copilot-extensions
+- **Branch(es):** Independent proposal and implementation PRs
+- **Created:** 2026-12-03
+- **Status:** Draft
+- **Vision:** [PR capability](../../../visions/plugins/agent-worktrees/pull-requests/README.md), especially foreign-repository addressing and traceable provenance; [Agent fabric](../../../visions/agent-fabric/README.md)
+- **Umbrella issue:** #12957, bounded read-only CO1/CO2/CO6 slice
+
+## Guiding Intent
+
+Make the existing ownership relationship easy to discover in both directions:
+an open PR to its source worktree and current bound agent, and a worktree to
+all of its open PRs. Reuse repository registration, tracked PR history,
+claims, controller/session records and existing observation surfaces.
+
+Recorded origin, a held claim, a current controller and a live session are
+different facts. Missing or stale evidence must remain visible, not become
+an orphan verdict or authority to adopt another author's work.
+
+## Participants
+
+| Participant | Role in this effort | Reached via |
+|-------------|---------------------|-------------|
+| Discovery author | Proposal, read-only implementation, focused validation and delivery | #12957 discussion |
+| Existing ownership and PR owners | Retain registry, claim mutation, session and provider contracts | Their existing component interfaces |
+
+## Coordination
+
+- **Topology:** A reviewed proposal, then small implementation PRs from the
+  same source worktree. No separate daemon, registry or forge client.
+- **Host (owns PRs):** Discovery author.
+- **Delegates:** None assigned.
+- **Handoff:** Preserve this effort's open items and claim scope; an accepted
+  transfer is explicit, never inferred from an idle session.
+- The [existing repository sweep](../../2026/10/25%20repository-pr-fleet-sweep/README.md)
+  remains the one-shot provider-census and selected-cell observation owner.
+  Compose it rather than replacing it.
+- The rest of #12957 remains open. This slice does not take CO3/CO4 backfill
+  or repair, CO5 terminal claim settlement, CO7 selector/routing changes, or
+  any other participant's work. It contributes evidence to CO8 without
+  claiming the entire issue complete.
+
+## Context
+
+`claims_find_cli.scan_projects`, `claims_owner._project_names` and
+`pr_sweep.collect_local` enumerate the adopted-project registry. A
+registered source-only repository can have managed worktrees, PR records and
+an external controller without being an agent-hosting project. Such records
+are then omitted from these scans, and a transitive child can be reported
+outside the admitted snapshot.
+
+The existing installed `pr-sweep` already returns a complete provider census
+separately from partial ownership observations. Inspection found a managed
+source PR in the provider census without a source candidate in that report.
+The source repository's explicit claims read did expose its controller.
+This motivates fixing coverage and navigation, not building another census
+command or making source-only repositories host agents.
+
+This is vision-closing: authorized readers should trace public-safe PR
+provenance through the existing private ownership records. Relevant patterns
+are one command owner, a-la-carte operation, platform parity, truthful partial
+coverage and economical evidence. Discovery never changes publication,
+merge, claim, lifecycle or permission gates.
+
+## Request
+
+The Goal preserves the public-safe implementation request verbatim. This
+effort covers open PR ownership discovery; unrelated contribution delivery
+and deployment decisions are not part of this source plan.
+
+The detailed scope and validation below are **agent-recommended**. The public
+coordination claim is
+[#12957 comment 7390773150](https://github.com/ThomasMichon/copilot-extensions/issues/12957#issuecomment-7390773150).
+
+## Scope Approvals
+
+The assigned source change includes its ordinary tests, documentation,
+review fixes and managed PR delivery. This proposal grants no deployment,
+agent launch, repository adoption, claim backfill/release, data mutation,
+credential change or lifecycle operation. Existing exclusions and unknown
+ownership remain binding.
+
+## Plan
+
+### Phase 1 - Reviewed contract and existing consumer map
+
+- [x] Find and claim the existing public issue; identify the adopted-project
+  coverage seam and the already implemented repository sweep.
+- [ ] Land this proposal through normal review and required CI.
+- [ ] Map the registered-repository inventory, source worktree tracking,
+  controller binding and ordinary PR/worktree status consumers; select the
+  smallest compatible shared read seam.
+
+### Phase 2 - Complete selected ownership observations
+
+- [ ] Include registered source-only repositories in selected local reads
+  without adopting them, enabling agents or probing additional venues.
+  Report skipped, unavailable and unreadable stores separately.
+- [ ] Derive PR identity from its provider authority, repository and number;
+  retain source candidates, direct/transitive claims and their holder/path
+  independently. Preserve multiple sources and ambiguous relationships.
+- [ ] Resolve the source's recorded controller chain and current bound
+  session through existing owners. Label origin-only, current, stale,
+  unavailable and ambiguous evidence; do not infer liveness from a stored ID.
+- [ ] Reuse the same selected snapshot and existing optional remote transport
+  for supported cross-cell observations. No request per historical PR,
+  hidden first-use provisioning or new shared service.
+
+### Phase 3 - Ordinary navigation and guidance
+
+- [ ] Expose the ownership summary from ordinary PR/worktree status or detail
+  entry points, with a direct route to the existing full read-only report.
+  Keep a cheap cached view distinct from an explicitly refreshed observation.
+- [ ] Show every open PR associated with a selected worktree, including more
+  than one PR, without silently replacing the set with its latest PR.
+- [ ] Update owning CLI/claims guidance and document additive fields or
+  capability changes. Preserve existing syntax and independently deployed
+  callers; do not migrate consumers onto an undeclared new contract.
+
+### Phase 4 - Validate and deliver
+
+- [ ] Run focused tests, source lint, install-contract and documentation
+  checks; add the required changefile for each changed plugin.
+- [ ] Drive implementation review and required CI through provider-confirmed
+  merge; reconcile the source worktree and its own obligations.
+- [ ] Verify release inclusion and exercise the ordinary packaged command in
+  an isolated synthetic environment. Record any separately authorized native
+  venue evidence and unavailable lanes without starting another owner's agent.
+- [ ] Reconcile all Plan/Validation items and archive this source effort;
+  report remaining #12957 requirements without closing the umbrella.
+
+## Validation Plan
+
+- [ ] A registered source-only repository contributes its source worktrees
+  without a projects-registry entry, adoption write or agent launch; a
+  duplicate registration is not double counted.
+- [ ] Same-looking PR numbers or branches on different provider authorities
+  and repositories cannot cross-match. Missing/legacy attribution remains
+  explicit; failed provider reads never prove no PRs or no owner.
+- [ ] Direct and transitive paths retain actual holder/project/depth and
+  origin/controller distinctions. Cycles, missing parents, ambiguous
+  controllers and stale session records do not become live-owner proof.
+- [ ] Both directions agree for one worktree with two open PRs; closed or
+  merged tracked entries remain distinguishable from the open provider set.
+- [ ] Partial/truncated/unavailable observations expose their coverage and a
+  supported full read; excluded cells receive no probe.
+- [ ] Ordinary status uses the shared snapshot economically, without a
+  provider request per stale candidate, an unconditional fleet scan or a
+  mandatory optional service.
+- [ ] Existing consumers accept the additive contract; focused tests and
+  packaged native command execution cover success and explicit unknown or
+  unavailable outcomes. No production installation is claimed from mocks.
+- [ ] Actual review, required CI, merge, release evidence and source-claim
+  settlement are recorded separately. No backfill, release, merge privilege
+  or lifecycle effect is inferred from finding an owner.
+
+## Proposal
+
+Pending review. No implementation is authorized by this unmerged proposal.
+
+## Journal
+
+### 2026-12-03 - Discovery slice proposed
+
+Read the complete #12957 contract and claimed only its read-only discovery
+slice. Reproduced the omission through the existing installed repository
+report and isolated the adopted-project-only scan in source. Confirmed the
+target's effort capability and reused the existing source worktree. The
+proposal precedes implementation; synthetic validation will retain the
+source-only and multiple-open-PR cases.
