@@ -20,7 +20,8 @@ boot-trace records. Windows and non-payload commands always use the gate, as
 do reads while ``BASH_ENV`` is set (every gate run sources that script),
 without ``HOME`` (the checks' default durable home) or from inside the payload
 (the binstub then picks a working directory by which fallbacks exist).
-Planning work runs in one owned worker bounded by the read deadline.
+Eligibility checks and planning work run in one owned worker bounded by the
+read deadline; ``accepts()`` itself touches no files.
 """
 
 from __future__ import annotations
@@ -199,7 +200,11 @@ class NamespaceLaunchPlanner:
         self._worker: asyncio.Future[Any] | None = None
 
     def accepts(self, command: Sequence[str], arguments: Sequence[str]) -> bool:
-        """Whether this read targets a payload binstub whose gate offers plans."""
+        """Whether this read is shaped like a payload binstub list read.
+
+        Only arguments, environment and path shape are checked here, on the
+        caller's event loop; ``run()`` checks the payload within the deadline.
+        """
         if os.name != "posix" or list(arguments) != ["namespace-list"] or len(command) != 1:
             return False
         if os.environ.get("BASH_ENV"):
@@ -209,17 +214,12 @@ class NamespaceLaunchPlanner:
             # The gate's checks default to $HOME; without it shell and module disagree.
             return False
         if tuple(command) != self._command:
-            self._command, self._payload = tuple(command), None
+            self._command = tuple(command)
             self._reset()
             shim = Path(command[0])
-            payload = shim.parent.parent
-            if (
-                shim.is_absolute()
-                and shim.parent.name == "bin"
-                and (payload / "plugin.json").is_file()
-            ):
-                self._payload = payload
-        return self._payload is not None and not _within_payload(self._payload)
+            binstub = shim.is_absolute() and shim.parent.name == "bin"
+            self._payload = shim.parent.parent if binstub else None
+        return self._payload is not None
 
     def _reset(self) -> None:
         self._plan, self._fingerprint, self._replayable = None, None, False
@@ -238,7 +238,9 @@ class NamespaceLaunchPlanner:
         async def bounded(call: Callable[[], _T]) -> _T:
             return await self._bounded(call, cmd, timeout, deadline)
 
-        before = None if plan is None else await bounded(partial(self._fingerprint_for, plan))
+        eligible, before = await bounded(partial(self._prepare, plan))
+        if not eligible:
+            return await observed_run(cmd, timeout=max(0.0, deadline - time.monotonic()))
         if replayable and plan is not None and before is not None and before == recorded:
             return await self._launch(plan, cmd, observed_run, deadline)
         planned = await bounded(partial(self._request_plan, cmd, deadline))
@@ -259,8 +261,9 @@ class NamespaceLaunchPlanner:
     ) -> _T:
         """Run ``call`` in one owned worker thread, bounded by the read deadline.
 
-        Fingerprints and plan requests read payload files that can stall; a
-        worker that outlives the deadline stays owned until it finishes.
+        Eligibility checks, fingerprints and plan requests read payload files
+        that can stall; a worker that outlives the deadline stays owned until
+        it finishes.
         """
         worker: asyncio.Future[_T] = asyncio.ensure_future(asyncio.to_thread(call))
         self._worker = worker
@@ -305,6 +308,18 @@ class NamespaceLaunchPlanner:
             env={**os.environ, PLAN_REQUEST: "v1"},
             creationflags=no_window_flags(),
         )
+
+    def _prepare(self, plan: LaunchPlan | None) -> tuple[bool, str | None]:
+        """Whether the payload offers plans to this caller, and ``plan``'s fingerprint."""
+        payload = self._payload
+        try:
+            if payload is None or not (payload / "plugin.json").is_file():
+                return False, None
+        except OSError:
+            return False, None
+        if _within_payload(payload):
+            return False, None
+        return True, None if plan is None else self._fingerprint_for(plan)
 
     def _fingerprint_for(self, plan: LaunchPlan) -> str | None:
         try:

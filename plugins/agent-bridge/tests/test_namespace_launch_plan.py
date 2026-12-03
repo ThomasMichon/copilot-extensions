@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_bridge import namespace_launch_plan
 from agent_bridge.agent_registry import CliNamespaceResolver
 from agent_bridge.namespace_launch_plan import PLAN_REQUEST, NamespaceLaunchPlanner
 
@@ -344,22 +345,57 @@ async def test_redirected_home_activation_change_returns_to_gate(
     assert provider.passes == 3
 
 
-@pytest.mark.parametrize("context", ["cwd", "pwd", "home"])
-def test_unfingerprinted_launch_context_keeps_gate(
+@pytest.mark.asyncio
+@pytest.mark.parametrize("context", ["cwd", "pwd", "manifest"])
+async def test_unfingerprinted_launch_context_keeps_gate(
     provider: Provider, monkeypatch: pytest.MonkeyPatch, context: str,
 ) -> None:
+    planner, runner = _planner(provider), Runner()
     if context == "cwd":
         monkeypatch.chdir(provider.payload / "bin")
     elif context == "pwd":
         monkeypatch.setenv("PWD", str(provider.payload))
     else:
-        monkeypatch.delenv("HOME")
+        (provider.payload / "plugin.json").unlink()
+    await _calls(planner, provider, runner, 3)
+
+    assert [call[0] for call in runner.calls] == [provider.cmd] * 3
+    assert provider.passes == 3
+
+
+def test_unset_home_keeps_gate(provider: Provider, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HOME")
     assert not NamespaceLaunchPlanner().accepts([str(provider.shim)], ["namespace-list"])
+
+
+@pytest.mark.asyncio
+async def test_stalled_payload_check_is_bounded(
+    provider: Provider, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = threading.Event()
+
+    def stalled(_payload: Path) -> bool:
+        release.wait(3)
+        return False
+
+    monkeypatch.setattr(namespace_launch_plan, "_within_payload", stalled)
+    planner = NamespaceLaunchPlanner()
+    begin = time.monotonic()
+    try:
+        assert planner.accepts([str(provider.shim)], ["namespace-list"])
+        with pytest.raises(subprocess.TimeoutExpired):
+            await planner.run(list(provider.cmd), Runner(), timeout=0.5)
+        assert time.monotonic() - begin < 2
+    finally:
+        release.set()
+        if planner._worker is not None:
+            await asyncio.wait([planner._worker], timeout=10)
 
 
 @pytest.mark.parametrize("command, arguments", [
     (["fake"], ["namespace-list"]),
-    (["/opt/fake/bin/fake"], ["namespace-list"]),
+    (["bin/fake"], ["namespace-list"]),
+    (["/opt/fake/libexec/fake"], ["namespace-list"]),
     (None, ["--fleet-repository", "/r", "namespace-list"]),
     (None, ["namespace-resolve", "x"]),
 ])
