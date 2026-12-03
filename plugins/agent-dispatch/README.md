@@ -1241,7 +1241,11 @@ ordinary shared bearer. On the client side, a successful command result is
 reused from process memory only for `AGENT_DISPATCH_TOKEN_CACHE_TTL` seconds
 (default 300; `0` re-runs the command on every use), so a long-lived loop does
 not re-run the fetch per operation; failures are never cached, and a `401`/`403`
-evicts the credentials the rejected request carried. The coordinator never fetches the control token at
+evicts the credentials the rejected request carried. A CLI invocation runs the
+command only when its first request actually needs control authority, so
+commands that never send control headers (for example an emitter tick that only
+acquires its lease and creates tasks) never run it; a tick whose spec enables
+`relevance` still runs it for receipt reconciliation. The coordinator never fetches the control token at
 startup: a configured command only marks control authority as *configured*
 (enabling pool publication, periodic relevance and the advertised
 capabilities), and the secret is resolved on first use by a single
@@ -1517,7 +1521,13 @@ declaration, repository, or template is edited, and no daemon is started.
 
 `agent-dispatch emitter tick|serve SPEC --holder HOST` is the diagnostic/direct
 surface used by the supervised child. Normal deployments declare the emitter
-rather than wiring cron, a Scheduled Task, or another external timer.
+rather than wiring cron, a Scheduled Task, or another external timer. `serve`
+runs each tick in a fresh `tick` process, so that process's interpreter and
+import cost (plus the spec's own command) is paid on every interval. A tick
+that only acquires its lease and creates tasks never sends control headers, so
+it never runs a control-token command; a spec with `relevance` enabled also
+reconciles receipts with control authority, so its ticks still run the
+configured command once each.
 
 ### Registered repository resources
 

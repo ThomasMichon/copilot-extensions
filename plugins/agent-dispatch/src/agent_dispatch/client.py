@@ -13,6 +13,7 @@ from typing import Any, cast
 import httpx
 from .client_cleanup_recovery import CleanupRecoveryClientMixin
 from .client_completion_review import CompletionReviewMixin
+from .client_control import ControlTokenSource, LazyControlTokenMixin
 from .client_categories import CategoryClientMixin
 from .client_errors import DispatchError as DispatchError, DispatchUpgradeRequired as DispatchUpgradeRequired
 from .client_events import EventStreamClientMixin
@@ -38,7 +39,7 @@ from .client_verification import VerificationClientMixin
 from .client_worktree_status import WorktreeStatusClientMixin
 
 
-class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, RelevanceFinalizeFirstClientMixin, RelevanceClientMixin, PoolDeclineClientMixin, PoolStartupClientMixin, PoolPlacementClientMixin, PoolStarvationClientMixin, TaskRecoveryClientMixin, CleanupRecoveryClientMixin, CategoryClientMixin, ScheduleClientMixin, RegistrationClientMixin, WorktreeStatusClientMixin, CompletionReviewMixin, SuspendClientMixin, VerificationClientMixin, ClearExcludeClientMixin, SpawnTerminalClientMixin, SpawnReservationClientMixin, EventStreamClientMixin, SteeringClientMixin, StandingClientMixin):
+class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, RelevanceFinalizeFirstClientMixin, RelevanceClientMixin, PoolDeclineClientMixin, PoolStartupClientMixin, PoolPlacementClientMixin, PoolStarvationClientMixin, TaskRecoveryClientMixin, CleanupRecoveryClientMixin, CategoryClientMixin, ScheduleClientMixin, RegistrationClientMixin, WorktreeStatusClientMixin, CompletionReviewMixin, SuspendClientMixin, VerificationClientMixin, ClearExcludeClientMixin, SpawnTerminalClientMixin, SpawnReservationClientMixin, EventStreamClientMixin, SteeringClientMixin, StandingClientMixin, LazyControlTokenMixin):
     """A synchronous client for one coordinator base URL."""
 
     def __init__(
@@ -46,7 +47,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         base_url: str,
         *,
         token: str | None = None,
-        control_token: str | None = None,
+        control_token: ControlTokenSource = None,
         task_token: str | None = None,
         timeout: float = 10.0,
         transport: httpx.BaseTransport | None = None,
@@ -56,7 +57,7 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
             base_url, token=token, control_token=control_token, task_token=task_token,
             timeout=timeout, transport=transport, tunnel=tunnel,
         )
-        self._control_token = control_token
+        self._init_control_token(control_token)  # resolved on first control call
         # An optional owned resource (e.g. an SSH failover port-forward) closed
         # together with the HTTP client, so the transport lives exactly as long
         # as the client that rides it.
@@ -96,12 +97,6 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
                 pass
             raise DispatchError(resp.status_code, detail)
         return resp.json()
-
-    def _control_headers(self) -> dict[str, str]:
-        if not self._control_token:
-            return {}
-        scheme = "Bear" + "er "
-        return {"Authorization": scheme + self._control_token}
 
     # -- reads ---------------------------------------------------------------
 

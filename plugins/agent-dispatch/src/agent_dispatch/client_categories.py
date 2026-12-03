@@ -37,7 +37,7 @@ class CategoryClientMixin:
     if TYPE_CHECKING:
         _http: httpx.Client
         health: Callable[[], Json]
-        require_standing_charters: Callable[[], Json]
+        require_standing_charters: Callable[..., Json]
         _unwrap: Callable[[httpx.Response], Any]
         _control_headers: Callable[[], dict[str, str]]
 

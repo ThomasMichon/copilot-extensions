@@ -28,6 +28,7 @@ import httpx
 
 from . import __version__
 from .client import DispatchClient, DispatchError
+from .client_control import control_token_source
 from .config import Config as Config  # noqa: F401 -- compatibility export for callers/tests
 from .config import producer_capability as producer_capability_value  # noqa: F401 -- compatibility export
 from .config import (
@@ -346,7 +347,7 @@ def _client(
         return DispatchClient(
             tunnel.base_url,
             token=None,
-            control_token=(getattr(args, "control_token", None) or client_control_token()),
+            control_token=control_token_source(args, client_control_token),
             tunnel=tunnel,
         )
     url, token = (
@@ -358,12 +359,10 @@ def _client(
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
         authority == "legacy" and shared_url() is not None and url == shared_url()
     )
-    if read_only:
-        control = None
-    elif use_shared_control:
-        control = getattr(args, "control_token", None) or shared_control_token()
-    else:
-        control = getattr(args, "control_token", None) or client_control_token()
+    control = None if read_only else control_token_source(
+        args, shared_control_token if use_shared_control else client_control_token,
+        shared=use_shared_control,
+    )
     return DispatchClient(url, token=token, control_token=control)
 
 
