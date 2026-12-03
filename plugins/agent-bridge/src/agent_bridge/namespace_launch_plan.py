@@ -17,7 +17,10 @@ the payload's gate files, the runtime-slot markers, the selected interpreter,
 uv and the bridge's environment. Any difference, error or unreadable input
 sends the read back through the gate. Replayed reads skip only the gate's own
 boot-trace records. Windows and non-payload commands always use the gate, as
-do reads while ``BASH_ENV`` is set, since every gate run sources that script.
+do reads while ``BASH_ENV`` is set (every gate run sources that script),
+without ``HOME`` (the checks' default durable home) or from inside the payload
+(the binstub then picks a working directory by which fallbacks exist).
+Planning work runs in one owned worker bounded by the read deadline.
 """
 
 from __future__ import annotations
@@ -32,11 +35,12 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Protocol, TypeGuard
+from typing import Any, Protocol, TypeGuard, TypeVar
 
 from agent_procutil import no_window_flags
 
@@ -45,6 +49,8 @@ log = logging.getLogger("agent-bridge")
 PLAN_CONTRACT = "copilot-extensions.launch-plan/v1"
 PLAN_REQUEST = "COPILOT_EXTENSIONS_LAUNCH_PLAN"
 GATE_MARKER = b"# Launch-plan contract: v1"
+
+_T = TypeVar("_T")
 
 _STATUS_FLAGS = {
     "--payload-root": "payload_root",
@@ -124,8 +130,11 @@ def _parse_check(check: Sequence[str]) -> tuple[str, dict[str, str]] | None:
         if key is None or key in values:
             return None
         values[key] = value
-    if check[0] == "status" and "legacy_root" not in values:
-        return None
+    if check[0] == "status":
+        if "legacy_root" not in values:
+            return None
+        # The shell defaults this to $HOME; the module would use the account profile.
+        values.setdefault("durable_home", f"{os.environ['HOME']}/.copilot-extensions")
     if check[0] == "validate" and not {"context", "durable_home"} <= values.keys():
         return None
     return check[0], values
@@ -158,6 +167,24 @@ def _read(path: Path) -> str | None:
         return None
 
 
+def _within_payload(payload: Path) -> bool:
+    """Whether the binstub would move this caller out of its payload first.
+
+    That move depends on which fallback directories exist, which the
+    fingerprint does not cover, so such callers keep reading through the gate.
+    """
+    try:
+        locations = {os.getcwd(), os.environ.get("PWD") or ""}
+    except OSError:
+        return True
+    roots = {str(payload), os.path.realpath(payload)}
+    return any(
+        location and f"{location.rstrip('/')}/".startswith(f"{root.rstrip('/')}/")
+        for location in locations
+        for root in roots
+    )
+
+
 class NamespaceLaunchPlanner:
     """Per-provider launch-plan cache for ``namespace-list`` reads."""
 
@@ -169,7 +196,7 @@ class NamespaceLaunchPlanner:
         self._replayable = False
         self._module_lock = threading.Lock()
         self._module: tuple[tuple[Any, ...] | None, ModuleType] | None = None
-        self._fingerprint_worker: asyncio.Future[str | None] | None = None
+        self._worker: asyncio.Future[Any] | None = None
 
     def accepts(self, command: Sequence[str], arguments: Sequence[str]) -> bool:
         """Whether this read targets a payload binstub whose gate offers plans."""
@@ -177,6 +204,9 @@ class NamespaceLaunchPlanner:
             return False
         if os.environ.get("BASH_ENV"):
             # Every gate run sources this script; its contents are not fingerprinted.
+            return False
+        if not os.environ.get("HOME"):
+            # The gate's checks default to $HOME; without it shell and module disagree.
             return False
         if tuple(command) != self._command:
             self._command, self._payload = tuple(command), None
@@ -189,7 +219,7 @@ class NamespaceLaunchPlanner:
                 and (payload / "plugin.json").is_file()
             ):
                 self._payload = payload
-        return self._payload is not None
+        return self._payload is not None and not _within_payload(self._payload)
 
     def _reset(self) -> None:
         self._plan, self._fingerprint, self._replayable = None, None, False
@@ -198,11 +228,20 @@ class NamespaceLaunchPlanner:
         self, cmd: list[str], observed_run: ObservedRun, *, timeout: float,
     ) -> subprocess.CompletedProcess[str]:
         deadline = time.monotonic() + timeout
+        worker = self._worker
+        if worker is not None and not worker.done():
+            # Planning work that outlived an earlier read stays owned; read
+            # through the gate instead of stacking another worker behind it.
+            return await observed_run(cmd, timeout=timeout)
         plan, recorded, replayable = self._plan, self._fingerprint, self._replayable
-        before = await self._bounded_fingerprint(plan, deadline) if plan is not None else None
+
+        async def bounded(call: Callable[[], _T]) -> _T:
+            return await self._bounded(call, cmd, timeout, deadline)
+
+        before = None if plan is None else await bounded(partial(self._fingerprint_for, plan))
         if replayable and plan is not None and before is not None and before == recorded:
             return await self._launch(plan, cmd, observed_run, deadline)
-        planned = await asyncio.to_thread(self._request_plan, cmd, deadline)
+        planned = await bounded(partial(self._request_plan, cmd, deadline))
         if planned is None:
             self._reset()
             return await observed_run(cmd, timeout=max(0.0, deadline - time.monotonic()))
@@ -210,29 +249,28 @@ class NamespaceLaunchPlanner:
         if fresh is None:
             self._reset()
             return planned
-        after = await self._bounded_fingerprint(fresh, deadline)
+        after = await bounded(partial(self._fingerprint_for, fresh))
         self._replayable = before is not None and before == after and plan == fresh
         self._plan, self._fingerprint = fresh, after
         return await self._launch(fresh, cmd, observed_run, deadline)
 
-    async def _bounded_fingerprint(self, plan: LaunchPlan, deadline: float) -> str | None:
-        """Fingerprint ``plan`` in one owned worker, bounded by the read deadline.
+    async def _bounded(
+        self, call: Callable[[], _T], cmd: list[str], timeout: float, deadline: float,
+    ) -> _T:
+        """Run ``call`` in one owned worker thread, bounded by the read deadline.
 
-        A worker that outlives its deadline stays owned here; until it finishes,
-        reads go through the gate instead of stacking more workers behind it.
+        Fingerprints and plan requests read payload files that can stall; a
+        worker that outlives the deadline stays owned until it finishes.
         """
-        worker = self._fingerprint_worker
-        if worker is not None and not worker.done():
-            return None
-        worker = asyncio.ensure_future(asyncio.to_thread(self._fingerprint_for, plan))
-        self._fingerprint_worker = worker
+        worker: asyncio.Future[_T] = asyncio.ensure_future(asyncio.to_thread(call))
+        self._worker = worker
         try:
             return await asyncio.wait_for(
                 asyncio.shield(worker), max(0.0, deadline - time.monotonic()),
             )
         except (TimeoutError, asyncio.TimeoutError):
-            log.debug("Namespace launch plan fingerprint outlived the read deadline")
-            return None
+            log.debug("Namespace launch planning outlived the read deadline")
+            raise subprocess.TimeoutExpired(cmd, timeout) from None
 
     async def _launch(
         self, plan: LaunchPlan, cmd: list[str], observed_run: ObservedRun, deadline: float,

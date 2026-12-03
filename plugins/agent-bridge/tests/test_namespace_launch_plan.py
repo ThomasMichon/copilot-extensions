@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from agent_bridge.agent_registry import CliNamespaceResolver
-from agent_bridge.namespace_launch_plan import PLAN_REQUEST, LaunchPlan, NamespaceLaunchPlanner
+from agent_bridge.namespace_launch_plan import PLAN_REQUEST, NamespaceLaunchPlanner
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="launch plans are POSIX-only")
 
@@ -27,10 +27,14 @@ print(json.dumps([{"name": name, "state": "available"}]))
 """
 
 _CONTEXT = """\
-import os
-def resolve_installation_mode(*, legacy_root, payload_root=None, plugin_id=None, **_):
+import os, pwd
+def resolve_installation_mode(*, legacy_root, payload_root=None, plugin_id=None,
+                              durable_home=None, **_):
+    profile = pwd.getpwuid(os.getuid()).pw_dir
+    home = durable_home or os.path.join(profile, ".copilot-extensions")
     with open(os.path.join(legacy_root, "mode.txt"), encoding="utf-8") as handle:
-        return {"mode": handle.read().strip(), "plugin": plugin_id}
+        return {"mode": handle.read().strip(), "plugin": plugin_id,
+                "activation": os.path.exists(os.path.join(home, "activation.json"))}
 def validate_context_receipt(context, durable_home, **_):
     return {"context": context}
 """
@@ -290,20 +294,21 @@ async def test_plan_request_timeout_propagates(
 
 
 @pytest.mark.asyncio
-async def test_stalled_fingerprint_is_bounded_and_never_stacked(
-    provider: Provider, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("stage, plannings", [("_compute_fingerprint", 3), ("_request_plan", 2)])
+async def test_stalled_planning_is_bounded_and_never_stacked(
+    provider: Provider, monkeypatch: pytest.MonkeyPatch, stage: str, plannings: int,
 ) -> None:
     planner, runner = _planner(provider), Runner()
-    await _calls(planner, provider, runner, 3)
+    await _calls(planner, provider, runner, 1)
     release, started = threading.Event(), []
-    compute = NamespaceLaunchPlanner._compute_fingerprint
+    original = getattr(NamespaceLaunchPlanner, stage)
 
-    def stalled(self: NamespaceLaunchPlanner, plan: LaunchPlan) -> str | None:
-        started.append(plan)
+    def stalled(self: NamespaceLaunchPlanner, *args: object) -> object:
+        started.append(args)
         release.wait(10)
-        return compute(self, plan)
+        return original(self, *args)
 
-    monkeypatch.setattr(NamespaceLaunchPlanner, "_compute_fingerprint", stalled)
+    monkeypatch.setattr(NamespaceLaunchPlanner, stage, stalled)
     begin = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         await planner.run(list(provider.cmd), runner, timeout=0.5)
@@ -311,14 +316,45 @@ async def test_stalled_fingerprint_is_bounded_and_never_stacked(
 
     output = (await planner.run(list(provider.cmd), runner, timeout=30)).stdout
     assert json.loads(output)[0]["name"] == "agent@payload:clean"
+    assert runner.calls[-1][0] == provider.cmd
     assert len(started) == 1
 
     release.set()
-    worker = planner._fingerprint_worker
+    worker = planner._worker
     assert worker is not None
-    await asyncio.wait_for(asyncio.shield(worker), 10)
+    await asyncio.wait([worker], timeout=10)
     await planner.run(list(provider.cmd), runner, timeout=30)
-    assert len(started) == 3
+    assert len(started) == plannings
+
+
+@pytest.mark.asyncio
+async def test_redirected_home_activation_change_returns_to_gate(
+    provider: Provider, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    durable = tmp_path / "home" / ".copilot-extensions"
+    durable.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(durable.parent))
+    planner, runner = _planner(provider), Runner()
+    await _calls(planner, provider, runner, 3)
+    assert provider.passes == 2
+
+    (durable / "activation.json").write_text("{}", encoding="utf-8")
+    await planner.run(list(provider.cmd), runner, timeout=30)
+
+    assert provider.passes == 3
+
+
+@pytest.mark.parametrize("context", ["cwd", "pwd", "home"])
+def test_unfingerprinted_launch_context_keeps_gate(
+    provider: Provider, monkeypatch: pytest.MonkeyPatch, context: str,
+) -> None:
+    if context == "cwd":
+        monkeypatch.chdir(provider.payload / "bin")
+    elif context == "pwd":
+        monkeypatch.setenv("PWD", str(provider.payload))
+    else:
+        monkeypatch.delenv("HOME")
+    assert not NamespaceLaunchPlanner().accepts([str(provider.shim)], ["namespace-list"])
 
 
 @pytest.mark.parametrize("command, arguments", [
