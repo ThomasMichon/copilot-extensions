@@ -356,6 +356,13 @@ fork callbacks or freeze the previously selected slot.
 Same-cell observations similarly retain the packaged validator code, but
 revalidate installation, namespace and governance receipts on every poll.
 Independently selected peer payload validators are not retained.
+This per-poll recomputation is deliberate: agent-dispatch's ordinary writer
+admission compares the advertised writer with the one it admitted, so a cached
+answer could certify a slot across a cutover or a governance revocation. To
+keep that contract without paying for it while idle, the serving watchdog uses
+`/health?probe=liveness`, which performs no writer observation. The remaining
+`/health` callers (CLI checks, protocol negotiation, forwarded-route probes and
+admission) still trigger a fresh observation on every request.
 The shared [peer launcher](../../../libs/peer-launch/README.md) now delegates
 both same-cell execution and child-free observation to that peer's shipped
 Python resolver. This intentionally adopts its selector semantics rather than

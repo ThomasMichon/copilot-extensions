@@ -1,0 +1,9 @@
+{
+  "comment": "Use generic hostnames in local-machine detection examples",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}

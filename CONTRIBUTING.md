@@ -116,7 +116,13 @@ description/base edits and metadata changes, so a body-only repair needs no
 dummy commit. Its required-context rollout occurs only after the trusted
 workflow has reached `main` and is verified; old green checks from earlier
 workflow versions do not substitute for this distinct requirement.
-GitHub attaches check results to commits, not individual PRs. Multiple open
+The result is a commit status, not a check run: a check run created through
+the API with `GITHUB_TOKEN` is attached to an arbitrary GitHub Actions check
+suite on the commit and stops counting toward a required check once that
+workflow reruns on the same commit. An earlier failed or unfinished
+`source-attribution` check run on the head is completed with the same decision
+once the status is published, because GitHub requires both to pass. GitHub attaches statuses to commits, not
+individual PRs. Multiple open
 `dev` PRs sharing one head commit therefore fail this check, even when each
 description is valid. Publish a distinct head commit for each PR before retrying.
 When a peer moves, closes, or retargets away from `dev`, its departure refreshes
@@ -124,17 +130,15 @@ the remaining PRs on the old head; they need no unrelated description edit.
 If a direct refresh's superseded failure remains after valid metadata is stable,
 an authorized workflow dispatcher can run `workflow-lockdown-guard.yml` on `main`
 with only `pull_request_number=<number>`. This reevaluates that open `dev` PR
-and reconciles only this owner's direct check series, not workflow jobs or
-independent same-name producers. Do not combine it with promotion inputs or omit
+and republishes its `source-attribution` status (the latest status per context
+wins), not workflow jobs or independent same-name producers. Do not combine it with promotion inputs or omit
 the selector for a scoped repair: omission retains the existing global refresh.
 This route becomes available only after its source is promoted to `main`;
-a successful read-only metadata job alone does not repair historical direct checks.
-The scoped owner permits up to three observations, paced one second apart,
-for known pre-write or newly pending results to become visible. Unexpected
-owned IDs or states still refuse immediately. Only a returned 404 completing
-the newly created check can retry its write, up to three attempts with fresh
-metadata validation; lost or unclassified write responses are never replayed.
-These operations retain the existing request budget and reserved failure fencing.
+a successful read-only metadata job alone does not repair the status.
+The scoped repair publishes pending, then its decision, and reads the latest
+status back; a concurrent replacement fails closed. Lost or unclassified write
+responses are never replayed. These operations retain the existing request
+budget and reserved failure fencing.
 The path-gated `source-attribution-units.yml` workflow runs the explicit
 in-memory Node packet with coverage and no GitHub mutations. Locally, install
 the committed parser lock with `npm --prefix .github/actions ci --ignore-scripts`
@@ -269,6 +273,13 @@ with no outstanding reviewer change request, hold, draft or conflict, use
 of this repository's expected Maintainer flow. It does not waive blocking
 feedback or checks, authorize raw bypass commands, or grant an unlisted actor
 Maintainer rights. Contributor PRs retain their separate human-acceptance gate.
+
+The `maintainer-approval` check states that policy for the current head: it
+passes for a Contributor PR only after a Maintainer approves the exact current
+head, and for a Maintainer's PR once Copilot has reviewed the current head.
+Once it is a required check (see [docs/pipelines.md § Author-aware
+`maintainer-approval` check](docs/pipelines.md#author-aware-maintainer-approval-check)),
+read it rather than `reviewDecision`/`REVIEW_REQUIRED`.
 
 > **TL;DR (the shared stopping rule both the author and reviewer converge
 > on for Copilot's own verdict — a separate gate from required status checks

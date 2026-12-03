@@ -1092,10 +1092,33 @@ behavior; an already-loaded older extension is not retroactively changed.
 
 | Hook | Trigger | What it does |
 |------|---------|--------------|
-| `preToolUse` | Managed-session tool calls | Runs statelessness, cross-repo, and anchor-write guards from the selected payload/runtime |
-| `postToolUse` | Managed-session tool results | Delivers disposition/binding advisories and invalidates affected resident observations |
+| `preToolUse` | Managed-session write/shell tool calls | Runs statelessness, cross-repo, and anchor-write guards from the selected payload/runtime |
+| `postToolUse` | Managed-session write/shell tool results | Delivers disposition/binding advisories and invalidates affected resident observations |
 | `sessionStart` | Managed-session start | Emits worktree/account/machine context, reload guidance, runtime bootstrap hints, repo-plugin provisioning, project hooks, session registration, anchor hygiene, and provision checks |
 | `sessionEnd` | Managed-session end | Uses original source evidence to close the matching activation, not a replacement; legacy unqualified records retain their prior behavior. Ending an interval does not conclude the resumable session |
+
+### Tool hook scope
+
+Both tool hooks declare a `matcher` naming exactly the guards' write and shell
+tools (`create`, `edit`, `apply_patch`, ..., `bash`, `powershell`, ...). The
+host full-matches it against each tool name before starting the hook, so
+read-only and coordination tools (`view`, `grep`, `glob`, `sql`, `read_bash`,
+`read_agent`, `task`, ...) start no shell, Python or monitor round-trip. A
+plugin test keeps the matcher equal to the guards' tool sets, so no policy
+decision or mutation invalidation is lost. Advisory signals change fidelity:
+
+- The disposition nudge's call counter counts write/shell calls only, so
+  `AGENT_WORKTREES_NUDGE_CALLS` is a write/shell call budget.
+- The time threshold, the late-guidance notice and the binding reminder are
+  delivered at the next write/shell call instead of the next tool call.
+- Read-only stretches no longer renew the resident monitor's idle grace; an
+  idle-exited monitor restarts on the next demand.
+- Contextual-installation diagnostics appear on write/shell calls only.
+
+The opt-in resident pre-tool and post-tool implementations register through
+the SDK, which does not apply the command-hook matcher. Both resident
+callbacks return immediately for tools outside the same matched set (pre-tool
+only while the attested guard sources are current).
 
 The standalone hook client disables bytecode writes before loading its first
 payload helper, including when session admission returns no-op. Importing the
@@ -1428,11 +1451,48 @@ matched complete-path measurements demonstrate a gain and the host's lifecycle
 is qualified. See the [resident pre-tool contract](docs/architecture.md#opt-in-resident-pre-tool-pilot)
 for selection, conservative failure behavior and lifetime limitations.
 
+On Windows, resident mode sends each matched event that needs no caller-only
+context to the running status monitor, with the same request and guard
+evaluation as the Windows command hook, instead of starting the Python policy.
+Any unavailable, refused, partial (boundary) or truncated evaluation falls back
+to the Python policy for that event, so no guard decision is relaxed. The
+monitor evaluates only when the guard sources it loaded match the caller's, so a
+monitor still running after a plugin update falls back too. POSIX keeps the
+Python policy.
+
 ACP and other hosts without a qualified extension registration/lifecycle keep
 `command` mode. Do not export `resident` as a machine-wide default: the ENV value
 selects a qualified session launch, not a feature-detection or failover mechanism.
 ACP command-hook compatibility and measured whole-path gains remain transition
 gates, not inferred benefits of moving code into an extension.
+
+### Post-tool implementation selection
+
+`AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION=command` is the default. Exact
+`resident` (with no `COPILOT_EXTENSIONS_CONTEXT`) makes the extension send each
+matched post-tool event straight to the running status monitor over its existing
+hook transport, and makes both command wrappers, the cached PowerShell entry and
+`hook_client.py postToolUse` exit before reading input. The host still starts
+the matched command entry's shell, because a hook file cannot skip an entry
+conditionally, but the entry exits before loading its script or Python. This
+removes the post-tool script, interpreter and IPC client work from each matched
+write/shell call. Accounting, target invalidation,
+disposition and agenda nudges, and the binding reminder are computed by the same
+monitor code as the command path. Any other value is reported and keeps the
+command hook. A prepared installation context also keeps the command hook,
+because the extension cannot verify that context's resident.
+
+When the resident is unreachable, refuses the request or exceeds the 500 ms
+budget, Windows reports the condition once per reason and does not replay the
+call, matching the command hook's no-replay rule after a possibly delivered send.
+POSIX runs the same local advisory fallback as the command hook, within one
+two-second deadline shared with the request. A slower fallback is terminated
+(escalating to SIGKILL) and reaped before the call returns, the overrun is
+reported, and the call returns no advisory. Like resident
+pre-tool, this needs the extension to load in the session. ACP and other hosts
+without extension hooks keep `command`, and the value is set for a qualified
+session launch rather than exported machine-wide. See the
+[resident post-tool contract](docs/architecture.md#opt-in-resident-post-tool-path).
 
 ## Read-only state-root request API
 

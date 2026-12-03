@@ -2,7 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const gate = require("./required-pr-attribution.cjs");
 
-const { marker, context, pr, paged, countRequests, core, headFixture } =
+const { marker, context, pr, paged, countRequests, core, headFixture, statusApi } =
   require("./source-attribution-test-fixture.cjs");
 
 test("public source and workflow forms use the existing envelope", () => {
@@ -193,36 +193,25 @@ test("current description is reread and body-only repairs change the verdict", a
   assert.ok(gate.decision(current));
 });
 
-test("scoped refresh repairs all historical owned runs without touching other producers or heads", async () => {
+const SUPERSEDED = "Source metadata changed or could not be verified; this result is superseded.";
+const decided = (created) => created.filter((status) => status.state !== "pending");
+
+test("scoped refresh publishes pending then the decision as commit statuses on the PR head", async () => {
   const values = [{ ...pr(marker), number: 1 }, { ...pr(marker), number: 2, head: { sha: "other-head" } }];
   const { github, created } = headFixture(values);
-  const owned = {
-    name: "source-attribution", head_sha: "head", status: "completed", conclusion: "failure",
-    external_id: "source-metadata:" + "a".repeat(64) + ":superseded",
-    details_url: "https://github.com/owner/repo/actions/runs/99",
-  };
-  // Cross the API page boundary and include both unfinished and superseding results.
-  for (let index = 0; index < 101; index++) created.push({ ...owned });
-  created[0].status = "in_progress";
-  created.push(
-    { ...owned, head_sha: "other-head" },
-    { ...owned, external_id: "independent-producer" },
-    { ...owned, external_id: null },
-    { ...owned, app: { slug: "other-app" } },
-    { ...owned, details_url: "https://github.com/another/repo/actions/runs/99" },
-    { ...owned, details_url: owned.details_url + "/jobs/1" },
-  );
-  const independent = structuredClone(created.slice(101));
   const paginate = github.paginate;
   github.paginate = paged(async (method, options) => {
     assert.notEqual(method, github.rest.pulls.list, "normal scoped repair never starts a global PR census");
     return paginate(method, options);
   });
   await gate.backfill({ github, context, core: core(), pullRequest: "1" });
-  assert.ok(created.slice(0, 101).every((check) => check.status === "completed" &&
-    check.conclusion === "success" && !check.external_id.endsWith(":superseded")));
-  assert.deepEqual(created.slice(101, -1), independent);
-  assert.equal(created.at(-1).conclusion, "success");
+  assert.deepEqual(created.map((status) => status.state), ["pending", "success"]);
+  for (const status of created) {
+    assert.equal(status.context, "source-attribution");
+    assert.equal(status.sha, "head");
+    assert.equal(status.target_url, "https://github.com/owner/repo/actions/runs/123");
+    assert.ok(status.description.length <= 140);
+  }
 });
 
 test("scoped refresh preserves current invalid metadata and same-head collision failures", async () => {
@@ -232,35 +221,20 @@ test("scoped refresh preserves current invalid metadata and same-head collision 
     const { github, created } = headFixture(values);
     await gate.backfill({ github, context, core: core(), pause: async () => {} });
     await gate.backfill({ github, context, core: core(), pullRequest: 1 });
-    assert.ok(created.every((check) => check.conclusion === "failure"));
-    assert.match(created.at(-1).output.summary, peer ? /Multiple open dev/ : /Missing source attribution/);
+    assert.ok(decided(created).every((status) => status.state === "failure"));
+    assert.ok(decided(created).every((status) => status.description.length <= 140));
+    assert.match(created.at(-1).description, peer ? /Multiple open dev/ : /Missing source attribution/);
   }
 });
 
-test("scoped repair recognizes provider-normalized direct check URLs without accepting a foreign check ID", async () => {
-  const { github, created } = headFixture([{ ...pr(marker), number: 1 }]);
-  const direct = {
-    name: "source-attribution", head_sha: "head", status: "completed", conclusion: "failure",
-    external_id: "source-metadata:" + "a".repeat(64) + ":superseded",
-  };
-  created.push(
-    { ...direct, details_url: "https://github.com/owner/repo/runs/1" },
-    { ...direct, details_url: "https://github.com/owner/repo/runs/999" },
-  );
-  const independent = structuredClone(created[1]);
-  await gate.backfill({ github, context, core: core(), pullRequest: 1 });
-  assert.equal(created[0].conclusion, "success");
-  assert.deepEqual(created[1], independent);
-  assert.equal(created.at(-1).conclusion, "success");
-});
-
-test("scoped rewrites fail closed on metadata races, unknown write outcomes and exhausted budgets", async () => {
-  for (const stage of ["before", "rewrite", "complete", "head", "unknown", "budget"]) {
+test("scoped writes fail closed on metadata races, unknown write outcomes and exhausted budgets", async () => {
+  for (const stage of ["before", "complete", "head", "unknown", "budget"]) {
     const values = [{ ...pr(marker), number: 1 }];
     const { github, created } = headFixture(values);
     await gate.backfill({ github, context, core: core(), pause: async () => {} });
+    const start = created.length;
     let changed = false;
-    const update = github.rest.checks.update;
+    const create = github.rest.repos.createCommitStatus;
     const paginate = github.paginate;
     let snapshots = 0;
     github.paginate = paged(async (method, options) => {
@@ -268,10 +242,9 @@ test("scoped rewrites fail closed on metadata races, unknown write outcomes and 
           ++snapshots === 2 && stage === "before") values[0].body = "";
       return paginate(method, options);
     });
-    github.rest.checks.update = async (check) => {
-      const result = await update(check);
-      if (!changed && check.conclusion === "success" &&
-          (["rewrite", "head", "unknown"].includes(stage) || (stage === "complete" && check.check_run_id > 1))) {
+    github.rest.repos.createCommitStatus = async (status) => {
+      const result = await create(status);
+      if (!changed && status.state === "success" && ["complete", "head", "unknown"].includes(stage)) {
         changed = true;
         if (stage === "unknown") throw new Error("response lost after write");
         if (stage === "head") values[0].head = { sha: "moved-head" };
@@ -280,77 +253,129 @@ test("scoped rewrites fail closed on metadata races, unknown write outcomes and 
       return result;
     };
     await assert.rejects(gate.backfill({
-      github, context, core: core(), pullRequest: 1, ...(stage === "budget" ? { requestLimit: 12 } : {}),
+      github, context, core: core(), pullRequest: 1, ...(stage === "budget" ? { requestLimit: 6 } : {}),
     }), /metadata changed|response lost|request budget/);
-    assert.equal(created.at(-1).conclusion, "failure");
-    assert.ok(created.at(-1).external_id.endsWith(":superseded"));
-    if (stage !== "before") assert.ok(created.every((check) =>
-      check.status === "completed" && check.conclusion === "failure"));
-    assert.ok(created.every((check) => check.head_sha === "head"));
+    assert.equal(created.at(-1).state, "failure");
+    assert.equal(created.at(-1).description, SUPERSEDED);
+    if (["before", "budget"].includes(stage)) {
+      assert.ok(created.slice(start).every((status) => status.state !== "success"));
+    }
+    assert.ok(created.every((status) => status.sha === "head"));
   }
 });
 
-test("scoped cleanup continues after an unknown failure and never reports successful repair", async () => {
+test("scoped refresh revalidates metadata after the status read-back", async () => {
   const values = [{ ...pr(marker), number: 1 }];
   const { github, created } = headFixture(values);
-  await gate.backfill({ github, context, core: core(), pause: async () => {} });
+  const list = github.rest.repos.listCommitStatusesForRef;
+  github.rest.repos.listCommitStatusesForRef = async (options) => {
+    const result = await list(options);
+    // A same-head peer joins while the read-back is in flight.
+    if (!values.some((value) => value.number === 2)) values.push({ ...pr(marker), number: 2 });
+    return result;
+  };
+  await assert.rejects(gate.backfill({ github, context, core: core(), pullRequest: 1 }), /metadata changed/);
+  assert.equal(created.at(-1).state, "failure");
+  assert.equal(created.at(-1).description, SUPERSEDED);
+});
+
+const legacyRun = (id, overrides = {}) => ({
+  id, name: "source-attribution", head_sha: "head", app: { slug: "github-actions" },
+  status: "completed", conclusion: "failure", details_url: "https://github.com/owner/repo/actions/runs/9",
+  ...overrides,
+});
+
+test("scoped refresh completes legacy source-attribution check runs with the same decision", async () => {
+  const legacy = [
+    legacyRun(1),
+    legacyRun(2, { status: "in_progress", conclusion: null, details_url: "https://github.com/owner/repo/runs/2" }),
+    legacyRun(3, { conclusion: "success" }),
+    legacyRun(4, { app: { slug: "another-app" } }),
+    legacyRun(5, { details_url: "https://github.com/owner/repo/actions/runs/9/job/7" }),
+  ];
+  const { github, created, repaired } = headFixture([{ ...pr(marker), number: 1 }], legacy);
+  await gate.backfill({ github, context, core: core(), pullRequest: 1 });
+  assert.equal(created.at(-1).state, "success");
+  assert.deepEqual(repaired.map((update) => [update.check_run_id, update.status, update.conclusion]),
+    [[1, "completed", "success"], [2, "completed", "success"]]);
+  assert.equal(repaired[0].output.summary, created.at(-1).description);
+});
+
+test("a same-head peer joining during legacy repair does not get a green source status", async () => {
+  const values = [{ ...pr(marker), number: 1 }];
+  const { github, created } = headFixture(values, [legacyRun(1)]);
   const update = github.rest.checks.update;
-  github.rest.checks.update = async (check) => {
-    if (check.check_run_id === 1 && check.conclusion === "failure") throw new Error("cleanup response unknown");
-    const result = await update(check);
-    if (check.conclusion === "success") values[0].body = "";
+  github.rest.checks.update = async (args) => {
+    assert.equal(created.at(-1).state, "pending");
+    values.push({ ...pr(marker), number: 2 });
+    return update(args);
+  };
+  await assert.rejects(gate.backfill({ github, context, core: core(), pullRequest: 1 }), /metadata changed/);
+  assert.deepEqual(created.map((status) => status.state), ["pending", "failure"]);
+  assert.equal(created.at(-1).description, SUPERSEDED);
+});
+
+test("legacy repair never upgrades a failure and its errors keep the failure status", async () => {
+  const legacy = [legacyRun(1), legacyRun(2, { status: "queued", conclusion: null })];
+  const failed = headFixture([{ ...pr(""), number: 1 }], legacy);
+  await gate.backfill({ github: failed.github, context, core: core(), pullRequest: 1 });
+  assert.equal(failed.created.at(-1).state, "failure");
+  assert.deepEqual(failed.repaired.map((update) => [update.check_run_id, update.conclusion]), [[2, "failure"]]);
+
+  const broken = headFixture([{ ...pr(""), number: 1 }], legacy);
+  broken.github.rest.checks.update = async () => { throw new Error("forbidden"); };
+  const output = core();
+  await gate.backfill({ github: broken.github, context, core: output, pullRequest: 1 });
+  assert.equal(broken.created.at(-1).state, "failure");
+  assert.ok(output.messages.some((message) => /Could not repair legacy source-attribution/.test(message)));
+});
+
+test("scoped refresh reports incomplete failure fencing and never reports success", async () => {
+  const values = [{ ...pr(marker), number: 1 }];
+  const { github, created } = headFixture(values);
+  const create = github.rest.repos.createCommitStatus;
+  github.rest.repos.createCommitStatus = async (status) => {
+    if (status.state === "failure") throw new Error("fence response unknown");
+    const result = await create(status);
+    if (status.state === "success") values[0].body = "";
     return result;
   };
   const output = core();
   await assert.rejects(gate.backfill({ github, context, core: output, pullRequest: 1 }),
     /failure fencing is incomplete/);
-  assert.equal(created[0].conclusion, "success", "an unconfirmed rewrite is not claimed repaired");
-  assert.equal(created[1].conclusion, "failure", "other pending results are still fail-closed");
-  assert.equal(created.at(-1).conclusion, "failure", "the superseding failure still blocks the gate");
   assert.deepEqual(output.messages, []);
+  assert.ok(!output.messages.includes("Current dev pull request metadata checks refreshed."));
 });
 
-test("overlapping departure refresh cannot leave an undetected superseded failure", async () => {
+test("scoped refresh fails closed when a concurrent writer replaces its result", async () => {
   const values = [{ ...pr(marker), number: 1 }];
   const { github, created } = headFixture(values);
-  const update = github.rest.checks.update;
-  let departed = false;
-  github.rest.checks.update = async (check) => {
-    const result = await update(check);
-    if (!departed && check.conclusion === "success") {
-      departed = true;
-      const create = github.rest.checks.create;
-      let rejoined = false;
-      github.rest.checks.create = async (run) => {
-        const result = await create(run);
-        // Simulate the departing peer's transient rejoin after its pending result.
-        if (run.status === "in_progress" && !rejoined) {
-          rejoined = true;
-          values.push({ ...pr(marker), number: 2, head: { ...values[0].head } });
-        }
-        return result;
-      };
-      values[0].body = "";
-      await gate.departed({
-        github, context: { ...context, payload: {
-          action: "closed", pull_request: { ...pr(marker), number: 3, head: { sha: "a".repeat(40) } },
-        } }, core: core(), pause: async () => {},
-      });
-      github.rest.checks.create = create;
-      values.splice(1);
-      values[0].body = marker;
+  const create = github.rest.repos.createCommitStatus;
+  let raced = false;
+  github.rest.repos.createCommitStatus = async (status) => {
+    const result = await create(status);
+    if (!raced && status.state === "success") {
+      raced = true;
+      await create({ ...status, state: "failure", description: "Concurrent result." });
     }
     return result;
   };
-  // Departure selectors require a canonical SHA; use it for the scoped PR too.
-  values[0].head.sha = "a".repeat(40);
-  const output = core();
-  await assert.rejects(gate.backfill({ github, context, core: output, pullRequest: 1 }),
-    /Owned source check series changed/);
-  assert.ok(departed);
-  assert.ok(created.some((check) => check.external_id.endsWith(":superseded")));
-  assert.equal(created.at(-1).conclusion, "failure");
-  assert.deepEqual(output.messages, []);
+  await assert.rejects(gate.backfill({ github, context, core: core(), pullRequest: 1 }),
+    /status changed during reconciliation/);
+  assert.equal(created.at(-1).state, "failure");
+  assert.equal(created.at(-1).description, SUPERSEDED);
+});
+
+test("statuses from another creator are never treated as an existing result", async () => {
+  const { github, created } = headFixture([{ ...pr(marker), number: 1 }]);
+  await gate.backfill({ github, context, core: core(), pause: async () => {} });
+  const list = github.rest.repos.listCommitStatusesForRef;
+  github.rest.repos.listCommitStatusesForRef = async (options) => {
+    const { data } = await list(options);
+    return { data: data.map((status) => ({ ...status, creator: { login: "someone-else" } })) };
+  };
+  await gate.backfill({ github, context, core: core(), pause: async () => {} });
+  assert.deepEqual(created.map((status) => status.state), ["pending", "success", "pending", "success"]);
 });
 
 test("trusted dispatch rejects mixed inputs before requiring a legacy global-only helper", async () => {
@@ -378,7 +403,25 @@ test("trusted dispatch rejects mixed inputs before requiring a legacy global-onl
   assert.equal(globalWrites, 0);
 });
 
+test("head-bound scoped refresh skips a pull request that moved off the bound head", async () => {
+  const bound = "a".repeat(40);
+  const moved = headFixture([{ ...pr(marker), number: 1 }]);
+  await gate.backfill({ github: moved.github, context, core: core(), pullRequest: 1, boundHead: bound });
+  assert.equal(moved.created.length, 0);
+
+  const current = headFixture([{ ...pr(marker), number: 1, head: { sha: bound } }]);
+  await gate.backfill({ github: current.github, context, core: core(), pullRequest: 1, boundHead: bound });
+  assert.equal(current.created.at(-1).sha, bound);
+  assert.equal(current.created.at(-1).state, "success");
+});
+
 test("scoped refresh rejects invalid selectors and promotion mixing before any API call", async () => {
+  for (const boundHead of ["", "x", "A".repeat(40), 1]) {
+    await assert.rejects(gate.backfill({ github: {}, context, core: core(), pullRequest: 1, boundHead }),
+      /Invalid or conflicting/);
+  }
+  await assert.rejects(gate.backfill({ github: {}, context, core: core(), boundHead: "a".repeat(40) }),
+    /Invalid or conflicting/);
   for (const pullRequest of ["", "0", "-1", "1.5", "01", "9007199254740992", "x"]) {
     await assert.rejects(gate.backfill({ github: {}, context, core: core(), pullRequest }), /Invalid or conflicting/);
   }
@@ -421,14 +464,14 @@ test("backfill cannot bless opposite decisions on a shared SHA in either order",
     const args = { github, context, core: core(), pause: async () => {} };
     await gate.backfill(args);
     assert.ok(created.length);
-    assert.ok(created.every((check) => check.conclusion === "failure"));
+    assert.ok(decided(created).every((status) => status.state === "failure"));
     values.find((value) => value.number === 2).body = marker;
     await gate.backfill(args);
-    assert.ok(created.every((check) => check.conclusion === "failure"));
+    assert.ok(decided(created).every((status) => status.state === "failure"));
     values.find((value) => value.number === 2).head = { sha: "unique-peer" };
     await gate.backfill(args);
-    assert.equal(created.at(-1).conclusion, "success");
-    assert.equal(created.filter((check) => check.head_sha === "head").at(-1).conclusion, "success");
+    assert.equal(created.at(-1).state, "success");
+    assert.equal(created.filter((status) => status.sha === "head").at(-1).state, "success");
   }
 });
 
@@ -444,8 +487,7 @@ test("peer membership changes invalidate refresh publication and deduplicated re
       joined = true;
       values.push({ ...pr(""), number: 2 });
     };
-    const create = github.rest.checks.create;
-    const update = github.rest.checks.update;
+    const create = github.rest.repos.createCommitStatus;
     const paginate = github.paginate;
     let lists = 0;
     github.paginate = paged(async (...params) => {
@@ -453,23 +495,19 @@ test("peer membership changes invalidate refresh publication and deduplicated re
       if (stage === "deduplicate" && ++lists === 3) join();
       return paginate(...params);
     });
-    github.rest.checks.create = async (check) => {
-      const result = await create(check);
-      if (stage === "create" && check.status === "in_progress") join();
-      return result;
-    };
-    github.rest.checks.update = async (check) => {
-      const result = await update(check);
-      if (stage === "complete" && check.conclusion === "success") join();
+    github.rest.repos.createCommitStatus = async (status) => {
+      const result = await create(status);
+      if (stage === "create" && status.state === "pending") join();
+      if (stage === "complete" && status.state === "success") join();
       return result;
     };
     args.pause = async () => { if (stage === "pause") join(); };
     await gate.backfill(args);
     assert.ok(joined);
-    assert.equal(created.at(-1).conclusion, "failure");
+    assert.equal(created.at(-1).state, "failure");
     values[1].state = "closed";
     await gate.backfill(args);
-    assert.equal(created.at(-1).conclusion, "success");
+    assert.equal(created.at(-1).state, "success");
   }
 });
 
@@ -511,8 +549,8 @@ test("separate departure events recover remaining peers without an edit to their
       const collision = core();
       await gate.enforce({ github, context: event, core: collision });
       assert.ok(collision.messages.join("\n").includes("Multiple open dev pull requests"));
-      created.push({ name: "source-attribution", head_sha: old, status: "completed",
-        conclusion: "failure", external_id: "native-collision" });
+      created.push({ context: "source-attribution", sha: old, state: "failure",
+        description: "Native collision result." });
       if (action === "synchronize") {
         values[1].head = { sha: next };
         event.payload.pull_request = values[1];
@@ -525,10 +563,10 @@ test("separate departure events recover remaining peers without an edit to their
       }
       const unchangedPeer = JSON.stringify(values[0]);
       await gate.departed({ github, context: event, core: core(), pause: async () => {} });
-      assert.equal(created.filter((check) => check.head_sha === old).at(-1).conclusion,
+      assert.equal(created.filter((status) => status.sha === old).at(-1).state,
                    validPeer ? "success" : "failure");
       assert.equal(JSON.stringify(values[0]), unchangedPeer);
-      assert.ok(created.every((check) => check.head_sha === old), "only the departed head is refreshed");
+      assert.ok(created.every((status) => status.sha === old), "only the departed head is refreshed");
       if (action === "synchronize") {
         const ownResult = core();
         await gate.enforce({ github, context: event, core: ownResult });
@@ -564,24 +602,24 @@ test("a remaining peer moving during departure refresh cannot redirect writes to
     pause: async () => { values[0].head = { sha: next }; },
   });
   assert.ok(created.length);
-  assert.ok(created.every((check) => check.head_sha === old));
-  assert.equal(created.at(-1).conclusion, "failure");
+  assert.ok(created.every((status) => status.sha === old));
+  assert.equal(created.at(-1).state, "failure");
 });
 
 test("a peer leaving during publication supersedes the old collision snapshot", async () => {
   const values = [{ ...pr(marker), number: 1 }, { ...pr(""), number: 2 }];
   const { github, created } = headFixture(values);
-  const update = github.rest.checks.update;
+  const create = github.rest.repos.createCommitStatus;
   let left = false;
-  github.rest.checks.update = async (check) => {
-    const result = await update(check);
-    if (!left) { left = true; values[1].state = "closed"; }
+  github.rest.repos.createCommitStatus = async (status) => {
+    const result = await create(status);
+    if (!left && status.state !== "pending") { left = true; values[1].state = "closed"; }
     return result;
   };
   await gate.backfill({ github, context, core: core(), pause: async () => {} });
-  assert.equal(created[0].conclusion, "failure");
-  assert.ok(created[1].external_id.endsWith(":superseded"));
-  assert.equal(created.at(-1).conclusion, "success");
+  assert.match(created[1].description, /Multiple open dev/);
+  assert.equal(created[2].description, SUPERSEDED);
+  assert.equal(created.at(-1).state, "success");
 });
 
 test("normal refreshes list all open PRs once and query only associated heads thereafter", async () => {
@@ -607,10 +645,10 @@ test("normal refreshes list all open PRs once and query only associated heads th
   });
   await gate.backfill({ github, context, core: core(), pause: async () => {} });
   assert.equal(fullLists, 1);
-  assert.equal(created.length, values.length);
+  assert.equal(decided(created).length, values.length);
   assert.equal(associations, values.length * 3);
   assert.equal(requests, 902, "all read/write/page requests fit the standard 1000-request Actions quota");
-  assert.ok(created.every((check) => check.conclusion === "success"));
+  assert.ok(decided(created).every((status) => status.state === "success"));
 });
 
 test("larger refreshes stop explicitly before exhausting the Actions request quota", async () => {
@@ -623,9 +661,8 @@ test("larger refreshes stop explicitly before exhausting the Actions request quo
   await assert.rejects(gate.backfill({ github, context, core: output, pause: async () => {} }),
                        /request budget; retry after the rate-limit reset/);
   assert.ok(requests() <= 950);
-  assert.ok(created.length < values.length + 1);
-  assert.ok(created.every((check) => check.status === "completed"));
-  assert.equal(created.at(-1).conclusion, "failure");
+  assert.ok(decided(created).length < values.length + 1);
+  assert.equal(created.at(-1).state, "failure");
   assert.ok(!output.messages.includes("Current dev pull request metadata checks refreshed."));
 });
 
@@ -637,25 +674,24 @@ test("budget exhaustion reserves failure fencing before and after completion", a
       github, context, core: core(), requestLimit, pause: async () => {},
     }), /request budget/);
     assert.ok(requests() <= requestLimit);
-    assert.ok(created.every((check) => check.status === "completed"));
-    assert.equal(created.at(-1).conclusion, "failure");
-    if (requestLimit === 9) assert.equal(created[0].conclusion, "success",
-                                       "the completed conclusion is superseded, never rewritten");
+    assert.equal(created.at(-1).state, "failure");
+    assert.equal(created.at(-1).description, SUPERSEDED);
+    if (requestLimit === 9) assert.equal(decided(created)[0].state, "success",
+                                       "a completed success is superseded by a newer failure status");
   }
 });
 
 test("budget exhaustion fences an existing success when deduplication cannot be verified", async () => {
   const { github, created } = headFixture([{ ...pr(marker), number: 1 }]);
   await gate.backfill({ github, context, core: core(), pause: async () => {} });
-  assert.equal(created[0].conclusion, "success");
+  assert.equal(created.at(-1).state, "success");
   const requests = countRequests(github);
   await assert.rejects(gate.backfill({
     github, context, core: core(), requestLimit: 6, pause: async () => {},
   }), /request budget/);
   assert.ok(requests() <= 6);
-  assert.equal(created[0].conclusion, "success");
-  assert.equal(created.at(-1).conclusion, "failure");
-  assert.ok(created.at(-1).external_id.endsWith(":superseded"));
+  assert.equal(created.at(-1).state, "failure");
+  assert.equal(created.at(-1).description, SUPERSEDED);
 });
 
 test("each pagination page is admitted before its request, including oversized listings", async () => {
@@ -783,7 +819,8 @@ test("fallback census requests remain inside the refresh budget and failure fenc
   }), /request budget/);
   assert.ok(requests() <= 8);
   assert.ok(created.length > 0);
-  assert.ok(created.every((check) => check.status === "completed" && check.conclusion === "failure"));
+  assert.ok(decided(created).every((status) => status.state === "failure"));
+  assert.equal(created.at(-1).state, "failure");
 });
 
 test("associated ancestor commits, non-dev and closed PRs do not create head collisions", async () => {
@@ -814,20 +851,14 @@ test("existing PR heads receive distinct current metadata results", async () => 
           data: { ...pr(pull_number === 1 ? marker : ""), head: { sha: `head-${pull_number}` } },
         }),
       },
-      checks: {
-        listForRef: async () => ({ data: { check_runs: [] } }),
-        create: async (check) => {
-          created.push(check);
-          return { data: { id: created.length } };
-        },
-        update: async (check) => Object.assign(created[check.check_run_id - 1], check),
-      },
     },
   };
+  Object.assign(github.rest.repos, statusApi(created));
   await gate.backfill({ github, context, core: core(), pause: async () => {} });
-  assert.deepEqual(created.map((check) => check.name), ["source-attribution", "source-attribution"]);
-  assert.deepEqual(created.map((check) => check.conclusion), ["success", "failure"]);
-  assert.deepEqual(created.map((check) => check.head_sha), ["head-1", "head-2"]);
+  const results = decided(created);
+  assert.deepEqual(results.map((status) => status.context), ["source-attribution", "source-attribution"]);
+  assert.deepEqual(results.map((status) => status.state), ["success", "failure"]);
+  assert.deepEqual(results.map((status) => status.sha), ["head-1", "head-2"]);
   assert.ok(!JSON.stringify(created).includes("attribution-exempt"));
 });
 
@@ -839,26 +870,17 @@ test("unchanged decisions avoid repeated writes while body changes are reevaluat
     rest: {
       repos: { listPullRequestsAssociatedWithCommit() {} },
       pulls: { list() {}, get: async () => ({ data: current }) },
-      checks: {
-        listForRef: async () => ({ data: {
-          check_runs: created.map((check, index) => ({ ...check, id: index + 1, app: { slug: "github-actions" } })),
-        } }),
-        create: async (check) => {
-          created.push(check);
-          return { data: { id: created.length } };
-        },
-        update: async (check) => Object.assign(created[check.check_run_id - 1], check),
-      },
     },
   };
+  Object.assign(github.rest.repos, statusApi(created));
   const args = { github, context, core: core(), pause: async () => {} };
   await gate.backfill(args);
   await gate.backfill(args);
-  assert.equal(created.length, 1);
+  assert.equal(created.length, 2);
   current = pr("");
   await gate.backfill(args);
-  assert.equal(created.length, 2);
-  assert.equal(created[1].conclusion, "failure");
+  assert.equal(created.length, 4);
+  assert.equal(created[3].state, "failure");
 });
 
 test("changes during pacing and publication cannot leave a stale success", async () => {
@@ -876,35 +898,26 @@ test("changes during pacing and publication cannot leave a stale success", async
       rest: {
         repos: { listPullRequestsAssociatedWithCommit() {} },
         pulls: { list() {}, get: async () => ({ data: current }) },
-        checks: {
-          listForRef: async () => ({ data: { check_runs: [] } }),
-          create: async (check) => {
-            if (check.status === "in_progress") assert.equal(check.conclusion, undefined);
-            else assert.equal(check.conclusion, "failure");
-            created.push(check);
-            if (!changed && changeAt === "create" && check.status === "in_progress") invalidate();
-            return { data: { id: created.length } };
-          },
-          get: async ({ check_run_id }) => ({ data: created[check_run_id - 1] }),
-          update: async (check) => {
-            assert.notEqual(created[check.check_run_id - 1].status, "completed",
-                            "completed platform conclusions are immutable");
-            Object.assign(created[check.check_run_id - 1], check);
-            if (!changed && changeAt === "complete" && check.conclusion === "success") invalidate();
-          },
-        },
       },
     };
+    const statuses = statusApi(created);
+    Object.assign(github.rest.repos, statuses, {
+      createCommitStatus: async (status) => {
+        const result = await statuses.createCommitStatus(status);
+        if (!changed && changeAt === "create" && status.state === "pending") invalidate();
+        if (!changed && changeAt === "complete" && status.state === "success") invalidate();
+        return result;
+      },
+    });
     await gate.backfill({
       github, context, core: core(),
       pause: async () => { if (!changed && changeAt === "pause") invalidate(); },
     });
     assert.ok(created.length);
-    assert.equal(created.at(-1).conclusion, "failure");
+    assert.equal(created.at(-1).state, "failure");
     if (changeAt === "complete") {
-      assert.equal(created[0].conclusion, "success");
-      assert.equal(created[1].conclusion, "failure");
-    } else assert.ok(created.every((check) => check.conclusion === "failure"));
+      assert.deepEqual(decided(created).slice(0, 2).map((status) => status.state), ["success", "failure"]);
+    } else assert.ok(decided(created).every((status) => status.state === "failure"));
     assert.ok(!JSON.stringify(created).includes("attribution-exempt"));
   }
 });
@@ -923,17 +936,17 @@ test("unverifiable publication is failed closed without exposing metadata", asyn
         if (published) throw new Error("metadata unavailable");
         return { data: pr(marker) };
       } },
-      checks: {
-        listForRef: async () => ({ data: { check_runs: [] } }),
-        create: async (check) => { created.push(check); published = true; return { data: { id: created.length } }; },
-        get: async ({ check_run_id }) => ({ data: created[check_run_id - 1] }),
-        update: async (check) => Object.assign(created[check.check_run_id - 1], check),
-      },
     },
   };
+  const statuses = statusApi(created);
+  Object.assign(github.rest.repos, statuses, {
+    createCommitStatus: async (status) => { published = true; return statuses.createCommitStatus(status); },
+  });
   await assert.rejects(gate.backfill({ github, context, core: core(), pause: async () => {} }),
                        /Source metadata refresh failed for 1 PR/);
-  assert.equal(created[0].conclusion, "failure");
+  assert.equal(created[0].state, "pending");
+  assert.ok(decided(created).every((status) => status.state === "failure"));
+  assert.equal(created.at(-1).state, "failure");
   assert.ok(!JSON.stringify(created).includes("attribution-exempt"));
 });
 
@@ -960,18 +973,13 @@ test("unverifiable or unstable PRs do not starve later current heads", async () 
             ...(pull_number === 1 ? { body: marker + "\n" + (++reads) } : {}),
           } };
         } },
-        checks: {
-          listForRef: async () => ({ data: { check_runs: [] } }),
-          create: async (check) => { created.push(check); return { data: { id: created.length } }; },
-          get: async ({ check_run_id }) => ({ data: created[check_run_id - 1] }),
-          update: async (check) => Object.assign(created[check.check_run_id - 1], check),
-        },
       },
     };
+    Object.assign(github.rest.repos, statusApi(created));
     await assert.rejects(gate.backfill({ github, context, core: output, pause: async () => {} }),
                          /Source metadata refresh failed for 1 PR/);
-    assert.equal(created.at(-1).head_sha, "head-2");
-    assert.equal(created.at(-1).conclusion, "success");
+    assert.equal(created.at(-1).sha, "head-2");
+    assert.equal(created.at(-1).state, "success");
     assert.ok(output.messages.some((message) => message.includes("continuing other PRs")));
     assert.ok(!output.messages.some((message) => message.includes("private diagnostic")));
   }

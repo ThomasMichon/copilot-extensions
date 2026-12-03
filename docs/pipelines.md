@@ -1121,6 +1121,72 @@ approval counts, not all of them):
   exists rather than naming dynamic matrix jobs directly) apply to
   everyone with no bypass, including every Maintainer.
 
+#### Author-aware `maintainer-approval` check
+
+GitHub cannot express "code-owner review only for non-Maintainer authors":
+`require_code_owner_review` demands approval from a code owner *other than*
+the author, so a Maintainer's own PR stays `REVIEW_REQUIRED` even after
+Copilot approves, and the ruleset bypass above binds to the merging actor
+rather than the author. The `maintainer-approval` check
+(`.github/workflows/maintainer-approval.yml`, logic in
+`.github/actions/maintainer-approval.cjs`) encodes the intended policy
+directly, as a commit status on the PR's current head (see
+[Required contexts are commit statuses](#required-contexts-are-commit-statuses)):
+
+- **Non-Maintainer author:** passes only when a Maintainer other than the
+  author has an `APPROVED` review whose `commit_id` is the exact current
+  head. Approving an earlier commit does not count; every push needs a fresh
+  Maintainer approval. Copilot's approval never counts here.
+- **Maintainer author:** passes when Copilot has completed a review
+  (`APPROVED` or `COMMENTED`) on the current head, or another Maintainer
+  approved it. Resolving Copilot's Medium/High findings remains the author's
+  responsibility per `CONTRIBUTING.md`; the check does not grade them.
+- **Either author:** a Maintainer's latest `CHANGES_REQUESTED` review fails
+  the check until that Maintainer approves or the review is dismissed.
+
+The Maintainer roster is the root `*` entry of `.github/CODEOWNERS` on
+`dev`, never the PR head. PR activity and review events fire the token-less
+"Pull request signal" workflow; **Maintainer approval** then runs via
+`workflow_run` from the default branch and loads the evaluator from
+`github.workflow_sha`, so it never executes PR content. It deliberately avoids
+`pull_request_target`, which public repositories restrict unless an Actions
+policy allows it. Editing the signal workflow in a PR can only withhold the
+signal, leaving the check missing rather than passing. If a first-time
+contributor's signal run waits for Actions approval, run **Maintainer
+approval** manually with the PR number.
+
+A required check belongs to a commit, not a pull request, so the check is
+evaluated per head: when several open Dev PRs share a head, it passes only if
+every one of them passes, and its summary names each PR. Evaluations of one
+head are serialized, and each re-reads the live reviews until two consecutive
+snapshots agree before publishing, so a review landing mid-evaluation cannot
+be overwritten by a stale result. Each evaluation first publishes a pending
+check, so the head fails closed: an evaluation error (an API failure, or
+reviews that keep changing) settles it and any earlier success on that head
+to failure, a killed job leaves it pending, and a head no open PR uses any
+more fails until a reopened PR re-evaluates it. A push re-evaluates PRs left on the departed head as well as the
+new one, and a merged change to `dev`'s `.github/CODEOWNERS` (the roster)
+re-evaluates every open Dev head, running the reviewed definition on `dev`.
+
+**Rollout (staged):** until the ruleset switch below, the check is advisory
+and the CODEOWNERS review gate above still applies. The switch happens only
+after the check has reported correctly on a real PR post-promotion (the same
+bootstrap order as the workflow/CODEOWNERS lockdown). Dispatch **Maintainer
+approval** from `main` with `all_open=true` and no PR number to populate the
+status for existing Dev PR heads without individual author action. The review-required
+ruleset drops `require_code_owner_review` and sets
+`required_approving_review_count` to 0, and `maintainer-approval` joins the
+no-bypass required-check ruleset pinned to the GitHub Actions integration.
+After the switch, a Maintainer's own PR no longer reads `REVIEW_REQUIRED`;
+agents read the `maintainer-approval` check instead of `reviewDecision`.
+This supersedes the earlier attempt to split the code-owner exception into a
+separate App-bypass ruleset, which was rolled back and stays disabled.
+
+The check shares the lockdown guard's structural limitation: a required
+status check matches by context name, so a forged same-named check from an
+edited `pull_request` workflow is a residual risk, mitigated by that guard
+(only the owner may change workflows) and the integration pin.
+
 #### Review escape hatch is separate from CI enforcement
 
 The `dev` classic protection's `enforce_admins` setting is enabled. An owner
@@ -1241,7 +1307,13 @@ account — it's an Enterprise-only feature.)
 `github.workflow_sha`, never the PR head, and reads the current description
 through the GitHub API. Body/base edits and metadata changes reevaluate the
 same head; repository automation and manually opened PRs are covered too.
-Both native enforcement and refresh fail closed when multiple open dev PRs
+Because the check is shared by every PR on a head, signal-driven evaluations
+run one matrix job per head, serialized on that head, and reconcile its PRs in
+order, so an older run's superseded result can never land after a newer run's
+verdict. Each job is bound to its resolved head: a PR that has since moved
+to another head is skipped there, and its new head's own signal reconciles
+it. A replaced pending run loses nothing: any run selecting a head
+selects every open PR on it. Both native enforcement and refresh fail closed when multiple open dev PRs
 share a head commit: GitHub's commit-scoped checks cannot safely express
 independent per-PR results. Each PR needs a distinct head. Refresh snapshots
 include current same-head PR membership, so a peer joining or leaving during
@@ -1281,28 +1353,47 @@ CONTRIBUTING.md and failure output publish the accepted codename, workflow and
 native gh-aw origin forms and concrete manual repair steps. Encryption remains
 optional, and syntax validation is not proof of actual source ownership.
 
-The source declarations coalesce Dev synchronize departure refresh into the
-existing `workflow-lockdown-guard.yml` invocation. Its isolated
-`refresh-departed-source-attribution` job reuses `.departed` to repair current
-Dev peers on the old `before` head; native enforcement independently validates
-the moving PR's new head. The departure-refresh job retains its own checks-write
-grant; native required-check jobs remain read-only. Existing review and Main
-push/manual refresh jobs retain their permissions and behavior.
+#### Required contexts are commit statuses
 
-`source-attribution-departures.yml` retains closed and edited events, including
-retargeting away from Dev. Its trusted, checks-writing job has a distinct
-non-required name and publishes the actual source context only for current
-Dev peers. It is not branch-filtered, so retarget-away remains observable; the
-route never creates a skipped
-`source-attribution` or `workflow-lockdown-guard` result that could bless a peer.
-This clears collision failures without requiring an unrelated edit to the
-remaining PR. It uses the same validator, freshness checks and request budget.
+`workflow-lockdown-guard`, `source-attribution` and `maintainer-approval` are
+published as commit statuses (`statuses: write`), not check runs. A check run
+created through the REST API with `GITHUB_TOKEN` is attached to an arbitrary
+existing GitHub Actions check suite on the commit; once that suite's workflow
+runs again on the same commit, the check run stops counting toward a required
+check and the merge box waits for a result that is already green. The signal
+workflow reruns on every PR event, so API-created check runs were never
+counted. Statuses belong to no check suite, and the latest status per context
+wins.
+
+When a check run and a commit status share a required name, both must pass,
+so heads evaluated before the switch could still carry a failed or unfinished
+check run. Each publisher repairs those earlier API-created `github-actions`
+check runs of the same name on the head while the passing status is still
+pending, then rechecks live state before publishing success. A failing
+evaluation never repairs a run to success; a failed repair is logged and a
+remaining failed run can still block merging. That is why these jobs keep `checks: write` beside
+`statuses: write`; the promotion refresh also keeps it because it can run an
+older promoted snapshot that still publishes check runs. Guard evaluations are
+serialized per head, like the source-attribution and maintainer-approval jobs,
+so an older evaluation cannot overwrite a newer status.
+
+Source attribution runs from the same signal as the other trusted checks.
+The guard's `resolve` job re-reads the selected pull requests from the API:
+the signalled PR while it is an open Dev PR, every open Dev PR on the
+signalled head, and every open Dev PR still on the head a push just left
+(carried as an unverified hint in the signal's run name). Each selected PR is
+re-evaluated with the same validator, freshness checks and request budget, so
+a peer left on a departed head is repaired without an unrelated edit and no
+separate departure workflow or checks-writing job is needed. Closed and
+edited events, including retargeting away from Dev, reach the guard through
+the same signal; the signal is not branch-filtered, so retarget-away remains
+observable, and a PR no longer open on Dev is simply not selected. The route
+never creates a skipped `source-attribution` or `workflow-lockdown-guard`
+result that could bless a peer.
 
 These source declarations become active only through qualified delivery to the
 trusted default branch. A Dev merge is not evidence of changed live routing.
-Sharing the synchronize invocation removes a workflow admission, not an
-allocated refresh job; non-synchronize events can gain a skipped non-required
-job record. Measure workflow runs, jobs and check records separately.
+Measure workflow runs, jobs and check records separately.
 
 Pushes to the default release branch and trusted manual dispatches refresh the
 distinct context on current open dev PR heads without editing their descriptions
@@ -1315,34 +1406,26 @@ Refresh publication starts pending, rereads metadata before and after completing
 its result, and supersedes any changed/unverifiable snapshot with a failure
 before a bounded retry. A delayed refresh must not leave a stale successful
 result after a concurrent description or metadata edit.
-Batch/departure refreshes do not rewrite completed conclusions: superseding
-failure uses a new check, and only an unfinished original is closed out directly.
+Superseding failures are new statuses for the same context; the latest wins.
 
 An authorized manual dispatch can instead supply `pull_request_number` alone
 to reconcile one current open `dev` PR. It uses the existing trusted default
-checkout and refresh job's checks-write permission; the native metadata jobs
+checkout and refresh job's statuses-write permission; the native metadata jobs
 stay read-only. The trusted inline script rejects selector/promotion mixing
 before loading the checked-out helper, including an older promotion snapshot
 whose helper does not understand the selector.
 No initial global PR listing occurs, although an incomplete/unavailable commit
 association response still requires the authoritative full census described
 above. Writes remain scoped to the selected head.
-The repair paginates all check runs and recognizes its direct series by the
-`github-actions` app, exact `source-attribution` name, `source-metadata:` digest
-namespace (including legacy unverified/superseded suffixes), and this repository's
-Actions-run URL or provider-normalized `/runs/<check-id>` URL matching that
-exact check ID. Workflow-backed jobs and other same-name producers remain
-untouched; this is producer scoping, not cryptographic publisher authentication.
-After a stable snapshot it reevaluates every owned historical run, including
-completed superseded failures, to the actual current decision and publishes a
-fresh result. A final paginated owned-series census detects new or overwritten
-results from concurrent departure refreshes; a stable PR alone cannot prove
-the whole direct series was reconciled. Invalid descriptions and shared heads
-remain failures.
-Cleanup requests are reserved for every attempted rewrite before mutation.
-Racing metadata, lost write responses and budget exhaustion fail the operation,
-publish a superseding failure and fail-close attempted rewrites, including
-completed successes. Failed cleanup remains an explicit unknown, never success.
+After a stable snapshot the repair publishes pending and then the current
+decision as a fresh `source-attribution` status, and reads the latest status
+for that context back; it only trusts statuses created by `github-actions[bot]`.
+A different latest result from a concurrent writer fails the operation.
+This is producer scoping, not cryptographic publisher authentication.
+Invalid descriptions and shared heads remain failures.
+A cleanup request is reserved before mutation. Racing metadata, lost write
+responses and budget exhaustion fail the operation and publish a superseding
+failure status. Failed cleanup remains an explicit unknown, never success.
 This is a scoped owner repair, not permission to ignore unsuccessful required
 checks or mutate checks from another producer. Without the selector, the
 existing global refresh behavior is unchanged.
@@ -1408,11 +1491,14 @@ contributions do not restart an executing source-admission run.
 | `ci.yml` | `pull_request` (all bases except `main`), `push` (`main`/`dev`), `workflow_dispatch` | Operational source guards, impact-conditional admitted units with single-pass coverage, and the fixed-name required PR aggregate. Pushes do not duplicate promotion's unit execution; manual CI remains unit-only. |
 | `unit-effect-guard-native.yml` | Path-gated `pull_request` → `dev`, `workflow_dispatch` | Fixed Linux/Windows routes qualify real audit-guard thread interleaving under a 120-second caller-owned boundary, with exact-source and cleanup checks. Ordinary units still refuse thread starts. |
 | `copilot-code-review.yml` | `workflow_dispatch`; official Copilot Code Review setup after default-branch publication | The `copilot-setup-steps` job preserves hosted review capacity with literal `ubuntu-latest`, with no checkout or dependency setup; Copilot supplies its own checkout afterward. It does not change the coding-agent fallback. The independently guarded `copilot-extensions-review` ARC role remains available only for an explicit reviewed route change, not additive overflow. A default-branch selector change requires an activation decision and an observed managed-review canary. |
-| `workflow-lockdown-guard.yml` | `pull_request_target` → `dev` (including body/label edits), `push` → `main`, `workflow_dispatch` | Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, Maintainer-only review fallback, and synchronize-only departed-head refresh. Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
-| `source-attribution-departures.yml` | `pull_request_target` (`closed`, `edited`) | Trusted metadata-only refresh for closed dev PRs and retargets away from dev, without a new-base filter. Synchronize refresh shares the existing trusted Dev entrypoint. Publishes no required-context skipped jobs and never executes PR content. |
+| `workflow-lockdown-guard.yml` | `workflow_run` of "Pull request signal" (Dev PR activity, including body/label edits, closes and retargets), `push` → `main`, `workflow_dispatch` | Runs from the default branch; a `resolve` job maps the signal to the current Dev PR. Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, and Maintainer-only review fallback, for each selected PR (including peers on a departed head). Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
+| `pr-signal.yml` | `pull_request` (including `closed`), `pull_request_review` | Token-less "Pull request signal" with no permissions; wakes `maintainer-approval.yml` and `workflow-lockdown-guard.yml` via `workflow_run`. Editing it can only withhold signals, leaving required checks missing. |
+| `maintainer-approval.yml` | `workflow_run` (signal), `push` to `dev` touching `.github/CODEOWNERS`, `workflow_dispatch` | Publishes the author-aware `maintainer-approval` commit status on the PR head from the default-branch evaluator. No PR code executes. |
 | `base-branch-reminder.yml` | `pull_request_target` → `main` | Hosts the trusted `main source gate`, the existing one-time retarget reminder, and identifier reporting for owner-authored PRs that pass admission. Gate permissions are contents-read only; any checkout is pinned trusted main, and PR commits are fetched only as Git data. No PR code executes. This replaces main-PR CI admission and post-CI scanning. |
 | `trusted-ci.yml` | `workflow_dispatch` | Routing metadata only: the old self-hosted PR integration route is retired; hardened periodic Linux integration belongs to `windows-coverage-rotation.yml`. |
 | `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](../TESTING.md#owner-only-hosted-windows-escape-hatch). |
+
+`base-branch-reminder.yml` and `promote-trigger.yml` still use `pull_request_target`. Public repositories block that event by default, so a repository Actions event policy (Settings → Actions → Policies) allows it only for those workflow paths and the other events they use. Adding a new `pull_request_target` workflow requires extending that policy.
 
 The dedicated review setup is independently guarded: only its exact filename,
 official job identity, minimal permissions and setup step may select literal

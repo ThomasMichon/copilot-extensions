@@ -1,0 +1,9 @@
+{
+  "comment": "Cache successful token/capability command results in process memory (default 5 min TTL, AGENT_DISPATCH_TOKEN_CACHE_TTL) and evict them on a 401/403, so long-lived loops stop re-running the fetch subprocess per operation",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

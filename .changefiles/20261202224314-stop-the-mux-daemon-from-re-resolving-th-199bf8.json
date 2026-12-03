@@ -1,0 +1,9 @@
+{
+  "comment": "Stop the mux daemon from re-resolving the installed agent-worktrees slot and rewriting its own rendezvous lock on every 1s poll tick: cache the status-monitor lock path with a 60s TTL (10s for an unresolved slot, early re-resolve when the plugin root disappears) and rewrite the lock only on change, deletion/replacement, failure or a 30s heartbeat.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

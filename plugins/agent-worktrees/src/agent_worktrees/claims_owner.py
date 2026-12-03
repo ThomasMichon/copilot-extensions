@@ -7,17 +7,15 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from . import config as cfg
-from . import installer, output, tracking
+from . import allocation_link_discovery, output, tracking
+from .tracking_claims import ClaimRef
 
 
 def _project_names() -> list[str]:
     try:
-        projects = installer.read_projects_registry().get("projects", {})
+        return sorted(allocation_link_discovery.registered_projects())
     except Exception:
         return []
-    if not isinstance(projects, dict):
-        return []
-    return [str(name) for name in projects if str(name)]
 
 
 def _tracking_dir(project: str) -> Path | None:
@@ -44,7 +42,7 @@ def _owner_dict(
     project: str,
     record: tracking.WorktreeRecord,
     claim: tracking.ResourceClaim,
-) -> dict:
+) -> dict[str, str]:
     qualified_ref = tracking.format_claim_ref(
         record.execution_machine,
         project,
@@ -68,7 +66,7 @@ def find_claim_owners(
     ref: str,
     *,
     include_released: bool = False,
-) -> list[dict]:
+) -> list[dict[str, str]]:
     """Find local worktree records that hold ``kind``/``ref``.
 
     Searches every registered project on this machine. Bad registry entries,
@@ -89,10 +87,10 @@ def find_claim_owners_for_refs(
     refs: Iterable[str],
     *,
     include_released: bool = False,
-) -> dict[str, list[dict]]:
+) -> dict[str, list[dict[str, str]]]:
     """Find local claim owners for many refs with one project-registry scan."""
     wanted = {str(ref) for ref in refs if str(ref)}
-    owners = {ref: [] for ref in wanted}
+    owners: dict[str, list[dict[str, str]]] = {ref: [] for ref in wanted}
     if not kind or not wanted:
         return owners
     for project, record in _iter_records():
@@ -162,7 +160,7 @@ def _owner_ref_parent(worktree_id: str) -> str | None:
     for _project, record in _iter_records():
         if record.worktree_id != worktree_id:
             continue
-        parsed = getattr(record, "owner_claim_ref", None)
+        parsed: ClaimRef | None = getattr(record, "owner_claim_ref", None)
         if parsed is None and record.owner_ref:
             from . import tracking_claims
 
@@ -213,7 +211,7 @@ def same_worktree_family(worktree_a: str, worktree_b: str) -> bool:
         return False
 
 
-def _emit_human(kind: str, ref: str, owners: list[dict]) -> None:
+def _emit_human(kind: str, ref: str, owners: list[dict[str, str]]) -> None:
     if not owners:
         output.err(f"No owner found for {kind} {ref}")
         return

@@ -4025,6 +4025,54 @@ that settles during first access. The shared pre-tool stop remains a hot read,
 not a startup-cached boolean. Explicit installation contexts never use the
 default-installation read exemption.
 
+The read exemption covers every tool outside the `hooks.json` preToolUse
+matcher, not only `view`, `rg` and `glob`. Each guard returns no objection for
+those tools, and the exemption stays bound to the attested guard sources.
+
+On Windows a matched event is first evaluated by the selected resident, with the
+same `nativePolicy` request the Windows command hook sends. Discovery, the
+rendezvous and capability checks and the transport bounds are those of the
+resident post-tool path below. The request forwards the same switches as the
+command hook, plus `callerElevated`. That answer comes from one `IsUserAnAdmin`
+probe run with the configured interpreter. It is cached for the process because a
+running token cannot change, and an unknown answer is never guessed. A refusal,
+invalid reply, timeout, missing rendezvous or unknown elevation is unavailable.
+So is a non-deny reply carrying a boundary advisory, such as a guard the resident
+could not evaluate. A non-deny reply whose text was truncated to fit the 60 KiB
+response is treated the same way, because truncation may have removed a later
+boundary. Unavailable evaluation falls through to the strict Python policy below
+for the same event. A deny is accepted as is.
+
+The resident must also be evaluating the caller's own guards. A monitor that
+predates a payload update would otherwise judge events with guard code the
+caller no longer ships. The callback therefore requires the
+`native-tool-policy-revision-v1` capability and sends `policyRevision`. This is
+a SHA-256 over every source a decision can execute (the guards, their imports,
+`hook_client.py`, `hook_pre_policy.py` and `hook_runtime.py`, listed in
+`native_tool_policy.POLICY_SOURCES`), with line endings normalized. The callback
+caches it by file stamps. When the resident constructs its hook policy, before
+the guards are first imported, it records the same revision and the stamps of
+those files. It refuses a request whose revision differs, or whose recorded
+files have been replaced since, and the callback then runs the Python policy.
+`hook_client.py` and `hook_runtime.py` are already loaded when that record is
+taken, so a replacement in that short interval is not detected. The callback has
+already admitted the session with its own membership check. If the resident's
+membership check does not admit a revision-bound request, it refuses with
+`session-not-admitted` rather than returning an empty result for guards it never
+evaluated, and the callback runs the Python policy. The Windows command hook does
+not send `policyRevision`, so its requests keep their existing behaviour,
+including the empty result for a session the resident does not admit. Each accepted
+outcome is therefore either the resident's complete evaluation of the caller's
+guard sources, as the default command hook accepts it, or the full local
+evaluation.
+
+Events that need the caller's own context skip the resident and use the Python
+policy. These are installation contexts (`COPILOT_EXTENSIONS_CONTEXT`),
+`apply_patch`, `multi_edit` and multi-call events. They also include shell
+commands whose arguments contain `close` or a `\u` escape, a superset of the
+commands the supersede guard must observe through `gh`. POSIX keeps the Python
+policy for every matched event.
+
 Non-exempt operations enter `hook_policy_process.py`, which uses the existing
 owning runtime's `agent_procutil.owned_process.run_caller_owned` API to run only
 the standalone `hook_client.py`. SDK `workingDirectory` is passed as
@@ -4098,3 +4146,61 @@ ACP and other hosts without a qualified extension registration/lifecycle keep
 selects a qualified session launch, not a feature-detection or failover mechanism.
 ACP command-hook compatibility and measured whole-path gains remain transition
 gates, not inferred benefits of moving code into an extension.
+
+### Opt-in resident post-tool path
+
+`AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION` is a separate launch-time choice that
+the extension and the post-tool command entries share. Unset, empty or `command`
+registers no SDK post-tool callback. An invalid value keeps the command hook and
+reports a bounded diagnostic. Exact `resident` registers `onPostToolUse` only
+when `COPILOT_EXTENSIONS_CONTEXT` is empty. The command wrappers, the cached
+`post-tool-hook.ps1` entry and `hook_client.py postToolUse` apply the same test
+and return before reading input, discovery or IPC. `hook_client.py postToolUse
+--local-fallback` is the explicit local advisory entry and never skips.
+
+SDK post-tool callbacks fire for every successful tool, so the callback filters
+to the same tool set as the `hooks.json` matcher. For a matched tool it reads
+the default installation's `status-monitor.lock`, validates its TCP rendezvous
+and `native-tool-policy-v1` capability, and sends one `nativePolicy` request.
+Discovery and advisory roots mirror the command wrappers, which start in the
+home directory, so a relative `AGENT_HOME` never resolves against the
+workspace. On Windows the callback discovers the lock under `AGENT_HOME` when
+set, resolving a relative override against `USERPROFILE`. On POSIX it discovers
+under `$HOME`, as `hook_client.py` does, and the local fallback runs from
+`$HOME` with `AGENT_HOME` unchanged, so its advisory state matches the bash
+wrapper's.
+That request carries the SDK event (`workingDirectory` as `cwd`, with the tool
+result removed) and the forwarded advisory switches the command client sends.
+The monitor's existing post-tool handler performs accounting, target
+invalidation and nudge computation and returns optional `additionalContext`,
+which the callback relays unchanged. No permission decision is involved.
+
+The request, reply and lock reads use the command transport's bounds: a 500 ms
+budget, a 64 KiB message limit, no linked runtime-root ancestors on Windows and a
+stable lock read that never reads more than the lock limit plus one byte. Locks that describe a prepared installation are rejected rather
+than borrowed. A refusal, invalid reply, timeout or missing rendezvous is
+unavailable. On Windows the callback reports it once per reason and returns no
+context; a timed-out request may already have been delivered, so it is never
+replayed. On POSIX the callback runs `hook_client.py postToolUse
+--local-fallback`, the same local advisory the command client runs after a
+refused request. The request and that fallback share one two-second callback
+deadline, which reserves time to stop the fallback process. A fallback that would
+overrun receives SIGTERM, then SIGKILL after a short grace, and the callback
+returns only after the child's exit is observed (or, if exit cannot be confirmed
+within the reserve, reports it as unreaped). The overrun is reported once and
+returns no context, whereas the command
+client's fallback can run until the host's hook timeout. If the callback cannot be constructed, it is registered as a
+no-op and the failure is reported, because the command entries are already
+deselected for this launch.
+
+The callback runs in the extension process: it starts no shell, interpreter or
+helper process, and selection uses no discovery RPC, timer or file marker. The
+host still starts the matched command entry's shell, because a hook file has no
+conditional skip, and that entry exits before loading its script or Python. So
+the shell start remains per matched call, while the post-tool script,
+interpreter and IPC client work move into the extension. It is not the default for the same reasons as resident pre-tool.
+Command skipping depends on the extension loading, ACP and other hosts have no
+qualified extension lifecycle, and the host and its children must inherit one
+launch-time value. Enable it per qualified session launch, together with
+resident pre-tool when that is selected, and keep `command` through mixed-version
+upgrades. Older command helpers ignore the value and would still run.

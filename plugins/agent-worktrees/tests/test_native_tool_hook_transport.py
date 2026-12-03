@@ -147,6 +147,7 @@ def test_command_entry_never_launches_python(
         environment = dict(os.environ)
         for key in (
             "COPILOT_EXTENSIONS_CONTEXT", "AGENT_WORKTREES_PRE_TOOL_IMPLEMENTATION",
+            "AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION",
             "AGENT_HOME", "PRETOOL_KILLSWITCH_STATE_FILE",
         ):
             environment.pop(key, None)

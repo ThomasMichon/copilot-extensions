@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 import yaml
@@ -19,11 +22,14 @@ from agent_bridge.config import (
     validate_config,
 )
 from agent_bridge.models import ServiceConfig, TopologyProfile
+from agent_bridge.preference_models import SessionModes
 from agent_bridge.session_modes import resolve_session_mode, write_session_mode
+
+_OfflineCommand = Callable[..., subprocess.CompletedProcess[str]]
 
 
 @pytest.fixture()
-def config_home(tmp_path, monkeypatch):
+def config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point agent-bridge config dir to a temp directory."""
     config_dir = tmp_path / ".agent-bridge"
     config_dir.mkdir()
@@ -32,7 +38,7 @@ def config_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture()
-def fake_repo(tmp_path):
+def fake_repo(tmp_path: Path) -> Path:
     """Create a fake repo with machines.yaml and acp-agents.json."""
     repo = tmp_path / "my-repo"
     repo.mkdir()
@@ -44,7 +50,9 @@ def fake_repo(tmp_path):
 
 
 @pytest.fixture()
-def offline_session_mode_command(tmp_path, config_home):
+def offline_session_mode_command(
+    tmp_path: Path, config_home: Path,
+) -> _OfflineCommand:
     import os
     import subprocess
     import sys
@@ -52,7 +60,7 @@ def offline_session_mode_command(tmp_path, config_home):
 
     from agent_procutil import no_window_kwargs
 
-    def command(*args):
+    def command(*args: Any) -> subprocess.CompletedProcess[str]:
         started = time.monotonic()
         print(f"offline CLI begin: {args!r}", flush=True)
         result = subprocess.run(
@@ -71,7 +79,9 @@ def offline_session_mode_command(tmp_path, config_home):
 
 
 @pytest.mark.parametrize("policy", ["preserve", "enabled", "absent"])
-def test_native_scheduling_selection_survives_config_rewrites(config_home, policy):
+def test_native_scheduling_selection_survives_config_rewrites(
+    config_home: Path, policy: Any,
+) -> None:
     (config_home / "config.yaml").write_text(
         yaml.safe_dump({"windows_scheduled_task": policy}), encoding="utf-8",
     )
@@ -81,7 +91,9 @@ def test_native_scheduling_selection_survives_config_rewrites(config_home, polic
 
 
 @pytest.mark.parametrize("strict", [False, True])
-def test_invalid_native_scheduling_selection_refuses_fallback(config_home, strict):
+def test_invalid_native_scheduling_selection_refuses_fallback(
+    config_home: Path, strict: bool,
+) -> None:
     (config_home / "config.yaml").write_text("windows_scheduled_task: false\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid .*configuration"):
         load_config(strict=strict)
@@ -89,14 +101,14 @@ def test_invalid_native_scheduling_selection_refuses_fallback(config_home, stric
 
 class TestSessionModes:
     @staticmethod
-    def policy(root, modes, *, legacy=False, **extra):
+    def policy(root: Path, modes: Any, *, legacy: bool = False, **extra: Any) -> Path:
         relative = ".agent-bridge" if legacy else ".copilot-extensions/agent-bridge"
         path = root / relative / "config.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({"session_modes": modes, **extra}), encoding="utf-8")
         return path
 
-    def test_fresh_default_and_adopter_fallback(self, config_home):
+    def test_fresh_default_and_adopter_fallback(self, config_home: Path) -> None:
         assert resolve_session_mode() == {"mode": "acp", "source": "default"}
         assert resolve_session_mode(default="cli")["mode"] == "cli"
 
@@ -110,7 +122,9 @@ class TestSessionModes:
             ("Example", "ssh", "acp", "venues.ssh"),
         ],
     )
-    def test_scope_priority_and_exact_case(self, tmp_path, config_home, repo, venue, mode, scope):
+    def test_scope_priority_and_exact_case(
+        self, tmp_path: Path, config_home: Path, repo: Any, venue: Any, mode: Any, scope: Any,
+    ) -> None:
         path = self.policy(tmp_path, {
             "default": "cli", "venues": {"ssh": "acp"},
             "repos": {"example": {"default": "acp", "venues": {"ssh": "cli"}}},
@@ -119,14 +133,16 @@ class TestSessionModes:
             "mode": mode, "source": f"{path}#session_modes.{scope}",
         }
 
-    def test_owner_priority_over_specificity_and_fallback(self, tmp_path, config_home):
+    def test_owner_priority_over_specificity_and_fallback(
+        self, tmp_path: Path, config_home: Path,
+    ) -> None:
         operator = tmp_path / "operator"
         operator.mkdir()
         target = tmp_path / "target"
         target.mkdir()
         self.policy(operator, {"default": "cli"})
         self.policy(target, {"venues": {"local": "acp"}})
-        save_config(ServiceConfig(session_modes={"default": "acp"}))
+        save_config(ServiceConfig(session_modes=SessionModes(default="acp")))
         assert resolve_session_mode(
             operator_repo=operator, repo_root=target, venue="local", default="acp",
         )["mode"] == "cli"
@@ -137,23 +153,29 @@ class TestSessionModes:
         {"default": "other"}, {"venues": {"unknown": "cli"}},
         {"repos": {"": {"default": "cli"}}}, {"unknown": "cli"}, None, [],
     ])
-    def test_invalid_operator_policy_fails(self, tmp_path, config_home, policy):
+    def test_invalid_operator_policy_fails(
+        self, tmp_path: Path, config_home: Path, policy: Any,
+    ) -> None:
         self.policy(tmp_path, policy)
         with pytest.raises(ValueError, match="refusing authority fallback"):
             resolve_session_mode(operator_repo=tmp_path)
 
     @pytest.mark.parametrize("content", ["session_modes:\n  default: invalid\n", "port: invalid\n", "[]"])
-    def test_invalid_service_policy_never_falls_back(self, tmp_path, config_home, content):
+    def test_invalid_service_policy_never_falls_back(
+        self, tmp_path: Path, config_home: Path, content: Any,
+    ) -> None:
         (config_home / "config.yaml").write_text(content)
         self.policy(tmp_path, {"default": "cli"})
         with pytest.raises(ValueError, match="refusing preference fallback"):
             resolve_session_mode(operator_repo=tmp_path)
 
-    def test_unreadable_present_policy_fails(self, tmp_path, config_home, monkeypatch):
+    def test_unreadable_present_policy_fails(
+        self, tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         path = self.policy(tmp_path, {"default": "cli"})
         original = Path.read_text
 
-        def denied(candidate, *args, **kwargs):
+        def denied(candidate: Path, *args: Any, **kwargs: Any) -> str:
             if candidate == path:
                 raise PermissionError("test denial")
             return original(candidate, *args, **kwargs)
@@ -162,7 +184,9 @@ class TestSessionModes:
         with pytest.raises(ValueError, match="refusing authority fallback"):
             resolve_session_mode(operator_repo=tmp_path)
 
-    def test_set_exact_scope_preserves_config_and_unsets(self, tmp_path, config_home):
+    def test_set_exact_scope_preserves_config_and_unsets(
+        self, tmp_path: Path, config_home: Path,
+    ) -> None:
         path = self.policy(tmp_path, {"default": "cli", "venues": {"local": "acp"}},
                            custom={"preserved": [1, 2]})
         written = write_session_mode(operator_repo=tmp_path, repo="example", venue="ssh", mode="cli")
@@ -182,18 +206,21 @@ class TestSessionModes:
             "#session_modes.default"
         )
 
-    def test_machine_set_survives_save_and_adopt(self, config_home, fake_repo):
+    def test_machine_set_survives_save_and_adopt(self, config_home: Path, fake_repo: Path) -> None:
         write_session_mode(machine_local=True, venue="codespace", mode="cli")
         adopt_topology("example", str(fake_repo))
         assert load_config().session_modes.venues == {"codespace": "cli"}
         assert resolve_session_mode(venue="codespace")["mode"] == "cli"
 
-    def test_repo_model_roundtrip(self, tmp_path, config_home):
+    def test_repo_model_roundtrip(self, tmp_path: Path, config_home: Path) -> None:
         self.policy(tmp_path, {"default": "cli", "repos": {"example": {"venues": {"ssh": "acp"}}}})
         loaded = load_repo_bridge_config(tmp_path)
+        assert loaded is not None
         assert loaded.session_modes.model_dump(exclude_none=True)["repos"]["example"]["venues"] == {"ssh": "acp"}
 
-    def test_canonical_legacy_and_overlay_authority(self, tmp_path, config_home, monkeypatch):
+    def test_canonical_legacy_and_overlay_authority(
+        self, tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         legacy = self.policy(tmp_path, {"default": "cli"}, legacy=True)
         write_session_mode(operator_repo=tmp_path, venue="local", mode="acp")
         assert "local" in yaml.safe_load(legacy.read_text())["session_modes"]["venues"]
@@ -207,15 +234,17 @@ class TestSessionModes:
         assert result["mode"] == "cli"
         assert str(overlay) in result["source"]
 
-    def test_write_requires_explicit_destination(self, config_home):
+    def test_write_requires_explicit_destination(self, config_home: Path) -> None:
         with pytest.raises(ValueError, match="exactly one"):
             write_session_mode(mode="cli")
 
-    def test_failed_atomic_replace_preserves_original(self, tmp_path, config_home, monkeypatch):
+    def test_failed_atomic_replace_preserves_original(
+        self, tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         path = self.policy(tmp_path, {"default": "acp"}, unrelated="preserved")
         before = path.read_bytes()
 
-        def denied(*args):
+        def denied(*args: Any) -> NoReturn:
             raise PermissionError("test denial")
 
         monkeypatch.setattr("agent_bridge.config_write.os.replace", denied)
@@ -224,7 +253,9 @@ class TestSessionModes:
         assert path.read_bytes() == before
         assert not list(path.parent.glob("*.pending"))
 
-    def test_set_does_not_change_aliased_scopes_or_unrelated_values(self, tmp_path, config_home):
+    def test_set_does_not_change_aliased_scopes_or_unrelated_values(
+        self, tmp_path: Path, config_home: Path,
+    ) -> None:
         path = self.policy(tmp_path, {})
         path.write_text(
             "shared: &venues\n  ssh: acp\n"
@@ -238,7 +269,9 @@ class TestSessionModes:
         assert actual["session_modes"]["repos"]["example"]["venues"] == {"ssh": "cli"}
 
     @pytest.mark.skipif(__import__("sys").platform == "win32", reason="POSIX permission bits")
-    def test_preserves_protected_permissions_and_restricts_new_files(self, tmp_path, config_home):
+    def test_preserves_protected_permissions_and_restricts_new_files(
+        self, tmp_path: Path, config_home: Path,
+    ) -> None:
         import os
         import stat
 
@@ -256,15 +289,15 @@ class TestSessionModes:
 
     @pytest.mark.parametrize("second_action", ["session-mode", "adopt", "remove", "migrate"])
     def test_overlapping_subprocess_writers_preserve_both_scopes(
-        self, tmp_path, config_home, fake_repo, second_action,
-    ):
+        self, tmp_path: Path, config_home: Path, fake_repo: Path, second_action: str,
+    ) -> None:
         import subprocess
         import sys
 
         from agent_procutil import no_window_kwargs
 
         save_config(ServiceConfig(
-            session_modes={"default": "acp"}, topologies={"existing": TopologyProfile()},
+            session_modes=SessionModes(default="acp"), topologies={"existing": TopologyProfile()},
             schema_version=1 if second_action == "migrate" else 2,
             port=9280 if second_action == "migrate" else 0,
         ))
@@ -309,12 +342,14 @@ else:
                 text=True, **no_window_kwargs(),
             )
             processes.append(first)
+            assert first.stdout is not None
             assert first.stdout.readline().strip() == "ready"
             second = subprocess.Popen(
                 [sys.executable, "-c", second_script, str(fake_repo), second_action],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **no_window_kwargs(),
             )
             processes.append(second)
+            assert second.stdout is not None
             assert second.stdout.readline().strip() == "waiting"
             _, error = first.communicate("\n", timeout=10)
             assert first.returncode == 0, error
@@ -336,7 +371,7 @@ else:
         else:
             assert "existing" not in load_config().topologies
 
-    def test_stale_native_save_preserves_new_preference(self, config_home):
+    def test_stale_native_save_preserves_new_preference(self, config_home: Path) -> None:
         save_config(ServiceConfig(port=1234))
         stale = load_config()
         write_session_mode(machine_local=True, mode="cli")
@@ -347,7 +382,7 @@ else:
         save_config(ServiceConfig(port=3456))
         assert resolve_session_mode()["mode"] == "cli"
 
-    def test_conflicting_native_mode_edit_refuses_stale_save(self, config_home):
+    def test_conflicting_native_mode_edit_refuses_stale_save(self, config_home: Path) -> None:
         write_session_mode(machine_local=True, mode="acp")
         stale = load_config()
         write_session_mode(machine_local=True, mode="cli")
@@ -356,13 +391,15 @@ else:
             save_config(stale)
         assert resolve_session_mode()["mode"] == "cli"
 
-    def test_non_ascii_values_survive_platform_default_readers(self, tmp_path, config_home, monkeypatch):
+    def test_non_ascii_values_survive_platform_default_readers(
+        self, tmp_path: Path, config_home: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         label = "caf\u00e9 \u65c5\u884c"
         path = self.policy(tmp_path, {"default": "acp"}, default_env={"LABEL": label})
         save_config(ServiceConfig(topologies={"example": TopologyProfile(default_env={"LABEL": label})}))
         original = Path.read_text
 
-        def legacy_locale(candidate, *args, **kwargs):
+        def legacy_locale(candidate: Path, *args: Any, **kwargs: Any) -> str:
             if candidate in (path, config_home / "config.yaml") and not args:
                 kwargs.setdefault("encoding", "cp1252")
             return original(candidate, *args, **kwargs)
@@ -370,40 +407,54 @@ else:
         monkeypatch.setattr(Path, "read_text", legacy_locale)
         write_session_mode(operator_repo=tmp_path, venue="ssh", mode="cli")
         write_session_mode(machine_local=True, venue="local", mode="cli")
-        assert load_repo_bridge_config(tmp_path).default_env["LABEL"] == label
+        repo_config = load_repo_bridge_config(tmp_path)
+        assert repo_config is not None
+        assert repo_config.default_env["LABEL"] == label
         assert load_config().topologies["example"].default_env["LABEL"] == label
         assert path.read_bytes().isascii()
         assert (config_home / "config.yaml").read_bytes().isascii()
 
     @pytest.mark.parametrize("kwargs", [{"repo": "../example"}, {"venue": "SSH"}, {"mode": "other"}])
-    def test_invalid_write_selectors(self, config_home, kwargs):
+    def test_invalid_write_selectors(self, config_home: Path, kwargs: dict[str, Any]) -> None:
         args = {"machine_local": True, "mode": "cli", **kwargs}
         with pytest.raises(ValueError):
             write_session_mode(**args)
         assert not (config_home / "config.yaml").exists()
 
-    def test_actual_offline_command_fresh_default(self, offline_session_mode_command):
+    def test_actual_offline_command_fresh_default(
+        self, offline_session_mode_command: _OfflineCommand,
+    ) -> None:
         fresh = offline_session_mode_command()
         assert fresh.returncode == 0, fresh.stderr
         assert json.loads(fresh.stdout) == {"mode": "acp", "source": "default"}
 
-    def test_actual_offline_command_help(self, offline_session_mode_command):
+    def test_actual_offline_command_help(
+        self, offline_session_mode_command: _OfflineCommand,
+    ) -> None:
         help_result = offline_session_mode_command("--help")
         assert help_result.returncode == 0, help_result.stderr
         assert "agent-bridge.session-mode/v1" in help_result.stdout
 
-    def test_actual_offline_command_machine_local_set(self, offline_session_mode_command):
+    def test_actual_offline_command_machine_local_set(
+        self, offline_session_mode_command: _OfflineCommand,
+    ) -> None:
         save_config(ServiceConfig())
         local = offline_session_mode_command("--machine-local", "--set", "cli")
         assert local.returncode == 0, local.stderr
         assert json.loads(local.stdout)["mode"] == "cli"
 
-    def test_actual_offline_command_requires_write_destination(self, offline_session_mode_command):
+    def test_actual_offline_command_requires_write_destination(
+        self, offline_session_mode_command: _OfflineCommand,
+    ) -> None:
         denied = offline_session_mode_command("--set", "cli")
         assert denied.returncode == 1
         assert "exactly one" in denied.stderr
 
-    def test_actual_offline_command_operator_set_and_read(self, tmp_path, offline_session_mode_command):
+    def test_actual_offline_command_operator_set_and_read(
+        self,
+        tmp_path: Path,
+        offline_session_mode_command: _OfflineCommand,
+    ) -> None:
         operator = tmp_path / "operator"
         operator.mkdir()
         save_config(ServiceConfig())
@@ -419,8 +470,8 @@ else:
         assert json.loads(read_result.stdout)["mode"] == "cli"
 
     def test_actual_offline_command_invalid_operator_refuses_fallback(
-        self, tmp_path, offline_session_mode_command,
-    ):
+        self, tmp_path: Path, offline_session_mode_command: _OfflineCommand,
+    ) -> None:
         operator = tmp_path / "operator"
         operator.mkdir()
         self.policy(operator, {"default": "invalid"})
@@ -428,7 +479,9 @@ else:
         assert invalid.returncode == 1
         assert "refusing authority fallback" in invalid.stderr
 
-    def test_new_request_to_legacy_runtime_reports_unsupported_without_effects(self, tmp_path, config_home):
+    def test_new_request_to_legacy_runtime_reports_unsupported_without_effects(
+        self, tmp_path: Path, config_home: Path,
+    ) -> None:
         import subprocess
         import sys
 
@@ -457,7 +510,9 @@ parser.parse_args(["config", "session-mode", "--help"])
 
 
 class TestSaveConfig:
-    def test_default_db_path_scopes_to_active_config_dir(self, tmp_path, monkeypatch):
+    def test_default_db_path_scopes_to_active_config_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         root = tmp_path / "cell"
         monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(root))
         monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
@@ -465,7 +520,9 @@ class TestSaveConfig:
         assert default_db_path() == root / "sessions.db"
         assert ServiceConfig().db_path == str(root / "sessions.db")
 
-    def test_legacy_db_path_is_rewritten_under_scoped_root(self, tmp_path, monkeypatch):
+    def test_legacy_db_path_is_rewritten_under_scoped_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         root = tmp_path / "cell"
         root.mkdir()
         monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(root))
@@ -474,21 +531,21 @@ class TestSaveConfig:
         )
         assert load_config().db_path == str(root / "sessions.db")
 
-    def test_roundtrip(self, config_home):
+    def test_roundtrip(self, config_home: Path) -> None:
         cfg = ServiceConfig(port=9999, bind="0.0.0.0")
         save_config(cfg)
         loaded = load_config()
         assert loaded.port == 9999
         assert loaded.bind == "0.0.0.0"
 
-    def test_credential_relay_default_and_roundtrip(self, config_home):
+    def test_credential_relay_default_and_roundtrip(self, config_home: Path) -> None:
         # Defaults on (primary daemon owns the relay); the elevated sub-daemon
         # seeds it off so it never re-binds/evicts the primary's relay.
         assert ServiceConfig().enable_credential_relay is True
         save_config(ServiceConfig(enable_credential_relay=False))
         assert load_config().enable_credential_relay is False
 
-    def test_persisted_session_host_toggle_is_ignored(self, config_home):
+    def test_persisted_session_host_toggle_is_ignored(self, config_home: Path) -> None:
         # The session_host_enabled toggle was removed (dotfiles#1478): Session
         # Hosts are the only mode. A config file written by an older build that
         # still carries the key must load cleanly (extra=ignore) rather than
@@ -502,13 +559,13 @@ class TestSaveConfig:
 
 
 class TestMigrateConfig:
-    def test_idle_reap_default_armed(self, config_home):
+    def test_idle_reap_default_armed(self, config_home: Path) -> None:
         # The idle-session reaper is armed by default now (#1826 complement to
         # Session Hosts being default-on).
         assert ServiceConfig().idle_reap_ttl_seconds == 600
         assert ServiceConfig().idle_reap_sweep_seconds == 120
 
-    def test_idle_reap_flips_stale_zero_to_600_once(self, config_home):
+    def test_idle_reap_flips_stale_zero_to_600_once(self, config_home: Path) -> None:
         from agent_bridge.config import migrate_config
 
         # A machine still carrying the OLD explicit disabled value...
@@ -520,7 +577,7 @@ class TestMigrateConfig:
         # ...and its own marker is written.
         assert (config_home / ".migrations" / "idle_reap_default_on").exists()
 
-    def test_idle_reap_respects_opt_out_after_marker(self, config_home):
+    def test_idle_reap_respects_opt_out_after_marker(self, config_home: Path) -> None:
         from agent_bridge.config import migrate_config
 
         # Marker already present -> a deliberate 0 (opt-out) sticks.
@@ -531,7 +588,7 @@ class TestMigrateConfig:
         assert migrated.idle_reap_ttl_seconds == 0
         assert load_config().idle_reap_ttl_seconds == 0
 
-    def test_idle_reap_idempotent_leaves_custom_untouched(self, config_home):
+    def test_idle_reap_idempotent_leaves_custom_untouched(self, config_home: Path) -> None:
         from agent_bridge.config import migrate_config
 
         # A non-zero value (default or custom) is never touched by the migration.
@@ -540,7 +597,9 @@ class TestMigrateConfig:
         assert migrated.idle_reap_ttl_seconds == 300
 
     @pytest.mark.parametrize(("latest_ttl", "expected_ttl"), [(0, 600), (300, 300)])
-    def test_migration_uses_latest_config(self, config_home, latest_ttl, expected_ttl):
+    def test_migration_uses_latest_config(
+        self, config_home: Path, latest_ttl: Any, expected_ttl: Any,
+    ) -> None:
         from agent_bridge.config import migrate_config
 
         save_config(ServiceConfig(port=1234, idle_reap_ttl_seconds=0))
@@ -554,7 +613,7 @@ class TestMigrateConfig:
         assert migrated.port == load_config().port == 2345
         assert migrated.idle_reap_ttl_seconds == load_config().idle_reap_ttl_seconds == expected_ttl
 
-    def test_completed_migration_uses_latest_config(self, config_home):
+    def test_completed_migration_uses_latest_config(self, config_home: Path) -> None:
         from agent_bridge.config import migrate_config
 
         marker = config_home / ".migrations" / "idle_reap_default_on"
@@ -569,7 +628,7 @@ class TestMigrateConfig:
         assert migrated.port == 2345
         assert migrated.idle_reap_ttl_seconds == 0
 
-    def test_migration_preserves_unrecognized_settings(self, config_home):
+    def test_migration_preserves_unrecognized_settings(self, config_home: Path) -> None:
         from agent_bridge.config import migrate_config
 
         path = config_home / "config.yaml"
@@ -582,14 +641,16 @@ class TestMigrateConfig:
         assert actual["idle_reap_ttl_seconds"] == 600
         assert actual["other_setting"] == {"value": "keep"}
 
-    def test_migration_does_not_mark_failed_write_as_applied(self, config_home, monkeypatch):
-        from agent_bridge import config
+    def test_migration_does_not_mark_failed_write_as_applied(
+        self, config_home: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_bridge import config, config_write
 
         save_config(ServiceConfig(idle_reap_ttl_seconds=0))
         cfg = load_config()
-        write = config.atomic_write_config
+        write = config_write.atomic_write_config
 
-        def fail_write(*args, **kwargs):
+        def fail_write(*args: Any, **kwargs: Any) -> NoReturn:
             raise OSError("write failed")
 
         monkeypatch.setattr(config, "atomic_write_config", fail_write)
@@ -600,7 +661,9 @@ class TestMigrateConfig:
         monkeypatch.setattr(config, "atomic_write_config", write)
         assert config.migrate_config(load_config()).idle_reap_ttl_seconds == 600
 
-    def test_migration_refuses_a_changed_config_snapshot(self, config_home, monkeypatch):
+    def test_migration_refuses_a_changed_config_snapshot(
+        self, config_home: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from agent_bridge import config
 
         save_config(ServiceConfig(port=1234, idle_reap_ttl_seconds=0))
@@ -608,7 +671,7 @@ class TestMigrateConfig:
         original_load = config.load_config
         path = config_home / "config.yaml"
 
-        def load_then_change():
+        def load_then_change() -> ServiceConfig:
             result = original_load()
             data = yaml.safe_load(path.read_text(encoding="utf-8"))
             data["port"] = 2345
@@ -622,7 +685,9 @@ class TestMigrateConfig:
         assert original_load().idle_reap_ttl_seconds == 0
         assert not (config_home / ".migrations" / "idle_reap_default_on").exists()
 
-    def test_migration_serializes_with_another_process(self, tmp_path, config_home):
+    def test_migration_serializes_with_another_process(
+        self, tmp_path: Path, config_home: Path,
+    ) -> None:
         import subprocess
         import sys
         import time
@@ -677,7 +742,7 @@ config.migrate_config(cfg)
 
 
 class TestAdoptTopology:
-    def test_auto_discovers_machines_not_agents(self, config_home, fake_repo):
+    def test_auto_discovers_machines_not_agents(self, config_home: Path, fake_repo: Path) -> None:
         # machines.yaml is auto-discovered; acp-agents.json is NOT (retired --
         # the roster is derived from topology). An acp-agents.json present in the
         # repo is ignored unless passed explicitly as agents_config.
@@ -688,22 +753,22 @@ class TestAdoptTopology:
         assert "machines.yaml" in profile.machines_yaml
         assert profile.agents_config is None
 
-    def test_persists_to_disk(self, config_home, fake_repo):
+    def test_persists_to_disk(self, config_home: Path, fake_repo: Path) -> None:
         adopt_topology("saved", str(fake_repo))
         loaded = load_config()
         assert "saved" in loaded.topologies
 
-    def test_updates_existing_profile(self, config_home, fake_repo):
+    def test_updates_existing_profile(self, config_home: Path, fake_repo: Path) -> None:
         adopt_topology("same", str(fake_repo))
         # Create a second repo with different files
         repo2 = fake_repo.parent / "repo2"
         repo2.mkdir()
         (repo2 / "machines.yaml").write_text(yaml.dump({"machines": {}}))
         adopt_topology("same", str(repo2))
-        loaded = load_config()
-        assert "repo2" in loaded.topologies["same"].machines_yaml
+        machines_yaml = load_config().topologies["same"].machines_yaml
+        assert machines_yaml is not None and "repo2" in machines_yaml
 
-    def test_explicit_paths(self, config_home, fake_repo):
+    def test_explicit_paths(self, config_home: Path, fake_repo: Path) -> None:
         machines = str(fake_repo / "machines.yaml")
         agents = str(fake_repo / "tools" / "mcp" / "acp-agents.json")
         cfg = adopt_topology("explicit", str(fake_repo),
@@ -711,7 +776,9 @@ class TestAdoptTopology:
         assert cfg.topologies["explicit"].machines_yaml is not None
         assert cfg.topologies["explicit"].agents_config is not None
 
-    def test_no_files_raises(self, config_home, tmp_path, monkeypatch):
+    def test_no_files_raises(
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         empty = tmp_path / "empty-repo"
         empty.mkdir()
         # No knowledge overlay either.
@@ -720,16 +787,21 @@ class TestAdoptTopology:
         with pytest.raises(FileNotFoundError, match="No machines.yaml"):
             adopt_topology("fail", str(empty))
 
-    def test_discovers_agent_worktrees_canonical_location(self, config_home, tmp_path):
+    def test_discovers_agent_worktrees_canonical_location(
+        self, config_home: Path, tmp_path: Path,
+    ) -> None:
         # The canonical .agent-worktrees/machines.yaml location (#950) is found.
         repo = tmp_path / "aw-repo"
         (repo / ".agent-worktrees").mkdir(parents=True)
         (repo / ".agent-worktrees" / "machines.yaml").write_text(
             yaml.dump({"machines": {"m": {}}}))
         cfg = adopt_topology("aw", str(repo))
-        assert ".agent-worktrees" in cfg.topologies["aw"].machines_yaml
+        machines_yaml = cfg.topologies["aw"].machines_yaml
+        assert machines_yaml is not None and ".agent-worktrees" in machines_yaml
 
-    def test_state_root_overlay_fallback(self, config_home, tmp_path, monkeypatch):
+    def test_state_root_overlay_fallback(
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         # A stateless harness with no machines.yaml redirects to the knowledge
         # repo's machines.yaml resolved via the knowledge overlay (E1e, #947).
         harness = tmp_path / "citadel-harness"
@@ -745,19 +817,19 @@ class TestAdoptTopology:
         assert cfg.topologies["stateless"].machines_yaml is not None
         assert "citadel-knowledge" in cfg.topologies["stateless"].machines_yaml
 
-    def test_missing_repo_raises(self, config_home, tmp_path):
+    def test_missing_repo_raises(self, config_home: Path, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError, match="does not exist"):
             adopt_topology("fail", str(tmp_path / "nope"))
 
-    def test_forward_slash_normalization(self, config_home, fake_repo):
+    def test_forward_slash_normalization(self, config_home: Path, fake_repo: Path) -> None:
         cfg = adopt_topology("slashes", str(fake_repo))
         profile = cfg.topologies["slashes"]
         if profile.machines_yaml:
             assert "\\" not in profile.machines_yaml
 
     def test_linked_worktree_persists_anchor_path(
-        self, config_home, tmp_path, monkeypatch,
-    ):
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         import types
 
         anchor = tmp_path / "repo"
@@ -769,7 +841,7 @@ class TestAdoptTopology:
 
         monkeypatch.setattr("shutil.which", lambda name: "git")
 
-        def fake_run(args, **kwargs):
+        def fake_run(args: list[str], **kwargs: Any) -> Any:
             if args[-1] == "--show-toplevel":
                 root = worktree if Path(args[2]) == worktree else anchor
                 return types.SimpleNamespace(
@@ -788,8 +860,8 @@ class TestAdoptTopology:
         )
 
     def test_explicit_worktree_path_is_not_remapped(
-        self, config_home, tmp_path, monkeypatch,
-    ):
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         import types
 
         anchor = tmp_path / "repo"
@@ -802,7 +874,7 @@ class TestAdoptTopology:
 
         monkeypatch.setattr("shutil.which", lambda name: "git")
 
-        def fake_run(args, **kwargs):
+        def fake_run(args: list[str], **kwargs: Any) -> Any:
             if args[-1] == "--show-toplevel":
                 root = worktree if Path(args[2]) == worktree else anchor
                 return types.SimpleNamespace(
@@ -823,8 +895,8 @@ class TestAdoptTopology:
         )
 
     def test_repo_subdirectory_is_not_canonicalized(
-        self, config_home, tmp_path, monkeypatch,
-    ):
+        self, config_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         import types
 
         root = tmp_path / "repo"
@@ -834,7 +906,7 @@ class TestAdoptTopology:
         (root / "machines.yaml").write_text("machines: {root: {}}")
         monkeypatch.setattr("shutil.which", lambda name: "git")
 
-        def fake_run(args, **kwargs):
+        def fake_run(args: list[str], **kwargs: Any) -> Any:
             if args[-1] == "--show-toplevel":
                 return types.SimpleNamespace(
                     returncode=0, stdout=str(root), stderr="",
@@ -851,17 +923,21 @@ class TestAdoptTopology:
 class TestStateRootMachinesYaml:
     """_state_root_machines_yaml -- the E1e knowledge-overlay resolver (#947)."""
 
-    def _fake_which(self, monkeypatch):
+    def _fake_which(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("shutil.which", lambda name: "agent-worktrees")
 
-    def _fake_state_root(self, monkeypatch, payload, *, rc=0):
+    def _fake_state_root(
+        self, monkeypatch: pytest.MonkeyPatch, payload: Any, *, rc: int = 0,
+    ) -> None:
         import types
         self._fake_which(monkeypatch)
         proc = types.SimpleNamespace(returncode=rc, stdout=json.dumps(payload),
                                      stderr="")
         monkeypatch.setattr("subprocess.run", lambda *a, **k: proc)
 
-    def test_resolves_knowledge_machines_yaml(self, tmp_path, monkeypatch):
+    def test_resolves_knowledge_machines_yaml(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from agent_bridge.config import _state_root_machines_yaml
         knowledge = tmp_path / "knowledge"
         (knowledge / ".agent-worktrees").mkdir(parents=True)
@@ -872,7 +948,9 @@ class TestStateRootMachinesYaml:
         got = _state_root_machines_yaml(tmp_path / "harness")
         assert got is not None and "knowledge" in got
 
-    def test_self_hosted_not_redirected(self, tmp_path, monkeypatch):
+    def test_self_hosted_not_redirected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from agent_bridge.config import _state_root_machines_yaml
         # A self-hosted repo (requires_external False) must NOT be grafted.
         self._fake_state_root(monkeypatch, {
@@ -880,41 +958,45 @@ class TestStateRootMachinesYaml:
         })
         assert _state_root_machines_yaml(tmp_path / "harness") is None
 
-    def test_no_binstub_returns_none(self, tmp_path, monkeypatch):
+    def test_no_binstub_returns_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from agent_bridge.config import _state_root_machines_yaml
         monkeypatch.setattr("shutil.which", lambda name: None)
         assert _state_root_machines_yaml(tmp_path) is None
 
-    def test_nonzero_exit_returns_none(self, tmp_path, monkeypatch):
+    def test_nonzero_exit_returns_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         from agent_bridge.config import _state_root_machines_yaml
         self._fake_state_root(monkeypatch, {"error": "unbound"}, rc=3)
         assert _state_root_machines_yaml(tmp_path) is None
 
 
 class TestRemoveTopology:
-    def test_removes_profile(self, config_home, fake_repo):
+    def test_removes_profile(self, config_home: Path, fake_repo: Path) -> None:
         adopt_topology("to-remove", str(fake_repo))
         remove_topology("to-remove")
         loaded = load_config()
         assert "to-remove" not in loaded.topologies
 
-    def test_missing_profile_raises(self, config_home):
+    def test_missing_profile_raises(self, config_home: Path) -> None:
         with pytest.raises(KeyError, match="not found"):
             remove_topology("nonexistent")
 
 
 class TestValidateConfig:
-    def test_valid_config(self, config_home, fake_repo):
+    def test_valid_config(self, config_home: Path, fake_repo: Path) -> None:
         adopt_topology("valid", str(fake_repo))
         issues = validate_config()
         assert issues == []
 
-    def test_no_topologies(self, config_home):
+    def test_no_topologies(self, config_home: Path) -> None:
         save_config(ServiceConfig())
         issues = validate_config()
         assert any("No topology" in i for i in issues)
 
-    def test_missing_file(self, config_home):
+    def test_missing_file(self, config_home: Path) -> None:
         cfg = ServiceConfig(topologies={
             "bad": TopologyProfile(machines_yaml="/nonexistent/machines.yaml")
         })
@@ -926,10 +1008,10 @@ class TestValidateConfig:
 class TestInRepoBridgeConfig:
     """Repo-portable multi-machine system spawn defaults."""
 
-    def test_missing_file_returns_none(self, tmp_path: Path):
+    def test_missing_file_returns_none(self, tmp_path: Path) -> None:
         assert load_repo_bridge_config(tmp_path) is None
 
-    def test_loads_default_copilot_args(self, tmp_path: Path):
+    def test_loads_default_copilot_args(self, tmp_path: Path) -> None:
         cfg_dir = tmp_path / ".copilot-extensions" / "agent-bridge"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "config.yaml").write_text(
@@ -939,14 +1021,14 @@ class TestInRepoBridgeConfig:
         assert cfg is not None
         assert cfg.default_copilot_args == ["--model", "some-model"]
 
-    def test_loads_default_env(self, tmp_path: Path):
+    def test_loads_default_env(self, tmp_path: Path) -> None:
         cfg_dir = tmp_path / ".copilot-extensions" / "agent-bridge"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "config.yaml").write_text(yaml.dump({"default_env": {"K": "v"}}))
         cfg = load_repo_bridge_config(tmp_path)
         assert cfg is not None and cfg.default_env == {"K": "v"}
 
-    def test_unknown_keys_ignored(self, tmp_path: Path):
+    def test_unknown_keys_ignored(self, tmp_path: Path) -> None:
         cfg_dir = tmp_path / ".copilot-extensions" / "agent-bridge"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "config.yaml").write_text(
@@ -955,14 +1037,14 @@ class TestInRepoBridgeConfig:
         cfg = load_repo_bridge_config(tmp_path)
         assert cfg is not None and cfg.default_copilot_args == ["--model", "m"]
 
-    def test_bad_yaml_refuses_unknown_authority(self, tmp_path: Path):
+    def test_bad_yaml_refuses_unknown_authority(self, tmp_path: Path) -> None:
         cfg_dir = tmp_path / ".copilot-extensions" / "agent-bridge"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "config.yaml").write_text("{ not: valid: yaml:")
         with pytest.raises(ValueError, match="refusing authority fallback"):
             load_repo_bridge_config(tmp_path)
 
-    def test_empty_file_is_defaults(self, tmp_path: Path):
+    def test_empty_file_is_defaults(self, tmp_path: Path) -> None:
         cfg_dir = tmp_path / ".copilot-extensions" / "agent-bridge"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "config.yaml").write_text("")
@@ -971,7 +1053,7 @@ class TestInRepoBridgeConfig:
         assert cfg.default_copilot_args == []
         assert cfg.default_env == {}
 
-    def test_legacy_path_remains_readable(self, tmp_path: Path):
+    def test_legacy_path_remains_readable(self, tmp_path: Path) -> None:
         cfg_dir = tmp_path / ".agent-bridge"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "config.yaml").write_text(
@@ -983,7 +1065,7 @@ class TestInRepoBridgeConfig:
         assert cfg is not None
         assert cfg.default_copilot_args == ["--model", "legacy"]
 
-    def test_canonical_path_wins_over_legacy(self, tmp_path: Path):
+    def test_canonical_path_wins_over_legacy(self, tmp_path: Path) -> None:
         legacy_dir = tmp_path / ".agent-bridge"
         legacy_dir.mkdir()
         (legacy_dir / "config.yaml").write_text(
@@ -1000,7 +1082,9 @@ class TestInRepoBridgeConfig:
         assert cfg is not None
         assert cfg.default_copilot_args == ["--model", "canonical"]
 
-    def test_marketplace_overlay_merges_over_base(self, tmp_path: Path, monkeypatch):
+    def test_marketplace_overlay_merges_over_base(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         cfg_dir = tmp_path / ".copilot-extensions" / "agent-bridge"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "config.yaml").write_text(
@@ -1035,16 +1119,17 @@ class TestAgentRosterCacheIntervalValidation:
     @pytest.mark.parametrize(
         "value", [0, 0.5, -1.0, float("-inf"), float("inf"), float("nan")],
     )
-    def test_rejects_below_the_caches_own_floor_and_non_finite_values(self, value):
+    def test_rejects_below_the_caches_own_floor_and_non_finite_values(self, value: Any) -> None:
         with pytest.raises(Exception):
             ServiceConfig(agent_roster_cache_interval=value)
 
-    def test_accepts_a_normal_value_at_or_above_the_floor(self):
+    def test_accepts_a_normal_value_at_or_above_the_floor(self) -> None:
         cfg = ServiceConfig(agent_roster_cache_interval=30.0)
         assert cfg.agent_roster_cache_interval == 30.0
         cfg_at_floor = ServiceConfig(agent_roster_cache_interval=1.0)
         assert cfg_at_floor.agent_roster_cache_interval == 1.0
 
-    def test_default_is_unaffected(self):
+    def test_default_is_unaffected(self) -> None:
         cfg = ServiceConfig()
-        assert cfg.agent_roster_cache_interval == 12.0
+        assert cfg.agent_roster_cache_interval == 60.0
+        assert cfg.agent_roster_cache_idle_interval == 300.0

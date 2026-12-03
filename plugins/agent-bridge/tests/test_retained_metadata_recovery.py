@@ -766,7 +766,9 @@ async def test_original_launch_config_and_assignment_are_retained_not_rebound(
     assert adopted.mcp_servers == old.mcp_servers == tools
     assert adopted.model_override == old.model_override == "selected-model"
     assert adopted.effort_override == old.effort_override == "high"
-    assert adopted.target.copilot_args == old.target.copilot_args
+    # Bridge's --allow-all is launch-only, so compare the retained identity.
+    assert adopted.target.copilot_args == ["--fixture-argument"]
+    assert json.loads(old.target.to_json())["copilot_args"] == adopted.target.copilot_args
     assert json.loads(saved["config_json"])[metadata.CONFIG_KEY] == boundary
     assert not manager.db.execute_read("SELECT * FROM acquisition_attempts")
 

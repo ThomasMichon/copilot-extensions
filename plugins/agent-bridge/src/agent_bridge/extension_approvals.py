@@ -11,17 +11,14 @@ approval, never writes ``permissions-config.json``, never disables a plugin.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import logging
 import os
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from plugin_resolve.payload import plugin_manifest
 from plugin_resolve.registration import strict_json
 
-log = logging.getLogger("agent-bridge")
 ISSUE_URL = "https://github.com/github/copilot-cli/issues/5640"
 
 
@@ -159,20 +156,3 @@ def diagnose(
         f"Copilot session in {root} and approve launching these extensions for this "
         "location once. agent-bridge never grants these approvals."
     )
-
-
-async def notify_after(
-    delay: float, probe: Callable[[], str | None], publish: Callable[[str], None],
-) -> None:
-    """Publish ``probe()`` (a diagnosis) once ``session/new`` has waited ``delay`` seconds."""
-    if delay <= 0:
-        return
-    await asyncio.sleep(delay)
-    try:
-        message = await asyncio.to_thread(probe)
-    except Exception:
-        log.debug("Extension approval diagnosis failed", exc_info=True)
-        return
-    if message:
-        log.warning("ACP session/new still waiting after %.0fs. %s", delay, message)
-        publish(message)

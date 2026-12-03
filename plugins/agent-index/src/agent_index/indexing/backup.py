@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from agent_index.index_config import IndexConfig
+
 UTC = timezone.utc
 
 # zstd compression args for the snapshot tarball (#1950). ``-T0`` uses all
@@ -24,9 +26,37 @@ UTC = timezone.utc
 # Overridable for ops tuning (e.g. "-T2 -1" to cap threads / lower level).
 _ZSTD_ARGS = os.environ.get("AGENT_INDEX_BACKUP_ZSTD_ARGS", "-T0")
 
+# The ``nice``/``ionice`` wrappers are POSIX tools; Windows keeps the direct
+# command rather than relying on an incidental POSIX shim found on PATH.
+_POSIX_PRIORITY_WRAPPERS = os.name == "posix"
+
+
+def _low_priority(cmd: list[str]) -> list[str]:
+    """Prefix *cmd* to run at the lowest CPU and IO priority available.
+
+    The snapshot build and verify stream the whole multi-GB index through
+    tar + zstd, which otherwise competes at normal priority with interactive
+    work for several cores and heavy disk/pipe throughput for the length of
+    the backup window. ``nice -n 19`` and ``ionice -c 3`` (idle IO class) make
+    that strictly background work however the backup is launched (a timer
+    unit, a pre-reindex hook, or by hand). Each wrapper is skipped
+    when its binary is missing so the backup still runs on minimal hosts.
+    Throttling is best-effort: ``nice`` only warns if it cannot adjust
+    niceness, and ``ionice -t`` runs the command even when setting the IO
+    class is denied (e.g. a container that blocks ``ioprio_set``).
+    """
+    if not _POSIX_PRIORITY_WRAPPERS:
+        return list(cmd)
+    prefix: list[str] = []
+    if shutil.which("nice"):
+        prefix += ["nice", "-n", "19"]
+    if shutil.which("ionice"):
+        prefix += ["ionice", "-c", "3", "-t"]
+    return prefix + list(cmd)
+
 
 def _write_status(
-    config,
+    config: IndexConfig,
     *,
     ok: bool,
     detail: str,
@@ -114,15 +144,17 @@ def run_backup() -> bool:
 
     try:
         subprocess.run(
-            [
-                "tar",
-                f"--use-compress-program=zstd {_ZSTD_ARGS}",
-                "-cf",
-                str(local_tmp),
-                "-C",
-                str(lance_dir.parent),
-                lance_dir.name,
-            ],
+            _low_priority(
+                [
+                    "tar",
+                    f"--use-compress-program=zstd {_ZSTD_ARGS}",
+                    "-cf",
+                    str(local_tmp),
+                    "-C",
+                    str(lance_dir.parent),
+                    lance_dir.name,
+                ]
+            ),
             check=True,
         )
     except (subprocess.CalledProcessError, OSError) as exc:
@@ -193,7 +225,7 @@ def _verify_snapshot(snapshot_path: Path) -> bool:
         # `tar --list` decompresses and walks the archive index; a truncated or
         # corrupt zstd stream fails here rather than at restore time.
         subprocess.run(
-            ["tar", "--zstd", "-tf", str(snapshot_path)],
+            _low_priority(["tar", "--zstd", "-tf", str(snapshot_path)]),
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

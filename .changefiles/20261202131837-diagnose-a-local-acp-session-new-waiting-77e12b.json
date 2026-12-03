@@ -1,5 +1,5 @@
 {
-  "comment": "Diagnose a local ACP session/new waiting on unapproved session-start extensions (github/copilot-cli#5640): read-only notice in create/status past timeouts.session_new_notice and in the session_new timeout error; never grants approvals",
+  "comment": "Diagnose a local ACP session/new waiting on unapproved session-start extensions (github/copilot-cli#5640): generic create hint past timeouts.session_new_notice and a read-only probable cause in the session_new timeout error; never grants approvals",
   "changes": [
     {
       "plugin": "agent-bridge",

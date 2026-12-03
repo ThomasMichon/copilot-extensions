@@ -896,7 +896,6 @@ async def get_session_status(
             session.client.pending_ask_user() if session.client else []
         ),
         "progress": dict(session.progress),
-        "launch_notice": getattr(session, "launch_notice", None),
         "inspection": inspection,
         "liveness": inspection["liveness"],
         "last_output_at": inspection["last_output_at"],

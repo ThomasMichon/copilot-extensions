@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -99,16 +99,14 @@ def create(
     dispatch_origin: dict[str, Any] | None = None,
 ) -> None:
     from . import __main__ as core
-    from . import session_targeting_cli as targeting
     from .client import BridgeClientError
     from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION, WORKSPACE_CREATION_PROTOCOL_VERSION
     from .session_start_cli import _launch_wait_hint, _prepare_sender_preference, _read_agent_inventory
     from .session_targeting_cli import (
-        _companion_seed_prompt, _resolve_prompt, _write_session_id_file,
+        _companion_seed_prompt, _hold_protocol_floor, _resolve_prompt,
+        _write_session_id_file,
     )
 
-    # Late-bound re-exports keep the existing monkeypatch seams.
-    _hold_protocol_floor = cast(Any, targeting)._hold_protocol_floor
     provider_instance = getattr(args, "provider_instance", False)
     _hold_protocol_floor(
         client, PROVIDER_CREATION_PROTOCOL_VERSION if provider_instance else WORKSPACE_CREATION_PROTOCOL_VERSION,
@@ -141,7 +139,7 @@ def create(
     if path := getattr(args, "session_id_file", None):
         _write_session_id_file(path, session_id)
     if prompt:
-        cast(Any, core)._submit_and_stream(
+        core._submit_and_stream(
             client, args, session_id, prompt, caller_id=caller_id,
             submitted_result={**result, "turn_index": creation["turn_index"], "queued": False},
         )

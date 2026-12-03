@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import os
 import time
 from dataclasses import is_dataclass
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from agent_remote_driver.session_preferences import client_preferences
+from .acp_call_log import launch_stall_details
 from .acp_diagnostics import capture_acp_parse_errors, describe_truncated_child
 from .connect import ConnectError, ConnectStage
 from .session_manager import _AcpLaunchTiming, _default_cwd, log
@@ -259,8 +259,7 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
 
             if permission_callback or recovery_operation is not None or permission_held(self._db, target):
                 client.auto_approve = False
-            notice: asyncio.Task[None] | None = None
-            owner: Any = None
+            diagnose_new = False
             with capture_acp_parse_errors() as parse_errors:
                 try:
                     verify_launch_receipt(
@@ -302,18 +301,8 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                         timing.add("session_load_total", time.monotonic() - step_started)
                         acp_sid = load_session_id
                     else:
-                        # Only a fresh session/new is attributed to a pending
-                        # extension-launch approval (copilot-cli#5640).
-                        if remote_child_argv is None:
-                            owner = self.get_session(session_id)
-                            if owner is not None:
-                                notice = asyncio.create_task(extension_approvals.notify_after(
-                                    self._timeouts.session_new_notice,
-                                    functools.partial(
-                                        extension_approvals.diagnose, args, session_cwd, env, work_dir,
-                                    ),
-                                    lambda text: setattr(owner, "launch_notice", text),
-                                ))
+                        # Only a fresh local session/new can wait on extension approval (copilot-cli#5640).
+                        diagnose_new = remote_child_argv is None
                         step_started = time.monotonic()
                         acp_sid = await step("native-session-new", asyncio.wait_for(
                             client.new_session(
@@ -331,8 +320,17 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     # is not a silent [starting]->[stopped] (#1468). The child's
                     # stderr lives in the Session Host here (not this frontend), so
                     # the tail is empty -- the always-logged child stderr carries it.
-                    # Reuse the notice's diagnosis; never rescan on the timeout path.
-                    probable = getattr(owner, "launch_notice", None)
+                    # Snapshot the stall before the diagnosis await can change it.
+                    stall_details: dict[str, Any] = {}
+                    with contextlib.suppress(Exception):
+                        stall_details = launch_stall_details(client, list(target.copilot_args))
+                    probable: str | None = None
+                    # An answered session/new (e.g. a model-config timeout) is not an approval wait.
+                    if diagnose_new and not getattr(client, "_acp_session_id", None):
+                        with contextlib.suppress(Exception):
+                            probable = await asyncio.wait_for(asyncio.to_thread(
+                                extension_approvals.diagnose, args, session_cwd, env, work_dir,
+                            ), timeout=10)
                     cause = f" {probable}" if probable else ""
                     with contextlib.suppress(Exception):
                         on_acp_event("acp_launch_timeout", {
@@ -341,7 +339,8 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                             "handshake_timeout_s": self._timeouts.session_start,
                             "session_new_timeout_s": self._timeouts.session_new,
                             "timing_ms": timing.step_map_ms(),
-                            "probable_cause": probable,
+                            **stall_details,
+                            **({"probable_cause": probable} if probable else {}),
                         })
                     log.warning("ACP launch timing: result=timeout %s", timing.summary())
                     if recovery_operation is not None:
@@ -422,11 +421,6 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                         )
                         raise ConnectionError(f"{exc} -- {truncation_note}") from exc
                     raise
-                finally:
-                    if notice is not None:
-                        notice.cancel()
-                    if owner is not None:
-                        owner.launch_notice = None
 
         record = (
             acquisition_launch._host_record if acquisition_launch is not None

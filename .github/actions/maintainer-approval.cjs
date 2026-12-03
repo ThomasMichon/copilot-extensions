@@ -1,0 +1,204 @@
+// Author-aware review gate for pull requests targeting dev.
+//
+// CODEOWNERS review cannot key off PR authorship, and ruleset bypass binds to
+// the merging actor. This check instead encodes the policy directly:
+//   * a PR authored by a non-Maintainer needs an APPROVED review from a
+//     Maintainer (other than the author) on the PR's exact current head;
+//   * a PR authored by a Maintainer needs a completed Copilot review
+//     (APPROVED or COMMENTED) on the current head, or a Maintainer approval;
+//   * a Maintainer's latest CHANGES_REQUESTED review blocks either case.
+// The Maintainer roster is the root `*` entry of .github/CODEOWNERS on the
+// base branch, never the PR head. Nothing from the PR head is executed.
+const CONTEXT = "maintainer-approval";
+const BASE = "dev";
+const COPILOT_LOGINS = new Set(["copilot", "copilot-pull-request-reviewer[bot]"]);
+const DECISIVE = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
+const SHA = /^[0-9a-f]{40}$/;
+const { repairLegacyCheckRuns } = require("./legacy-check-runs.cjs");
+
+function parseRoster(text) {
+  const root = String(text).split("\n").map((line) => line.trim())
+    .find((line) => line.split(/\s+/)[0] === "*");
+  if (!root) throw new Error("CODEOWNERS has no root Maintainer roster.");
+  const roster = root.split(/\s+/).slice(1)
+    .filter((owner) => /^@[A-Za-z0-9-]+$/.test(owner))
+    .map((owner) => owner.slice(1).toLowerCase());
+  if (!roster.length) throw new Error("CODEOWNERS root Maintainer roster is empty.");
+  return new Set(roster);
+}
+
+function isCopilot(user) {
+  return user?.type === "Bot" && COPILOT_LOGINS.has(String(user.login || "").toLowerCase());
+}
+
+// Reviews are returned oldest first. COMMENTED reviews never replace a prior
+// decisive state, matching GitHub's own latest-review semantics.
+function decide(pr, reviews, roster) {
+  const author = String(pr.user?.login || "").toLowerCase();
+  const head = pr.head.sha;
+  const latest = new Map();
+  for (const review of reviews) {
+    const login = String(review.user?.login || "").toLowerCase();
+    if (!login || !DECISIVE.has(review.state)) continue;
+    latest.set(login, review);
+  }
+  const maintainerReviews = [...latest].filter(([login]) => roster.has(login) && login !== author);
+  const blockers = maintainerReviews.filter(([, review]) => review.state === "CHANGES_REQUESTED")
+    .map(([login]) => login).sort();
+  if (blockers.length) {
+    return { ok: false, summary: `Changes requested by Maintainer(s): ${blockers.join(", ")}. ` +
+      "Address the feedback and obtain a new review on the current head." };
+  }
+  const maintainerApproved = maintainerReviews.some(([, review]) =>
+    review.state === "APPROVED" && review.commit_id === head);
+  if (!roster.has(author)) {
+    return maintainerApproved ?
+      { ok: true, summary: "A Maintainer approved the current head." } :
+      { ok: false, summary: `PR author ${pr.user?.login} is not a Maintainer: a Maintainer must ` +
+        `approve the current head (${head.slice(0, 12)}). Approvals of earlier commits do not count.` };
+  }
+  if (maintainerApproved) return { ok: true, summary: "A Maintainer approved the current head." };
+  const copilotReviewed = reviews.some((review) => isCopilot(review.user) &&
+    review.commit_id === head && (review.state === "APPROVED" || review.state === "COMMENTED"));
+  return copilotReviewed ?
+    { ok: true, summary: "Maintainer-authored PR with a completed Copilot review on the current head. " +
+      "Resolving Copilot's Medium/High findings remains the author's responsibility." } :
+    { ok: false, summary: `Maintainer-authored PR is waiting for a Copilot review (or a Maintainer ` +
+      `approval) on the current head (${head.slice(0, 12)}).` };
+}
+
+async function readRoster(github, context, ref) {
+  const { data } = await github.rest.repos.getContent({ ...context.repo, path: ".github/CODEOWNERS", ref });
+  return parseRoster(Buffer.from(data.content, data.encoding || "base64").toString("utf8"));
+}
+
+// Commit statuses belong to a commit, not a pull request, so every open dev PR
+// whose head is this commit must pass for the shared check to succeed.
+async function evaluateHead(github, context, headSha) {
+  const open = await github.paginate(github.rest.pulls.list, {
+    ...context.repo, state: "open", base: BASE, per_page: 100,
+  });
+  const roster = await readRoster(github, context, BASE);
+  const decisions = [];
+  for (const { number } of open.filter((pr) => pr.head.sha === headSha).sort((a, b) => a.number - b.number)) {
+    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+    if (pr.state !== "open" || pr.base.ref !== BASE || pr.head.sha !== headSha) continue;
+    const reviews = await github.paginate(github.rest.pulls.listReviews, {
+      ...context.repo, pull_number: number, per_page: 100,
+    });
+    decisions.push({ number, author: pr.user?.login, result: decide(pr, reviews, roster),
+      reviews: reviews.map((review) => [review.id, review.state, review.commit_id]) });
+  }
+  if (!decisions.length) return null;
+  const ok = decisions.every((d) => d.result.ok);
+  const summary = decisions.length === 1 ? decisions[0].result.summary :
+    decisions.map((d) => `#${d.number}: ${d.result.summary}`).join("\n") +
+    (ok ? "" : "\nEvery open pull request sharing this commit must satisfy the policy.");
+  const snapshot = JSON.stringify({ head: headSha, roster: [...roster].sort(),
+    decisions: decisions.map(({ number, author, reviews }) => ({ number, author, reviews })) });
+  return { ok, summary, numbers: decisions.map((d) => d.number), snapshot };
+}
+
+// Commit statuses cap descriptions at 140 characters; the full summary is
+// logged in the workflow run that target_url links to.
+function describe(text) {
+  const value = String(text).replace(/\s+/g, " ").trim();
+  return value.length > 140 ? value.slice(0, 137) + "..." : value;
+}
+
+// Evaluates until two consecutive reads agree, so a review that lands
+// mid-evaluation is never settled from the older snapshot.
+async function stableEvaluation(github, context, headSha, attempts) {
+  let evaluated = await evaluateHead(github, context, headSha);
+  for (let attempt = 1; evaluated; attempt++) {
+    const again = await evaluateHead(github, context, headSha);
+    if (again?.snapshot === evaluated.snapshot) break;
+    evaluated = again;
+    if (attempt >= attempts) throw new Error(`Reviews on ${headSha} kept changing; the next signal re-evaluates it.`);
+  }
+  return evaluated;
+}
+
+// Publishes the aggregate decision for one head as a commit status; callers
+// serialize per head. The latest status for the context is the one GitHub
+// counts, so a newer result always replaces an older one. A pending status is
+// written before anything is read, so the head fails closed if the evaluation
+// errors or the job dies: an error publishes a failure before rethrowing, and
+// a killed job leaves it pending.
+async function publishHead({ github, context, core, headSha, attempts = 3 }) {
+  if (!SHA.test(String(headSha || ""))) throw new Error("Invalid head commit.");
+  const publish = (state, description) => github.rest.repos.createCommitStatus({
+    ...context.repo, sha: headSha, context: CONTEXT, state, description: describe(description),
+    target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+  });
+  const repair = (ok, summary) =>
+    repairLegacyCheckRuns({ github, context, core, sha: headSha, name: CONTEXT, ok, summary });
+  // A final write whose response is lost may still have been accepted, so it
+  // is superseded with a failure before the error propagates.
+  const finish = async (state, summary, label = headSha) => {
+    try {
+      await publish(state, summary);
+    } catch (error) {
+      try {
+        await publish("failure", `The maintainer-approval result could not be confirmed: ${error.message}`);
+      } catch (fenceError) {
+        core.warning?.(`Could not publish ${headSha} as failed: ${fenceError.message}`);
+      }
+      throw error;
+    }
+    core.info(`${label}: ${state} - ${summary}`);
+    if (state !== "success") await repair(false, summary);
+  };
+  await publish("pending", "Re-reading the pull request and its reviews.");
+  let evaluated;
+  try {
+    evaluated = await stableEvaluation(github, context, headSha, attempts);
+    if (evaluated?.ok) {
+      // Keep the status pending through legacy repair, then read the live
+      // roster, reviews and same-head PRs again before releasing the gate.
+      await repair(true, evaluated.summary);
+      evaluated = await stableEvaluation(github, context, headSha, attempts);
+    }
+  } catch (error) {
+    const summary = `The maintainer-approval evaluation failed: ${error.message} ` +
+      "Re-run the workflow or wait for the next pull request signal.";
+    try {
+      await finish("failure", summary);
+    } catch (publishError) {
+      core.warning?.(`Could not publish ${headSha} as failed (its pending status still blocks): ${publishError.message}`);
+    }
+    throw error;
+  }
+  if (!evaluated) {
+    await finish("failure", `No open ${BASE} pull request currently has this head; reopening one re-evaluates it.`);
+    return null;
+  }
+  const state = evaluated.ok ? "success" : "failure";
+  await finish(state, evaluated.summary,
+    `${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")})`);
+  return { head: headSha, numbers: evaluated.numbers, conclusion: state };
+}
+
+// Resolves the heads to (re-)evaluate. A push to the base branch can only be
+// a reviewed CODEOWNERS (roster) change and a scoped rollout dispatch can
+// affect every open base PR. Other events use the shared PR-signal selection.
+async function resolveHeads({ github, context }) {
+  const inputs = context.payload.inputs;
+  const allOpen = context.eventName === "workflow_dispatch" &&
+    [true, "true"].includes(inputs?.all_open);
+  if (allOpen && (context.ref !== "refs/heads/main" || String(inputs?.pull_request_number || "").trim())) {
+    throw new Error("An all-open refresh requires main and cannot select a PR number.");
+  }
+  let pulls;
+  if (context.eventName === "push" || allOpen) {
+    if (!allOpen && context.ref !== `refs/heads/${BASE}`) throw new Error(`Unexpected push ref: ${context.ref}`);
+    pulls = (await github.paginate(github.rest.pulls.list, {
+      ...context.repo, state: "open", base: BASE, per_page: 100,
+    })).map((pr) => ({ head_sha: pr.head.sha }));
+  } else {
+    ({ pulls } = await require("./pr-signal.cjs").resolvePulls({ github, context, base: BASE }));
+  }
+  return [...new Set(pulls.map((pr) => pr.head_sha).filter((sha) => SHA.test(String(sha))))].sort();
+}
+
+module.exports = { CONTEXT, parseRoster, decide, publishHead, resolveHeads };

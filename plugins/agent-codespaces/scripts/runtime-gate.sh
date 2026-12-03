@@ -20,6 +20,15 @@ trap 'entry_unhandled "$?"' ERR
 
 export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
+# Launch-plan contract: v1
+# A namespace poller may request this, then replay the reported launch while
+# every reported admission input is unchanged; never inherit the request.
+LAUNCH_PLAN="${COPILOT_EXTENSIONS_LAUNCH_PLAN:-}"
+unset COPILOT_EXTENSIONS_LAUNCH_PLAN
+LAUNCH_PLAN_EMITTER='import json,os,sys
+a=sys.argv[1:];n=int(a[1]);s=a[2:2+n];m=int(a[2+n]);v=a[3+n:3+n+m]
+e={k:x for k,x in os.environ.items() if k not in ("COPILOT_EXTENSIONS_BOOT_TRACE_SHIM_START_MS","__PYVENV_LAUNCHER__")}
+sys.stdout.write(json.dumps({"contract":"copilot-extensions.launch-plan/v1","runtimeRoot":a[0],"checks":[s]+([v] if v else []),"argv":a[3+n+m:],"cwd":os.getcwd(),"environment":e}))'
 
 READINESS_PROBE=0
 SKIP_PROJECT=0
@@ -129,6 +138,13 @@ admit_runtime_python() (
     printf '%s\n' "$__native_capture_output"
 )
 
+launch_runtime() {
+    [[ "$LAUNCH_PLAN" == v1 ]] || exec "$@"
+    exec "$1" -I -S -c "$LAUNCH_PLAN_EMITTER" "$RUNTIME_ROOT" \
+        "${#STATUS_ARGS[@]}" "${STATUS_ARGS[@]}" \
+        "${#VALIDATE_ARGS[@]}" ${VALIDATE_ARGS[@]+"${VALIDATE_ARGS[@]}"} "$@"
+}
+
 run_runtime() {
     AGENT_RT_PY="$(admit_runtime_python "$AGENT_RT_PY")" || exit 126
     apply_runtime_env
@@ -136,7 +152,7 @@ run_runtime() {
         exec "$AGENT_RT_PY" -I -B -X utf8 "$PAYLOAD_ROOT/scripts/versioned_runtime_probe.py" --plugin agent-codespaces --module agent_codespaces -- "$@"
     fi
     if [[ -f "$SCRIPT_DIR/command-errors.pyz" ]]; then
-        exec "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run \
+        launch_runtime "$AGENT_RT_PY" "$SCRIPT_DIR/command-errors.pyz" run \
             agent-codespaces agent-codespaces-runtime agent_codespaces -- "$@"
     fi
     printf '%s\n' '[agent-codespaces] command evidence support unavailable; original command continues.' >&2
@@ -155,6 +171,7 @@ fi
 
 RUNTIME_ROOT="$LEGACY_ROOT"
 CONTEXT=""
+VALIDATE_ARGS=()
 STATUS_ARGS=(
     status
     --payload-root "$PAYLOAD_ROOT"
@@ -215,13 +232,14 @@ elif [[ ( "$RESOLUTION_STATUS" == ready &&
     for _part in 1 2 3 4 5; do
         VALIDATION_DURABLE_HOME="$(dirname -- "$VALIDATION_DURABLE_HOME")"
     done
-    VALIDATION="$(
-        bash "$MODE_RUNNER" validate \
-            --context "$CONTEXT" \
-            --durable-home "$VALIDATION_DURABLE_HOME" \
-            --expected-plugin-id agent-codespaces \
-            --expected-payload-root "$PAYLOAD_ROOT"
-    )" || {
+    VALIDATE_ARGS=(
+        validate
+        --context "$CONTEXT"
+        --durable-home "$VALIDATION_DURABLE_HOME"
+        --expected-plugin-id agent-codespaces
+        --expected-payload-root "$PAYLOAD_ROOT"
+    )
+    VALIDATION="$(bash "$MODE_RUNNER" "${VALIDATE_ARGS[@]}")" || {
         printf '[agent-codespaces] installation context validation failed.\n' >&2
         entry_fail 126
     }

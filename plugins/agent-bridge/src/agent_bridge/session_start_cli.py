@@ -22,7 +22,7 @@ def _launch_wait_hint() -> Iterator[None]:
     """Print one generic stderr hint if ``create`` still waits after ``session_new_notice``.
 
     A local timer only: the request has no session id yet, so it names no repo or
-    extension. ``status <session>`` carries the exact per-repo diagnosis.
+    extension; a ``session_new`` timeout error carries the exact diagnosis.
     """
     try:
         delay = float(_core()._phased_timeouts().session_new_notice)
@@ -35,8 +35,8 @@ def _launch_wait_hint() -> Iterator[None]:
         print(
             f"[!] Still waiting for Copilot to start the session ({delay:.0f}s). A common cause "
             "is a session-start extension waiting for launch approval "
-            f"({ISSUE_URL}); run `agent-bridge status <session>` once it is listed "
-            "to see the exact extensions.",
+            f"({ISSUE_URL}); if it times out, the timeout error or session event log "
+            "lists any unapproved extensions.",
             file=sys.stderr, flush=True,
         )
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -138,20 +137,6 @@ def test_missing_permissions_file_reports_every_extension(tmp_path: Path) -> Non
     assert message is not None and "plugin:beta:beta" in message
 
 
-def test_notify_after_publishes_once_after_delay_and_zero_disables(tmp_path: Path) -> None:
-    _, worktree, home, argv = _layout(tmp_path)
-    env = {"COPILOT_HOME": str(home)}
-    published: list[str] = []
-
-    def probe() -> str | None:
-        return ea.diagnose(argv, worktree, env)
-
-    asyncio.run(ea.notify_after(0.01, probe, published.append))
-    asyncio.run(ea.notify_after(0, probe, published.append))
-
-    assert len(published) == 1 and "plugin:alpha:alpha" in published[0]
-
-
 def test_notice_default_keeps_session_new_timeout() -> None:
     timeouts = PhasedTimeouts()
     assert timeouts.session_new == 1200.0
@@ -171,7 +156,7 @@ def _slow_start(**_kwargs: Any) -> dict[str, Any]:
 
 def _assert_generic_hint(err: str) -> None:
     assert err.count("[!] Still waiting for Copilot to start the session") == 1
-    assert ea.ISSUE_URL in err and "agent-bridge status <session>" in err
+    assert ea.ISSUE_URL in err and "timeout error or session event log" in err
     assert "plugin:" not in err and "Probable cause" not in err
 
 
@@ -232,9 +217,10 @@ def test_fast_create_prints_no_hint(cli_fakes: None, capsys: pytest.CaptureFixtu
     time.sleep(0.05)
     assert capsys.readouterr().err == ""
 
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("branch", ["new", "load", "stalled-scan"])
-async def test_only_local_session_new_wait_publishes_notice_and_names_timeout_cause(
+@pytest.mark.parametrize("branch", ["new", "load", "diagnose-error", "model-config"])
+async def test_only_local_session_new_timeout_names_probable_cause(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, permitted_provider_hosting: AsyncMock,
     branch: str,
 ) -> None:
@@ -246,22 +232,29 @@ async def test_only_local_session_new_wait_publishes_notice_and_names_timeout_ca
     _, worktree, home, argv = _layout(tmp_path)
     db = Database(tmp_path / "sessions.db")
     manager = SessionManager(db, session_host_state_dir=str(tmp_path / "hosts"))
-    manager._timeouts = PhasedTimeouts(session_new=0.5, session_new_notice=0.05)
-    owner = SimpleNamespace(launch_notice=None)
-    monkeypatch.setattr(manager, "get_session", lambda _sid: owner)
-    seen: list[str | None] = []
-    release = threading.Event()
-    if branch == "stalled-scan":  # a plugin-dir scan that outlives the session/new timeout
-        monkeypatch.setattr(ea, "diagnose", lambda *_args: release.wait(30) and None)
+    manager._timeouts = PhasedTimeouts(session_new=0.2)
+    calls: list[tuple[Any, ...]] = []
+    real_diagnose = ea.diagnose
+
+    def probe(*probe_args: Any) -> str | None:
+        calls.append(probe_args)
+        if branch == "diagnose-error":
+            raise OSError("scan failed")
+        return real_diagnose(*probe_args)
+
+    monkeypatch.setattr(ea, "diagnose", probe)
+    monkeypatch.setattr(
+        "agent_bridge.session_host_connection.launch_stall_details", lambda *_args: {"stall": "kept"},
+    )
 
     async def hang(**_kwargs: Any) -> None:
-        await asyncio.sleep(0.3)
-        seen.append(owner.launch_notice)
         await asyncio.sleep(5)
 
     acp_client = SimpleNamespace(
         mark_transport_lost=lambda *args: None, mark_host_child_exited=lambda *args: None,
         start_streams=AsyncMock(), new_session=hang, load_session=hang,
+        # session/new already answered: the timeout is in model config, not approval.
+        _acp_session_id="native-new" if branch == "model-config" else None,
     )
     sock = SimpleNamespace(
         attach=AsyncMock(return_value=SimpleNamespace(preference_receipt=None)),
@@ -288,7 +281,6 @@ async def test_only_local_session_new_wait_publishes_notice_and_names_timeout_ca
     )
     monkeypatch.setattr("agent_bridge.local_static_preparation.prepare_for_launch", AsyncMock())
     monkeypatch.setattr("agent_bridge.session_manager.AcpClient", MagicMock(return_value=acp_client))
-    started = time.monotonic()
     try:
         with pytest.raises(ConnectError) as raised:
             await manager._connect_via_session_host(
@@ -299,21 +291,21 @@ async def test_only_local_session_new_wait_publishes_notice_and_names_timeout_ca
                 load_session_id="native-1" if branch == "load" else None,
             )
     finally:
-        elapsed = time.monotonic() - started
-        release.set()
         db.close()
 
-    assert owner.launch_notice is None
     message = str(raised.value)
     timeout = next(data for kind, data in events if kind == "acp_launch_timeout")
-    if branch != "new":
-        # The timeout path never rescans: it reports, rolls back and returns on time.
-        assert seen == [None] and "Probable cause" not in message
-        assert timeout["probable_cause"] is None and elapsed < 5
-        sock.terminate.assert_awaited_once()  # existing local rollback still runs
-        streams.aclose.assert_awaited_once()
-        spawned.aclose.assert_awaited_once()
+    # The upstream stall details stay intact next to the diagnosis.
+    assert timeout["stall"] == "kept" and timeout["stage"] == "LAUNCH_ACP"
+    assert "session/new 0.2s" in message
+    if branch == "new":
+        assert len(calls) == 1
+        assert "Probable cause" in message and ea.ISSUE_URL in message
+        assert "plugin:delta:delta" in timeout["probable_cause"]
         return
-    assert seen and seen[0] and "plugin:alpha:alpha" in seen[0]
-    assert "session/new 0.5s" in message and "Probable cause" in message and ea.ISSUE_URL in message
-    assert "plugin:delta:delta" in timeout["probable_cause"]
+    # session/load and an answered session/new are never diagnosed; a failing scan never masks the timeout.
+    assert len(calls) == (1 if branch == "diagnose-error" else 0)
+    assert "Probable cause" not in message and "probable_cause" not in timeout
+    sock.terminate.assert_awaited_once()  # existing local rollback still runs
+    streams.aclose.assert_awaited_once()
+    spawned.aclose.assert_awaited_once()

@@ -1,0 +1,9 @@
+{
+  "comment": "Resident status monitor fetches a repo for freshness only while it has an active worktree, at most once per 300s and as soon as the 360s freshness ledger lapses.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -7,11 +7,12 @@ import builtins
 import inspect
 import json
 import logging
+import os
 import shutil
 import subprocess
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
 from typing import Any, Literal, overload
 
@@ -19,11 +20,38 @@ from agent_procutil import no_window_flags
 from agent_procutil.metrics import CpuObservation
 
 from .agent_registry_common import NamespaceAgentInfo
+from .namespace_launch_plan import NamespaceLaunchPlanner, ObservedRun
 from .transport import PluginRef, SpawnTarget
 from .reader_admission import ReaderAdmission
+from .reader_command import OwnedReaderCommand
 from .reader_observation import ReaderCpuObservation
 
 log = logging.getLogger("agent-bridge")
+
+# Opt-in diagnostics: each CPU sample walks the host's whole process table.
+READER_CPU_OBSERVATION_ENV = "AGENT_BRIDGE_READER_CPU_OBSERVATION"
+
+
+async def _owned_reader_run(
+    cmd: list[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run an owned, unobserved namespace read, forwarding a replayed launch's env/cwd."""
+    if env is None and cwd is None:
+        return await asyncio.to_thread(OwnedReaderCommand().run, cmd, timeout=timeout)
+    return await asyncio.to_thread(
+        OwnedReaderCommand().run, cmd, timeout=timeout, env=env, cwd=cwd,
+    )
+
+
+def reader_cpu_observation_enabled() -> bool:
+    """Whether namespace-list reads run the per-read CPU sampler."""
+    value = os.environ.get(READER_CPU_OBSERVATION_ENV, "")
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
 
 _NS_NOT_FOUND_EXIT = 3
 _NS_BAD_STATE_EXIT = 4
@@ -113,6 +141,8 @@ class CliNamespaceResolver(NamespaceResolver):
         self._list_timed_out = False
         self._list_native_success = False
         self._cpu_observation = ReaderCpuObservation(prefix)
+        self._observe_cpu = reader_cpu_observation_enabled()
+        self._launch_planner = NamespaceLaunchPlanner()
 
     def invalidate_list_cache(self) -> None:
         """Drop the cached ``list()`` result so the next call re-queries live."""
@@ -167,7 +197,13 @@ class CliNamespaceResolver(NamespaceResolver):
 
         try:
             if argv == ["namespace-list"]:
-                result = await self._cpu_observation.run(cmd, timeout=timeout)
+                reader: ObservedRun = (
+                    self._cpu_observation.run if self._observe_cpu else _owned_reader_run
+                )
+                if self._launch_planner.accepts(command, arguments):
+                    result = await self._launch_planner.run(cmd, reader, timeout=timeout)
+                else:
+                    result = await reader(cmd, timeout=timeout)
             else:
                 result = await asyncio.to_thread(_call)
         except subprocess.TimeoutExpired:

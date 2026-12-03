@@ -1,0 +1,120 @@
+# Publishes the author-aware `maintainer-approval` check on every open PR into
+# `dev` (policy and decision logic: .github/actions/maintainer-approval.cjs).
+#
+# Why a check instead of CODEOWNERS review: GitHub's code-owner requirement
+# cannot exempt a Maintainer's own PR (another code owner must approve), and a
+# ruleset bypass binds to the merging actor, not the PR author. This check
+# encodes the policy directly:
+#   * non-Maintainer author -> a Maintainer must approve the exact current head;
+#   * Maintainer author     -> a completed Copilot review (or a Maintainer
+#                              approval) on the current head is enough;
+#   * a Maintainer's latest CHANGES_REQUESTED review blocks either case.
+#
+# Trust model: the token-less "Pull request signal" workflow fires on
+# PR activity and reviews; this workflow then runs via `workflow_run`, which
+# always uses the definition from the default branch (`main`) and loads the
+# evaluator from `github.workflow_sha`, never the PR head. The signal payload
+# only selects which PRs to re-evaluate; every decision re-reads the PR and
+# its reviews from the API, and the Maintainer roster comes from the base
+# branch's CODEOWNERS. PR content is only read as inert API data.
+# `pull_request_target` is deliberately not used: public repositories restrict
+# it unless an Actions policy allows it, and the check must not depend on that.
+# If a first-time contributor's signal run is waiting for approval, dispatch
+# this workflow manually with the PR number.
+#
+# A merged change to `dev`'s CODEOWNERS changes the Maintainer roster for every
+# open PR, so that push re-evaluates every open dev head. A push run uses the
+# reviewed definition on `dev` (`github.workflow_sha` is the pushed dev
+# commit) and still reads no PR content beyond API data.
+#
+# The decision is published as a commit status, not a check run: a check run
+# created through the API with GITHUB_TOKEN is attached to an arbitrary Actions
+# check suite on the commit, and it stops counting toward the required context
+# once that suite's workflow reruns (the signal workflow reruns on every PR
+# event). Statuses belong to a commit, so the decision is published per head
+# SHA and aggregates every open dev PR on that head. Both entrypoints resolve to heads
+# first and then serialize publication per head (a newer pending run for the
+# same head supersedes an older one, and always re-reads current state), so
+# an older evaluation can never settle after a newer one.
+#
+# The jobs are deliberately NOT named `maintainer-approval`: the required
+# context is the commit status these jobs publish, and a job of the same name would
+# report its own (always-successful) status under that context.
+name: Maintainer approval
+
+on:
+  workflow_run:
+    workflows: ["Pull request signal"]
+    types: [completed]
+  push:
+    branches: [dev]
+    paths: [".github/CODEOWNERS"]
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: "Re-evaluate this open dev pull request"
+        required: false
+        type: string
+      all_open:
+        description: "Re-evaluate all open dev heads from main for rollout"
+        required: false
+        default: false
+        type: boolean
+
+# `checks: write` only completes legacy maintainer-approval check runs on a
+# head, which would otherwise keep blocking alongside the commit status.
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+  statuses: write
+
+jobs:
+  resolve:
+    name: resolve-maintainer-approval-heads
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      heads: ${{ steps.resolve.outputs.heads }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions
+      - name: Resolve open dev pull request heads from the API
+        id: resolve
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const heads = await require("./.github/actions/maintainer-approval.cjs").resolveHeads({ github, context });
+            core.setOutput("heads", JSON.stringify(heads));
+
+  evaluate:
+    name: evaluate-maintainer-approval
+    needs: resolve
+    if: needs.resolve.outputs.heads != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        head: ${{ fromJSON(needs.resolve.outputs.heads) }}
+    concurrency:
+      group: maintainer-approval-${{ github.repository }}-${{ matrix.head }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/actions
+      - name: Publish maintainer-approval check
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          HEAD_SHA: ${{ matrix.head }}
+        with:
+          script: |
+            await require("./.github/actions/maintainer-approval.cjs").publishHead({
+              github, context, core, headSha: process.env.HEAD_SHA,
+            });

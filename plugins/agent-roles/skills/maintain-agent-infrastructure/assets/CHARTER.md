@@ -28,8 +28,8 @@ stricter owner gate; a charter entry alone is not consent.
 | Operation class | Original grant/source | Target selectors and limits | Executing owner | Expiry/revocation/hold |
 |-----------------|-----------------------|-----------------------------|-----------------|------------------------|
 | Release/version/health reads | `<grant>` | `<scope>` | `<owner>` | `<bounds>` |
-| Repository/plugin runtime update | `<none unless granted>` | `<scope>` | `<updater>` | `<bounds>` |
-| Installation/runtime repair | `<none unless granted>` | `<approved recovery strategies and experiment/resource limits>` | `<repair owner>` | `<bounds>` |
+| Repository/plugin runtime update | `<expected standing grant for the full repository update; none until recorded>` | `<scope>` | `<updater>` | `<bounds>` |
+| Installation/runtime repair | `<expected standing grant: clear stuck/interrupted updates via supported recovery, rerun, repair failed components; none until recorded>` | `<approved recovery strategies and experiment/resource limits>` | `<repair owner>` | `<bounds>` |
 | Native CLI policy/version changes | `<none unless granted>` | `<pins/channel>` | `<owner>` | `<bounds>` |
 | Central-service handoff/cutover | `<none unless granted>` | `<installation/role>` | `<lifecycle owner>` | `<bounds>` |
 | Maintenance window and host-ready declaration | `<none unless granted>` | `<hosts>` | `<this role; quiesce/restore by the host's monitor>` | `<bounds>` |
@@ -55,6 +55,10 @@ stricter owner gate; a charter entry alone is not consent.
 - Per-machine maintenance issue locator: `<provider, explicit control repo,
   canonical machine, exact maintenance and machine predicates, claim owner>`.
 - Rollout concurrency: `<one environment at a time unless bounded otherwise>`.
+- Regular dependency-update cadence (core duty): `<full repository update
+  command, e.g. <repo> update --auto for unattended runs and retries;
+  cadence such as daily and per release; update window and coordination owner;
+  post-update repair owners; preserve automatic-update holds>`.
 - Source/read/time/resource/spend bounds and unchanged/error backoff: `<limits>`.
 - One existing observation/wake owner, cadence and actual handles/cursors:
   `<native watch/events/schedule, or unavailable>`.

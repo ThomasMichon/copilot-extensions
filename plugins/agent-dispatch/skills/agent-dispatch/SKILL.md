@@ -1049,6 +1049,7 @@ returns it in the completed task record; `dispatch_result` retrieves it later.
 | `AGENT_DISPATCH_SHARED_TOKEN` | bearer for the shared coordinator (independent of `AGENT_DISPATCH_TOKEN`) |
 | `AGENT_DISPATCH_SHARED_CONTROL_TOKEN` | managed-producer control bearer for the shared coordinator |
 | `AGENT_DISPATCH_SHARED_TOKEN_COMMAND` / `AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND` | command-backed shared credentials that avoid argv exposure |
+| `AGENT_DISPATCH_TOKEN_CACHE_TTL` | seconds a client reuses a successful credential-command result from memory (default 300; `0` disables); a `401`/`403` evicts it early |
 | `AGENT_DISPATCH_HOST` / `AGENT_DISPATCH_PORT` | where the coordinator binds (server side) |
 | `AGENT_DISPATCH_DB` | SQLite queue file (server side) |
 | `AGENT_DISPATCH_GC_INTERVAL` | liveness garbage-collection cadence in seconds (server side; `0` disables). `AGENT_DISPATCH_SWEEP_INTERVAL` is a deprecated alias. |

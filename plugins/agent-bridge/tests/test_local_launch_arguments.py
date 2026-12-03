@@ -7,37 +7,40 @@ import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 from agent_procutil import no_window_kwargs
 
 from agent_bridge import _peer_launch, local_launch_arguments, session_lifecycle_cli, transport, venue_plugins
-from agent_bridge.local_launch_arguments import _worktrees_setup_script
+from agent_bridge.local_launch_arguments import _worktrees_setup_script, append_local_launch_arguments
 
 SETUP_SOURCE = Path(__file__).resolve().parents[2] / "agent-worktrees/scripts/default-setup.ps1"
 
 
 @pytest.fixture(autouse=True)
-def admitted_target(monkeypatch):
+def admitted_target(monkeypatch: pytest.MonkeyPatch) -> None:
     # Owner admission is covered by the repository-hosting suites.
     monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
     monkeypatch.setattr(local_launch_arguments, "_worktrees_setup_script", lambda: SETUP_SOURCE)
 
 
-def test_setup_identity_uses_legacy_owner_root(monkeypatch):
+def test_setup_identity_uses_legacy_owner_root(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_owner_root", lambda: Path.home() / ".agent-bridge")
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_installation_context", lambda: "")
     assert _worktrees_setup_script() == Path.home() / ".agent-worktrees/scripts/default-setup.ps1"
 
 
-def test_setup_identity_uses_validated_same_cell_owner(monkeypatch, tmp_path):
+def test_setup_identity_uses_validated_same_cell_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     cell = tmp_path / "marketplaces/example"
     own = cell / "plugins/agent-bridge"
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_owner_root", lambda: own)
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_installation_context", lambda: "owner-receipt")
 
-    def validate(owner, root, context):
+    def validate(owner: str, root: Path, context: str) -> dict[str, str]:
         assert (owner, root, context) == ("agent-bridge", own, "owner-receipt")
         return {"cellRoot": str(cell)}
 
@@ -45,11 +48,11 @@ def test_setup_identity_uses_validated_same_cell_owner(monkeypatch, tmp_path):
     assert _worktrees_setup_script() == cell / "plugins/agent-worktrees/scripts/default-setup.ps1"
 
 
-def test_setup_identity_rejects_invalid_context(monkeypatch, tmp_path):
+def test_setup_identity_rejects_invalid_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_owner_root", lambda: tmp_path)
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_installation_context", lambda: "bad-receipt")
 
-    def refuse(*_args):
+    def refuse(*_args: object) -> None:
         raise ValueError("invalid receipt")
 
     monkeypatch.setattr(_peer_launch, "validate_owner", refuse)
@@ -57,14 +60,16 @@ def test_setup_identity_rejects_invalid_context(monkeypatch, tmp_path):
         _worktrees_setup_script()
 
 
-def test_setup_identity_does_not_guess_legacy_for_unbound_cell(monkeypatch, tmp_path):
+def test_setup_identity_does_not_guess_legacy_for_unbound_cell(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_owner_root", lambda: tmp_path / "agent-bridge")
     monkeypatch.setattr(session_lifecycle_cli, "_agent_bridge_installation_context", lambda: "")
     with pytest.raises(_peer_launch.ContextRefused, match="non-legacy bridge"):
         _worktrees_setup_script()
 
 
-def setup_command(native, *, script=SETUP_SOURCE):
+def setup_command(native: list[str], *, script: Path = SETUP_SOURCE) -> list[str]:
     return [
         "pwsh", "-NoProfile", "-File", str(script),
         "-ExecutionDirectory", r"C:\workspace with spaces",
@@ -76,8 +81,8 @@ def setup_command(native, *, script=SETUP_SOURCE):
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("prepare", [False, True])
 async def test_resolved_setup_keeps_final_native_arguments_in_envelope(
-    tmp_path, monkeypatch, resume, prepare,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool, prepare: bool,
+) -> None:
     native = ["--resume=original-head"] if resume else ["--model", "configured-model"]
     command = setup_command(native)
     target = transport.SpawnTarget(
@@ -121,8 +126,9 @@ async def test_resolved_setup_keeps_final_native_arguments_in_envelope(
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("prepare_plugins", [False, True])
 async def test_complete_worktrees_plan_preserves_final_native_boundary(
-    tmp_path, monkeypatch, layout, shape, resume, prepare_plugins,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, shape: str, resume: bool,
+    prepare_plugins: bool,
+) -> None:
     for key in ("HOME", "USERPROFILE", "AGENT_WORKTREES_CONFIG_DIR"):
         monkeypatch.setenv(key, str(tmp_path))
     monkeypatch.setenv("AGENT_WORKTREES_STATUS_MONITOR", "0")
@@ -131,6 +137,7 @@ async def test_complete_worktrees_plan_preserves_final_native_boundary(
         monkeypatch.syspath_prepend(str(SETUP_SOURCE.parents[3] / "libs" / library / "src"))
     from agent_worktrees import __main__ as owner
     from agent_worktrees import config, launch_seed_exec, manager_launch_cli
+    from agent_worktrees import installer as inst
 
     root = SETUP_SOURCE.parents[1]
     if layout != "legacy":
@@ -144,22 +151,23 @@ async def test_complete_worktrees_plan_preserves_final_native_boundary(
             (slot / "application.json").write_text("{}", encoding="utf-8")
         for name in (
             "default-setup.ps1", "launch-command.ps1",
-            "native-seed-boundary.ps1", "reconcile-machine-settings.ps1",
+            "native-seed-boundary.ps1", "native-seed-process.ps1", "native-seed-process.cs",
+            "reconcile-machine-settings.ps1",
         ):
             shutil.copy2(SETUP_SOURCE.with_name(name), scripts / name)
-        monkeypatch.setattr(owner.inst, "__file__", str(package / "installer.py"))
+        monkeypatch.setattr(inst, "__file__", str(package / "installer.py"))
         if layout == "application-alias":
             import _winapi
 
             alias = tmp_path / "worktrees-alias"
-            _winapi.CreateJunction(str(root), str(alias))
+            cast(Any, _winapi).CreateJunction(str(root), str(alias))
             root = alias
         monkeypatch.setattr(
             local_launch_arguments, "_worktrees_setup_script",
             lambda: root / "scripts/default-setup.ps1",
         )
-    monkeypatch.setattr(owner.inst, "install_dir", lambda: root)
-    monkeypatch.setattr(owner, "resolve_launch_pref_flags", lambda *_: [])
+    monkeypatch.setattr(inst, "install_dir", lambda: root)
+    monkeypatch.setattr(owner, "resolve_launch_pref_flags", lambda *_, **__: [])
     manager = tmp_path / "manager"
     manager.mkdir()
     (manager / "pane-wrapper.ps1").write_text(
@@ -187,12 +195,12 @@ async def test_complete_worktrees_plan_preserves_final_native_boundary(
     )
     command = owner._build_launch_cmd(
         settings,
-        SimpleNamespace(
+        cast(Any, SimpleNamespace(
             recovery=True,
             copilot_args=["--model", "configured-model", "--name", "--", "--", "literal-tail"],
-        ),
+        )),
         str(workspace),
-        preflight=SimpleNamespace(error=None, config_root_path=None),
+        preflight=cast(Any, SimpleNamespace(error=None, config_root_path=None)),
     )
     if shape != "wrapped":
         command = launch_seed_exec.deferred_command(
@@ -237,8 +245,8 @@ async def test_complete_worktrees_plan_preserves_final_native_boundary(
 
 @pytest.mark.parametrize("foreign_root", [False, True])
 def test_prepared_setup_requires_installation_root_not_package_root(
-    tmp_path, monkeypatch, foreign_root,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, foreign_root: bool,
+) -> None:
     root = tmp_path / "worktrees"
     monkeypatch.setattr(
         local_launch_arguments, "_worktrees_setup_script",
@@ -254,7 +262,7 @@ def test_prepared_setup_requires_installation_root_not_package_root(
         "-LaunchSeedNativeRoot", str(root / "foreign" if foreign_root else root),
         "-LaunchSeedRecord", str(record), "-NativeArgumentsJson", '{"args":[]}',
     ]
-    result = local_launch_arguments.append_local_launch_arguments(
+    result = append_local_launch_arguments(
         command, ["--acp", "--stdio"], record_path=str(record),
     )
     if foreign_root:
@@ -266,7 +274,9 @@ def test_prepared_setup_requires_installation_root_not_package_root(
 @pytest.mark.parametrize("invalid", [
     "foreign-root", "missing-declaration", "wrong-package", "application-flat",
 ])
-def test_packaged_lookalikes_keep_custom_append_semantics(tmp_path, monkeypatch, invalid):
+def test_packaged_lookalikes_keep_custom_append_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str,
+) -> None:
     root = tmp_path / "worktrees"
     monkeypatch.setattr(
         local_launch_arguments, "_worktrees_setup_script",
@@ -281,10 +291,12 @@ def test_packaged_lookalikes_keep_custom_append_semantics(tmp_path, monkeypatch,
     if invalid != "missing-declaration":
         (slot / "application.json").write_text("{}", encoding="utf-8")
     command = setup_command([], script=script)
-    assert transport._append_local_launch_arguments(command, ["--acp"]) == [*command, "--acp"]
+    assert append_local_launch_arguments(command, ["--acp"]) == [*command, "--acp"]
 
 
-def test_packaged_assets_cannot_escape_through_alias(tmp_path, monkeypatch):
+def test_packaged_assets_cannot_escape_through_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = tmp_path / "worktrees"
     monkeypatch.setattr(
         local_launch_arguments, "_worktrees_setup_script",
@@ -300,11 +312,11 @@ def test_packaged_assets_cannot_escape_through_alias(tmp_path, monkeypatch):
     if os.name == "nt":
         import _winapi
 
-        _winapi.CreateJunction(str(foreign), str(package / "_runtime_assets"))
+        cast(Any, _winapi).CreateJunction(str(foreign), str(package / "_runtime_assets"))
     else:
         (package / "_runtime_assets").symlink_to(foreign, target_is_directory=True)
     command = setup_command([], script=package / "_runtime_assets/scripts" / SETUP_SOURCE.name)
-    assert transport._append_local_launch_arguments(command, ["--acp"]) == [*command, "--acp"]
+    assert append_local_launch_arguments(command, ["--acp"]) == [*command, "--acp"]
 
 
 @pytest.mark.parametrize("command", [
@@ -314,29 +326,29 @@ def test_packaged_assets_cannot_escape_through_alias(tmp_path, monkeypatch):
     ["custom-launcher", "-NativeArgumentsJson", "opaque"],
     ["pwsh", "-File", r"C:\launch\custom.ps1", "-NativeArgumentsJson", "opaque"],
 ])
-def test_legacy_and_custom_launch_commands_keep_append_semantics(command):
+def test_legacy_and_custom_launch_commands_keep_append_semantics(command: list[str]) -> None:
     additions = ["--acp", "--stdio", "--no-auto-update", "--name", "literal ' $value"]
-    assert transport._append_local_launch_arguments(command, additions) == command + additions
+    assert append_local_launch_arguments(command, additions) == command + additions
 
 
 @pytest.mark.parametrize("payload", ["not-json", "[]", "{}", '{"args":"text"}', '{"args":[1]}'])
-def test_invalid_native_envelope_is_not_reinterpreted_as_legacy(payload):
+def test_invalid_native_envelope_is_not_reinterpreted_as_legacy(payload: str) -> None:
     command = setup_command([])
     command[-1] = payload
     with pytest.raises(RuntimeError, match="Invalid worktree native argument envelope"):
-        transport._append_local_launch_arguments(command, ["--acp"])
+        append_local_launch_arguments(command, ["--acp"])
 
 
 @pytest.mark.parametrize("suffix", [[], ["{}", "-NativeArgumentsJson", "{}"]])
-def test_missing_or_duplicate_envelope_refuses(suffix):
+def test_missing_or_duplicate_envelope_refuses(suffix: list[str]) -> None:
     command = setup_command([])[:-1] + suffix
     with pytest.raises(RuntimeError, match="Invalid worktree native argument envelope"):
-        transport._append_local_launch_arguments(command, ["--acp"])
+        append_local_launch_arguments(command, ["--acp"])
 
 
-def test_setup_parameter_names_are_case_insensitive():
+def test_setup_parameter_names_are_case_insensitive() -> None:
     command = ["pwsh", "-FILE", str(SETUP_SOURCE), "-nativeargumentsjson", '{"args":[]}']
-    args = transport._append_local_launch_arguments(command, ["--stdio"])
+    args = append_local_launch_arguments(command, ["--stdio"])
     assert json.loads(args[-1]) == {"args": ["--stdio"]}
 
 
@@ -347,14 +359,18 @@ def test_setup_parameter_names_are_case_insensitive():
      ["--name", "--", "--acp", "--stdio", "--", "literal-tail"]),
     (["--name", "--"], ["--name", "--", "--acp", "--stdio"]),
 ])
-def test_options_precede_real_terminator_but_not_option_values(native, expected):
-    args = transport._append_local_launch_arguments(setup_command(native), ["--acp", "--stdio"])
+def test_options_precede_real_terminator_but_not_option_values(
+    native: list[str], expected: list[str],
+) -> None:
+    args = append_local_launch_arguments(setup_command(native), ["--acp", "--stdio"])
     assert json.loads(args[-1])["args"] == expected
 
 
 @pytest.mark.parametrize("copied", [False, True])
 @pytest.mark.parametrize("payload", ["opaque", '{"args":["custom-data"]}'])
-def test_same_basename_custom_setup_retains_opaque_append_contract(tmp_path, payload, copied):
+def test_same_basename_custom_setup_retains_opaque_append_contract(
+    tmp_path: Path, payload: str, copied: bool,
+) -> None:
     script = tmp_path / "default-setup.ps1"
     if copied:
         shutil.copy2(SETUP_SOURCE, script)
@@ -363,12 +379,12 @@ def test_same_basename_custom_setup_retains_opaque_append_contract(tmp_path, pay
     command = setup_command([], script=script)
     command[-1] = payload
     additions = ["--acp", "--stdio"]
-    assert transport._append_local_launch_arguments(command, additions) == command + additions
+    assert append_local_launch_arguments(command, additions) == command + additions
 
 
-def test_missing_custom_setup_is_not_inspected_or_rewritten(tmp_path):
+def test_missing_custom_setup_is_not_inspected_or_rewritten(tmp_path: Path) -> None:
     command = setup_command([], script=tmp_path / "default-setup.ps1")
-    assert transport._append_local_launch_arguments(command, ["--acp"]) == [*command, "--acp"]
+    assert append_local_launch_arguments(command, ["--acp"]) == [*command, "--acp"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows PowerShell setup consumer")
@@ -381,8 +397,9 @@ def test_missing_custom_setup_is_not_inspected_or_rewritten(tmp_path):
     (["--resume=original-head", "--name", "--"], ["--", "literal-tail"]),
 ], ids=["resume", "literal-tail", "terminator-as-name"])
 def test_real_setup_consumer_rejects_old_shape_and_preserves_fixed_arguments(
-    tmp_path, monkeypatch, shell, wrapped, legacy_shape, prefix, tail,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str, wrapped: bool, legacy_shape: bool,
+    prefix: list[str], tail: list[str],
+) -> None:
     executable = shutil.which(shell)
     if executable is None:
         pytest.skip(f"{shell} is unavailable")

@@ -67,13 +67,26 @@ host, not a budget. The design budget is:
 
 | Hook kind | Budget for the hook's own work (after its shell started) |
 |---|---|
-| `preToolUse` / `postToolUse` (runs on every tool call) | 50 ms typical, 100 ms worst case |
+| `preToolUse` / `postToolUse` (runs on every matched tool call) | 50 ms typical, 100 ms worst case |
 | `sessionStart` / `sessionEnd` | 100 ms typical, 250 ms worst case |
 | Fire-and-forget daemon start | the detached spawn call only (under 30 ms); never the daemon's start-up |
 
 The shell start itself (about 210 ms for `powershell.exe` on Windows, see
 [cold-spawn-latency-budget](cold-spawn-latency-budget.md)) is paid once per
 declared hook entry, so merge sibling entries instead of adding new ones.
+A tool hook whose work applies only to some tools declares a `matcher` (a
+regular expression the whole tool name must match) so every other tool call
+starts no shell at all, and a test keeps that matcher equal to the tool sets
+its code acts on. `agent-worktrees` and `copilot-extensions-maintainer` show
+the shape. A plugin with an SDK extension can also serve matched calls in
+the extension process. A hook file cannot skip an entry conditionally, so the
+matched command entry still starts its shell, but it exits before loading
+its script or interpreter under the same launch-time selection.
+`agent-worktrees`' opt-in resident pre-tool and post-tool paths do this. On
+Windows its resident pre-tool path also asks the running monitor to evaluate
+the guards rather than starting an interpreter per call. It falls back to the
+local policy on any doubt, including a monitor whose loaded guard sources differ
+from the caller's.
 Measure changes with [performance-measurement](performance-measurement.md).
 
 ## Redirect chain

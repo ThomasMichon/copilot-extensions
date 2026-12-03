@@ -32,11 +32,14 @@ fresh Git would deny.
 from __future__ import annotations
 
 import collections
+import contextlib
+import contextvars
 import dataclasses
 import os
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +71,18 @@ _CONFIG_ENV = frozenset({
 
 _lock = threading.Lock()
 _entries: collections.OrderedDict[Key, tuple[float, WorktreeStateInfo]] = collections.OrderedDict()
+
+
+@dataclasses.dataclass
+class Verdict:
+    """Whether every probe behind a classification produced reusable output."""
+
+    reusable: bool = True
+
+
+_VERDICT: contextvars.ContextVar[Verdict | None] = contextvars.ContextVar(
+    "classification_reuse_verdict", default=None,
+)
 
 
 def key(path: Path, branch: str, upstream: str, dirty: bool) -> Key | None:
@@ -113,8 +128,15 @@ def lookup(memo_key: Key | None, **current: Any) -> WorktreeStateInfo | None:
     return dataclasses.replace(entry[1], **current)
 
 
-def store(memo_key: Key | None, info: WorktreeStateInfo) -> None:
-    """Memoize a settled result whose inputs did not move while it was computed."""
+def store(memo_key: Key | None, info: WorktreeStateInfo, *, reusable: bool = True) -> None:
+    """Memoize a settled result whose inputs did not move while it was computed.
+
+    A result whose probes were not all :func:`reusable` is never stored, and
+    marks the enclosing :func:`reuse_verdict` too.
+    """
+    if not reusable:
+        refuse()
+        return
     if memo_key is None or info.state not in _MEMOIZABLE:
         return
     if key(Path(memo_key[0]), memo_key[1], memo_key[2], memo_key[3]) != memo_key:
@@ -136,6 +158,29 @@ def reusable(args: tuple[str, ...], probe: subprocess.CompletedProcess[str]) -> 
     if probe.returncode != 0:
         return False
     return args[0] != "cherry" or any(line.startswith("+") for line in probe.stdout.splitlines())
+
+
+@contextlib.contextmanager
+def reuse_verdict() -> Iterator[Verdict]:
+    """Collect, for an outer memo, whether the enclosed classification is reusable.
+
+    The verdict turns ``False`` when the dirty check failed or a branch-level
+    probe produced output :func:`reusable` refuses, so callers apply the same
+    eligibility as :func:`store` even when this memo had no key.
+    """
+    verdict = Verdict()
+    token = _VERDICT.set(verdict)
+    try:
+        yield verdict
+    finally:
+        _VERDICT.reset(token)
+
+
+def refuse() -> None:
+    """Mark the enclosing :func:`reuse_verdict`, if any, as not reusable."""
+    verdict = _VERDICT.get()
+    if verdict is not None:
+        verdict.reusable = False
 
 
 def clear() -> None:

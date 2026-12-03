@@ -278,6 +278,11 @@ class QueueExecutionWakesMixin:
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+            # Unresolved sends are rare; capacity reads must not scan delivered history.
+            conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_{table}_execution_send_state"
+                f" ON {table}(execution_send_state)"
+            )
         from .unresolved_lineage import migrate as migrate_unresolved_lineage
         migrate_unresolved_lineage(conn)
         conn.commit()
@@ -379,7 +384,8 @@ class QueueExecutionWakesMixin:
             if isinstance(wake, RunWaiterWakeOperation) and wake.sender == CLAIM_RELEASE_SENDER:
                 raise TaskError("claim-release bookkeeping must not request execution custody")
             require_execution_admission(
-                conn, task.id, owner_wake=current_wake if table == "wake_outbox" else None,
+                conn, task.id,
+                owner_wake=current_wake if isinstance(current_wake, WakeOperation) else None,
             )
             from .queue_relevance_delivery import closeout_wake
             local_closeout = isinstance(current_wake, WakeOperation) and closeout_wake(conn, current_wake)

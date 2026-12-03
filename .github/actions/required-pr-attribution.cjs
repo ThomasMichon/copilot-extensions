@@ -4,6 +4,7 @@ const path = require("node:path");
 const { Parser, HtmlRenderer } = require("commonmark");
 const { parseFragment } = require("parse5");
 const { RefreshBudget, RefreshLimitError, invoke, paginate } = require("./source-refresh-budget.cjs");
+const { repairLegacyCheckRuns } = require("./legacy-check-runs.cjs");
 
 const HANDLE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const WORKFLOW = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
@@ -239,141 +240,112 @@ function snapshot(pr, peers) {
   })).digest("hex");
 }
 
-function ownedCheck(check, context) {
-  const repositoryUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
-  const runPrefix = repositoryUrl + "/actions/runs/";
-  const canonicalCheckUrl = Number.isSafeInteger(check.id) && check.id > 0 &&
-    check.details_url === `${repositoryUrl}/runs/${check.id}`;
-  return check.name === CONTEXT && check.app?.slug === "github-actions" &&
-    /^source-metadata:[a-f0-9]{64}(?::unverified)?(?::superseded)?$/.test(check.external_id || "") &&
-    typeof check.details_url === "string" && (canonicalCheckUrl ||
-      (check.details_url.startsWith(runPrefix) && /^[0-9]+$/.test(check.details_url.slice(runPrefix.length))));
+// Required results are commit statuses, not API-created check runs: GitHub
+// attaches a GITHUB_TOKEN check run to an arbitrary Actions check suite on the
+// commit, and it stops counting toward the required context once that suite's
+// workflow reruns. The latest status per context is the one that counts.
+const STATUS_CREATOR = "github-actions[bot]";
+const PENDING = "Validating current source metadata.";
+const SUPERSEDED = "Source metadata changed or could not be verified; this result is superseded.";
+
+function runUrl(context) {
+  return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
 }
 
-async function reconcilePR(github, context, number, budget, pause) {
+// The description carries a short snapshot digest so an unchanged decision is
+// recognized without rewriting it; it never carries PR metadata itself.
+function target(context, observed) {
+  const tag = ` [${observed.snapshot.slice(-16)}]`;
+  if (!observed.error) return { state: "success", description: "Source attribution verified." + tag, target_url: runUrl(context) };
+  const limit = 140 - tag.length;
+  const message = observed.error.length > limit ? observed.error.slice(0, limit - 3) + "..." : observed.error;
+  return {
+    state: "failure", description: message + tag,
+    target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/blob/dev/CONTRIBUTING.md#required-source-attribution-on-dev-prs`,
+  };
+}
+
+function setStatus(github, context, budget, sha, status, cleanup = false) {
+  return invoke(budget, () => github.rest.repos.createCommitStatus({
+    ...context.repo, sha, context: CONTEXT, target_url: runUrl(context), ...status,
+  }), cleanup);
+}
+
+async function latestStatus(github, context, budget, sha) {
+  const { data } = await invoke(budget, () => github.rest.repos.listCommitStatusesForRef({
+    ...context.repo, ref: sha, per_page: 100,
+  }));
+  // Statuses are listed newest first; only the newest for this context counts.
+  const latest = data.find((status) => status.context === CONTEXT);
+  return latest?.creator?.login === STATUS_CREATOR ? latest : null;
+}
+
+// With boundHead, the caller holds that head's lock: a PR that has moved to
+// another head is left untouched rather than written outside the lock.
+async function reconcilePR(github, context, number, budget, boundHead, core) {
   const initial = await currentPR(github, context, number, budget);
   if (initial.state !== "open" || initial.base.ref !== "dev") {
     throw new Error("Scoped source refresh requires a current open dev pull request.");
   }
-  const observed = await headPolicy(github, context, number, initial.head.sha, budget);
-  if (observed.pr.head.sha !== initial.head.sha || observed.pr.state !== "open" ||
+  if (boundHead !== undefined && initial.head.sha !== boundHead) return false;
+  const sha = initial.head.sha;
+  const observed = await headPolicy(github, context, number, sha, budget);
+  if (observed.pr.head.sha !== sha || observed.pr.state !== "open" ||
       observed.pr.base.ref !== "dev") throw new Error("Scoped pull request metadata changed; retry the check.");
-  const ownedRuns = async () => (await paginate(budget, github, github.rest.checks.listForRef, {
-    ...context.repo, ref: initial.head.sha, check_name: CONTEXT, filter: "all", per_page: 100,
-  })).filter((check) => ownedCheck(check, context));
-  const owned = await ownedRuns();
-  const priorStates = new Map(owned.map((check) => [check.id, {
-    external_id: check.external_id, status: check.status, conclusion: check.conclusion,
-  }]));
-  const sameState = (check, state) => state && check.external_id === state.external_id &&
-    check.status === state.status && (check.conclusion ?? null) === (state.conclusion ?? null);
-  // Every attempted rewrite needs a reserved failure write, even if its response is lost.
-  budget.protectPending(owned.length);
-  const attempted = [];
-  let created;
+  const unchanged = async () =>
+    (await headPolicy(github, context, number, sha, budget)).snapshot === observed.snapshot;
+  const result = target(context, observed);
+  const repair = () => repairLegacyCheckRuns({
+    github, context, core, sha, name: CONTEXT, ok: result.state === "success", summary: result.description,
+    invoke: (operation) => budget.request(operation),
+  });
+  budget.protectPending();
   let stable = false;
-  const output = {
-    title: "Required source attribution",
-    summary: observed.error ? `${observed.error}\n\n${REPAIR}` : "Required source metadata check completed.",
-  };
-  const failure = {
-    title: "Required source attribution",
-    summary: "Source metadata changed or could not be verified; this result is superseded.",
-  };
   try {
-    if ((await headPolicy(github, context, number, initial.head.sha, budget)).snapshot !== observed.snapshot) {
-      throw new Error("Scoped pull request metadata changed; retry the check.");
+    if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
+    await setStatus(github, context, budget, sha, { state: "pending", description: PENDING });
+    if (result.state === "success") await repair();
+    if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
+    await setStatus(github, context, budget, sha, result);
+    // A concurrent writer's newer status would silently replace this result.
+    const latest = await latestStatus(github, context, budget, sha);
+    if (latest?.state !== result.state || latest.description !== result.description) {
+      throw new Error("Source attribution status changed during reconciliation; retry the check.");
     }
-    created = await invoke(budget, () => github.rest.checks.create({
-      ...context.repo, name: CONTEXT, head_sha: initial.head.sha,
-      external_id: observed.snapshot, status: "in_progress",
-      details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-      output: { title: output.title, summary: "Validating current source metadata." },
-    }));
-    priorStates.set(created.data.id, {
-      external_id: observed.snapshot, status: "in_progress", conclusion: null,
-    });
-    for (const check of owned) {
-      attempted.push(check.id);
-      await invoke(budget, () => github.rest.checks.update({
-        ...context.repo, check_run_id: check.id, external_id: observed.snapshot,
-        status: "completed", conclusion: observed.error ? "failure" : "success", output,
-      }));
-    }
-    if ((await headPolicy(github, context, number, initial.head.sha, budget)).snapshot !== observed.snapshot) {
-      throw new Error("Scoped pull request metadata changed; retry the check.");
-    }
-    const target = {
-      external_id: observed.snapshot, status: "completed",
-      conclusion: observed.error ? "failure" : "success",
-    };
-    for (let attempt = 0; ; attempt++) {
-      try {
-        await invoke(budget, () => github.rest.checks.update({
-          ...context.repo, check_run_id: created.data.id, ...target, output,
-        }));
-        break;
-      } catch (error) {
-        // A returned 404 is a known refusal, not a lost write response.
-        if (error?.status !== 404 || attempt === 2) throw error;
-        await pause(1000);
-        if ((await headPolicy(github, context, number, initial.head.sha, budget)).snapshot !== observed.snapshot) {
-          throw new Error("Scoped pull request metadata changed; retry the check.");
-        }
-      }
-    }
-    const expected = new Set([...owned.map((check) => check.id), created.data.id]);
-    for (let attempt = 0; ; attempt++) {
-      const confirmed = await ownedRuns();
-      const changed = confirmed.some((check) => !expected.has(check.id) ||
-        (!sameState(check, target) && !sameState(check, priorStates.get(check.id))));
-      if (changed) throw new Error("Owned source check series changed during reconciliation; retry the check.");
-      if (confirmed.length === expected.size && new Set(confirmed.map((check) => check.id)).size === expected.size &&
-          confirmed.every((check) => sameState(check, target))) break;
-      if (attempt === 2) {
-        throw new Error("Owned source check series visibility did not settle during reconciliation; retry the check.");
-      }
-      await pause(1000);
-      if ((await headPolicy(github, context, number, initial.head.sha, budget)).snapshot !== observed.snapshot) {
-        throw new Error("Scoped pull request metadata changed; retry the check.");
-      }
-    }
-    stable = (await headPolicy(github, context, number, initial.head.sha, budget)).snapshot === observed.snapshot;
-    if (!stable) throw new Error("Scoped pull request metadata changed; retry the check.");
+    // Metadata is revalidated after the read-back so a same-head peer that
+    // joined while it was in flight still supersedes the result.
+    if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
+    stable = true;
   } finally {
     try {
       if (!stable) {
-        const failures = [];
-        const cleanup = async (operation) => {
-          try { await invoke(budget, operation, true); } catch (error) { failures.push(error); }
-        };
-        await cleanup(() => github.rest.checks.create({
-          ...context.repo, name: CONTEXT, head_sha: initial.head.sha,
-          external_id: observed.snapshot + ":superseded", status: "completed", conclusion: "failure",
-          details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-          output: failure,
-        }));
-        for (const id of [...attempted, ...(created ? [created.data.id] : [])]) {
-          await cleanup(() => github.rest.checks.update({
-            ...context.repo, check_run_id: id, status: "completed", conclusion: "failure",
-            external_id: observed.snapshot + ":superseded", output: failure,
-          }));
+        try {
+          await setStatus(github, context, budget, sha, { state: "failure", description: SUPERSEDED }, true);
+        } catch (error) {
+          throw new AggregateError([error], "Scoped source refresh failure fencing is incomplete.");
         }
-        if (failures.length) throw new AggregateError(failures, "Scoped source refresh failure fencing is incomplete.");
       }
     } finally { budget.release(); }
   }
+  if (result.state !== "success") await repair();
+  return true;
 }
 
-async function backfill({ github, context, core, head, pullRequest, requestLimit = 950,
+async function backfill({ github, context, core, head, pullRequest, boundHead, requestLimit = 950,
   pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+  if (boundHead !== undefined && (pullRequest === undefined ||
+      typeof boundHead !== "string" || !/^[a-f0-9]{40}$/.test(boundHead))) {
+    throw new Error("Invalid or conflicting scoped pull request metadata.");
+  }
   if (pullRequest !== undefined) {
     if (!/^[1-9][0-9]*$/.test(String(pullRequest)) || !Number.isSafeInteger(Number(pullRequest)) ||
         head !== undefined || context.payload.inputs?.promotion_sha || context.payload.inputs?.promotion_run) {
       throw new Error("Invalid or conflicting scoped pull request metadata.");
     }
-    await reconcilePR(github, context, Number(pullRequest), new RefreshBudget(requestLimit), pause);
-    core.info("Selected dev pull request source metadata checks reconciled.");
+    const reconciled = await reconcilePR(github, context, Number(pullRequest),
+      new RefreshBudget(requestLimit), boundHead, core);
+    core.info(reconciled ? "Selected dev pull request source metadata checks reconciled." :
+      "Selected dev pull request moved off the bound head; its new head's own signal reconciles it.");
     return;
   }
   if (head !== undefined && (typeof head !== "string" || !/^[a-f0-9]{40}$/.test(head))) {
@@ -416,70 +388,29 @@ async function refreshPR(github, context, listed, pause, budget, head) {
   for (let attempt = 0; attempt < 3; attempt++) {
     budget.protectPending();
     let pr = listed;
-    let externalId = "source-metadata:" + DEFINITION + ":unverified";
-    let created;
     try {
       const observed = await headPolicy(github, context, listed.number, listed.head.sha, budget);
       pr = observed.pr;
-      externalId = observed.snapshot;
       if (pr.state !== "open" || pr.base.ref !== "dev" ||
           (head !== undefined && pr.head.sha !== head)) { stable = true; break; }
-      const { data } = await invoke(budget, () => github.rest.checks.listForRef({
-        ...context.repo, ref: pr.head.sha, check_name: CONTEXT, per_page: 100,
-      }));
-      const latest = data.check_runs.filter((check) => ownedCheck(check, context))
-        .sort((a, b) => b.id - a.id)[0];
-      if (latest?.external_id === externalId && latest.status === "completed" &&
-          latest.conclusion === (observed.error ? "failure" : "success")) {
-        if ((await headPolicy(github, context, listed.number, pr.head.sha, budget)).snapshot === externalId) { stable = true; break; }
+      const unchanged = async () =>
+        (await headPolicy(github, context, listed.number, pr.head.sha, budget)).snapshot === observed.snapshot;
+      const result = target(context, observed);
+      const latest = await latestStatus(github, context, budget, pr.head.sha);
+      if (latest?.state === result.state && latest.description === result.description) {
+        if (await unchanged()) { stable = true; break; }
         continue;
       }
       await pause(1000);
-      created = await invoke(budget, () => github.rest.checks.create({
-        ...context.repo, name: CONTEXT, head_sha: pr.head.sha,
-        external_id: externalId, status: "in_progress",
-        details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-        output: {
-          title: "Required source attribution",
-          summary: "Validating current source metadata.",
-        },
-      }));
-      if ((await headPolicy(github, context, listed.number, pr.head.sha, budget)).snapshot === externalId) {
-        await invoke(budget, () => github.rest.checks.update({
-          ...context.repo, check_run_id: created.data.id, status: "completed",
-          conclusion: observed.error ? "failure" : "success",
-          output: {
-            title: "Required source attribution",
-            summary: observed.error ? `${observed.error}\n\n${REPAIR}` : "Required source metadata check completed.",
-          },
-        }));
-        stable = (await headPolicy(github, context, listed.number, pr.head.sha, budget)).snapshot === externalId;
+      await setStatus(github, context, budget, pr.head.sha, { state: "pending", description: PENDING });
+      if (await unchanged()) {
+        await setStatus(github, context, budget, pr.head.sha, result);
+        stable = await unchanged();
       }
     } finally {
       try {
         if (!stable) {
-          const invalidated = {
-            ...context.repo, name: CONTEXT, head_sha: pr.head.sha,
-            external_id: externalId + ":superseded",
-            status: "completed", conclusion: "failure",
-            details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-            output: {
-              title: "Required source attribution",
-              summary: "Source metadata changed or could not be verified; this result is superseded.",
-            },
-          };
-          await invoke(budget, () => github.rest.checks.create(invalidated), true);
-          if (created) {
-            const original = await invoke(budget, () => github.rest.checks.get({
-              ...context.repo, check_run_id: created.data.id,
-            }), true);
-            if (original.data.status !== "completed") {
-              await invoke(budget, () => github.rest.checks.update({
-                ...context.repo, check_run_id: created.data.id, status: "completed", conclusion: "failure",
-                output: invalidated.output,
-              }), true);
-            }
-          }
+          await setStatus(github, context, budget, pr.head.sha, { state: "failure", description: SUPERSEDED }, true);
         }
       } finally { budget.release(); }
     }

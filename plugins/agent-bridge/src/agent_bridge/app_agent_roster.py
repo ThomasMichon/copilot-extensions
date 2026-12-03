@@ -9,6 +9,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .agent_registry_cache import AgentRosterCache
 
 log = logging.getLogger("agent-bridge")
 
@@ -16,10 +21,10 @@ log = logging.getLogger("agent-bridge")
 class _RosterHosting:
     """Keep the cache's original discovery operations beyond cancelled joiners."""
 
-    def __init__(self, cache):
+    def __init__(self, cache: AgentRosterCache) -> None:
         self.cache = cache
-        self.discoveries = set()
-        self.stopping = None
+        self.discoveries: set[asyncio.Task[None]] = set()
+        self.stopping: asyncio.Task[None] | None = None
         prior = cache._discovery_task
         self.unknown_discovery = (
             cache._discovery_generation > 1
@@ -30,23 +35,25 @@ class _RosterHosting:
         if prior is not None:
             if (
                 not prior.done()
-                and inspect.getcoroutinestate(prior.get_coro()) == inspect.CORO_CREATED
+                and inspect.getcoroutinestate(
+                    prior.get_coro(),  # type: ignore[arg-type]
+                ) == inspect.CORO_CREATED
             ):
                 prior.cancel()
                 self._retain(prior, lambda: False)
             else:
                 self._retain(prior, lambda: True)
                 if not prior.done():
-                    async def join_prior():
+                    async def join_prior() -> None:
                         await asyncio.shield(prior)
 
                     cache._discovery_task = asyncio.create_task(join_prior())
         original = cache._do_scan_discovery
 
-        async def discover(generation):
+        async def discover(generation: int) -> None:
             dispatched = False
 
-            async def operation():
+            async def operation() -> None:
                 nonlocal dispatched
                 if cache._stopping or generation != cache._discovery_generation:
                     return
@@ -57,12 +64,14 @@ class _RosterHosting:
             self._retain(owner, lambda: dispatched)
             return await asyncio.shield(owner)
 
-        cache._do_scan_discovery = discover
+        cache._do_scan_discovery = discover  # type: ignore[method-assign]
 
-    def _retain(self, owner, dispatched):
+    def _retain(
+        self, owner: asyncio.Task[None], dispatched: Callable[[], bool],
+    ) -> None:
         self.discoveries.add(owner)
 
-        def completed(task):
+        def completed(task: asyncio.Task[None]) -> None:
             if task.cancelled() and dispatched():
                 log.warning("Discovery owner cancelled; retaining unknown native completion")
                 return
@@ -72,18 +81,18 @@ class _RosterHosting:
 
         owner.add_done_callback(completed)
 
-    async def _stop(self):
+    async def _stop(self) -> None:
         # Retained native results must still pass the cache's original token
         # check; a stopped generation must never publish a belated report.
         if not self.cache._stopping:
             self.cache._discovery_generation += 1
         await self.cache.stop()
 
-    async def stop(self, *, settle):
+    async def stop(self, *, settle: bool) -> None:
         if self.stopping is None:
             self.stopping = asyncio.create_task(self._stop())
-        cancellation = None
-        failure = None
+        cancellation: asyncio.CancelledError | None = None
+        failure: Exception | None = None
         while True:
             try:
                 await asyncio.shield(self.stopping)
@@ -107,7 +116,7 @@ class _RosterHosting:
             raise failure
 
     @property
-    def pending(self):
+    def pending(self) -> bool:
         native = self.cache._provider_work
         return (
             self.unknown_discovery
@@ -118,7 +127,7 @@ class _RosterHosting:
         )
 
 
-async def start_agent_roster_cache(app, resolver, cfg) -> None:
+async def start_agent_roster_cache(app: Any, resolver: Any, cfg: Any) -> None:
     """Start the Phase 3b agent-roster cache for ``resolver`` and block
     until it warms up -- gates readiness so a zero-downtime cutover never
     promotes a generation whose cache hasn't completed its own first scan.
@@ -141,6 +150,7 @@ async def start_agent_roster_cache(app, resolver, cfg) -> None:
     await stop_agent_roster_cache(app, settle=False)
     roster_cache = AgentRosterCache(
         resolver, refresh_interval=cfg.agent_roster_cache_interval,
+        idle_refresh_interval=getattr(cfg, "agent_roster_cache_idle_interval", None),
     )
     roster_cache._hosting_custody = _RosterHosting(roster_cache)
     app.state.agent_roster_cache = roster_cache
@@ -172,20 +182,22 @@ async def start_agent_roster_cache(app, resolver, cfg) -> None:
             )
 
 
-async def stop_agent_roster_cache(app, *, settle=True) -> None:
+async def stop_agent_roster_cache(app: Any, *, settle: bool = True) -> None:
     roster_cache = getattr(app.state, "agent_roster_cache", None)
     if roster_cache is not None:
         custody = getattr(roster_cache, "_hosting_custody", None)
         if custody is None:
             custody = roster_cache._hosting_custody = _RosterHosting(roster_cache)
-        retired = getattr(app.state, "retiring_agent_rosters", None)
-        if retired is None:
-            retired = app.state.retiring_agent_rosters = []
-        if custody not in retired:
-            retired.append(custody)
-    retired = getattr(app.state, "retiring_agent_rosters", [])
-    cancellation = None
-    failure = None
+        retiring: list[_RosterHosting] | None = getattr(
+            app.state, "retiring_agent_rosters", None,
+        )
+        if retiring is None:
+            retiring = app.state.retiring_agent_rosters = []
+        if custody not in retiring:
+            retiring.append(custody)
+    retired: list[_RosterHosting] = getattr(app.state, "retiring_agent_rosters", [])
+    cancellation: asyncio.CancelledError | None = None
+    failure: Exception | None = None
     try:
         for custody in tuple(retired):
             try:

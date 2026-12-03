@@ -26,9 +26,12 @@ WORKTREE_CHANGE_CAPABILITY = "worktree-change-v1"
 WORKTREE_CHANGE_KIND = "worktreeChanged"
 MIXED_BATCH_MUTATION_CAPABILITY = "mixed-hook-batch-mutation-v1"
 NATIVE_TOOL_POLICY_CAPABILITY = "native-tool-policy-v1"
+# A native pre-tool request carrying policyRevision is refused unless it matches
+# the policy sources this resident loaded.
+NATIVE_TOOL_POLICY_REVISION_CAPABILITY = "native-tool-policy-revision-v1"
 _CAPABILITIES = [
     "session-lifecycle-v1", "session-start-source-v1", "session-end-source-v1",
-    NATIVE_TOOL_POLICY_CAPABILITY,
+    NATIVE_TOOL_POLICY_CAPABILITY, NATIVE_TOOL_POLICY_REVISION_CAPABILITY,
 ]
 
 

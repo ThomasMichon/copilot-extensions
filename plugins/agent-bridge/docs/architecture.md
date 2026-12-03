@@ -522,6 +522,7 @@ control envelope instead of changing the aggregate response shape.
 
 ```
 GET    /health                           # Service health (no auth); includes aggregate ssh_carriers health/counts, never payloads or SSH details
+GET    /health?probe=liveness            # Constant liveness body for the serving watchdog; no slot, carrier or writer observation
 ```
 
 ### Admin / Deployment
@@ -802,6 +803,16 @@ not the transport Bridge uses internally or a replacement for durable TCP ACKs.
   off exponentially up to five minutes. An idle, unwatched session that keeps
   failing background recovery is parked dormant instead of hammering an
   unreachable target forever; an explicit `resume` or later `send` wakes it.
+- **An idle daemon's heartbeat stays in memory.** The heartbeat still ticks
+  every 15 seconds so reattach and wedge reconciliation keep their latency for
+  any active work. When no session is RUNNING, holds a client, or has a retained
+  non-terminal Session Host record, its maintenance steps are provable no-ops,
+  so the tick skips them along with their governance rechecks. Owned cold
+  recovery then repeats every 60 seconds after its last full pass instead of on
+  every tick; the transition that makes cold recovery ready still runs a pass
+  immediately. While idle, retrying a retained outage (a refused resume, or one
+  whose background recovery was just re-enabled) therefore waits up to 60
+  seconds rather than 15.
 - **Active turns are preserved across frontend restarts when the Session Host
   survives.** A streaming `send`/`read`/`wait` reconnects through the routing
   table and resumes from the caller's acked delivery cursor. If a host is
@@ -1077,6 +1088,12 @@ the watchdog retries after a doubling wait (capped at 300s), resetting the wait
 and decline count after any healthy probe. After four consecutive declines with
 no healthy probe it hard-exits without a replacement, and recovery then waits
 for a later ensure.
+The watchdog's probe requests `/health?probe=liveness`. It still crosses the
+listener, accept loop, middleware and event loop, so listener loss and loop
+stalls fail it exactly as before, but it skips the full response's slot,
+carrier and worktree-writer observations and does not wait on the default
+thread pool. The 5-second Windows cadence therefore costs one loopback request
+per tick instead of a full filesystem observation (720 per hour).
 The delayed Windows helper runs the module in its already-admitted process,
 preserving its native PID and instance custody; Windows CRT `exec` would create
 a different PID carrying stale admission metadata. POSIX retains `exec`.
