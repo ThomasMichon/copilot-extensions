@@ -7,14 +7,16 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from agent_logger.config import Config
-from agent_logger.sync import events_prune
+from agent_logger.sync import compact, events_prune
 
 
 def _event(
     idx: int,
     ev_type: str,
-    data: dict,
+    data: dict[str, object],
     *,
     parent: str | None = None,
 ) -> str:
@@ -30,7 +32,7 @@ def _event(
     )
 
 
-def _assistant_data(text: str, *, payload_size: int = 2048) -> dict:
+def _assistant_data(text: str, *, payload_size: int = 2048) -> dict[str, object]:
     return {
         "messageId": f"msg-{text}",
         "content": text,
@@ -133,7 +135,7 @@ def test_active_writer_guard_skips_recently_modified_file(tmp_path: Path) -> Non
 
 
 def test_compress_finalized_worktree_events_fails_closed_and_filters_roster(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     copilot_dir = tmp_path / ".copilot"
     state_root = copilot_dir / "session-state"
@@ -183,7 +185,7 @@ def test_compress_finalized_worktree_events_fails_closed_and_filters_roster(
     assert "reasoningBlocks" in ev_finalized.read_text(encoding="utf-8")
 
     # 2. With authoritative roster containing only active_wt, only s-finalized compresses.
-    roster = {events_prune._normalize_path(active_wt)}
+    roster = {compact._normalize_path(active_wt)}
     res = events_prune.compress_finalized_worktree_events(
         cfg, min_size_mb=0.0, dry_run=False, tracked_paths=roster
     )
@@ -201,7 +203,11 @@ def test_compress_finalized_worktree_events_fails_closed_and_filters_roster(
     assert "reasoningBlocks" in ev_plain.read_text(encoding="utf-8")
 
 
-def test_cli_prune_reasoning_session_dry_run_and_apply(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_cli_prune_reasoning_session_dry_run_and_apply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     from agent_logger.sync import engine
 
     copilot_dir = tmp_path / ".copilot"

@@ -155,7 +155,7 @@ def session_is_idle(
     return (now - st.st_mtime) >= min_idle_seconds
 
 
-def _is_applied_compaction(ev: dict) -> bool:
+def _is_applied_compaction(ev: dict[str, object]) -> bool:
     if ev.get("type") != "session.compaction_complete":
         return False
     data = ev.get("data")

@@ -17,9 +17,15 @@ import os
 import sys
 from pathlib import Path
 
+from typing import Any
+
 from agent_logger.config import Config, load_config
 from agent_logger.segmenter.platform import detect_machine
 from agent_logger.sync import protection_engine as _pe
+from agent_logger.sync.health import (
+    MAX_DEFERRED_FILE_SAMPLES,
+    MAX_DEFERRED_PATH_CHARS,
+)
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.automation import automation_disabled as _automation_disabled
 from agent_logger.sync.log_archive_cli import run_compact_logs
@@ -27,11 +33,7 @@ from agent_logger.sync.log_reclamation_runtime import (
     prepare_reclamation, report_reclamation, validate_reclamation_context,
 )
 from agent_logger.sync.process_logs import sync_process_logs
-from agent_logger.sync.meta import (
-    MAX_DEFERRED_FILE_SAMPLES,
-    MAX_DEFERRED_PATH_CHARS,
-    status_text as _status_text,
-)
+from agent_logger.sync.meta import status_text as _status_text
 from agent_logger.sync.notify import post_notify
 from agent_logger.sync.origin import classify_for_sync, effective_harness
 from agent_logger.sync.source_metadata import mark_source as _mark_source
@@ -44,7 +46,7 @@ def _machine(cfg: Config) -> str:
     return cfg.machine_name or detect_machine()
 
 
-def _included_sessions(source, allowlist: list[str],
+def _included_sessions(source: Path, allowlist: list[str],
                        fail_closed: bool = False,
                        effective: list[str] | None = None,
                        machine: str = "",
@@ -88,7 +90,7 @@ def _all_session_ids(source: Path) -> list[str]:
 
 
 def _record_push_result(
-    tracker, snapshot: dict[str, str], result, unfiltered: bool, index_snapshot: str | None,
+    tracker: Any, snapshot: dict[str, str], result: Any, unfiltered: bool, index_snapshot: str | None,
 ) -> None:
     """After a successful push, persist only sessions that fully transferred.
 
@@ -123,14 +125,14 @@ def _record_push_result(
 
 def _push_incremental(
     cfg: Config,
-    target,
+    target: Target,
     source: Path,
     machine: str,
     include: set[str] | None,
     *,
     force_full: bool,
     verbose: bool,
-):
+) -> Any:
     """Resolve the actual push(es) for one sync pass via the change tracker.
 
     Incremental by default: only sessions whose local signature changed
@@ -155,7 +157,7 @@ def _push_incremental(
         return target.push(source, machine, include)
 
     pp = _pe.ProtectedPass(target)
-    tracker = pp.change_tracker(resolve_db_path(settings["db_path"], cfg.home))
+    tracker = pp.change_tracker(resolve_db_path(settings["db_path"], cfg.home))  # type: ignore[no-untyped-call]
     # The repo-scope business filter (allowlist/denylist), not a transport
     # batching artifact -- `batch_mode` on target.push tells the target "this
     # explicit session set is only a size-bounded slice of what would
@@ -249,7 +251,7 @@ def _push_incremental(
         f"full reconciliation: {len(all_ids)} session(s) in {batch_count} batch(es)"
         if all_ids else "full reconciliation: nothing to push"
     )
-    return pp.finish(PushResult(
+    return pp.finish(PushResult(  # type: ignore[no-untyped-call]
         ok=True,
         detail=detail,
         file_count=total_files,
@@ -343,7 +345,7 @@ def run_sync(
         from agent_logger.usage_capture import capture_for_sync
 
         accounting_complete, accounting_failed = timed_call("accounting", capture_for_sync, cfg, include, verbose=verbose)
-        compaction = _pe.compaction_enabled(cfg)
+        compaction = _pe.compaction_enabled(cfg)  # type: ignore[no-untyped-call]
 
         # On-device compaction (before the push): archive cold, in-scope,
         # untracked local sessions into the compressed store and reclaim their
