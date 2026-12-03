@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn, cast
@@ -13,6 +14,7 @@ import pytest
 from agent_vault import service, service_generation as generation
 from agent_vault import service_predecessor as predecessor
 from agent_vault.rendezvous import Endpoint
+from agent_vault.service_handoff import AuthReceiver
 from agent_vault.service_connections import VaultConnections
 
 
@@ -106,7 +108,7 @@ def _gated_incoming(
     incoming.previous = cast(Endpoint, SimpleNamespace(pid=os.getpid() + 1))
     incoming.aliases_after_exit = True
     incoming.predecessor_retirement = "grace"
-    incoming.predecessor_deadline = generation.time.monotonic() + 30
+    incoming.predecessor_deadline = time.monotonic() + 30
 
     async def close_handoff() -> None:
         closed[0] = True
@@ -129,9 +131,12 @@ def test_captured_legacy_writer_outside_lease_is_excluded_until_bound(
         asyncio.run(incoming.tick())
         assert incoming.has_writer and not closed[0]
         assert incoming.service._runtime_can_work is False
-        incoming.predecessor_deadline = generation.time.monotonic() - 1
-        assert not incoming._legacy_writer_pending()
-        incoming.predecessor_deadline = generation.time.monotonic() + 30
+        # Grace expiry with refused retirement (live backend work) keeps exclusion.
+        incoming.predecessor_deadline = time.monotonic() - 1
+        incoming.predecessor_retirement = "refused-live-workers"
+        assert incoming._legacy_writer_pending()
+        asyncio.run(incoming.tick())
+        assert not closed[0]
         exited[0] = True
         asyncio.run(incoming.tick())
         assert closed[0]
@@ -147,7 +152,7 @@ def test_successor_waits_for_donor_auth_sent_after_lease_release(
     incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
     done = [False]
     released = [True]
-    incoming.receiver = cast(generation.AuthReceiver, SimpleNamespace(
+    incoming.receiver = cast(AuthReceiver, SimpleNamespace(
         task=SimpleNamespace(done=lambda: done[0]),
         writer_released=lambda: released[0],
     ))
@@ -163,12 +168,38 @@ def test_successor_waits_for_donor_auth_sent_after_lease_release(
             incoming.writer.release()
 
 
+def test_captured_donor_released_after_grace_still_gets_settle_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive, closed = [True], [False]
+    incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
+    incoming.predecessor_deadline = time.monotonic() - 1
+    incoming.predecessor_retirement = "refused-live-workers"
+    incoming.predecessor = cast(predecessor.Predecessor, SimpleNamespace(
+        custody=None, exited=lambda: False,
+    ))
+    done = [False]
+    incoming.receiver = cast(AuthReceiver, SimpleNamespace(
+        task=SimpleNamespace(done=lambda: done[0]), writer_released=lambda: True,
+    ))
+    try:
+        asyncio.run(incoming.tick())
+        assert incoming.has_writer and not closed[0]
+        assert incoming._handoff_pending()
+        done[0] = True
+        asyncio.run(incoming.tick())
+        assert closed[0]
+    finally:
+        if incoming.has_writer:
+            incoming.writer.release()
+
+
 def test_uncaptured_donor_handoff_wait_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     alive, closed = [True], [False]
     incoming = _gated_incoming(tmp_path, monkeypatch, alive=alive, closed=closed)
-    incoming.receiver = cast(generation.AuthReceiver, SimpleNamespace(
+    incoming.receiver = cast(AuthReceiver, SimpleNamespace(
         task=SimpleNamespace(done=lambda: False), writer_released=lambda: False,
     ))
     try:

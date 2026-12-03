@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 PROTOCOL = 1
-# Bound for an uncaptured live donor to finish its post-release auth send.
+# Bound, after lease acquisition, for a live donor to finish its post-release auth send.
 HANDOFF_SETTLE_SECONDS = 5.0
 
 
@@ -205,21 +205,19 @@ class ServiceGeneration:
         return True
 
     def _legacy_writer_pending(self) -> bool:
-        """Bounded exclusion of an identity-captured predecessor outside the lease.
+        """Exclude an identity-captured predecessor that may write outside the lease.
 
-        A bare discovery PID never blocks; a captured service owner that has
-        neither released its writer nor exited defers mutable work only until
-        its retirement grace deadline.
+        A bare discovery PID never blocks. A captured service owner defers
+        mutable work until it exits or sends its release receipt; a refused
+        retirement does not end that exclusion.
         """
         predecessor = self.predecessor
-        if (
+        return not (
             predecessor is None
-            or self.predecessor_retirement not in {"not-requested", "grace"}
+            or self.predecessor_retirement in {"exited", "cold-retired"}
             or (self.receiver is not None and self.receiver.writer_released())
             or predecessor.exited()
-        ):
-            return False
-        return not self.predecessor_deadline or time.monotonic() < self.predecessor_deadline
+        )
 
     def _handoff_pending(self) -> bool:
         """Let a donor that released its lease finish sending auth state."""
@@ -230,9 +228,10 @@ class ServiceGeneration:
             or (self.predecessor is not None and self.predecessor.exited())
         ):
             return False
+        settle = self.writer_acquired_at + HANDOFF_SETTLE_SECONDS
         if self.predecessor is not None:
-            return time.monotonic() < self.predecessor_deadline
-        return time.monotonic() < self.writer_acquired_at + HANDOFF_SETTLE_SECONDS
+            settle = max(settle, self.predecessor_deadline)
+        return time.monotonic() < settle
 
     async def _tcp(self, port: int) -> None:
         listener = await asyncio.start_server(

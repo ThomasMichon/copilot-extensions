@@ -200,10 +200,10 @@ unavailable owner/exit proof does not independently block readiness. A bare
 discovery PID never defers admission. An identity-captured predecessor service
 that has neither exited nor sent a release receipt may predate the lease, so the
 incoming generation holds the lease but defers mutable work until that
-predecessor exits, sends the receipt or reaches its retirement grace deadline.
-This bounded exclusion does not qualify an unretired legacy process's later
-behavior; full activation-time exclusion of such writers remains part of the
-authoritative-replacement target. Neither code publication nor
+predecessor exits, sends the receipt or is retired (`exited`/`cold-retired`).
+Grace expiry alone does not end the exclusion: a refused retirement, such as
+`refused-live-workers`, keeps credential work disabled so a pre-lease writer
+with live database work is never overlapped. Neither code publication nor
 a requested termination is reported as full replacement success.
 Interrupted requests have unknown outcomes, not permission
 for blind mutation replay.
@@ -223,8 +223,9 @@ prior senders omit it. Both mixed directions retain auth transfer and shared
 writer-lease exclusion. A donor releases its lease before sending auth state, so
 lease acquisition does not end reception: while the private receive is still
 pending and the donor is alive, the incoming generation defers closing the
-handoff until the predecessor grace deadline (or a short settle window when the
-donor's identity could not be captured). Older incoming readers may still
+handoff until the later of the predecessor grace deadline and a short settle
+window after its own lease acquisition, so a donor that releases after grace
+expiry can still deliver auth state. Older incoming readers may still
 require original process exit when no receipt is available. No CLI syntax or
 auth-payload version is retired.
 
