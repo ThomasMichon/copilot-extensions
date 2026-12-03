@@ -12,6 +12,7 @@ import yaml
 from . import allocation_link_discovery, claims_find_cli, claims_rank, claims_transitive_cli
 from . import config as cfg, machine_identity, pr_config, providers, repo_accounts, tracking
 from . import legacy_wsl_record_locality
+from .pr_ownership import OwnershipSnapshot
 from .providers.base import ProviderError
 
 SCHEMA = "copilot-extensions.repository-pr-sweep"
@@ -131,11 +132,13 @@ def collect_local(repo: str, config: cfg.Config) -> dict[str, Any]:
         )
         return record if proved_path == record_paths[(project, identity)] else None
 
+    ownership = OwnershipSnapshot(admitted_records, resolve_record, local_machine=config.machine)
     for project, record in local:
         root = {
             "project": project, "worktree_id": record.worktree_id,
             "machine": record.execution_machine, "environment": record.platform,
             "codename": record.codename, "status": record.status,
+            "ownership": ownership.observe(record),
         }
         # Rewalking cached descendants must not renew their source freshness.
         checked = read_started

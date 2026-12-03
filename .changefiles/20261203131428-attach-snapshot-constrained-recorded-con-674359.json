@@ -1,0 +1,9 @@
+{
+  "comment": "Attach snapshot-constrained recorded controller evidence to repository PR sweeps",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

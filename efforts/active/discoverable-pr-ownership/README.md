@@ -93,7 +93,7 @@ ownership remain binding.
 - [x] Find and claim the existing public issue; identify the adopted-project
   coverage seam and the already implemented repository sweep.
 - [x] Land this proposal through normal review and required CI.
-- [ ] Map the registered-repository inventory, source worktree tracking,
+- [x] Map the registered-repository inventory, source worktree tracking,
   controller binding and ordinary PR/worktree status consumers; select the
   smallest compatible shared read seam.
 
@@ -166,6 +166,58 @@ Accepted through [#15360](https://github.com/ThomasMichon/copilot-extensions/pul
 Implementation retains the read-only slice and all existing effect boundaries.
 
 ## Journal
+
+### 2026-12-03 - Snapshot-constrained controller evidence implemented
+
+The local sweep now attaches version-one ownership evidence to each root and
+its claims/candidates. Creation provenance, recorded head, explicit controller
+relations and successor lineage remain separate facts. The existing controller
+resolver accepts an injected target reader; ordinary callers keep their prior
+behavior, while the sweep resolves only admitted records and never reads a
+session tree or additional venue. A session-only relation needs one unique
+admitted binding. Foreign, missing, stale and ambiguous evidence stays visible,
+and no stored session ID becomes process-liveness proof.
+
+The optional response field preserves the existing sweep syntax and outer
+version. Older peers may omit it; receivers validate supplied ownership without
+requiring coordinated upgrades. Focused controls cover two PRs from one source,
+actual claim-holder paths, successor versus origin, stale and ambiguous
+controllers, selected-cell locality, unchanged record bytes and legacy/current
+transport shapes. Ordinary status navigation, review/release and packaged
+execution remain separate unfinished work.
+
+### 2026-12-03 - Existing controller and navigation owners mapped
+
+The selected seam is the existing local sweep snapshot: it already admits
+records by machine/environment and joins PR identity by provider authority,
+repository and number. `controller_lineage.controller_findings` owns explicit
+controller and successor resolution; reuse it with snapshot-constrained
+inputs rather than deriving another ownership graph. Session-only relations
+outside that snapshot must remain unavailable, not trigger extra venue or
+session-tree reads.
+
+Ordinary worktree serialization already exposes controller findings and
+tracked PR history. Tracked `pr-status` presents only the active PR by default,
+and explicit-target status forwards to the existing provider snapshot.
+Implement the selected controller observation first, then compose concise
+navigation into the appropriate existing status surface. Keep recorded
+binding distinct from native liveness, origin metadata and held claims;
+keep cheap status separate from an explicit full sweep. No new registry,
+daemon or source-repository adoption is needed.
+
+### 2026-12-03 - Registry coverage merged; controller navigation remains
+
+The coverage slice merged through
+[#15363](https://github.com/ThomasMichon/copilot-extensions/pull/15363)
+as `bb7183fd2e8cacc0a6d67787f650332963fec1c2`, after exact-head Copilot
+approval with no findings and all required checks passing. One ordinary
+rerun refreshed an approval-status evaluation that preceded the review.
+Managed completion verified the merge without bypassing the review gate;
+the source worktree reconciled to the merged commit.
+
+The next slice maps the existing controller and status consumers, then
+adds read-only navigation through their shared ownership evidence. Release,
+packaged execution and the remaining Plan/Validation items stay open.
 
 ### 2026-12-03 - Source-only registry coverage implemented
 
