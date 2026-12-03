@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import config as cfg, output, pr_ops, tracking, worktree_identity
-from . import context_cli, pr_config
+from . import context_cli, pr_config, pr_ownership_status
 
 if TYPE_CHECKING:
     from .pr_selected_publication import Publication
@@ -462,6 +462,7 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
         config=config,
         prcfg=actor_flow.pr_config,
     )
+    result["ownership"] = pr_ownership_status.read_status(worktree_id, config)
     flow = actor_flow.flow
     result["flow"] = {
         "profile": flow.profile,
@@ -515,6 +516,7 @@ def cmd_pr_status(args: argparse.Namespace) -> int:
             f"permission: {permission}; {actor_flow.resolution})"
         )
     print(f"  flow:     {flow_detail} -- {flow.summary}")
+    pr_ownership_status.emit_status(result["ownership"])
     if reminder is not None:
         print(reminder.text(), file=sys.stderr)
     if not result.get("has_pr"):

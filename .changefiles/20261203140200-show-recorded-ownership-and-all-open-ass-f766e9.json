@@ -1,0 +1,9 @@
+{
+  "comment": "Show recorded ownership and all open associations in ordinary PR status",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
