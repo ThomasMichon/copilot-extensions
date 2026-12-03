@@ -9,17 +9,22 @@ work queue, source-admission exception or closure oracle.
 
 The [canonical citation audit and verified author correction](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
 and [exact finite frame](graph/canonical-citation-audit-20261202.json) distinguish
-twelve supported campaign explanations, three owner-terminal observations and
-one independently corrected other-contributor retirement. #9323 is verified
+fifty-four supported campaign explanations, five owner-terminal observations and
+one independently corrected other-contributor retirement across sixty primary
+cases. #9323 is verified
 OPEN/REOPENED with one exact disclosed correction; its original, assignments
 and #9295 receiving work remain unchanged. Withdraw one historical credit,
 not the earlier thirteen corrections again. The complete paired 15:06:12
 America/Los_Angeles observation is **598 OPEN**, 278 original and 320 inflow:
 only #9323 arrived since 597, with no other arrival or departure.
-Four positive-reference differences and twelve canonical
-citation cases were read whole; the remaining forty-four citation leads are
-separate from the older fifty-six marker-index gaps. Neither set is a new
-whole-open census or universal unmarked-closure proof.
+Four positive-reference differences and all fifty-six canonical citation
+cases were read whole with their complete discussions. The citation set alone
+partitions into 43 supported completed explanations, seven supported tracking
+retirements, five attributed owner contexts and the already corrected #9323.
+Specific original admissions remain separate from held raw captures, product
+sources and containing copies. The older fifty-six marker-index gaps and the
+separately reported publication-policy blocker remain; this is neither a fresh
+whole-open census nor universal unmarked-closure proof.
 
 The [two-arrival source correspondence and later assessment](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
 retain #15261's last-qualified startup-policy contract and #15268's actual source

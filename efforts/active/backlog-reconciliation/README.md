@@ -6089,6 +6089,12 @@ sources, transferring owners or turning partial/planning gains into completion.
   original and 320 inflow, with only that restoration and no departure.
   The new fifty-six canonical-citation leads are not the older fifty-six
   marker-index gaps, and neither index proves universal unmarked coverage.
+  The later whole-original/discussion audit classifies all fifty-six citation
+  leads: 43 supported `COMPLETED` explanations, seven supported `NOT_PLANNED`
+  retirements, five attributed owner contexts and the already restored #9323.
+  Specific prior original admissions distinguish held raw captures from live
+  qualified reports; no product-source, containing-copy or resource hold is
+  released. This adds no issue effect, final verification unit or fresh census.
   The [two qualified arrivals and Bridge source correspondence](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
   retain #15261's unmerged startup-policy contract and compare both #15268
   clauses with actual #15269 delivery, current source and focused regression
@@ -7856,6 +7862,10 @@ incumbent parent check state remains unchanged.
   observations and #9323's independently verified other-contributor correction. Its
   original/discussion and actual receiving comparisons do not reset source
   holds or establish complete unmarked coverage.
+  The same finite audit now accounts for all fifty-six canonical-citation
+  identities with disjoint explicit judgments. This is not completion of the
+  older marker-index gaps or the separately reported required-workflow policy
+  blocker; parent publication and universal historical gates remain open.
   The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
   and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
   support 151 existing explanations, not new closures or product acceptance.
