@@ -119,7 +119,9 @@ workflow versions do not substitute for this distinct requirement.
 The result is a commit status, not a check run: a check run created through
 the API with `GITHUB_TOKEN` is attached to an arbitrary GitHub Actions check
 suite on the commit and stops counting toward a required check once that
-workflow reruns on the same commit. GitHub attaches statuses to commits, not
+workflow reruns on the same commit. An earlier failed or unfinished
+`source-attribution` check run on the head is completed with the same decision
+once the status is published, because GitHub requires both to pass. GitHub attaches statuses to commits, not
 individual PRs. Multiple open
 `dev` PRs sharing one head commit therefore fail this check, even when each
 description is valid. Publish a distinct head commit for each PR before retrying.

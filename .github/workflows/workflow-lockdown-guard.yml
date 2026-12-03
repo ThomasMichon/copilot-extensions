@@ -319,12 +319,19 @@ jobs:
     # Publishes the required `workflow-lockdown-guard` commit status on the PR
     # head. A commit status, unlike an API-created check run, is not attached to
     # an Actions check suite, so later signal reruns cannot uncount it.
+    # `checks: write` only completes legacy check runs of the same name, which
+    # would otherwise keep blocking. Runs are serialized per head so a slower,
+    # older evaluation cannot overwrite a newer status.
     name: evaluate-workflow-lockdown (#${{ matrix.pr.number }})
     needs: resolve
     if: needs.resolve.outputs.pulls != '[]'
+    concurrency:
+      group: workflow-lockdown-guard-${{ github.repository }}-${{ matrix.pr.head_sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read
+      checks: write
       statuses: write
     strategy:
       fail-fast: false
@@ -494,6 +501,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      checks: write
       statuses: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -533,9 +541,13 @@ jobs:
     concurrency:
       group: source-metadata-refresh-${{ github.repository }}
       cancel-in-progress: false
+    # A promotion run checks out the promoted snapshot, which may still carry
+    # the earlier check-run publisher, so `checks: write` is kept with
+    # `statuses: write`.
     permissions:
       contents: read
       pull-requests: read
+      checks: write
       statuses: write
     steps:
       - name: Verify the dispatched promotion snapshot before checkout

@@ -1363,6 +1363,17 @@ workflow reruns on every PR event, so API-created check runs were never
 counted. Statuses belong to no check suite, and the latest status per context
 wins.
 
+When a check run and a commit status share a required name, both must pass,
+so heads evaluated before the switch could still carry a failed or unfinished
+check run. After publishing a status, each publisher completes those earlier
+API-created `github-actions` check runs of the same name on the head with the
+same decision; it never turns a failure into a success, and a failed repair is
+only a warning. That is why these jobs keep `checks: write` beside
+`statuses: write`; the promotion refresh also keeps it because it can run an
+older promoted snapshot that still publishes check runs. Guard evaluations are
+serialized per head, like the source-attribution and maintainer-approval jobs,
+so an older evaluation cannot overwrite a newer status.
+
 Source attribution runs from the same signal as the other trusted checks.
 The guard's `resolve` job re-reads the selected pull requests from the API:
 the signalled PR while it is an open Dev PR, every open Dev PR on the

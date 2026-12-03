@@ -56,9 +56,12 @@ on:
         required: true
         type: string
 
+# `checks: write` only completes legacy maintainer-approval check runs on a
+# head, which would otherwise keep blocking alongside the commit status.
 permissions:
   contents: read
   pull-requests: read
+  checks: write
   statuses: write
 
 jobs:

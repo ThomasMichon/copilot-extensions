@@ -4,6 +4,7 @@ const path = require("node:path");
 const { Parser, HtmlRenderer } = require("commonmark");
 const { parseFragment } = require("parse5");
 const { RefreshBudget, RefreshLimitError, invoke, paginate } = require("./source-refresh-budget.cjs");
+const { repairLegacyCheckRuns } = require("./legacy-check-runs.cjs");
 
 const HANDLE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const WORKFLOW = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
@@ -281,7 +282,7 @@ async function latestStatus(github, context, budget, sha) {
 
 // With boundHead, the caller holds that head's lock: a PR that has moved to
 // another head is left untouched rather than written outside the lock.
-async function reconcilePR(github, context, number, budget, boundHead) {
+async function reconcilePR(github, context, number, budget, boundHead, core) {
   const initial = await currentPR(github, context, number, budget);
   if (initial.state !== "open" || initial.base.ref !== "dev") {
     throw new Error("Scoped source refresh requires a current open dev pull request.");
@@ -293,19 +294,23 @@ async function reconcilePR(github, context, number, budget, boundHead) {
       observed.pr.base.ref !== "dev") throw new Error("Scoped pull request metadata changed; retry the check.");
   const unchanged = async () =>
     (await headPolicy(github, context, number, sha, budget)).snapshot === observed.snapshot;
+  const result = target(context, observed);
   budget.protectPending();
   let stable = false;
   try {
     if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
     await setStatus(github, context, budget, sha, { state: "pending", description: PENDING });
     if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
-    const result = target(context, observed);
     await setStatus(github, context, budget, sha, result);
-    if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
     // A concurrent writer's newer status would silently replace this result.
     const latest = await latestStatus(github, context, budget, sha);
-    stable = latest?.state === result.state && latest.description === result.description;
-    if (!stable) throw new Error("Source attribution status changed during reconciliation; retry the check.");
+    if (latest?.state !== result.state || latest.description !== result.description) {
+      throw new Error("Source attribution status changed during reconciliation; retry the check.");
+    }
+    // Metadata is revalidated after the read-back so a same-head peer that
+    // joined while it was in flight still supersedes the result.
+    if (!await unchanged()) throw new Error("Scoped pull request metadata changed; retry the check.");
+    stable = true;
   } finally {
     try {
       if (!stable) {
@@ -317,6 +322,10 @@ async function reconcilePR(github, context, number, budget, boundHead) {
       }
     } finally { budget.release(); }
   }
+  await repairLegacyCheckRuns({
+    github, context, core, sha, name: CONTEXT, ok: result.state === "success", summary: result.description,
+    invoke: (operation) => budget.request(operation),
+  });
   return true;
 }
 
@@ -332,7 +341,7 @@ async function backfill({ github, context, core, head, pullRequest, boundHead, r
       throw new Error("Invalid or conflicting scoped pull request metadata.");
     }
     const reconciled = await reconcilePR(github, context, Number(pullRequest),
-      new RefreshBudget(requestLimit), boundHead);
+      new RefreshBudget(requestLimit), boundHead, core);
     core.info(reconciled ? "Selected dev pull request source metadata checks reconciled." :
       "Selected dev pull request moved off the bound head; its new head's own signal reconciles it.");
     return;

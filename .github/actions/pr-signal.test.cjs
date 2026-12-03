@@ -6,8 +6,8 @@ const HEAD = "a".repeat(40);
 const OTHER = "b".repeat(40);
 const repo = { owner: "o", repo: "r" };
 
-function fakeGithub(prs) {
-  const calls = { statuses: [] };
+function fakeGithub(prs, legacy = []) {
+  const calls = { statuses: [], repaired: [] };
   const github = {
     paginate: async (fn, args) => (await fn(args)).data,
     rest: {
@@ -17,6 +17,11 @@ function fakeGithub(prs) {
       },
       repos: {
         createCommitStatus: async (args) => { calls.statuses.push(args); return { data: { id: 7 } }; },
+      },
+      checks: {
+        listForRef: async ({ ref, check_name }) => ({ data: { check_runs: legacy
+          .filter((run) => run.head_sha === ref && run.name === check_name) } }),
+        update: async (args) => { calls.repaired.push(args); return { data: {} }; },
       },
     },
   };
@@ -87,6 +92,33 @@ test("finishStatus passes only when the PR is still open on the evaluated head",
     [[HEAD, "guard", "success"], [HEAD, "guard", "failure"], [HEAD, "guard", "failure"]]);
   assert.match(calls.statuses[2].description, /superseded/);
   assert.ok(calls.statuses.every((c) => c.description.length <= 140));
+});
+
+test("finishStatus supersedes a final write whose response is lost, then rethrows", async () => {
+  const { github, calls } = fakeGithub([pr(1, HEAD)]);
+  const create = github.rest.repos.createCommitStatus;
+  github.rest.repos.createCommitStatus = async (args) => {
+    const result = await create(args);
+    if (args.state === "success") throw new Error("response lost after write");
+    return result;
+  };
+  await assert.rejects(signal.finishStatus({ github, context: runContext({ head_sha: HEAD }), core,
+    name: "guard", base: "dev", number: 1, headSha: HEAD, outcome: "success" }), /response lost/);
+  assert.deepEqual(calls.statuses.map((c) => c.state), ["success", "failure"]);
+  assert.match(calls.statuses[1].description, /could not be confirmed/);
+});
+
+test("finishStatus completes legacy check runs of the same name with its decision", async () => {
+  const run = (id, overrides = {}) => ({ id, name: "guard", head_sha: HEAD, app: { slug: "github-actions" },
+    status: "completed", conclusion: "failure", details_url: "https://github.com/o/r/actions/runs/3", ...overrides });
+  const legacy = [run(1), run(2, { status: "queued", conclusion: null }), run(3, { conclusion: "success" }),
+    run(4, { name: "other" })];
+  const { github, calls } = fakeGithub([pr(1, HEAD)], legacy);
+  const base = { github, context: runContext({ head_sha: HEAD }), core, name: "guard", base: "dev", number: 1, headSha: HEAD };
+  assert.equal(await signal.finishStatus({ ...base, outcome: "failure" }), false);
+  assert.deepEqual(calls.repaired.map((r) => [r.check_run_id, r.conclusion]), [[2, "failure"]]);
+  assert.equal(await signal.finishStatus({ ...base, outcome: "success" }), true);
+  assert.deepEqual(calls.repaired.slice(1).map((r) => [r.check_run_id, r.conclusion]), [[1, "success"], [2, "success"]]);
 });
 
 test("startStatus publishes a pending commit status on the head", async () => {

@@ -80,7 +80,7 @@ def test_existing_heads_refresh_from_default_branch_or_verified_promotion() -> N
     assert "github.event.repository.default_branch" in refresh["if"]
     assert "refs/tags/" not in refresh["if"]
     assert refresh["permissions"] == {
-        "contents": "read", "pull-requests": "read", "statuses": "write",
+        "contents": "read", "pull-requests": "read", "checks": "write", "statuses": "write",
     }
     guard, checkout, install, backfill = refresh["steps"]
     assert guard["if"] == "github.event_name == 'workflow_dispatch' && (inputs.promotion_sha != '' || inputs.promotion_run != '')"

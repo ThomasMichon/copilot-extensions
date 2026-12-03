@@ -73,8 +73,19 @@ function statusApi(created) {
   };
 }
 
-function headFixture(values) {
+// Legacy API-created check runs: `runs` is the pre-existing set on each head
+// and `updates` records every repair.
+function checksApi(runs = [], updates = []) {
+  return {
+    listForRef: async ({ ref, check_name }) => ({ data: { check_runs: structuredClone(
+      runs.filter((run) => run.head_sha === ref && run.name === check_name)) } }),
+    update: async (update) => { updates.push(update); return { data: {} }; },
+  };
+}
+
+function headFixture(values, legacy = []) {
   const created = [];
+  const repaired = [];
   const github = {
     paginate: paged(async (method, options) => structuredClone(values.filter((value) =>
       value.state === "open" && value.base.ref === "dev" &&
@@ -85,9 +96,10 @@ function headFixture(values) {
       pulls: { list() {}, get: async ({ pull_number }) => ({
         data: structuredClone(values.find((value) => value.number === pull_number)),
       }) },
+      checks: checksApi(legacy, repaired),
     },
   };
-  return { github, created };
+  return { github, created, repaired };
 }
 
-module.exports = { marker, context, pr, paged, countRequests, core, headFixture, statusApi };
+module.exports = { marker, context, pr, paged, countRequests, core, headFixture, statusApi, checksApi };

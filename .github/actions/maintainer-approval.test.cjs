@@ -59,7 +59,7 @@ test("Maintainer author passes with a Copilot review on the current head only", 
 
 // `state` is consulted on every API call, so tests can mutate it between reads.
 function fakeGithub(state) {
-  const calls = { statuses: [], reads: 0 };
+  const calls = { statuses: [], reads: 0, repaired: [] };
   const list = (fn) => Object.assign(async (args) => ({ data: fn(args) }), { fn });
   const rest = {
     pulls: {
@@ -78,6 +78,11 @@ function fakeGithub(state) {
         return { data: { content: Buffer.from("* @alice @bob\n").toString("base64"), encoding: "base64" } };
       },
       createCommitStatus: async (args) => { calls.statuses.push(args); return { data: { id: calls.statuses.length } }; },
+    },
+    checks: {
+      listForRef: async ({ ref, check_name }) => ({ data: { check_runs: (state.legacy || [])
+        .filter((run) => run.head_sha === ref && run.name === check_name) } }),
+      update: async (args) => { calls.repaired.push(args); return { data: {} }; },
     },
   };
   const github = { rest, paginate: async (method, args) => (await method(args)).data };
@@ -162,6 +167,43 @@ test("the original evaluation error surfaces even when failing closed also fails
   await assert.rejects(gate.publishHead({ github, context, core: { info() {}, warning: (m) => warnings.push(m) },
     headSha: HEAD }), /API unavailable/);
   assert.match(warnings[0], /statuses down/);
+});
+
+test("a final write whose response is lost is superseded by a failure before rethrowing", async () => {
+  const { github, calls } = fakeGithub({ prs: [{ number: 7, author: "carol", head: HEAD,
+    reviews: [review("alice", "APPROVED")] }] });
+  const create = github.rest.repos.createCommitStatus;
+  github.rest.repos.createCommitStatus = async (args) => {
+    const result = await create(args);
+    if (args.state === "success") throw new Error("response lost after write");
+    return result;
+  };
+  await assert.rejects(gate.publishHead({ github, context, core, headSha: HEAD }), /response lost/);
+  assert.deepEqual(states(calls), ["pending", "success", "failure"]);
+  assert.match(final(calls).description, /could not be confirmed/);
+});
+
+const legacyRun = (id, overrides = {}) => ({
+  id, name: gate.CONTEXT, head_sha: HEAD, app: { slug: "github-actions" }, status: "completed",
+  conclusion: "failure", details_url: "https://github.com/o/r/actions/runs/5", ...overrides,
+});
+
+test("legacy maintainer-approval check runs on the head take the published decision", async () => {
+  const legacy = [legacyRun(1), legacyRun(2, { status: "in_progress", conclusion: null }),
+    legacyRun(3, { app: { slug: "other" } })];
+  const approved = fakeGithub({ legacy, prs: [{ number: 7, author: "carol", head: HEAD,
+    reviews: [review("alice", "APPROVED")] }] });
+  await gate.publishHead({ github: approved.github, context, core, headSha: HEAD });
+  assert.deepEqual(approved.calls.repaired.map((r) => [r.check_run_id, r.conclusion]), [[1, "success"], [2, "success"]]);
+
+  const blocked = fakeGithub({ legacy, prs: [{ number: 7, author: "carol", head: HEAD }] });
+  blocked.github.rest.checks.listForRef = async () => { throw new Error("forbidden"); };
+  const warnings = [];
+  const result = await gate.publishHead({ github: blocked.github, context,
+    core: { info() {}, warning: (m) => warnings.push(m) }, headSha: HEAD });
+  assert.equal(result.conclusion, "failure");
+  assert.equal(final(blocked.calls).state, "failure");
+  assert.match(warnings[0], /legacy maintainer-approval/);
 });
 
 test("a roster push to dev re-evaluates every open dev head; other refs are rejected", async () => {

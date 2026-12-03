@@ -8,6 +8,7 @@ const SIGNAL = "Pull request signal";
 // commit hint), so the triggering workflow is identified by its file path.
 const SIGNAL_PATH = ".github/workflows/pr-signal.yml";
 const SHA = /^[0-9a-f]{40}$/;
+const { repairLegacyCheckRuns } = require("./legacy-check-runs.cjs");
 
 function selection(context) {
   if (context.eventName === "workflow_run") {
@@ -100,10 +101,22 @@ async function finishStatus({ github, context, core, name, number, headSha, base
     "The pull request changed during evaluation; this result is superseded." :
     ok ? `${name} passed on the current head.` :
     `${name} failed on the current head (job outcome: ${outcome}). See the workflow run.`;
-  await github.rest.repos.createCommitStatus({
-    ...context.repo, sha: headSha, context: name, state: ok ? "success" : "failure",
-    target_url: runUrl(context), description: summary.slice(0, 140),
+  const publish = (state, description) => github.rest.repos.createCommitStatus({
+    ...context.repo, sha: headSha, context: name, state,
+    target_url: runUrl(context), description: description.slice(0, 140),
   });
+  try {
+    await publish(ok ? "success" : "failure", summary);
+  } catch (error) {
+    // The lost write may still have been accepted; supersede it with a failure.
+    try {
+      await publish("failure", `The ${name} result could not be confirmed: ${error.message}`);
+    } catch (fenceError) {
+      core.warning?.(`Could not publish ${headSha} as failed: ${fenceError.message}`);
+    }
+    throw error;
+  }
+  await repairLegacyCheckRuns({ github, context, core, sha: headSha, name, ok, summary });
   core.info(`PR #${number} ${headSha}: ${name} ${ok ? "success" : "failure"} - ${summary}`);
   return ok;
 }

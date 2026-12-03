@@ -264,6 +264,58 @@ test("scoped writes fail closed on metadata races, unknown write outcomes and ex
   }
 });
 
+test("scoped refresh revalidates metadata after the status read-back", async () => {
+  const values = [{ ...pr(marker), number: 1 }];
+  const { github, created } = headFixture(values);
+  const list = github.rest.repos.listCommitStatusesForRef;
+  github.rest.repos.listCommitStatusesForRef = async (options) => {
+    const result = await list(options);
+    // A same-head peer joins while the read-back is in flight.
+    if (!values.some((value) => value.number === 2)) values.push({ ...pr(marker), number: 2 });
+    return result;
+  };
+  await assert.rejects(gate.backfill({ github, context, core: core(), pullRequest: 1 }), /metadata changed/);
+  assert.equal(created.at(-1).state, "failure");
+  assert.equal(created.at(-1).description, SUPERSEDED);
+});
+
+const legacyRun = (id, overrides = {}) => ({
+  id, name: "source-attribution", head_sha: "head", app: { slug: "github-actions" },
+  status: "completed", conclusion: "failure", details_url: "https://github.com/owner/repo/actions/runs/9",
+  ...overrides,
+});
+
+test("scoped refresh completes legacy source-attribution check runs with the same decision", async () => {
+  const legacy = [
+    legacyRun(1),
+    legacyRun(2, { status: "in_progress", conclusion: null, details_url: "https://github.com/owner/repo/runs/2" }),
+    legacyRun(3, { conclusion: "success" }),
+    legacyRun(4, { app: { slug: "another-app" } }),
+    legacyRun(5, { details_url: "https://github.com/owner/repo/actions/runs/9/job/7" }),
+  ];
+  const { github, created, repaired } = headFixture([{ ...pr(marker), number: 1 }], legacy);
+  await gate.backfill({ github, context, core: core(), pullRequest: 1 });
+  assert.equal(created.at(-1).state, "success");
+  assert.deepEqual(repaired.map((update) => [update.check_run_id, update.status, update.conclusion]),
+    [[1, "completed", "success"], [2, "completed", "success"]]);
+  assert.equal(repaired[0].output.summary, created.at(-1).description);
+});
+
+test("legacy repair never upgrades a failure and its errors keep the failure status", async () => {
+  const legacy = [legacyRun(1), legacyRun(2, { status: "queued", conclusion: null })];
+  const failed = headFixture([{ ...pr(""), number: 1 }], legacy);
+  await gate.backfill({ github: failed.github, context, core: core(), pullRequest: 1 });
+  assert.equal(failed.created.at(-1).state, "failure");
+  assert.deepEqual(failed.repaired.map((update) => [update.check_run_id, update.conclusion]), [[2, "failure"]]);
+
+  const broken = headFixture([{ ...pr(""), number: 1 }], legacy);
+  broken.github.rest.checks.update = async () => { throw new Error("forbidden"); };
+  const output = core();
+  await gate.backfill({ github: broken.github, context, core: output, pullRequest: 1 });
+  assert.equal(broken.created.at(-1).state, "failure");
+  assert.ok(output.messages.some((message) => /Could not repair legacy source-attribution/.test(message)));
+});
+
 test("scoped refresh reports incomplete failure fencing and never reports success", async () => {
   const values = [{ ...pr(marker), number: 1 }];
   const { github, created } = headFixture(values);

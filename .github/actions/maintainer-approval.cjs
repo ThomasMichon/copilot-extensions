@@ -14,6 +14,7 @@ const BASE = "dev";
 const COPILOT_LOGINS = new Set(["copilot", "copilot-pull-request-reviewer[bot]"]);
 const DECISIVE = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
 const SHA = /^[0-9a-f]{40}$/;
+const { repairLegacyCheckRuns } = require("./legacy-check-runs.cjs");
 
 function parseRoster(text) {
   const root = String(text).split("\n").map((line) => line.trim())
@@ -130,6 +131,22 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
     ...context.repo, sha: headSha, context: CONTEXT, state, description: describe(description),
     target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
   });
+  // A final write whose response is lost may still have been accepted, so it
+  // is superseded with a failure before the error propagates.
+  const finish = async (state, summary, label = headSha) => {
+    try {
+      await publish(state, summary);
+    } catch (error) {
+      try {
+        await publish("failure", `The maintainer-approval result could not be confirmed: ${error.message}`);
+      } catch (fenceError) {
+        core.warning?.(`Could not publish ${headSha} as failed: ${fenceError.message}`);
+      }
+      throw error;
+    }
+    core.info(`${label}: ${state} - ${summary}`);
+    await repairLegacyCheckRuns({ github, context, core, sha: headSha, name: CONTEXT, ok: state === "success", summary });
+  };
   await publish("pending", "Re-reading the pull request and its reviews.");
   let evaluated;
   try {
@@ -138,22 +155,19 @@ async function publishHead({ github, context, core, headSha, attempts = 3 }) {
     const summary = `The maintainer-approval evaluation failed: ${error.message} ` +
       "Re-run the workflow or wait for the next pull request signal.";
     try {
-      await publish("failure", summary);
-      core.info(`${headSha}: failure - ${summary}`);
+      await finish("failure", summary);
     } catch (publishError) {
       core.warning?.(`Could not publish ${headSha} as failed (its pending status still blocks): ${publishError.message}`);
     }
     throw error;
   }
   if (!evaluated) {
-    const summary = `No open ${BASE} pull request currently has this head; reopening one re-evaluates it.`;
-    await publish("failure", summary);
-    core.info(`${headSha}: failure - ${summary}`);
+    await finish("failure", `No open ${BASE} pull request currently has this head; reopening one re-evaluates it.`);
     return null;
   }
   const state = evaluated.ok ? "success" : "failure";
-  await publish(state, evaluated.summary);
-  core.info(`${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")}): ${state} - ${evaluated.summary}`);
+  await finish(state, evaluated.summary,
+    `${headSha} (PR ${evaluated.numbers.map((n) => "#" + n).join(", ")})`);
   return { head: headSha, numbers: evaluated.numbers, conclusion: state };
 }
 
