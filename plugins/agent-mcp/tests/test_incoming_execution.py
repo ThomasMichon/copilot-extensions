@@ -70,7 +70,7 @@ def test_lost_reply_after_application_write_preserves_uncertainty(monkeypatch, c
     class Reader:
         def __init__(self):
             self.replies = iter([
-                b'{"ok":true,"pong":true,"configuration_context":1}\n', wire,
+                b'{"ok":true,"pong":true,"configuration_context":1,"call_result_format":"mcp-result/v1"}\n', wire,
             ])
 
         async def readline(self):
@@ -89,7 +89,8 @@ def test_lost_reply_after_application_write_preserves_uncertainty(monkeypatch, c
         async def wait_closed(self):
             pass
 
-    async def connect(handle):
+    async def connect(handle, *, limit=None):
+        assert limit == 64 * 1024 * 1024
         return Reader(), Writer(), None
 
     monkeypatch.setattr(ipc, "_connect", connect)

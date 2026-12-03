@@ -246,7 +246,7 @@ async def test_new_async_client_refuses_legacy_or_invalid_peer_before_call(monke
     reader.feed_eof()
     writer = Writer()
 
-    async def connect(path):
+    async def connect(path, *, limit=None):
         return reader, writer, "private-fixture-token"
 
     monkeypatch.setattr(ipc, "_connect", connect)
@@ -262,7 +262,7 @@ async def test_async_client_negotiates_and_binds_actual_request(monkeypatch, tmp
     reader.feed_data(b'{"ok":true,"pong":true,"configuration_context":1}\n{"ok":true}\n')
     writer = Writer()
 
-    async def connect(path):
+    async def connect(path, *, limit=None):
         return reader, writer, "private-fixture-token"
 
     monkeypatch.setattr(ipc, "_connect", connect)
@@ -300,7 +300,7 @@ def test_real_cli_parser_falls_back_before_tool_submission_to_old_provider(owner
     monkeypatch.chdir(roots[0])
     writer = Writer()
 
-    async def connect(path):
+    async def connect(path, *, limit=None):
         reader = asyncio.StreamReader()
         reader.feed_data(b'{"ok":true,"pong":true}\n')
         return reader, writer, None
@@ -332,12 +332,12 @@ async def test_context_negotiation_preserves_generation_and_execution_fields(
     monkeypatch.setattr(execution_context, "request_fields", lambda *args: fields)
     reader = asyncio.StreamReader()
     reader.feed_data(
-        b'{"ok":true,"pong":true,"configuration_context":1}\n'
+        b'{"ok":true,"pong":true,"configuration_context":1,"call_result_format":"mcp-result/v1"}\n'
         b'{"ok":true,"attached":true,"content":"accepted"}\n'
     )
     writer = Writer()
 
-    async def connect(path):
+    async def connect(path, *, limit=None):
         return reader, writer, "private-fixture-token"
 
     monkeypatch.setattr(ipc, "_connect", connect)
@@ -352,6 +352,7 @@ async def test_context_negotiation_preserves_generation_and_execution_fields(
         "op": op, "bridge": "bridge", **fields, "generation": admission.generation,
         "runtime_root": admission.root, "configuration_context": capture_context("bridge"),
         "token": "private-fixture-token",
+        **({"result_format": "mcp-result/v1"} if op == "call" else {}),
     }
 
 
