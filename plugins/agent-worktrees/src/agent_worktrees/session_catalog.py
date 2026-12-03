@@ -475,8 +475,8 @@ class ResidentSessionReconciler:
         if last is not None and now - last < _REPO_FRESHNESS_SWEEP_COOLDOWN_S:
             return
         # A still-fresh ledger does not start a new window: re-check on the
-        # next tick so the fetch lands as soon as the ledger lapses instead
-        # of a whole cooldown later.
+        # scan's next visit to this repo so the fetch lands soon after the
+        # ledger lapses instead of a whole cooldown later.
         if _tracking_api().is_repo_fetch_fresh(repo):
             return
         self._repo_freshness_checked[repo] = now

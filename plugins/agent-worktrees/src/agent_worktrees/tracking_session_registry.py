@@ -289,9 +289,10 @@ def stop_fsmonitor_daemon(worktree_path: str) -> None:
 
 _REPO_FRESHNESS_FILENAME = "repo-freshness.json"
 # Must exceed the resident monitor's per-repo sweep cooldown
-# (`session_catalog._REPO_FRESHNESS_SWEEP_COOLDOWN_S`, 300s): the sweep
-# re-checks each tick after its cooldown and fetches once the ledger lapses,
-# so an active repo is stale for at most one tick. It only ever confirms
+# (`session_catalog._REPO_FRESHNESS_SWEEP_COOLDOWN_S`, 300s): after its
+# cooldown the sweep re-checks whenever its bounded record scan revisits an
+# active record of the repo, and fetches once the ledger lapses, so an active
+# repo is stale only until that revisit. It only ever confirms
 # `upstream_containment`; destructive dispositions also need fresh claims.
 REPO_FRESHNESS_MAX_AGE_S = 360.0
 
