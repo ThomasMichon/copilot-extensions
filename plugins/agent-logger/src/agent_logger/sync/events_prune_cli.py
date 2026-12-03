@@ -100,6 +100,31 @@ def register_prune_subparser(sub: argparse._SubParsersAction[argparse.ArgumentPa
     p_prune.add_argument("--verbose", action="store_true", help="verbose output to stderr")
 
 
+def run_compact_command(cfg: Config, args: argparse.Namespace) -> int:
+    """Dispatch ``session-sync compact`` including optional ``--finalized-worktrees``."""
+    from agent_logger.sync.compact import run_compact
+
+    result = run_compact(cfg, dry_run=args.dry_run, verbose=args.verbose)
+    rc = 0
+    if not args.dry_run:
+        mb = result.reclaimed_bytes / (1024 * 1024)
+        print(
+            f"session-sync compact: archived {result.compacted} "
+            f"session(s), reclaimed {mb:.1f} MB"
+        )
+        if result.failed:
+            print(
+                f"session-sync compact: {len(result.failed)} failed: "
+                f"{'; '.join(result.failed)}",
+                file=sys.stderr,
+            )
+            rc = 1
+    if getattr(args, "finalized_worktrees", False):
+        if run_compact_finalized(cfg, args) != 0:
+            rc = 1
+    return rc
+
+
 def run_compact_finalized(cfg: Config, args: argparse.Namespace) -> int:
     """Execute the optional ``--finalized-worktrees`` pass of ``compact``."""
     fw = compress_finalized_worktree_events(

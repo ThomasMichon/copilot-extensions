@@ -965,28 +965,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "doctor":
             return do_doctor(cfg)
         if args.command == "compact":
-            from agent_logger.sync.compact import run_compact
-            from agent_logger.sync.events_prune_cli import run_compact_finalized
+            from agent_logger.sync.events_prune_cli import run_compact_command
 
-            result = run_compact(cfg, dry_run=args.dry_run, verbose=args.verbose)
-            rc = 0
-            if not args.dry_run:
-                mb = result.reclaimed_bytes / (1024 * 1024)
-                print(
-                    f"session-sync compact: archived {result.compacted} "
-                    f"session(s), reclaimed {mb:.1f} MB"
-                )
-                if result.failed:
-                    print(
-                        f"session-sync compact: {len(result.failed)} failed: "
-                        f"{'; '.join(result.failed)}",
-                        file=sys.stderr,
-                    )
-                    rc = 1
-            if getattr(args, "finalized_worktrees", False):
-                if run_compact_finalized(cfg, args) != 0:
-                    rc = 1
-            return rc
+            return run_compact_command(cfg, args)
         if args.command == "prune-reasoning":
             from agent_logger.sync.events_prune_cli import run_prune_command
 
