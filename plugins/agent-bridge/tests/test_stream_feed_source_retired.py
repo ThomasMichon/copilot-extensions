@@ -123,3 +123,35 @@ def test_followed_reader_switches_to_the_successor_when_the_source_retires(
     assert result == "complete"
     assert client.streamed == ["s1", "s2"]
     assert "continuing to follow" in capsys.readouterr().err
+
+
+class _StatusNoticeClient(_Client):
+    """A plain stream carrying the id-less ``session_status`` notice before the turn ends."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.acks: list[int] = []
+        self.settled = False
+
+    def stream_events(
+        self, sid: str, *, after: int = 0, caller_id: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        yield {"id": "1", "event": "agent_message", "data": {"text": "done"}}
+        yield {"id": "", "event": "session_status", "data": {"status": "stopped"}}
+        self.settled = True
+        yield {"id": "2", "event": "turn_complete", "data": {}}
+
+    def ack_cursor(self, sid: str, up_to: int, *, caller_id: str | None = None) -> int:
+        self.acks.append(up_to)
+        return up_to
+
+    def get_session(self, sid: str) -> dict[str, str]:
+        return {"status": "stopped" if self.settled else "running"}
+
+
+def test_reader_ignores_the_cursor_neutral_status_notice() -> None:
+    """The generic frame path (unchanged from earlier readers) neither acks nor stops on the notice."""
+    client = _StatusNoticeClient()
+    result = _stream_feed(client, "s1", caller_id=None, renderer=_Renderer(), command_timeout=0)
+    assert result == "complete"
+    assert client.acks == [1, 2]
