@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Generic, TypeVar
 
+from dropin_registry import ScanAuthority
 from plugin_activation import ActivationReport
 
 REGISTRAR_REL = "references/agent-dispatch/registrar"
@@ -188,6 +189,8 @@ def discover_plugin_registrar_roots(
     activation: ActivationReport,
 ) -> list[tuple[str, Path, Path]]:
     """Return at most one authoritative ``(plugin_source, canonical_root, registrar_dir)`` per source."""
+    if activation.authority is ScanAuthority.INDETERMINATE:
+        return []
     discovered: list[tuple[str, Path, Path]] = []
     for source, active in sorted(activation.active.items()):
         # Order authoritative primary root (`active.root`) ahead of secondary roots

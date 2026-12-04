@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
-from dropin_registry import EntryStatus, Finding
+from dropin_registry import EntryStatus, Finding, ScanAuthority
 from plugin_activation import ActivationReport
 
 from .remote_acp_sources import owned_path
@@ -227,6 +227,8 @@ def walk_active_plugin_manifests(
     registry: str,
 ) -> tuple[list[DiscoveredPluginTemplate], list[Finding], list[Path]]:
     """Discover declarative provider templates directly from active plugin roots."""
+    if activation.authority is ScanAuthority.INDETERMINATE:
+        return [], [], []
     templates: list[DiscoveredPluginTemplate] = []
     findings: list[Finding] = []
     watched: list[Path] = []

@@ -279,7 +279,17 @@ def test_unsupported_schema_version_rejected_previous_cache_and_indeterminate_re
     assert calls == 1
     assert list(second.manifests) == ["codespace"]
 
-    # 3. Indeterminate activation retains prior plugin-derived providers with an uncertainty finding.
+    # 3. Indeterminate activation does not admit unseen providers, while retaining prior ones.
+    unseen_uncertain = scan_provider_registry(
+        previous={},
+        activation_report=ActivationReport(
+            authority=ScanAuthority.INDETERMINATE,
+            decisions=_activation(plugin_root, source=source).decisions,
+        ),
+        include_plugins=True,
+    )
+    assert unseen_uncertain.manifests == {}
+
     uncertain = scan_provider_registry(
         previous=first.entries,
         activation_report=ActivationReport(

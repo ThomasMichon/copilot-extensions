@@ -154,7 +154,17 @@ def test_registrar_dual_roots_previous_cache_and_indeterminate_retention(
     assert [d.declaration.name for d in second.declarations] == ["project-companion"]
     assert not any(f.reason == "duplicate" for f in first.findings)
 
-    # 2. Indeterminate activation retains prior plugin-derived companion with uncertainty finding.
+    # 2. Indeterminate activation blocks unseen declarations while retaining prior ones.
+    unseen_uncertain = scan_registrar_registry(
+        previous={},
+        activation_report=ActivationReport(
+            authority=ScanAuthority.INDETERMINATE,
+            decisions=dual_activation.decisions,
+        ),
+        include_plugins=True,
+    )
+    assert unseen_uncertain.declarations == ()
+
     uncertain = scan_registrar_registry(
         previous=first.entries,
         activation_report=ActivationReport(
