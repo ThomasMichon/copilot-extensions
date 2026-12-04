@@ -3,8 +3,8 @@
   "attribution": "The following contribution was assisted using Copilot.",
   "parent": "../README.md",
   "narrative": "../journal/2026/12.03-bounded-current-source-completions.md",
-  "scope": "One independently verified already-delivered source completion and current metadata accounting, not implementation, installed-host proof or universal campaign completion.",
-  "new_whole_originals_read": [15295, 15297, 15302, 15303, 15308],
+  "scope": "Two independently verified already-delivered source completions and dated metadata accounting, not implementation, installed-host proof or universal campaign completion.",
+  "new_whole_originals_read": [15295, 15297, 15302, 15303, 15308, 15309],
   "complete_existing_comments_read": 1,
   "complete_current_roster_members": 15,
   "actual_creator_editor_history_and_discussion_qualification_before_text": true,
@@ -60,16 +60,110 @@
       "not_a_new_implementation_or_installed_host_measurement": true,
       "roster_reader_7948_and_watchdog_observation_outside_this_change": true,
       "source_or_resource_custody_released": false
+    },
+    {
+      "issue": 15297,
+      "actual_state": "CLOSED",
+      "actual_state_reason": "COMPLETED",
+      "actual_acknowledgment": 7400657666,
+      "independently_verified_at_utc": "2026-12-04T03:57:25.123995+00:00",
+      "actual_delivering_pr": 15299,
+      "actual_delivering_head": "e5891413e877d4a20850b47b068631b5ba9532bf",
+      "actual_delivering_merge": "309e860e7fd27f8b8b570ddc0bafec484e50b290",
+      "accepted_owner_commented_review": 6165523342,
+      "actual_low_inline_report": 4781411914,
+      "actual_human_resolution_reply": 4781426875,
+      "review_report_and_human_response_bodies_actually_read": true,
+      "report_producer_and_immutable_metadata_qualified_before_text": true,
+      "sole_low_description_finding_addressed_and_resolved": true,
+      "open_medium_or_high_findings": 0,
+      "not_an_approved_verdict_or_new_approval_requirement": true,
+      "actual_current_line_publication_prs": [
+        3724, 3825, 3865, 3906, 4335, 4497, 4563, 5131, 5573, 5823,
+        6055, 6474, 7230, 7252, 7263, 7349, 7446, 7455, 8031, 8447,
+        8720, 8769, 9623, 9990, 11274, 11314, 12569, 12798, 12912, 15299
+      ],
+      "publication_creators_and_complete_edit_histories_qualified": true,
+      "prior_deleted_line_origins_subset_of_qualified_publication_set": true,
+      "commit_author_identity_not_a_source_filter": true,
+      "source_files_read": [
+        {
+          "path": "worktree-manager/src/worktree_manager/mux_daemon.py",
+          "lines_in_file": 998,
+          "read_ranges": [[140, 278], [819, 998]],
+          "whole_file_read": false,
+          "blob": "c9dd9863b8a0fe92a73ba9126263f7c2571dc7bd"
+        },
+        {
+          "path": "worktree-manager/src/worktree_manager/mux_daemon_live.py",
+          "lines": 347,
+          "whole_file_read": true,
+          "blob": "9e3c8067e81756353deee481ddb6bd8dbeb968dc"
+        },
+        {
+          "path": "worktree-manager/src/worktree_manager/mux_daemon_process.py",
+          "lines": 193,
+          "whole_file_read": true,
+          "blob": "cb96982ab1065f097b0635e2a948e733df28f511"
+        },
+        {
+          "path": "worktree-manager/tests/test_mux_daemon_poll_io.py",
+          "lines": 184,
+          "whole_file_read": true,
+          "blob": "5579b5d3ececd86ffa1f6b747edd287339a927a1"
+        }
+      ],
+      "complete_production_diff_read": true,
+      "source_head_actual_merge_studied_dev_and_fetched_main_blobs_match": true,
+      "studied_dev_snapshot": "1bc56a87f96e9d462f92ce4a6e055c130fcc1f39",
+      "fetched_main_snapshot": "c1add98aca6251281af3dd2243061a63e6d47d04",
+      "final_source_contexts_complete": 29,
+      "latest_relevant_source_head_checks_succeeded_before_merge": true,
+      "reported_new_regression_cases": 7,
+      "broader_reported_packet": {
+        "passed": 726,
+        "skipped": 13,
+        "failed": 13,
+        "reported_same_failures_on_unmodified_dev": true,
+        "separate_reported_cross_file_settlement_failures": 23,
+        "not_all_suite_pass_or_repaired_by_this_campaign": true
+      },
+      "one_distinct_final_verification_unit_spent": true,
+      "acknowledgment_independently_read_back_before_close": true,
+      "original_title_body_assignments_labels_and_milestone_preserved": true,
+      "new_closures": 1,
+      "new_retirement_credit": 1,
+      "later_followup_15309_not_settled_or_closed": true,
+      "not_whole_daemon_idle_io_or_installed_host_proof": true,
+      "source_or_resource_custody_released": false
     }
   ],
+  "total_verified_new_retirement_credits": 2,
   "other_qualified_originals_pending_technical_assessment": [
-    15297, 15302, 15303, 15308
+    15302, 15303, 15308
   ],
   "pending_case_boundaries": {
-    "15297": "Reconcile the later #15309 follow-up before judging the bounded cache/lock fix.",
-    "15302": "Verify the actual current import names and contract fixture, not merely a merged PR reference.",
-    "15303": "Retain all five original test-file outcomes, including the joined-mux Windows failures; shared delivering metadata alone is not full fulfillment.",
+    "15309": "Whole follow-up original read to distinguish remaining observers, Picker, recovery and backstop costs from #15297; no fulfillment judgment on its separate delivering PR.",
+    "15302": "The examined #15304 reference does not change either capture-probe import, the renamed-test definition or the contract fixture; no collection-fix fulfillment is established by that reference.",
+    "15303": "The examined #15304 reference changes only one of the five named test files and expressly retains this reported debt; no whole five-file fulfillment is established.",
     "15308": "Require the requested I/O attribution and fresh-discovery preservation, not only a lazy-import claim."
+  },
+  "examined_non_delivering_merged_reference": {
+    "subjects": [15302, 15303],
+    "pr": 15304,
+    "actual_head": "0ae2db7ccdc3e736693e89d563bc78d9fcf5dd02",
+    "actual_merge": "3fca9033a3337582203079cfb202466f66da54bc",
+    "current_author_editor_full_history_and_roster_qualified": true,
+    "whole_pr_original_report_read": true,
+    "complete_changed_paths_checked": 12,
+    "actual_purpose": "ACP launch preapproval and diagnostics",
+    "required_probe_imports_definition_and_http52_fixture_not_changed": true,
+    "only_one_of_five_15303_test_files_changed": true,
+    "report_explicitly_retains_15303_and_separate_13378_debt": true,
+    "not_a_current_whole_suite_failure_execution_or_global_absence_proof": true,
+    "new_implementation_bodies_read": 0,
+    "new_final_units": 0,
+    "issue_effects": 0
   },
   "paired_post_completion_census": {
     "observed_local": "2026-12-03T19:05:31.327092-08:00",
@@ -92,6 +186,32 @@
     "external_departures": [],
     "exact_public_composition_matches_complete_provider_issue_set": true,
     "new_arrival_title_or_body_reads": 0,
+    "creator_classification_is_not_text_or_automation_report_admission": true,
+    "new_campaign_retirement_credit": 1
+  },
+  "verified_completions_after_the_counting_snapshot": [15297],
+  "new_post_15297_whole_open_count_claimed": true,
+  "latest_paired_post_completion_census": {
+    "observed_local": "2026-12-03T20:20:47.080951-08:00",
+    "whole_open": 640,
+    "original_cohort_open": 278,
+    "inflow_open": 362,
+    "current_member_creators": 543,
+    "other_creators": 97,
+    "fixed_original_baseline": 1458,
+    "fixed_checkpoint": 729,
+    "below_checkpoint": 89,
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [7, 7],
+    "complete_equal_roster_members": 15,
+    "full_metadata_identical": true,
+    "prior_snapshot": "paired_post_completion_census",
+    "prior_whole_open": 641,
+    "arrivals_metadata_only": [],
+    "verified_campaign_departures": [15297],
+    "external_departures": [],
+    "exact_public_composition_matches_complete_provider_issue_set": true,
+    "title_or_body_reads": 0,
     "creator_classification_is_not_text_or_automation_report_admission": true,
     "new_campaign_retirement_credit": 1
   },

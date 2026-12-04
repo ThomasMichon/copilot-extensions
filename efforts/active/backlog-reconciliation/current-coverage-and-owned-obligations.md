@@ -9,12 +9,14 @@ work queue, source-admission exception or closure oracle.
 
 The [bounded current-source outcome](journal/2026/12.03-bounded-current-source-completions.md)
 and [exact frame](graph/bounded-source-completions-20261203.json) verify #15295
-CLOSED/COMPLETED for actual #15296 delivery, preserving the original and
-claim discussion. The complete **19:05:31 America/Los_Angeles** snapshot is
-**641 OPEN: 278 original and 363 inflow**: three metadata-only arrivals minus
-that one completion since 639, with no external departure. All 544
-current-member creators and 97 others count. Four other new whole originals
-remain technically unassessed; all fifteen parent gates remain OPEN.
+and #15297 CLOSED/COMPLETED for actual #15296/#15299 delivery, preserving
+originals and prior discussion. The complete **20:20:47 America/Los_Angeles**
+snapshot is **640 OPEN: 278 original and 362 inflow**: exactly the separately
+verified #15297 completion since 641, with no arrival or external departure.
+All 543 current-member creators and 97 others count. Three other primary
+originals retain unverified whole fulfillment; the examined #15304 reference
+does not fulfill #15302/#15303's test contracts. #15309 is independently retained, and all
+fifteen parent gates remain OPEN.
 
 On **2026-12-03 at 17:32:33 America/Los_Angeles**, reviewed #15289 merged as
 `867b2e69a3ca73788012fbf24cab0f6a89682d9b`. The
