@@ -15,6 +15,7 @@ import contextlib
 import logging
 import os
 import shutil
+import sys
 import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -75,7 +76,7 @@ async def _terminate_tree(proc: asyncio.subprocess.Process | None) -> None:
     """
     if proc is None or proc.returncode is not None:
         return
-    if os.name == "nt":
+    if sys.platform == "win32":
         with contextlib.suppress(Exception):
             tree_kill = await asyncio.create_subprocess_exec(
                 "taskkill", "/T", "/F", "/PID", str(proc.pid),
