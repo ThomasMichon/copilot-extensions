@@ -33,7 +33,8 @@ from ._registrar_plugin_cache import (
 )
 from .install_paths import install_dir, normalized_path
 from .registrar import ProfileDeclaration, RegistrarError
-from .registrar_discovery import RegistrarIndeterminateError, read_declaration_file
+from .registrar_configuration import RegistrarIndeterminateError
+from .registrar_discovery import read_declaration_file
 
 REGISTRY_NAME = "registrar.d"
 REGISTRAR_DROPINS_DIR_ENV = "AGENT_DISPATCH_REGISTRAR_DROPINS_DIR"
@@ -240,7 +241,7 @@ def _indeterminate(
 def _activation_advisories(
     path: Path,
     plugin: str,
-    decision: EntryDecision,
+    decision: EntryDecision[ActivePlugin],
 ) -> list[Finding]:
     return [
         _finding(
@@ -1005,14 +1006,23 @@ def scan_registrar_registry(
                 registrar=REGISTRAR_REL,
                 source_path=str(registrar_target),
             )
+            def _classify_plugin_decl(
+                decl_path: Path,
+                *,
+                _manifest: RegistrarManifest = synth_manifest,
+                _root: Path = canonical_root,
+                _plugin: ActivePlugin | None = active_plugin,
+            ) -> EntryDecision[PluginDeclaration]:
+                return _classify_declaration(
+                    decl_path,
+                    manifest=_manifest,
+                    plugin_root=_root,
+                    active_plugin=_plugin,
+                )
+
             decl_snapshot = scan_directory(
                 registrar_target,
-                lambda decl_path, _m=synth_manifest, _r=canonical_root, _ap=active_plugin: _classify_declaration(
-                    decl_path,
-                    manifest=_m,
-                    plugin_root=_r,
-                    active_plugin=_ap,
-                ),
+                _classify_plugin_decl,
                 registry=REGISTRY_NAME,
                 suffixes=_DECL_SUFFIXES,
             )

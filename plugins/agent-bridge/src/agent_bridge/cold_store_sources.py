@@ -54,6 +54,10 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .cold_store import ColdStoreClient
 
 from dropin_registry import (
     EntryDecision,
@@ -609,7 +613,7 @@ class ColdStoreProviderRegistry:
         self._manifests = dict(report.manifests)
         self._entries = dict(report.entries)
 
-    def get_client(self, capability: str):
+    def get_client(self, capability: str) -> ColdStoreClient | None:
         """Return a :class:`agent_bridge.cold_store.ColdStoreClient` for
         ``capability``'s registered provider, or ``None`` if unregistered."""
         from .cold_store import ColdStoreClient
