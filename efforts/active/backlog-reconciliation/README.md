@@ -6079,6 +6079,13 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [Main-status and activity-retention completions](journal/2026/12.03-main-status-and-activity-retention.md)
+  independently verify #15339/#15344 CLOSED/COMPLETED with their original
+  discussion and separate spent final units preserved. #15339's explicit
+  Main condition is met; #15338's separate per-plugin retention remains OPEN.
+  The complete 21:44:46 PST observation is 636 OPEN, 278 original and 358
+  inflow: exactly those two completions since 638, with no arrival or external
+  departure. All fifteen parent gates remain OPEN.
   The [namespace source completion](journal/2026/12.03-namespace-source-completion-and-retained-hooks.md)
   independently verifies #15321 CLOSED/COMPLETED for actual #15337 delivery,
   preserving its prior discussion and one spent final unit. The complete
