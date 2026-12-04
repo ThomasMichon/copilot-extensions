@@ -91,6 +91,10 @@ class _FakeSession:
     def __init__(self, active: dict | None) -> None:
         self.event_log = _FakeEventLog(active)
         self.session_id = "sess-1"
+        self.subscriber_count = 0
+
+    def touch(self) -> None:
+        pass
 
 
 class _FakeMgr:

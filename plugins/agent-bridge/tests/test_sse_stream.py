@@ -43,7 +43,7 @@ def _request_for(log: EventLog, sid: str = "sess-1") -> SimpleNamespace:
     ``get_events`` only touches ``request.app.state.session_manager`` and, for
     that manager, ``get_session(sid).event_log``.
     """
-    session = SimpleNamespace(event_log=log, session_id=sid)
+    session = SimpleNamespace(event_log=log, session_id=sid, subscriber_count=0, touch=lambda: None)
     mgr = SimpleNamespace(
         get_session=lambda s: session if s == sid else None,
         add_subscriber=lambda s: None,

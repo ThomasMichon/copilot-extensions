@@ -320,6 +320,15 @@ class _SessionHostRecoveryMixin:
             reattached += await recover(self)
         return reattached
 
+    def _holds_remote_ownership(self, session: Session) -> bool:
+        """Whether a host probe, Host record or target lock still binds this session."""
+        sid = session.session_id
+        return bool(
+            session._remote_recovery_probes
+            or (self._host_index is not None and self._host_index.get(sid) is not None)
+            or sid in self._container_lock_sessions or sid in self._codespace_lock_sessions
+        )
+
     async def _recover_remote_host_records(
         self,
         *,
@@ -456,13 +465,25 @@ class _SessionHostRecoveryMixin:
                         results.append((session, existing, "unknown", None))
                 return results
 
+        probed = [session for _spawner, entries in groups.values() for session, _existing in entries]
+        if not probed:
+            return 0
+        for session in probed:
+            session._remote_recovery_probes += 1
+        try:
+            return await self._apply_remote_host_probes(groups, _inspect_group, timeout_seconds)
+        finally:
+            for session in probed:
+                session._remote_recovery_probes -= 1
+
+    async def _apply_remote_host_probes(
+        self, groups: dict[str, tuple[Any, list[tuple[Session, Any]]]], inspect: Any, timeout_seconds: float,
+    ) -> int:
         task_entries = {
-            asyncio.create_task(_inspect_group(spawner, entries)): entries
+            asyncio.create_task(inspect(spawner, entries)): entries
             for spawner, entries in groups.values()
         }
         tasks = list(task_entries)
-        if not tasks:
-            return 0
         done, pending = await asyncio.wait(tasks, timeout=timeout_seconds)
         for task in pending:
             task.cancel()
@@ -491,6 +512,8 @@ class _SessionHostRecoveryMixin:
                     self._remote_recovery_skipped.add(session.session_id)
                 continue
             for session, existing, status, record in results:
+                if self._sessions.get(session.session_id) is not session:
+                    continue
                 if status == "live" and record is not None:
                     container_target = (
                         session.target.container

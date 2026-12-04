@@ -861,6 +861,30 @@ async def test_event_subscription_preserves_ids_names_and_payloads() -> None:
 
 
 @pytest.mark.asyncio
+async def test_event_subscription_survives_an_id_less_status_notice() -> None:
+    class _NoticeClient(_RemoteClient):
+        def stream_events(self, *args: Any, **kwargs: Any) -> _FakeStream:
+            stream = super().stream_events(*args, **kwargs)
+            notice = {"id": "", "event": "session_status", "data": {"status": "stopped"}}
+            stream._events = iter([notice, *stream._events])
+            return stream
+
+    client = _NoticeClient()
+    result = await CarrierRequestRouter(lambda: cast(BridgeClient, client))(
+        Envelope(
+            EnvelopeType.REQUEST, subscription_id="sub-a", replayable=True, position=4,
+            payload={"operation": "session.events", "version": 1,
+                     "session_id": "session-a", "caller_id": "consumer-a"},
+        )
+    )
+    result = cast(AsyncGenerator[Envelope, None], result)
+    assert (await anext(result)).type is EnvelopeType.RESPONSE
+    event = await anext(result)
+    await result.aclose()
+    assert event.type is EnvelopeType.EVENT and event.payload["id"] == 5
+
+
+@pytest.mark.asyncio
 async def test_event_subscription_rejects_legacy_hosting_daemon() -> None:
     client = _RemoteClient()
     cast(Any, client).daemon_supports = lambda _version: False
