@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
 from agent_worktrees import tracking
 
 
-def _record_flushes(tmp_path, monkeypatch, *, existing: bool) -> list[str]:
+def _record_flushes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, existing: bool,
+) -> list[str]:
     path = tmp_path / "sys-demo.yaml"
     if existing:
         path.write_text("worktree_id: sys-demo\n", encoding="utf-8")
@@ -31,21 +34,29 @@ def _record_flushes(tmp_path, monkeypatch, *, existing: bool) -> list[str]:
     return events
 
 
-def test_new_record_is_flushed_before_replace(tmp_path, monkeypatch):
+def test_new_record_is_flushed_before_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert _record_flushes(tmp_path, monkeypatch, existing=False) == ["fsync", "replace"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows flushes only new records")
-def test_existing_record_is_flushed_before_replace_on_posix(tmp_path, monkeypatch):
+def test_existing_record_is_flushed_before_replace_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert _record_flushes(tmp_path, monkeypatch, existing=True) == ["fsync", "replace"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only flush policy")
-def test_existing_record_rewrite_skips_flush_on_windows(tmp_path, monkeypatch):
+def test_existing_record_rewrite_skips_flush_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert _record_flushes(tmp_path, monkeypatch, existing=True) == ["replace"]
 
 
-def test_failed_flush_closes_descriptor_and_removes_temp(tmp_path, monkeypatch):
+def test_failed_flush_closes_descriptor_and_removes_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     path = tmp_path / "sys-demo.yaml"
     closed: list[int] = []
     real_close = os.close

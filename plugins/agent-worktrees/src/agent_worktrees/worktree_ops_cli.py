@@ -687,7 +687,7 @@ def _journal_run_claim(owner_ref: str, stdout: str) -> claim_api.ResourceClaim |
 
         protected = existing_claim(record, stdout)
         if protected is not None:
-            return cast(claim_api.ResourceClaim, protected)
+            return protected
         claim = _claim_from_run_output(stdout)
         if claim is None:
             return None
