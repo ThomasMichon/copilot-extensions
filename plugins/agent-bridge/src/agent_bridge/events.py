@@ -167,6 +167,22 @@ class EventLog:
         with self._lock:
             return self._refresh_position()
 
+    def continues(self, hydrated: EventLog | None) -> bool:
+        """Whether `hydrated` keeps every consumed event ID of this history.
+
+        A rebuilt journal renumbers from ID 1 under a new continuity ID, so an
+        attached reader's cursor would skip replacement records. The caller's
+        position check rejects a concurrent change to this log.
+        """
+        events = self._events
+        if not events:
+            return True
+        return (
+            hydrated is not None and bool(hydrated._events)
+            and hydrated._telemetry.log_epoch == self._telemetry.log_epoch
+            and hydrated._events[-1].id >= events[-1].id
+        )
+
     def retire_missing_source(self, expected: tuple[str | None, int, int]) -> bool:
         if not self._lock.acquire(blocking=False):
             return False

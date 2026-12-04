@@ -198,6 +198,7 @@ async def test_follow_through_inherited_native_id_assignment(tmp_db: Database, c
     req = Mock()
     req.app.state.uvicorn_server = None
     req.app.state.session_manager = mgr
+    req.app.state.db = tmp_db
     req.is_disconnected = AsyncMock(return_value=False)
     read = ReadRequest.parse(sid, [("contract_version", "1"), ("worktree_id", "tree"),
                                    ("follow", "true")], history=False)
@@ -214,11 +215,18 @@ async def test_follow_through_inherited_native_id_assignment(tmp_db: Database, c
         prepared = InheritedRefresh.read(tmp_db, row, None, target=RefreshTarget.capture(session))
         assert prepared is not None
         mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
-        assert not session.awaiting_maintenance_refresh
         following = decode((await asyncio.wait_for(anext(stream), 2)).split(b"data: ", 1)[1].strip())
-        validate_frame(following, read)
-        assert following["kind"] == "gap" and following["code"] == "source-changed"
-        assert following["reconcile"] == "new-snapshot"
+        if change == "rebuilt-journal":
+            # A renumbered journal is never installed under an attached reader.
+            assert mgr.get_session(sid) is None and session.event_log is not None
+            assert session.event_log.source_unavailable
+            assert following["code"] == "source-unavailable"
+            mgr._rehydrate(merge=True, session_id=sid)
+        else:
+            assert not session.awaiting_maintenance_refresh
+            validate_frame(following, read)
+            assert following["kind"] == "gap" and following["code"] == "source-changed"
+            assert following["reconcile"] == "new-snapshot"
     async with aclosing(observations(req, read)) as fresh:
         snapshot = decode((await anext(fresh)).split(b"data: ", 1)[1].strip())
         validate_frame(snapshot, read)
@@ -561,3 +569,34 @@ async def test_missing_source_retirement_waits_for_remote_host_recovery(
     retire()
     assert mgr.get_session(sid) is session and session.awaiting_maintenance_refresh
     mgr._release_unprotected_codespace_lock(sid)
+
+
+@pytest.mark.asyncio
+async def test_attached_plain_reader_is_not_moved_onto_a_shorter_rebuilt_history(tmp_db: Database) -> None:
+    sid = "worker"
+    tmp_db.create_session(sid, sid, None, ".", "local", "stopped", 1.0)
+    writer = EventLog(db=tmp_db, session_id=sid)
+    for text in ("one", "two", "three"):
+        writer.append("agent_message", {"text": text})
+    mgr = _passive_manager(tmp_db)
+    session = mgr.get_session(sid)
+    assert session is not None and session.event_log is not None
+    reader = session.event_log
+    session.awaiting_maintenance_refresh = True
+    raw = _sse_event_stream(session, 0, server=None, is_disconnected=None, mgr=mgr)
+    async with aclosing(cast(AsyncGenerator[str, None], raw)) as events:
+        for expected in (1, 2, 3):
+            assert f"id: {expected}\n" in await anext(events)
+        writer.rebuild([("agent_message", {"text": "r1"}), ("agent_message", {"text": "r2"})])
+        row = tmp_db.get_session(sid)
+        assert row is not None
+        prepared = InheritedRefresh.read(tmp_db, row, None, target=RefreshTarget.capture(session))
+        assert prepared is not None
+        mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
+        assert [event.data["text"] for event in reader.get_events()] == ["one", "two", "three"]
+        assert mgr.get_session(sid) is None and reader.source_unavailable
+        assert "source_unavailable" in await asyncio.wait_for(anext(events), 1)
+    mgr._rehydrate(merge=True, session_id=sid)
+    fresh = mgr.get_session(sid)
+    assert fresh is not None and fresh.event_log is not None
+    assert [event.data["text"] for event in fresh.event_log.get_events()] == ["r1", "r2"]

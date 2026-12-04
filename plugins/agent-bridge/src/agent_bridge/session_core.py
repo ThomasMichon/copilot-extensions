@@ -677,7 +677,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
         A merge is read-only and refreshes unowned metadata in place. Never
         replace a live successor's client, event stream, locks or turn state.
-        A prepared merge rechecks the durable position, not the event history.
+        A prepared history that would renumber consumed events retires the source.
         """
         read_only = read_only or merge
         if prepared is not None:
@@ -691,7 +691,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                     or prepared.target is None or not prepared.target.matches(pending)):
                 return
             with prepared.if_current(self._db) as current:
-                if current and prepared.row is None:
+                if current and (prepared.row is None or not pending.event_log.continues(prepared.history)):
                     owned = cast("SessionManager", self)._holds_remote_ownership(pending)
                     if not owned and pending.event_log.retire_missing_source(prepared.target.cursor):
                         self._sessions.pop(session_id)
