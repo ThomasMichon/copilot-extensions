@@ -6210,12 +6210,13 @@ def _print_boot_provenance() -> None:
             try:
                 data = json.loads(hooks_json.read_text(encoding="utf-8"))
                 hooks = data.get("hooks", {})
-                for hook_list in hooks.values():
-                    if not isinstance(hook_list, list):
-                        continue
-                    for hook in hook_list:
+                session_hooks = hooks.get("sessionStart", [])
+                if isinstance(session_hooks, list):
+                    for hook in session_hooks:
+                        if not isinstance(hook, dict):
+                            continue
                         cmd = (hook.get("powershell") or "") + (hook.get("bash") or "")
-                        if "bootstrap-check" in cmd:
+                        if "hook_client.py" in cmd or "write-session-guidance" in cmd:
                             hook_found = True
                             break
             except Exception:
@@ -6224,7 +6225,7 @@ def _print_boot_provenance() -> None:
         (
             "session-hook",
             hook_found,
-            "bootstrap-check wired in sessionStart"
+            "sessionStart hook wired"
             if hook_found
             else "sessionStart hook NOT FOUND",
         )

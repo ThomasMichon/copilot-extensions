@@ -168,10 +168,8 @@ def test_session_start_prefers_payload_lifecycle_client_with_installed_fallback(
     assert "$env:COPILOT_PLUGIN_ROOT" in lifecycle["powershell"]
     assert "scripts\\hook_client.py" in lifecycle["powershell"]
     assert ".agent-worktrees\\bin\\hook_client.py" in lifecycle["powershell"]
-    assert "scripts\\bootstrap-check.ps1" in lifecycle["powershell"]
-    assert ".agent-worktrees\\bin\\bootstrap-check.ps1" in lifecycle["powershell"]
-    assert "scripts/bootstrap-check.sh" in lifecycle["bash"]
-    assert ".agent-worktrees/bin/bootstrap-check.sh" in lifecycle["bash"]
+    assert "bootstrap-check" not in lifecycle["powershell"]
+    assert "bootstrap-check" not in lifecycle["bash"]
 
     client = (PLUGIN / "scripts" / "hook_client.py").read_text(encoding="utf-8")
     assert '"bootstrap-check.ps1"' not in client

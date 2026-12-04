@@ -17,7 +17,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("suffix", ["ps1", "sh"])
-def test_logger_bootstrap_has_no_outer_installer_owner(suffix):
+def test_logger_bootstrap_has_no_outer_installer_owner(suffix: str) -> None:
     text = (PLUGIN / "scripts" / f"bootstrap-check.{suffix}").read_text()
     assert ("first-use.$suffix" if suffix == "ps1" else "first-use.sh") in text
     assert "logger-install-v1" in text
@@ -31,14 +31,14 @@ def test_logger_bootstrap_has_no_outer_installer_owner(suffix):
         assert "command -v python" not in text
 
 
-def test_logger_preserves_deadlines_and_independent_hook_owners():
+def test_logger_preserves_deadlines_and_independent_hook_owners() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
-    assert len(hooks) == 3
-    assert [hook["timeoutSec"] for hook in hooks] == [15, 10, 45]
+    assert len(hooks) == 2
+    assert [hook["timeoutSec"] for hook in hooks] == [10, 45]
+    assert "bootstrap-check" not in json.dumps(hooks)
     for shell, suffix in (("powershell", "ps1"), ("bash", "sh")):
-        assert f"bootstrap-check.{suffix}" in hooks[0][shell]
-        assert f"register-cold-store-provider.{suffix}" in hooks[1][shell]
-        assert f"write-session-guidance.{suffix}" in hooks[2][shell]
+        assert f"register-cold-store-provider.{suffix}" in hooks[0][shell]
+        assert f"write-session-guidance.{suffix}" in hooks[1][shell]
 
 
 @pytest.mark.skipif(
@@ -49,7 +49,9 @@ def test_logger_preserves_deadlines_and_independent_hook_owners():
     "ordinary", "empty-no-self", "no-ack", "foreign-ack", "driver-refused",
     "old-driver", "wrong-plugin", "array-plugin", "snapshot", "ordinary-copy",
 ])
-def test_native_logger_bootstrap_validates_handoff_without_installing(tmp_path, phase, condition):
+def test_native_logger_bootstrap_validates_handoff_without_installing(
+    tmp_path: Path, phase: str, condition: str,
+) -> None:
     home = tmp_path / "home"
     home.mkdir()
     project = tmp_path / "project"
@@ -64,7 +66,7 @@ def test_native_logger_bootstrap_validates_handoff_without_installing(tmp_path, 
     suffix = "ps1" if os.name == "nt" else "sh"
     hook = scripts / f"bootstrap-check.{suffix}"
     shutil.copyfile(PLUGIN / "scripts" / hook.name, hook)
-    identity = "agent-logger"
+    identity: object = "agent-logger"
     if condition == "wrong-plugin":
         identity = "agent-vault"
     elif condition == "array-plugin":
@@ -125,7 +127,10 @@ def test_native_logger_bootstrap_validates_handoff_without_installing(tmp_path, 
         env["AGENT_LOGGER_NO_SELFPROVISION"] = ""
     if os.name == "nt":
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+
+        def quote(value: object) -> str:
+            return "'" + str(value).replace("'", "''") + "'"
+
         command = [
             str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
             f"Set-Location -LiteralPath {quote(project)}; "
@@ -133,6 +138,7 @@ def test_native_logger_bootstrap_validates_handoff_without_installing(tmp_path, 
             f"& {quote(hook)}; exit $LASTEXITCODE",
         ]
     else:
+        assert _BASH is not None
         command = [_BASH, str(hook)]
     result = subprocess.run(
         command, env=env, cwd=project, capture_output=True, text=True,

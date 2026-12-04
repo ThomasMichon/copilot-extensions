@@ -220,7 +220,7 @@ fi
 printf '[%s] runtime is not prepared; run the owning scripts/install.sh install.\n' "$_command" >&2
 exit 1
 if [ -n "${BUDGET_GUIDANCE_NO_SELFPROVISION:-}" ]; then
-    printf '[%s] runtime not provisioned (%s set).\n' \
+    printf '[%s] runtime not provisioned (%s set). Install or update the runtime explicitly (e.g. via Worktree Manager or '\''agent-worktrees update'\'') before retrying.\n' \
         "$_command" "BUDGET_GUIDANCE_NO_SELFPROVISION" >&2
     exit 1
 fi

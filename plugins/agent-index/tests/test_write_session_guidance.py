@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,9 @@ def _target(home: Path) -> Path:
     )
 
 
-def test_writes_catalog_and_replaces_stale_content(monkeypatch, tmp_path):
+def test_writes_catalog_and_replaces_stale_content(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "catalog")
     target = _target(tmp_path)
     target.parent.mkdir(parents=True)
@@ -40,7 +43,9 @@ def test_writes_catalog_and_replaces_stale_content(monkeypatch, tmp_path):
     assert "stale" not in content
 
 
-def test_writes_combined_catalog_and_scope_binding(monkeypatch, tmp_path):
+def test_writes_combined_catalog_and_scope_binding(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "catalog")
     monkeypatch.setattr(
         writer, "_scope_binding_context", lambda *args: "scope binding"
@@ -52,11 +57,11 @@ def test_writes_combined_catalog_and_scope_binding(monkeypatch, tmp_path):
 
 
 def test_scope_binding_context_passes_authoritative_payload_cwd(
-    monkeypatch, tmp_path
-):
-    seen = {}
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    seen: dict[str, Any] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         seen["argv"] = argv
         return SimpleNamespace(
             returncode=0, stdout=json.dumps({"additionalContext": "scoped"})
@@ -72,10 +77,12 @@ def test_scope_binding_context_passes_authoritative_payload_cwd(
     assert seen["argv"][seen["argv"].index("--cwd") + 1] == str(repo)
 
 
-def test_scope_binding_context_ignores_invalid_cwd(monkeypatch, tmp_path):
-    seen = {}
+def test_scope_binding_context_ignores_invalid_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    seen: dict[str, Any] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         seen["argv"] = argv
         return SimpleNamespace(
             returncode=0, stdout=json.dumps({"additionalContext": "scoped"})
@@ -88,7 +95,9 @@ def test_scope_binding_context_ignores_invalid_cwd(monkeypatch, tmp_path):
         assert "--cwd" not in seen["argv"]
 
 
-def test_run_producer_passes_cwd_explicitly_and_closes_stdin(monkeypatch, tmp_path):
+def test_run_producer_passes_cwd_explicitly_and_closes_stdin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """The catalog producer must get the session's real cwd via the
     subprocess ``cwd=`` kwarg (not rely on the calling process's OWN
     inherited working directory matching it) and must explicitly close
@@ -96,9 +105,9 @@ def test_run_producer_passes_cwd_explicitly_and_closes_stdin(monkeypatch, tmp_pa
     ``input=`` -- the producer script never reads its own stdin, and piping
     unused bytes there risked a nested-process stdin-handle inheritance
     deadlock on Windows (a real production bug this fix closes)."""
-    seen = {}
+    seen: dict[str, Any] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         seen.update(kwargs)
         return SimpleNamespace(
             returncode=0, stdout=json.dumps({"additionalContext": "catalog"}).encode("utf-8")
@@ -117,11 +126,11 @@ def test_run_producer_passes_cwd_explicitly_and_closes_stdin(monkeypatch, tmp_pa
 
 
 def test_run_producer_falls_back_to_none_cwd_for_invalid_payload_cwd(
-    monkeypatch, tmp_path
-):
-    seen = {}
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    seen: dict[str, Any] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         seen.update(kwargs)
         return SimpleNamespace(
             returncode=0, stdout=json.dumps({"additionalContext": "catalog"}).encode("utf-8")
@@ -135,7 +144,9 @@ def test_run_producer_falls_back_to_none_cwd_for_invalid_payload_cwd(
         assert seen["cwd"] is None
 
 
-def test_two_producers_run_concurrently_not_sequentially(monkeypatch, tmp_path):
+def test_two_producers_run_concurrently_not_sequentially(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """Regression test for a real production bug: the two producers used to
     run as sequential tuple elements, so two SLOW-but-legitimate subprocess
     calls (measured ~10-11s each on a real repo) summed to ~20s+, silently
@@ -151,11 +162,11 @@ def test_two_producers_run_concurrently_not_sequentially(monkeypatch, tmp_path):
 
     SLEEP_S = 0.3
 
-    def slow_producer_1(*_args):
+    def slow_producer_1(*_args: object) -> str:
         time.sleep(SLEEP_S)
         return "catalog"
 
-    def slow_producer_2(*_args):
+    def slow_producer_2(*_args: object) -> str:
         time.sleep(SLEEP_S)
         return "scope binding"
 
@@ -179,7 +190,9 @@ def test_two_producers_run_concurrently_not_sequentially(monkeypatch, tmp_path):
     assert "scope binding" in content
 
 
-def test_rejects_invalid_session_ids_without_running_producer(monkeypatch, tmp_path):
+def test_rejects_invalid_session_ids_without_running_producer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setattr(
         writer, "_run_producer",
         lambda *args: pytest.fail("producer must not run"),
@@ -191,7 +204,9 @@ def test_rejects_invalid_session_ids_without_running_producer(monkeypatch, tmp_p
     assert not (tmp_path / ".copilot").exists()
 
 
-def test_rejects_ancestor_symlink_escape(monkeypatch, tmp_path):
+def test_rejects_ancestor_symlink_escape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "catalog")
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -204,7 +219,9 @@ def test_rejects_ancestor_symlink_escape(monkeypatch, tmp_path):
     )
 
 
-def test_over_budget_output_is_bounded(monkeypatch, tmp_path):
+def test_over_budget_output_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "x" * 5000)
     assert writer.write_session_guidance({"sessionId": "session-1"}, home=tmp_path)
     content = _target(tmp_path).read_text(encoding="utf-8")
@@ -212,7 +229,7 @@ def test_over_budget_output_is_bounded(monkeypatch, tmp_path):
     assert len(content.encode("utf-8")) <= writer._GUIDANCE_MAX_BYTES
 
 
-def test_reparse_detection_is_fail_closed():
+def test_reparse_detection_is_fail_closed() -> None:
     path = SimpleNamespace(
         lstat=lambda: SimpleNamespace(
             st_mode=stat.S_IFDIR,
@@ -222,16 +239,19 @@ def test_reparse_detection_is_fail_closed():
     assert writer._is_link_or_reparse(path)
 
 
-def test_main_always_emits_empty_object(monkeypatch, capsys):
+def test_main_always_emits_empty_object(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"bad")))
     assert writer.main() == 0
     assert capsys.readouterr().out == "{}"
 
 
-def test_wrapper_writes_exact_session_file(tmp_path):
+def test_wrapper_writes_exact_session_file(tmp_path: Path) -> None:
     shell = shutil.which("pwsh") or shutil.which("powershell.exe")
-    command = [shell, "-NoProfile", "-File", str(PLUGIN / "scripts" / "write-session-guidance.ps1")]
-    if not shell:
+    if shell:
+        command = [shell, "-NoProfile", "-File", str(PLUGIN / "scripts" / "write-session-guidance.ps1")]
+    else:
         shell = shutil.which("bash")
         if not shell:
             pytest.skip("no supported shell")
@@ -252,13 +272,12 @@ def test_wrapper_writes_exact_session_file(tmp_path):
     assert _target(home).is_file()
 
 
-def test_hook_and_projection_contracts():
+def test_hook_and_projection_contracts() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
     writer_entries = [entry for entry in entries if "write-session-guidance" in entry["bash"]]
     assert len(writer_entries) == 1
-    stamp_entries = [entry for entry in entries if 'bootstrap-check.sh' in entry["bash"]]
-    assert len(stamp_entries) == 1
+    assert "bootstrap-check" not in json.dumps(entries)
     assert "ensure" not in json.dumps(entries)
     assert "emit-command-catalog" not in json.dumps(entries)
     declaration = json.loads(

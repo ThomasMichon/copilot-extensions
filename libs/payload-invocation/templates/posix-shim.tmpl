@@ -211,7 +211,7 @@ if [ -n "${AGENT_RT_PY:-}" ]; then
     _dispatch_runtime "$@"
 fi
 @@PREPARED_RUNTIME_POSIX@@if [ -n "${@@NO_SELFPROVISION_ENV@@:-}" ]; then
-    printf '[%s] runtime not provisioned (%s set).\n' \
+    printf '[%s] runtime not provisioned (%s set). Install or update the runtime explicitly (e.g. via Worktree Manager or '\''agent-worktrees update'\'') before retrying.\n' \
         "$_command" "@@NO_SELFPROVISION_ENV@@" >&2
     exit 1
 fi
