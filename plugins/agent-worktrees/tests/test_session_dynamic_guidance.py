@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -54,7 +53,7 @@ def _make_dynamic_plugin(
             f"counter = Path({str(counter_file)!r})\n"
             "n = int(counter.read_text(encoding='utf-8')) + 1 if counter.exists() else 1\n"
             "counter.write_text(str(n), encoding='utf-8')\n"
-            "copilot = Path(os.environ.get('COPILOT_HOME') or (Path.home() / '.copilot'))\n"
+            "copilot = Path.home() / '.copilot'\n"
             f"out = copilot / 'session-state' / sid / 'instructions' / {name!r} / 'session-guidance.instructions.md'\n"
             "out.parent.mkdir(parents=True, exist_ok=True)\n"
             f"out.write_text(f'# {name} guidance run={{n}} cwd={{payload.get(\"cwd\", \"\")}}\\n', encoding='utf-8')\n"
@@ -207,4 +206,113 @@ def test_hook_client_16k_budget_preserves_6k_guidance_and_gracefully_trims_overf
         assert "session_dynamic_guidance.py" in (plugin_root / rel).read_text(
             encoding="utf-8"
         ), rel
+
+
+def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dyn = _load_script("session_dynamic_guidance.py", "_test_dyn_hardening")
+    runtime = _load_script("hook_runtime.py", "_test_hook_runtime_16k")
+
+    # 1. ai-attribution stays live (cacheable=False) to preserve its own invalidation rules.
+    spec_by_name = {s.name: s for s in dyn.DYNAMIC_PLUGIN_SPECS}
+    assert spec_by_name["ai-attribution"].cacheable is False
+
+    # 2. >4 KiB (6 KiB) guidance file still exposes its launch owner to hook_runtime.write_guidance.
+    home = tmp_path / "home"
+    home.mkdir()
+    payload: dict[str, object] = {
+        "sessionId": "session-6k",
+        "timestamp": 1700000000,
+        "source": "new",
+        "cwd": str(home),
+        "_agentWorktrees": {"pluginVersion": "1.0.0"},
+    }
+    target = runtime.guidance_target(home, "session-6k")
+    assert target is not None
+    marker = runtime.guidance_marker(payload)
+    assert marker.strip() != ""
+    body_6k = "# Agent Worktrees session guidance\n\n" + ("x" * 6000) + "\n" + marker
+    assert runtime.write_guidance(target, lambda: body_6k, payload, claim_launch=True) is True
+    # Same-launch rewrite (claim_launch=False) must still recognize the owner in the 6 KiB file.
+    assert runtime.write_guidance(target, lambda: body_6k + "\n", payload, claim_launch=False) is True
+
+    # 3. Silent exit-0 without producing staged output removes stale real guidance and records failure.
+    copilot = home / ".copilot"
+    copilot.mkdir(exist_ok=True)
+    plugins_root = tmp_path / "copilot-extensions"
+    plugins_root.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "wt-home"))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    silent_dir = plugins_root / "agent-ssh"
+    (silent_dir / "scripts").mkdir(parents=True)
+    (silent_dir / "plugin.json").write_text(json.dumps({"name": "agent-ssh", "version": "1.0.0"}), encoding="utf-8")
+    (silent_dir / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8")
+    (silent_dir / "scripts" / "write_session_guidance.py").write_text("print('{}')\n", encoding="utf-8")
+
+    # Legacy installed_plugins inventory without enabledPlugins: true must NOT activate agent-ssh.
+    (copilot / "settings.json").write_text(
+        json.dumps({"installed_plugins": [{"name": "agent-ssh", "marketplace": "copilot-extensions", "enabled": True}]}),
+        encoding="utf-8",
+    )
+    inv_res = dyn.materialize_dynamic_session_guidance(
+        {"sessionId": "session-inv", "cwd": str(tmp_path)}, home=home, plugins_root=plugins_root
+    )
+    assert inv_res is not None and "agent-ssh" in inv_res.skipped
+
+    # Now enable via source-qualified enabledPlugins -> silent exit-0 clears stale guidance.
+    (copilot / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-ssh@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    stale = copilot / "session-state" / "session-silent" / "instructions" / "agent-ssh" / "session-guidance.instructions.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("# stale\n", encoding="utf-8")
+    silent_res = dyn.materialize_dynamic_session_guidance(
+        {"sessionId": "session-silent", "cwd": str(tmp_path)}, home=home, plugins_root=plugins_root
+    )
+    assert silent_res is not None
+    assert "agent-ssh" in silent_res.failed
+    assert not stale.exists()
+
+    # 4. Preempted overlapping launch never overwrites newer launch's guidance.
+    c_cs = tmp_path / "c-preempt.txt"
+    _make_dynamic_plugin(plugins_root, "agent-codespaces", counter_file=c_cs)
+    (copilot / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-codespaces@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    newer_file = copilot / "session-state" / "session-preempt" / "instructions" / "agent-codespaces" / "session-guidance.instructions.md"
+    newer_file.parent.mkdir(parents=True)
+    newer_file.write_text("# newer launch wins\n", encoding="utf-8")
+    calls = 0
+
+    def _owner_flips() -> bool:
+        nonlocal calls
+        calls += 1
+        # Stay owner until the staged subprocess finishes, then lose ownership right before publish.
+        return calls <= 3
+
+    preempted = dyn.materialize_dynamic_session_guidance(
+        {"sessionId": "session-preempt", "cwd": str(tmp_path)},
+        home=home,
+        plugins_root=plugins_root,
+        is_current_owner=_owner_flips,
+    )
+    assert preempted is None
+    assert newer_file.read_text(encoding="utf-8") == "# newer launch wins\n"
+
+    # 5. Explicit COPILOT_EXTENSIONS_CONTEXT skips sibling dynamic writers instead of forwarding foreign receipts.
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "foreign-receipt.json"))
+    ctx_res = dyn.materialize_dynamic_session_guidance(
+        {"sessionId": "session-ctx", "cwd": str(tmp_path)},
+        home=home,
+        plugins_root=plugins_root,
+    )
+    assert ctx_res is not None
+    assert ctx_res.executed == ()
+    assert "agent-codespaces" in ctx_res.skipped
+
 

@@ -25,13 +25,16 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,7 +42,7 @@ from typing import Any
 
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
 _MAX_GUIDANCE_BYTES = 16 * 1024
-_DEFAULT_OVERALL_DEADLINE_S = 15.0
+_DEFAULT_OVERALL_DEADLINE_S = 10.0
 _CACHE_TTL_OVERRIDE_ENV = "AGENT_WORKTREES_DYNAMIC_GUIDANCE_CACHE_TTL_S"
 _FORCE_REFRESH_ENV = "AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH"
 _CACHE_SCHEMA_VERSION = 1
@@ -55,13 +58,14 @@ class DynamicPluginSpec:
 
 
 DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
-    DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=10.0),
-    DynamicPluginSpec("agent-dispatch", cacheable=False, cache_ttl_s=0.0, timeout_s=10.0),
-    DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=15.0),
-    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=10.0),
-    DynamicPluginSpec("ai-attribution", cacheable=True, cache_ttl_s=300.0, timeout_s=10.0),
-    DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
-    DynamicPluginSpec("context-handoff", cacheable=False, cache_ttl_s=0.0, timeout_s=10.0),
+    DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
+    DynamicPluginSpec("agent-dispatch", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
+    DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=9.0),
+    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
+    # ai-attribution maintains its own input-invalidated cache and AI_ATTRIBUTION_FORCE_REFRESH.
+    DynamicPluginSpec("ai-attribution", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
+    DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=6.0),
+    DynamicPluginSpec("context-handoff", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
 )
 
 DYNAMIC_PLUGIN_NAMES: frozenset[str] = frozenset(spec.name for spec in DYNAMIC_PLUGIN_SPECS)
@@ -254,20 +258,6 @@ def _activation_states(
             continue
         if not isinstance(raw, dict):
             continue
-        installed = raw.get("installed_plugins")
-        if isinstance(installed, list):
-            for item in installed:
-                if not isinstance(item, dict):
-                    continue
-                name = item.get("name")
-                mkt = item.get("marketplace")
-                enabled = item.get("enabled")
-                if (
-                    isinstance(name, str)
-                    and isinstance(enabled, bool)
-                    and (not isinstance(mkt, str) or not mkt or mkt == marketplace)
-                ):
-                    states[name] = enabled
         enabled_map = raw.get("enabledPlugins")
         if isinstance(enabled_map, dict):
             for key, value in enabled_map.items():
@@ -404,15 +394,57 @@ def _session_instructions_dir(home_dir: Path, session_id: str) -> Path | None:
     return _safe_subdir(session_dir, "instructions")
 
 
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate the spawned writer and any descendant shells/Python processes."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            getattr(os, "killpg")(
+                getattr(os, "getpgid")(proc.pid), getattr(signal, "SIGKILL")
+            )
+        else:
+            taskkill = shutil.which("taskkill")
+            if taskkill:
+                subprocess.run(
+                    [taskkill, "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=3.0,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                proc.kill()
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _run_dynamic_writer(
     spec: DynamicPluginSpec,
     plugin_dir: Path,
     writer_script: Path,
-    encoded_payload: bytes,
+    staged_payload: bytes,
+    staged_output: Path,
     *,
     home_dir: Path,
-    timeout_s: float,
-) -> bool:
+    mono_deadline: float,
+    wall_deadline: float,
+) -> str | None:
+    """Execute a sibling writer into launch-private staging under an absolute deadline.
+
+    Returns the validated UTF-8 content written to ``staged_output``, or ``None``
+    on expiration, error, or silent no-output exit.
+    """
+    remaining = min(spec.timeout_s, mono_deadline - time.monotonic())
+    if remaining <= 0.5:
+        return None
     python_path = Path(sys.executable)
     if os.name == "nt" and python_path.name.casefold() == "pythonw.exe":
         candidate = python_path.with_name("python.exe")
@@ -423,24 +455,58 @@ def _run_dynamic_writer(
     env["PLUGIN_ROOT"] = str(plugin_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HOME"] = str(home_dir)
+    env["COPILOT_EXTENSIONS_GUIDANCE_DEADLINE"] = str(int(wall_deadline))
     if os.name == "nt":
         env["USERPROFILE"] = str(home_dir)
     env.pop("PYTHONPATH", None)
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    try:
-        completed = subprocess.run(
-            [str(python_path), "-B", str(writer_script)],
-            input=encoded_payload,
-            capture_output=True,
-            timeout=max(0.5, timeout_s),
-            check=False,
-            env=env,
-            creationflags=creationflags,
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return completed.returncode == 0
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [str(python_path), "-B", str(writer_script)],
+            **popen_kwargs,
+        )
+        proc.communicate(input=staged_payload, timeout=max(0.5, remaining))
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            _terminate_process_tree(proc)
+        return None
+    except OSError:
+        if proc is not None:
+            _terminate_process_tree(proc)
+        return None
+
+    if proc.returncode != 0:
+        return None
+    if not staged_output.is_file() or _is_link_or_reparse(staged_output):
+        return None
+    try:
+        content = staged_output.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not content.strip() or len(content.encode("utf-8")) > _MAX_GUIDANCE_BYTES:
+        return None
+    return content
+
+
+def _make_stage_session_id(session_id: str) -> str:
+    suffix = f".stg-{secrets.token_hex(4)}"
+    max_prefix = 128 - len(suffix)
+    return session_id[:max_prefix] + suffix
 
 
 def materialize_dynamic_session_guidance(
@@ -457,6 +523,16 @@ def materialize_dynamic_session_guidance(
     raw_session_id = payload.get("sessionId")
     if not isinstance(raw_session_id, str) or not _SESSION_IDENTIFIER.fullmatch(raw_session_id):
         return None
+    # Never forward agent-worktrees' explicit cell receipt to sibling plugins or
+    # silently discard explicit-context isolation.
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return DynamicGuidanceResult(
+            session_id=raw_session_id,
+            cache_hits=(),
+            executed=(),
+            skipped=tuple(sorted(spec.name for spec in specs)),
+            failed=(),
+        )
     owner_ok = is_current_owner or (lambda: True)
     lock_factory = mutation_lock or (lambda: nullcontext())
     with lock_factory():
@@ -478,7 +554,9 @@ def materialize_dynamic_session_guidance(
     states = _activation_states(home_dir, marketplace, cwd=cwd_path)
     cache_root = _cache_dir(home_dir)
     now = time.time()
-    deadline = time.monotonic() + max(1.0, overall_deadline_s)
+    bounded_budget = max(1.0, overall_deadline_s)
+    mono_deadline = time.monotonic() + bounded_budget
+    wall_deadline = now + bounded_budget
 
     cache_hits: list[str] = []
     skipped: list[str] = []
@@ -525,56 +603,98 @@ def materialize_dynamic_session_guidance(
         to_execute.append((spec, plugin_dir, writer_script, cache_file))
 
     if to_execute and owner_ok():
-        encoded = json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
-        workers = min(4, len(to_execute))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {}
-            for spec, plugin_dir, writer_script, cache_file in to_execute:
-                if not owner_ok():
-                    break
-                remaining = max(0.5, deadline - time.monotonic())
-                fut = pool.submit(
-                    _run_dynamic_writer,
-                    spec,
-                    plugin_dir,
-                    writer_script,
-                    encoded,
-                    home_dir=home_dir,
-                    timeout_s=min(spec.timeout_s, remaining),
-                )
-                futures[fut] = (spec, cache_file)
-            for fut in as_completed(futures):
-                spec, cache_file = futures[fut]
-                ok = False
+        stage_sid = _make_stage_session_id(session_id)
+        stage_instructions = _session_instructions_dir(home_dir, stage_sid)
+        if stage_instructions is not None:
+            stage_session_dir = stage_instructions.parent
+            staged_payload_dict = dict(payload)
+            staged_payload_dict["sessionId"] = stage_sid
+            encoded_stage = json.dumps(staged_payload_dict, separators=(",", ":")).encode("utf-8")
+            workers = min(4, len(to_execute))
+            pool = ThreadPoolExecutor(max_workers=workers)
+            futures: dict[Future[str | None], tuple[DynamicPluginSpec, Path | None]] = {}
+            settled: set[str] = set()
+            try:
+                for spec, plugin_dir, writer_script, cache_file in to_execute:
+                    if not owner_ok() or time.monotonic() >= mono_deadline:
+                        break
+                    staged_output = (
+                        stage_instructions / spec.name / "session-guidance.instructions.md"
+                    )
+                    fut = pool.submit(
+                        _run_dynamic_writer,
+                        spec,
+                        plugin_dir,
+                        writer_script,
+                        encoded_stage,
+                        staged_output,
+                        home_dir=home_dir,
+                        mono_deadline=mono_deadline,
+                        wall_deadline=wall_deadline,
+                    )
+                    futures[fut] = (spec, cache_file)
+
                 try:
-                    ok = bool(fut.result())
-                except Exception:
-                    ok = False
-                target_file = (
-                    instructions_dir
-                    / spec.name
-                    / "session-guidance.instructions.md"
-                )
-                if ok:
-                    executed.append(spec.name)
-                    if cache_file is not None:
+                    wait_budget = max(0.1, mono_deadline - time.monotonic())
+                    for fut in as_completed(futures, timeout=wait_budget):
+                        spec, cache_file = futures[fut]
+                        settled.add(spec.name)
+                        staged_content: str | None = None
+                        try:
+                            staged_content = fut.result()
+                        except Exception:
+                            staged_content = None
                         with lock_factory():
-                            if owner_ok():
-                                try:
-                                    if target_file.is_file() and not _is_link_or_reparse(target_file):
-                                        content = target_file.read_text(encoding="utf-8")
-                                        _write_cache(cache_file, content, now=time.time())
-                                except OSError:
-                                    pass
-                else:
-                    failed.append(spec.name)
-                    # On resume/refresh failure, remove stale guidance so it is not treated as current.
-                    with lock_factory():
-                        if owner_ok() and target_file.is_file() and not _is_link_or_reparse(target_file):
-                            try:
-                                target_file.unlink(missing_ok=True)
-                            except OSError:
-                                pass
+                            if not owner_ok():
+                                return None
+                            plugin_instr_dir = _safe_subdir(instructions_dir, spec.name)
+                            target_file = (
+                                (plugin_instr_dir / "session-guidance.instructions.md")
+                                if plugin_instr_dir is not None
+                                else None
+                            )
+                            if staged_content is not None and target_file is not None:
+                                if _atomic_write_text(target_file, staged_content):
+                                    executed.append(spec.name)
+                                    if cache_file is not None:
+                                        _write_cache(cache_file, staged_content, now=time.time())
+                                else:
+                                    failed.append(spec.name)
+                            else:
+                                failed.append(spec.name)
+                                if (
+                                    target_file is not None
+                                    and target_file.is_file()
+                                    and not _is_link_or_reparse(target_file)
+                                ):
+                                    try:
+                                        target_file.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                except FuturesTimeoutError:
+                    for fut, (spec, _cache_file) in futures.items():
+                        if spec.name not in settled:
+                            fut.cancel()
+                            failed.append(spec.name)
+                            with lock_factory():
+                                if owner_ok():
+                                    stale = (
+                                        instructions_dir
+                                        / spec.name
+                                        / "session-guidance.instructions.md"
+                                    )
+                                    if stale.is_file() and not _is_link_or_reparse(stale):
+                                        try:
+                                            stale.unlink(missing_ok=True)
+                                        except OSError:
+                                            pass
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+                try:
+                    if not _is_link_or_reparse(stage_session_dir):
+                        shutil.rmtree(stage_session_dir, ignore_errors=True)
+                except OSError:
+                    pass
 
     return DynamicGuidanceResult(
         session_id=session_id,
@@ -598,7 +718,7 @@ def materialize_for_launch(
         return None
 
     def _still_owner() -> bool:
-        existing = runtime.read_bounded_text(target, limit=4096)
+        existing = runtime.read_bounded_text(target, limit=16 * 1024)
         return existing is not None and bool(
             runtime._guidance_owner(existing) == incoming_owner
         )

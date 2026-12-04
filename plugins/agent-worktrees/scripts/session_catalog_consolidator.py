@@ -434,20 +434,6 @@ def _activation_states(
             continue
         if not isinstance(raw, dict):
             continue
-        installed = raw.get("installed_plugins")
-        if isinstance(installed, list):
-            for item in installed:
-                if not isinstance(item, dict):
-                    continue
-                name = item.get("name")
-                mkt = item.get("marketplace")
-                enabled = item.get("enabled")
-                if (
-                    isinstance(name, str)
-                    and isinstance(enabled, bool)
-                    and (not isinstance(mkt, str) or not mkt or mkt == marketplace)
-                ):
-                    states[name] = enabled
         enabled_map = raw.get("enabledPlugins")
         if isinstance(enabled_map, dict):
             for key, value in enabled_map.items():
@@ -777,7 +763,7 @@ def consolidate_for_launch(
         return None
 
     def _still_owner() -> bool:
-        existing = runtime.read_bounded_text(target, limit=4096)
+        existing = runtime.read_bounded_text(target, limit=16 * 1024)
         return existing is not None and bool(
             runtime._guidance_owner(existing) == incoming_owner
         )
