@@ -4,7 +4,7 @@
   "version": 1,
   "date": "2026-12-02",
   "journal": "../journal/2026/12.02-canonical-citation-audit-and-author-correction.md",
-  "scope": "Finite historical correspondence and one proposed authorship correction, not universal campaign coverage or new technical acceptance.",
+  "scope": "Finite historical correspondence and one independently verified authorship correction, retaining its reviewed proposal; not universal campaign coverage or new technical acceptance.",
   "positive_reference_index": {
     "closed_issue_results": 1164,
     "complete_date_partitions": 4,
@@ -32,26 +32,28 @@
       12231, 12290, 12500, 12670, 12841, 13264, 13269, 13753,
       14202, 14310, 14570, 14587, 14628, 14961, 15034, 15112
     ],
-    "actual_current_closed_issues": 56,
-    "actual_open_issues": 0,
+    "closed_issues_at_metadata_intake": 56,
+    "open_issues_at_metadata_intake": 0,
+    "actual_current_closed_issues": 55,
+    "actual_open_issues": 1,
+    "current_open_canonical_lead_ids": [9323],
+    "current_state_observed_at": "2026-12-02T15:09:18.734310-08:00",
     "actual_pull_requests": 0,
     "not_the_same_set_as_the_56_pending_marker_index_leads": true,
     "first_whole_read_batch": [
       7839, 8102, 9323, 9377, 9413, 10078,
       10951, 11181, 11219, 11311, 11415, 11445
     ],
-    "remaining_actor_qualified_human_leads": [
-      11580, 11735, 11805, 12124, 12231, 12290, 12500,
-      12841, 13753, 14202, 14570, 14587, 14628, 14961
-    ],
-    "remaining_automation_origin_qualification_leads": [
-      5621, 6538, 6754, 6755, 6828, 6830, 6833, 6839,
-      6954, 6955, 6956, 6957, 6958, 9696, 10840, 11560,
-      12670, 13264, 13269, 14310, 15034, 15112
-    ],
+    "remaining_actor_qualified_human_leads": [],
+    "remaining_automation_origin_qualification_leads": [],
     "existing_source_or_copy_controls_not_cleared": [
       6969, 6970, 6971, 6972, 6973, 6974, 6975, 8123
     ],
+    "later_original_specific_admission_distinguished_from_held_captures": [
+      6969, 6970, 6971, 6972, 6973, 6974, 6975, 8123
+    ],
+    "all_56_live_originals_and_complete_discussions_audited": true,
+    "old_raw_captures_product_sources_and_containing_copies_remain_excluded": true,
     "not_blanket_body_admission_or_effect_attribution": true
   },
   "combined_sixteen_case_assessment": {
@@ -63,17 +65,113 @@
       7839, 8102, 9377
     ],
     "unsupported_other_contributor_retirement_proposed_for_correction": [9323],
+    "correction_now_independently_verified": [9323],
+    "not_all_new_identity_coverage": true
+  },
+  "additional_forty_four_case_assessment": {
+    "whole_originals": 44,
+    "complete_comments": 66,
+    "supported_completed": 37,
+    "supported_not_planned": 5,
+    "owner_context_only": 2,
+    "row_columns": ["issue", "historical_reason", "explanation_comment", "causal_prs"],
+    "explanation_url_template": "https://github.com/ThomasMichon/copilot-extensions/issues/{issue}#issuecomment-{explanation_comment}",
+    "supported_explanations": [
+      [5621, "NOT_PLANNED", 7223202466, [14881]],
+      [6538, "NOT_PLANNED", 7224883651, [9623]],
+      [6754, "COMPLETED", 7205190303, [6730]],
+      [6755, "COMPLETED", 7205194678, [6730]],
+      [6828, "COMPLETED", 7205199584, [6825, 6831]],
+      [6830, "COMPLETED", 7205204997, [6825, 6831]],
+      [6833, "COMPLETED", 7205209901, [6825, 6831]],
+      [6839, "COMPLETED", 7205214542, [6825, 6831]],
+      [6954, "COMPLETED", 7205789820, [6909]],
+      [6955, "COMPLETED", 7205794830, [6909]],
+      [6956, "COMPLETED", 7205800101, [6909]],
+      [6957, "COMPLETED", 7205804882, [6909]],
+      [6958, "COMPLETED", 7205810185, [6909]],
+      [6969, "COMPLETED", 7160751601, [6995]],
+      [6970, "COMPLETED", 7160756986, [6995]],
+      [6971, "COMPLETED", 7160761681, [6995]],
+      [6972, "COMPLETED", 7160766257, [6995]],
+      [6973, "COMPLETED", 7160771441, [6995]],
+      [6974, "COMPLETED", 7160777181, [6995]],
+      [6975, "COMPLETED", 7160782001, [6995]],
+      [8123, "NOT_PLANNED", 7177081643, [8127, 8132]],
+      [9696, "COMPLETED", 7206574525, [9707]],
+      [10840, "COMPLETED", 7206580042, [10843]],
+      [11560, "COMPLETED", 7266184983, [11566]],
+      [11580, "COMPLETED", 6728287268, [11581]],
+      [11735, "COMPLETED", 6836226819, [11746]],
+      [11805, "COMPLETED", 7209449440, [14652]],
+      [12124, "COMPLETED", 6836133533, [12138]],
+      [12231, "COMPLETED", 6836605054, [12233]],
+      [12290, "COMPLETED", 6835900561, [12292]],
+      [12500, "COMPLETED", 6870346999, [12511]],
+      [12670, "NOT_PLANNED", 7293844959, [15141]],
+      [12841, "COMPLETED", 6916557050, [12857]],
+      [13264, "COMPLETED", 7192370704, [13265]],
+      [13269, "COMPLETED", 7292234455, [13272]],
+      [13753, "COMPLETED", 7208581699, [13759]],
+      [14310, "COMPLETED", 7233510165, [14339, 14349, 14366]],
+      [14570, "COMPLETED", 7297156121, [14590]],
+      [14587, "COMPLETED", 7297157858, [14590]],
+      [14628, "COMPLETED", 7297159479, [14590]],
+      [15034, "COMPLETED", 7266905774, [15033]],
+      [15112, "NOT_PLANNED", 7290922483, [15126]]
+    ],
+    "owner_completion_reports_without_new_campaign_proof": [
+      [14202, 7111197167, [14212, 14220]],
+      [14961, 7250148771, [14963, 14968]]
+    ],
+    "independent_prior_source_and_receiving_studies_reused": true,
+    "all_35_causal_prs_provider_confirmed_merged": true,
+    "receiver_states": {"4783": "OPEN", "11966": "OPEN"},
+    "new_issue_effects": 0,
+    "new_final_units": 0,
+    "new_completion_credit": 0
+  },
+  "finite_canonical_citation_assessment": {
+    "complete_lead_count": 56,
+    "supported_completed": [
+      6754, 6755, 6828, 6830, 6833, 6839, 6954, 6955, 6956,
+      6957, 6958, 6969, 6970, 6971, 6972, 6973, 6974, 6975,
+      9413, 9696, 10078, 10840, 10951, 11219, 11415, 11445,
+      11560, 11580, 11735, 11805, 12124, 12231, 12290, 12500,
+      12841, 13264, 13269, 13753, 14310, 14570, 14587, 14628, 15034
+    ],
+    "supported_not_planned": [5621, 6538, 8123, 11181, 11311, 12670, 15112],
+    "owner_terminal_context_only": [7839, 8102, 9377, 14202, 14961],
+    "previously_corrected_and_restored_open": [9323],
+    "sets_are_disjoint_and_exactly_equal_the_56_citation_leads": true,
+    "not_complete_unmarked_campaign_coverage_or_old_marker_gap_completion": true
+  },
+  "combined_sixty_case_assessment": {
+    "positive_reference_cases": 4,
+    "canonical_citation_cases": 56,
+    "supported_completed": 46,
+    "supported_not_planned": 8,
+    "owner_terminal_context_only": 5,
+    "previously_corrected_other_contributor_retirement": 1,
     "not_all_new_identity_coverage": true
   },
   "reading_scope": {
-    "primary_whole_original_text_reads": 16,
-    "primary_complete_comment_reads": 25,
+    "primary_whole_original_text_reads": 60,
+    "primary_complete_comment_reads": 91,
     "receiving_whole_original_text_reads": 4,
     "receiving_complete_comment_reads": 16,
     "qualified_automation_whole_review_reports": 1,
     "qualified_automation_whole_inline_reports": 2,
+    "correction_comment_live_readbacks": 1,
     "new_product_test_or_native_executions": 0,
     "not_new_whole_programme_or_linked_source_qualification": true
+  },
+  "separate_publication_blocker": {
+    "report": "https://github.com/ThomasMichon/copilot-extensions/issues/15292",
+    "boundary": "Required trusted-workflow production refused by the provider's public-repository pull_request_target policy.",
+    "reporting_does_not_change_actions_policy_or_waive_required_checks": true,
+    "workflow_policy_source_or_branch_protection_changes": 0,
+    "denied_run_reruns_or_alternate_triggers_from_this_audit": 0
   },
   "source_15268_assessment": {
     "research_pr": 15286,
@@ -99,6 +197,7 @@
     "no_other_owner_pr_maintenance_or_unit_replay": true
   },
   "correction_proposal": {
+    "snapshot_scope": "Reviewed proposal before effects; subsequent actual state is in correction_outcome.",
     "issue": 9323,
     "observed_state": "CLOSED",
     "observed_reason": "NOT_PLANNED",
@@ -111,12 +210,89 @@
     "issue_effects_performed": 0,
     "not_a_new_current_code_failure_claim": true
   },
+  "correction_outcome": {
+    "reviewed_proposal_pr": 15288,
+    "reviewed_proposal_merge": "5f4e8f84e8a2695fb3316edba2dc69439c743313",
+    "issue": 9323,
+    "verified_state": "OPEN",
+    "verified_reason": "REOPENED",
+    "verified_at": "2026-12-02T15:00:05.916486-08:00",
+    "exact_disclosed_correction": "https://github.com/ThomasMichon/copilot-extensions/issues/9323#issuecomment-7361430327",
+    "issue_comments": 1,
+    "issue_reopens": 1,
+    "historical_retirement_credits_withdrawn": 1,
+    "new_closures_or_credit": 0,
+    "original_title_body_generation_prior_comments_assignees_preserved": true,
+    "parent_9295_receiving_body_generation_comments_and_open_state_preserved": true,
+    "source_or_resource_custody_changes": 0,
+    "not_implementation_or_native_acceptance": true
+  },
+  "post_correction_open_observation": {
+    "previous_complete_frame": "other-contributor-reopen-corrections.json",
+    "previous_whole_open": 597,
+    "observed_at": "2026-12-02T15:06:12.980574-08:00",
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [6, 6],
+    "complete_equal_roster_members": 15,
+    "whole_open": 598,
+    "original_cohort_open": 278,
+    "inflow_open": 320,
+    "unresolved_cohort_ids": [],
+    "arrivals": [9323],
+    "departures": [],
+    "other_arrivals": [],
+    "current_member_creators": 506,
+    "other_creators": 92,
+    "new_original_or_comment_body_admission": false,
+    "new_final_metadata_units": 0
+  },
+  "later_known_arrivals_observation": {
+    "observed_at": "2026-12-02T17:31:28.647586-08:00",
+    "previous_whole_open": 598,
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [6, 6],
+    "complete_equal_roster_members": 15,
+    "whole_open": 600,
+    "original_cohort_open": 278,
+    "inflow_open": 322,
+    "unresolved_cohort_ids": [],
+    "arrivals": [15291, 15292],
+    "departures": [],
+    "current_member_creators": 508,
+    "other_creators": 92,
+    "arrival_dispositions": [
+      {
+        "issue": 15291,
+        "state": "OPEN",
+        "assessment": "Useful unfinished Bridge CodeSpace launch-argument/environment request; existing unchanged qualified original reused, original author's active implementation claim preserved."
+      },
+      {
+        "issue": 15292,
+        "state": "OPEN",
+        "assessment": "Already-filed required-workflow policy report; current metadata only, existing report-and-route authority already fulfilled, no duplicate report or repair."
+      }
+    ],
+    "issue_effects": 0,
+    "new_final_metadata_units": 0,
+    "not_blanket_source_or_text_admission": true
+  },
+  "finite_local_commit_reference_scan": {
+    "source_revision": "d3f32beb81c2fbe9fe0adb119322b3ec25d14786",
+    "path_scope": "efforts/active/backlog-reconciliation",
+    "since": "2026-10-21",
+    "commits_examined": 724,
+    "explicit_closing_keyword_issue_references": 0,
+    "not_all_commit_references_or_remote_history": true,
+    "not_universal_unmarked_closure_completeness": true,
+    "issue_effects": 0
+  },
   "completion": {
     "effort_done": false,
     "remaining_plan_gates": 5,
     "remaining_global_validation_gates": 10,
-    "new_whole_open_census_from_this_audit": false,
-    "latest_retained_whole_open_count": 597,
-    "latest_retained_observation": "2026-12-02T12:47:20-08:00"
+    "new_whole_open_census_for_later_audit": false,
+    "new_whole_open_census_after_verified_correction": true,
+    "latest_retained_whole_open_count": 600,
+    "latest_retained_observation": "2026-12-02T17:31:28.647586-08:00"
   }
 }

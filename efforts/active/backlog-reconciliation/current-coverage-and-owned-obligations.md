@@ -7,23 +7,105 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [canonical citation audit and author-correction proposal](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
+accounts for all 267 typed CLOSED leads: 226 whole originals/364 comments
+plus 41 metadata-only closures predating the campaign. Those 41 are outside
+the fixed baseline, not unresolved campaign closures requiring content reads.
+The later complete paired **19:30:20 America/Los_Angeles** census remains
+**600 OPEN: 278 original and 322 inflow**, with no arrival or departure.
+A separate updated-metadata frontier finds only a newly qualified #15292
+reply corroborating another author's missing trusted checks; it establishes
+no policy resolution. The finite route has no unclassified lead, but existing
+proposals, older marker/source-copy gaps, publication and all primary gates
+remain. No tracker, credit, final-check unit or custody effect occurred.
+
+The [proven automation citation audit](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
+and [exact producer/assessment frame](graph/bare-automation-audit-20261202.json)
+assess all 63 report originals and 115 comments after actual publisher
+correspondence for 65 records across 61 distinct reporting steps. Fifty
+historical tracking explanations retain 43 TTY and seven publisher technical
+cases OPEN; thirteen source-owner outcomes are not new fulfillment credit.
+Current #13660's tracking retirement has its explicit accepted successor
+in OPEN #12078, not lost verifier acceptance. The cumulative bare route is
+226 whole originals/364 comments with 41 earlier-date identities still
+metadata-only. No further correction, tracker/credit/final-unit effect,
+protected-source or resource change follows; all primary gates remain open.
+
+The [remaining human-completion audit](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
+and [exact per-case frame](graph/bare-human-completed-audit-20261202.json)
+assess all 141 further human originals and all 206 comments: five supported
+historical campaign explanations and 136 attributed owner/source contexts.
+Twelve zero-comment records have actual public source-PR explanations, not
+an automatic need for more issue commentary. All 226 cited PRs are actually
+merged; that metadata does not repeat their tests or native/installed effects.
+The cumulative bare route now has 163 whole originals/249 comments assessed;
+At that checkpoint, 104 earlier-date/automation records remained metadata-only. The same three
+corrections and earlier seven proposals remain unapplied. No issue, credit,
+final-check unit, primary gate, protected source or resource custody changed.
+
+The [bare-citation audit](journal/2026/12.02-bare-citations-and-three-proposed-corrections.md)
+and [exact finite frame](graph/bare-citation-audit-20261202.json) distinguish
+267 actual CLOSED identities from 2,777 untyped numeric leads. Twenty-two
+whole originals and all 43 comments support eight historical campaign
+explanations and eleven independent owner contexts, with three corrections
+still proposed: restore #9726/#10499 and correct #9468 to `COMPLETED` against
+its actual merged and released bounded repair. Source head/merge/release blobs
+match for the two complete #9474 files read; no product/native test was run.
+At that checkpoint, 245 identities stayed metadata-only, not campaign attribution or
+body admission. The earlier seven restoration proposals and every publication,
+source/copy/resource and spent-procedure boundary remain. No issue, credit or
+primary completion gate changed, and this is not a fresh whole-open census.
+
+The [plain-issue-link audit](journal/2026/12.02-plain-issue-links-and-seven-proposed-corrections.md)
+and [exact finite frame](graph/plain-issue-url-audit-20261202.json) classify
+all 36 additional CLOSED issue leads after whole original/discussion reads:
+24 supported historical explanations, five owner contexts and seven proposed
+corrections to other-contributor tracking retirements, not
+performed effects: #8773/#8774/#8775/#8777/#8780/#8781/#9025. Current receiving
+metadata preserves four OPEN parents and the actual prior #10852 amendment.
+Review, fresh effect guards and the required-workflow policy boundary remain;
+no issue or credit has changed. The actual later #13136 successor retains
+#9387 after #4681's tracking retirement; no new whole-ROOT qualification follows.
+The #11506 producer and settled source completion are reused without a new unit.
+
+The [canonical citation audit and verified author correction](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
 and [exact finite frame](graph/canonical-citation-audit-20261202.json) distinguish
-twelve supported campaign explanations, three owner-terminal observations and
-one unsupported other-contributor retirement. #9323 is proposed for reopening,
-not yet changed. Four positive-reference differences and twelve canonical
-citation cases were read whole; the remaining forty-four citation leads are
-separate from the older fifty-six marker-index gaps. Neither set is a new
-whole-open census or universal unmarked-closure proof.
+fifty-four supported campaign explanations, five owner-terminal observations and
+one independently corrected other-contributor retirement across sixty primary
+cases. #9323 is verified
+OPEN/REOPENED with one exact disclosed correction; its original, assignments
+and #9295 receiving work remain unchanged. Withdraw one historical credit,
+not the earlier thirteen corrections again. The complete paired 15:06:12
+America/Los_Angeles observation is **598 OPEN**, 278 original and 320 inflow:
+only #9323 arrived since 597, with no other arrival or departure.
+Four positive-reference differences and all fifty-six canonical citation
+cases were read whole with their complete discussions. The citation set alone
+partitions into 43 supported completed explanations, seven supported tracking
+retirements, five attributed owner contexts and the already corrected #9323.
+Specific original admissions remain separate from held raw captures, product
+sources and containing copies. The older fifty-six marker-index gaps and the
+separately reported publication-policy blocker remain; this is neither a fresh
+whole-open census nor universal unmarked-closure proof.
+
+A later complete paired **17:31:28 America/Los_Angeles** observation is
+**600 OPEN: 278 original and 322 inflow**. Only #15291 and #15292 arrived
+since the 598 frame; no issue departed. Complete current actor/edit/comment
+and roster metadata qualifies both. #15291's unchanged qualified original
+describes useful unfinished Bridge CodeSpace launch-argument/environment work
+with an active original-author implementation claim. #15292 remains the
+already-filed publication-policy report, observed here through metadata only.
+Both remain OPEN, without a new comment, closure, final unit, takeover or
+policy repair. The exact frame above retains this additive observation
+separately from the historical correction and completed citation audit.
 
 The [two-arrival source correspondence and later assessment](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
-retain #15261's unmerged startup-policy work and #15268's actual source
+retain #15261's last-qualified startup-policy contract and #15268's actual source
 correspondence. One permitted final metadata unit was spent without an issue
 effect; its unresolved assessment is not a new native/deployment requirement,
 proof of a new runtime failure or permission to replay the unit. Both issues
-remain OPEN. The complete paired 12:47:20 America/Los_Angeles observation is
-still **597 OPEN**, 278 original and 319 inflow, with no identity change since
-05:51:59. All fifteen primary gates, actual owners and source/copy/resource
+remain OPEN. The earlier complete paired 12:47:20 America/Los_Angeles
+597-OPEN frame remains historical; the later restoration observation is above.
+All fifteen primary gates, actual owners and source/copy/resource
 controls remain open or retained.
 
 The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)

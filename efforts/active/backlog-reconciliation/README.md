@@ -6079,21 +6079,69 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
-  The [canonical citation audit and author-correction proposal](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+  The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
+  accounts for all 267 typed leads through 226 whole originals/364 comments
+  and 41 pre-baseline metadata contexts, not new bugs or campaign effects.
+  The later paired 19:30:20 PST census is unchanged at 600 whole open;
+  the sole new updated-metadata reply corroborates the publication failure,
+  not clearance. No unclassified lead remains in this finite route, but
+  older marker/source-copy gaps, all proposed effects and parent gates remain.
+  The [proven automation citation audit](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
+  assesses all 63 report originals and 115 comments after actual publisher
+  qualification for 65 records across 61 distinct reporting steps. Fifty
+  historical tracking explanations preserve OPEN technical cases and thirteen
+  owner/source outcomes add no new fulfillment credit. The cumulative bare
+  route is 226 whole originals/364 comments, leaving 41 earlier-date metadata
+  identities. #13660's actual later receiving in OPEN #12078 preserves the
+  verifier case and human keep-open condition. No new correction, issue,
+  credit, final-check unit, execution or custody change is claimed; current
+  publication, source/copy/resource and parent gates remain.
+  The [remaining human citation audit](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
+  assesses all 141 further whole originals and 206 comments: five supported
+  historical campaign explanations and 136 attributed source-owner contexts,
+  not new campaign fulfillment. Actual source-PR explanations account for
+  twelve zero-comment records without adding issue commentary. The cumulative
+  bare route at that checkpoint was 163 whole originals/249 comments, with 104 metadata-only
+  earlier-date/automation leads. All 226 cited PRs are merged, not newly
+  executed or deployed. No further correction, issue effect, credit change,
+  final-check unit, source/copy/resource release or primary gate resolution
+  follows; the existing proposals and publication-policy hold remain.
+  The [typed bare-citation audit](journal/2026/12.02-bare-citations-and-three-proposed-corrections.md)
+  separates 267 actual CLOSED identities from 2,777 numeric leads.
+  Twenty-two whole originals and all 43 comments support eight historical
+  campaign explanations and eleven independent owner contexts. Restore
+  #9726/#10499 and correct #9468 to `COMPLETED` only after review and fresh
+  disposition guards; its actual bounded repair is merged and released,
+  not an unfulfilled request for a production-host operation. The two complete
+  #9474 source/test files match actual head, merge and release blobs; their
+  historical reported tests are not newly executed. All three corrections
+  remain proposals, additional to the earlier seven, with no issue effect,
+  credit change, final-unit renewal or new whole-open census. The remaining
+  245 identities stayed metadata-only at that checkpoint; attribution, admission and older
+  historical verification gaps remain distinct.
+  The [canonical citation audit and verified author correction](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
   support twelve historical campaign explanations, distinguish three
   owner-terminal observations and identify #9323's unsupported retirement
-  of another contributor's unfinished request. Reopening and withdrawal of
-  its single historical credit remain conditional on review and actual
-  effect verification; planned #9295 receiving is preserved, not fulfillment.
+  of another contributor's unfinished request. After reviewed #15288 and
+  fresh guards, independent readback verifies #9323 OPEN/REOPENED and one
+  historical credit withdrawn; its original and #9295 receiving are preserved,
+  not fulfilled. The paired 15:06:12 PST census is 598 whole open, 278
+  original and 320 inflow, with only that restoration and no departure.
   The new fifty-six canonical-citation leads are not the older fifty-six
   marker-index gaps, and neither index proves universal unmarked coverage.
+  The later whole-original/discussion audit classifies all fifty-six citation
+  leads: 43 supported `COMPLETED` explanations, seven supported `NOT_PLANNED`
+  retirements, five attributed owner contexts and the already restored #9323.
+  Specific prior original admissions distinguish held raw captures from live
+  qualified reports; no product-source, containing-copy or resource hold is
+  released. This adds no issue effect, final verification unit or fresh census.
   The [two qualified arrivals and Bridge source correspondence](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
   retain #15261's unmerged startup-policy contract and compare both #15268
   clauses with actual #15269 delivery, current source and focused regression
   text. The later permitted final metadata unit was spent without an issue
   effect; both issues remain OPEN, with no native or rollout claim. The complete
-  paired 12:47:20 PST census is unchanged at 597 whole open, 278 original and
-  319 inflow, with no arrival, departure or new closure credit.
+  paired 12:47:20 PST frame was 597 whole open, 278 original and 319 inflow,
+  before the separately verified restoration above.
   The [twelve further other-contributor corrections](journal/2026/12.02-other-contributor-retirements-corrected.md)
   withdraw unsupported duplicate-tracking retirements and verify all twelve
   requests OPEN/REOPENED, with one exact disclosed explanation each and
@@ -7851,9 +7899,17 @@ incumbent parent check state remains unchanged.
   evidence and verified provider state; uncertainty remains open.
   The [finite canonical-citation audit](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
   separates twelve supported explanations from three owner-terminal
-  observations and #9323's proposed other-contributor correction. Its
+  observations and #9323's independently verified other-contributor correction. Its
   original/discussion and actual receiving comparisons do not reset source
   holds or establish complete unmarked coverage.
+  The same finite audit now accounts for all fifty-six canonical-citation
+  identities with disjoint explicit judgments. This is not completion of the
+  older marker-index gaps or the separately reported required-workflow policy
+  blocker; parent publication and universal historical gates remain open.
+  The distinct [plain-issue-link frontier](journal/2026/12.02-plain-issue-links-and-seven-proposed-corrections.md)
+  classifies 36 further leads into 24 supported explanations, five owner contexts
+  and seven proposed other-contributor corrections;
+  review and fresh effect gates remain, with no tracker or credit changes.
   The [bounded historical-explanation audit](journal/2026/12.02-historical-explanations-and-receiving-gaps.md)
   and [exact tranche roster](graph/closure-explanation-audit-20261202.json)
   support 151 existing explanations, not new closures or product acceptance.

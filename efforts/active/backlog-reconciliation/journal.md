@@ -3,7 +3,15 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
-- [2026-12-02 - Canonical citation audit, twelve supported campaign explanations and proposed correction of another contributor's retirement](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
+- [2026-12-02 - All 267 typed citation leads accounted, proven automation cases retained, earlier closures distinguished and complete 600-open frame unchanged](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
+
+- [2026-12-02 - All 141 further human citation leads assessed, five historical explanations and 136 source-owner contexts with no effects](journal/2026/12.02-bare-human-completions-and-owner-contexts.md)
+
+- [2026-12-02 - Typed bare citations, twenty-two whole historical assessments and three distinct proposed corrections with no effects](journal/2026/12.02-bare-citations-and-three-proposed-corrections.md)
+
+- [2026-12-02 - All 36 plain-issue-link leads classified, seven further other-contributor corrections proposed and no tracker effects](journal/2026/12.02-plain-issue-links-and-seven-proposed-corrections.md)
+
+- [2026-12-02 - All 56 canonical citation leads classified, verified #9323 restoration and later complete 600-open observation](journal/2026/12.02-canonical-citation-audit-and-author-correction.md)
 
 - [2026-12-02 - Two qualified arrivals, bounded Bridge source-completion candidate and unchanged complete 597-open observation](journal/2026/12.02-two-arrivals-and-bridge-source-correspondence.md)
 
