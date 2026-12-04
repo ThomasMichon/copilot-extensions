@@ -448,12 +448,7 @@ The SSE stream (`/events`) resumes from the caller's last-acked **delivery
 cursor** when `after` is omitted and `caller_id` is supplied; pass an explicit
 `?after=<id>` for a fixed start point. The cursor advances only via `POST
 /cursor` acks (confirmed delivery), never from server-side production -- so an
-ungraceful client death never skips output. When rebuilt or inherited history
-replaces the log, an attached plain stream receives a `bridge_control`
-`cursor_invalidated` frame with `action: "rewind"` and `after: 0`, then the
-replacement history; stored cursors are reset. Until a plain ack exceeds the
-replaced head, acks are ignored, since they may name the old history, so a
-reconnect replays rather than skips. `/events/range` is the only way to
+ungraceful client death never skips output. `/events/range` is the only way to
 re-read already-consumed content and never moves the cursor. See
 [Streaming & the delivery cursor](../README.md#streaming--the-delivery-cursor)
 in the README for the consumer model.

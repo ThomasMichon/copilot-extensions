@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
-from typing import Any, Literal, cast
 
 from agent_bridge.db import SCHEMA_VERSION, Database
 
@@ -100,22 +98,9 @@ class TestDeliveryCursor:
         tmp_db.set_cursor("caller-a", "s1", 3, time.time())
         tmp_db.reset_delivery_cursors("s1", prior_head_id=3)
 
-        tmp_db.set_cursor("caller-a", "s1", 4, time.time())
+        tmp_db.set_cursor("caller-a", "s1", 1, time.time())
 
         assert tmp_db.get_cursor_state("caller-a", "s1")["invalidation"] is None
-
-    def test_stale_plain_ack_does_not_reenter_replaced_history(
-        self, tmp_db: Database
-    ) -> None:
-        _seed_session(tmp_db)
-        tmp_db.set_cursor("caller-a", "s1", 3, time.time())
-        tmp_db.reset_delivery_cursors("s1", prior_head_id=3)
-
-        assert tmp_db.set_cursor("caller-a", "s1", 3, time.time()) == 0
-        assert tmp_db.set_cursor("caller-a", "s1", 1, time.time()) == 0
-        state = tmp_db.get_cursor_state("caller-a", "s1")
-        assert state["last_acked_id"] == 0
-        assert state["invalidation"]["prior_head_id"] == 3
 
     def test_stale_generation_ack_preserves_cursor_invalidation(
         self, tmp_db: Database
@@ -174,10 +159,10 @@ class TestDeliveryCursor:
         self, tmp_db: Database
     ) -> None:
         class _UnexpectedWriteLock:
-            def __enter__(self) -> None:
+            def __enter__(self):
                 raise AssertionError("read-only cursor snapshot took write lock")
 
-            def __exit__(self, *_args: object) -> Literal[False]:
+            def __exit__(self, *_args):
                 return False
 
         _seed_session(tmp_db)
@@ -186,7 +171,7 @@ class TestDeliveryCursor:
         )
         tmp_db.flush()
         write_lock = tmp_db._write_lock
-        tmp_db._write_lock = cast(Any, _UnexpectedWriteLock())
+        tmp_db._write_lock = _UnexpectedWriteLock()
         try:
             state = tmp_db.get_controlled_cursor_state("caller-a", "s1")
         finally:
@@ -279,12 +264,12 @@ class TestEventsRange:
 
 
 class TestSchemaMigration:
-    def test_fresh_db_is_current_version(self, tmp_path: Path) -> None:
+    def test_fresh_db_is_current_version(self, tmp_path) -> None:
         db = Database(tmp_path / "fresh.db")
         rows = db.execute_read("SELECT version FROM schema_version")
         assert rows[0]["version"] == SCHEMA_VERSION
 
-    def test_delivery_cursors_table_exists(self, tmp_path: Path) -> None:
+    def test_delivery_cursors_table_exists(self, tmp_path) -> None:
         db = Database(tmp_path / "fresh.db")
         rows = db.execute_read(
             "SELECT name FROM sqlite_master WHERE type='table' "
@@ -292,7 +277,7 @@ class TestSchemaMigration:
         )
         assert len(rows) == 1
 
-    def test_migration_from_v4_adds_table(self, tmp_path: Path) -> None:
+    def test_migration_from_v4_adds_table(self, tmp_path) -> None:
         """A v4 DB (no delivery_cursors) migrates cleanly to v5."""
         import sqlite3
 
@@ -329,7 +314,7 @@ class TestSchemaMigration:
         db.set_cursor("c", "s1", 3, time.time())
         assert db.get_cursor("c", "s1") == 3
 
-    def test_migration_from_v16_adds_cursor_invalidations(self, tmp_path: Path) -> None:
+    def test_migration_from_v16_adds_cursor_invalidations(self, tmp_path) -> None:
         import sqlite3
 
         db_path = tmp_path / "old-v16.db"

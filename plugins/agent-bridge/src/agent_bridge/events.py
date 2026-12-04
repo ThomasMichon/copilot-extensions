@@ -78,7 +78,6 @@ class EventLog:
         self._next_id = 1
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._observation_revision = 0
-        self._replaced_history: tuple[int, str | None, str | None] | None = None
         self.source_unavailable = False
         self._tool_statistics: ToolStartCounter | None
         self._reset_tool_statistics()
@@ -200,16 +199,12 @@ class EventLog:
         try:
             if expected is not None and expected != self._refresh_position():
                 return False
-            prior = (self._events[-1].id, self._telemetry.log_epoch) if self._events else None
             self._events, hydrated._events = hydrated._events, self._events
             self._next_id, hydrated._next_id = hydrated._next_id, self._next_id
             self._open_tool_calls, hydrated._open_tool_calls = hydrated._open_tool_calls, self._open_tool_calls
             self._tool_statistics, hydrated._tool_statistics = hydrated._tool_statistics, self._tool_statistics
             self._telemetry, hydrated._telemetry = hydrated._telemetry, self._telemetry
             self._observation_revision += 1
-            current = self._telemetry.log_epoch if self._events else None
-            if prior is not None and prior[1] != current:
-                self._replaced_history = (*prior, current)
             waiters = list(self._waiters)
         finally:
             self._lock.release()
@@ -217,21 +212,6 @@ class EventLog:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(waiter.set)
         return True
-
-    def invalidate_replaced_cursors(self) -> None:
-        """Reset stored reader cursors once a refresh has replaced this history.
-
-        Call without the database write lock. A reconnect without a cursor then
-        replays the replacement history instead of resuming at an old-era ID.
-        """
-        with self._lock:
-            replaced, self._replaced_history = self._replaced_history, None
-        if replaced is not None and self._db is not None and self._session_id:
-            head, prior, current = replaced
-            self._db.reset_delivery_cursors(
-                self._session_id, prior_head_id=head,
-                prior_continuity_id=prior, current_continuity_id=current,
-            )
 
     def append(
         self, event_type: str, data: dict[str, Any], *, timestamp: float | None = None,

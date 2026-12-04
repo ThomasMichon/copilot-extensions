@@ -3,24 +3,19 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator, Iterator
-from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agent_bridge.app import create_app
-from agent_bridge.models import ServiceConfig
+from agent_bridge.models import ServiceConfig, SessionStatus
 from agent_bridge.session_manager import Session, SessionManager
-from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 
 @pytest.fixture(autouse=True)
-def _isolate_local_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_local_discovery(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "AGENT_WORKTREES_PROJECTS_YAML",
         str(tmp_path / "nonexistent-projects.yaml"),
@@ -28,21 +23,19 @@ def _isolate_local_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.fixture
-def app(tmp_path: Path) -> FastAPI:
+def app(tmp_path):
     cfg = ServiceConfig(port=0, bind="127.0.0.1", db_path=str(tmp_path / "test.db"))
     return create_app(config=cfg, token="test-token")
 
 
 @pytest.fixture
-def client(app: FastAPI) -> Iterator[TestClient]:
+def client(app):
     with TestClient(app) as c:
         c.headers["Authorization"] = "Bearer test-token"
         yield c
 
 
-def _seed_session(
-    app: FastAPI, sid: str = "sess-1", events: list[dict[str, Any]] | None = None,
-) -> SessionManager:
+def _seed_session(app, sid="sess-1", events=None):
     """Add an in-memory session + DB row (+ optional events)."""
     mgr: SessionManager = app.state.session_manager
     target = SpawnTarget(type="local", cwd="/wt")
@@ -57,23 +50,23 @@ def _seed_session(
 
 
 def test_controlled_stream_pins_preflight_continuity(
-    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    client, app, monkeypatch
 ) -> None:
     from agent_bridge.events import EventLog
 
     mgr = _seed_session(app)
-    session = mgr._sessions["sess-1"]
+    session = mgr.get_session("sess-1")
     session.event_log = EventLog(db=mgr.db, session_id="sess-1")
     session.event_log.append("agent_message", {"text": "one"})
-    captured: dict[str, Any] = {}
+    captured = {}
 
     async def fake_stream(
-        _session: object,
-        _start: int,
+        _session,
+        _start,
         *,
-        expected_continuity_id: str | None,
-        **_kwargs: object,
-    ) -> AsyncIterator[str]:
+        expected_continuity_id,
+        **_kwargs,
+    ):
         captured["continuity_id"] = expected_continuity_id
         if False:
             yield ""
@@ -93,17 +86,17 @@ def test_controlled_stream_pins_preflight_continuity(
 
 
 def test_controlled_stream_allows_continuity_guarded_transient_resume(
-    client: TestClient, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    client, app, monkeypatch
 ) -> None:
     from agent_bridge.events import EventLog
 
     mgr = _seed_session(app)
-    session = mgr._sessions["sess-1"]
+    session = mgr.get_session("sess-1")
     session.event_log = EventLog(db=mgr.db, session_id="sess-1")
     session.event_log.append("agent_message", {"text": "one"})
-    captured: dict[str, Any] = {}
+    captured = {}
 
-    async def fake_stream(_session: object, start: int, **_kwargs: object) -> AsyncIterator[str]:
+    async def fake_stream(_session, start, **_kwargs):
         captured["start"] = start
         if False:
             yield ""
@@ -129,7 +122,7 @@ def test_controlled_stream_allows_continuity_guarded_transient_resume(
     assert captured["start"] == 1
 
 
-def test_controlled_stream_rejects_reserved_caller(client: TestClient, app: FastAPI) -> None:
+def test_controlled_stream_rejects_reserved_caller(client, app) -> None:
     _seed_session(app)
 
     response = client.get(
@@ -142,13 +135,13 @@ def test_controlled_stream_rejects_reserved_caller(client: TestClient, app: Fast
 
 
 class TestCursorEndpoints:
-    def test_get_cursor_defaults_zero(self, client: TestClient, app: FastAPI) -> None:
+    def test_get_cursor_defaults_zero(self, client, app) -> None:
         _seed_session(app)
         resp = client.get("/api/v1/sessions/sess-1/cursor", params={"caller_id": "a"})
         assert resp.status_code == 200
         assert resp.json()["last_acked_id"] == 0
 
-    def test_ack_then_get(self, client: TestClient, app: FastAPI) -> None:
+    def test_ack_then_get(self, client, app) -> None:
         _seed_session(app)
         ack = client.post(
             "/api/v1/sessions/sess-1/cursor",
@@ -160,7 +153,7 @@ class TestCursorEndpoints:
         got = client.get("/api/v1/sessions/sess-1/cursor", params={"caller_id": "a"})
         assert got.json()["last_acked_id"] == 7
 
-    def test_ack_is_monotonic(self, client: TestClient, app: FastAPI) -> None:
+    def test_ack_is_monotonic(self, client, app) -> None:
         _seed_session(app)
         client.post("/api/v1/sessions/sess-1/cursor",
                     json={"caller_id": "a", "last_id": 10})
@@ -169,7 +162,7 @@ class TestCursorEndpoints:
         # Stale ack ignored.
         assert resp.json()["last_acked_id"] == 10
 
-    def test_cursor_per_caller(self, client: TestClient, app: FastAPI) -> None:
+    def test_cursor_per_caller(self, client, app) -> None:
         _seed_session(app)
         client.post("/api/v1/sessions/sess-1/cursor",
                     json={"caller_id": "a", "last_id": 5})
@@ -180,11 +173,11 @@ class TestCursorEndpoints:
         assert a.json()["last_acked_id"] == 5
         assert b.json()["last_acked_id"] == 2
 
-    def test_cursor_unknown_session_404(self, client: TestClient) -> None:
+    def test_cursor_unknown_session_404(self, client) -> None:
         resp = client.get("/api/v1/sessions/nope/cursor")
         assert resp.status_code == 404
 
-    def test_cursor_reports_head_id(self, client: TestClient, app: FastAPI) -> None:
+    def test_cursor_reports_head_id(self, client, app) -> None:
         # head_id lets a fresh caller tell it is behind unseen history
         # without reading the whole backlog (resume-marker, issue A).
         _seed_session(app, events=[
@@ -196,13 +189,13 @@ class TestCursorEndpoints:
         assert body["last_acked_id"] == 0
         assert body["head_id"] == 2
 
-    def test_cursor_head_id_zero_when_no_events(self, client: TestClient, app: FastAPI) -> None:
+    def test_cursor_head_id_zero_when_no_events(self, client, app) -> None:
         _seed_session(app)
         resp = client.get("/api/v1/sessions/sess-1/cursor", params={"caller_id": "a"})
         assert resp.json()["head_id"] == 0
 
     def test_cursor_reports_continuity_and_invalidation(
-        self, client: TestClient, app: FastAPI
+        self, client, app
     ) -> None:
         from agent_bridge.events import EventLog
 
@@ -228,7 +221,7 @@ class TestCursorEndpoints:
         assert body["invalidation"]["prior_last_acked_id"] == 1
         assert body["invalidation"]["prior_continuity_id"] == prior
 
-    def test_ack_rejects_replaced_continuity(self, client: TestClient, app: FastAPI) -> None:
+    def test_ack_rejects_replaced_continuity(self, client, app) -> None:
         from agent_bridge.events import EventLog
 
         mgr = _seed_session(app)
@@ -248,7 +241,7 @@ class TestCursorEndpoints:
         assert response.status_code == 409
         assert response.json()["detail"]["code"] == "cursor_invalidated"
 
-    def test_ack_rejects_empty_continuity(self, client: TestClient) -> None:
+    def test_ack_rejects_empty_continuity(self, client) -> None:
         response = client.post(
             "/api/v1/sessions/sess-1/cursor",
             json={
@@ -262,7 +255,7 @@ class TestCursorEndpoints:
 
     @pytest.mark.parametrize("caller_id", [None, "__default__"])
     def test_controlled_ack_requires_distinct_caller(
-        self, client: TestClient, app: FastAPI, caller_id: str
+        self, client, app, caller_id
     ) -> None:
         _seed_session(app)
         payload = {
@@ -280,12 +273,12 @@ class TestCursorEndpoints:
         assert response.status_code == 422
 
     def test_legacy_ack_without_continuity_survives_rebuild(
-        self, client: TestClient, app: FastAPI
+        self, client, app
     ) -> None:
         from agent_bridge.events import EventLog
 
         mgr = _seed_session(app)
-        session = mgr._sessions["sess-1"]
+        session = mgr.get_session("sess-1")
         session.event_log = EventLog(db=mgr.db, session_id="sess-1")
         session.event_log.append("agent_message", {"text": "before"})
         client.post(
@@ -301,20 +294,11 @@ class TestCursorEndpoints:
             json={"caller_id": "legacy", "last_id": 1},
         )
 
-        # An era-less ack at or below the replaced head may name the old
-        # history: it is accepted but keeps the replay position.
         assert response.status_code == 200
-        assert response.json()["last_acked_id"] == 0
-        session.event_log.append("agent_message", {"text": "next"})
-        response = client.post(
-            "/api/v1/sessions/sess-1/cursor",
-            json={"caller_id": "legacy", "last_id": 2},
-        )
-        assert response.status_code == 200
-        assert response.json()["last_acked_id"] == 2
+        assert response.json()["last_acked_id"] == 1
 
     def test_controlled_stream_rejects_invalidated_cursor(
-        self, client: TestClient, app: FastAPI
+        self, client, app
     ) -> None:
         from agent_bridge.events import EventLog
 
@@ -335,7 +319,7 @@ class TestCursorEndpoints:
         assert detail["code"] == "cursor_invalidated"
         assert detail["action"] == "full_reconcile"
 
-    def test_controlled_stream_rejects_empty_continuity(self, client: TestClient) -> None:
+    def test_controlled_stream_rejects_empty_continuity(self, client) -> None:
         response = client.get(
             "/api/v1/sessions/sess-1/events",
             params={
@@ -349,7 +333,7 @@ class TestCursorEndpoints:
 
 
 class TestRangeEndpoint:
-    def test_range_returns_events(self, client: TestClient, app: FastAPI) -> None:
+    def test_range_returns_events(self, client, app) -> None:
         _seed_session(app, events=[
             {"id": 1, "event": "agent_message", "data": {"text": "a"}},
             {"id": 2, "event": "agent_message", "data": {"text": "b"}},
@@ -363,7 +347,7 @@ class TestRangeEndpoint:
         ids = [e["id"] for e in resp.json()["events"]]
         assert ids == [2, 3]
 
-    def test_range_does_not_move_cursor(self, client: TestClient, app: FastAPI) -> None:
+    def test_range_does_not_move_cursor(self, client, app) -> None:
         _seed_session(app, events=[
             {"id": 1, "event": "agent_message", "data": {"text": "a"}},
         ])
@@ -372,14 +356,14 @@ class TestRangeEndpoint:
         assert cur.json()["last_acked_id"] == 0
 
 
-def _seed_numbered(app: FastAPI, count: int) -> SessionManager:
+def _seed_numbered(app, count: int):
     from agent_bridge.events import EventLog
 
     mgr = _seed_session(app, events=[
         {"id": i, "event": "agent_message", "data": {"text": str(i)}}
         for i in range(1, count + 1)
     ])
-    mgr._sessions["sess-1"].event_log = EventLog.from_db(mgr.db, "sess-1")
+    mgr.get_session("sess-1").event_log = EventLog.from_db(mgr.db, "sess-1")
     return mgr
 
 
@@ -389,7 +373,7 @@ class TestEventsBeforePaging:
     Each test starts a full app, so cases are grouped to keep the suite fast.
     """
 
-    def test_pages_are_ascending_and_report_has_more(self, client: TestClient, app: FastAPI) -> None:
+    def test_pages_are_ascending_and_report_has_more(self, client, app) -> None:
         _seed_numbered(app, 10)
         url = "/api/v1/sessions/sess-1/events"
         resp = client.get(url, params={"before": 8, "limit": 3})
@@ -414,7 +398,7 @@ class TestEventsBeforePaging:
             before = body["events"][0]["id"]
         assert seen == list(range(1, 11))
 
-    def test_default_limit_empty_page_and_cursor_untouched(self, client: TestClient, app: FastAPI) -> None:
+    def test_default_limit_empty_page_and_cursor_untouched(self, client, app) -> None:
         _seed_numbered(app, 3)
         url = "/api/v1/sessions/sess-1/events"
         body = client.get(url, params={"before": 1}).json()
@@ -426,10 +410,10 @@ class TestEventsBeforePaging:
         cur = client.get("/api/v1/sessions/sess-1/cursor")
         assert cur.json()["last_acked_id"] == 0
 
-    def test_rejects_invalid_requests(self, client: TestClient, app: FastAPI) -> None:
+    def test_rejects_invalid_requests(self, client, app) -> None:
         _seed_numbered(app, 3)
         url = "/api/v1/sessions/sess-1/events"
-        invalid: tuple[dict[str, int | str], ...] = (
+        for params in (
             # before is not a stream: stream-only parameters are refused.
             {"before": 3, "after": 1},
             {"before": 3, "controlled": "true"},
@@ -438,13 +422,12 @@ class TestEventsBeforePaging:
             {"before": 0},
             {"before": 3, "limit": 0},
             {"before": 3, "limit": 1001},
-        )
-        for params in invalid:
+        ):
             assert client.get(url, params=params).status_code == 422, params
         resp = client.get("/api/v1/sessions/nope/events", params={"before": 3})
         assert resp.status_code == 404
 
-    def test_stale_continuity_after_rebuild_is_rejected(self, client: TestClient, app: FastAPI) -> None:
+    def test_stale_continuity_after_rebuild_is_rejected(self, client, app) -> None:
         mgr = _seed_numbered(app, 6)
         url = "/api/v1/sessions/sess-1/events"
         first = client.get(url, params={"before": 7, "limit": 2}).json()
@@ -458,9 +441,7 @@ class TestEventsBeforePaging:
         # A resync rebuild renumbers history: the old cursor no longer
         # addresses it, so the next page is refused instead of skipping or
         # duplicating events.
-        log = mgr._sessions["sess-1"].event_log
-        assert log is not None
-        log.rebuild(
+        mgr.get_session("sess-1").event_log.rebuild(
             [("agent_message", {"text": f"r{i}"}) for i in range(1, 4)]
         )
         stale = client.get(
@@ -475,7 +456,7 @@ class TestEventsBeforePaging:
         assert restarted["continuity_id"] == detail["continuity_id"]
         assert [e["data"]["text"] for e in restarted["events"]] == ["r1", "r2", "r3"]
 
-    def test_db_fallback_without_live_event_log(self, client: TestClient, app: FastAPI) -> None:
+    def test_db_fallback_without_live_event_log(self, client, app) -> None:
         _seed_session(app, events=[
             {"id": i, "event": "agent_message", "data": {"text": str(i)}}
             for i in range(1, 5)
@@ -526,11 +507,11 @@ def test_snapshot_before_is_atomic_with_concurrent_rebuild() -> None:
 class TestStatusEndpoint:
     """GET /api/v1/sessions/{id}/status -- compact dispatch status (#46.1)."""
 
-    def test_status_nonexistent(self, client: TestClient) -> None:
+    def test_status_nonexistent(self, client) -> None:
         resp = client.get("/api/v1/sessions/nope/status")
         assert resp.status_code == 404
 
-    def test_status_reports_head_and_cursor_lag(self, client: TestClient, app: FastAPI) -> None:
+    def test_status_reports_head_and_cursor_lag(self, client, app) -> None:
         _seed_session(app, events=[
             {"id": 1, "event": "agent_message", "data": {"text": "a"}},
             {"id": 2, "event": "agent_message", "data": {"text": "b"}},
@@ -549,7 +530,7 @@ class TestStatusEndpoint:
         assert body["behind"] == 2
         assert body["active_tool"] is None
 
-    def test_status_surfaces_in_flight_tool(self, client: TestClient, app: FastAPI) -> None:
+    def test_status_surfaces_in_flight_tool(self, client, app) -> None:
         from agent_bridge.events import EventLog
 
         mgr = _seed_session(app)
@@ -569,7 +550,7 @@ class TestStatusEndpoint:
         assert active["command"] == "rush build"
         assert active["elapsed_s"] >= 0.0
 
-    def test_status_surfaces_progress_markers(self, client: TestClient, app: FastAPI) -> None:
+    def test_status_surfaces_progress_markers(self, client, app) -> None:
         # #46.3: structured PROGRESS markers the agent reported are exposed.
         mgr = _seed_session(app)
         mgr._sessions["sess-1"].progress = {"build": "ok", "pr": "42"}
@@ -577,7 +558,7 @@ class TestStatusEndpoint:
         assert resp.status_code == 200
         assert resp.json()["progress"] == {"build": "ok", "pr": "42"}
 
-    def test_status_surfaces_usage_model(self, client: TestClient, app: FastAPI) -> None:
+    def test_status_surfaces_usage_model(self, client, app) -> None:
         # The applied model must be verifiable at a glance from status
         # (dotfiles#790/#1274 WS1-model).
         mgr = _seed_session(app)
@@ -586,13 +567,13 @@ class TestStatusEndpoint:
         assert resp.status_code == 200
         assert resp.json()["usage_model"] == "claude-opus-4.8"
 
-    def test_status_usage_model_absent_when_unknown(self, client: TestClient, app: FastAPI) -> None:
+    def test_status_usage_model_absent_when_unknown(self, client, app) -> None:
         _seed_session(app)
         resp = client.get("/api/v1/sessions/sess-1/status")
         assert resp.status_code == 200
         assert resp.json()["usage_model"] is None
 
-    def test_status_surfaces_pending_ask_user(self, client: TestClient, app: FastAPI) -> None:
+    def test_status_surfaces_pending_ask_user(self, client, app) -> None:
         # The dispatched agent's parked ask_user question is surfaced so the
         # host can answer it (elicitation backstop, dotfiles#1275).
         mgr = _seed_session(app)
@@ -608,7 +589,7 @@ class TestStatusEndpoint:
         assert pending[0]["tool_call_id"] == "tc-1"
         assert pending[0]["message"] == "Proceed?"
 
-    def test_status_pending_ask_user_empty_without_client(self, client: TestClient, app: FastAPI) -> None:
+    def test_status_pending_ask_user_empty_without_client(self, client, app) -> None:
         _seed_session(app)
         resp = client.get("/api/v1/sessions/sess-1/status")
         assert resp.status_code == 200

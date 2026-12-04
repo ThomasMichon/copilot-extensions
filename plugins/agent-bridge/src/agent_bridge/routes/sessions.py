@@ -217,7 +217,8 @@ def _control_sse(code: str, message: str, **details: Any) -> str:
     payload = {
         "code": code,
         "message": message,
-        "action": "full_reconcile", **details,
+        "action": "full_reconcile",
+        **details,
     }
     return (
         "event: bridge_control\n"
@@ -249,7 +250,11 @@ async def _sse_event_stream(  # noqa: ANN001
     reaps a session someone is watching. The decrement is in a ``finally``.
     """
     cursor = start
-    continuity_id = getattr(session.event_log, "continuity_id", None)
+    continuity_id = (
+        getattr(session.event_log, "continuity_id", None)
+        if signal_gaps
+        else None
+    )
     if (
         signal_gaps
         and expected_continuity_id is not None
@@ -334,16 +339,11 @@ async def _sse_event_stream(  # noqa: ANN001
                 current_continuity_id, events = wait_result
             else:
                 events = wait_result
-                current_continuity_id = getattr(session.event_log, "continuity_id", None)
-            if not signal_gaps and current_continuity_id != continuity_id:
-                # A replaced history (e.g. an inherited refresh) renumbers ids: rewind a plain
-                # reader explicitly rather than silently skipping replacement records.
-                if continuity_id is not None and cursor > 0:
-                    yield _control_sse("cursor_invalidated", "the session's event history was replaced; "
-                                       "replaying it from the start", action="rewind", after=0, prior_cursor=cursor)
-                    cursor = 0
-                continuity_id = current_continuity_id
-                continue
+                current_continuity_id = (
+                    getattr(session.event_log, "continuity_id", None)
+                    if signal_gaps
+                    else None
+                )
             if signal_gaps and current_continuity_id != continuity_id:
                 if continuity_id is None and cursor == 0 and events:
                     continuity_id = current_continuity_id
