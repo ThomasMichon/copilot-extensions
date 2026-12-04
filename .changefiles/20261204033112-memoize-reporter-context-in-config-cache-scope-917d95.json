@@ -1,0 +1,9 @@
+{
+  "comment": "Memoize the reporter context inside config-cache scopes and load lineage/session-lookup records without defensive copies, so status-monitor sweeps stop re-reading machine and repository registries per record",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

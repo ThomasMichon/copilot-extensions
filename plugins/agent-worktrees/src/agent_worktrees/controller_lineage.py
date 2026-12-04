@@ -41,7 +41,8 @@ def _default_record_loader(
             return None
         if not path.is_file():
             return None
-        return tracking.load_record(path)
+        # Lineage resolution only reads the controller record.
+        return tracking.load_record(path, copy_result=False)
     except Exception:
         return None
 

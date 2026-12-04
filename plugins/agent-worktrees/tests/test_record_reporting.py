@@ -202,3 +202,30 @@ def test_status_record_lookup_returns_an_independent_copy(
     found.title = "mutated"
     again = status_bar_cli._find_record_for_path(target)
     assert again is not None and again.title != "mutated"
+
+
+def test_reporter_lookup_is_reused_only_inside_a_config_cache_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.config_cache import ConfigCacheSession
+
+    monkeypatch.setattr(record_reporting, "configured_repository_paths", lambda project: {"project": tmp_path})
+    monkeypatch.setattr(cfg.socket, "gethostname", lambda: "observed-host")
+    monkeypatch.setattr(cfg, "detect_platform", lambda: "linux")
+    registry = tmp_path / "machines.yaml"
+
+    def rename(name: str) -> None:
+        registry.write_text(yaml.safe_dump({"machines": {name: {
+            "hostname": "observed-host", "physical_host": "physical", "execution_platform": "linux",
+        }}}), encoding="utf-8")
+
+    rename("first")
+    session = ConfigCacheSession(ttl=None)
+    with session.scope():
+        assert record_reporting.current_context("project").execution_machine == "first"
+        rename("second")
+        assert record_reporting.current_context("project").execution_machine == "first"
+    assert record_reporting.current_context("project").execution_machine == "second"
+    session.invalidate()
+    with session.scope():
+        assert record_reporting.current_context("project").execution_machine == "second"

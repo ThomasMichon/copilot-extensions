@@ -14,6 +14,7 @@ import yaml
 from machine_transport import LocalExecutionContext, MachineEntry, resolve_local_execution_context
 
 from . import config as cfg
+from .config_cache import memoize_in_scope
 from .record_config import RepositoryUnconfigured, configured_registry_anchor, configured_repository_paths
 
 if TYPE_CHECKING:
@@ -34,7 +35,18 @@ def _platform() -> str:
 
 
 def current_context(project: str) -> LocalExecutionContext:
-    """Resolve the selected reporter without a full Config, Git, or CLI spawn."""
+    """Resolve the selected reporter without a full Config, Git, or CLI spawn.
+
+    Memoized only inside an active config-cache scope (e.g. a resident
+    monitor's TTL-bounded one): each lookup re-reads the project config,
+    repository registry and machine registry and re-detects the platform,
+    which dominated per-record loads in monitor sweeps. Outside a scope every
+    call stays fresh.
+    """
+    return memoize_in_scope(_current_context_uncached, project)
+
+
+def _current_context_uncached(project: str) -> LocalExecutionContext:
     entries: dict[str, MachineEntry]
     try:
         anchor = configured_registry_anchor(project, configured_repository_paths(project)[project])
