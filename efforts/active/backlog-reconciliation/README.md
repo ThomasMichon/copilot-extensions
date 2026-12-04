@@ -6082,6 +6082,11 @@ sources, transferring owners or turning partial/planning gains into completion.
   The [bounded current-source completion](journal/2026/12.03-bounded-current-source-completions.md)
   independently verifies #15295 and #15297 CLOSED/COMPLETED for actual
   #15296/#15299 delivery, with one spent final unit and credit each.
+  Its later #15310 acknowledgment independently verifies the bounded #15312
+  matcher completion, with one further spent unit and credit. #15308's
+  measured improvement, #15314's non-delivering references and #15316's
+  explicit TTL residual preserve useful unfinished work. That later effect
+  does not turn the earlier 640 observation into a new whole-queue count.
   The paired 20:20:47 PST snapshot is 640 OPEN, 278 original and 362 inflow,
   after the earlier 641 frame and separately verified #15297 completion;
   no arrival or external departure is omitted. Three other primary originals

@@ -23,6 +23,18 @@
       "verified_local": "2026-12-03T19:57:25.123995-08:00",
       "not_in_the_earlier_641_counting_delta": true
     },
+    "later_verified_hook_scope_completion_after_counting_snapshot": {
+      "issue": 15310,
+      "actual_state": "CLOSED",
+      "actual_reason": "COMPLETED",
+      "actual_delivering_pr": 15312,
+      "actual_acknowledgment": 7401767643,
+      "one_distinct_final_unit_spent": true,
+      "new_retirement_credit": 1,
+      "verified_local": "2026-12-03T20:54:38.902041-08:00",
+      "not_in_the_earlier_640_counting_delta": true,
+      "new_whole_open_count_inferred": false
+    },
     "latest_complete_observation": {
       "observed_local": "2026-12-03T20:20:47.080951-08:00",
       "whole_open": 640,
