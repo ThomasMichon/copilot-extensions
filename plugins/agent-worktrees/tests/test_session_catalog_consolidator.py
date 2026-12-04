@@ -256,14 +256,16 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     _make_sibling_plugin(plugins_root, "agent-bridge", has_own_guidance_hook=False)
     _make_sibling_plugin(plugins_root, "agent-logger", has_own_guidance_hook=False)
 
-    # User settings.json enables agent-bridge, disables agent-vault and agent-logger;
-    # user settings.local.json disables agent-bridge; repo .claude/settings.json re-enables agent-logger.
+    # User settings.json enables agent-bridge, disables agent-vault and agent-logger,
+    # and includes an unqualified "agent-vault": true entry that MUST be ignored for
+    # marketplace siblings.
     (copilot / "settings.json").write_text(
         json.dumps(
             {
                 "enabledPlugins": {
                     "agent-bridge@copilot-extensions": True,
                     "agent-vault@copilot-extensions": False,
+                    "agent-vault": True,
                     "agent-logger@copilot-extensions": False,
                 }
             }
@@ -280,6 +282,24 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     )
     (repo_cwd / ".github" / "copilot" / "settings.local.json").write_text(
         json.dumps({"enabledPlugins": {"agent-bridge@copilot-extensions": False}}),
+        encoding="utf-8",
+    )
+
+    # Untrusted repository MUST NOT override user disablement of agent-logger.
+    untrusted_res = consolidator.materialize_session_launchers_and_catalogs(
+        "session-untrusted",
+        home=home,
+        plugins_root=plugins_root,
+        cwd=repo_cwd,
+        windows=(os.name == "nt"),
+    )
+    assert untrusted_res is not None
+    assert untrusted_res.commands == ()
+    assert untrusted_res.written_guidance == ()
+
+    # Now trust repo_cwd in Copilot config.json -> repo .claude/settings.json re-enables agent-logger.
+    (copilot / "config.json").write_text(
+        json.dumps({"trustedFolders": [str(repo_cwd.resolve())]}),
         encoding="utf-8",
     )
 
@@ -465,6 +485,47 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
     assert preempted is None
     assert lock_entries >= 2
     assert by_id["agent-custom"].launcher_path.read_text(encoding="utf-8") == "# newer launch shim\n"
+
+    # 3. Mid-pass preemption after publishing one shim still records ownership incrementally,
+    #    so a later launch with that plugin disabled removes the already-published shim.
+    mid_entries = 0
+    mid_owner = True
+
+    @contextmanager
+    def _mid_preempt_lock() -> Iterator[None]:
+        nonlocal mid_entries, mid_owner
+        mid_entries += 1
+        # Allow initial check (1) and first plugin's shim write (2), then preempt before second plugin (3).
+        if mid_entries >= 3:
+            mid_owner = False
+        yield
+
+    partial = consolidator.materialize_session_launchers_and_catalogs(
+        "session-mid-preempt",
+        home=home,
+        plugins_root=plugins_root,
+        windows=True,
+        is_current_owner=lambda: mid_owner,
+        mutation_lock=_mid_preempt_lock,
+    )
+    assert partial is None
+    first_shim = (
+        home / ".copilot" / "session-state" / "session-mid-preempt" / ".local" / "bin" / "agent-cmd.cmd"
+    )
+    assert first_shim.is_file()
+    # Now disable both plugins -> newer launch reconciles and removes the incrementally recorded shim.
+    (custom_copilot / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {}}), encoding="utf-8"
+    )
+    cleaned = consolidator.materialize_session_launchers_and_catalogs(
+        "session-mid-preempt",
+        home=home,
+        plugins_root=plugins_root,
+        windows=True,
+    )
+    assert cleaned is not None
+    assert cleaned.commands == ()
+    assert not first_shim.exists()
 
 
 def test_hook_client_production_loader_deployed_root_preemption_and_failure_status(

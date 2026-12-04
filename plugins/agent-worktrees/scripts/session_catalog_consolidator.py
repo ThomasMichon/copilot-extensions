@@ -352,27 +352,64 @@ _REPO_SETTINGS_RELS: tuple[tuple[str, ...], ...] = (
 )
 
 
+def _is_repo_trusted(copilot_home: Path, cwd: Path) -> bool:
+    """Return True only when ``cwd`` is inside a folder trusted in Copilot ``config.json``."""
+    config_path = copilot_home / "config.json"
+    if not config_path.is_file() or _is_link_or_reparse(config_path):
+        return False
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    folders: list[str] = []
+    for key in ("trustedFolders", "trusted_folders"):
+        value = raw.get(key)
+        if isinstance(value, list):
+            folders.extend(item for item in value if isinstance(item, str) and item.strip())
+    if not folders:
+        return False
+    try:
+        resolved_cwd = cwd.expanduser().resolve(strict=True)
+    except OSError:
+        return False
+    for entry in folders:
+        try:
+            trusted = Path(entry).expanduser().resolve(strict=True)
+            resolved_cwd.relative_to(trusted)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def _activation_states(
     home_dir: Path,
     marketplace: str,
     *,
     cwd: Path | None = None,
 ) -> dict[str, bool]:
-    """Resolve effective plugin enablement across user -> repo -> local settings.
+    """Resolve effective plugin enablement across user -> trusted repo settings.
 
     Honors supported source-qualified ``enabledPlugins`` entries
     (``{"<name>@<marketplace>": false}``) in the documented precedence order
-    (user ``settings.json`` -> user ``settings.local.json`` -> repo
-    ``.claude/settings*.json`` -> repo ``.github/copilot/settings*.json``),
-    falling back to ``installed_plugins`` ``enabled`` flags when not overridden
-    by ``enabledPlugins``.
+    (user ``settings.json`` -> user ``settings.local.json`` -> trusted repo
+    ``.claude/settings*.json`` -> trusted repo ``.github/copilot/settings*.json``).
+    Unqualified keys identify built-in plugins and are ignored for marketplace
+    siblings; untrusted repositories never override user activation.
     """
     copilot_home = _copilot_home(home_dir)
     settings_paths: list[Path] = [
         copilot_home / "settings.json",
         copilot_home / "settings.local.json",
     ]
-    if cwd is not None and cwd.is_dir() and not _is_link_or_reparse(cwd):
+    if (
+        cwd is not None
+        and cwd.is_dir()
+        and not _is_link_or_reparse(cwd)
+        and _is_repo_trusted(copilot_home, cwd)
+    ):
         for rel_parts in _REPO_SETTINGS_RELS:
             settings_paths.append(cwd.joinpath(*rel_parts))
 
@@ -405,12 +442,11 @@ def _activation_states(
             for key, value in enabled_map.items():
                 if not isinstance(key, str) or not isinstance(value, bool):
                     continue
-                if "@" in key:
-                    pname, mkt = key.split("@", 1)
-                    if mkt == marketplace or mkt == _MARKETPLACE_NAME:
-                        states[pname] = value
-                else:
-                    states[key] = value
+                if "@" not in key:
+                    continue
+                pname, mkt = key.split("@", 1)
+                if mkt == marketplace or mkt == _MARKETPLACE_NAME:
+                    states[pname] = value
     return states
 
 
@@ -505,17 +541,38 @@ def materialize_session_launchers_and_catalogs(
     if instructions_dir is None:
         return None
 
+    index_dir = _safe_subdir(instructions_dir, _MARKETPLACE_NAME)
+    manifest_path = (index_dir / _OWNED_MANIFEST_NAME) if index_dir is not None else None
     commands: list[ConsolidatedCommand] = []
     written_guidance: list[str] = []
     owned_digests: dict[str, str] = {}
     preempted = False
 
     def _record_owned(path: Path) -> None:
+        """Record an artifact in memory AND persist incrementally into the receipt.
+
+        Must be called while holding ``mutation_lock`` so a later launch can still
+        discover and prune artifacts published before a mid-pass preemption.
+        """
         try:
             rel = path.resolve(strict=True).relative_to(session_dir.resolve(strict=True))
             digest = _file_sha256(path)
-            if digest is not None:
-                owned_digests[rel.as_posix()] = digest
+            if digest is None:
+                return
+            rel_posix = rel.as_posix()
+            owned_digests[rel_posix] = digest
+            if manifest_path is not None:
+                merged = _load_owned_artifacts(manifest_path)
+                merged[rel_posix] = digest
+                _atomic_write_text(
+                    manifest_path,
+                    json.dumps(
+                        {"version": 2, "files": dict(sorted(merged.items()))},
+                        separators=(",", ":"),
+                    )
+                    + "\n",
+                    newline="\n",
+                )
         except (OSError, ValueError):
             pass
 
@@ -634,8 +691,7 @@ def materialize_session_launchers_and_catalogs(
 
     # Serialize index publication, stale-artifact reconciliation, and ownership
     # receipt update under the shared lock with launch-owner verification.
-    index_dir = _safe_subdir(instructions_dir, _MARKETPLACE_NAME)
-    if index_dir is not None:
+    if index_dir is not None and manifest_path is not None:
         index_file = index_dir / "command-catalog.instructions.md"
         index_body = ""
         if commands:
@@ -662,7 +718,6 @@ def materialize_session_launchers_and_catalogs(
                 + json.dumps(index_payload, indent=2, sort_keys=True)
                 + "\n```\n"
             )
-        manifest_path = index_dir / _OWNED_MANIFEST_NAME
         with lock_factory():
             if not owner_ok():
                 return None
