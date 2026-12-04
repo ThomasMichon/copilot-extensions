@@ -12,13 +12,14 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
-from dropin_registry import ScanAuthority
-from plugin_activation import ActivationReport
+from dropin_registry import EntryDecision, EntryStatus, Finding, ScanAuthority, scan_directory
+from plugin_activation import ActivationReport, ActivePlugin
 
 REGISTRAR_REL = "references/agent-dispatch/registrar"
 DEFAULT_CACHE_TTL_S = 30.0
@@ -249,3 +250,258 @@ def discover_plugin_registrar_roots(
             discovered.append((source, canonical_root, canonical_target))
             break
     return discovered
+
+
+def merge_active_plugin_registrars(
+    *,
+    root: Path,
+    entries: dict[str, Any],
+    prior: Mapping[str, Any],
+    observed_sources: set[str],
+    current_activation: Callable[[], ActivationReport],
+    sweep_cache: RegistrarDiscoveryCache[RegistrarPluginSweep],
+    use_cache: bool,
+    bypass_sweep_cache: bool,
+    decl_suffixes: tuple[str, ...],
+    registry_name: str,
+    make_manifest: Callable[..., Any],
+    classify_declaration: Callable[..., Any],
+    manifest_identity_matches: Callable[..., bool],
+    make_candidate: Callable[..., Any],
+    ensure_indeterminate_remedy: Callable[[Finding], Finding],
+    activation_advisories: Callable[[Path, str, EntryDecision[ActivePlugin]], list[Finding]],
+    make_finding: Callable[..., Finding],
+) -> tuple[ActivationReport, list[Finding], list[Path]]:
+    """Merge direct active-plugin registrar dirs into ``entries`` with TTL/mtime caching."""
+    sweep: RegistrarPluginSweep | None = None
+    if use_cache and not bypass_sweep_cache:
+        sweep = sweep_cache.get(root, walk_plugins=True)
+    if sweep is None:
+        activation = current_activation()
+        discovered_roots = tuple(discover_plugin_registrar_roots(activation))
+        sweep = RegistrarPluginSweep(activation=activation, roots=discovered_roots)
+        sweep_watch: list[Path] = []
+        for _src, c_root, r_target in discovered_roots:
+            sweep_watch.append(c_root / "plugin.json")
+            sweep_watch.append(r_target)
+            try:
+                for decl_file in sorted(r_target.iterdir()):
+                    if decl_file.suffix in decl_suffixes:
+                        sweep_watch.append(decl_file)
+            except OSError:
+                pass
+        if use_cache and not bypass_sweep_cache:
+            sweep_cache.put(
+                root, walk_plugins=True, report=sweep, watched_extra=sweep_watch
+            )
+    activation = sweep.activation
+    plugin_scan_findings: list[Finding] = []
+    watched_extra: list[Path] = []
+    covered_identities = {
+        (cand.manifest.plugin, cand.manifest.plugin_root, cand.manifest.registrar)
+        for cand in entries.values()
+    }
+    covered_sources = {cand.manifest.plugin for cand in entries.values()}
+    for source, canonical_root, registrar_target in sweep.roots:
+        watched_extra.append(canonical_root / "plugin.json")
+        watched_extra.append(registrar_target)
+        try:
+            for decl_file in sorted(registrar_target.iterdir()):
+                if decl_file.suffix in decl_suffixes:
+                    watched_extra.append(decl_file)
+        except OSError:
+            pass
+        identity = (source, str(canonical_root), REGISTRAR_REL)
+        if identity in covered_identities or source in covered_sources:
+            continue
+        observed_sources.add(source)
+        active_decision = activation.decisions.get(source)
+        active_plugin = active_decision.value if active_decision is not None else None
+        synth_manifest = make_manifest(
+            plugin=source,
+            plugin_root=str(canonical_root),
+            registrar=REGISTRAR_REL,
+            source_path=str(registrar_target),
+        )
+
+        def _classify_plugin_decl(
+            decl_path: Path,
+            *,
+            _manifest: Any = synth_manifest,
+            _root: Path = canonical_root,
+            _plugin: ActivePlugin | None = active_plugin,
+        ) -> EntryDecision[Any]:
+            return classify_declaration(
+                decl_path,
+                manifest=_manifest,
+                plugin_root=_root,
+                active_plugin=_plugin,
+            )
+
+        decl_snapshot = scan_directory(
+            registrar_target,
+            _classify_plugin_decl,
+            registry=registry_name,
+            suffixes=decl_suffixes,
+        )
+        prior_cand = prior.get(str(registrar_target))
+        prior_decls = (
+            prior_cand.declaration_entries
+            if prior_cand is not None
+            and manifest_identity_matches(
+                synth_manifest, prior_cand, canonical_root=canonical_root
+            )
+            else None
+        )
+        decl_entries = decl_snapshot.reconcile(prior_decls)
+        plugin_scan_findings.extend(
+            ensure_indeterminate_remedy(finding) for finding in decl_snapshot.findings
+        )
+        if (
+            active_decision is not None
+            and active_decision.status is EntryStatus.ACTIVE_WITH_ADVISORY
+        ):
+            plugin_scan_findings.extend(
+                activation_advisories(registrar_target, source, active_decision)
+            )
+        entries[str(registrar_target)] = make_candidate(
+            synth_manifest, canonical_root, decl_entries
+        )
+        covered_identities.add(identity)
+        covered_sources.add(source)
+
+    for prev_key, prev_cand in prior.items():
+        if prev_key in entries or not is_plugin_registrar_entry(prev_key):
+            continue
+        prev_source = prev_cand.manifest.plugin
+        if activation.authority is ScanAuthority.INDETERMINATE:
+            entries[prev_key] = prev_cand
+            observed_sources.add(prev_source)
+            plugin_scan_findings.append(
+                make_finding(
+                    prev_key,
+                    "entry-indeterminate",
+                    status="indeterminate",
+                    target=prev_cand.manifest.plugin_root,
+                    owner=prev_source,
+                    detail="effective plugin activation evidence is indeterminate; retaining prior candidate",
+                )
+            )
+            continue
+        prev_decision = activation.decisions.get(prev_source)
+        if (
+            prev_decision is not None
+            and prev_decision.status is EntryStatus.INDETERMINATE
+        ):
+            entries[prev_key] = prev_cand
+            observed_sources.add(prev_source)
+            plugin_scan_findings.append(
+                make_finding(
+                    prev_key,
+                    "entry-indeterminate",
+                    status="indeterminate",
+                    target=prev_cand.manifest.plugin_root,
+                    owner=prev_source,
+                    detail="plugin activation decision is indeterminate; retaining prior candidate",
+                )
+            )
+    return activation, plugin_scan_findings, watched_extra
+
+
+def quarantine_plugin_duplicates(
+    entries: Mapping[str, Any],
+    make_finding: Callable[..., Finding],
+) -> tuple[tuple[Any, ...], tuple[Finding, ...]]:
+    claims: dict[str, list[Any]] = defaultdict(list)
+    for _, candidate in sorted(entries.items()):
+        for _, contributed in sorted(candidate.declaration_entries.items()):
+            claims[contributed.declaration.name].append(contributed)
+    active: list[Any] = []
+    findings: list[Finding] = []
+    for name, peers in sorted(claims.items()):
+        if len(peers) == 1:
+            active.append(peers[0])
+            continue
+        peer_paths = sorted(peer.source_path for peer in peers)
+        for peer in peers:
+            conflicts = [path for path in peer_paths if path != peer.source_path]
+            findings.append(
+                make_finding(
+                    peer.source_path,
+                    "duplicate",
+                    target=name,
+                    owner=peer.plugin,
+                    detail="plugin declaration name is also claimed by " + ", ".join(conflicts),
+                )
+            )
+    return tuple(active), tuple(findings)
+
+
+def quarantine_source_duplicates(
+    entries: Mapping[str, Any],
+    make_finding: Callable[..., Finding],
+) -> tuple[dict[str, Any], tuple[Finding, ...]]:
+    by_source: dict[str, list[tuple[str, Any]]] = defaultdict(list)
+    for entry, candidate in sorted(entries.items()):
+        by_source[candidate.manifest.plugin].append((entry, candidate))
+    active: dict[str, Any] = {}
+    findings: list[Finding] = []
+    for source, peers in sorted(by_source.items()):
+        if len(peers) == 1:
+            entry, candidate = peers[0]
+            active[entry] = candidate
+            continue
+        peer_entries = [entry for entry, _ in peers]
+        for entry, _ in peers:
+            conflicts = [peer for peer in peer_entries if peer != entry]
+            findings.append(
+                make_finding(
+                    entry,
+                    "duplicate",
+                    target=source,
+                    owner=source,
+                    detail="plugin source is also claimed by " + ", ".join(conflicts),
+                )
+            )
+    return active, tuple(findings)
+
+
+def retention_rejection(
+    entry: str,
+    candidate: Any,
+    activation: ActivationReport,
+    make_finding: Callable[..., Finding],
+) -> Finding | None:
+    """Return a definitive reason a last-known candidate may not be retained."""
+    if activation.authority is ScanAuthority.INDETERMINATE:
+        return None
+    decision = activation.decisions.get(candidate.manifest.plugin)
+    if decision is None:
+        return make_finding(
+            entry,
+            "not-enabled",
+            target=candidate.manifest.plugin_root,
+            owner=candidate.manifest.plugin,
+            detail="plugin is not enabled globally or in any registered project",
+        )
+    if decision.status is EntryStatus.INDETERMINATE:
+        return None
+    if decision.status is EntryStatus.INACTIVE or decision.value is None:
+        cause = decision.findings[0]
+        return make_finding(
+            entry,
+            cause.reason,
+            target=cause.target or candidate.manifest.plugin_root,
+            owner=candidate.manifest.plugin,
+            detail=cause.detail,
+        )
+    live_roots = {selected.root for selected in decision.value.live_roots}
+    if Path(candidate.manifest.plugin_root) not in live_roots:
+        return make_finding(
+            entry,
+            "identity-mismatch",
+            target=candidate.manifest.plugin_root,
+            owner=candidate.manifest.plugin,
+            detail="active plugin roots are now " + ", ".join(str(r) for r in sorted(live_roots)),
+        )
+    return None
