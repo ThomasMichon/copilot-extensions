@@ -437,12 +437,12 @@ def _write_session_guidance(
             target, lambda: _render_guidance(enriched, home, decision_context),
             enriched, claim_launch=claim_launch,
         ))
-        if claim_launch:
+        if claim_launch and wrote:
             consolidator = _load_sibling("session_catalog_consolidator.py")
             if consolidator is not None:
                 try:
-                    consolidator.materialize_session_launchers_and_catalogs(
-                        session_id, home=home,
+                    consolidator.consolidate_for_launch(
+                        _RUNTIME, target, enriched, home=home
                     )
                 except Exception:
                     pass
@@ -718,14 +718,18 @@ def _load_sibling(name: str) -> ModuleType | None:
 
 @cache
 def _load_file(path: Path) -> ModuleType | None:
+    module_name = f"_agent_worktrees_hook_{path.stem}"
     try:
-        spec = importlib.util.spec_from_file_location(
-            f"_agent_worktrees_hook_{path.stem}", path
-        )
+        spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
         return module
     except Exception:
         return None

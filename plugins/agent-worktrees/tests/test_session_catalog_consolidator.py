@@ -217,45 +217,194 @@ def test_consolidator_isolates_broken_sibling_plugin(tmp_path: Path) -> None:
     assert list(result.written_guidance) == ["agent-vault"]
 
 
-def test_consolidator_skips_explicitly_disabled_plugins(
+def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     consolidator = _load_consolidator()
     home = tmp_path / "home"
     copilot = home / ".copilot"
     copilot.mkdir(parents=True)
-    (copilot / "settings.json").write_text(
-        json.dumps(
-            {
-                "installed_plugins": [
-                    {
-                        "name": "agent-vault",
-                        "marketplace": "copilot-extensions",
-                        "enabled": False,
-                    },
-                    {
-                        "name": "agent-bridge",
-                        "marketplace": "copilot-extensions",
-                        "enabled": True,
-                    },
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    repo_cwd = tmp_path / "repo"
+    (repo_cwd / ".copilot").mkdir(parents=True)
     monkeypatch.setenv("COPILOT_HOME", str(copilot))
     plugins_root = tmp_path / "copilot-extensions"
     plugins_root.mkdir()
     _make_sibling_plugin(plugins_root, "agent-vault", has_own_guidance_hook=False)
     _make_sibling_plugin(plugins_root, "agent-bridge", has_own_guidance_hook=False)
+    _make_sibling_plugin(plugins_root, "agent-logger", has_own_guidance_hook=False)
 
-    result = consolidator.materialize_session_launchers_and_catalogs(
-        "session-disabled-check",
+    # User disables agent-vault and agent-logger via supported enabledPlugins;
+    # repo settings re-enables agent-logger; local settings disables agent-bridge.
+    (copilot / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {
+                    "agent-vault@copilot-extensions": False,
+                    "agent-logger@copilot-extensions": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (repo_cwd / ".copilot" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-logger@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    (repo_cwd / ".copilot" / "settings.local.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-bridge@copilot-extensions": False}}),
+        encoding="utf-8",
+    )
+
+    # Foreign file written by another writer must never be deleted by reconciliation.
+    foreign = (
+        copilot
+        / "session-state"
+        / "session-reconcile"
+        / "instructions"
+        / "agent-ssh"
+        / "session-guidance.instructions.md"
+    )
+    foreign.parent.mkdir(parents=True, exist_ok=True)
+    foreign.write_text("# foreign writer\n", encoding="utf-8")
+
+    first = consolidator.materialize_session_launchers_and_catalogs(
+        "session-reconcile",
         home=home,
         plugins_root=plugins_root,
+        cwd=repo_cwd,
         windows=(os.name == "nt"),
     )
-    assert result is not None
-    assert [c.command_id for c in result.commands] == ["agent-bridge"]
-    assert list(result.written_guidance) == ["agent-bridge"]
+    assert first is not None
+    assert [c.command_id for c in first.commands] == ["agent-logger"]
+    assert list(first.written_guidance) == ["agent-logger"]
+
+    logger_guidance = (
+        copilot
+        / "session-state"
+        / "session-reconcile"
+        / "instructions"
+        / "agent-logger"
+        / "session-guidance.instructions.md"
+    )
+    index_file = (
+        copilot
+        / "session-state"
+        / "session-reconcile"
+        / "instructions"
+        / "copilot-extensions"
+        / "command-catalog.instructions.md"
+    )
+    assert logger_guidance.is_file()
+    assert index_file.is_file()
+
+    # Now disable agent-logger too -> resume refresh prunes stale owned shim, guidance, and index
+    # while leaving the foreign file intact.
+    (repo_cwd / ".copilot" / "settings.local.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {
+                    "agent-bridge@copilot-extensions": False,
+                    "agent-logger@copilot-extensions": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    second = consolidator.materialize_session_launchers_and_catalogs(
+        "session-reconcile",
+        home=home,
+        plugins_root=plugins_root,
+        cwd=repo_cwd,
+        windows=(os.name == "nt"),
+    )
+    assert second is not None
+    assert second.commands == ()
+    assert not logger_guidance.exists()
+    assert not index_file.exists()
+    assert foreign.is_file()
+
+
+def test_hook_client_production_loader_deployed_root_preemption_and_failure_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Production loading via hook_client._load_sibling must succeed (sys.modules registered).
+    hc_spec = importlib.util.spec_from_file_location(
+        "_test_hook_client_prod_load", _PLUGIN / "scripts" / "hook_client.py"
+    )
+    assert hc_spec is not None and hc_spec.loader is not None
+    hc_mod = importlib.util.module_from_spec(hc_spec)
+    sys.modules[hc_spec.name] = hc_mod
+    hc_spec.loader.exec_module(hc_mod)
+    loaded = hc_mod._load_sibling("session_catalog_consolidator.py")
+    assert loaded is not None
+    assert callable(loaded.materialize_session_launchers_and_catalogs)
+
+    # 2. Installer helper copy lists all include session_catalog_consolidator.py.
+    for rel in (
+        "src/agent_worktrees/installer.py",
+        "scripts/install.ps1",
+        "scripts/install.sh",
+    ):
+        assert "session_catalog_consolidator.py" in (_PLUGIN / rel).read_text(
+            encoding="utf-8"
+        ), rel
+
+    # 3. Deployed copy under ~/.agent-worktrees/bin resolves installed-plugins/copilot-extensions,
+    #    never scanning Path.home() or _direct.
+    home = tmp_path / "home"
+    copilot = home / ".copilot"
+    installed = copilot / "installed-plugins" / "copilot-extensions"
+    installed.mkdir(parents=True)
+    _make_sibling_plugin(installed, "agent-vault", has_own_guidance_hook=False)
+    deployed_bin = home / ".agent-worktrees" / "bin"
+    deployed_bin.mkdir(parents=True)
+    deployed_copy = deployed_bin / "session_catalog_consolidator.py"
+    deployed_copy.write_text(_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    dep_spec = importlib.util.spec_from_file_location("_test_deployed_consolidator", deployed_copy)
+    assert dep_spec is not None and dep_spec.loader is not None
+    dep_mod = importlib.util.module_from_spec(dep_spec)
+    sys.modules[dep_spec.name] = dep_mod
+    dep_spec.loader.exec_module(dep_mod)
+    dep_res = dep_mod.materialize_session_launchers_and_catalogs(
+        "session-deployed",
+        home=home,
+        windows=(os.name == "nt"),
+    )
+    assert dep_res is not None
+    assert [c.command_id for c in dep_res.commands] == ["agent-vault"]
+
+    # 4. Rendering failure publishes explicit unavailable notice instead of leaving stale guidance.
+    vault_guidance = (
+        copilot
+        / "session-state"
+        / "session-deployed"
+        / "instructions"
+        / "agent-vault"
+        / "session-guidance.instructions.md"
+    )
+    assert "## agent-vault session command catalog" in vault_guidance.read_text(encoding="utf-8")
+    (installed / "agent-vault" / "scripts" / "emit_command_catalog.py").write_text(
+        "raise RuntimeError('broken')\n", encoding="utf-8"
+    )
+    dep_mod.materialize_session_launchers_and_catalogs(
+        "session-deployed",
+        home=home,
+        windows=(os.name == "nt"),
+    )
+    degraded = vault_guidance.read_text(encoding="utf-8")
+    assert "Command catalog unavailable" in degraded
+    assert "## agent-vault session command catalog" not in degraded
+
+    # 5. Preempted older launch must not overwrite newer launch artifacts.
+    vault_guidance.write_text("# newer launch wins\n", encoding="utf-8")
+    preempted = dep_mod.materialize_session_launchers_and_catalogs(
+        "session-deployed",
+        home=home,
+        windows=(os.name == "nt"),
+        is_current_owner=lambda: False,
+    )
+    assert preempted is None
+    assert vault_guidance.read_text(encoding="utf-8") == "# newer launch wins\n"
+
 

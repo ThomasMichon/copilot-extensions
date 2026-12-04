@@ -25,6 +25,7 @@ import re
 import stat
 import sys
 import tempfile
+from collections.abc import Callable
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,8 @@ _COMMAND_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _CMD_UNSAFE = frozenset('%"&|^<>\r\n')
 _MAX_SCRIPT_BYTES = 64 * 1024
 _GUIDANCE_MAX_BYTES = 8 * 1024
+_OWNED_MANIFEST_NAME = ".owned-artifacts.json"
+_MARKETPLACE_NAME = "copilot-extensions"
 
 
 @dataclass(frozen=True)
@@ -271,36 +274,139 @@ def _write_launcher_shims(
     return launcher, posix_target
 
 
-def _disabled_plugins(home_dir: Path, marketplace: str) -> set[str]:
-    """Return plugin names explicitly disabled in Copilot settings.json."""
-    copilot_home = Path(
-        os.environ.get("COPILOT_HOME") or (home_dir / ".copilot")
-    ).expanduser()
-    settings_path = copilot_home / "settings.json"
-    if not settings_path.is_file() or _is_link_or_reparse(settings_path):
-        return set()
+def _copilot_home(home_dir: Path) -> Path:
+    env_home = os.environ.get("COPILOT_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return home_dir / ".copilot"
+
+
+def _resolve_plugins_root(home_dir: Path, explicit_root: Path | None) -> Path | None:
+    """Resolve the copilot-extensions marketplace root safely.
+
+    Never walks ``Path.home()`` when running from deployed ``~/.agent-worktrees/bin/``
+    and never scans the shared ``_direct`` cache.
+    """
+    if explicit_root is not None:
+        return explicit_root if explicit_root.is_dir() and not _is_link_or_reparse(explicit_root) else None
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        plugin_dir = here.parents[1]
+        parent_root = here.parents[2]
+        if (
+            plugin_dir.name == "agent-worktrees"
+            and parent_root.name != "_direct"
+            and (plugin_dir / "plugin.json").is_file()
+            and not _is_link_or_reparse(parent_root)
+        ):
+            return parent_root
+    installed = _copilot_home(home_dir) / "installed-plugins" / _MARKETPLACE_NAME
+    if installed.is_dir() and not _is_link_or_reparse(installed):
+        return installed
+    return None
+
+
+def _declared_plugin_name(plugin_dir: Path) -> str | None:
+    """Read declared plugin identity from ``plugin.json``, never guessing from folder names."""
+    manifest = _resolve_contained_file(plugin_dir, ("plugin.json",))
+    if manifest is None:
+        return None
     try:
-        raw = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+        raw = json.loads(manifest.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return set()
+        return None
     if not isinstance(raw, dict):
-        return set()
-    disabled: set[str] = set()
-    installed = raw.get("installed_plugins")
-    if isinstance(installed, list):
-        for item in installed:
-            if not isinstance(item, dict):
-                continue
-            name = item.get("name")
-            mkt = item.get("marketplace")
-            enabled = item.get("enabled")
-            if (
-                isinstance(name, str)
-                and enabled is False
-                and (not isinstance(mkt, str) or not mkt or mkt == marketplace)
-            ):
-                disabled.add(name)
-    return disabled
+        return None
+    name = raw.get("name")
+    if not isinstance(name, str):
+        return None
+    stripped = name.strip()
+    return stripped if _COMMAND_NAME.fullmatch(stripped) else None
+
+
+def _activation_states(
+    home_dir: Path,
+    marketplace: str,
+    *,
+    cwd: Path | None = None,
+) -> dict[str, bool]:
+    """Resolve effective plugin enablement across user -> repo -> local settings.
+
+    Honors supported source-qualified ``enabledPlugins`` entries
+    (``{"<name>@<marketplace>": false}``) with user -> repository -> local
+    override precedence, falling back to ``installed_plugins`` ``enabled`` flags
+    when not overridden by ``enabledPlugins``.
+    """
+    copilot_home = _copilot_home(home_dir)
+    settings_paths: list[Path] = [copilot_home / "settings.json"]
+    if cwd is not None and cwd.is_dir() and not _is_link_or_reparse(cwd):
+        settings_paths.append(cwd / ".copilot" / "settings.json")
+        settings_paths.append(cwd / ".copilot" / "settings.local.json")
+
+    states: dict[str, bool] = {}
+    for settings_path in settings_paths:
+        if not settings_path.is_file() or _is_link_or_reparse(settings_path):
+            continue
+        try:
+            raw = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        installed = raw.get("installed_plugins")
+        if isinstance(installed, list):
+            for item in installed:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                mkt = item.get("marketplace")
+                enabled = item.get("enabled")
+                if (
+                    isinstance(name, str)
+                    and isinstance(enabled, bool)
+                    and (not isinstance(mkt, str) or not mkt or mkt == marketplace)
+                ):
+                    states[name] = enabled
+        enabled_map = raw.get("enabledPlugins")
+        if isinstance(enabled_map, dict):
+            for key, value in enabled_map.items():
+                if not isinstance(key, str) or not isinstance(value, bool):
+                    continue
+                if "@" in key:
+                    pname, mkt = key.split("@", 1)
+                    if mkt == marketplace or mkt == _MARKETPLACE_NAME:
+                        states[pname] = value
+                else:
+                    states[key] = value
+    return states
+
+
+def _load_owned_artifacts(manifest_path: Path) -> list[str]:
+    if not manifest_path.is_file() or _is_link_or_reparse(manifest_path):
+        return []
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        return []
+    paths = raw.get("paths")
+    if not isinstance(paths, list):
+        return []
+    return [p for p in paths if isinstance(p, str) and p]
+
+
+def _safe_unlink_owned(session_dir: Path, rel_posix: str) -> None:
+    parts = tuple(p for p in rel_posix.split("/") if p)
+    if not parts or any(p in (".", "..") for p in parts):
+        return
+    target = _resolve_contained_file(session_dir, parts)
+    if target is None:
+        return
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def materialize_session_launchers_and_catalogs(
@@ -308,18 +414,31 @@ def materialize_session_launchers_and_catalogs(
     *,
     home: Path | None = None,
     plugins_root: Path | None = None,
+    cwd: Path | None = None,
     windows: bool | None = None,
+    is_current_owner: Callable[[], bool] | None = None,
 ) -> ConsolidationResult | None:
     """Materialize ``$SESSION_STATE/.local/bin`` launchers and consolidated static catalogs."""
     if not isinstance(session_id, str) or not _SESSION_IDENTIFIER.fullmatch(session_id):
         return None
+    owner_ok = is_current_owner or (lambda: True)
+    if not owner_ok():
+        return None
     windows = os.name == "nt" if windows is None else windows
     home_dir = home or Path.home()
-    root = plugins_root or Path(__file__).resolve().parents[2]
-    if not root.is_dir() or _is_link_or_reparse(root):
+    root = _resolve_plugins_root(home_dir, plugins_root)
+    if root is None:
         return None
 
-    copilot_dir = _safe_subdir(home_dir, ".copilot")
+    copilot_home = _copilot_home(home_dir)
+    if copilot_home == home_dir / ".copilot":
+        copilot_dir = _safe_subdir(home_dir, ".copilot")
+    else:
+        try:
+            copilot_home.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        copilot_dir = None if _is_link_or_reparse(copilot_home) else copilot_home.resolve()
     if copilot_dir is None:
         return None
     state_root = _safe_subdir(copilot_dir, "session-state")
@@ -340,28 +459,51 @@ def materialize_session_launchers_and_catalogs(
 
     commands: list[ConsolidatedCommand] = []
     written_guidance: list[str] = []
+    owned_rel_paths: set[str] = set()
+    preempted = False
+
+    def _record_owned(path: Path) -> None:
+        try:
+            rel = path.resolve(strict=True).relative_to(session_dir.resolve(strict=True))
+            owned_rel_paths.add(rel.as_posix())
+        except (OSError, ValueError):
+            pass
 
     try:
         candidates = sorted(root.iterdir(), key=lambda p: p.name)
     except OSError:
         candidates = []
 
-    disabled = _disabled_plugins(home_dir, root.name)
+    marketplace = root.name if root.name != "plugins" else _MARKETPLACE_NAME
+    states = _activation_states(home_dir, marketplace, cwd=cwd)
     for plugin_dir in candidates:
+        if not owner_ok():
+            preempted = True
+            break
         try:
             if not plugin_dir.is_dir() or _is_link_or_reparse(plugin_dir):
                 continue
-            plugin_name = plugin_dir.name
-            if plugin_name in disabled:
+            plugin_name = _declared_plugin_name(plugin_dir)
+            if plugin_name is None:
+                continue
+            if states.get(plugin_name, True) is False:
                 continue
             plugin_cmds: list[ConsolidatedCommand] = []
             for cmd_id, rel_path, purpose in _plugin_command_specs(plugin_dir):
+                if not owner_ok():
+                    preempted = True
+                    break
                 shimmed = _write_launcher_shims(
                     bin_dir, plugin_dir, cmd_id, rel_path, windows=windows
                 )
                 if shimmed is None:
                     continue
                 launcher, target = shimmed
+                _record_owned(launcher)
+                if windows:
+                    alt_cmd = bin_dir / f"{cmd_id}.cmd"
+                    if alt_cmd.is_file():
+                        _record_owned(alt_cmd)
                 entry = ConsolidatedCommand(
                     plugin=plugin_name,
                     command_id=cmd_id,
@@ -371,15 +513,25 @@ def materialize_session_launchers_and_catalogs(
                 )
                 commands.append(entry)
                 plugin_cmds.append(entry)
+            if preempted:
+                break
 
             # Write per-plugin session-guidance file for static-catalog plugins
             # that retired their own write-session-guidance sessionStart hook.
-            if not _has_own_guidance_hook(plugin_dir):
+            has_static_emitter = (
+                _resolve_contained_file(plugin_dir, ("scripts", "emit_command_catalog.py"))
+                is not None
+            )
+            if has_static_emitter and not _has_own_guidance_hook(plugin_dir):
+                if not owner_ok():
+                    preempted = True
+                    break
                 rendered = _render_emit_command_catalog(plugin_dir, windows=windows)
+                title = " ".join(
+                    part.capitalize() for part in plugin_name.split("-")
+                )
+                body: str
                 if rendered:
-                    title = " ".join(
-                        part.capitalize() for part in plugin_name.split("-")
-                    )
                     launcher_note = ""
                     if plugin_cmds:
                         lines = "\n".join(
@@ -390,50 +542,86 @@ def materialize_session_launchers_and_catalogs(
                             "\n\n### Session launcher shims\n\n"
                             f"Materialized in `{bin_dir}`:\n\n{lines}"
                         )
-                    body = f"# {title} session guidance\n\n{rendered}{launcher_note}\n"
-                    if len(body.encode("utf-8")) <= _GUIDANCE_MAX_BYTES:
-                        plugin_instr_dir = _safe_subdir(instructions_dir, plugin_name)
-                        if plugin_instr_dir is not None:
-                            target_file = (
-                                plugin_instr_dir / "session-guidance.instructions.md"
-                            )
-                            if _atomic_write_text(target_file, body, newline="\n"):
-                                written_guidance.append(plugin_name)
+                    candidate_body = f"# {title} session guidance\n\n{rendered}{launcher_note}\n"
+                    if len(candidate_body.encode("utf-8")) <= _GUIDANCE_MAX_BYTES:
+                        body = candidate_body
+                    else:
+                        body = (
+                            f"# {title} session guidance\n\n"
+                            "Command catalog unavailable for this session start "
+                            "(rendered output exceeded the bounded file budget).\n"
+                        )
+                else:
+                    body = (
+                        f"# {title} session guidance\n\n"
+                        "Command catalog unavailable for this session start "
+                        "(catalog renderer produced no output).\n"
+                    )
+                plugin_instr_dir = _safe_subdir(instructions_dir, plugin_name)
+                if plugin_instr_dir is not None and owner_ok():
+                    target_file = (
+                        plugin_instr_dir / "session-guidance.instructions.md"
+                    )
+                    if _atomic_write_text(target_file, body, newline="\n"):
+                        _record_owned(target_file)
+                        if rendered and len(body.encode("utf-8")) <= _GUIDANCE_MAX_BYTES:
+                            written_guidance.append(plugin_name)
         except Exception:
             # One sibling plugin must never break consolidation for other plugins.
             continue
 
-    # Write unified consolidated command catalog index.
-    index_dir = _safe_subdir(instructions_dir, "copilot-extensions")
-    if index_dir is not None and commands:
-        index_payload = {
-            "schema": "copilot-extensions.consolidated-command-catalog",
-            "version": 1,
-            "launcher_dir": str(bin_dir),
-            "commands": [
-                {
-                    "id": c.command_id,
-                    "plugin": c.plugin,
-                    "launcher": str(c.launcher_path),
-                    "target": str(c.target_path),
-                    "purpose": c.purpose,
-                }
-                for c in commands
-            ],
-        }
-        index_body = (
-            "# Copilot Extensions consolidated session command catalog\n\n"
-            f"All active command launchers were materialized in `{bin_dir}` by "
-            "one `sessionStart` pass.\n\n"
-            "```json\n"
-            + json.dumps(index_payload, indent=2, sort_keys=True)
-            + "\n```\n"
-        )
-        _atomic_write_text(
-            index_dir / "command-catalog.instructions.md",
-            index_body,
-            newline="\n",
-        )
+    if preempted or not owner_ok():
+        return None
+
+    # Write unified consolidated command catalog index (or let reconciliation prune it if empty).
+    index_dir = _safe_subdir(instructions_dir, _MARKETPLACE_NAME)
+    if index_dir is not None:
+        index_file = index_dir / "command-catalog.instructions.md"
+        if commands and owner_ok():
+            index_payload = {
+                "schema": "copilot-extensions.consolidated-command-catalog",
+                "version": 1,
+                "launcher_dir": str(bin_dir),
+                "commands": [
+                    {
+                        "id": c.command_id,
+                        "plugin": c.plugin,
+                        "launcher": str(c.launcher_path),
+                        "target": str(c.target_path),
+                        "purpose": c.purpose,
+                    }
+                    for c in commands
+                ],
+            }
+            index_body = (
+                "# Copilot Extensions consolidated session command catalog\n\n"
+                f"All active command launchers were materialized in `{bin_dir}` by "
+                "one `sessionStart` pass.\n\n"
+                "```json\n"
+                + json.dumps(index_payload, indent=2, sort_keys=True)
+                + "\n```\n"
+            )
+            if _atomic_write_text(index_file, index_body, newline="\n"):
+                _record_owned(index_file)
+
+        # Reconcile previously owned artifacts after a complete refresh without
+        # touching files owned by other writers.
+        manifest_path = index_dir / _OWNED_MANIFEST_NAME
+        if owner_ok():
+            previous_owned = _load_owned_artifacts(manifest_path)
+            for stale_rel in previous_owned:
+                if stale_rel not in owned_rel_paths and owner_ok():
+                    _safe_unlink_owned(session_dir, stale_rel)
+            if owner_ok():
+                _atomic_write_text(
+                    manifest_path,
+                    json.dumps(
+                        {"version": 1, "paths": sorted(owned_rel_paths)},
+                        separators=(",", ":"),
+                    )
+                    + "\n",
+                    newline="\n",
+                )
 
     return ConsolidationResult(
         session_dir=session_dir,
@@ -441,3 +629,35 @@ def materialize_session_launchers_and_catalogs(
         commands=tuple(commands),
         written_guidance=tuple(written_guidance),
     )
+
+
+def consolidate_for_launch(
+    runtime: Any,
+    target: Path,
+    payload: dict[str, object],
+    *,
+    home: Path | None = None,
+) -> ConsolidationResult | None:
+    """Run consolidation guarded by ``hook_runtime`` launch-owner ordering."""
+    session_id = payload.get("sessionId")
+    if not isinstance(session_id, str):
+        return None
+    incoming_owner = runtime._guidance_owner(runtime.guidance_marker(payload))
+    if incoming_owner is None:
+        return None
+
+    def _still_owner() -> bool:
+        existing = runtime.read_bounded_text(target, limit=4096)
+        return existing is not None and bool(
+            runtime._guidance_owner(existing) == incoming_owner
+        )
+
+    raw_cwd = payload.get("cwd")
+    cwd_path = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None
+    return materialize_session_launchers_and_catalogs(
+        session_id,
+        home=home,
+        cwd=cwd_path,
+        is_current_owner=_still_owner,
+    )
+
