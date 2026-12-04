@@ -43,3 +43,24 @@ def test_existing_record_is_flushed_before_replace_on_posix(tmp_path, monkeypatc
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only flush policy")
 def test_existing_record_rewrite_skips_flush_on_windows(tmp_path, monkeypatch):
     assert _record_flushes(tmp_path, monkeypatch, existing=True) == ["replace"]
+
+
+def test_failed_flush_closes_descriptor_and_removes_temp(tmp_path, monkeypatch):
+    path = tmp_path / "sys-demo.yaml"
+    closed: list[int] = []
+    real_close = os.close
+
+    def fsync(fd: int) -> None:
+        raise OSError(5, "I/O error")
+
+    def close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "close", close)
+    with pytest.raises(OSError):
+        tracking._atomic_write(path, "worktree_id: sys-demo\n")
+    assert len(closed) == 1
+    assert not path.exists()
+    assert not list(tmp_path.glob("*.tmp"))

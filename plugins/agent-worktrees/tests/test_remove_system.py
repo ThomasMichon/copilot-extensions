@@ -1005,12 +1005,17 @@ def test_remove_system_retains_empty_record_while_checkout_remains(tmp_path):
 
     with patch("agent_worktrees.config.load_config", return_value=config), \
          patch("agent_worktrees.config.tracking_dir", return_value=tracking_dir), \
-         patch("agent_worktrees.git_ops.list_worktree_paths", return_value=[checkout]), \
+         patch(
+             "agent_worktrees.git_ops.list_worktree_paths", return_value=[checkout],
+         ) as probe, \
          patch("agent_worktrees.output._json_error", return_value=1) as json_error:
         result = cli.cmd_remove_system(args)
 
     assert result == 1
-    assert str(checkout) in json_error.call_args.args[0]
+    message = json_error.call_args.args[0]
+    assert str(checkout) in message
+    assert "remove --force" not in message
+    assert probe.call_args.kwargs["isolated_repository"] is True
     assert (tracking_dir / f"{wt_id}.yaml").exists()
 
 

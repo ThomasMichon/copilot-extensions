@@ -1,0 +1,9 @@
+{
+  "comment": "Retire empty system tracking records left by an unclean shutdown, and flush record writes before their atomic replace",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

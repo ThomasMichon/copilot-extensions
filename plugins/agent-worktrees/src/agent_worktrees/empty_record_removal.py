@@ -32,7 +32,9 @@ def _remaining_checkout(wt_id: str, config: Any) -> str | None:
         key = os.path.normcase(os.path.abspath(candidate))
         registered = {
             os.path.normcase(os.path.abspath(str(path)))
-            for path in git_ops.list_worktree_paths(cwd=repo.anchor, fail_on_error=True)
+            for path in git_ops.list_worktree_paths(
+                cwd=repo.anchor, fail_on_error=True, isolated_repository=True,
+            )
         }
         if key in registered or candidate.exists():
             return str(candidate)
@@ -55,8 +57,9 @@ def remove(wt_id: str, yaml_path: Path, config: Any) -> tuple[bool, str]:
     if checkout is not None:
         return False, (
             f"tracking record for {wt_id} is empty (truncated by an unclean "
-            f"shutdown) but its checkout {checkout} remains; remove that checkout "
-            "first (git worktree remove --force), then rerun"
+            f"shutdown) but its checkout {checkout} remains; inspect it for "
+            "uncommitted work and remove it (git worktree remove, without "
+            "--force) before rerunning"
         )
     try:
         # relocation=True: the relocation check loads the record, and with no
