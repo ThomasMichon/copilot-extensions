@@ -4,7 +4,9 @@
   "version": 1,
   "date": "2026-12-02",
   "journal": "../journal/2026/12.02-bare-citations-and-three-proposed-corrections.md",
-  "scope": "A finite citation route with 226 whole-original assessments and 41 pre-baseline historical metadata contexts, not attribution of every cited closure to this campaign or performed tracker effects.",
+  "scope": "A finite citation route with 226 whole-original assessments, 41 pre-baseline historical metadata contexts and three later verified disposition corrections, not attribution of every cited closure or technical completion.",
+  "later_outcome_date": "2026-12-03",
+  "actual_outcome_frame": "citation-restoration-outcomes-20261203.json",
   "index": {
     "source_revision": "acb4d99b1b6c38c1f55f470444fb8159cee8703b",
     "source_path": "efforts/active/backlog-reconciliation",
@@ -30,8 +32,10 @@
       5610, 7461, 7619, 10752, 12053, 12886, 12943,
       13366, 13473, 13792, 14036
     ],
-    "proposed_open_corrections": [9726, 10499],
-    "proposed_completed_reason_corrections": [9468],
+    "proposed_open_corrections": [],
+    "proposed_completed_reason_corrections": [],
+    "later_verified_open_corrections": [9726, 10499],
+    "later_verified_completed_reason_corrections": [9468],
     "remaining_unclassified_in_this_twenty_two_case_set": []
   },
   "proposed_corrections": [
@@ -53,7 +57,12 @@
       "source_head_merge_and_release_blobs_match": true,
       "reported_test_results_are_not_new_execution": true,
       "review_and_available_fresh_final_disposition_required": true,
-      "actual_effects": 0
+      "actual_effects": 2,
+      "actual_comment": 7398255277,
+      "actual_state": "CLOSED",
+      "actual_reason": "COMPLETED",
+      "one_final_unit_spent_and_effect_independently_verified": true,
+      "new_closure_credit": 0
     },
     {
       "issue": 9726,
@@ -65,7 +74,11 @@
       "proposed_reason": "REOPENED",
       "basis": "The sole response retires another contributor's concrete legacy-admission request as tracking only, expressly leaving implementation and product acceptance unfinished. No current-code absence claim follows.",
       "review_and_fresh_effect_guards_required": true,
-      "actual_effects": 0
+      "actual_effects": 2,
+      "actual_comment": 7398131925,
+      "actual_state": "OPEN",
+      "actual_reason": "REOPENED",
+      "historical_retirement_credit_withdrawn": 1
     },
     {
       "issue": 10499,
@@ -79,7 +92,11 @@
       "actual_reported_source_pr": 10574,
       "actual_reported_release_prs": [10626, 10825],
       "review_and_fresh_effect_guards_required": true,
-      "actual_effects": 0
+      "actual_effects": 2,
+      "actual_comment": 7398139125,
+      "actual_state": "OPEN",
+      "actual_reason": "REOPENED",
+      "historical_retirement_credit_withdrawn": 1
     }
   ],
   "retained_evidence": {
@@ -159,9 +176,12 @@
     "supported_completed_campaign_explanations": 9,
     "supported_not_planned_campaign_explanations": 54,
     "owner_source_contexts_without_new_fulfillment_credit": 160,
-    "proposed_open_corrections": [9726,10499],
-    "proposed_completed_reason_corrections": [9468],
-    "all_proposed_effects_unperformed": true,
+    "proposed_open_corrections": [],
+    "proposed_completed_reason_corrections": [],
+    "later_verified_open_corrections": [9726, 10499],
+    "later_verified_completed_reason_corrections": [9468],
+    "all_proposed_effects_unperformed_at_original_audit": true,
+    "all_three_corrections_later_independently_verified": true,
     "older_marker_and_universal_historical_gates_remain": true
   },
   "later_current_open_observation": {
@@ -192,10 +212,10 @@
     "not_a_publication_retry_or_shared_reviewer_diagnosis": true
   },
   "effects": {
-    "issue_comments": 0,
-    "issue_state_or_reason_changes": 0,
-    "credit_withdrawals": 0,
-    "new_completion_check_units": 0,
+    "issue_comments": 3,
+    "issue_state_or_reason_changes": 3,
+    "credit_withdrawals": 2,
+    "new_completion_check_units": 1,
     "product_or_native_execution": 0,
     "workflow_or_security_policy_changes": 0,
     "source_or_resource_custody_changes": 0
@@ -206,7 +226,8 @@
     "remaining_global_validation_gates": 10,
     "publication_policy_report": 15292,
     "new_whole_open_census": true,
-    "last_complete_whole_open_count": 600,
-    "last_complete_whole_open_observed_at": "2026-12-02T19:30:20.571391-08:00"
+    "last_complete_whole_open_count": 639,
+    "last_complete_whole_open_observed_at": "2026-12-03T17:52:01.200109-08:00",
+    "actual_outcome_frame": "citation-restoration-outcomes-20261203.json"
   }
 }

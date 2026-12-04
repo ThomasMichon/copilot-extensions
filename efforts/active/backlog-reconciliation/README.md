@@ -6079,6 +6079,18 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [December 3 reviewed publication](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-reviewed-publication)
+  merged the finite audit in #15289 after current-head Copilot approval and
+  successful required CI. The [guarded actual corrections](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-guarded-corrections)
+  subsequently restored all nine requests and corrected #9468's reason to
+  `COMPLETED`, preserving originals, discussions, assignments and receiving work.
+  Withdraw nine historical retirement credits, not the earlier corrections
+  again; the reason correction adds no closure or credit. The paired 17:52:01
+  PST census is 639 OPEN, 278 original and 361 inflow: nine restorations and
+  thirty other metadata-only arrivals since 600, with no departures.
+  These finite effects resolve neither this parent item nor the other fourteen
+  gates. Continue the older-marker and current-inflow research, retaining all
+  source/copy/resource restrictions and spent completion procedures.
   The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
   accounts for all 267 typed leads through 226 whole originals/364 comments
   and 41 pre-baseline metadata contexts, not new bugs or campaign effects.
