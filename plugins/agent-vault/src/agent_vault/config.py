@@ -458,8 +458,8 @@ def resolve_context(
     from .configuration import compose_preferences
     from .repo_discovery import (
         eligible_discovered_repo,
+        has_extension_selection,
         has_native_selection,
-        matches_discovered_anchor,
     )
 
     def _can_use_discovered() -> bool:
@@ -496,22 +496,15 @@ def resolve_context(
     except RepositoryContextRequired:
         if _can_use_discovered():
             discovered = eligible_discovered_repo(
-                cwd, global_data=global_data, ext_data=ext_data, strict=strict,
+                cwd, global_data=global_data, strict=strict,
             )
             if discovered is not None:
                 ordinary = None
                 _apply_discovered(discovered.path, discovered.values)
-            elif has_native_selection(global_data, ext_data):
+            elif has_native_selection(global_data) or has_extension_selection(ext_data):
                 ordinary = None
             else:
                 raise
-        elif (
-            repo_base_dir is not None
-            and matches_discovered_anchor(
-                repo_base_dir, global_data=global_data, ext_data=ext_data, strict=strict,
-            )
-        ):
-            ordinary = None
         else:
             raise
     else:
@@ -519,7 +512,7 @@ def resolve_context(
             repo_data = {**repo_data, **ordinary["values"]}
         elif _can_use_discovered():
             discovered = eligible_discovered_repo(
-                cwd, global_data=global_data, ext_data=ext_data, strict=strict,
+                cwd, global_data=global_data, strict=strict,
             )
             if discovered is not None:
                 _apply_discovered(discovered.path, discovered.values)

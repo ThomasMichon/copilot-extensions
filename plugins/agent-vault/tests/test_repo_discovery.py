@@ -80,6 +80,9 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
         "AGENT_CONFIGURATION_CONTEXT",
         "COPILOT_EXTENSIONS_CONTEXT",
         "AGENT_RT_ROOT",
+        "AGENT_HOME",
+        "AGENT_WORKTREES_HOME",
+        "AGENT_VAULT_HOME",
         "AGENT_VAULT_NO_REPO_DISCOVERY",
         "_AGENT_VAULT_FIRST_USE_ROOT",
         "COPILOT_PLUGIN_INSTALL_STAGED",
@@ -252,7 +255,7 @@ def test_cold_activation_reader_discovers_registered_repo_anchor(
     assert json.loads(result.stdout)["state"] == "configured"
 
 
-def test_explicit_empty_root_and_resident_root_do_not_fall_back_to_registry(
+def test_explicit_empty_root_does_not_fall_back_and_resident_preserves_provenance(
     isolated_env: tuple[Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, neutral, _ = isolated_env
@@ -277,13 +280,22 @@ def test_explicit_empty_root_and_resident_root_do_not_fall_back_to_registry(
         assert ctx.vault_name is None
         assert ctx.group is None
 
-    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", str(empty_root))
-    assert configuration.runtime_enabled() is False
-    ctx = config.resolve_context(strict=True)
-    assert ctx.vault_name is None
-    assert ctx.group is None
+    # Resident bound to a neutral snapshot retains discovery provenance and
+    # still rejects custody fields added to the discovered anchor later.
+    snapshot = configuration.service_configuration_snapshot(str(neutral))
+    assert snapshot["root"] == str(neutral)
+    config.bind_service_configuration(snapshot["root"])
+    assert configuration.runtime_enabled() is True
+    assert config.resolve_context(strict=True).group == "FromRegistry"
+    (anchor / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "alpha", "kpdb": "rogue.kdbx"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="custody"):
+        configuration.runtime_enabled()
+    with pytest.raises(ConfigurationError, match="custody"):
+        config.resolve_context(strict=True)
     monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
-    assert configuration.runtime_enabled(str(neutral)) is True
 
 
 def test_cache_targets_and_relative_manifest_use_discovered_anchor(
@@ -544,9 +556,9 @@ def test_service_configuration_snapshot_propagates_discovered_anchor_to_resident
         projects=["knowledge"],
     )
 
-    # Launcher from neutral dir captures the discovered anchor, not neutral dir.
+    # Launcher from neutral dir retains neutral snapshot so resident keeps discovery provenance.
     snapshot = configuration.service_configuration_snapshot(str(neutral))
-    assert snapshot["root"] == str(anchor.resolve())
+    assert snapshot["root"] == str(neutral)
     assert "native_default_owner" not in snapshot
 
     # Resident binding that snapshot activates and resolves the anchor cleanly.
@@ -559,12 +571,12 @@ def test_service_configuration_snapshot_propagates_discovered_anchor_to_resident
     with use_configuration_root(str(empty_root)):
         assert configuration.service_configuration_root() == str(empty_root)
 
-    # Installed Worktrees raising RepositoryContextRequired also captures discovered anchor.
+    # Installed Worktrees raising RepositoryContextRequired also succeeds and retains neutral root.
     def raise_missing(_root: Path, *, native_default: bool = False) -> dict[str, object] | None:
         raise RepositoryContextRequired()
 
     monkeypatch.setattr(configuration, "owner_report", raise_missing)
-    assert configuration.service_configuration_root(str(neutral)) == str(anchor.resolve())
+    assert configuration.service_configuration_root(str(neutral)) == str(neutral)
 
 
 def test_service_snapshot_with_native_default_vault_does_not_bind_registered_anchor(
@@ -995,7 +1007,118 @@ def test_wrapped_multiline_yaml_path_list_projects_and_resident_owner_refusal(
 
     monkeypatch.setattr(configuration, "owner_report", refuse_all)
     snapshot = configuration.service_configuration_snapshot(str(neutral))
-    assert snapshot["root"] == str(long_anchor.resolve())
+    assert snapshot["root"] == str(neutral)
     config.bind_service_configuration(snapshot["root"])
+    assert configuration.runtime_enabled() is True
     assert config.resolve_context(strict=True).group == "Wrapped"
     assert cache_targets.configured()["cache_entries"] == ["wrapped/key"]
+
+
+def test_block_sequence_null_projects_machine_enabled_and_extension_agreement(
+    isolated_env: tuple[Path, Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, neutral, native = isolated_env
+    plat = repo_discovery.detect_platform()
+    anchor = tmp_path / "anchors" / "base"
+    machine_layer = tmp_path / "anchors" / "repo-machine"
+    anchor.mkdir(parents=True)
+    machine_layer.mkdir(parents=True)
+    (anchor / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "alpha", "group": "Alpha"}),
+        encoding="utf-8",
+    )
+    (machine_layer / ".agent-vault.json").write_text(
+        json.dumps({"enabled": False}),
+        encoding="utf-8",
+    )
+    reg_dir = home / ".agent-worktrees"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    (reg_dir / "repos.yaml").write_text(
+        "repos:\n"
+        f"  base: {{class: knowledge, {plat}: {json.dumps(str(anchor))}}}\n",
+        encoding="utf-8",
+    )
+
+    # 1. Block-sequence projects.yaml is rejected in strict mode and returns None in tolerant mode.
+    (reg_dir / "projects.yaml").write_text(
+        "projects:\n  - first\n  - second\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="projects"):
+        repo_discovery.discover_enabled_repo_root(home)
+    assert repo_discovery.discover_enabled_repo(home, strict=False) is None
+
+    # 2. Unquoted YAML null / ~ is accepted as empty projects; quoted "null" is rejected.
+    for valid_null in ("projects: null\n", "projects: ~\n", "projects: NULL\n"):
+        (reg_dir / "projects.yaml").write_text(valid_null, encoding="utf-8")
+        assert repo_discovery.discover_enabled_repo_root(home) == anchor.resolve()
+    (reg_dir / "projects.yaml").write_text('projects: "null"\n', encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="projects"):
+        repo_discovery.discover_enabled_repo_root(home)
+    (reg_dir / "projects.yaml").unlink()
+
+    # 3. Native machine enabled: true must still compose discovered anchor's repo-machine enabled: false.
+    native.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "vaults": {
+                    "alpha": {"kpdb": str(tmp_path / "alpha.kdbx")},
+                    "beta": {"kpdb": str(tmp_path / "beta.kdbx")},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def owner_report_stub(
+        root: Path, *, native_default: bool = False
+    ) -> dict[str, object] | None:
+        if root.resolve() == anchor.resolve():
+            return {
+                "schema": "agent-worktrees.configuration",
+                "version": 1,
+                "context": {
+                    "repository_id": "base",
+                    "execution_machine": "fixture",
+                    "installation_cell": "legacy",
+                    "binding": "unbound",
+                    "base_root": str(anchor),
+                },
+                "repository_machine_root": str(machine_layer),
+            }
+        return None
+
+    monkeypatch.setattr(configuration, "owner_report", owner_report_stub)
+    assert configuration.runtime_enabled(str(neutral)) is False
+
+    def owner_report_raising(
+        root: Path, *, native_default: bool = False
+    ) -> dict[str, object] | None:
+        if root.resolve() == anchor.resolve():
+            return owner_report_stub(root, native_default=native_default)
+        raise RepositoryContextRequired()
+
+    monkeypatch.setattr(configuration, "owner_report", owner_report_raising)
+    assert configuration.runtime_enabled(str(neutral)) is False
+
+    # 4. Extension selecting vault B agrees with cold runtime_enabled() when anchor opts into vault A.
+    monkeypatch.setattr(configuration, "owner_report", lambda *_a, **_k: None)
+    native.write_text(
+        json.dumps(
+            {
+                "vaults": {
+                    "alpha": {"kpdb": str(tmp_path / "alpha.kdbx")},
+                    "beta": {"kpdb": str(tmp_path / "beta.kdbx")},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "_ext_config", lambda _cwd: {"vault": "beta"})
+    assert configuration.runtime_enabled(str(neutral)) is True
+    snapshot = configuration.service_configuration_snapshot(str(neutral))
+    assert snapshot["root"] == str(neutral)
+    config.bind_service_configuration(snapshot["root"])
+    assert configuration.runtime_enabled() is True
+    assert config.resolve_context(strict=True).vault_name == "alpha"

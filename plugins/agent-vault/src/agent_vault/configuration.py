@@ -21,7 +21,7 @@ def service_configuration_root(cwd: str | None = None) -> str:
     """Qualify the native discovery directory before a resident changes cwd."""
     from configuration_context import RepositoryContextRequired
 
-    from .config import configuration_selection, configuration_source, load_global_config
+    from .config import configuration_selection, load_global_config
     from .repo_discovery import eligible_discovered_repo
 
     selected, native_default = configuration_selection(cwd, strict=True)
@@ -31,15 +31,7 @@ def service_configuration_root(cwd: str | None = None) -> str:
 
     def _eligible_discovered() -> Path | None:
         machine = load_global_config(strict=True)
-        try:
-            from .extensions import get_registry
-        except ImportError:
-            extension: dict[str, Any] = {}
-        else:
-            extension = get_registry().collect_config(configuration_source(cwd), strict=True)
-        found = eligible_discovered_repo(
-            cwd, global_data=machine, ext_data=extension, strict=True,
-        )
+        found = eligible_discovered_repo(cwd, global_data=machine, strict=True)
         return found.path if found is not None else None
 
     try:
@@ -48,14 +40,24 @@ def service_configuration_root(cwd: str | None = None) -> str:
         discovered = _eligible_discovered()
         if discovered is None:
             raise
-        root = discovered
+        try:
+            discovered_report = owner_report(discovered)
+        except RepositoryContextRequired:
+            discovered_report = None
+        if discovered_report is not None:
+            context_from_owner(discovered_report)
     else:
         if report is not None:
             context_from_owner(report)
         elif not native_default:
             discovered = _eligible_discovered()
             if discovered is not None:
-                root = discovered
+                try:
+                    discovered_report = owner_report(discovered)
+                except RepositoryContextRequired:
+                    discovered_report = None
+                if discovered_report is not None:
+                    context_from_owner(discovered_report)
     root_text = str(root)
     if any(ord(character) < 32 for character in root_text):
         raise ConfigurationError("service configuration root contains control characters")
@@ -282,48 +284,46 @@ def runtime_enabled(cwd: str | None = None) -> bool:
 
     from .repo_discovery import eligible_discovered_repo
 
+    def _discovered_enabled() -> bool | None:
+        if path is not None:
+            return None
+        discovered = eligible_discovered_repo(cwd, global_data=machine, strict=True)
+        if discovered is None:
+            return None
+        try:
+            composed = compose_preferences(
+                str(discovered.path), discovered.values, machine, {},
+                repository_directory=discovered.path, strict=True,
+            )
+        except RepositoryContextRequired:
+            composed = None
+        if composed is not None:
+            return cast(bool, composed["values"]["enabled"])
+        if "enabled" in machine:
+            return cast(bool, machine["enabled"])
+        return True
+
     try:
         result = compose_preferences(
             cwd, repository, machine, {},
             repository_directory=path.parent if path is not None else None, strict=True,
         )
     except RepositoryContextRequired:
+        discovered_flag = _discovered_enabled()
+        if discovered_flag is not None:
+            return discovered_flag
         if "enabled" in machine:
             return cast(bool, machine["enabled"])
         if "enabled" in repository:
             return cast(bool, repository["enabled"])
-        if path is None:
-            discovered = eligible_discovered_repo(
-                cwd, global_data=machine, ext_data={}, strict=True,
-            )
-            if discovered is not None:
-                try:
-                    composed = compose_preferences(
-                        str(discovered.path), discovered.values, machine, {},
-                        repository_directory=discovered.path, strict=True,
-                    )
-                except RepositoryContextRequired:
-                    composed = None
-                if composed is not None:
-                    return cast(bool, composed["values"]["enabled"])
-                return True
         raise
     if result is not None:
         return cast(bool, result["values"]["enabled"])
+    discovered_flag = _discovered_enabled()
+    if discovered_flag is not None:
+        return discovered_flag
     if "enabled" in machine:
         return cast(bool, machine["enabled"])
     if "enabled" in repository:
         return cast(bool, repository["enabled"])
-    if path is None:
-        discovered = eligible_discovered_repo(
-            cwd, global_data=machine, ext_data={}, strict=True,
-        )
-        if discovered is not None:
-            composed = compose_preferences(
-                str(discovered.path), discovered.values, machine, {},
-                repository_directory=discovered.path, strict=True,
-            )
-            if composed is not None:
-                return cast(bool, composed["values"]["enabled"])
-            return True
     return False

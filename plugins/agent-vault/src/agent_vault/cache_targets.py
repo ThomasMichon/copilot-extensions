@@ -78,8 +78,8 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
     from .extensions import get_registry
     from .repo_discovery import (
         eligible_discovered_repo,
+        has_extension_selection,
         has_native_selection,
-        matches_discovered_anchor,
     )
 
     machine = config.load_global_config(strict=True)
@@ -114,28 +114,21 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
     except RepositoryContextRequired:
         if path is None:
             discovered = eligible_discovered_repo(
-                cwd, global_data=machine, ext_data=extension, strict=True,
+                cwd, global_data=machine, strict=True,
             )
             if discovered is not None:
                 composed = None
                 _apply_discovered(discovered.path, discovered.values)
-            elif has_native_selection(machine, extension):
+            elif has_native_selection(machine) or has_extension_selection(extension):
                 composed = None
             else:
                 raise
-        elif (
-            path is not None
-            and matches_discovered_anchor(
-                directory, global_data=machine, ext_data=extension, strict=True,
-            )
-        ):
-            composed = None
         else:
             raise
     else:
         if composed is None and path is None:
             discovered = eligible_discovered_repo(
-                cwd, global_data=machine, ext_data=extension, strict=True,
+                cwd, global_data=machine, strict=True,
             )
             if discovered is not None:
                 _apply_discovered(discovered.path, discovered.values)
@@ -155,7 +148,6 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
 def manifest_path(value: str, cwd: str | None = None) -> Path:
     """Resolve an explicit relative manifest against the selected repository."""
     from . import config
-    from .extensions import get_registry
     from .repo_discovery import eligible_discovered_repo
 
     path = Path(value)
@@ -166,10 +158,7 @@ def manifest_path(value: str, cwd: str | None = None) -> Path:
         base = owner.parent
     else:
         machine = config.load_global_config(strict=True)
-        extension = get_registry().collect_config(config.configuration_source(cwd), strict=True)
-        discovered = eligible_discovered_repo(
-            cwd, global_data=machine, ext_data=extension, strict=True,
-        )
+        discovered = eligible_discovered_repo(cwd, global_data=machine, strict=True)
         base = discovered.path if discovered is not None else Path(config.configuration_root(cwd))
     return base / path
 

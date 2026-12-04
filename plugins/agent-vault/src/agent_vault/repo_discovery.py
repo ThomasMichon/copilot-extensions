@@ -117,7 +117,7 @@ def _strip_yaml_comment(line: str) -> str:
     return line
 
 
-def _parse_yaml_scalar(raw: str) -> str:
+def _parse_yaml_scalar(raw: str) -> str | None:
     value = raw.strip()
     if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
         try:
@@ -128,6 +128,8 @@ def _parse_yaml_scalar(raw: str) -> str:
             return value[1:-1]
     if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
         return value[1:-1].replace("''", "'")
+    if value in ("null", "Null", "NULL", "~"):
+        return None
     return value
 
 
@@ -146,7 +148,7 @@ def _split_yaml_mapping(line: str) -> tuple[str, str] | None:
         if char == ":" and (index + 1 == len(line) or line[index + 1].isspace()):
             key = _parse_yaml_scalar(line[:index])
             rest = line[index + 1 :].strip()
-            return (key, rest) if key else None
+            return (key, rest) if isinstance(key, str) and key else None
     return None
 
 
@@ -261,14 +263,35 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
     if joined.startswith("{"):
         return _parse_yaml_flow_mapping(joined)
     root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
+    stack: list[tuple[int, dict[str, Any] | list[Any], dict[str, Any] | None, str | None]] = [
+        (-1, root, None, None)
+    ]
     last_scalar: tuple[int, dict[str, Any], str, str] | None = None
     for cleaned in filtered:
         indent = len(cleaned) - len(cleaned.lstrip(" "))
         content = cleaned[indent:]
-        if content.startswith("- "):
+        if content == "-" or content.startswith("- "):
             last_scalar = None
-            continue
+            while len(stack) > 1 and indent < stack[-1][0]:
+                stack.pop()
+            top_indent, top_container, parent_dict, parent_key = stack[-1]
+            item_raw = content[2:].strip() if len(content) > 2 else ""
+            item_value: Any = _parse_yaml_scalar(item_raw) if item_raw else None
+            if isinstance(top_container, list):
+                top_container.append(item_value)
+                continue
+            if (
+                isinstance(top_container, dict)
+                and not top_container
+                and parent_dict is not None
+                and parent_key is not None
+                and indent >= top_indent
+            ):
+                seq: list[Any] = [item_value]
+                parent_dict[parent_key] = seq
+                stack[-1] = (indent, seq, parent_dict, parent_key)
+                continue
+            raise ConfigurationError(f"unexpected YAML block sequence item: {content!r}")
         if last_scalar is not None and indent > last_scalar[0]:
             s_indent, s_target, s_key, s_raw = last_scalar
             unclosed_double = s_raw.startswith('"') and not (len(s_raw) >= 2 and s_raw.endswith('"'))
@@ -285,15 +308,19 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         key, rest = pair
         if key == "<<" or rest.startswith(("&", "*")):
             raise ConfigurationError(f"unsupported YAML anchor or alias: {content!r}")
-        while len(stack) > 1 and indent <= stack[-1][0]:
+        while len(stack) > 1 and (
+            indent <= stack[-1][0] or not isinstance(stack[-1][1], dict)
+        ):
             stack.pop()
         target = stack[-1][1]
+        if not isinstance(target, dict):
+            raise ConfigurationError(f"malformed YAML mapping target for key: {key!r}")
         if key in target:
             raise ConfigurationError(f"duplicate YAML mapping key: {key!r}")
         if rest == "":
             nested: dict[str, Any] = {}
             target[key] = nested
-            stack.append((indent, nested))
+            stack.append((indent, nested, target, key))
         elif rest.startswith("{"):
             target[key] = _parse_yaml_flow_mapping(rest)
         elif rest.startswith("[") and rest.endswith("]"):
@@ -524,7 +551,7 @@ def discover_enabled_repo_root(
 def fallback_discovered_repo(
     cwd: str | None = None, *, strict: bool = True,
 ) -> DiscoveredVaultRepo | None:
-    """Discover a unique opted-in anchor only when no explicit/resident/caller owner exists."""
+    """Discover a unique opted-in anchor only when no explicit/caller owner exists."""
     from configuration_context import delivered_context
 
     from .configuration_scope import configuration_source as resident_configuration_source
@@ -533,9 +560,7 @@ def fallback_discovered_repo(
 
     if invocation_configuration_root() is not None:
         return None
-    if resident_configuration_source() is not None:
-        return None
-    directory = Path(cwd or os.getcwd()).absolute()
+    directory = Path(cwd or resident_configuration_source() or os.getcwd()).absolute()
     if delivered_context(repository_root=directory) is not None:
         return None
     for parent in (directory, *directory.parents):
@@ -547,16 +572,8 @@ def fallback_discovered_repo(
     return discover_enabled_repo(strict=strict)
 
 
-def has_native_selection(
-    global_data: Mapping[str, Any],
-    ext_data: Mapping[str, Any] | None = None,
-) -> bool:
-    """Whether machine config, environment, or extension config already selects a vault/db."""
-    if ext_data:
-        for key in ("vault", "kpdb"):
-            ext_val = ext_data.get(key)
-            if ext_val is not None and str(ext_val) != "":
-                return True
+def has_native_selection(global_data: Mapping[str, Any]) -> bool:
+    """Whether machine config or environment already selects a vault/db."""
     for key in ("default_vault", "kpdb"):
         value = global_data.get(key)
         if value is not None and str(value) != "":
@@ -564,36 +581,24 @@ def has_native_selection(
     return bool(os.environ.get("AGENT_VAULT") or os.environ.get("KPDB"))
 
 
+def has_extension_selection(ext_data: Mapping[str, Any] | None) -> bool:
+    """Whether an extension already selects a vault or database."""
+    if not ext_data:
+        return False
+    for key in ("vault", "kpdb"):
+        value = ext_data.get(key)
+        if value is not None and str(value) != "":
+            return True
+    return False
+
+
 def eligible_discovered_repo(
     cwd: str | None,
     *,
     global_data: Mapping[str, Any],
-    ext_data: Mapping[str, Any],
     strict: bool = True,
 ) -> DiscoveredVaultRepo | None:
-    """Return a discovered repo only when no machine, env, or extension selection applies."""
-    if has_native_selection(global_data, ext_data):
+    """Return a discovered repo only when no machine or env selection applies."""
+    if has_native_selection(global_data):
         return None
     return fallback_discovered_repo(cwd, strict=strict)
-
-
-def matches_discovered_anchor(
-    root: Path,
-    *,
-    global_data: Mapping[str, Any],
-    ext_data: Mapping[str, Any] | None = None,
-    strict: bool = True,
-) -> bool:
-    """Whether ``root`` is the resident's bound discovered anchor (preserving fallback across launch)."""
-    from .configuration_scope import configuration_source as resident_configuration_source
-
-    resident_root = resident_configuration_source()
-    if resident_root is None or has_native_selection(global_data, ext_data):
-        return False
-    try:
-        if Path(resident_root).resolve() != root.resolve():
-            return False
-    except OSError:
-        return False
-    discovered = discover_enabled_repo(strict=strict)
-    return discovered is not None and discovered.path == root.resolve()
