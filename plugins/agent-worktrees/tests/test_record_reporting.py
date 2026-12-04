@@ -155,3 +155,41 @@ def test_filesystem_registry_discovery_ignores_machine_binding_and_keeps_knowled
         "primary": {"hostname": "observed-host", "execution_platform": "linux", "physical_host": "physical"},
     }}), encoding="utf-8")
     assert record_reporting.current_context("project").execution_machine == "primary"
+
+
+def _two_ledgers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[str]]:
+    directory = tmp_path / "worktrees"
+    directory.mkdir()
+    for name in ("first", "second"):
+        path = directory / f"{name}.yaml"
+        path.write_text(yaml.safe_dump(mapping(path)), encoding="utf-8")
+    calls: list[str] = []
+    context = LocalExecutionContext("observed", "reporter", "linux", "reporter")
+    monkeypatch.setattr(cfg, "tracking_dir", lambda project=None: directory)
+    monkeypatch.setattr(record_reporting, "local_context", lambda *a: calls.append("lookup") or context)
+    return directory, calls
+
+
+def test_allocation_discovery_resolves_reporter_once_per_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import allocation_link_discovery as discovery
+
+    _, calls = _two_ledgers(tmp_path, monkeypatch)
+    rows = discovery.current_records("project")
+    assert [row.execution_machine for row in rows] == ["reporter", "reporter"]
+    assert calls == ["lookup"]
+
+
+def test_status_record_lookup_returns_an_independent_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import status_bar_cli
+
+    directory, calls = _two_ledgers(tmp_path, monkeypatch)
+    target = str(directory / "trees" / "second")
+    found = status_bar_cli._find_record_for_path(target)
+    assert found is not None and found.worktree_id == "second"
+    assert found.execution_machine == "reporter" and calls == ["lookup"]
+    found.title = "mutated"
+    assert status_bar_cli._find_record_for_path(target).title != "mutated"
