@@ -29,7 +29,9 @@ def _target(home: Path) -> Path:
     )
 
 
-def test_writes_catalog_and_replaces_stale_content(monkeypatch, tmp_path):
+def test_writes_catalog_and_replaces_stale_content(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "catalog")
     target = _target(tmp_path)
     target.parent.mkdir(parents=True)
@@ -39,7 +41,9 @@ def test_writes_catalog_and_replaces_stale_content(monkeypatch, tmp_path):
     assert "stale" not in target.read_text(encoding="utf-8")
 
 
-def test_rejects_invalid_session_ids_without_running_producer(monkeypatch, tmp_path):
+def test_rejects_invalid_session_ids_without_running_producer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         writer, "_run_producer",
         lambda *args: pytest.fail("producer must not run"),
@@ -51,7 +55,9 @@ def test_rejects_invalid_session_ids_without_running_producer(monkeypatch, tmp_p
     assert not (tmp_path / ".copilot").exists()
 
 
-def test_rejects_ancestor_symlink_escape(monkeypatch, tmp_path):
+def test_rejects_ancestor_symlink_escape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "catalog")
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -64,7 +70,9 @@ def test_rejects_ancestor_symlink_escape(monkeypatch, tmp_path):
     )
 
 
-def test_over_budget_output_is_bounded(monkeypatch, tmp_path):
+def test_over_budget_output_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "x" * 5000)
     assert writer.write_session_guidance({"sessionId": "session-1"}, home=tmp_path)
     content = _target(tmp_path).read_text(encoding="utf-8")
@@ -72,7 +80,7 @@ def test_over_budget_output_is_bounded(monkeypatch, tmp_path):
     assert len(content.encode("utf-8")) <= writer._GUIDANCE_MAX_BYTES
 
 
-def test_reparse_detection_is_fail_closed():
+def test_reparse_detection_is_fail_closed() -> None:
     path = SimpleNamespace(
         lstat=lambda: SimpleNamespace(
             st_mode=stat.S_IFDIR,
@@ -82,22 +90,25 @@ def test_reparse_detection_is_fail_closed():
     assert writer._is_link_or_reparse(path)
 
 
-def test_main_always_emits_empty_object(monkeypatch, capsys):
+def test_main_always_emits_empty_object(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"bad")))
     assert writer.main() == 0
     assert capsys.readouterr().out == "{}"
 
 
-def test_wrapper_writes_exact_session_file(tmp_path):
+def test_wrapper_writes_exact_session_file(tmp_path: Path) -> None:
     shell = shutil.which("pwsh")
     if os.name == "nt":
         shell = shell or shutil.which("powershell.exe")
-    command = [shell, "-NoProfile", "-File", str(PLUGIN / "scripts" / "write-session-guidance.ps1")]
-    if not shell:
-        shell = shutil.which("bash")
-        if not shell:
+    if shell:
+        command = [shell, "-NoProfile", "-File", str(PLUGIN / "scripts" / "write-session-guidance.ps1")]
+    else:
+        bash = shutil.which("bash")
+        if not bash:
             pytest.skip("no supported shell")
-        command = [shell, str(PLUGIN / "scripts" / "write-session-guidance.sh")]
+        command = [bash, str(PLUGIN / "scripts" / "write-session-guidance.sh")]
     home = tmp_path / "home"
     home.mkdir()
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
@@ -114,11 +125,11 @@ def test_wrapper_writes_exact_session_file(tmp_path):
     assert _target(home).is_file()
 
 
-def test_hook_and_projection_contracts():
+def test_hook_and_projection_contracts() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    writer_entries = [entry for entry in entries if "write-session-guidance" in entry["bash"]]
-    assert len(writer_entries) == 1
+    assert entries == []
+    assert "write-session-guidance" not in json.dumps(entries)
     assert "emit-command-catalog" not in json.dumps(entries)
     declaration = json.loads(
         (PLUGIN / "session-context.json").read_text(encoding="utf-8")
@@ -134,3 +145,4 @@ def test_hook_and_projection_contracts():
     )
     assert "already-disclosed session folder" in pointer
     assert "instructions/agent-vault/session-guidance.instructions.md" in pointer
+    assert ".local/bin/agent-vault" in pointer

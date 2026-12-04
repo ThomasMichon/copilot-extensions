@@ -155,14 +155,12 @@ def test_native_bootstrap_handoff_and_refusals(
 
 def test_hook_keeps_deadline_guidance_and_single_execution_owner() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
-    assert [hook["timeoutSec"] for hook in hooks] == [45]
+    assert hooks == []
     assert "bootstrap-check" not in json.dumps(hooks)
+    assert "write-session-guidance" not in json.dumps(hooks)
     for suffix in ("ps1", "sh"):
         text = (PLUGIN / "scripts" / f"bootstrap-check.{suffix}").read_text()
         assert "mcp-recipes-v1" in text
         assert "Launch is not durable request acceptance." in text
-        assert f"write-session-guidance.{suffix}" in hooks[0][
-            "powershell" if suffix == "ps1" else "bash"
-        ]
         for removed in ("reconcile.lock", "staleSeconds", "Stop-Process", "nohup", "conhost.exe"):
             assert removed not in text

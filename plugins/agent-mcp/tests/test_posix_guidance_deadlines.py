@@ -335,9 +335,13 @@ def test_bash_guidance_parent_loss_retires_owned_contributors(
         environment.pop(name, None)
     entries = json.loads((payload / "hooks.json").read_text(encoding="utf-8"))["hooks"]["sessionStart"]
     commands = [entry["bash"] for entry in entries if "write-session-guidance.sh" in entry.get("bash", "")]
-    assert len(commands) == 1
+    command_text = (
+        commands[0]
+        if commands
+        else 'bash "$COPILOT_PLUGIN_ROOT/scripts/write-session-guidance.sh"'
+    )
     hook = subprocess.Popen(
-        [bash, "-c", commands[0]], env=environment, cwd=tmp_path,
+        [bash, "-c", command_text], env=environment, cwd=tmp_path,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

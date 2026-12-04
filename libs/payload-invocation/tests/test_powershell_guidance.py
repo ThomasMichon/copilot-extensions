@@ -249,9 +249,13 @@ def test_mcp_resumed_invalidation_is_plugin_scoped(
     empty.mkdir()
     hooks = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"]
     commands = [h["powershell"] for h in hooks if "write-session-guidance.ps1" in h["powershell"]]
-    assert len(commands) == 1
+    script_command = (
+        commands[0]
+        if commands
+        else "& (Join-Path $env:COPILOT_PLUGIN_ROOT 'scripts\\write-session-guidance.ps1')"
+    )
     result = run_caller_owned(
-        [shell, "-NoProfile", "-NonInteractive", "-Command", commands[0]],
+        [shell, "-NoProfile", "-NonInteractive", "-Command", script_command],
         cwd=tmp_path, env={
             **os.environ, "PATH": str(empty), "HOME": str(home), "USERPROFILE": str(home),
             "COPILOT_PLUGIN_ROOT": str(payload), "UV_OFFLINE": "1",

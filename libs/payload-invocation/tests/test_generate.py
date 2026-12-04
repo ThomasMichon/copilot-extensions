@@ -2762,18 +2762,25 @@ def test_payload_catalog_adopters_publish_payload_catalogs(plugin: str) -> None:
             continue
         # Exact-session-writer wiring: the sessionStart hook invokes a writer
         # (write-session-guidance.* or hook_client.py) that composes
-        # the catalog internally rather than emitting it directly.
+        # the catalog internally, OR the plugin's static catalog is consolidated
+        # into agent-worktrees' single sessionStart pass (#15385).
         writer_hooks = [
             hook
             for hook in session_hooks
             if "write-session-guidance." in hook[shell]
             or "hook_client.py" in hook[shell]
         ]
-        assert len(writer_hooks) == 1, (
-            f"{plugin} ({shell}): no direct emit-command-catalog hook and no "
-            "write-session-guidance/hook_client.py writer hook found"
+        consolidated_static = (
+            not writer_hooks
+            and (plugin_root / "instruction-projections.json").is_file()
+            and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
         )
-        assert "COPILOT_PLUGIN_ROOT" in writer_hooks[0][shell]
+        if not consolidated_static:
+            assert len(writer_hooks) == 1, (
+                f"{plugin} ({shell}): no direct emit-command-catalog hook and no "
+                "write-session-guidance/hook_client.py writer hook found"
+            )
+            assert "COPILOT_PLUGIN_ROOT" in writer_hooks[0][shell]
         for writer_name in (
             "write_session_guidance.py",
             "hook_client.py",
@@ -2880,7 +2887,11 @@ def test_skill_catalog_references_name_payload_adopters() -> None:
                     "hook_client.py",
                 )
             )
-            writer_wired = has_writer_hook and composes_catalog
+            consolidated_static = (
+                (plugin_root / "instruction-projections.json").is_file()
+                and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
+            )
+            writer_wired = (has_writer_hook or consolidated_static) and composes_catalog
         if not (direct_wired or writer_wired):
             missing_hooks[plugin] = paths
     assert missing_hooks == {}
@@ -4086,7 +4097,7 @@ def test_in_process_catalog_registered_writer_native_entry(tmp_path: Path, plugi
             target.write_text(trap, encoding="utf-8")
             target.chmod(0o755)
     hooks = json.loads((source / "hooks.json").read_text())["hooks"]["sessionStart"]
-    entry = next(h for h in hooks if "write-session-guidance." in h["powershell"])
+    entry = next((h for h in hooks if "write-session-guidance." in h["powershell"]), None)
     home = tmp_path / "home"
     home.mkdir()
     env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
@@ -4101,10 +4112,16 @@ def test_in_process_catalog_registered_writer_native_entry(tmp_path: Path, plugi
         if prepared is None:
             pytest.skip("uv-managed Python 3.11 is not prepared on this host")
         env = prepared
-    command = (
-        [shell, "-NoProfile", "-NonInteractive", "-Command", entry["powershell"]]
-        if os.name == "nt" else [shell, "-c", entry["bash"]]
-    )
+    if entry is not None:
+        command = (
+            [shell, "-NoProfile", "-NonInteractive", "-Command", entry["powershell"]]
+            if os.name == "nt" else [shell, "-c", entry["bash"]]
+        )
+    else:
+        command = (
+            [shell, "-NoProfile", "-File", str(scripts / "write-session-guidance.ps1")]
+            if os.name == "nt" else [shell, str(scripts / "write-session-guidance.sh")]
+        )
     target = home / ".copilot/session-state/session-1/instructions" / plugin / "session-guidance.instructions.md"
     calls = 0
 

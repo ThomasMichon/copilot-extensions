@@ -34,10 +34,9 @@ def test_bootstrap_has_one_installation_owner(suffix: str) -> None:
 
 def test_deadlines_and_guidance_remain_independent() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
-    assert [hook["timeoutSec"] for hook in hooks] == [45]
-    for shell, suffix in (("powershell", "ps1"), ("bash", "sh")):
-        assert "bootstrap-check" not in json.dumps(hooks)
-        assert f"write-session-guidance.{suffix}" in hooks[0][shell]
+    assert hooks == []
+    assert "bootstrap-check" not in json.dumps(hooks)
+    assert "write-session-guidance" not in json.dumps(hooks)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows bootstrap and selected installer")
