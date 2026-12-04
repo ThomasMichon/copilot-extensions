@@ -265,7 +265,7 @@ def merge_active_plugin_registrars(
     decl_suffixes: tuple[str, ...],
     registry_name: str,
     make_manifest: Callable[..., Any],
-    classify_declaration: Callable[..., Any],
+    classify_declaration: Callable[..., EntryDecision[Any]],
     manifest_identity_matches: Callable[..., bool],
     make_candidate: Callable[..., Any],
     ensure_indeterminate_remedy: Callable[[Finding], Finding],
