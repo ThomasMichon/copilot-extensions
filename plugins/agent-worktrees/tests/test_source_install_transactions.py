@@ -116,6 +116,7 @@ def test_python_frontend_keeps_selected_bash_when_path_changes(tmp_path: Path) -
     (scripts / "runtime_install.py").write_text(
         "import json,pathlib,sys\n"
         "args=sys.argv[1:]\n"
+        "assert json.loads(args[args.index('--source-descriptor')+1]) == {'source':'github','repo':'Example/Plugins'}\n"
         f"pathlib.Path({str(result)!r}).write_text(args[args.index('--frontend')+1])\n"
         "pathlib.Path(args[args.index('--result')+1]).write_text(json.dumps({\n"
         " 'deployment_manifest_published':True,'runtime_version':'fixture',\n"
@@ -135,6 +136,7 @@ VENV_DIR=$INSTALL_DIR/absent
 ACTION=dev
 OWNER_ARG=''
 INSTALL_SOURCE_ARG=''
+RUNTIME_SOURCE_DESCRIPTOR='{{"source":"github","repo":"Example/Plugins"}}'
 CONTEXTUAL_INSTALL=false
 _bootstrap_python() {{ printf '%s\\n' {_sh(sys.executable)}; }}
 _ensure_uv() {{ :; }}
@@ -167,6 +169,7 @@ def test_python_lifecycle_relays_stderr_before_completion(tmp_path: Path, host: 
     release = tmp_path / "release"
     (scripts / "runtime_install.py").write_text(
         "import json,pathlib,sys,time\n"
+        "assert json.loads(sys.argv[sys.argv.index('--source-descriptor')+1]) == {'source':'github','repo':'Example/Plugins'}\n"
         "print('native-progress',file=sys.stderr,flush=True)\n"
         f"release=pathlib.Path({str(release)!r})\n"
         "while not release.exists(): time.sleep(.01)\n"
@@ -182,6 +185,7 @@ def test_python_lifecycle_relays_stderr_before_completion(tmp_path: Path, host: 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . {_ps(SCRIPTS / 'versioned_runtime_native.ps1')}
+. {_ps(SCRIPTS.parents[2] / 'libs/installer-engine/installer-human-output.ps1')}
 $ScriptDir = {_ps(scripts)}
 $PluginDir = $ScriptDir
 $RuntimeInputPlugin = $ScriptDir
@@ -191,6 +195,7 @@ $Action = 'repair'
 $WheelProfile = $null
 $BootstrapPython = $null
 $InstallSource = $null
+$RuntimeSourceDescriptor = '{{"source":"github","repo":"Example/Plugins"}}'
 $Owner = $null
 $ContextualInstall = $false
 $SourceRuntimeIdentity = $null
@@ -221,7 +226,7 @@ Write-Output 'caller-finished'
         finally:
             release.touch()
             output, _ = process.communicate(timeout=20)
-    assert output.count(b"native-result") == 1
+    assert output.count(b"native-result") == 1, diagnostic.read_text(encoding="utf-8")
     if code == 0:
         assert process.returncode == 0 and b"caller-finished" in output, (
             output + diagnostic.read_bytes()
@@ -311,6 +316,7 @@ def test_python_lifecycle_refusal_detail_survives_frontend_cleanup(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . {_ps(SCRIPTS / 'versioned_runtime_native.ps1')}
+. {_ps(SCRIPTS.parents[2] / 'libs/installer-engine/installer-human-output.ps1')}
 $ScriptDir = {_ps(scripts)}
 $PluginDir = $ScriptDir
 $RuntimeInputPlugin = $ScriptDir
@@ -320,6 +326,7 @@ $Action = 'repair'
 $WheelProfile = $null
 $BootstrapPython = $null
 $InstallSource = $null
+$RuntimeSourceDescriptor = $null
 $Owner = $null
 $ContextualInstall = $false
 $SourceRuntimeIdentity = $null

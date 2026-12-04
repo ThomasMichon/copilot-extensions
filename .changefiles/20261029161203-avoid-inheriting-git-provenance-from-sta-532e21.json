@@ -1,0 +1,9 @@
+{
+  "comment": "Avoid inheriting Git provenance from metadata-staged payloads and preserve explicit source identity through native construction and whole-operation dev ownership.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

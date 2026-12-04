@@ -3404,6 +3404,7 @@ function Deploy-PythonRuntime {
     $runtimeInputs = if ($Action -in @('repair', 'dev', 'dev-release')) { $RuntimeInputPlugin } else { $PluginDir.ToString() }
     if ($Owner) { $modeArgs += @('--owner', $Owner) }
     if ($InstallSource) { $modeArgs += @('--install-source', $InstallSource) }
+    if ($RuntimeSourceDescriptor -and -not $InstallSource) { $modeArgs += @('--source-descriptor', $RuntimeSourceDescriptor) }
     if ($WheelProfile) { $modeArgs += @('--wheel-profile', $WheelProfile, '--wheel-directory', $WheelDirectory) }
     if ($InstallSource -or $WheelProfile) {
         $modeArgs += @('--input-timeout', $InputTimeout.ToString([Globalization.CultureInfo]::InvariantCulture))

@@ -511,6 +511,8 @@ def install(
                 wait_timeout=wait_timeout, child_timeout=child_timeout,
                 expected_source_identity=runtime_source.manifest_fields(source_identity),
                 frontend=frontend, recover_adopted_manager=recover_adopted_manager,
+                **cast(governance_types.SourceDescriptorOptions,
+                       {"source_descriptor": source_descriptor} if source_descriptor is not None else {}),
             )
         version = candidate.slot.name
         print(
@@ -836,11 +838,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--owner", type=Path)
     parser.add_argument("--mode-owner", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--install-source", type=Path)
+    parser.add_argument("--source-descriptor", type=json.loads)
     parser.add_argument("--wheel-profile", type=Path)
     parser.add_argument("--wheel-directory", type=Path)
     parser.add_argument("--input-timeout", type=install_driver.positive_input_timeout)
     parser.add_argument("--construction-provenance", type=json.loads, help=argparse.SUPPRESS)
     arguments = parser.parse_args(argv)
+    if arguments.source_descriptor is not None and any((
+        arguments.install_source, arguments.mode_owner, arguments.settle_slot,
+        arguments.inspect_helper_publication, arguments.complete_helper_publication,
+    )):
+        parser.error("--source-descriptor cannot override retained source or governance evidence")
     if arguments.input_timeout is not None and not (arguments.install_source or arguments.wheel_profile):
         parser.error("--input-timeout requires --install-source or --wheel-profile")
     required = ("root", "plugin") if (
@@ -870,6 +878,9 @@ def main(argv: list[str] | None = None) -> int:
                 frontend=arguments.frontend,
                 recover_adopted_manager=arguments.recover_adopted_manager,
                 native_wheel_inputs=wheels, repair=arguments.mode == "repair",
+                **cast(governance_types.SourceDescriptorOptions,
+                       {"source_descriptor": arguments.source_descriptor}
+                       if arguments.source_descriptor is not None else {}),
             )
     elif arguments.install_source:
         if arguments.mode not in ("ordinary", "repair") or any((
@@ -956,6 +967,8 @@ def main(argv: list[str] | None = None) -> int:
             mode_arguments["construction_provenance"] = arguments.construction_provenance
         if not arguments.mode_owner:
             mode_arguments["expected_source_identity"] = arguments.expected_source_identity
+            if arguments.source_descriptor is not None:
+                mode_arguments["source_descriptor"] = arguments.source_descriptor
         if arguments.frontend is not None:
             mode_arguments["frontend"] = arguments.frontend
         if arguments.publication_source_root is not None:
@@ -979,6 +992,9 @@ def main(argv: list[str] | None = None) -> int:
             expected_source_identity=arguments.expected_source_identity,
             frontend=arguments.frontend,
             recover_adopted_manager=arguments.recover_adopted_manager,
+            **cast(governance_types.SourceDescriptorOptions,
+                   {"source_descriptor": arguments.source_descriptor}
+                   if arguments.source_descriptor is not None else {}),
         )
     temporary = arguments.result.with_name(f"{arguments.result.name}.tmp-{os.getpid()}")
     temporary.write_text(json.dumps(result) + "\n", encoding="utf-8")

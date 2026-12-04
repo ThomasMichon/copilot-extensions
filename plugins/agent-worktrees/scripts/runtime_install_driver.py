@@ -71,6 +71,20 @@ def source_provenance(
     *, runtime_source: ModuleType, refusal: type[Exception],
 ) -> dict[str, str]:
     provenance = {"version": version, "source": payload.as_posix()}
+    inside_worktree = False
+    if source_identity is None and shutil.which("git") is not None:
+        result = subprocess.run(
+            ["git", "-C", str(payload), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+        )
+        if result.returncode != 0:
+            if "not a git repository" not in result.stderr:
+                raise refusal(f"Source provenance lookup failed: {result.stderr}")
+        elif result.stdout.strip() not in ("true", "false"):
+            raise refusal("Source provenance lookup returned an invalid working-tree state")
+        else:
+            inside_worktree = result.stdout.strip() == "true"
     for field, arguments in (
         ("commit", ["rev-parse", "HEAD"]),
         ("branch", ["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -78,7 +92,7 @@ def source_provenance(
         if source_identity is not None:
             provenance[field] = source_identity.source_commit if field == "commit" else "unknown"
             continue
-        if shutil.which("git") is None:
+        if not inside_worktree:
             provenance[field] = "unknown"
             continue
         result = subprocess.run(
@@ -97,9 +111,11 @@ def source_provenance(
     if source_identity is None and kind == "local" and provenance["commit"] != "unknown":
         status = subprocess.run(
             ["git", "-C", str(payload), "status", "--porcelain", "--", str(payload)],
-            capture_output=True, text=True, timeout=30, check=True,
+            capture_output=True, text=True, timeout=30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
         )
+        if status.returncode != 0:
+            raise refusal(f"Source provenance status failed: {status.stderr}")
         dirty = bool(status.stdout.strip())
     if source_identity is not None:
         provenance["commit"] = source_identity.source_commit

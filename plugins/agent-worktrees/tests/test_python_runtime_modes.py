@@ -44,8 +44,9 @@ def modes(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 ])
 @pytest.mark.parametrize("retained", [False, True])
 @pytest.mark.parametrize("context", ["", "namespaced"])
+@pytest.mark.parametrize("descriptor", [None, {"kind": "github", "canonical": "github:example/plugins", "ref": ""}])
 def test_mode_bootstrap_attributes_inputs_and_retains_recovery_intent(
-    modes: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, recover_manager: bool, refused: bool, retained: bool, context: str,
+    modes: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, recover_manager: bool, refused: bool, retained: bool, context: str, descriptor: dict[str, Any] | None,
 ) -> None:
     owner = tmp_path / "owner"
     plugin = owner / "plugins" / "agent-worktrees"
@@ -74,13 +75,16 @@ def test_mode_bootstrap_attributes_inputs_and_retains_recovery_intent(
     def held(**_kwargs: Any) -> Iterator[Any]:
         yield
 
-    monkeypatch.setattr(
-        modes.lifecycle, "Governance",
-        lambda requested, payload: SimpleNamespace(
+    signature = {"generation": 1, **({"source_descriptor": descriptor} if descriptor is not None else {})}
+
+    def governance(requested: Path, payload: Path, **options: Any) -> Any:
+        assert options == ({"source_descriptor": descriptor} if descriptor is not None else {})
+        return SimpleNamespace(
             root=requested, payload=payload, context=context,
-            held=held, signature=lambda: {"generation": 1},
-        ),
-    )
+            held=held, signature=lambda: signature,
+        )
+
+    monkeypatch.setattr(modes.lifecycle, "Governance", governance)
 
     def source_provenance(source: Any, version: Any, identity: Any) -> Any:
         assert source == plugin and version == "1.0.0"
@@ -111,6 +115,7 @@ def test_mode_bootstrap_attributes_inputs_and_retains_recovery_intent(
                 assert "--owner" not in argv
             assert ("--recover-adopted-manager" in argv) is recover_manager
             assert argv[argv.index("--payload-hash") + 1] == expected_hash
+            assert json.loads(argv[argv.index("--governance-generation") + 1]) == signature
             if retained:
                 assert json.loads(argv[argv.index("--construction-provenance") + 1]) == provenance
             Path(argv[argv.index("--result") + 1]).write_text(json.dumps(expected_result))
@@ -156,8 +161,64 @@ def test_mode_bootstrap_attributes_inputs_and_retains_recovery_intent(
         root, plugin, payload=authority, uv=tmp_path / "uv",
         base_python=Path(sys.executable), mode=mode, owner=owner if mode == "dev" else None,
         recover_adopted_manager=recover_manager,
+        source_descriptor=descriptor,
     ) == expected_result
     assert os.environ["AGENT_WORKTREES_PAYLOAD_ROOT"] == "previous-payload"
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "repair", "dev", "dev-release"])
+def test_runtime_cli_preserves_explicit_source_descriptor(
+    modes: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    descriptor = {"source": "github", "repo": "Example/Plugins"}
+
+    def construct(root: Path, plugin: Path, **options: Any) -> dict[str, str]:
+        assert options["source_descriptor"] == descriptor
+        return {"runtime_version": "source-fixture"}
+
+    monkeypatch.setattr(modes.lifecycle if mode == "ordinary" else modes,
+                        "install" if mode == "ordinary" else "run", construct)
+    assert modes.lifecycle.main([
+        "--root", str(tmp_path / "runtime"), "--plugin", str(tmp_path / "plugin"),
+        "--payload", str(tmp_path / "payload"), "--uv", str(tmp_path / "uv"),
+        "--base-python", sys.executable, "--result", str(tmp_path / "result.json"),
+        "--mode", mode, "--source-descriptor", json.dumps(descriptor),
+    ]) == 0
+
+
+def test_mode_owner_reconstructs_original_source_authority(
+    modes: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    descriptor = {"kind": "github", "canonical": "github:example/plugins", "ref": ""}
+
+    class ObservedAuthority(Exception):
+        pass
+
+    def governance(root: Path, payload: Path, **options: Any) -> Any:
+        assert options == {"source_descriptor": descriptor}
+        raise ObservedAuthority
+
+    monkeypatch.setattr(modes.lifecycle, "_load_installed", lambda _slot: None)
+    monkeypatch.setattr(modes.lifecycle, "Governance", governance)
+    with pytest.raises(ObservedAuthority):
+        modes.run_owned(
+            tmp_path, tmp_path, payload=tmp_path, uv=tmp_path / "uv",
+            base_python=Path(sys.executable), mode="dev",
+            expected_governance={"source_descriptor": descriptor},
+        )
+
+
+@pytest.mark.parametrize("selection", ["--install-source", "--mode-owner", "--settle-slot"])
+def test_runtime_cli_cannot_replace_retained_source_authority(
+    modes: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], selection: str,
+) -> None:
+    arguments = ["--source-descriptor", '{"source":"github","repo":"Other/Plugins"}', selection]
+    if selection != "--mode-owner":
+        arguments.append(str(tmp_path))
+    with pytest.raises(SystemExit) as stopped:
+        modes.lifecycle.main(arguments)
+    assert stopped.value.code == 2
+    assert "cannot override retained source or governance evidence" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("compatible", [False, True])

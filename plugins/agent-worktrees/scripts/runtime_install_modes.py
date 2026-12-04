@@ -15,6 +15,7 @@ from typing import Any, cast
 from collections.abc import Callable
 
 import runtime_install as lifecycle
+import runtime_install_governance as governance_types
 if sys.version_info >= (3, 11):
     import tomllib
 else:
@@ -98,7 +99,7 @@ print(json.dumps({"version": 1, "compatible": compatible}))
                 completed = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(lifecycle.engine, "run_owned"))(
                     [str(python), "-I", "-B", "-c", probe, str(slot), str(_MODE_OWNER_ABI)],
                     cwd=Path(root.anchor), env=environment, timeout=child_timeout,
-                    procutil=lifecycle.engine._procutil(admitted), construction_fd=descriptor,
+                    procutil=getattr(lifecycle.engine, "_procutil")(admitted), construction_fd=descriptor,
                     runtime_root=root, runtime_version=version,
                     runtime_path=Path(lifecycle.runtime.__file__),
                 )
@@ -142,9 +143,14 @@ def run(
     expected_source_identity: dict[str, Any] | None = None,
     frontend: dict[str, Any] | None = None,
     recover_adopted_manager: bool = False,
+    source_descriptor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bootstrap installed control code without selecting a replacement slot."""
-    governance = lifecycle.Governance(root, payload)
+    governance = lifecycle.Governance(
+        root, payload,
+        **cast(governance_types.SourceDescriptorOptions,
+               {"source_descriptor": source_descriptor} if source_descriptor is not None else {}),
+    )
     root = governance.root
     if mode in ("dev", "dev-release"):
         owner = _resolve_owner(plugin, owner, source_required=mode == "dev")
@@ -265,7 +271,7 @@ def run(
                     completed = cast(Callable[..., subprocess.CompletedProcess[str]], getattr(lifecycle.engine, "run_owned"))(
                         argv, cwd=Path(root.anchor), env=environment,
                         timeout=_CONTEXT_CHILD_TIMEOUT,
-                        procutil=lifecycle.engine._procutil(admitted),
+                        procutil=getattr(lifecycle.engine, "_procutil")(admitted),
                         construction_fd=retained[1],
                         runtime_root=root, runtime_version=retained[2],
                         runtime_path=Path(lifecycle.runtime.__file__),
@@ -343,7 +349,12 @@ def run_owned(
     lifecycle._load_installed(control_slot)
     from agent_worktrees import status_monitor_cutover as cutover
 
-    governance = lifecycle.Governance(root, payload)
+    governance = lifecycle.Governance(
+        root, payload,
+        **cast(governance_types.SourceDescriptorOptions,
+               {"source_descriptor": expected_governance["source_descriptor"]}
+               if "source_descriptor" in expected_governance else {}),
+    )
     if governance.signature() != expected_governance:
         raise lifecycle.InstallationRefused(
             "Installation governance changed before mode ownership"
