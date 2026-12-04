@@ -73,6 +73,8 @@ from plugin_activation import ActivationReport, resolve_active_plugins
 from ._plugin_provider_discovery import (
     COLD_STORE_PROVIDER_REL,
     DiscoveryCache,
+    PluginDiscoverySweep,
+    is_plugin_template_entry,
     walk_active_plugin_manifests,
 )
 from .install_paths import effective_config_dir, normalized_path
@@ -81,11 +83,13 @@ log = logging.getLogger("agent-bridge")
 
 REGISTRY_NAME = "cold-store-providers.d"
 _DISCOVERY_CACHE: DiscoveryCache[ColdStoreRegistryReport] = DiscoveryCache()
+_PLUGIN_SWEEP_CACHE: DiscoveryCache[PluginDiscoverySweep] = DiscoveryCache()
 
 
 def clear_cold_store_discovery_cache() -> None:
     """Clear the cached cold-store provider registry reports (primarily for tests)."""
     _DISCOVERY_CACHE.clear()
+    _PLUGIN_SWEEP_CACHE.clear()
 
 #: Environment override for the cold-store-provider manifest directory (tests
 #: use it for hermetic isolation; also an operator escape hatch).
@@ -475,14 +479,34 @@ def scan_cold_store_registry(
 
     plugin_entry_keys: set[str] = set()
     if walk_plugins:
-        activation = current_activation()
-        templates, plugin_findings, watched_extra = walk_active_plugin_manifests(
-            activation,
-            relative_manifest=COLD_STORE_PROVIDER_REL,
-            registry=REGISTRY_NAME,
-        )
-        findings.extend(plugin_findings)
-        for template in templates:
+        sweep: PluginDiscoverySweep | None = None
+        if use_cache and activation_report is None:
+            sweep = _PLUGIN_SWEEP_CACHE.get(root, walk_plugins=True)
+        if sweep is None:
+            activation = current_activation()
+            templates, plugin_findings, watched_extra = walk_active_plugin_manifests(
+                activation,
+                relative_manifest=COLD_STORE_PROVIDER_REL,
+                registry=REGISTRY_NAME,
+            )
+            sweep = PluginDiscoverySweep(
+                activation=activation,
+                templates=tuple(templates),
+                findings=tuple(plugin_findings),
+            )
+            if use_cache and activation_report is None:
+                _PLUGIN_SWEEP_CACHE.put(
+                    root,
+                    walk_plugins=True,
+                    report=sweep,
+                    watched_extra=watched_extra,
+                )
+        else:
+            resolved_activation = sweep.activation
+
+        activation = sweep.activation
+        findings.extend(sweep.findings)
+        for template in sweep.templates:
             try:
                 discovered = parse_manifest(
                     template.data, source_path=str(template.source_path)
@@ -505,6 +529,53 @@ def scan_cold_store_registry(
             entries[entry_key] = discovered
             plugin_entry_keys.add(entry_key)
             findings.extend(template.advisories)
+
+        # Preserve prior plugin-derived entries during indeterminate activation.
+        if previous:
+            for prev_key, prev_manifest in previous.items():
+                if prev_key in entries or not is_plugin_template_entry(
+                    prev_key, COLD_STORE_PROVIDER_REL
+                ):
+                    continue
+                if activation.authority is ScanAuthority.INDETERMINATE:
+                    entries[prev_key] = prev_manifest
+                    plugin_entry_keys.add(prev_key)
+                    findings.append(
+                        Finding(
+                            registry=REGISTRY_NAME,
+                            entry=prev_key,
+                            status="indeterminate",
+                            reason="entry-indeterminate",
+                            target=prev_manifest.plugin_root,
+                            owner=prev_manifest.plugin,
+                            remedy="Retry `agent-bridge doctor` after plugin settings are readable.",
+                            detail="effective plugin activation evidence is indeterminate; retaining prior provider",
+                        )
+                    )
+                    continue
+                prev_decision = (
+                    activation.decisions.get(prev_manifest.plugin)
+                    if prev_manifest.plugin
+                    else None
+                )
+                if (
+                    prev_decision is not None
+                    and prev_decision.status is EntryStatus.INDETERMINATE
+                ):
+                    entries[prev_key] = prev_manifest
+                    plugin_entry_keys.add(prev_key)
+                    findings.append(
+                        Finding(
+                            registry=REGISTRY_NAME,
+                            entry=prev_key,
+                            status="indeterminate",
+                            reason="entry-indeterminate",
+                            target=prev_manifest.plugin_root,
+                            owner=prev_manifest.plugin,
+                            remedy="Retry `agent-bridge doctor` after plugin settings are readable.",
+                            detail="plugin activation decision is indeterminate; retaining prior provider",
+                        )
+                    )
 
     manifests: dict[str, ColdStoreManifest] = {}
     for entry, manifest in sorted(entries.items()):
@@ -583,7 +654,10 @@ class ColdStoreProviderRegistry:
         self._scan_ts = now
 
         try:
-            report = scan_cold_store_registry(previous=self._entries)
+            report = scan_cold_store_registry(
+                previous=self._entries,
+                use_cache=not force,
+            )
         except Exception:
             log.warning("Cold-store-provider manifest discovery failed", exc_info=True)
             return

@@ -222,3 +222,72 @@ def test_cold_store_provider_discovered_on_demand_deduped_and_cached(
     assert calls == 3
     assert fourth.manifests["session-fetch"].description == "cold-v2-updated"
     cold_store_sources.clear_cold_store_discovery_cache()
+
+
+def test_unsupported_schema_version_rejected_previous_cache_and_indeterminate_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider_sources.clear_provider_discovery_cache()
+    plugin_root = tmp_path / "plugins" / "agent-codespaces"
+    source = "agent-codespaces@copilot-extensions"
+    template, _shim = _make_provider_plugin(
+        plugin_root,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        manifest_payload={
+            "schema_version": 2,
+            "plugin": source,
+            "namespace": "codespace",
+        },
+    )
+    bridge_cfg = tmp_path / "bridge-cfg"
+    bridge_cfg.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.setenv("AGENT_BRIDGE_DISCOVERY_CACHE_TTL_S", "60")
+
+    # 1. Unsupported schema_version=2 is preserved and rejected instead of coerced to v1.
+    bad_report = scan_provider_registry(
+        activation_report=_activation(plugin_root, source=source),
+        include_plugins=True,
+    )
+    assert bad_report.manifests == {}
+    assert any(f.reason == "invalid-entry" for f in bad_report.findings)
+
+    # 2. Callers passing `previous` reuse cached plugin sweep within TTL.
+    template.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugin": source,
+                "namespace": "codespace",
+                "description": "stable",
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls = 0
+
+    def fake_resolve() -> ActivationReport:
+        nonlocal calls
+        calls += 1
+        return _activation(plugin_root, source=source)
+
+    monkeypatch.setattr(provider_sources, "resolve_active_plugins", fake_resolve)
+    first = scan_provider_registry(previous={})
+    second = scan_provider_registry(previous=first.entries)
+    assert calls == 1
+    assert list(second.manifests) == ["codespace"]
+
+    # 3. Indeterminate activation retains prior plugin-derived providers with an uncertainty finding.
+    uncertain = scan_provider_registry(
+        previous=first.entries,
+        activation_report=ActivationReport(
+            authority=ScanAuthority.INDETERMINATE, decisions={}
+        ),
+        include_plugins=True,
+    )
+    assert list(uncertain.manifests) == ["codespace"]
+    assert any(f.status == "indeterminate" for f in uncertain.findings)
+    provider_sources.clear_provider_discovery_cache()
+

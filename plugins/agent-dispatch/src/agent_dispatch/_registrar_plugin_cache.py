@@ -170,13 +170,45 @@ def _is_reparse(info: os.stat_result) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class RegistrarPluginSweep:
+    """Cached raw active-plugin registrar root sweep independent of ``previous``."""
+
+    activation: ActivationReport
+    roots: tuple[tuple[str, Path, Path], ...]
+
+
+def is_plugin_registrar_entry(entry_key: str) -> bool:
+    """Return True when ``entry_key`` identifies a direct active-plugin registrar dir."""
+    normalized = entry_key.replace("\\", "/")
+    return normalized.endswith("/" + REGISTRAR_REL) or normalized == REGISTRAR_REL
+
+
 def discover_plugin_registrar_roots(
     activation: ActivationReport,
 ) -> list[tuple[str, Path, Path]]:
-    """Return ``(plugin_source, canonical_plugin_root, registrar_dir)`` for active plugins."""
+    """Return at most one authoritative ``(plugin_source, canonical_root, registrar_dir)`` per source."""
     discovered: list[tuple[str, Path, Path]] = []
     for source, active in sorted(activation.active.items()):
-        for selected in active.live_roots:
+        # Order authoritative primary root (`active.root`) ahead of secondary roots
+        # so dual global + project-local installs never emit duplicate candidates.
+        primary_root: Path | None = None
+        try:
+            primary_root = active.root.resolve(strict=True)
+        except OSError:
+            primary_root = None
+
+        ordered_roots = sorted(
+            active.live_roots,
+            key=lambda sel: (
+                0
+                if primary_root is not None
+                and sel.root.resolve() == primary_root
+                else 1,
+                str(sel.root),
+            ),
+        )
+        for selected in ordered_roots:
             try:
                 root_info = selected.root.lstat()
                 if (
@@ -212,4 +244,5 @@ def discover_plugin_registrar_roots(
             except (OSError, ValueError):
                 continue
             discovered.append((source, canonical_root, canonical_target))
+            break
     return discovered

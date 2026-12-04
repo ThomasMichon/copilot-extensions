@@ -116,7 +116,10 @@ class _ProviderDiscoveryMixin:
             self._scan_attempts_in_flight += 1
 
         try:
-            report = scan_provider_registry(previous=self._provider_entries)
+            report = scan_provider_registry(
+                previous=self._provider_entries,
+                use_cache=not force,
+            )
             if self.remote_acp_catalog is not None:
                 report = replace(report, remote_acp=self.remote_acp_catalog.discover())
         except Exception:

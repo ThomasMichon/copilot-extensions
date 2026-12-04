@@ -29,7 +29,9 @@ from plugin_activation import ActivationReport, ActivePlugin, resolve_active_plu
 from ._registrar_plugin_cache import (
     REGISTRAR_REL,
     RegistrarDiscoveryCache,
+    RegistrarPluginSweep,
     discover_plugin_registrar_roots,
+    is_plugin_registrar_entry,
 )
 from .install_paths import install_dir, normalized_path
 from .registrar import ProfileDeclaration, RegistrarError
@@ -43,11 +45,15 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _DISCOVERY_CACHE: RegistrarDiscoveryCache[RegistrarRegistryReport] = (
     RegistrarDiscoveryCache()
 )
+_PLUGIN_SWEEP_CACHE: RegistrarDiscoveryCache[RegistrarPluginSweep] = (
+    RegistrarDiscoveryCache()
+)
 
 
 def clear_registrar_discovery_cache() -> None:
     """Clear the cached registrar registry reports (primarily for tests)."""
     _DISCOVERY_CACHE.clear()
+    _PLUGIN_SWEEP_CACHE.clear()
 
 
 def registrar_dropins_dir() -> Path:
@@ -972,7 +978,37 @@ def scan_registrar_registry(
     plugin_scan_findings: list[Finding] = []
     watched_extra: list[Path] = []
     if walk_plugins:
-        activation = current_activation()
+        sweep: RegistrarPluginSweep | None = None
+        if use_cache and activation_report is None and activation_source is None:
+            sweep = _PLUGIN_SWEEP_CACHE.get(root, walk_plugins=True)
+        if sweep is None:
+            activation = current_activation()
+            discovered_roots = tuple(discover_plugin_registrar_roots(activation))
+            sweep = RegistrarPluginSweep(
+                activation=activation,
+                roots=discovered_roots,
+            )
+            sweep_watch: list[Path] = []
+            for _src, c_root, r_target in discovered_roots:
+                sweep_watch.append(c_root / "plugin.json")
+                sweep_watch.append(r_target)
+                try:
+                    for decl_file in sorted(r_target.iterdir()):
+                        if decl_file.suffix in _DECL_SUFFIXES:
+                            sweep_watch.append(decl_file)
+                except OSError:
+                    pass
+            if use_cache and activation_report is None and activation_source is None:
+                _PLUGIN_SWEEP_CACHE.put(
+                    root,
+                    walk_plugins=True,
+                    report=sweep,
+                    watched_extra=sweep_watch,
+                )
+        else:
+            resolved_activation = sweep.activation
+
+        activation = sweep.activation
         covered_identities = {
             (
                 cand.manifest.plugin,
@@ -981,9 +1017,8 @@ def scan_registrar_registry(
             )
             for cand in entries.values()
         }
-        for source, canonical_root, registrar_target in discover_plugin_registrar_roots(
-            activation
-        ):
+        covered_sources = {cand.manifest.plugin for cand in entries.values()}
+        for source, canonical_root, registrar_target in sweep.roots:
             watched_extra.append(canonical_root / "plugin.json")
             watched_extra.append(registrar_target)
             try:
@@ -993,7 +1028,7 @@ def scan_registrar_registry(
             except OSError:
                 pass
             identity = (source, str(canonical_root), REGISTRAR_REL)
-            if identity in covered_identities:
+            if identity in covered_identities or source in covered_sources:
                 continue
             observed_sources.add(source)
             active_decision = activation.decisions.get(source)
@@ -1006,6 +1041,7 @@ def scan_registrar_registry(
                 registrar=REGISTRAR_REL,
                 source_path=str(registrar_target),
             )
+
             def _classify_plugin_decl(
                 decl_path: Path,
                 *,
@@ -1051,6 +1087,44 @@ def scan_registrar_registry(
                 synth_manifest, canonical_root, decl_entries
             )
             covered_identities.add(identity)
+            covered_sources.add(source)
+
+        # Preserve prior plugin-derived candidates during indeterminate activation.
+        for prev_key, prev_cand in prior.items():
+            if prev_key in entries or not is_plugin_registrar_entry(prev_key):
+                continue
+            prev_source = prev_cand.manifest.plugin
+            if activation.authority is ScanAuthority.INDETERMINATE:
+                entries[prev_key] = prev_cand
+                observed_sources.add(prev_source)
+                plugin_scan_findings.append(
+                    _finding(
+                        prev_key,
+                        "entry-indeterminate",
+                        status="indeterminate",
+                        target=prev_cand.manifest.plugin_root,
+                        owner=prev_source,
+                        detail="effective plugin activation evidence is indeterminate; retaining prior candidate",
+                    )
+                )
+                continue
+            prev_decision = activation.decisions.get(prev_source)
+            if (
+                prev_decision is not None
+                and prev_decision.status is EntryStatus.INDETERMINATE
+            ):
+                entries[prev_key] = prev_cand
+                observed_sources.add(prev_source)
+                plugin_scan_findings.append(
+                    _finding(
+                        prev_key,
+                        "entry-indeterminate",
+                        status="indeterminate",
+                        target=prev_cand.manifest.plugin_root,
+                        owner=prev_source,
+                        detail="plugin activation decision is indeterminate; retaining prior candidate",
+                    )
+                )
 
     active_entries, source_duplicate_findings = _quarantine_source_duplicates(
         entries

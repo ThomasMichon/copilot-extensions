@@ -170,6 +170,22 @@ class DiscoveryCache(Generic[T]):
 
 
 @dataclass(frozen=True)
+class PluginDiscoverySweep:
+    """Cached raw active-plugin sweep independent of caller ``previous`` reconciliation."""
+
+    activation: ActivationReport
+    templates: tuple[DiscoveredPluginTemplate, ...]
+    findings: tuple[Finding, ...]
+
+
+def is_plugin_template_entry(entry_key: str, relative_manifest: str) -> bool:
+    """Return True when ``entry_key`` identifies a direct active-plugin manifest."""
+    normalized = entry_key.replace("\\", "/")
+    rel = relative_manifest.replace("\\", "/")
+    return normalized.endswith("/" + rel) or normalized == rel
+
+
+@dataclass(frozen=True)
 class DiscoveredPluginTemplate:
     """One validated provider template discovered directly inside an active plugin root."""
 
@@ -324,7 +340,8 @@ def walk_active_plugin_manifests(
             watched.append(shim)
             canonical_root = selected.root.resolve(strict=True)
             enriched = dict(raw)
-            enriched["schema_version"] = 1
+            if "schema_version" not in enriched:
+                enriched["schema_version"] = 1
             enriched["plugin"] = source
             enriched["plugin_root"] = str(canonical_root)
             enriched["command"] = [str(shim)]
