@@ -215,7 +215,7 @@ def test_hook_client_16k_budget_preserves_6k_guidance_and_gracefully_trims_overf
     assert "was omitted because it exceeded the bounded file budget" not in fitted
     assert "truncated to fit 16 KiB budget" in fitted
 
-    # Production loader & installer copy-list parity check.
+    # Production loader & installer/publication/uninstall copy-list parity check.
     loaded = hook_client._load_sibling("session_dynamic_guidance.py")
     assert loaded is not None and callable(loaded.materialize_for_launch)
     plugin_root = _SCRIPTS.parent
@@ -223,10 +223,44 @@ def test_hook_client_16k_budget_preserves_6k_guidance_and_gracefully_trims_overf
         "src/agent_worktrees/installer.py",
         "scripts/install.ps1",
         "scripts/install.sh",
+        "scripts/runtime_install_publication.py",
+        "scripts/uninstall-profile.json",
     ):
-        assert "session_dynamic_guidance.py" in (plugin_root / rel).read_text(
-            encoding="utf-8"
-        ), rel
+        text = (plugin_root / rel).read_text(encoding="utf-8")
+        assert "session_catalog_consolidator.py" in text, rel
+        assert "session_dynamic_guidance.py" in text, rel
+
+    # Guard against live update failure ("Callback copy inventory differs from its declared scope"):
+    # runtime_install_publication.HOOKS must exactly match install.ps1 and install.sh hook loops.
+    import ast as _ast
+    import re as _re
+
+    pub_tree = _ast.parse(
+        (plugin_root / "scripts" / "runtime_install_publication.py").read_text(encoding="utf-8")
+    )
+    declared_hooks: set[str] | None = None
+    for node in pub_tree.body:
+        if isinstance(node, _ast.Assign):
+            for target in node.targets:
+                if isinstance(target, _ast.Name) and target.id == "HOOKS":
+                    val = _ast.literal_eval(node.value)
+                    assert isinstance(val, tuple)
+                    declared_hooks = {str(item) for item in val}
+    assert declared_hooks is not None
+    ps1_text = (plugin_root / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    ps1_match = _re.search(r"foreach \(\$script in @\(([^)]+)\)\)", ps1_text)
+    assert ps1_match is not None
+    ps1_hooks = set(_re.findall(r"'([^']+)'", ps1_match.group(1)))
+    assert ps1_hooks == declared_hooks, f"install.ps1 vs runtime_install_publication.HOOKS diff: {ps1_hooks ^ declared_hooks}"
+
+    sh_text = (plugin_root / "scripts" / "install.sh").read_text(encoding="utf-8")
+    sh_match = _re.search(r"for script in ([^;]+); do", sh_text)
+    assert sh_match is not None
+    sh_hooks = set(sh_match.group(1).split())
+    assert sh_hooks == declared_hooks, f"install.sh vs runtime_install_publication.HOOKS diff: {sh_hooks ^ declared_hooks}"
+
+    uninstall_bins = set(json.loads((plugin_root / "scripts" / "uninstall-profile.json").read_text(encoding="utf-8"))["bin_entries"])
+    assert declared_hooks <= uninstall_bins, f"uninstall-profile.json missing: {declared_hooks - uninstall_bins}"
 
 
 def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolation(
