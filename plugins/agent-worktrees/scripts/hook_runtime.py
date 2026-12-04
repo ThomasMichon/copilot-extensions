@@ -180,7 +180,7 @@ def write_guidance(
     try:
         incoming = _guidance_owner(guidance_marker(payload))
         with _guidance_lock(target):
-            existing = read_bounded_text(target, limit=4096)
+            existing = read_bounded_text(target, limit=16 * 1024)
             owner = _guidance_owner(existing) if existing is not None else None
             if not claim_launch:
                 if incoming is None or owner is None or incoming != owner:

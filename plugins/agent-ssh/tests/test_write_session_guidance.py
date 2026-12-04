@@ -670,19 +670,9 @@ def test_invalid_outer_deadline_does_not_start_contributors(
 def test_hook_and_projection_contracts() -> None:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    writer_entries = [
-        entry
-        for entry in entries
-        if "write-session-guidance" in entry.get("bash", "")
-    ]
-    assert len(writer_entries) == 1
-    writer_entry = writer_entries[0]
-    assert "write-session-guidance" in writer_entry["powershell"]
-    assert writer_entry["timeoutSec"] == 45
-    for shell in ("bash", "powershell"):
-        assert "COPILOT_PLUGIN_ROOT" in writer_entry[shell]
-        assert "PLUGIN_ROOT" in writer_entry[shell]
-        assert "CLAUDE_PLUGIN_ROOT" in writer_entry[shell]
+    assert entries == []
+    assert "write-session-guidance" not in json.dumps(entries)
+    assert (_PLUGIN / "scripts" / "write_session_guidance.py").is_file()
 
     declaration = json.loads(
         (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")

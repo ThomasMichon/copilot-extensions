@@ -105,8 +105,25 @@ blocker.
 
 ### 2. Dynamic half: a session-folder file, written as a side effect
 
-The plugin's `sessionStart` hook computes the dynamic content and writes it as
-a **pure side effect** -- never through `additionalContext` -- to:
+In `copilot-extensions`, `agent-worktrees` owns the single `sessionStart`
+hook across the marketplace (`session_catalog_consolidator.py` +
+`session_dynamic_guidance.py`), keeping `agent-worktrees` session guidance
+within a 16 KiB budget (with graceful trailing-prose trim preserving the
+command catalog, machine context, and launch marker). Dynamic sibling plugins
+(`agent-codespaces`, `agent-dispatch`, `agent-index`, `agent-ssh`,
+`ai-attribution`, `budget-guidance`, and `context-handoff`) retain their
+plugin-owned `scripts/write_session_guidance.py` writers without registering
+separate per-plugin `sessionStart` hooks in `hooks.json`. During managed
+sessions, `session_dynamic_guidance.py` runs enabled sibling writers
+concurrently into launch-private staging directories under an absolute
+deadline (`COPILOT_EXTENSIONS_GUIDANCE_DEADLINE`), caches eligible
+repo/machine-scoped outputs (`agent-codespaces`, `agent-index`, `agent-ssh`),
+keeps live-state writers (`agent-dispatch`, `ai-attribution`,
+`budget-guidance`, `context-handoff`) fresh, and publishes validated output
+under the shared guidance lock after verifying launch ownership.
+
+Each writer computes the dynamic content and writes it as a **pure side
+effect** -- never through `additionalContext` -- to:
 
 ```text
 ~/.copilot/session-state/<sessionId>/instructions/<plugin>/<topic>.instructions.md

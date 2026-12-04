@@ -1593,16 +1593,10 @@ def test_setup_skill_structurally_owns_fallback_and_policy_setup() -> None:
 @pytest.mark.guard
 def test_session_guidance_writer_is_a_separate_side_effect_hook() -> None:
     entries = json.loads(HOOKS.read_text(encoding="utf-8"))["hooks"]["sessionStart"]
-    assert len(entries) == 1
-    assert "write-session-guidance" in entries[0]["bash"]
-    assert "write-session-guidance" in entries[0]["powershell"]
-    assert "invoke-context-contributor" not in entries[0]["bash"]
-    assert "--aggregate" not in entries[0]["bash"]
-    assert entries[0]["timeoutSec"] == 30
-    for shell in ("bash", "powershell"):
-        assert "COPILOT_PLUGIN_ROOT" in entries[0][shell]
-        assert "PLUGIN_ROOT" in entries[0][shell]
-        assert "CLAUDE_PLUGIN_ROOT" in entries[0][shell]
+    assert entries == []
+    assert "write-session-guidance" not in json.dumps(entries)
+    assert "invoke-context-contributor" not in json.dumps(entries)
+    assert (PLUGIN / "scripts" / "write_session_guidance.py").is_file()
 
     declaration = json.loads(
         (PLUGIN / "session-context.json").read_text(encoding="utf-8")
