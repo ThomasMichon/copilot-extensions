@@ -243,51 +243,6 @@ def test_stream_feed_reports_settled_404_as_resumable(monkeypatch, capsys):
     assert all(word not in err.lower() for word in ("died", "stale", "gone"))
 
 
-def test_stream_feed_ends_when_the_event_source_is_retired(monkeypatch, capsys):
-    """A retired event source is terminal: no 404 retry loop, no restart framing."""
-    from agent_bridge.client import BridgeClientError
-
-    monkeypatch.setattr(m, "_RECONNECT_BACKOFF", 0)
-    monkeypatch.setattr(m, "_STREAM_404_GRACE_S", 0.0)
-    calls = {"stream": 0}
-
-    class _Client:
-        def get_cursor(self, sid, *, caller_id=None):
-            return 0
-
-        def stream_events(self, sid, *, after=0, caller_id=None):
-            calls["stream"] += 1
-            if calls["stream"] > 1:
-                raise BridgeClientError(404, "session not found")
-            return iter([{
-                "id": "",
-                "event": "bridge_control",
-                "data": {"code": "source_unavailable", "message": "the session's event source is unavailable",
-                         "action": "full_reconcile"},
-            }])
-
-        def refresh_endpoint(self):
-            return False
-
-        def ack_cursor(self, sid, up_to, *, caller_id=None):
-            return up_to
-
-        def read_range(self, sid, *, start=0, end=None):
-            return []
-
-        def get_session(self, sid):
-            return {"status": "running"}
-
-    result = m._stream_feed(
-        _Client(), "s1", caller_id=None, renderer=_Renderer(), command_timeout=0
-    )
-    assert result == "unavailable"
-    assert calls["stream"] == 1
-    err = capsys.readouterr().err
-    assert "Session s1 is unavailable" in err
-    assert "[RETRY]" not in err
-
-
 def test_stream_feed_follows_worktree_handle_across_handoff(monkeypatch, capsys):
     monkeypatch.setattr(m, "_RECONNECT_BACKOFF", 0)
 

@@ -16,7 +16,9 @@ milliseconds instead of the production 30s.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncGenerator
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -29,7 +31,7 @@ def _short_timeout_log() -> EventLog:
     log = EventLog()
     real_wait = log.wait_for_events
 
-    async def fast_wait(after: int, timeout: float = 30.0):
+    async def fast_wait(after: int, timeout: float = 30.0) -> list[SseEvent]:
         # Ignore the generator's hardcoded 30s; fire the quiet branch quickly.
         return await real_wait(after, timeout=0.05)
 
@@ -52,18 +54,18 @@ def _request_for(log: EventLog, sid: str = "sess-1") -> SimpleNamespace:
     return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(session_manager=mgr)))
 
 
-async def _start_stream(log: EventLog, sid: str = "sess-1"):
+async def _start_stream(log: EventLog, sid: str = "sess-1") -> AsyncGenerator[Any, None]:
     """Return the live async iterator over the generator's SSE frames."""
-    resp = await get_events(sid, _request_for(log, sid), after=0, caller_id=None)
-    return resp.body_iterator
+    resp = await get_events(sid, cast(Any, _request_for(log, sid)), after=0, caller_id=None)
+    return cast(AsyncGenerator[Any, None], resp.body_iterator)
 
 
-def _decode(frame) -> str:
+def _decode(frame: Any) -> str:
     return frame.decode() if isinstance(frame, (bytes, bytearray)) else frame
 
 
 @pytest.mark.asyncio
-async def test_sse_stream_drives_all_branches():
+async def test_sse_stream_drives_all_branches() -> None:
     """events branch -> tool_progress (quiet+busy) -> heartbeat (quiet+idle)."""
     log = _short_timeout_log()
     log.append("agent_message", {"text": "hi"})  # id 1
@@ -106,7 +108,7 @@ async def test_sse_stream_drives_all_branches():
 
 
 @pytest.mark.asyncio
-async def test_sse_heartbeat_when_idle():
+async def test_sse_heartbeat_when_idle() -> None:
     """Quiet + no tool in flight yields a bare heartbeat (the _time-NameError line)."""
     log = _short_timeout_log()
     it = await _start_stream(log)
@@ -118,7 +120,7 @@ async def test_sse_heartbeat_when_idle():
 
 
 @pytest.mark.asyncio
-async def test_sse_tool_progress_when_busy():
+async def test_sse_tool_progress_when_busy() -> None:
     """Quiet + a tool in flight yields a tool_progress comment, never an id."""
     log = _short_timeout_log()
     log.append(
@@ -148,14 +150,14 @@ async def test_controlled_stream_reports_midstream_rebuild() -> None:
     log.append("agent_message", {"text": "buffered-2"})
     log.append("agent_message", {"text": "buffered-3"})
     session = SimpleNamespace(session_id="sess-1", event_log=log)
-    stream = _sse_event_stream(
+    stream = cast(AsyncGenerator[str, None], _sse_event_stream(
         session,
         0,
         server=None,
         is_disconnected=None,
         signal_gaps=True,
         heartbeat_interval=0.05,
-    )
+    ))
     first = _decode(await stream.__anext__())
     assert "id: 1" in first
 
@@ -172,7 +174,7 @@ async def test_controlled_stream_reports_noncontiguous_replay() -> None:
     class _GapLog:
         continuity_id = "epoch-a"
 
-        async def wait_for_events(self, after: int, timeout: float):
+        async def wait_for_events(self, after: int, timeout: float) -> list[SseEvent]:
             return [
                 SseEvent(
                     id=after + 2,
@@ -181,11 +183,11 @@ async def test_controlled_stream_reports_noncontiguous_replay() -> None:
                 )
             ]
 
-        def active_tool_call(self):
+        def active_tool_call(self) -> None:
             return None
 
     session = SimpleNamespace(session_id="sess-1", event_log=_GapLog())
-    stream = _sse_event_stream(
+    stream = cast(AsyncGenerator[str, None], _sse_event_stream(
         session,
         4,
         server=None,
@@ -193,7 +195,7 @@ async def test_controlled_stream_reports_noncontiguous_replay() -> None:
         signal_gaps=True,
         expected_continuity_id="epoch-a",
         heartbeat_interval=0.05,
-    )
+    ))
 
     control = _decode(await stream.__anext__())
 
@@ -208,7 +210,7 @@ async def test_controlled_stream_reports_midbatch_replay_gap() -> None:
     class _GapLog:
         continuity_id = "epoch-a"
 
-        async def wait_for_events(self, after: int, timeout: float):
+        async def wait_for_events(self, after: int, timeout: float) -> list[SseEvent]:
             return [
                 SseEvent(
                     id=after + 1,
@@ -222,11 +224,11 @@ async def test_controlled_stream_reports_midbatch_replay_gap() -> None:
                 ),
             ]
 
-        def active_tool_call(self):
+        def active_tool_call(self) -> None:
             return None
 
     session = SimpleNamespace(session_id="sess-1", event_log=_GapLog())
-    stream = _sse_event_stream(
+    stream = cast(AsyncGenerator[str, None], _sse_event_stream(
         session,
         4,
         server=None,
@@ -234,7 +236,7 @@ async def test_controlled_stream_reports_midbatch_replay_gap() -> None:
         signal_gaps=True,
         expected_continuity_id="epoch-a",
         heartbeat_interval=0.05,
-    )
+    ))
 
     first = _decode(await stream.__anext__())
     control = _decode(await stream.__anext__())

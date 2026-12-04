@@ -145,7 +145,7 @@ async def test_real_predecessor_end_reports_missing_source_to_attached_reader(tm
     req.is_disconnected = AsyncMock(return_value=False)
     read = ReadRequest.parse(sid, [("contract_version", "1"), ("worktree_id", "tree"),
                                    ("follow", "true")], history=False)
-    async with aclosing(cast(AsyncGenerator[bytes, None], observations(req, read))) as stream:
+    async with aclosing(observations(req, read)) as stream:
         first = decode((await anext(stream)).split(b"data: ", 1)[1].strip())
         assert first["kind"] == "snapshot" and inherited.subscriber_count == 1
         raw = _sse_event_stream(inherited, 0, server=None, is_disconnected=None, mgr=successor)
@@ -201,7 +201,7 @@ async def test_follow_through_inherited_native_id_assignment(tmp_db: Database, c
     req.is_disconnected = AsyncMock(return_value=False)
     read = ReadRequest.parse(sid, [("contract_version", "1"), ("worktree_id", "tree"),
                                    ("follow", "true")], history=False)
-    async with aclosing(cast(AsyncGenerator[bytes, None], observations(req, read))) as stream:
+    async with aclosing(observations(req, read)) as stream:
         first = decode((await anext(stream)).split(b"data: ", 1)[1].strip())
         assert read_position(first["position"], first["source"]) == 1 and session.subscriber_count == 1
         tmp_db.update_session_acp_id(sid, "assigned")
@@ -219,7 +219,7 @@ async def test_follow_through_inherited_native_id_assignment(tmp_db: Database, c
         validate_frame(following, read)
         assert following["kind"] == "gap" and following["code"] == "source-changed"
         assert following["reconcile"] == "new-snapshot"
-    async with aclosing(cast(AsyncGenerator[bytes, None], observations(req, read))) as fresh:
+    async with aclosing(observations(req, read)) as fresh:
         snapshot = decode((await anext(fresh)).split(b"data: ", 1)[1].strip())
         validate_frame(snapshot, read)
         assert snapshot["kind"] == "snapshot" and snapshot["source"]["durable_session_id"] == "assigned"

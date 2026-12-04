@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Any, cast
 
 from agent_bridge.routes import sessions as sessions_mod
 from agent_bridge.routes.sessions import _tool_progress_sse
@@ -17,13 +18,13 @@ from agent_bridge.routes.sessions import _tool_progress_sse
 _PREFIX = ": tool_progress "
 
 
-def _parse_tool_progress(block: str) -> dict:
+def _parse_tool_progress(block: str) -> dict[str, Any]:
     """Extract the JSON payload from a ``: tool_progress <json>`` comment."""
     lines = [ln for ln in block.splitlines() if ln.strip()]
     assert len(lines) == 1, f"expected exactly one comment line, got {lines!r}"
     line = lines[0]
     assert line.startswith(_PREFIX), f"unexpected framing: {line!r}"
-    return json.loads(line[len(_PREFIX):])
+    return cast(dict[str, Any], json.loads(line[len(_PREFIX):]))
 
 
 class TestToolProgressSse:
@@ -77,18 +78,18 @@ class TestToolProgressSse:
 
 
 class _FakeEventLog:
-    def __init__(self, active: dict | None) -> None:
+    def __init__(self, active: dict[str, Any] | None) -> None:
         self._active = active
 
-    async def wait_for_events(self, cursor: int, timeout: float) -> list:
+    async def wait_for_events(self, cursor: int, timeout: float) -> list[Any]:
         return []  # always quiet -> exercise the liveness branch immediately
 
-    def active_tool_call(self) -> dict | None:
+    def active_tool_call(self) -> dict[str, Any] | None:
         return self._active
 
 
 class _FakeSession:
-    def __init__(self, active: dict | None) -> None:
+    def __init__(self, active: dict[str, Any] | None) -> None:
         self.event_log = _FakeEventLog(active)
         self.session_id = "sess-1"
         self.subscriber_count = 0
@@ -117,12 +118,12 @@ class _FakeRequest:
         self.app.state.session_manager = mgr
 
 
-def _first_stream_chunk(active: dict | None) -> str:
+def _first_stream_chunk(active: dict[str, Any] | None) -> str:
     """Drive the get_events SSE generator one iteration in the quiet branch."""
     req = _FakeRequest(_FakeMgr(_FakeSession(active)))
 
     async def _run() -> str:
-        resp = await sessions_mod.get_events("sess-1", req, after=0, caller_id=None)
+        resp = await sessions_mod.get_events("sess-1", cast(Any, req), after=0, caller_id=None)
         async for chunk in resp.body_iterator:
             return chunk.decode() if isinstance(chunk, (bytes, bytearray)) else chunk
         return ""
