@@ -38,18 +38,17 @@ import os
 import secrets
 import time
 from pathlib import Path
+from typing import Any
 
 from . import backend, execution_context, incoming, source_serving
 from .client import (
     OneShotSession,
     UpstreamError,
-    filter_tools,
     result_is_error,
     result_structured,
     result_text,
-    tool_visible,
 )
-from .config import BridgeConfig, load_config
+from .config import load_config
 from .ipc import (
     _HAS_AF_UNIX,
     _TCP_HOST,
@@ -67,6 +66,7 @@ from .ipc import (
 from .session import BridgeSession
 from .request_context import CONTEXT_VERSION, request_root
 from .custody_wire import MAX_FRAME
+from .warm_pool import _DEFAULT_IDLE_TIMEOUT, WarmPool
 
 
 def _control_token_path(config_dir: str | Path, pid: int) -> Path:
@@ -94,7 +94,6 @@ except ImportError:  # pragma: no cover - the vendored lib is always installed
 log = logging.getLogger("agent-mcp.serve")
 
 _SWEEP_INTERVAL = 30.0  # seconds between idle sweeps
-_DEFAULT_IDLE_TIMEOUT = 300.0  # evict a warm session unused this long
 _LATE_LEASE_RETRY_INTERVAL = 1.0  # seconds between promoted-passive lease retries
 
 
@@ -102,9 +101,11 @@ _LATE_LEASE_RETRY_INTERVAL = 1.0  # seconds between promoted-passive lease retri
 # (stdlib-only) so the thin forwarder can import them without dragging in this
 # module's heavy bridge tree. They are re-exported here for backward
 # compatibility -- callers and tests still ``from agent_mcp.serve import ...``.
+# WarmPool (agent_mcp.warm_pool) is re-exported the same way.
 __all__ = [
     "_HAS_AF_UNIX",
     "_TCP_HOST",
+    "OneShotSession",
     "Server",
     "WarmPool",
     "_connect",
@@ -118,163 +119,6 @@ __all__ = [
     "request_via_socket",
     "serve_socket_if_available",
 ]
-
-
-class _WarmEntry:
-    """One warm upstream session plus its serialization lock + idle clock."""
-
-    __slots__ = ("last_used", "lock", "session", "active", "idle")
-
-    def __init__(self, session: OneShotSession) -> None:
-        self.session = session
-        self.lock = asyncio.Lock()
-        self.last_used = time.monotonic()
-        self.active = 0
-        self.idle = asyncio.Event()
-        self.idle.set()
-
-
-class WarmPool:
-    """A pool of warm :class:`OneShotSession`s keyed by bridge config path.
-
-    Single-server calls are serialized. Routed calls lease a live entry while
-    the routing core isolates per-target execution; distinct targets can overlap.
-    Config replacement and eviction wait for active leases to drain.
-    """
-
-    def __init__(self, *, idle_timeout: float = _DEFAULT_IDLE_TIMEOUT) -> None:
-        self._entries: dict[str, _WarmEntry] = {}
-        self._key_locks: dict[str, asyncio.Lock] = {}
-        self._idle_timeout = idle_timeout
-        self._guard = asyncio.Lock()  # guards the open/evict of the entry map
-        self._opening = 0
-        self._closing = False
-
-    async def _key_lock(self, key: str) -> asyncio.Lock:
-        async with self._guard:
-            return self._key_locks.setdefault(key, asyncio.Lock())
-
-    async def _entry_for_locked(self, key: str, cfg: BridgeConfig) -> _WarmEntry:
-        """Select/open a config-matched entry while the key lock is held."""
-        async with self._guard:
-            if self._closing:
-                raise UpstreamError("warm pool is closing; no new work admitted")
-            entry = self._entries.get(key)
-        if entry is not None and entry.session.cfg != cfg:
-            await self._evict_locked(key, entry)
-            log.info("warm session replaced after config change: %s", key)
-            entry = None
-        if entry is None:
-            session = OneShotSession(cfg)
-            self._opening += 1
-            try:
-                await session.__aenter__()
-                entry = _WarmEntry(session)
-                async with self._guard:
-                    self._entries[key] = entry
-            finally:
-                self._opening -= 1
-            log.info("warm session opened: %s", key)
-        return entry
-
-    async def call(self, key: str, cfg: BridgeConfig, tool: str, arguments: dict) -> dict:
-        if not tool_visible(tool, cfg.tools):
-            raise UpstreamError(
-                f"tools/call '{tool}': blocked by bridge tools filter",
-                code=-32601,
-            )
-        key_lock = await self._key_lock(key)
-        if cfg.routing is not None:
-            async with key_lock:
-                entry = await self._entry_for_locked(key, cfg)
-                entry.active += 1
-                entry.idle.clear()
-                entry.last_used = time.monotonic()
-            failed = False
-            try:
-                return await entry.session.call_tool(tool, arguments)
-            except UpstreamError:
-                raise
-            except Exception:
-                failed = True
-                raise
-            finally:
-                entry.active -= 1
-                entry.last_used = time.monotonic()
-                if not entry.active:
-                    entry.idle.set()
-                if failed:
-                    async with key_lock:
-                        await self._evict_locked(key, entry)
-        async with key_lock:
-            entry = await self._entry_for_locked(key, cfg)
-            entry.last_used = time.monotonic()
-            try:
-                return await entry.session.call_tool(tool, arguments)
-            except UpstreamError:
-                # A protocol/tool-level error is a normal result path -- the
-                # session is still healthy, keep it warm.
-                raise
-            except Exception:
-                # A transport-level failure likely means the upstream died;
-                # evict so the next call reopens a fresh session.
-                await self._evict_locked(key, entry)
-                raise
-
-    async def list(self, key: str, cfg: BridgeConfig) -> list[dict]:
-        key_lock = await self._key_lock(key)
-        async with key_lock:
-            entry = await self._entry_for_locked(key, cfg)
-            entry.last_used = time.monotonic()
-            try:
-                return filter_tools(await entry.session.list_tools(), cfg.tools)
-            except UpstreamError:
-                raise
-            except Exception:
-                await self._evict_locked(key, entry)
-                raise
-
-    async def _evict_locked(self, key: str, expected: _WarmEntry | None = None) -> None:
-        """Evict the current entry while the per-key lock is held."""
-        async with self._guard:
-            entry = self._entries.get(key)
-            if expected is not None and entry is not expected:
-                return
-        if entry is not None:
-            await entry.idle.wait()
-            with contextlib.suppress(Exception):
-                await entry.session.__aexit__(None, None, None)
-            async with self._guard:
-                if self._entries.get(key) is entry:
-                    self._entries.pop(key)
-            log.info("warm session closed: %s", key)
-
-    async def _evict(self, key: str) -> None:
-        key_lock = await self._key_lock(key)
-        async with key_lock:
-            await self._evict_locked(key)
-
-    async def sweep_idle(self) -> None:
-        now = time.monotonic()
-        stale = [
-            key for key, e in list(self._entries.items())
-            if not e.active and now - e.last_used > self._idle_timeout
-        ]
-        for key in stale:
-            await self._evict(key)
-
-    async def close_all(self) -> None:
-        async with self._guard:
-            self._closing = True
-            # Keys precede upstream startup, so their locks also drain opens
-            # that have not yet registered an entry.
-            keys = list(self._key_locks)
-        for key in keys:
-            await self._evict(key)
-
-    @property
-    def size(self) -> int:
-        return len(self._entries) + self._opening
 
 
 class Server:
@@ -323,7 +167,7 @@ class Server:
         # for a ``--passive`` cutover instance (see ``passive`` below).
         self._enable_lease = enable_lease and SingleInstance is not None
         self._lease_service = lease_service
-        self._lease = None
+        self._lease: SingleInstance | None = None
         # Zero-downtime cutover state (docs/patterns/graceful-daemon-cutover.md,
         # libs/zdd). ``passive`` marks a daemon spawned *beside* an already-active
         # one during a cutover: it must bind its own distinct socket_path (the
@@ -337,8 +181,8 @@ class Server:
         self._draining = False
         self._control_port_request = control_port
         self._control_server: asyncio.AbstractServer | None = None
-        self._connections: set[asyncio.Task] = set()
-        self._busy_connections: set[asyncio.Task] = set()
+        self._connections: set[asyncio.Task[Any]] = set()
+        self._busy_connections: set[asyncio.Task[Any]] = set()
         self._closing = False
         # A caller-supplied token (the cutover CLI injects one via
         # AGENT_MCP_CONTROL_TOKEN so it knows the token of a daemon it spawns
@@ -366,6 +210,8 @@ class Server:
     async def _handle(self, reader: asyncio.StreamReader,
                       writer: asyncio.StreamWriter) -> None:
         owner = asyncio.current_task()
+        if owner is None:  # asyncio runs every connection callback as a task
+            raise RuntimeError("connection handler must run as an asyncio task")
         self._connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
@@ -379,7 +225,8 @@ class Server:
                     continue
                 self._busy_connections.add(owner)
                 if isinstance(req, dict) and req.get("op") == "backend":
-                    await backend.run_backend(self, req, reader, writer)
+                    await backend.run_backend(  # type: ignore[no-untyped-call]
+                        self, req, reader, writer)
                     return
                 # A full-session attach hands the whole connection over to a
                 # resident BridgeSession (the work-coalescing multiplexer, #744):
@@ -416,7 +263,7 @@ class Server:
             finally:
                 self._connections.discard(owner)
 
-    async def _dispatch(self, req: dict) -> dict:
+    async def _dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
         # TCP requires the per-daemon token; AF_UNIX uses filesystem permissions.
         if self._token is not None and req.get("token") != self._token:
             return {"ok": False, "error": "unauthorized"}
@@ -427,7 +274,7 @@ class Server:
         if op == "ping":
             return {
                 **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
-                **backend.capability(self),
+                **backend.capability(self),  # type: ignore[no-untyped-call]
             }
         if op == "shutdown":
             return {"ok": True}
@@ -437,7 +284,8 @@ class Server:
                 return {"ok": False, "error": "missing 'bridge'"}
             try:
                 root = request_root(req)
-                cfg = execution_context.load_config(bridge, req, load_config, repository_root=root)
+                cfg = execution_context.load_config(  # type: ignore[no-untyped-call]
+                    bridge, req, load_config, repository_root=root)
             except Exception as exc:
                 return execution_context.config_failure(exc)
             key = json.dumps([str(root), str(cfg.source_path)])
@@ -462,11 +310,11 @@ class Server:
         return {"ok": False, "error": f"unknown op: {op!r}"}
 
     @staticmethod
-    async def _send(writer: asyncio.StreamWriter, obj: dict) -> None:
+    async def _send(writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
         writer.write((json.dumps(obj) + "\n").encode())
         await writer.drain()
 
-    async def _run_session(self, req: dict, reader: asyncio.StreamReader,
+    async def _run_session(self, req: dict[str, Any], reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter) -> None:
         """Host a full MCP session for one attached client over this connection.
 
@@ -492,7 +340,7 @@ class Server:
             await self._send(writer, {"ok": False, "error": "missing 'bridge'"})
             return
         try:
-            cfg = execution_context.load_config(
+            cfg = execution_context.load_config(  # type: ignore[no-untyped-call]
                 bridge, req, load_config, repository_root=request_root(req))
         except Exception as exc:
             await self._send(writer, execution_context.config_failure(exc))
@@ -505,7 +353,7 @@ class Server:
         # so their lines and drains never interleave.
         write_lock = asyncio.Lock()
 
-        async def sink(msg: dict) -> None:
+        async def sink(msg: dict[str, Any]) -> None:
             data = (json.dumps(msg) + "\n").encode()
             async with write_lock:
                 writer.write(data)
@@ -654,7 +502,8 @@ class Server:
                     # writers, including a committed passive successor.
                     if self.socket_path.exists() or self.socket_path.is_symlink():
                         self.socket_path.unlink()
-                    self._server = await asyncio.start_unix_server(
+                    # Unix-only API: absent from the Windows stubs, unreachable there.
+                    self._server = await asyncio.start_unix_server(  # type: ignore[attr-defined,unused-ignore]
                         self._handle, path=str(self.socket_path), limit=MAX_FRAME)
                     log.info("serving on unix:%s", self.socket_path)
                 else:
@@ -681,9 +530,13 @@ class Server:
         finally:
             self._release_lease()
 
-    async def _close(self, sweeper, late_lease) -> None:
+    async def _close(self, sweeper: asyncio.Task[None] | None,
+                     late_lease: asyncio.Task[None] | None) -> None:
+        server = self._server
+        if server is None:  # bound before the serving loop can close
+            raise RuntimeError("serve socket was never bound")
         self._closing = True
-        self._server.close()
+        server.close()
         if self._control_server is not None:
             self._control_server.close()
         background = {task for task in (sweeper, late_lease) if task is not None}
@@ -691,7 +544,7 @@ class Server:
         for task in background | (connections - self._busy_connections):
             task.cancel()
         await asyncio.gather(*background, *connections, return_exceptions=True)
-        await self._server.wait_closed()
+        await server.wait_closed()
         await self._stop_control_listener()
         await self.pool.close_all()
         self._cleanup_endpoint()
@@ -790,6 +643,8 @@ class Server:
         ``shutdown``. Deliberately does not carry ``call``/``list``/``attach`` --
         those stay data-plane-only; control exists purely for cutover signaling."""
         owner = asyncio.current_task()
+        if owner is None:  # asyncio runs every connection callback as a task
+            raise RuntimeError("connection handler must run as an asyncio task")
         self._connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
@@ -817,7 +672,7 @@ class Server:
             finally:
                 self._connections.discard(owner)
 
-    def _control_dispatch(self, req: dict) -> dict:
+    def _control_dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
         if req.get("token") != self._control_token:
             return {"ok": False, "error": "unauthorized"}
         op = req.get("op")
@@ -934,7 +789,7 @@ class Server:
 
 def flip_data_handle(new_data_socket_path: str | Path, *,
                      legacy_path: str | Path | None = None,
-                     expected_state: tuple | None = None) -> None:
+                     expected_state: tuple[Any, ...] | None = None) -> None:
     """Atomically repoint the **fixed, client-facing** data handle at a newly
     promoted generation's real socket -- the actual "cutover" clients feel.
 
@@ -964,7 +819,7 @@ def flip_data_handle(new_data_socket_path: str | Path, *,
     new_path = Path(new_data_socket_path)
     fixed.parent.mkdir(parents=True, exist_ok=True)
 
-    def check_destination():
+    def check_destination() -> None:
         if expected_state is not None:
             from .cutover import ControlError, source_handle_state
 

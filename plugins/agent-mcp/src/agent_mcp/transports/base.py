@@ -50,14 +50,18 @@ class Transport(abc.ABC):
     async def prime_credentials(self) -> None:
         """Acquire (and cache) upstream credentials before a bounded request.
 
-        Callers that impose their own deadline on :meth:`start` or a request
-        prime first, so a slow credential source is bounded by the injector's
-        own timeouts and failure tracking rather than cancelled mid-acquisition
-        by an equal-length request deadline.
+        Callers that impose their own deadline on a request prime first, so a
+        slow credential source is bounded by the injector's own timeouts and
+        failure tracking rather than cancelled mid-acquisition by an
+        equal-length request deadline.
+
+        No-op by default: only transports that attach credentials to every
+        request (HTTP) override this. Stdio and CLI transports acquire at
+        child spawn and handle requests that never reach a child (e.g. CLI
+        discovery answered locally) or fall back to the ambient environment,
+        so priming them here would add latency or fail requests needlessly.
         """
-        injector = getattr(self, "injector", None)  # subclasses may skip __init__
-        if injector is not None:
-            await injector.prime()
+        return None
 
     @abc.abstractmethod
     async def send(self, msg: dict[str, Any]) -> None:

@@ -37,6 +37,7 @@ from .pipeline import Pipeline, UpstreamClient, error_response
 from .transports import Transport, build_transport
 
 if TYPE_CHECKING:
+    from .auth import AuthInjector
     from .routing import RoutedCore
 
 log = logging.getLogger("agent-mcp.client")
@@ -106,6 +107,11 @@ class OneShotSession:
     holds the last-entered stage name, so a caller that catches an exception
     from ``__aenter__`` can read ``session.stage`` to learn which connectivity
     layer actually failed (used by ``agent-mcp diagnose``).
+
+    An ``injector`` may also be supplied so a caller that retries opens (the
+    ``serve`` warm pool) keeps one injector -- and so its credential-failure
+    cooldown -- across sessions instead of re-running a failing source on every
+    attempt. :attr:`injector` exposes the one in use after ``__aenter__``.
     """
 
     def __init__(
@@ -113,10 +119,12 @@ class OneShotSession:
         cfg: BridgeConfig,
         *,
         transport: Transport | None = None,
+        injector: AuthInjector | None = None,
         on_stage: Callable[[str], None] | None = None,
     ) -> None:
         self.cfg = cfg
         self._transport = transport
+        self._injector = injector
         self._client: UpstreamClient | None = None
         self._ctx: BridgeContext | None = None
         self._pipeline: Pipeline | None = None
@@ -129,6 +137,11 @@ class OneShotSession:
         self._on_stage = on_stage
         self.stage: str = "init"
         self._router: RoutedCore | None = None
+
+    @property
+    def injector(self) -> AuthInjector | None:
+        """The auth injector this session built or was given (``None`` if routed/unopened)."""
+        return self._injector
 
     def _set_stage(self, name: str) -> None:
         self.stage = name
@@ -149,7 +162,8 @@ class OneShotSession:
             self._set_stage("ready")
             return self
         self._set_stage("auth")
-        injector = build_injector(self.cfg)
+        injector = self._injector or build_injector(self.cfg)
+        self._injector = injector
         self._set_stage("transport-connect")
         transport = self._transport or build_transport(self.cfg, injector)
         self._transport = transport

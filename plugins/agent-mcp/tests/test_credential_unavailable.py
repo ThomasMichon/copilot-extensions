@@ -13,12 +13,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from agent_mcp.auth import GitCredentialInjector, build_injector
 from agent_mcp.auth import base as auth_base
 from agent_mcp.auth.base import TokenInjector
-from agent_mcp.client import OneShotSession
+from agent_mcp.client import OneShotSession, UpstreamError, result_text
 from agent_mcp.config import BridgeConfig, parse_config
+from agent_mcp.serve import WarmPool
+from agent_mcp.transports.cli import CliTransport
 from agent_mcp.transports.http import HttpTransport
 
 _URL = "https://mcp.example/o"
@@ -41,6 +44,15 @@ def _hung_helper(marker: Path) -> list[str]:
         "import os, time\n"
         f"with open({str(marker)!r}, 'a') as f: f.write(str(os.getpid()) + '\\n')\n"
         "time.sleep(60)\n"
+    )
+
+
+def _failing_helper(marker: Path) -> list[str]:
+    """An auth command that records its pid in ``marker`` and exits non-zero."""
+    return _py(
+        "import os, sys\n"
+        f"with open({str(marker)!r}, 'a') as f: f.write(str(os.getpid()) + '\\n')\n"
+        "sys.exit(2)\n"
     )
 
 
@@ -263,3 +275,66 @@ async def test_cancelled_acquisition_is_negatively_cached_and_reaped(tmp_path: P
     pids = _helper_pids(marker)
     assert len(pids) == 1
     _assert_reaped(pids)
+
+
+async def test_warm_pool_open_retry_keeps_credential_cooldown(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Default (auto) protocol: the handshake needs credentials, so a missing
+    # credential fails the warm-pool open itself. A retry within the cooldown
+    # must reuse the failed open's injector rather than re-run the source.
+    marker = tmp_path / "runs"
+    cfg = _cfg({"kind": "command", "command": _failing_helper(marker), "parse": "raw"})
+    posts: list[dict[str, str]] = []
+
+    def post(self: HttpTransport, headers: dict[str, str],
+             body: bytes) -> tuple[int, dict[str, str], str]:
+        posts.append(headers)
+        return 500, {}, ""
+
+    monkeypatch.setattr(HttpTransport, "_post", post)
+    pool = WarmPool()
+    try:
+        for _ in range(2):
+            with pytest.raises(UpstreamError, match="credential unavailable for 'command' auth"):
+                await pool.call("bridge", cfg, "any_tool", {})
+    finally:
+        await pool.close_all()
+    assert posts == []  # never sent anonymously
+    assert len(_helper_pids(marker)) == 1  # second open used the negative cache
+
+
+async def test_cli_requests_skip_credential_priming(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # CLI discovery and catalog are answered locally, and a tool spawn falls
+    # back to the ambient environment when acquisition raises -- so one-shot
+    # requests must not prime (and fail on) CLI credentials up front.
+    mcp = {
+        "name": "whoami",
+        "description": "echo the injected token",
+        "inputSchema": {"type": "object", "properties": {}},
+        "invoke": {"command": sys.executable,
+                   "args": ["-c", "import os, sys; sys.stdout.write(os.environ['MY_TOKEN'])"]},
+    }
+    (tmp_path / "whoami.md").write_text(
+        "---\n" + yaml.safe_dump({"mcp": mcp}) + "---\n", encoding="utf-8")
+    cfg = parse_config({
+        "server": {"type": "cli", "tools_from": ["whoami.md"]},
+        "auth": {"kind": "command", "command": _py("print('tok')"), "parse": "raw",
+                 "target_env": "MY_TOKEN"},
+    }, source_path=tmp_path / "bridge.yaml")
+    inj = build_injector(cfg)
+    assert isinstance(inj, TokenInjector)
+    attempts: list[int] = []
+
+    async def denied() -> str | None:
+        attempts.append(1)
+        raise PermissionError("vault socket denied")
+
+    monkeypatch.setattr(inj, "_acquire", denied)
+    monkeypatch.setenv("MY_TOKEN", "ambient")
+    async with OneShotSession(cfg, transport=CliTransport(cfg, inj)) as sess:
+        assert [t["name"] for t in await sess.list_tools()] == ["whoami"]
+        assert attempts == []  # discovery + catalog never touched credentials
+        result = await sess.call_tool("whoami", {})
+    assert result_text(result) == "ambient"
+    assert attempts == [1]  # only the spawn tried, then fell back
