@@ -1,0 +1,9 @@
+{
+  "comment": "Windows: pre/post-tool hooks wake a stopped status-monitor; doctor reports a missing monitor; monitor lock writes retry through reader sharing violations",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
