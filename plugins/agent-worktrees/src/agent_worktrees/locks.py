@@ -34,6 +34,7 @@ import platform
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 # Bumped only on a breaking change to the on-disk shape; readers tolerate an
 # absent/unknown version (treat as legacy best-effort) so a rollout is safe.
@@ -114,7 +115,7 @@ def _start_time_windows(pid: int) -> str | None:
     from ctypes import wintypes
 
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -173,7 +174,7 @@ def _start_time_posix(pid: int) -> str | None:
 # ---------------------------------------------------------------------------
 
 def write_lock(
-    path: Path | str, *, pid: int | None = None, extra: dict | None = None,
+    path: Path | str, *, pid: int | None = None, extra: dict[Any, Any] | None = None,
 ) -> bool:
     """Atomically write a provable-liveness lock file. Returns success.
 
@@ -185,7 +186,7 @@ def write_lock(
     """
     p = Path(path)
     owner = os.getpid() if pid is None else pid
-    payload: dict = {
+    payload: dict[Any, Any] = {
         "schema": LOCK_SCHEMA,
         "pid": owner,
         "start_time": process_start_time(owner),
@@ -215,7 +216,7 @@ def write_lock(
         return False
 
 
-def read_lock(path: Path | str) -> dict | None:
+def read_lock(path: Path | str) -> dict[Any, Any] | None:
     """Parse a lock file's JSON payload, or None when absent/torn/unreadable."""
     try:
         text = Path(path).read_text(encoding="utf-8")
@@ -228,7 +229,7 @@ def read_lock(path: Path | str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def lock_is_live(data: dict | None) -> bool:
+def lock_is_live(data: dict[Any, Any] | None) -> bool:
     """Whether a parsed lock payload denotes a **currently live** owner.
 
     Live iff the recorded pid is still alive AND (its start-time is unknown, or
@@ -257,7 +258,7 @@ def lock_live(path: Path | str) -> bool:
     return lock_is_live(read_lock(path))
 
 
-def lock_is_running(data: dict | None) -> bool:
+def lock_is_running(data: dict[Any, Any] | None) -> bool:
     """Keep unknown owners live, but reject a retained, already-exited process."""
     if not isinstance(data, dict) or not lock_is_live(data):
         return False

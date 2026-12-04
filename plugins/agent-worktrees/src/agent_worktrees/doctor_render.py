@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 
 def _cutover_blocked(report: dict[str, object]) -> bool:
     if report.get("cutover_in_progress"):
@@ -124,7 +125,7 @@ def render_resident_monitor(report: object) -> None:
     print("      start: agent-worktrees status-monitor-restart")
 
 
-def render_dropin_registry_report(label: str, report: dict) -> None:
+def render_dropin_registry_report(label: str, report: dict[Any, Any]) -> None:
     """Render one exhaustive report-only drop-in registry section."""
     authority = report.get("authority", "indeterminate")
     active = report.get("active_entries") or []
@@ -143,7 +144,7 @@ def render_dropin_registry_report(label: str, report: dict) -> None:
             print(f"        -> {finding['remedy']}")
 
 
-def render_retirement_holds(report: dict | None) -> None:
+def render_retirement_holds(report: dict[Any, Any] | None) -> None:
     """Display independent ownership and process-use holds without repair authority."""
     if report is None:
         return

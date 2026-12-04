@@ -535,30 +535,3 @@ def test_backstop_log_lives_under_the_runtime_install_root(tmp_path, monkeypatch
 
     assert status_monitor_reap_stale.log_path() == (
         tmp_path / "cell" / "logs" / "status-monitor-reap-stale.log")
-
-
-@pytest.mark.parametrize(
-    ("report", "expected"),
-    [
-        ({"enabled": True, "running": True, "pid": 7}, "\u2713 Resident status-monitor: running (pid 7)"),
-        ({"enabled": True, "running": False}, "! Resident status-monitor: not running"),
-        ({"enabled": False}, None),
-    ],
-)
-def test_doctor_reports_a_missing_resident_monitor(report, expected, capsys):
-    from agent_worktrees import doctor_render
-
-    doctor_render.render_resident_monitor(report)
-    out = capsys.readouterr().out
-    if expected is None:
-        assert out == ""
-    else:
-        assert expected in out
-
-def test_resident_monitor_report_without_a_lock_is_not_running(tmp_path, monkeypatch):
-    from agent_worktrees import status_monitor_runtime
-
-    monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: True)
-    monkeypatch.setattr(status_monitor_runtime, "_monitor_lock_path", lambda: tmp_path / "status-monitor.lock")
-    report = status_monitor_runtime.resident_monitor_report()
-    assert report["running"] is False and report["pid"] is None

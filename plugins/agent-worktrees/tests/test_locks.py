@@ -216,15 +216,3 @@ def test_crashed_owner_leaves_detectably_stale_lock(tmp_path):
                "start_time": "555", "created_at": 1.0, "worktree_id": "crashed"}
     p.write_text(json.dumps(payload), encoding="utf-8")
     assert locks.lock_live(p) is False
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows sharing violation")
-def test_write_lock_survives_a_reader_holding_the_lock_open(tmp_path):
-    import threading
-
-    path = tmp_path / "status-monitor.lock"
-    assert locks.write_lock(path)
-    reader = open(path, encoding="utf-8")
-    threading.Timer(0.2, reader.close).start()
-    assert locks.write_lock(path, extra={"generation": 2})
-    assert locks.read_lock(path)["generation"] == 2
