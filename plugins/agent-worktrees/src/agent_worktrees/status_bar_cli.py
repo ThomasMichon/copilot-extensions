@@ -167,9 +167,11 @@ def _find_record_for_path(path: str) -> tracking.WorktreeRecord | None:
         return override(path)
     try:
         norm = sessions._normalize_path(path)
-        for r in tracking.list_records(cfg.tracking_dir()):
+        # Scan read-only and copy only the match: the monitor runs this per
+        # served pane, and copying every record dominated each sweep.
+        for r in tracking.list_records(cfg.tracking_dir(), copy_records=False):
             if r.worktree_path and sessions._normalize_path(r.worktree_path) == norm:
-                return r
+                return tracking.load_record(r.yaml_path, reporting_context=r._reporting_context)
     except Exception:
         pass
     return None

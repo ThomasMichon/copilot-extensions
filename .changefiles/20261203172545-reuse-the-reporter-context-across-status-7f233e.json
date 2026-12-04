@@ -1,0 +1,9 @@
+{
+  "comment": "Reuse the reporter context across status-monitor record scans so allocation-link discovery stops re-detecting the platform per record",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
