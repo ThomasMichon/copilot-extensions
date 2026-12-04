@@ -49,6 +49,14 @@ live in a static, checked-in `instructions/*.instructions.md` file.
 The [#3947 size-policy intake](context-size-policy-acceptance.md) retains its
 existing class/diagnostic/safety contract under these same owners.
 
+The [inherited history, framing, catalog and reference intake](inherited-guidance-acceptance.md)
+proposes direct current-home receiving for #907/#2221/#2396 source conformance/
+#2523. Historical #2256 remains CLOSED/COMPLETED under its accepted audit
+scope; this Active home and existing owners retain the unfinished outcomes.
+Preserve the independent OPEN #2173 delivery lane and #1508/#1096 custody.
+Reviewed merge and whole current-home/appendix readback precede campaign
+gap resolution; no issue reopening, implementation or owner transfer follows.
+
 The proposed finite #11239 guidance-floor and separate #11240 writer/
 interpreter lanes below remain with the existing Worktrees startup,
 exact-session guidance, runtime/interpreter, launch/write-claim, fixture and
@@ -223,6 +231,13 @@ was "the point of this effort, or so I thought":
 - [ ] Resolve the seven [#3947 size-policy clauses and local validation](context-size-policy-acceptance.md)
   without a blanket Markdown cap, dropped sources or weakened independent safety.
 
+### Retained history, framing, catalog and reference outcomes
+
+- [ ] Resolve every P907/V907 [record-first recovery clause](inherited-guidance-acceptance.md#907---record-first-recovery-through-the-current-delivery-path) under the current startup/guidance owners.
+- [ ] Resolve every P2221/V2221 [catalog-framing clause](inherited-guidance-acceptance.md#2221---reconcile-the-catalog-framing-choice-without-blind-deletion) without silently selecting the classification alternative or deleting current consumer protocol text.
+- [ ] Resolve every P2396/V2396 [source-conformance clause](inherited-guidance-acceptance.md#2396---source-conformance-distinct-from-ordinary-delivery), preserving the separate OPEN #2173 all-enabled/native/fidelity lane.
+- [ ] Resolve every P2523/V2523 [foreign-reference clause](inherited-guidance-acceptance.md#2523---qualified-foreign-references-within-publication-boundaries), with privacy preceding qualification and no new provider authority.
+
 ### Phase 4 — Facility-side (private-downstream-repo) audit
 - [ ] Once the plugin-suite-side fixes land and reach the version floor this
   facility adopts, re-run the private-downstream-repo launch/budget matrix (the same
@@ -353,6 +368,11 @@ not behavioral completion, a new driver or permission to execute a native probe.
 
 ## Validation Plan
 
+- [ ] **G907:** Resolve every P907/V907 and continuing C1-C3 [history-recovery obligation](inherited-guidance-acceptance.md) at its original evidence tier.
+- [ ] **G2221:** Resolve every P2221/V2221 and C1-C3 [framing/classification obligation](inherited-guidance-acceptance.md), preserving the reviewed choice and complete consumer migration/compatibility where selected.
+- [ ] **G2396:** Resolve every P2396/V2396 and C1-C3 [source-conformance obligation](inherited-guidance-acceptance.md); source parity never substitutes for #2173 native/model-facing acceptance.
+- [ ] **G2523:** Resolve every P2523/V2523 and C1-C3 [reference-guidance obligation](inherited-guidance-acceptance.md), including actual permitted delivery and publication-restricted cases.
+
 - [ ] **G3947:** Resolve every P3947/V3947 [size-policy obligation](context-size-policy-acceptance.md)
   at its actual evidence tier under unchanged owners and independent safety.
 
@@ -392,6 +412,14 @@ _Pending — to be filled in during Phase 0/1 once the umbrella issue and
 initial sweep exist._
 
 ## Journal
+
+### 2026-12-04 - Proposed complete inherited guidance receiving
+
+The [finite appendix](inherited-guidance-acceptance.md) retains all 21 direct
+history/framing/catalog/reference Plan clauses with paired local and own-root
+Validation. It preserves historical #2256 acceptance, both #2396 lanes and
+all incumbent clauses; reviewed merge and whole readback remain pending.
+No implementation, issue effect, source/resource transfer or rollout follows.
 
 ### 2026-12-03 - Proposed retained size-policy receiving
 

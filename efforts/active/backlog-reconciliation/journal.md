@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-12-04 - Proposed four-lane current conformance receiving, verified existing freshness correspondence and 44 retained historical leads; no issue effects](journal/2026/12.04-current-conformance-receiving.md)
+
 - [2026-12-03 - Five further complete-request correspondences, both listener/immutable lanes preserved, 162 historical explanations supported and 45 leads retained; no issue effects](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-further-complete-request-correspondences-verified)
 
 - [2026-12-03 - Five whole-existing-receiver correspondences verified, 157 historical explanations supported and fifty finite receiving/admission leads retained; no issue effects](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-existing-receiver-correspondences-verified)
