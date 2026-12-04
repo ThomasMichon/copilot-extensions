@@ -6310,12 +6310,12 @@ sources, transferring owners or turning partial/planning gains into completion.
   accepted receiving relation, implementation assignment or closure is claimed.
 - [ ] Coalesce thematic duplicates into canonical issues and existing efforts;
   transfer explicit residual checklists before closing superseded reports.
-  The [current conformance receiving proposal](journal/2026/12.04-current-conformance-receiving.md)
-  directly retains four historical lanes at the existing Active home, with
-  own Plan/global Validation and whole-readback gates. #2256's accepted audit
-  stays CLOSED/COMPLETED and #2173 stays OPEN; proposal publication is not
-  four resolved gaps. The separate complete #2404/#7030 correspondence
-  supports one historical explanation: 37 primary and seven other leads remain.
+  The [actual four-lane conformance receiving](journal/2026/12.04-current-conformance-receiving.md#actual-four-lane-receiving-verified)
+  merged in #15415; the complete 527-line parent and 168-line appendix were
+  read back under unchanged owners and technical checkbox states. Only those
+  four documentary gaps resolve: 33 primary and seven other leads remain.
+  Historical #2256 stays CLOSED/COMPLETED and #2173 stays OPEN. The separate
+  #1038 native-tail proposal does not yet resolve secondary #2256.
   The [five further complete-request correspondences](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-further-complete-request-correspondences-verified)
   compare #777/#1181/#1195/#1859/#2386 with actual whole OPEN receivers and
   discussions. Both #777 lanes now have direct correspondence; all technical,
@@ -7996,12 +7996,12 @@ incumbent parent check state remains unchanged.
   particular leads remain. The original 151/56 and later 157/50 frames stay
   historical; original acquisition-order compliance, unmarked coverage and
   all fifteen primary gates remain unresolved. No tracker update follows.
-  The [current-home proposal and separate freshness comparison](journal/2026/12.04-current-conformance-receiving.md)
-  support 163 historical explanations with 44 particular leads still open.
-  Four proposed current-home intakes remain in that remainder until reviewed
-  merge and actual whole receiving readback. Historical procedure, unmarked
-  coverage and every universal gate remain independent; no issue effect,
-  final unit or implementation credit follows.
+  The [actual current-home receiving and retained native tail](journal/2026/12.04-current-conformance-receiving.md#actual-four-lane-receiving-verified)
+  support 167 historical explanations with forty particular leads remaining.
+  The four-lane merge and whole readback are verified; the separate native-tail
+  proposal is not counted as accepted receiving. Historical procedure,
+  unmarked coverage and every universal gate remain independent; no issue
+  effect, final unit or implementation credit follows.
 - [ ] Each newly researched or mutated issue, including a transfer target, has
   current collaborator-author eligibility or qualifies under the narrow
   fulfilled-third-party request rule or the approved repository-automation
