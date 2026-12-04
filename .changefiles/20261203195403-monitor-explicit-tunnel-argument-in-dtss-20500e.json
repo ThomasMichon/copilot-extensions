@@ -1,0 +1,9 @@
+{
+  "comment": "Monitor explicit -Tunnel argument in dtssh-host-launcher watchdog instead of stale alias record",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}
