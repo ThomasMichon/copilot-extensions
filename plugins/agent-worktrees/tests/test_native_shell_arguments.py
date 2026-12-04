@@ -151,6 +151,9 @@ def test_native_shell_arguments_preserve_original_predicates_and_rollback(tmp_pa
         "                if (-not $heads.Contains($command)) { return $false }\n"
         "            }\n"
     ) + source[end:]
+    bounded_read = '(Read-PreToolText $path 131072 $true).Replace('
+    assert prior.count(bounded_read) == 1
+    prior = prior.replace(bounded_read, '[IO.File]::ReadAllText($path, $utf8).Replace(', 1)
     previous_function = prior[prior.index("function Test-NativePreToolSources("):
                               prior.index("function Get-NativePreToolBatch(")]
     assert hashlib.sha256(previous_function.encode()).hexdigest() == (
