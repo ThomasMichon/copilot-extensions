@@ -304,17 +304,21 @@ core of the principles above; a reviewer checks a change against these.
   [`managed-companion-runtime`](managed-companion-runtime.md) retains its
   delegated installation authority: enabling the lightweight connector does
   not provision the capability, and only its trusted owning supervisor may do so.
-- **Locks guard state transitions, never slow work; repeated scans cache and
-  back off.** Never hold a file, SQLite, or shared state lock across subprocess
-  execution, Git commands, network I/O, or directory walks: snapshot inputs
-  under a short lock, compute lock-free, and commit atomically (or with CAS) so
-  background reconciliation cannot starve hot-path hooks or interactive callers
-  into `state-lock-busy` failures or timeouts. Repeated discovery, runtime slot
-  resolution, and status sweeps reuse TTL + mtime/generation-invalidated
-  snapshots, batch N-per-item lookups into one map read, avoid multi-hop shell
-  wrapper chains on hot or polling paths, and back off persistently failing or
-  timing-out targets rather than spinning CPU or flooding logs. (Serves *Vision
-  plugin-services* §Behaviors/`proportionate-cooperation-safeguards`,
+- **Shared-data locks guard short state transitions, never slow work; repeated
+  scans cache and back off.** Never hold a shared-state, record, or SQLite
+  critical-section lock across subprocess execution, Git commands, network I/O,
+  or directory walks: snapshot inputs under a short lock, compute lock-free,
+  and commit atomically (or with CAS) so background reconciliation cannot
+  starve hot-path hooks or interactive callers into `state-lock-busy` failures
+  or timeouts. Dedicated singleton, cutover, and installation ownership leases
+  (per [`graceful-daemon-cutover`](graceful-daemon-cutover.md)) remain separate
+  lifecycle-serialization primitives and do not share or block hot-path state
+  locks. Repeated discovery, runtime slot resolution, and status sweeps reuse
+  TTL + mtime/generation-invalidated snapshots, batch N-per-item lookups into
+  one map read, avoid multi-hop shell wrapper chains on hot or polling paths,
+  and back off persistently failing or timing-out targets rather than spinning
+  CPU or flooding logs. (Serves *Vision plugin-services*
+  §Behaviors/`proportionate-cooperation-safeguards`,
   §Features/`consolidated-session-hooks-and-batched-discovery`, and *Vision
   agent-worktrees* §Derived status.)
 

@@ -88,12 +88,14 @@ event). Read it before you add or change a hook.
    extension-registered `sessionStart`, `preToolUse`, `postToolUse`, and
    `sessionEnd` callbacks non-blocking, strictly time-bounded, isolated against
    non-critical errors, and cleanly torn down on shutdown or opt-out.
-10. **Keep critical sections short; never starve hooks on background locks.**
-    State, file, and SQLite locks guard brief metadata transitions only—never
-    subprocesses, `git` commands, network I/O, or directory scans. Background
-    monitors and reconcilers snapshot under a short lock, compute lock-free,
-    and publish atomically so synchronous `preToolUse`/`postToolUse` hooks do
-    not stall or degrade into `state-lock-busy` policy blindness.
+10. **Keep shared-data critical sections short; never starve hooks on
+    background locks.** Shared-state, record, and SQLite locks guard brief
+    metadata transitions only—never subprocesses, `git` commands, network I/O,
+    or directory scans. Background monitors and reconcilers snapshot under a
+    short lock, compute lock-free, and publish atomically so synchronous
+    `preToolUse`/`postToolUse` hooks do not stall or degrade into
+    `state-lock-busy` policy blindness. Dedicated singleton, cutover, and
+    installation ownership leases remain separate from hot-path state locks.
 
 ## Time budget
 
@@ -185,8 +187,12 @@ inline `hooks.json` entry), the reason and its status:
   the hook may wait for the result of one call. It is bounded as follows:
   - The hook calls the installed CLI binstub once, synchronously, with a hard
     timeout that the hook itself enforces (2 s for `preToolUse` /
-    `postToolUse`, 5 s for `sessionStart` / `sessionEnd`). The time budget
-    above does not apply to that one call; it applies to the rest of the hook.
+    `postToolUse`, 5 s for `sessionStart`, and <= 1.0 s for `sessionEnd` so
+    shell startup, call execution, and cleanup all complete inside the host's
+    1.5 s total shutdown ceiling). The time budget above does not apply to that
+    one call for `preToolUse`, `postToolUse`, or `sessionStart`, but a
+    `sessionEnd` entry—exception or not—must still finish within the host's
+    1.5 s total shutdown deadline.
   - The binstub returns the decision as the complete hook JSON response on
     stdout. The hook passes it through unchanged and does not parse it.
   - On a missing binstub, a not-ready runtime, a timeout, a non-zero exit or

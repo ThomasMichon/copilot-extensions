@@ -817,11 +817,14 @@ redundant attestation chains that obstruct legitimate communication.
 Safeguards must preserve reliability and host responsiveness rather than
 impeding the application in the name of safety:
 
-- **Locks guard short state transitions, never slow work.** State, file, and
-  database locks are never held across subprocesses, Git commands, network I/O,
-  or directory walks; background reconciliation snapshots under a short lock,
-  computes lock-free, and commits atomically so hot-path hooks and interactive
-  readers are never starved into busy-lock failures or timeouts.
+- **Shared-data locks guard short state transitions, never slow work.**
+  Shared-state, record, and database locks are never held across subprocesses,
+  Git commands, network I/O, or directory walks; background reconciliation
+  snapshots under a short lock, computes lock-free, and commits atomically so
+  hot-path hooks and interactive readers are never starved into busy-lock
+  failures or timeouts. Dedicated singleton, cutover, and installation
+  ownership leases remain separate lifecycle-serialization primitives that do
+  not block hot-path state reads.
 - **Reuse valid evidence; back off persistent failures.** Discovery, runtime
   slot resolution, and status checks cache valid snapshots behind cheap
   modification-time, generation, or TTL invalidation rather than defensively

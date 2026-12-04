@@ -191,12 +191,15 @@ specifically when reviewing a pull request, not a replacement for them.
     work that risks exceeding the host's 1.5 s shutdown budget; require bounded
     timeouts, minimal I/O, and fast degraded responses (`{}` or no-op) when a
     backing daemon or published file is missing or busy.
-  - **Aggressive / coarse lock holds:** flag any file, SQLite, or state lock
-    held across subprocess spawns, `git` commands, network I/O, or directory
-    walks. Locks guard short state transitions only (snapshot under lock,
-    compute lock-free, commit atomically or with CAS) so background
-    reconciliation cannot starve hot-path hooks into `state-lock-busy`
-    blindness or timeouts.
+  - **Aggressive / coarse shared-data lock holds:** flag any shared-state,
+    record, or SQLite critical-section lock held across subprocess spawns,
+    `git` commands, network I/O, or directory walks. Shared-data locks guard
+    short state transitions only (snapshot under lock, compute lock-free,
+    commit atomically or with CAS) so background reconciliation cannot starve
+    hot-path hooks into `state-lock-busy` blindness or timeouts. Preserve
+    dedicated singleton, cutover, and installation ownership leases (per
+    `docs/patterns/graceful-daemon-cutover.md`) that serialize lifecycle
+    transitions without blocking hot-path readers.
   - **Defensive uncached refreshes & backoff-free polling:** flag polling loops
     or repeated handlers that re-walk directories, re-resolve plugin/slot paths
     (`realpath`/`stat`), re-read drop-in registries, or re-run `git` checks

@@ -206,7 +206,13 @@ Do **not** add per-plugin `bootstrap-check`, `register-*`, or
   per-session facts retain `scripts/write_session_guidance.py` (and standalone
   fallback scripts), invoked concurrently by `agent-worktrees`'
   `session_dynamic_guidance.py` under one bounded deadline with TTL caching
-  for stable repo/machine-scoped outputs.
+  for stable repo/machine-scoped outputs. Register any new dynamic-guidance
+  plugin in **both** `DYNAMIC_PLUGIN_SPECS`
+  (`plugins/agent-worktrees/scripts/session_dynamic_guidance.py`) and
+  `_DYNAMIC_GUIDANCE_PLUGINS`
+  (`plugins/agent-worktrees/scripts/session_catalog_consolidator.py`) so the
+  dynamic runner executes it and the static catalog consolidator does not
+  overwrite or substitute a static catalog for it.
 - **No `bootstrap-check` hooks:** explicit installers and updates own runtime
   installation and version reconciliation; missing runtimes fail with a clear
   diagnostic on command invocation instead of running checks at `sessionStart`.

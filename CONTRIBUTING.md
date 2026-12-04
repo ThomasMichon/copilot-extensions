@@ -635,9 +635,11 @@ cardinality, blocking stages, process/network/tree/history work, lock scope,
 evidence reuse/invalidation/backoff, and reproducible measurement. Follow
 [performance measurement](docs/patterns/performance-measurement.md).
 Avoid adding slowness in the name of safety:
-- Never hold a file, SQLite, or state lock across subprocesses, Git, network
-  I/O, or directory walks (snapshot under a short lock, compute lock-free,
-  commit atomically or with CAS).
+- Never hold a shared-state, record, or SQLite critical-section lock across
+  subprocesses, Git, network I/O, or directory walks (snapshot under a short
+  lock, compute lock-free, commit atomically or with CAS); keep dedicated
+  singleton, cutover, and installation ownership leases separate from hot-path
+  state locks.
 - Cache repeated discovery, slot resolution, and classification results behind
   TTL + mtime/generation fingerprints, and apply backoff to persistently
   failing or timing-out targets instead of spinning on every poll cycle.

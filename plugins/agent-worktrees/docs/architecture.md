@@ -322,13 +322,16 @@ global binstub's first-use `provision` fallback, and provides the
   `scripts/runtime_install_publication.py` (`HOOKS`), and
   `scripts/uninstall-profile.json` (`bin_entries`), enforced by
   `tests/test_session_dynamic_guidance.py`.
-- **Short critical sections & non-blocking hot paths:** `status-monitor` and
-  background reconciliation must never hold shared state locks across Git
-  commands, subprocesses, or directory walks (snapshot under a short lock,
-  compute lock-free, commit atomically), and must cache/back off persistently
-  failing worktree classifications so `preToolUse`, `postToolUse`, and
-  `sessionEnd` hooks are never starved into `state-lock-busy` errors or host
-  shutdown-budget aborts.
+- **Hot-path lock & shutdown-budget requirements (ongoing convergence):**
+  shared-data locks in `status-monitor` and background reconciliation are
+  required to protect short state transitions only—never Git commands,
+  subprocesses, or directory walks (snapshot under a short lock, compute
+  lock-free, commit atomically; dedicated singleton/cutover leases stay
+  separate)—and persistently failing worktree classifications must be cached
+  and backed off so `preToolUse`, `postToolUse`, and `sessionEnd` hooks are
+  not starved into `state-lock-busy` errors or 1.5 s shutdown-budget aborts.
+  Current legacy paths such as pane reconciliation under `state_lock` and
+  cold-Python `sessionEnd` teardown remain active convergence targets.
 
 ### Installation-cell runtime selection
 

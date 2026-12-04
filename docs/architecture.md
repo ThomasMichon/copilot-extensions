@@ -183,15 +183,21 @@ Across `copilot-extensions`, `agent-worktrees` owns the **single** runtime
    than dropping the file at 4 KiB. Deployed helper scripts are kept in parity
    across `install.ps1`, `install.sh`, `installer.py`,
    `runtime_install_publication.HOOKS`, and `uninstall-profile.json`.
-5. **Hot-path lock, batching, and shutdown-budget discipline.**
-   `preToolUse`, `postToolUse`, `sessionEnd`, and background daemon loops obey
+5. **Hot-path lock, batching, and shutdown-budget requirements (ongoing
+   convergence).** `preToolUse`, `postToolUse`, `sessionEnd`, and background
+   daemon loops are governed by
    [hook architecture](patterns/hook-architecture.md) and
-   [cold-spawn latency budget](patterns/cold-spawn-latency-budget.md): locks
-   protect short state transitions only (never held across Git, subprocesses,
-   network, or scans so hooks do not starve into `state-lock-busy`), repeated
-   scans cache with mtime/TTL invalidation and back off persistent failures,
-   lookups batch instead of spawning N per-item CLIs or multi-hop shell
-   wrappers, and `sessionEnd` stays inside Copilot CLI's 1.5 s shutdown budget.
+   [cold-spawn latency budget](patterns/cold-spawn-latency-budget.md):
+   shared-data locks must protect short state transitions only (never held
+   across Git, subprocesses, network, or scans so hooks do not starve into
+   `state-lock-busy`; dedicated singleton/cutover leases remain separate),
+   repeated scans should cache with mtime/TTL invalidation and back off
+   persistent failures, lookups should batch instead of spawning N per-item
+   CLIs or multi-hop shell wrappers, and `sessionEnd` must fit inside Copilot
+   CLI's 1.5 s shutdown budget. **Current adoption remains partial:** some
+   existing daemon paths (such as `status-monitor` pane reconciliation under
+   `state_lock` and cold-Python `sessionEnd` teardown) are still converging
+   toward these requirements.
 
 Agent Machines' Windows shim delegates to its plugin-owned payload runtime
 dispatcher. That dispatcher owns first-use installer output and result
