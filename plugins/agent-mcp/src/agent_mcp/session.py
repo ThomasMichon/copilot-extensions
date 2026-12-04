@@ -19,12 +19,19 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 from .auth import build_injector
+from .auth.base import CredentialUnavailableError
 from .config import BridgeConfig
 from .decorators import BridgeContext, build_decorators
 from .pipeline import Pipeline, UpstreamClient, error_response, is_request
 from .transports import build_transport
+from .transports.base import Transport
+
+if TYPE_CHECKING:
+    from .checkpoint import Binding
+    from .routing import RoutedCore
 
 log = logging.getLogger("agent-mcp.session")
 
@@ -33,7 +40,7 @@ log = logging.getLogger("agent-mcp.session")
 # May be sync or async -- an async sink (returning an awaitable) is awaited, the
 # same convention BridgeContext.emit_to_client and UpstreamClient already use, so
 # a caller can apply write flow control (e.g. awaiting a socket drain).
-ClientSink = Callable[[dict], Awaitable[None] | None]
+ClientSink = Callable[[dict[str, Any]], Awaitable[None] | None]
 
 
 class BridgeSession:
@@ -49,20 +56,20 @@ class BridgeSession:
         cfg: BridgeConfig,
         write_to_client: ClientSink,
         *,
-        transport=None,
-        checkpoint_binding=None,
-        resume: dict | None = None,
+        transport: Transport | None = None,
+        checkpoint_binding: Binding | None = None,
+        resume: dict[str, Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self._write = write_to_client
         self._transport = transport
         self._checkpoint_binding = checkpoint_binding
-        self._checkpoint_identity = None
+        self._checkpoint_identity: str | None = None
         self._resume = resume
         self._client: UpstreamClient | None = None
         self._pipeline: Pipeline | None = None
-        self._tasks: set[asyncio.Task] = set()
-        self._router = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._router: RoutedCore | None = None
 
     @property
     def decorator_count(self) -> int:
@@ -83,7 +90,7 @@ class BridgeSession:
         """Build the injector + transport + upstream client + pipeline, connect."""
         restored = None
         if self._checkpoint_binding is not None:
-            self._checkpoint_identity = self._checkpoint_binding.identity(self.cfg)
+            self._checkpoint_identity = self._checkpoint_binding.identity(self.cfg)  # type: ignore[no-untyped-call]
         if self._resume is not None:
             from . import checkpoint as cp
 
@@ -128,10 +135,19 @@ class BridgeSession:
                 f"upstream transport did not start within {self.cfg.timeout}s"
             ) from exc
 
-    async def _dispatch(self, msg: dict) -> None:
+    async def _dispatch(self, msg: dict[str, Any]) -> None:
         assert self._pipeline is not None
         try:
             resp = await self._pipeline.handle(msg)
+        except CredentialUnavailableError as exc:
+            # E.g. a decorator's catalog fetch hit the transport's refusal to
+            # send anonymously: answer with that tagged cause, not a generic error.
+            log.error("pipeline error: %s", exc)
+            resp = (
+                {"jsonrpc": "2.0", "id": msg.get("id"), "error": exc.rpc_error()}
+                if is_request(msg)
+                else None
+            )
         except Exception as exc:  # never let one request kill the session
             log.error("pipeline error: %s", exc)
             resp = error_response(msg, f"bridge error: {exc}") if is_request(msg) else None
@@ -143,7 +159,7 @@ class BridgeSession:
             if res is not None:
                 await res
 
-    def submit(self, msg: dict) -> asyncio.Task:
+    def submit(self, msg: dict[str, Any]) -> asyncio.Task[None]:
         """Dispatch a client->server message concurrently; reply goes to the sink."""
         task = asyncio.create_task(self._dispatch(msg))
         self._tasks.add(task)
@@ -157,7 +173,7 @@ class BridgeSession:
             await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
             self._tasks.difference_update(task for task in tasks if task.done())
 
-    def checkpoint(self) -> dict:
+    def checkpoint(self) -> dict[str, Any]:
         """Export quiescent single-upstream data for this custody session only."""
         from . import checkpoint as cp
 
@@ -169,7 +185,7 @@ class BridgeSession:
             or self._router is not None
         ):
             raise cp.CheckpointRefused("session has not quiesced with qualified custody")
-        if self._checkpoint_binding.identity(self.cfg) != self._checkpoint_identity:
+        if self._checkpoint_binding.identity(self.cfg) != self._checkpoint_identity:  # type: ignore[no-untyped-call]
             raise cp.CheckpointRefused("execution context changed after upstream admission")
         return cp.envelope(
             self.cfg,

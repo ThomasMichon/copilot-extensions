@@ -16,11 +16,16 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from ..auth.base import AuthInjector
 from ..config import BridgeConfig
 
-MessageHandler = Callable[[dict], Awaitable[None] | None]
+MessageHandler = Callable[[dict[str, Any]], Awaitable[None] | None]
+
+
+class AdmissionTimeoutError(TimeoutError):
+    """Credential priming could not start before the caller's deadline."""
 
 
 class Transport(abc.ABC):
@@ -35,7 +40,7 @@ class Transport(abc.ABC):
         """Register the callback for server->client messages."""
         self._emit = handler
 
-    async def _emit_message(self, msg: dict) -> None:
+    async def _emit_message(self, msg: dict[str, Any]) -> None:
         if self._emit is None:
             return
         result = self._emit(msg)
@@ -46,8 +51,29 @@ class Transport(abc.ABC):
         """Establish the upstream connection (no-op for stateless transports)."""
         return None
 
+    async def prime_credentials(self, *, admission_timeout: float | None = None) -> float:
+        """Acquire (and cache) upstream credentials before a bounded request.
+
+        Callers that impose their own deadline on a request prime first, so a
+        slow credential source is bounded by the injector's own timeouts and
+        failure tracking rather than cancelled mid-acquisition by an
+        equal-length request deadline.
+
+        Waiting to *start* priming (e.g. queueing behind another in-flight
+        request) is not acquisition: it is bounded by ``admission_timeout``
+        (raising :class:`AdmissionTimeoutError`) and the seconds spent waiting
+        are returned so the caller can deduct them from its own deadline.
+
+        No-op by default: only transports that attach credentials to every
+        request (HTTP) override this. Stdio and CLI transports acquire at
+        child spawn and handle requests that never reach a child (e.g. CLI
+        discovery answered locally) or fall back to the ambient environment,
+        so priming them here would add latency or fail requests needlessly.
+        """
+        return 0.0
+
     @abc.abstractmethod
-    async def send(self, msg: dict) -> None:
+    async def send(self, msg: dict[str, Any]) -> None:
         """Forward a client->server JSON-RPC message upstream."""
 
     async def end_input(self) -> None:

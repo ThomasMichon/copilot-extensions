@@ -24,16 +24,27 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from . import __version__
 from . import protocol as proto
 from .auth import build_injector
+from .auth.base import (
+    CREDENTIAL_UNAVAILABLE_DATA,
+    CredentialUnavailableError,
+    is_credential_unavailable,
+)
 from .config import BridgeConfig, ToolFilter
 from .decorators import build_decorators
 from .decorators._catalog import fetch_all_tools
 from .decorators.base import BridgeContext
 from .pipeline import Pipeline, UpstreamClient
-from .transports import Transport, build_transport
+from .routing_errors import RoutingError
+from .transports import AdmissionTimeoutError, Transport, build_transport
+
+if TYPE_CHECKING:
+    from .auth import AuthInjector
+    from .routing import RoutedCore
 
 log = logging.getLogger("agent-mcp.client")
 
@@ -58,7 +69,7 @@ class UpstreamError(RuntimeError):
         self.data = data
 
 
-def filter_tools(tools: list[dict], flt: ToolFilter) -> list[dict]:
+def filter_tools(tools: list[dict[str, Any]], flt: ToolFilter) -> list[dict[str, Any]]:
     """Apply the bridge config's allow/deny filter to a raw tool list."""
     if not flt.active:
         return list(tools)
@@ -102,6 +113,11 @@ class OneShotSession:
     holds the last-entered stage name, so a caller that catches an exception
     from ``__aenter__`` can read ``session.stage`` to learn which connectivity
     layer actually failed (used by ``agent-mcp diagnose``).
+
+    An ``injector`` may also be supplied so a caller that retries opens (the
+    ``serve`` warm pool) keeps one injector -- and so its credential-failure
+    cooldown -- across sessions instead of re-running a failing source on every
+    attempt. :attr:`injector` exposes the one in use after ``__aenter__``.
     """
 
     def __init__(
@@ -109,14 +125,16 @@ class OneShotSession:
         cfg: BridgeConfig,
         *,
         transport: Transport | None = None,
+        injector: AuthInjector | None = None,
         on_stage: Callable[[str], None] | None = None,
     ) -> None:
         self.cfg = cfg
         self._transport = transport
+        self._injector = injector
         self._client: UpstreamClient | None = None
         self._ctx: BridgeContext | None = None
         self._pipeline: Pipeline | None = None
-        self._server_info: dict = {}
+        self._server_info: dict[str, Any] = {}
         # Negotiated era: ``_modern`` True once we've settled on a per-request
         # metadata revision; ``_protocol_version`` is the concrete revision we
         # then stamp on / speak.
@@ -124,7 +142,12 @@ class OneShotSession:
         self._protocol_version: str = proto.LEGACY
         self._on_stage = on_stage
         self.stage: str = "init"
-        self._router = None
+        self._router: RoutedCore | None = None
+
+    @property
+    def injector(self) -> AuthInjector | None:
+        """The auth injector this session built or was given (``None`` if routed/unopened)."""
+        return self._injector
 
     def _set_stage(self, name: str) -> None:
         self.stage = name
@@ -145,7 +168,8 @@ class OneShotSession:
             self._set_stage("ready")
             return self
         self._set_stage("auth")
-        injector = build_injector(self.cfg)
+        injector = self._injector or build_injector(self.cfg)
+        self._injector = injector
         self._set_stage("transport-connect")
         transport = self._transport or build_transport(self.cfg, injector)
         self._transport = transport
@@ -336,7 +360,7 @@ class OneShotSession:
         # The initialized notification has no id and expects no reply.
         await self._request({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def _prepare(self, msg: dict) -> dict:
+    def _prepare(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Adapt a copy to the upstream era without changing caller metadata."""
         msg = dict(msg)
         params = msg.get("params")
@@ -364,7 +388,7 @@ class OneShotSession:
             raise RuntimeError("OneShotSession used outside its async context")
         return self._client
 
-    async def _pipeline_core(self, msg: dict) -> dict | None:
+    async def _pipeline_core(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """The ``Next``-shaped upstream core for :attr:`_pipeline` -- identical
         request stamping/timeout handling as a direct :meth:`_request`, so a
         decorator's own upstream calls (e.g. ``gate``'s preflight) behave the
@@ -376,31 +400,68 @@ class OneShotSession:
             raise RuntimeError("OneShotSession used outside its async context")
         return self._pipeline
 
-    async def _request(self, msg: dict) -> dict | None:
+    async def _request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Send one upstream request under a bounded timeout.
 
         Unlike the long-lived bridge, a one-shot must never block forever on a
         dead or silent upstream (a crashed stdio child, a hung endpoint). A
         request that carries an ``id`` is bounded by ``cfg.timeout``; a
         notification (no reply expected) is sent without waiting.
+
+        Credentials are primed *before* that deadline starts: credential
+        sources carry their own timeouts (equal to ``cfg.timeout`` by default),
+        so acquiring inside the request deadline would cancel a hung source just
+        before it could time out and record why -- surfacing a generic upstream
+        timeout and bypassing the negative cache on the next request. Waiting to
+        *start* priming (queued behind another request on the same transport)
+        is not acquisition: it shares ``cfg.timeout`` with the send, so a queued
+        request still fails within its deadline.
+
+        A credential failure (while priming, or the transport's locally tagged
+        refusal to send anonymously) raises :class:`UpstreamError` carrying the
+        cause, so callers that read only ``result`` -- e.g. ``tools/list``
+        pagination -- cannot mistake it for an empty upstream answer.
         """
         client = self._need_client()
         if msg.get("id") is None:
             return await client.request(msg)
+        method = str(msg.get("method", "request"))
+        timed_out = f"{method}: upstream did not respond within {self.cfg.timeout}s"
+        waited = 0.0
+        if self._transport is not None:
+            try:
+                waited = await self._transport.prime_credentials(
+                    admission_timeout=self.cfg.timeout)
+            except AdmissionTimeoutError as exc:
+                raise UpstreamError(timed_out) from exc
+            except CredentialUnavailableError as exc:
+                # Same sanitized cause (and tag) as the transport's refusal to
+                # send, so a first failure reads like its negatively cached retries.
+                log.error("not sending %s upstream: %s", method, exc)
+                raise UpstreamError(f"{method}: {exc}", code=-32603,
+                                    data=dict(CREDENTIAL_UNAVAILABLE_DATA)) from exc
+            except Exception as exc:
+                log.error("upstream send failed: %s", exc)
+                if isinstance(exc, RoutingError):  # keep its routed contract code/data
+                    raise UpstreamError(f"{method}: {exc}", code=exc.code,
+                                        data=exc.data) from exc
+                raise UpstreamError(f"{method}: upstream send failed: {exc}", code=-32603,
+                                    data=dict(CREDENTIAL_UNAVAILABLE_DATA)) from exc
         try:
-            return await asyncio.wait_for(client.request(msg), timeout=self.cfg.timeout)
+            resp = await asyncio.wait_for(client.request(msg),
+                                          timeout=max(self.cfg.timeout - waited, 0.0))
         except (TimeoutError, asyncio.TimeoutError) as exc:
-            method = msg.get("method", "request")
-            raise UpstreamError(
-                f"{method}: upstream did not respond within {self.cfg.timeout}s"
-            ) from exc
+            raise UpstreamError(timed_out) from exc
+        if isinstance(resp, dict) and is_credential_unavailable(resp.get("error")):
+            _raise_error(resp["error"], context=method)
+        return resp
 
-    async def _paginated_request(self, msg: dict) -> dict | None:
+    async def _paginated_request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """The ``Next``-shaped callable handed to :func:`fetch_all_tools`."""
         return await self._request(self._prepare(msg))
 
     @property
-    def server_info(self) -> dict:
+    def server_info(self) -> dict[str, Any]:
         """The upstream's ``serverInfo`` from initialize/discover (may be empty)."""
         return self._server_info
 
@@ -414,7 +475,7 @@ class OneShotSession:
         """Whether the upstream negotiated a modern (per-request metadata) era."""
         return self._modern
 
-    async def list_tools(self) -> list[dict]:
+    async def list_tools(self) -> list[dict[str, Any]]:
         """Fetch the full (paginated) upstream catalog, honoring the tool filter."""
         if self._router is not None:
             return await self._routed_tools()
@@ -424,17 +485,19 @@ class OneShotSession:
         tools = await fetch_all_tools(self._paginated_request, self._ctx)
         return filter_tools(tools, self.cfg.tools)
 
-    async def list_tools_checked(self) -> list[dict]:
+    async def list_tools_checked(self) -> list[dict[str, Any]]:
         """Like :meth:`list_tools`, but raises :class:`UpstreamError` on any
         malformed or error ``tools/list`` response instead of silently
         truncating the catalog.
 
         :func:`agent_mcp.decorators._catalog.fetch_all_tools` treats *any*
         response missing a well-formed top-level ``result`` -- a genuine
-        JSON-RPC ``error``, a non-dict response, or a ``result`` that isn't a
-        mapping -- as "no more pages" and returns whatever it already
-        collected (possibly an empty list). That's the right lenient default
-        for a live decorator (``defer``/``code-mode``) mid-session, but it
+        upstream JSON-RPC ``error``, a non-dict response, or a ``result`` that
+        isn't a mapping -- as "no more pages" and returns whatever it already
+        collected (possibly an empty list); only the transport's locally tagged
+        credential-unavailable error is raised instead. That's the right
+        lenient default for a live decorator (``defer``/``code-mode``)
+        mid-session, but it
         means a caller that needs to know the catalog fetch itself *failed*
         (``agent-mcp diagnose``) cannot tell a healthy empty catalog from a
         broken one via :meth:`list_tools` alone. This variant duplicates the
@@ -446,7 +509,7 @@ class OneShotSession:
         client = self._need_client()
         if self._ctx is None:
             raise RuntimeError("OneShotSession used outside its async context")
-        tools: list[dict] = []
+        tools: list[dict[str, Any]] = []
         cursor: str | None = None
         for _ in range(100):  # same safety bound as fetch_all_tools' _PAGE_LIMIT
             params: dict[str, str] = {"cursor": cursor} if cursor else {}
@@ -481,15 +544,15 @@ class OneShotSession:
             raise UpstreamError("routing compatibility error: catalog pagination exceeds bound")
         return filter_tools(tools, self.cfg.tools)
 
-    async def _routed_tools(self) -> list[dict]:
-        from .routing_errors import RoutingError
-
+    async def _routed_tools(self) -> list[dict[str, Any]]:
+        if self._router is None:
+            raise RuntimeError("OneShotSession is not routed")
         try:
             return filter_tools(await self._router.catalog(), self.cfg.tools)
         except RoutingError as exc:
             raise UpstreamError(str(exc), code=exc.code, data=exc.data) from exc
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Invoke one tool; return the ``tools/call`` result mapping.
 
         Raises :class:`UpstreamError` on a JSON-RPC error. A tool that reports a
@@ -528,7 +591,7 @@ def _raise_error(error: object, *, context: str) -> None:
     raise UpstreamError(f"{context}: {error}")
 
 
-def result_text(result: dict) -> str:
+def result_text(result: dict[str, Any]) -> str:
     """Concatenate the text ``content`` blocks of a ``tools/call`` result.
 
     Raw passthrough: the upstream's text content verbatim, joined by newlines.
@@ -542,7 +605,7 @@ def result_text(result: dict) -> str:
     return "\n".join(parts)
 
 
-def result_structured(result: dict) -> object | None:
+def result_structured(result: dict[str, Any]) -> object | None:
     """The upstream-advertised structured output, if any (never synthesized).
 
     Returns ``structuredContent`` when the tool provides it; otherwise ``None``.
@@ -553,6 +616,6 @@ def result_structured(result: dict) -> object | None:
     return sc if sc is not None else None
 
 
-def result_is_error(result: dict) -> bool:
+def result_is_error(result: dict[str, Any]) -> bool:
     """Whether the tool reported a semantic failure (``isError: true``)."""
     return bool(result.get("isError"))
