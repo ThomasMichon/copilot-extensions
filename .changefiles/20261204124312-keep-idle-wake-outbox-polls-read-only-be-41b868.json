@@ -1,0 +1,9 @@
+{
+  "comment": "Keep idle wake outbox polls read-only beside queue writers",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

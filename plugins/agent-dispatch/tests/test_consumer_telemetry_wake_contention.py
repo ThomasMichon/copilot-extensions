@@ -105,3 +105,39 @@ def test_verification_poll_without_eligible_work_keeps_its_read_only_path(
         assert queue.recover_inflight_verification_requests(now=now) == 0
         assert queue.claim_due_verification_request(now=now) is None
         assert writer.in_transaction
+
+
+@pytest.mark.parametrize(
+    ("operation", "status", "not_before", "send_state", "expires_at"),
+    (
+        ("claim_due_wake", "pending", 2000.0, None, None),
+        ("recover_inflight_wakes", "delivering", 0.0, "pending", 999.0),
+        ("recover_inflight_wakes", "delivering", 0.0, "unknown", 999.0),
+        ("recover_inflight_wakes", "delivering", 0.0, None, 2000.0),
+    ),
+    ids=("future-pending", "pending-send", "unknown-send", "unexpired-lease"),
+)
+def test_wake_poll_without_eligible_work_keeps_its_read_only_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+    status: str, not_before: float, send_state: str | None, expires_at: float | None,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    with queue._connect() as conn:
+        conn.execute(
+            "INSERT INTO wake_outbox "
+            "(id, task_id, generation, wake_seq, owner, status, not_before, "
+            "created_at, updated_at, execution_send_state, delivery_expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("wake-1", "task-1", 1, 1, "host/wt", status, not_before,
+             900.0, 900.0, send_state, expires_at),
+        )
+    monkeypatch.setattr(queue_module, "_BUSY_TIMEOUT_MS", 100)
+    with queue._connect() as writer:
+        before = tuple(writer.execute("SELECT * FROM wake_outbox").fetchone())
+        writer.execute("BEGIN IMMEDIATE")
+        if operation == "recover_inflight_wakes":
+            assert queue.recover_inflight_wakes(now=1000.0) == 0
+        else:
+            assert queue.claim_due_wake(now=1000.0) is None
+        assert writer.in_transaction
+        assert tuple(writer.execute("SELECT * FROM wake_outbox").fetchone()) == before
