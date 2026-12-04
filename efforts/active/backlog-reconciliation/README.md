@@ -6080,11 +6080,13 @@ sources, transferring owners or turning partial/planning gains into completion.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
   The [bounded current-source completion](journal/2026/12.03-bounded-current-source-completions.md)
-  independently verifies #15295 CLOSED/COMPLETED for actual #15296 delivery,
-  with one spent final unit and one retirement credit. Its paired 19:05:31
-  PST snapshot is 641 OPEN: 278 original and 363 inflow, after three metadata
-  arrivals and that one completion since 639. Four other new whole originals
-  remain research candidates, not inferred fulfilled from merged-PR references.
+  independently verifies #15295 and #15297 CLOSED/COMPLETED for actual
+  #15296/#15299 delivery, with one spent final unit and credit each.
+  The paired 20:20:47 PST snapshot is 640 OPEN, 278 original and 362 inflow,
+  after the earlier 641 frame and separately verified #15297 completion;
+  no arrival or external departure is omitted. Three other primary originals
+  retain unverified whole fulfillment; their merged references are not fixes
+  by themselves.
   The [December 3 reviewed publication](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-reviewed-publication)
   merged the finite audit in #15289 after current-head Copilot approval and
   successful required CI. The [guarded actual corrections](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-guarded-corrections)
