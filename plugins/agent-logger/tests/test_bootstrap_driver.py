@@ -33,12 +33,10 @@ def test_logger_bootstrap_has_no_outer_installer_owner(suffix: str) -> None:
 
 def test_logger_preserves_deadlines_and_independent_hook_owners() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
-    assert len(hooks) == 1
-    assert [hook["timeoutSec"] for hook in hooks] == [45]
+    assert hooks == []
     assert "bootstrap-check" not in json.dumps(hooks)
     assert "register-cold-store-provider" not in json.dumps(hooks)
-    for shell, suffix in (("powershell", "ps1"), ("bash", "sh")):
-        assert f"write-session-guidance.{suffix}" in hooks[0][shell]
+    assert "write-session-guidance" not in json.dumps(hooks)
 
 
 @pytest.mark.skipif(

@@ -601,5 +601,100 @@ print(json.dumps({"ok": True, "namespaces": sorted(r1.manifests), "cold_store": 
             self.assertTrue(payload["ok"])
 
 
+class TestPhase3StaticCatalogSingleHookE2E(unittest.TestCase):
+    """End-to-end regression guards for Phase 3 static catalog & single-hook launcher (#15385)."""
+
+    STATIC_CATALOG_PLUGINS = (
+        "agent-bridge",
+        "agent-containers",
+        "agent-logger",
+        "agent-machines",
+        "agent-mcp",
+        "agent-pull-requests",
+        "agent-vault",
+    )
+
+    def test_static_catalog_plugins_retire_write_session_guidance_hooks(self) -> None:
+        for plugin in self.STATIC_CATALOG_PLUGINS:
+            pdir = PLUGINS_DIR / plugin
+            hooks_doc = json.loads((pdir / "hooks.json").read_text(encoding="utf-8"))
+            session_start = (hooks_doc.get("hooks") or {}).get("sessionStart") or []
+            self.assertNotIn(
+                "write-session-guidance",
+                json.dumps(session_start),
+                f"{plugin} must not wire per-plugin write-session-guidance in sessionStart",
+            )
+            self.assertTrue(
+                (pdir / "instruction-projections.json").is_file(),
+                f"{plugin} must ship a declarative instruction-projections.json",
+            )
+            pointer = (pdir / "instructions" / "session-guidance.instructions.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn(f".local/bin/{plugin}", pointer)
+
+    def test_single_hook_consolidator_materializes_launchers_and_catalogs_e2e(self) -> None:
+        consolidator_script = (
+            PLUGINS_DIR / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py"
+        )
+        self.assertTrue(consolidator_script.is_file())
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        probe = r"""
+import importlib.util, json, os, sys
+from pathlib import Path
+
+script = Path(os.environ["CE_CONSOLIDATOR"])
+spec = importlib.util.spec_from_file_location("consolidator_e2e", script)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+
+home = Path(os.environ["HOME"])
+plugins_root = Path(os.environ["CE_PLUGINS_ROOT"])
+copilot_dir = home / ".copilot"
+copilot_dir.mkdir(parents=True, exist_ok=True)
+enabled = {}
+for pdir in plugins_root.iterdir():
+    if (pdir / "plugin.json").is_file():
+        enabled[f"{pdir.name}@copilot-extensions"] = True
+(copilot_dir / "settings.json").write_text(json.dumps({"enabledPlugins": enabled}), encoding="utf-8")
+os.environ["COPILOT_HOME"] = str(copilot_dir)
+res = mod.materialize_session_launchers_and_catalogs(
+    "e2e-session-01",
+    home=home,
+    plugins_root=plugins_root,
+    windows=(os.name == "nt"),
+)
+assert res is not None
+cmd_ids = sorted(c.command_id for c in res.commands)
+written = sorted(res.written_guidance)
+index = home / ".copilot" / "session-state" / "e2e-session-01" / "instructions" / "copilot-extensions" / "command-catalog.instructions.md"
+assert index.is_file()
+print(json.dumps({"ok": True, "commands": cmd_ids, "written": written, "bin_dir": str(res.bin_dir)}))
+"""
+        with tempfile.TemporaryDirectory(prefix="ce-p3-e2e-") as raw_tmp:
+            home = Path(raw_tmp) / "home"
+            home.mkdir()
+            env = _base_subprocess_env(home)
+            env["CE_CONSOLIDATOR"] = str(consolidator_script)
+            env["CE_PLUGINS_ROOT"] = str(PLUGINS_DIR)
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", probe],
+                cwd=home,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                creationflags=creationflags,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+            for plugin in self.STATIC_CATALOG_PLUGINS:
+                self.assertIn(plugin, payload["commands"])
+                self.assertIn(plugin, payload["written"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
