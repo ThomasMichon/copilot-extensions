@@ -1,0 +1,105 @@
+{
+  "schema": "backlog-reconciliation.bounded-source-completions/v1",
+  "attribution": "The following contribution was assisted using Copilot.",
+  "parent": "../README.md",
+  "narrative": "../journal/2026/12.03-bounded-current-source-completions.md",
+  "scope": "One independently verified already-delivered source completion and current metadata accounting, not implementation, installed-host proof or universal campaign completion.",
+  "new_whole_originals_read": [15295, 15297, 15302, 15303, 15308],
+  "complete_existing_comments_read": 1,
+  "complete_current_roster_members": 15,
+  "actual_creator_editor_history_and_discussion_qualification_before_text": true,
+  "completed": [
+    {
+      "issue": 15295,
+      "actual_state": "CLOSED",
+      "actual_state_reason": "COMPLETED",
+      "actual_acknowledgment": 7399578401,
+      "independently_verified_at_utc": "2026-12-04T03:00:27.811862+00:00",
+      "actual_delivering_pr": 15296,
+      "actual_delivering_head": "e0d52d99f73d54c1afc65193396daaa133f3ebaa",
+      "actual_delivering_merge": "477bbf513338d248801adf3654a82f44bb54fb3f",
+      "actual_head_copilot_approval": 6165180435,
+      "delivering_pr_explicitly_requests_this_issue_completion": true,
+      "actual_source_line_publication_origins": [11526, 15296],
+      "actual_publication_authors_and_edit_histories_qualified": true,
+      "commit_author_identity_not_a_source_filter": true,
+      "whole_source_files_read": [
+        {
+          "path": "plugins/agent-bridge/src/agent_bridge/status_runtime.py",
+          "lines": 125,
+          "blob": "b8dc2137e57a339c5f469ea5a20f5d5fab527f48"
+        },
+        {
+          "path": "plugins/agent-bridge/tests/test_host_status_idle.py",
+          "lines": 87,
+          "blob": "c4a6b65761acb65bdefca073693a323190b9435a"
+        }
+      ],
+      "source_head_actual_merge_studied_dev_and_fetched_main_blobs_match": true,
+      "studied_dev_snapshot": "fcd788b55f6cbfb230545d326419c5c59e24e875",
+      "fetched_main_snapshot": "c1add98aca6251281af3dd2243061a63e6d47d04",
+      "final_source_contexts_complete": 28,
+      "latest_premerge_guard_unit_pr_and_source_checks_succeeded": true,
+      "earlier_attribution_failure_retained": {
+        "conclusion": "FAILURE",
+        "completed_at_utc": "2026-12-03T09:23:47Z",
+        "superseding_success_completed_at_utc": "2026-12-03T09:26:01Z",
+        "actual_source_merge_at_utc": "2026-12-03T09:32:44Z",
+        "not_all_observed_contexts_called_green": true
+      },
+      "actual_source_review_threads": 0,
+      "reported_tests_passed": 29,
+      "reported_reverted_fix_negative_control_failed": true,
+      "reported_tests_not_reexecuted_by_this_campaign": true,
+      "one_distinct_final_verification_unit_spent": true,
+      "acknowledgment_independently_read_back_before_close": true,
+      "original_title_body_and_prior_claim_comment_preserved": true,
+      "assignments_labels_and_milestone_preserved": true,
+      "new_closures": 1,
+      "new_retirement_credit": 1,
+      "not_a_new_implementation_or_installed_host_measurement": true,
+      "roster_reader_7948_and_watchdog_observation_outside_this_change": true,
+      "source_or_resource_custody_released": false
+    }
+  ],
+  "other_qualified_originals_pending_technical_assessment": [
+    15297, 15302, 15303, 15308
+  ],
+  "pending_case_boundaries": {
+    "15297": "Reconcile the later #15309 follow-up before judging the bounded cache/lock fix.",
+    "15302": "Verify the actual current import names and contract fixture, not merely a merged PR reference.",
+    "15303": "Retain all five original test-file outcomes, including the joined-mux Windows failures; shared delivering metadata alone is not full fulfillment.",
+    "15308": "Require the requested I/O attribution and fresh-discovery preservation, not only a lazy-import claim."
+  },
+  "paired_post_completion_census": {
+    "observed_local": "2026-12-03T19:05:31.327092-08:00",
+    "whole_open": 641,
+    "original_cohort_open": 278,
+    "inflow_open": 363,
+    "current_member_creators": 544,
+    "other_creators": 97,
+    "fixed_original_baseline": 1458,
+    "fixed_checkpoint": 729,
+    "below_checkpoint": 88,
+    "complete_equal_issue_passes": 2,
+    "pages_per_pass": [7, 7],
+    "complete_equal_roster_members": 15,
+    "full_metadata_identical": true,
+    "prior_whole_open": 639,
+    "prior_frame": "citation-restoration-outcomes-20261203.json",
+    "arrivals_metadata_only": [15388, 15390, 15392],
+    "verified_campaign_departures": [15295],
+    "external_departures": [],
+    "exact_public_composition_matches_complete_provider_issue_set": true,
+    "new_arrival_title_or_body_reads": 0,
+    "creator_classification_is_not_text_or_automation_report_admission": true,
+    "new_campaign_retirement_credit": 1
+  },
+  "new_product_or_native_execution_by_this_campaign": 0,
+  "deployment_or_live_repair": 0,
+  "source_copy_or_resource_holds_released": false,
+  "other_spent_procedures_renewed": false,
+  "remaining_plan_gates": 5,
+  "remaining_global_validation_gates": 10,
+  "effort_done": false
+}

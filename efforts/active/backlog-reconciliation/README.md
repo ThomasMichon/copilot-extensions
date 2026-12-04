@@ -6079,6 +6079,12 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [bounded current-source completion](journal/2026/12.03-bounded-current-source-completions.md)
+  independently verifies #15295 CLOSED/COMPLETED for actual #15296 delivery,
+  with one spent final unit and one retirement credit. Its paired 19:05:31
+  PST snapshot is 641 OPEN: 278 original and 363 inflow, after three metadata
+  arrivals and that one completion since 639. Four other new whole originals
+  remain research candidates, not inferred fulfilled from merged-PR references.
   The [December 3 reviewed publication](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-reviewed-publication)
   merged the finite audit in #15289 after current-head Copilot approval and
   successful required CI. The [guarded actual corrections](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-guarded-corrections)
@@ -6278,11 +6284,12 @@ sources, transferring owners or turning partial/planning gains into completion.
   accepted receiving relation, implementation assignment or closure is claimed.
 - [ ] Coalesce thematic duplicates into canonical issues and existing efforts;
   transfer explicit residual checklists before closing superseded reports.
-  The [#3947 size-policy receiving proposal](../sessionstart-static-dynamic-conformance/context-size-policy-acceptance.md)
-  retains seven existing #2256 clauses in the Active conformance home's own
-  Plan/local and global Validation. Reviewed merge and complete receiving
-  readback remain pending; no issue effect, budget-policy change or parent
-  completion follows from this proposal.
+  The [#3947 size-policy receiving](../sessionstart-static-dynamic-conformance/context-size-policy-acceptance.md)
+  merged in #15393. All six actual blobs match the reviewed head; the complete
+  499-line Active home and finite annex were read back, retaining all seven
+  clauses and local/global Validation. Only that correspondence gap resolves:
+  48 primary and seven other marker leads remain. No issue effect, budget
+  policy, product implementation or parent completion follows.
   The agent-recommended [accepted public-prose casing contract](public-prose-casing-receiving.md)
   directly retains #4215's complete wording-only scope and token
   exclusions in existing #5799 acceptance. Its
