@@ -85,15 +85,15 @@ managed cutover; those remain separate slices of the
 | [agent-worktrees](../plugins/agent-worktrees/) | Session plugin (skills + project-scoped hooks/extension) | `~/.agent-worktrees/` | `~/.local/bin/agent-worktrees` + per-project binstubs | Automatic behavior requires a session in an adopted project's anchor/linked worktree; global availability alone remains inert |
 | [agent-pull-requests](../plugins/agent-pull-requests/) | Cross-repo PR CLI | `~/.agent-pull-requests/` | `~/.local/bin/agent-pull-requests` | On-demand status/create/merge/wait without a local checkout; current GitHub account/token resolution uses `agent-worktrees repos gh <owner/repo> -- ...`. Optional [Gateway replay adapter](../plugins/agent-pull-requests/docs/watch-gateway.md) is source-only, not an activated fleet service. |
 | [agent-bridge](../plugins/agent-bridge/) | Persistent HTTP service | `~/.agent-bridge/` | `~/.local/bin/agent-bridge` | Always-on daemon (Windows scheduled task / Linux systemd user unit) |
-| [agent-codespaces](../plugins/agent-codespaces/) | CLI + credential relay | `~/.agent-codespaces/` | `~/.local/bin/agent-codespaces` | On-demand CLI; self-registers a `codespace:` namespace **provider** (+ credential relay) with the agent-bridge daemon via a `~/.agent-bridge/providers.d/` manifest — the daemon drives its binstub over a process boundary |
-| [agent-containers](../plugins/agent-containers/) | CLI + `container:` provider | `~/.agent-containers/` | `~/.local/bin/agent-containers` | On-demand CLI; self-registers a `container:` namespace **provider** with the agent-bridge daemon via a `~/.agent-bridge/providers.d/` manifest (process-boundary binstub invocation) |
+| [agent-codespaces](../plugins/agent-codespaces/) | CLI + credential relay | `~/.agent-codespaces/` | `~/.local/bin/agent-codespaces` | On-demand CLI; ships a static `references/bridge-provider.json` manifest discovered on demand (TTL + mtime cached) by the agent-bridge daemon (with `~/.agent-bridge/providers.d/` retained for compatibility) — the daemon drives its provider over a process boundary |
+| [agent-containers](../plugins/agent-containers/) | CLI + `container:` provider | `~/.agent-containers/` | `~/.local/bin/agent-containers` | On-demand CLI; ships a static `references/bridge-provider.json` manifest discovered on demand (TTL + mtime cached) by the agent-bridge daemon (with `~/.agent-bridge/providers.d/` retained for compatibility) |
 | [agent-mcp](../plugins/agent-mcp/) | Standalone MCP bridge (stdio) | `~/.agent-mcp/` | `~/.local/bin/agent-mcp` | Spawned per-call by an agent's `mcp-servers` entry; no bridge integration |
-| [agent-ssh](../plugins/agent-ssh/) | SSH profile emitter + verifier | `~/.agent-ssh/` | `~/.local/bin/agent-ssh` | On-demand CLI; owns SSH profile modules, explicit static fleet target description and a read-only exact-session topology/profile snapshot (no probes or launch-time provisioning) |
-| [agent-logger](../plugins/agent-logger/) | Session-logging CLI + writer agent + local/rescue sync sources | `~/.agent-logger/` | `~/.local/bin/agent-logger` | On-demand CLI + a scheduled `session-sync` (Windows task / Linux systemd timer) |
-| [agent-dispatch](../plugins/agent-dispatch/) | Task-queue engine + per-host coordinator + CLI/MCP | `~/.agent-dispatch/` | `~/.local/bin/agent-dispatch` | On-demand CLI + optional always-on coordinator and label-gated embody supervisor(s) (Windows tasks / Linux systemd units) |
+| [agent-ssh](../plugins/agent-ssh/) | SSH profile emitter + verifier | `~/.agent-ssh/` | `~/.local/bin/agent-ssh` | On-demand CLI; owns SSH profile modules, explicit static fleet target description and a read-only exact-session topology/profile snapshot (no probes or launch-time provisioning); ships static registrar manifests under `references/agent-dispatch/registrar/` discovered on demand by `agent-dispatch` |
+| [agent-logger](../plugins/agent-logger/) | Session-logging CLI + writer agent + local/rescue sync sources | `~/.agent-logger/` | `~/.local/bin/agent-logger` | On-demand CLI + a scheduled `session-sync` (Windows task / Linux systemd timer); ships a static `references/cold-store-provider.json` manifest discovered on demand by `agent-bridge` |
+| [agent-dispatch](../plugins/agent-dispatch/) | Task-queue engine + per-host coordinator + CLI/MCP | `~/.agent-dispatch/` | `~/.local/bin/agent-dispatch` | On-demand CLI + optional always-on coordinator and label-gated embody supervisor(s) (Windows tasks / Linux systemd units); discovers active plugin `references/agent-dispatch/registrar/` declarations on demand behind a TTL + mtime cache |
 | [agent-index](../plugins/agent-index/) | Lightweight retrieval CLI + managed host companion | `~/.agent-index/` (client and durable data); dispatch-owned host generations | `~/.local/bin/agent-index` | Explicit configured host service supervised and provisioned only by running agent-dispatch; independent warm engine unchanged |
-| [agent-machines](../plugins/agent-machines/) | Machine-state reconciler CLI | `~/.agent-machines/` | `~/.local/bin/agent-machines` | On-demand CLI (no daemon); reconciled at session launch on its gated machines |
-| [agent-vault](../plugins/agent-vault/) | Local secret store: CLI + vault service | `~/.agent-vault/` | `~/.local/bin/agent-vault` | On-demand CLI + a persistent vault daemon (Windows scheduled task / Linux systemd user unit); ships a `vault-askpass` SUDO_ASKPASS helper |
+| [agent-machines](../plugins/agent-machines/) | Machine-state reconciler CLI | `~/.agent-machines/` | `~/.local/bin/agent-machines` | On-demand CLI (no daemon, no `sessionStart` hook); reconciled explicitly or through its declared installer/readiness flow |
+| [agent-vault](../plugins/agent-vault/) | Local secret store: CLI + vault service | `~/.agent-vault/` | `~/.local/bin/agent-vault` | On-demand CLI + a persistent vault daemon (Windows scheduled task / Linux systemd user unit); discovers registered repository configs directly (`repo_discovery.py`) without a `sessionStart` hook; ships a `vault-askpass` SUDO_ASKPASS helper |
 | [budget-guidance](../plugins/budget-guidance/) | Current budget-posture CLI | `~/.budget-guidance/` | `~/.local/bin/budget-guidance` | On-demand CLI and output-free [exact-session cue](../plugins/budget-guidance/docs/session-guidance.md); offline readings plus explicitly authorized [external readers](../plugins/budget-guidance/docs/external-readers.md); unconfigured budget remains unavailable |
 
 ### Payload-only plugins (no installer, no runtime)
@@ -102,13 +102,13 @@ managed cutover; those remain separate slices of the
 |--------|------|-------------|-----------|
 | [efforts](../plugins/efforts/) | Planning and execution skills, plus opt-in transactional agendas with ordered subqueues and context-qualified continuations | Marketplace payload (skills + assets + standard-library Python helper) | Loaded on demand when a skill matches; legacy execution remains explicit; no runtime to install; optional agency/Manager delivery is separately negotiated |
 | [visions](../plugins/visions/) | North-star skills (`envisioning`, `visions-setup`) | Marketplace payload (skills + assets) | Loaded on demand when a skill matches; no runtime to install |
-| [context-handoff](../plugins/context-handoff/) | Ambient continuity hook + session **extension** + `/handoff` skill | Marketplace payload (hook, scripts, extension, and skill) | Hook injects a concise owner-marked continuity kernel; extension is auto-discovered from the enabled plugin's `extensions/` dir; no copy to `~/.copilot/extensions/`, no deploy manifest |
+| [context-handoff](../plugins/context-handoff/) | Continuity writer + session **extension** + `/handoff` skill | Marketplace payload (scripts, extension, and skill; no per-plugin `sessionStart` hook) | `write_session_guidance.py` runs inside `agent-worktrees`' consolidated `sessionStart` pass (`session_dynamic_guidance.py`) and remains directly invocable standalone; extension is auto-discovered from the enabled plugin's `extensions/` dir |
 | [customizing-copilot](../plugins/customizing-copilot/) | Customization and CLI-diagnostics skills (authoring skills, sub-agents, MCP servers, plugins, harnesses, review, startup hangs, module decomposition, agent hoisting, instruction-sync automation, guidance-change A/B evaluation) | Marketplace payload (skills) | Loaded on demand when a CLI customization or startup-diagnostics prompt matches; no runtime to install |
 | [copilot-extensions-harness](../plugins/copilot-extensions-harness/) | Consumer diagnosis, release checks and canonical repair boundary | Payload-only skills and static consumer projection | No hooks, agents or runtime; unrelated product tasks do not acquire source-maintenance scope |
 | [copilot-extensions-maintainer](../plugins/copilot-extensions-maintainer/) | Optional contribution, review, release-triage and clean-room procedures | Payload-only skills, agents, static maintenance projections and scoped publication guard | `defaultEnabled: false`; enablement is availability, not authority; explicit source assignments can use repository docs without enabling it |
 | [wsl-setup](../plugins/wsl-setup/) | WSL2 setup / troubleshooting skills | Marketplace payload (skills) | Loaded on demand when a WSL-setup prompt matches; no runtime to install |
 | [harness-knowledge](../plugins/harness-knowledge/) | Stateless-harness → knowledge-repo binding skill (`binding-knowledge`) | Marketplace payload (skill + configurator script) | Loaded on demand when a harness-setup prompt matches; no runtime to install |
-| [ai-attribution](../plugins/ai-attribution/) | Ambient publication-policy hook + publication/setup skills | Marketplace payload (hooks + dependency-free scripts + skills/docs/examples) | The hook emits a concise payload-cwd-gated policy kernel at session start; setup reconciles the static fallback; detailed publication workflow loads on demand; no runtime to install |
+| [ai-attribution](../plugins/ai-attribution/) | Ambient publication-policy writer + publication/setup skills | Marketplace payload (dependency-free scripts + skills/docs/examples; no per-plugin `sessionStart` hook) | `write_session_guidance.py` runs live inside `agent-worktrees`' consolidated `sessionStart` pass (`session_dynamic_guidance.py`) and remains directly invocable standalone; setup reconciles the static fallback; detailed publication workflow loads on demand; no runtime to install |
 | [agent-conduct-guidance](../plugins/agent-conduct-guidance/) | Independent ambient conduct modules and task-time procedures, including charter-bounded useful autonomy and persistent operator effect-scope pre-clearance; the plugin README owns the module list | Marketplace payload (static instruction projections + skills) | No grant broker, automatic tool approval or runtime; original evidence and current limits remain with existing effort/checkpoint/resource owners |
 | [agent-roles](../plugins/agent-roles/) | Sustained fleet-monitor, pull-request-review and scoped issue-triage skills with charter templates and runbooks | Marketplace payload (skills + assets + static instruction projection) | Explicit adoption only; no scheduler, queue or daemon; existing owners retain authority, custody and completion |
 | [agent-remote-driver](../plugins/agent-remote-driver/) | Independent headless Session Host core plus SDK extension; TCP broker and optional `acp.v1` WebSocket access | Marketplace extension payload; separate locked Python application | Plugin activation discovers the extension only. The optional installed app owns its user-mode service through the ordinary application build/install owner; its compact receiving export is TCP-only. Plugin-only activation does not provision that service, and default-mode promotion remains unqualified. |
@@ -132,16 +132,66 @@ or launch that host. Namespaced host integration is not yet supported.
 
 Every runtime `agent-*` plugin also carries `payload-invocation.json`, generated
 POSIX/PowerShell/CMD shims under its payload `bin/` or manifest `outputDir`, and
-an `emit-command-catalog` pure contributor. `agent-worktrees` is the first
-[`session-scoped-dynamic-guidance`](patterns/session-scoped-dynamic-guidance.md)
-exemplar: its payload-local `sessionStart` hook writes the attributable command
-catalog and current binding to the exact session's instruction folder, while
-its existing authority-aware contributor remains a best-effort supplementary
-channel. Agent-facing skills resolve logical commands through that attributable
-session glossary rather than ambient `PATH`.
+an `emit-command-catalog` pure contributor for standalone/fallback inspection.
+Agent-facing skills resolve logical commands through the attributable session
+glossary or session launcher directory rather than ambient `PATH`.
 `~/.local/bin/agent-*` remains a legacy management compatibility surface while
 runtime roots are still unqualified; repo/project binstubs remain the intended
 machine-global command surface.
+
+## Session-start consolidation & hot-path architecture
+
+Across `copilot-extensions`, `agent-worktrees` owns the **single** runtime
+`sessionStart` hook (reduced from 32 hooks across 15 plugins, enforced in CI by
+`tools/test_session_start_consolidation_e2e.py` and
+`tools/check-hook-architecture.py`):
+
+1. **No `bootstrap-check` hooks at `sessionStart`.** Explicit installers and
+   updates own runtime installation and upgrades; `agent-vault` and other
+   services discover registered repositories directly from machine-level
+   config (`plugins/agent-vault/src/agent_vault/repo_discovery.py`) rather than
+   via session-start drop-in or version-check hooks.
+2. **Cached on-demand service discovery instead of `register-*` hooks.**
+   `agent-bridge` (`_plugin_provider_discovery.py`) and `agent-dispatch`
+   (`_registrar_plugin_cache.py`) walk active plugin roots
+   (`references/bridge-provider.json`, `references/cold-store-provider.json`,
+   `references/agent-dispatch/registrar/`) directly on demand behind a
+   thread-safe TTL + mtime/env-fingerprint cache, preferring live active
+   plugins over stale legacy `*.d` drop-ins while preserving operator-authored
+   drop-in compatibility.
+3. **Single-hook launcher surface & static catalog consolidation.**
+   `plugins/agent-worktrees/scripts/session_catalog_consolidator.py` runs in
+   process inside `agent-worktrees`' `sessionStart` pass, materializing
+   `$SESSION_STATE/.local/bin` command launchers across active plugins and
+   writing the static command-catalog guidance files for the 7 static-only
+   plugins (`agent-bridge`, `agent-containers`, `agent-logger`,
+   `agent-machines`, `agent-mcp`, `agent-pull-requests`, `agent-vault`) with
+   zero extra shell or Python spawns.
+4. **Consolidated, cached dynamic session guidance & 16 KiB budget.**
+   `plugins/agent-worktrees/scripts/session_dynamic_guidance.py` runs
+   post-lifecycle within the remaining hook budget, executing the 7 dynamic
+   writers concurrently via `sys.executable -B` (`CREATE_NO_WINDOW` on Windows)
+   into launch-private staging with lock-serialized publication, launch-owner
+   verification, `perf_counter()` deadline handoff strictly inside the outer
+   cutoff, and identity-checked process-tree cleanup. Stable repo/machine-scoped
+   outputs (`agent-codespaces`, `agent-index`, `agent-ssh`) are served from an
+   input-keyed per-(plugin, version, cwd) disk TTL cache with zero subprocesses
+   on warm starts (`AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH=1` forces refresh);
+   live-state writers (`agent-dispatch`, `ai-attribution`, `budget-guidance`,
+   `context-handoff`) always run fresh. `agent-worktrees`' own guidance file
+   uses a 16 KiB budget with graceful `fit_guidance_budget` trimming rather
+   than dropping the file at 4 KiB. Deployed helper scripts are kept in parity
+   across `install.ps1`, `install.sh`, `installer.py`,
+   `runtime_install_publication.HOOKS`, and `uninstall-profile.json`.
+5. **Hot-path lock, batching, and shutdown-budget discipline.**
+   `preToolUse`, `postToolUse`, `sessionEnd`, and background daemon loops obey
+   [hook architecture](patterns/hook-architecture.md) and
+   [cold-spawn latency budget](patterns/cold-spawn-latency-budget.md): locks
+   protect short state transitions only (never held across Git, subprocesses,
+   network, or scans so hooks do not starve into `state-lock-busy`), repeated
+   scans cache with mtime/TTL invalidation and back off persistent failures,
+   lookups batch instead of spawning N per-item CLIs or multi-hop shell
+   wrappers, and `sessionEnd` stays inside Copilot CLI's 1.5 s shutdown budget.
 
 Agent Machines' Windows shim delegates to its plugin-owned payload runtime
 dispatcher. That dispatcher owns first-use installer output and result

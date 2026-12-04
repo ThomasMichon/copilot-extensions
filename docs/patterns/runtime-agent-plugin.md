@@ -77,14 +77,12 @@ plugins/agent-example/
     agent-example
     agent-example.ps1
     agent-example.cmd
-  hooks.json
+  hooks.json                  # sessionStart: [] (no per-plugin bootstrap/catalog/register hook)
   scripts/
     install.sh | init.sh
     install.ps1 | init.ps1
-    bootstrap-check.sh
-    bootstrap-check.ps1
-    emit-command-catalog.sh
-    emit-command-catalog.ps1
+    emit-command-catalog.sh   # generated; standalone/fallback only
+    emit-command-catalog.ps1  # generated; standalone/fallback only
     resolve-runtime.sh
     resolve-runtime.ps1
     versioned_runtime.py
@@ -192,41 +190,39 @@ The logical command belongs to the plugin that implements it. Another plugin may
 say "`agent-example`" in static prose, but must never embed agent-example's
 payload path or runtime layout.
 
-## 4. Emit the session command glossary
+## 4. Emit the session command glossary (no per-plugin `sessionStart` hook)
 
-Every runtime plugin that needs an ambient command glossary projects a checked-in
-static pointer and registers a side-effect-only `sessionStart` writer. Runtime
-bootstrap remains a direct, restart-safe-idempotent hook that emits `{}`. The
-writer invokes the plugin's payload-relative read-only emitters and atomically
-writes the result beneath the exact session root. Hook scripts follow
-[hook architecture](hook-architecture.md): the writer is native shell that
-copies content the runtime already published, and never waits on Python:
+Do **not** add per-plugin `bootstrap-check`, `register-*`, or
+`write-session-guidance` entries to `hooks.json` (`"sessionStart": []`).
+`agent-worktrees` owns the single marketplace `sessionStart` hook:
+
+- **Static command catalogs:** plugins whose session-start guidance is only
+  their command catalog declare `payload-invocation.json` and a static pointer
+  projection (`instruction-projections.json`). `agent-worktrees`'
+  `session_catalog_consolidator.py` materializes `$SESSION_STATE/.local/bin`
+  launchers and the static catalog guidance file in process with zero extra
+  shell or Python spawns.
+- **Genuinely dynamic per-session guidance:** plugins that compute live
+  per-session facts retain `scripts/write_session_guidance.py` (and standalone
+  fallback scripts), invoked concurrently by `agent-worktrees`'
+  `session_dynamic_guidance.py` under one bounded deadline with TTL caching
+  for stable repo/machine-scoped outputs.
+- **No `bootstrap-check` hooks:** explicit installers and updates own runtime
+  installation and version reconciliation; missing runtimes fail with a clear
+  diagnostic on command invocation instead of running checks at `sessionStart`.
 
 ```json
 {
   "version": 1,
   "hooks": {
-    "sessionStart": [
-      {
-        "type": "command",
-        "bash": "<payload-root>/scripts/bootstrap-check.sh",
-        "powershell": "<payload-root>\\scripts\\bootstrap-check.ps1",
-        "timeoutSec": 15
-      },
-      {
-        "type": "command",
-        "bash": "<payload-root>/scripts/write-session-guidance.sh",
-        "powershell": "<payload-root>\\scripts\\write-session-guidance.ps1",
-        "timeoutSec": 45
-      }
-    ]
+    "sessionStart": []
   }
 }
 ```
 
-The bootstrap hook prepares only this plugin. The guidance writer and catalog
-emitter resolve only their own payload. The catalog emitter produces structured
-entries for every command declared by this payload:
+Standalone catalog emitters (`emit-command-catalog.*`) remain generated for
+offline/fallback inspection and produce structured entries for every command
+declared by this payload:
 
 ```text
 id · argv · shell · purpose · availability=ready|unavailable
@@ -290,14 +286,15 @@ Service startup and provider registration are management surfaces. They may use
 installation-local launchers and explicit provider manifests, but they do not
 become dynamic entries in the session command glossary.
 
-A namespace provider registers a command through the consumer-owned registry
-and communicates over the process boundary. In current legacy reality,
-`register-bridge-provider.*` requires the provider's machine-global
-`~/.local/bin/<name>` wrapper and skips registration when it is absent. That
-wrapper is installed as a management compatibility surface, not emitted in the
-session glossary. Installation-cell rollout replaces it with an attributable
-installation-local command. In either era the consumer never imports or
-re-points the provider's runtime.
+A namespace provider ships a declarative static manifest inside its plugin
+payload (`references/bridge-provider.json`, `references/cold-store-provider.json`,
+or `references/agent-dispatch/registrar/`). The consuming service discovers
+active plugin roots on demand with a TTL + mtime-fingerprint cache
+(`_plugin_provider_discovery.py` in `agent-bridge`,
+`_registrar_plugin_cache.py` in `agent-dispatch`) without any `sessionStart`
+`register-*` drop-in hook, while keeping legacy `*.d` drop-in directories
+readable for operator-authored or standalone manifests. In either era the
+consumer never imports or re-points the provider's runtime.
 
 See [service lifecycle supervision](service-lifecycle-supervision.md),
 [local endpoint discovery](local-endpoint-discovery.md),
@@ -331,11 +328,14 @@ bare runner's last line when Docker + the devcontainers CLI are available
 one required legacy root/wrapper may be an expected baseline finding; adding
 extra unqualified ownership surfaces is not.
 
-The roster guard
-`libs/payload-invocation/tests/test_agent_plugin_coverage.py` requires every
-runtime-bearing marketplace `agent-*` plugin to declare generated commands and
-wire attributable bootstrap and catalog hooks for both platforms. It also
-rejects skills that hardcode another plugin's payload bin path.
+The roster guards
+`libs/payload-invocation/tests/test_agent_plugin_coverage.py` and
+`tools/test_session_start_consolidation_e2e.py` require every runtime-bearing
+marketplace `agent-*` plugin to declare generated commands in
+`payload-invocation.json`, forbid per-plugin `bootstrap-check`, `register-*`,
+and `write-session-guidance` `sessionStart` hooks (keeping `agent-worktrees`
+as the single marketplace `sessionStart` hook), and reject skills that
+hardcode another plugin's payload bin path.
 
 Add plugin tests for:
 

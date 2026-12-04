@@ -5,7 +5,7 @@
   obligations, disposition, and source-control completion.
 - **Scope:** branch (worktree-lifetime authority; child of agent-fabric)
 - **Status:** Active
-- **Last revised:** 2026-11-20
+- **Last revised:** 2026-12-04
 - **Reality docs:** the agent-worktrees plugin `docs/`
 - **Supersedes / superseded by:** none
 
@@ -330,6 +330,10 @@ making global disable, reinstall or restart the default. Unknown lifecycle
 mutation effects should remain the existing owner's reconciliation obligation.
 Response delivery, bounded first-attempt/retry cost, cancellation and descendant
 cleanup should preserve these responsibilities through any implementation change.
+Hot-path hooks (`preToolUse`, `postToolUse`, and `sessionEnd`) remain narrow,
+non-blocking on background reconciliation locks, and well within the host's
+synchronous tool and shutdown budgets so a hygiene nudge never starves tool
+execution or causes session teardown to be aborted.
 
 ### Pull-request capability
 
@@ -416,7 +420,12 @@ The schema-bounded current-state projection is the read surface for derived
 status, not a competing owner of the underlying observations. *The
 resident daemon as the authoritative live-state database* below owns coherent
 current state and its publication. Projection freshness never grants a reader
-authority to reconstruct or overwrite it.
+authority to reconstruct or overwrite it. Background reconciliation keeps its
+own footprint bounded: it caches unchanged Git, path, and slot observations
+across cycles, backs off persistently failing or oversized stale-worktree
+classifications rather than re-timing-out on every sweep, bounds projection
+and log growth when publication repeatedly fails, and never holds shared state
+locks across Git, filesystem walks, or subprocess execution.
 
 ### The resident daemon as the authoritative live-state database
 

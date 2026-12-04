@@ -5,7 +5,7 @@
   lightweight Copilot plugins reach them.
 - **Scope:** branch (links cross-cutting and per-plugin child visions)
 - **Status:** Active
-- **Last revised:** 2026-11-25
+- **Last revised:** 2026-12-04
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/install-contract.md`](../../docs/install-contract.md) · each plugin's
   `docs/architecture.md`
@@ -602,18 +602,39 @@ limit or use an explicitly supported alternative; they do not silently change
 the requested mode or create a competing execution path.
 
 ### self-auditing-drop-in-composition
-Cross-plugin `*.d` registries are **safe to sweep and easy to clean**. A routine
-consumer sweep treats each entry independently: a malformed manifest, missing
-target, disabled or uninstalled contributor, ambiguous identity, or unavailable
-command makes only that contribution inert; every valid peer still loads. The
-consumer emits a bounded, actionable warning that identifies the entry, target,
-and reason, while long-running services deduplicate or rate-limit repeats so one
-stale file—or a directory full of stale files—cannot flood logs. A scan that
-cannot authoritatively enumerate the registry is **indeterminate**, never
-misreported as an empty registry that withdraws healthy last-known contributions.
-Removing or deactivating a contribution is a
-desired-set change, not a restart requirement: live state sourced from an entry
-is withdrawn when the entry ceases to be valid.
+Cross-plugin discovery prefers **cached, on-demand reading of active plugin
+roots** (static declarations shipped inside enabled plugins) over per-session
+`sessionStart` registration hooks, while keeping consumer-owned `*.d`
+directories available for operator-authored or standalone manifests. Both
+sources follow the same fault-isolated reconciliation contract: a malformed
+manifest, missing target, disabled or uninstalled contributor, ambiguous
+identity, or unavailable command makes only that contribution inert; every
+valid peer still loads. Routine sweeps reuse fingerprint- and
+modification-time-invalidated snapshots rather than re-walking directories or
+spawning probes on every poll, and back off persistently failing entries rather
+than spinning CPU or flooding logs. The consumer emits a bounded, actionable
+warning that identifies the entry, target, and reason, while long-running
+services deduplicate or rate-limit repeats so one stale file—or a directory
+full of stale files—cannot flood logs. A scan that cannot authoritatively
+enumerate the registry is **indeterminate**, never misreported as an empty
+registry that withdraws healthy last-known contributions. Removing or
+deactivating a contribution is a desired-set change, not a restart requirement:
+live state sourced from an entry is withdrawn when the entry ceases to be valid.
+
+### consolidated-session-hooks-and-batched-discovery
+Session-lifecycle hooks and background service polling scale with the suite's
+active responsibilities, not with the number of installed plugins or
+repositories. Session-start materialization consolidates across marketplace
+plugins into one bounded host pass rather than launching independent per-plugin
+shell and interpreter trees. Static command catalogs and policy prose are
+projected declaratively; genuine per-session dynamic facts execute concurrently
+inside one bounded budget with input-keyed caching for stable repo- and
+machine-scoped outputs. Routine cross-service lookups batch into one cached or
+published map read rather than spawning one subprocess per repository,
+worktree, or provider, and hot or polling paths prefer warm local IPC or direct
+invocation over multi-hop shell wrapper chains. Persistent lookup, Git, or
+classification failures enter bounded backoff instead of repeating on every
+cycle.
 
 Each consumer also owns a **doctor** surface that audits its contribution
 registry without activating entries. Doctor distinguishes malformed, missing,
@@ -781,19 +802,39 @@ session transcripts.
 ## Behaviors
 
 ### proportionate-cooperation-safeguards
-The marketplace should stay lean: reliable, working inter-process cooperation
-is the outcome, not an expanding chain of proofs. Operating-system permissions,
-identity/access controls, closed or private endpoints, and trusted sources and
-destinations should form the primary security boundary; local reachability alone
-should not grant authority. Within that boundary, already-authorized peers should
-communicate with economical ownership, compatibility and freshness checks.
-Additional hardening should address a concrete threat or failure and justify
-its operational cost, rather than assume equally privileged local agents are
-hostile. Integrity hashes and receipts should serve a named correctness or
-security need, not become redundant attestation chains that obstruct legitimate
-communication. Authorization, consent, privacy, safe destructive operations,
-wrong-owner and stale-process protection, corruption/race prevention, and
-release/review/CI gates should remain intact.
+The marketplace should stay lean: reliable, responsive, working inter-process
+cooperation is the outcome, not an expanding chain of proofs or defensive
+re-checks. Operating-system permissions, identity/access controls, closed or
+private endpoints, and trusted sources and destinations should form the primary
+security boundary; local reachability alone should not grant authority. Within
+that boundary, already-authorized peers should communicate with economical
+ownership, compatibility and freshness checks. Additional hardening should
+address a concrete threat or failure and justify its operational cost, rather
+than assume equally privileged local agents are hostile. Integrity hashes and
+receipts should serve a named correctness or security need, not become
+redundant attestation chains that obstruct legitimate communication.
+
+Safeguards must preserve reliability and host responsiveness rather than
+impeding the application in the name of safety:
+
+- **Locks guard short state transitions, never slow work.** State, file, and
+  database locks are never held across subprocesses, Git commands, network I/O,
+  or directory walks; background reconciliation snapshots under a short lock,
+  computes lock-free, and commits atomically so hot-path hooks and interactive
+  readers are never starved into busy-lock failures or timeouts.
+- **Reuse valid evidence; back off persistent failures.** Discovery, runtime
+  slot resolution, and status checks cache valid snapshots behind cheap
+  modification-time, generation, or TTL invalidation rather than defensively
+  re-reading or re-spawning on every call, and back off failing targets instead
+  of spinning CPU or flooding logs.
+- **Respect host latency and shutdown budgets.** Per-tool hooks and session
+  teardown stay narrow, warm, and well inside the host's synchronous and
+  shutdown ceilings; an expensive guard that triggers timeouts or aborts breaks
+  the reliability it was meant to protect.
+
+Authorization, consent, privacy, safe destructive operations, wrong-owner and
+stale-process protection, corruption/race prevention, and release/review/CI
+gates should remain intact.
 
 ### user-owned-coordination-boundary
 Bridge and Dispatch cooperate within the user's own execution and access
@@ -841,17 +882,19 @@ function; optional cross-service features simply stay dark until the peer is
 present. A missing sibling degrades a feature, never the whole service.
 
 ### stale-drop-ins-are-inert-and-legible
-A stale cross-plugin drop-in never breaks its consumer and never silently stays
-active. Discovery validates entries one at a time, continues past every bad
-entry, and rebuilds the live desired set from what is valid **now** rather than
-additively retaining what was valid once. A failed/partial registry enumeration
-is not a valid desired-set snapshot: the consumer retains its last-known set,
-warns, and retries rather than turning uncertainty into mass removal. Invalid
-contributions are visible
-through warnings and doctor findings with stable reason codes, so cruft can be
-removed deliberately instead of accumulating invisibly. Operational resilience
-and hygiene are complementary: the sweep stays available; doctor makes the
-degraded edge legible and removable.
+A stale cross-plugin drop-in or inactive plugin manifest never breaks its
+consumer and never silently stays active. Discovery validates entries one at a
+time, continues past every bad entry, and reconciles the live desired set from
+current fingerprint-verified evidence rather than additively retaining what was
+valid once—reusing a cached snapshot while watched inputs are unchanged instead
+of re-scanning from scratch on every tick. A failed/partial registry
+enumeration is not a valid desired-set snapshot: the consumer retains its
+last-known set, warns, and retries with bounded backoff rather than turning
+uncertainty into mass removal or tight retry spin. Invalid contributions are
+visible through warnings and doctor findings with stable reason codes, so cruft
+can be removed deliberately instead of accumulating invisibly. Operational
+resilience and hygiene are complementary: the sweep stays available and light;
+doctor makes the degraded edge legible and removable.
 
 ### interoperate-across-version-skew
 Two composed services at different versions still interoperate within their

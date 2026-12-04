@@ -99,14 +99,20 @@ published files and fire-and-forget Python only.
    Cleanup belongs to the consumer's report-first doctor command, never a
    destructive startup sweep.
 9. **Make safeguards earn their cost.** Serve the service-model vision's
-   `proportionate-cooperation-safeguards` and the agent-fabric vision's
-   `trusted-cooperation-with-economical-evidence`: prefer the simplest reliable
-   cooperation contract within established OS/identity and endpoint boundaries.
-   Extra hardening needs a concrete threat or failure and proportionate benefit,
-   not a hypothetical equally privileged hostile local peer. Keep useful
-   freshness, ownership and integrity checks; do not turn routine authorized
-   IPC into a redundant attestation chain. This principle does not waive any
-   binding invariant or authorize removal of an existing safeguard.
+   `proportionate-cooperation-safeguards`,
+   `consolidated-session-hooks-and-batched-discovery`, and the agent-fabric
+   vision's `trusted-cooperation-with-economical-evidence`: prefer the simplest
+   reliable cooperation contract within established OS/identity and endpoint
+   boundaries. Extra hardening needs a concrete threat or failure and
+   proportionate benefit—not a hypothetical equally privileged hostile local
+   peer, and never slowness that breaks the reliability it claims to protect.
+   Reject excessive per-call guards, defensive uncached refreshes without
+   failure backoff, multi-hop shell wrapper chains on hot or polling paths,
+   unbatched N-per-item spawns, and coarse locks held across slow I/O, Git, or
+   subprocesses. Keep useful freshness, ownership and integrity checks; do not
+   turn routine authorized IPC into a redundant attestation chain. This
+   principle does not waive any binding invariant or authorize removal of an
+   existing safeguard.
 
 ## Design invariants (binding contracts)
 
@@ -298,15 +304,34 @@ core of the principles above; a reviewer checks a change against these.
   [`managed-companion-runtime`](managed-companion-runtime.md) retains its
   delegated installation authority: enabling the lightweight connector does
   not provision the capability, and only its trusted owning supervisor may do so.
+- **Locks guard state transitions, never slow work; repeated scans cache and
+  back off.** Never hold a file, SQLite, or shared state lock across subprocess
+  execution, Git commands, network I/O, or directory walks: snapshot inputs
+  under a short lock, compute lock-free, and commit atomically (or with CAS) so
+  background reconciliation cannot starve hot-path hooks or interactive callers
+  into `state-lock-busy` failures or timeouts. Repeated discovery, runtime slot
+  resolution, and status sweeps reuse TTL + mtime/generation-invalidated
+  snapshots, batch N-per-item lookups into one map read, avoid multi-hop shell
+  wrapper chains on hot or polling paths, and back off persistently failing or
+  timing-out targets rather than spinning CPU or flooding logs. (Serves *Vision
+  plugin-services* §Behaviors/`proportionate-cooperation-safeguards`,
+  §Features/`consolidated-session-hooks-and-batched-discovery`, and *Vision
+  agent-worktrees* §Derived status.)
+
 - **Every runtime command is payload-attributable.** Every runtime-bearing
   marketplace plugin declares all agent-facing commands in
-  `payload-invocation.json`, commits the generated POSIX/PowerShell/CMD shims,
-  and wires both-platform bootstrap and command-glossary hooks through
-  `COPILOT_PLUGIN_ROOT`. Static prose names logical commands, never another
-  plugin's direct path; missing or ambiguous ownership never falls through to
-  `PATH`. Enforced by
-  Core `agent-*` runtimes additionally participate in the installation-cell
-  coverage enforced by `libs/payload-invocation/tests/test_agent_plugin_coverage.py`. See
+  `payload-invocation.json` and commits the generated POSIX/PowerShell/CMD
+  shims. Static command catalogs and `$SESSION_STATE/.local/bin` launchers are
+  materialized by `agent-worktrees`' single consolidated `sessionStart` pass
+  (`session_catalog_consolidator.py`), and genuine dynamic per-session writers
+  (`scripts/write_session_guidance.py`) execute concurrently inside
+  `session_dynamic_guidance.py` rather than registering separate per-plugin
+  `bootstrap-check`, `register-*`, or `write-session-guidance` `sessionStart`
+  hooks. Static prose names logical commands, never another plugin's direct
+  path; missing or ambiguous ownership never falls through to `PATH`. Core
+  `agent-*` runtimes additionally participate in the installation-cell coverage
+  enforced by `libs/payload-invocation/tests/test_agent_plugin_coverage.py` and
+  `tools/test_session_start_consolidation_e2e.py`. See
   [`runtime-agent-plugin.md`](runtime-agent-plugin.md).
 - **Enabled machine-gated runtimes are never silently omitted.** Each enabled
   `runtimeScope: machine-gated` plugin publishes a bounded, plugin-owned

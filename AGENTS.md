@@ -97,16 +97,18 @@ their exact `argv` through attributable session command glossaries.
 the installation-cell migration; machine-global command ownership converges on
 attributable project binstubs.
 
-> agent-bridge sources the `codespace:` / `container:` namespaces from a
-> **filesystem provider registry** — each provider drops a manifest into
-> `~/.agent-bridge/providers.d/` on session start and the daemon drives that
-> provider's binstub **over a process boundary** (it does **not** import the
-> `agent_codespaces` / `agent_containers` packages into its venv). It does
-> **not** own their binstubs — those belong to `~/.agent-codespaces` and
-> `~/.agent-containers` respectively. (The credential relay itself is host-side,
-> run in-process by the bridge from the vendored `credential-relay` lib.)
-> agent-mcp is standalone: it has no bridge resolver and is invoked directly from
-> an agent's `mcp-servers` config.
+> agent-bridge discovers the `codespace:` / `container:` / `dispatch:`
+> namespaces and `agent-logger` cold-store providers **on demand** by walking
+> active plugin roots (`references/bridge-provider.json`,
+> `references/cold-store-provider.json`) behind a TTL + mtime-fingerprint cache
+> (with `~/.agent-bridge/providers.d/` retained as a compatibility surface for
+> operator-authored or standalone manifests—no `sessionStart` drop-in hook).
+> The daemon drives each provider's command **over a process boundary** (it
+> does **not** import the `agent_codespaces` / `agent_containers` packages into
+> its venv) and does **not** own their runtimes. (The credential relay itself
+> is host-side, run in-process by the bridge from the vendored
+> `credential-relay` lib.) agent-mcp is standalone: it has no bridge resolver
+> and is invoked directly from an agent's `mcp-servers` config.
 
 ---
 
