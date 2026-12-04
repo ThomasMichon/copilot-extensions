@@ -68,7 +68,18 @@ directed by an always-loaded static instruction, is observed to succeed.
 
 ### 1. Static half: a checked-in pointer projection
 
-Every plugin that needs to deliver per-session dynamic guidance ships an
+Plugins whose only session-start output is a static command catalog (for
+example `agent-bridge`, `agent-containers`, `agent-logger`, `agent-machines`,
+`agent-mcp`, `agent-pull-requests`, and `agent-vault`) do **not** register
+their own per-plugin `write-session-guidance` `sessionStart` hook. Instead,
+they ship a static `instruction-projection` referencing
+`instructions/<plugin>/session-guidance.instructions.md` and the consolidated
+session launcher directory `.local/bin/<cmd>` (with `PATH` fallback). A single
+`agent-worktrees` `sessionStart` pass (`session_catalog_consolidator.py`)
+materializes both `.local/bin/` launchers and the static command-catalog files
+in process with zero extra shell or Python spawns.
+
+Every plugin that needs to deliver genuinely dynamic per-session guidance ships an
 ordinary static fail-safe projection through the existing declarative
 projection mechanism (`instruction-projections.json` +
 `customizing-copilot:reviewing-customizations` sync/scan). The projected

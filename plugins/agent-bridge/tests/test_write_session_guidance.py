@@ -189,19 +189,11 @@ def test_powershell_wrapper_writes_bounded_session_file(tmp_path: Path) -> None:
 def test_hook_and_projection_contracts() -> None:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    writer_entries = [
-        entry
+    assert not any(
+        "write-session-guidance" in entry.get("bash", "")
+        or "write-session-guidance" in entry.get("powershell", "")
         for entry in entries
-        if "write-session-guidance" in entry.get("bash", "")
-    ]
-    assert len(writer_entries) == 1
-    writer_entry = writer_entries[0]
-    assert "write-session-guidance" in writer_entry["powershell"]
-    assert writer_entry["timeoutSec"] == 45
-    for shell in ("bash", "powershell"):
-        assert "COPILOT_PLUGIN_ROOT" in writer_entry[shell]
-        assert "PLUGIN_ROOT" in writer_entry[shell]
-        assert "CLAUDE_PLUGIN_ROOT" in writer_entry[shell]
+    )
 
     declaration = json.loads(
         (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
@@ -212,4 +204,5 @@ def test_hook_and_projection_contracts() -> None:
     ).read_text(encoding="utf-8")
     assert "already-disclosed session folder" in pointer
     assert "instructions/agent-bridge/session-guidance.instructions.md" in pointer
+    assert ".local/bin/agent-bridge" in pointer
     assert "~/.copilot/session-state" not in pointer

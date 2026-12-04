@@ -1,0 +1,9 @@
+{
+  "comment": "Consolidate static command catalogs and session launcher shims into agent-worktrees single sessionStart hook (#15385)",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "minor"
+    }
+  ]
+}

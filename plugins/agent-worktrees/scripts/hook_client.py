@@ -433,10 +433,20 @@ def _write_session_guidance(
         target = _RUNTIME.guidance_target(home, session_id)
         if target is None:
             return False
-        return cast(bool, _RUNTIME.write_guidance(
+        wrote = cast(bool, _RUNTIME.write_guidance(
             target, lambda: _render_guidance(enriched, home, decision_context),
             enriched, claim_launch=claim_launch,
         ))
+        if claim_launch:
+            consolidator = _load_sibling("session_catalog_consolidator.py")
+            if consolidator is not None:
+                try:
+                    consolidator.materialize_session_launchers_and_catalogs(
+                        session_id, home=home,
+                    )
+                except Exception:
+                    pass
+        return wrote
     except (OSError, RuntimeError, ValueError):
         return False
 
