@@ -131,6 +131,17 @@ def test_runtime_agent_plugins_bootstrap_and_write_their_command_glossary() -> N
             failures.append(
                 f"{name}: {hooks_rel} must not wire bootstrap-check in sessionStart"
             )
+        # Plugins whose static command catalog is consolidated into agent-worktrees'
+        # single sessionStart pass retire their own per-plugin write-session-guidance hook
+        # and ship a declarative instruction-projections.json instead (#15385).
+        consolidated_static = (
+            name != "agent-worktrees"
+            and not command_hooks
+            and (plugin / "instruction-projections.json").is_file()
+            and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
+        )
+        if consolidated_static:
+            continue
         for shell_field, required_hooks in (
             (
                 "bash",
