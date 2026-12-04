@@ -583,22 +583,33 @@
   "five_new_owner_terminal_report_source_references": {
     "15366": [
       15387,
-      15414
+      15405,
+      15412,
+      15420,
+      15423
     ],
     "15383": [
-      15405
+      15387
     ],
     "15384": [
-      15412
+      15405,
+      15414
     ],
     "15385": [
-      15420,
+      15412,
       15423
     ],
     "15386": [
       15420,
       15423
     ],
+    "actual_terminal_comments": {
+      "15366": 7413897812,
+      "15383": 7413888981,
+      "15384": 7413891032,
+      "15385": 7413893194,
+      "15386": 7413895281
+    },
     "scope": "Actual merged source/release references and wholly read owner discussion, not independent whole-source or installed-runtime verification. Historical open retention remains dated."
   },
   "automation_provenance": {
