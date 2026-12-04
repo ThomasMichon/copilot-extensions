@@ -293,6 +293,46 @@ via init/install scripts (`init.ps1`/`init.sh` → `install.{ps1,sh}`), or via t
 global binstub's first-use `provision` fallback, and provides the
 `agent-worktrees` CLI, session launchers, and per-project binstubs.
 
+### Consolidated `sessionStart` and hot-path boundaries
+
+`agent-worktrees` owns the single runtime `sessionStart` hook across the
+`copilot-extensions` marketplace (`scripts/hook_client.py`):
+
+- **Lifecycle binding and 16 KiB guidance budget:** `hook_client.py` binds the
+  managed session and writes `agent-worktrees`' own session guidance within a
+  16 KiB cap (`fit_guidance_budget` trims trailing prose while preserving the
+  command catalog, machine context, and launch marker).
+- **Static catalog & launcher consolidation:** `session_catalog_consolidator.py`
+  materializes `$SESSION_STATE/.local/bin` launchers across active plugins and
+  writes the 7 static-catalog guidance files in process without spawning per-
+  plugin shells or Python interpreters.
+- **Concurrent cached/live dynamic sibling guidance:** `session_dynamic_guidance.py`
+  runs enabled sibling `write_session_guidance.py` writers post-lifecycle inside
+  the remaining hook budget using launch-private staging, lock-serialized
+  publication, launch-owner verification, strict source-qualified
+  `enabledPlugins` + `trustedFolders` activation, `perf_counter()` outer-cutoff
+  deadlines, and identity-checked process-tree cleanup. Stable
+  repo/machine-scoped plugins (`agent-codespaces`, `agent-index`, `agent-ssh`)
+  serve warm starts from `<runtime-root>/dynamic-guidance-cache/` with zero
+  subprocesses; live-state plugins (`agent-dispatch`, `ai-attribution`,
+  `budget-guidance`, `context-handoff`) always run fresh.
+- **Helper publication parity:** every script deployed into
+  `~/.agent-worktrees/bin/` must stay synchronized across `install.ps1`,
+  `install.sh`, `src/agent_worktrees/installer.py`,
+  `scripts/runtime_install_publication.py` (`HOOKS`), and
+  `scripts/uninstall-profile.json` (`bin_entries`), enforced by
+  `tests/test_session_dynamic_guidance.py`.
+- **Hot-path lock & shutdown-budget requirements (ongoing convergence):**
+  shared-data locks in `status-monitor` and background reconciliation are
+  required to protect short state transitions only—never Git commands,
+  subprocesses, or directory walks (snapshot under a short lock, compute
+  lock-free, commit atomically; dedicated singleton/cutover leases stay
+  separate)—and persistently failing worktree classifications must be cached
+  and backed off so `preToolUse`, `postToolUse`, and `sessionEnd` hooks are
+  not starved into `state-lock-busy` errors or 1.5 s shutdown-budget aborts.
+  Current legacy paths such as pane reconciliation under `state_lock` and
+  cold-Python `sessionEnd` teardown remain active convergence targets.
+
 ### Installation-cell runtime selection
 
 The payload-local `agent-worktrees` command resolves installation governance
@@ -339,10 +379,12 @@ After full installation and project registration:
 ~/.agent-worktrees/                 # Legacy/default runtime + registry root
   versions/<v>/                     #   Immutable per-version venv slots
   current-version                   #   Plain-text marker -> the active slot
-  bin/                              #   Shell wrappers
-    bootstrap-check.{ps1,sh}        #     Session-start health check
-    provision-check.{ps1,sh}        #     Repo-enabled plugin runtime provision
+  bin/                              #   Shell wrappers & consolidated hook runtime
+    hook_client.py                  #     Lifecycle & policy hook client (16 KiB guidance budget)
+    session_catalog_consolidator.py #     Single-hook static catalog & $SESSION_STATE/.local/bin consolidator
+    session_dynamic_guidance.py     #     Concurrent cached/live dynamic sibling guidance runner
     *guard.py                       #     preToolUse guard scripts
+  dynamic-guidance-cache/           #   Bounded per-(plugin, version, cwd) TTL cache for repo/machine guidance
   projects.yaml                     #   Registry of adopted projects
   repos.yaml                        #   Repos catalog + source roots
   pivots/                           #   Cross-plugin picker pivot manifests

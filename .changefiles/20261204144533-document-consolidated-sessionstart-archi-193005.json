@@ -1,0 +1,9 @@
+{
+  "comment": "Document consolidated sessionStart architecture and hot-path lock discipline",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

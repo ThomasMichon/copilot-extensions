@@ -51,16 +51,32 @@ one extension per plugin) hitting a shared, fixed-size budget together.
 native wire-protocol client over spawning a second interpreter to make an
 IPC call.**
 
-1. **Merge sibling `sessionStart` (or other same-event) hook entries within
-   one plugin where safe.** Each declared entry in `hooks.json` is its own
-   `powershell.exe`/`bash` spawn; a plugin with two independent-but-sequential
-   session-start concerns (e.g. a bootstrap check and a session-guidance
-   write) pays two ~210ms taxes where one combined script body pays one.
-   Only merge when the two concerns have no reason to run under independent
-   timeouts or independent failure isolation — a hook that must not be
-   allowed to blot out an unrelated one's timeout budget stays separate.
+1. **Consolidate `sessionStart` across plugins instead of multiplying per-plugin
+   entries.** Each declared entry in `hooks.json` pays a full cold shell spawn
+   (~210–370 ms for PowerShell on Windows, amplified by Windows Defender
+   real-time scanning when dozens of processes start together). In
+   `copilot-extensions`, `agent-worktrees` owns the **single** consolidated
+   `sessionStart` pass (`session_catalog_consolidator.py` for static command
+   catalogs + `$SESSION_STATE/.local/bin` launchers, and
+   `session_dynamic_guidance.py` for concurrent cached/live dynamic writers).
+   Do not add per-plugin `bootstrap-check`, `register-*`, or
+   `write-session-guidance` `sessionStart` hooks. Within any non-consolidated
+   consumer repository, merge sibling same-event entries unless they require
+   independent timeout isolation.
 
-2. **Route hook bodies through `work-coalescing-singleton` wherever the work
+2. **Eliminate multi-hop shell wrapper chains and N-per-item spawns on hot or
+   polling paths.** A daemon polling a sibling CLI through
+   `cmd.exe /c *.cmd` -> `conhost.exe` -> `pwsh.exe` -> `python.exe` launches
+   **4–5 processes per poll** and amplifies endpoint-security scanning
+   (`MsMpEng` / `MsSense` / `MpDlpService`) into multi-core CPU burn. On
+   polling and hot paths, prefer warm local IPC, one batched/cached map read
+   (for example one registered-repo map read instead of N per-repo
+   `repos find` subprocesses), or direct invocation of the resolved runtime
+   interpreter with `CREATE_NO_WINDOW` instead of shelling through `.cmd` /
+   `.ps1` wrappers. Keep `sessionEnd` well inside Copilot CLI's 1.5 s shutdown
+   budget (avoid cold PowerShell + heavy Python import chains on teardown).
+
+3. **Route hook bodies through `work-coalescing-singleton` wherever the work
    qualifies** (cheap, idempotent, shareable across callers) — this is
    already built and battle-tested (`hook_ipc.py`, the `agent-worktrees`
    resident accelerator, `agent-mcp`'s multiplexer). A hook that is already a
@@ -69,7 +85,7 @@ IPC call.**
    problem this pattern targets — its cost is the *process hop itself* to
    make the IPC call, addressed next.
 
-3. **Prefer a native client over a second cold interpreter, once a warm
+4. **Prefer a native client over a second cold interpreter, once a warm
    daemon exists.** If a hook's body is *already* PowerShell/bash (mandatory
    per `hooks.json`), and its only remaining job is "check whether a warm
    daemon is reachable, dispatch to it, else fall back inline" — spawning
@@ -83,7 +99,7 @@ IPC call.**
    preserve `work-coalescing-singleton`'s invariants (bounded wait, correct
    inline fallback) exactly.
 
-4. **Extensions have no interpreter choice — optimize time-to-ready
+5. **Extensions have no interpreter choice — optimize time-to-ready
    instead.** The CLI host only loads extensions as Node/`extension.mjs`
    modules; there is no "use a lighter language" lever here. The lever that
    exists is making an extension's own bootstrap reach the `ready` signal as
@@ -92,7 +108,7 @@ IPC call.**
    An extension that does real work before signaling ready pays its own
    init cost **and** the shared timeout race twice as hard.
 
-5. **Measure before merging, don't assume.** The wall-clock numbers above are
+6. **Measure before merging, don't assume.** The wall-clock numbers above are
    single-machine, single-CLI-version snapshots — re-measure locally (a
    synthetic probe script + `System.Diagnostics.Stopwatch`, or the
    equivalent on POSIX) before deciding a specific hook is worth the merge or
