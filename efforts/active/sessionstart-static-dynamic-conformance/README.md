@@ -57,6 +57,13 @@ Preserve the independent OPEN #2173 delivery lane and #1508/#1096 custody.
 Reviewed merge and whole current-home/appendix readback precede campaign
 gap resolution; no issue reopening, implementation or owner transfer follows.
 
+The same [appendix's separate #1038 Windows tail](inherited-guidance-acceptance.md#1038---retained-windows-focus-guidance-failure-and-qualification-tail)
+proposes the six remaining original native failure/qualification clauses.
+The four earlier lanes are actually received through #15415; this new tail
+remains pending reviewed merge and whole readback. Preserve exact test cases,
+current writer/technical safety, existing native owners and original bounds;
+no Windows execution, policy change or whole-audit completion follows.
+
 The proposed finite #11239 guidance-floor and separate #11240 writer/
 interpreter lanes below remain with the existing Worktrees startup,
 exact-session guidance, runtime/interpreter, launch/write-claim, fixture and
@@ -237,6 +244,7 @@ was "the point of this effort, or so I thought":
 - [ ] Resolve every P2221/V2221 [catalog-framing clause](inherited-guidance-acceptance.md#2221---reconcile-the-catalog-framing-choice-without-blind-deletion) without silently selecting the classification alternative or deleting current consumer protocol text.
 - [ ] Resolve every P2396/V2396 [source-conformance clause](inherited-guidance-acceptance.md#2396---source-conformance-distinct-from-ordinary-delivery), preserving the separate OPEN #2173 all-enabled/native/fidelity lane.
 - [ ] Resolve every P2523/V2523 [foreign-reference clause](inherited-guidance-acceptance.md#2523---qualified-foreign-references-within-publication-boundaries), with privacy preceding qualification and no new provider authority.
+- [ ] Resolve every P1038/V1038 [finite Windows failure/qualification clause](inherited-guidance-acceptance.md#1038---retained-windows-focus-guidance-failure-and-qualification-tail) without substituting source, unrelated fixes or matrix movement for the original native evidence.
 
 ### Phase 4 — Facility-side (private-downstream-repo) audit
 - [ ] Once the plugin-suite-side fixes land and reach the version floor this
@@ -372,6 +380,7 @@ not behavioral completion, a new driver or permission to execute a native probe.
 - [ ] **G2221:** Resolve every P2221/V2221 and C1-C3 [framing/classification obligation](inherited-guidance-acceptance.md), preserving the reviewed choice and complete consumer migration/compatibility where selected.
 - [ ] **G2396:** Resolve every P2396/V2396 and C1-C3 [source-conformance obligation](inherited-guidance-acceptance.md); source parity never substitutes for #2173 native/model-facing acceptance.
 - [ ] **G2523:** Resolve every P2523/V2523 and C1-C3 [reference-guidance obligation](inherited-guidance-acceptance.md), including actual permitted delivery and publication-restricted cases.
+- [ ] **G1038:** Resolve every P1038/V1038 and C1-C3 [Windows-tail obligation](inherited-guidance-acceptance.md), preserving all four exact contracts, positive/neutral behavior, current writer, evidence tiers and original bounds.
 
 - [ ] **G3947:** Resolve every P3947/V3947 [size-policy obligation](context-size-policy-acceptance.md)
   at its actual evidence tier under unchanged owners and independent safety.
@@ -412,6 +421,14 @@ _Pending — to be filled in during Phase 0/1 once the umbrella issue and
 initial sweep exist._
 
 ## Journal
+
+### 2026-12-04 - Accepted guidance receiving and proposed Windows tail
+
+The four-lane appendix actually merged in #15415. The complete 527-line
+parent and 168-line appendix were read back with all 21 Plan, nine local
+Validation, three Coordination and own-root links present and unchecked.
+The later six-Plan/four-Validation #1038 tail is proposed separately; historical
+#2256 stays CLOSED/COMPLETED and no technical or native pass is claimed.
 
 ### 2026-12-04 - Proposed complete inherited guidance receiving
 

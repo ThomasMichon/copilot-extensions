@@ -7,16 +7,16 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [current conformance receiving proposal](journal/2026/12.04-current-conformance-receiving.md)
-separates #2404's verified existing #7030 correspondence from four still-pending
-current-home intakes. The finite historical frame supports **163 explanations:
-32 COMPLETED and 131 NOT_PLANNED**, with **44 leads: 37 primary and seven other
-cases**. #907/#2221/#2396 source conformance/#2523 remain unresolved until the
-complete appendix and own-root links merge and actual whole readback succeeds.
-Historical #2256 stays CLOSED/COMPLETED; OPEN #2173 retains ordinary delivery.
-No issue effect, new credit, final unit, product/native result or custody
-change follows. All fifteen parent gates remain OPEN; the dated queue census
-below is not refreshed.
+The [actual current conformance receiving](journal/2026/12.04-current-conformance-receiving.md#actual-four-lane-receiving-verified)
+after reviewed #15415 and whole parent/appendix readback resolves only
+#907/#2221/#2396 source conformance/#2523 correspondence. The finite frame
+supports **167 explanations: 32 COMPLETED and 135 NOT_PLANNED**, with
+**40 leads: 33 primary and seven other cases**. Historical #2256 remains
+CLOSED/COMPLETED; its separate #1038 native tail is proposed, not accepted
+current-home receiving or a secondary-gap resolution. OPEN #2173 retains
+ordinary delivery. No issue effect, new credit, final unit, product/native
+result or custody change follows. All fifteen parent gates remain OPEN;
+the dated queue census below is not refreshed.
 
 The [next five whole-request correspondences](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-further-complete-request-correspondences-verified)
 and [exact historical frame](graph/closure-explanation-audit-20261202.json)
