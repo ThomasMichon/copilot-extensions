@@ -69,3 +69,54 @@ def test_stream_feed_ends_when_the_event_source_is_retired(
     err = capsys.readouterr().err
     assert "Session s1 is unavailable" in err
     assert "[RETRY]" not in err
+
+
+class _RewindClient(_Client):
+    def __init__(self) -> None:
+        super().__init__()
+        self.acks: list[int] = []
+
+    def get_cursor(self, sid: str, *, caller_id: str | None = None) -> int:
+        return 3
+
+    def stream_events(
+        self, sid: str, *, after: int = 0, caller_id: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        self.streams += 1
+        assert after == 3
+        return iter([
+            {"id": "", "event": "bridge_control",
+             "data": {"code": "cursor_invalidated", "action": "rewind", "after": 0, "prior_cursor": 3}},
+            {"id": "1", "event": "agent_message", "data": {"text": "new-one"}},
+            {"id": "2", "event": "agent_message", "data": {"text": "new-two"}},
+            {"id": "3", "event": "agent_message", "data": {"text": "next"}},
+            {"id": "4", "event": "turn_complete", "data": {}},
+        ])
+
+    def ack_cursor(self, sid: str, up_to: int, *, caller_id: str | None = None) -> int:
+        self.acks.append(up_to)
+        return up_to
+
+    def get_session(self, sid: str) -> dict[str, str]:
+        return {"status": "idle"}
+
+
+class _RecordingRenderer(_Renderer):
+    def __init__(self) -> None:
+        self.rendered: list[str] = []
+
+    def render_event(self, etype: str, data: dict[str, Any]) -> str:
+        self.rendered.append(str(data.get("text", etype)))
+        return ""
+
+
+def test_stream_feed_rewinds_onto_a_replaced_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rewind control resets the reader's cursor so replacement records are not skipped."""
+    monkeypatch.setattr(m, "_RECONNECT_BACKOFF", 0)
+    client = _RewindClient()
+    renderer = _RecordingRenderer()
+    result = _stream_feed(client, "s1", caller_id="c", renderer=renderer, command_timeout=0)
+    assert result == "complete"
+    assert client.streams == 1
+    assert renderer.rendered == ["new-one", "new-two", "next", "turn_complete"]
+    assert client.acks == [1, 2, 3, 4]

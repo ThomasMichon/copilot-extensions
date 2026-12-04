@@ -151,6 +151,12 @@ def _stream_feed(
                     detail = (evt.get("data") or {}).get("message") or "its event source is no longer available"
                     print(f"\n[>] Session {prior_session_id} is unavailable: {detail}", file=sys.stderr)
                     return "unavailable"
+                control = evt.get("data") or {}
+                if (etype == "bridge_control" and control.get("code") == "cursor_invalidated"
+                        and control.get("action") == "rewind"):
+                    # The history was replaced; the same stream now replays it from ``after``.
+                    cursor = int(control.get("after") or 0)
+                    continue
 
                 evt_id = evt.get("id", "")
                 try:

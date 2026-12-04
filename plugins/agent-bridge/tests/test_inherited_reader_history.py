@@ -561,3 +561,39 @@ async def test_missing_source_retirement_waits_for_remote_host_recovery(
     retire()
     assert mgr.get_session(sid) is session and session.awaiting_maintenance_refresh
     mgr._release_unprotected_codespace_lock(sid)
+
+
+@pytest.mark.asyncio
+async def test_plain_reader_rewinds_onto_a_shorter_refreshed_history(tmp_db: Database) -> None:
+    sid = "worker"
+    tmp_db.create_session(sid, sid, None, ".", "local", "running", 1.0)
+    writer = EventLog(db=tmp_db, session_id=sid)
+    for text in ("one", "two", "three"):
+        writer.append("agent_message", {"text": text})
+    tmp_db.flush()
+    mgr = _passive_manager(tmp_db)
+    session = mgr.get_session(sid)
+    assert session is not None and session.event_log is not None
+    session.awaiting_maintenance_refresh = True
+    raw = _sse_event_stream(session, 0, server=None, is_disconnected=None, mgr=mgr, heartbeat_interval=0.2)
+    async with aclosing(cast(AsyncGenerator[str, None], raw)) as events:
+        for event_id in (1, 2, 3):
+            assert (await anext(events)).startswith(f"id: {event_id}\n")
+        writer.rebuild([("agent_message", {"text": "new-one"}), ("agent_message", {"text": "new-two"})])
+        row = tmp_db.get_session(sid)
+        assert row is not None
+        prepared = InheritedRefresh.read(tmp_db, row, None, target=RefreshTarget.capture(session))
+        assert prepared is not None
+        mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
+        assert session.event_log.latest_id == 2
+        control = await asyncio.wait_for(anext(events), 1)
+        assert control.startswith("event: bridge_control\n") and "id:" not in control
+        assert '"code":"cursor_invalidated"' in control and '"action":"rewind"' in control
+        assert '"after":0' in control and '"prior_cursor":3' in control
+        replayed = [await asyncio.wait_for(anext(events), 1) for _ in range(2)]
+        assert replayed[0].startswith("id: 1\n") and "new-one" in replayed[0]
+        assert replayed[1].startswith("id: 2\n") and "new-two" in replayed[1]
+        session.event_log.append("agent_message", {"text": "next"})
+        following = await asyncio.wait_for(anext(events), 1)
+        assert following.startswith("id: 3\n") and "next" in following
+    assert session.subscriber_count == 0
