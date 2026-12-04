@@ -782,14 +782,9 @@ def test_payload_manifest_describes_agent_bridge_runtime() -> None:
 def test_session_catalog_producer_is_not_registered_as_a_hook() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     session_hooks = hooks["hooks"]["sessionStart"]
-    assert all(
-        "COPILOT_PLUGIN_ROOT" in hook["bash"]
-        and "COPILOT_PLUGIN_ROOT" in hook["powershell"]
-        for hook in session_hooks
-    )
-    assert "else printf '{}'" in session_hooks[0]["bash"]
-    assert "else { [Console]::Out.Write('{}') }" in session_hooks[0]["powershell"]
+    assert session_hooks == []
     assert not any("emit-command-catalog" in str(hook) for hook in session_hooks)
+    assert not any("write-session-guidance" in str(hook) for hook in session_hooks)
 
     powershell_catalog = (
         PLUGIN / "scripts" / "emit-command-catalog.ps1"

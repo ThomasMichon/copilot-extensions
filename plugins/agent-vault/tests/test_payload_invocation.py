@@ -629,11 +629,9 @@ def test_start_does_not_require_a_registered_scheduled_task() -> None:
 def test_session_catalog_producer_is_not_registered_as_a_hook() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     session_hooks = hooks["hooks"]["sessionStart"]
-    assert len(session_hooks) == 2
-    assert "bootstrap-check" in session_hooks[0]["bash"]
-    assert "bootstrap-check" in session_hooks[0]["powershell"]
-    assert "write-session-guidance" in session_hooks[1]["bash"]
-    assert "write-session-guidance" in session_hooks[1]["powershell"]
+    assert session_hooks == []
+    assert "bootstrap-check" not in str(session_hooks)
+    assert "write-session-guidance" not in str(session_hooks)
     assert "emit-command-catalog" not in str(session_hooks)
 
     powershell_catalog = (

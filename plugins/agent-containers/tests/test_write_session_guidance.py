@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -35,7 +36,7 @@ def _target(home: Path) -> Path:
     )
 
 
-def test_writes_command_catalog(monkeypatch, tmp_path):
+def test_writes_command_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         writer,
         "_run_contributor",
@@ -48,7 +49,7 @@ def test_writes_command_catalog(monkeypatch, tmp_path):
     )
 
 
-def test_no_content_replaces_stale_guidance(monkeypatch, tmp_path):
+def test_no_content_replaces_stale_guidance(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(writer, "_run_contributor", lambda *args: "")
     target = _target(tmp_path)
     target.parent.mkdir(parents=True)
@@ -59,7 +60,9 @@ def test_no_content_replaces_stale_guidance(monkeypatch, tmp_path):
     assert "unavailable" in content
 
 
-def test_over_budget_content_writes_explicit_status(monkeypatch, tmp_path):
+def test_over_budget_content_writes_explicit_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         writer, "_run_contributor", lambda root, stem, payload: "x" * 5000
     )
@@ -68,7 +71,9 @@ def test_over_budget_content_writes_explicit_status(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("session_id", ("", "../escape", "slash/value", "a" * 129))
-def test_rejects_unsafe_session_ids(monkeypatch, tmp_path, session_id):
+def test_rejects_unsafe_session_ids(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, session_id: str
+) -> None:
     monkeypatch.setattr(
         writer,
         "_run_contributor",
@@ -79,7 +84,9 @@ def test_rejects_unsafe_session_ids(monkeypatch, tmp_path, session_id):
 
 
 @pytest.mark.parametrize("component", (".copilot", "session-state", "session-1"))
-def test_rejects_ancestor_escape(monkeypatch, tmp_path, component):
+def test_rejects_ancestor_escape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, component: str
+) -> None:
     monkeypatch.setattr(writer, "_run_contributor", lambda *args: "guidance")
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -102,11 +109,13 @@ def test_rejects_ancestor_escape(monkeypatch, tmp_path, component):
     )
 
 
-def test_resolve_runtime_error_fails_open(monkeypatch, tmp_path):
+def test_resolve_runtime_error_fails_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(writer, "_run_contributor", lambda *args: "guidance")
     original_resolve = Path.resolve
 
-    def resolve(path, *args, **kwargs):
+    def resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
         if path.name == "session-state":
             raise RuntimeError("symlink loop")
         return original_resolve(path, *args, **kwargs)
@@ -117,7 +126,7 @@ def test_resolve_runtime_error_fails_open(monkeypatch, tmp_path):
     )
 
 
-def test_reparse_detection_without_link_creation():
+def test_reparse_detection_without_link_creation() -> None:
     path = SimpleNamespace(
         lstat=lambda: SimpleNamespace(
             st_mode=stat.S_IFDIR,
@@ -127,7 +136,9 @@ def test_reparse_detection_without_link_creation():
     assert writer._is_link_or_reparse(path)
 
 
-def test_main_always_emits_empty_object(monkeypatch, capsys):
+def test_main_always_emits_empty_object(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(
         sys,
         "stdin",
@@ -137,7 +148,9 @@ def test_main_always_emits_empty_object(monkeypatch, capsys):
     assert capsys.readouterr().out == "{}"
 
 
-def test_run_contributor_does_not_start_a_shell(monkeypatch, tmp_path):
+def test_run_contributor_does_not_start_a_shell(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     (scripts / "emit_command_catalog.py").write_text(
@@ -151,7 +164,7 @@ def test_run_contributor_does_not_start_a_shell(monkeypatch, tmp_path):
 
 
 @pytest.mark.timeout(45)
-def test_powershell_wrapper_writes_bounded_session_file(tmp_path):
+def test_powershell_wrapper_writes_bounded_session_file(tmp_path: Path) -> None:
     shell = shutil.which("pwsh") or shutil.which("powershell.exe")
     if not shell:
         pytest.skip("PowerShell is unavailable")
@@ -192,22 +205,14 @@ def test_powershell_wrapper_writes_bounded_session_file(tmp_path):
     assert len(content.encode("utf-8")) <= writer._GUIDANCE_MAX_BYTES
 
 
-def test_hook_and_projection_contracts():
+def test_hook_and_projection_contracts() -> None:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    writer_entries = [
-        entry
+    assert not any(
+        "write-session-guidance" in entry.get("bash", "")
+        or "write-session-guidance" in entry.get("powershell", "")
         for entry in entries
-        if "write-session-guidance" in entry.get("bash", "")
-    ]
-    assert len(writer_entries) == 1
-    writer_entry = writer_entries[0]
-    assert "write-session-guidance" in writer_entry["powershell"]
-    assert writer_entry["timeoutSec"] == 45
-    for shell in ("bash", "powershell"):
-        assert "COPILOT_PLUGIN_ROOT" in writer_entry[shell]
-        assert "PLUGIN_ROOT" in writer_entry[shell]
-        assert "CLAUDE_PLUGIN_ROOT" in writer_entry[shell]
+    )
 
     declaration = json.loads(
         (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
@@ -218,4 +223,5 @@ def test_hook_and_projection_contracts():
     ).read_text(encoding="utf-8")
     assert "already-disclosed session folder" in pointer
     assert "instructions/agent-containers/session-guidance.instructions.md" in pointer
+    assert ".local/bin/agent-containers" in pointer
     assert "~/.copilot/session-state" not in pointer
