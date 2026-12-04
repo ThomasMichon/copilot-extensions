@@ -301,3 +301,74 @@ def test_unsupported_schema_version_rejected_previous_cache_and_indeterminate_re
     assert any(f.status == "indeterminate" for f in uncertain.findings)
     provider_sources.clear_provider_discovery_cache()
 
+
+def test_dual_root_provider_discovery_prefers_authoritative_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plugin_activation import ActivePluginRoot
+
+    provider_sources.clear_provider_discovery_cache()
+    global_root = tmp_path / "global" / "agent-codespaces"
+    project_root = tmp_path / "project" / "agent-codespaces"
+    source = "agent-codespaces@copilot-extensions"
+    _make_provider_plugin(
+        global_root,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        manifest_payload={
+            "schema_version": 1,
+            "plugin": source,
+            "namespace": "codespace",
+            "description": "global-provider",
+        },
+    )
+    _make_provider_plugin(
+        project_root,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        manifest_payload={
+            "schema_version": 1,
+            "plugin": source,
+            "namespace": "codespace",
+            "description": "project-provider",
+        },
+    )
+    bridge_cfg = tmp_path / "bridge-cfg"
+    bridge_cfg.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    dual_activation = ActivationReport(
+        authority=ScanAuthority.COMPLETE,
+        decisions={
+            source: EntryDecision.active(
+                ActivePlugin(
+                    source=source,
+                    name="agent-codespaces",
+                    marketplace="copilot-extensions",
+                    root=project_root.resolve(),
+                    scopes=("global", "project"),
+                    roots=(
+                        ActivePluginRoot(
+                            root=global_root.resolve(),
+                            scopes=("global",),
+                            kind="installed",
+                        ),
+                        ActivePluginRoot(
+                            root=project_root.resolve(),
+                            scopes=("project",),
+                            kind="project",
+                        ),
+                    ),
+                )
+            )
+        },
+    )
+    report = scan_provider_registry(
+        activation_report=dual_activation, include_plugins=True
+    )
+    assert list(report.manifests) == ["codespace"]
+    assert report.manifests["codespace"].description == "project-provider"
+    assert not any(f.reason == "duplicate" for f in report.findings)
+    provider_sources.clear_provider_discovery_cache()
+
+

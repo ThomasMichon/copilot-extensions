@@ -284,12 +284,6 @@ def merge_active_plugin_registrars(
         for _src, c_root, r_target in discovered_roots:
             sweep_watch.append(c_root / "plugin.json")
             sweep_watch.append(r_target)
-            try:
-                for decl_file in sorted(r_target.iterdir()):
-                    if decl_file.suffix in decl_suffixes:
-                        sweep_watch.append(decl_file)
-            except OSError:
-                pass
         if use_cache and not bypass_sweep_cache:
             sweep_cache.put(
                 root, walk_plugins=True, report=sweep, watched_extra=sweep_watch
@@ -301,19 +295,28 @@ def merge_active_plugin_registrars(
         (cand.manifest.plugin, cand.manifest.plugin_root, cand.manifest.registrar)
         for cand in entries.values()
     }
-    covered_sources = {cand.manifest.plugin for cand in entries.values()}
+    for cand in entries.values():
+        for decl_key in sorted(cand.declaration_entries):
+            watched_extra.append(Path(decl_key))
     for source, canonical_root, registrar_target in sweep.roots:
         watched_extra.append(canonical_root / "plugin.json")
         watched_extra.append(registrar_target)
-        try:
-            for decl_file in sorted(registrar_target.iterdir()):
-                if decl_file.suffix in decl_suffixes:
-                    watched_extra.append(decl_file)
-        except OSError:
-            pass
         identity = (source, str(canonical_root), REGISTRAR_REL)
-        if identity in covered_identities or source in covered_sources:
+        if identity in covered_identities:
             continue
+        # If there is a single legacy registrar.d drop-in for this source whose
+        # identity points at a stale/mismatched root, prefer the live active-plugin
+        # root over the stale drop-in. Leave genuine duplicate drop-ins (>1) intact
+        # so `_quarantine_source_duplicates` still flags them.
+        legacy_keys = [
+            key
+            for key, cand in entries.items()
+            if cand.manifest.plugin == source and not is_plugin_registrar_entry(key)
+        ]
+        if len(legacy_keys) > 1:
+            continue
+        if len(legacy_keys) == 1:
+            del entries[legacy_keys[0]]
         observed_sources.add(source)
         active_decision = activation.decisions.get(source)
         active_plugin = active_decision.value if active_decision is not None else None
@@ -344,6 +347,8 @@ def merge_active_plugin_registrars(
             registry=registry_name,
             suffixes=decl_suffixes,
         )
+        for decl_key in sorted(decl_snapshot.decisions):
+            watched_extra.append(Path(decl_key))
         prior_cand = prior.get(str(registrar_target))
         prior_decls = (
             prior_cand.declaration_entries
@@ -368,7 +373,6 @@ def merge_active_plugin_registrars(
             synth_manifest, canonical_root, decl_entries
         )
         covered_identities.add(identity)
-        covered_sources.add(source)
 
     for prev_key, prev_cand in prior.items():
         if prev_key in entries or not is_plugin_registrar_entry(prev_key):

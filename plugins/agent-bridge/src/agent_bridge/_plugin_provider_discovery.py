@@ -235,7 +235,22 @@ def walk_active_plugin_manifests(
 
     for source, active in sorted(activation.active.items()):
         decision = activation.decisions.get(source)
-        for selected in active.live_roots:
+        primary_root: Path | None = None
+        try:
+            primary_root = active.root.resolve(strict=True)
+        except OSError:
+            primary_root = None
+
+        ordered_roots = sorted(
+            active.live_roots,
+            key=lambda sel: (
+                0
+                if primary_root is not None and sel.root.resolve() == primary_root
+                else 1,
+                str(sel.root),
+            ),
+        )
+        for selected in ordered_roots:
             try:
                 template_path = owned_path(selected.root, relative_manifest)
             except FileNotFoundError:
@@ -372,4 +387,5 @@ def walk_active_plugin_manifests(
                     advisories=advisories,
                 )
             )
+            break
     return templates, findings, watched
