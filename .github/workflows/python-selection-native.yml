@@ -70,6 +70,7 @@ on:
       - libs/payload-invocation/tests/test_ssh_installer_construction.py
       - libs/payload-invocation/tests/test_bridge_installer_construction.py
       - libs/payload-invocation/tests/test_bridge_installer_feed.py
+      - libs/payload-invocation/tests/test_bridge_routing_bootstrap.py
       - libs/payload-invocation/tests/test_bridge_prepared_uninstall.py
       - libs/payload-invocation/tests/test_ssh_installer_feed.py
       - libs/payload-invocation/tests/test_ssh_installer_registry.py
@@ -3333,6 +3334,25 @@ jobs:
           cases=[c for root in roots for c in root.iter('testcase')];
           assert len(cases)==5 and len({c.attrib['name'] for c in cases})==5;
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+      - name: Qualify prepared-only POSIX Bridge routing readers
+        if: runner.os != 'Windows'
+        run: >-
+          python tools/run-plugin-tests.py payload-invocation
+          --test-file tests/test_bridge_routing_bootstrap.py --allow-explicit-tiers
+          --junit-dir qualification-evidence/bridge-routing
+      - name: Require all POSIX Bridge routing controls without skips
+        if: runner.os != 'Windows'
+        run: >-
+          python -c "import json; from pathlib import Path; import xml.etree.ElementTree as ET;
+          roots=[ET.parse(p) for p in Path('qualification-evidence/bridge-routing').rglob('*.xml')];
+          cases=[c for root in roots for c in root.iter('testcase')];
+          assert len(cases)==28 and len({c.attrib['name'] for c in cases})==28;
+          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'));
+          reports=[json.loads(p.attrib['value']) for root in roots for p in root.iter('property')
+          if p.attrib['name']=='bridge_routing_bootstrap'];
+          assert len(reports)==28 and {r['materialized'] for r in reports}=={False,True};
+          assert all(r['ambient_calls']==0 and r['network']=='disabled' for r in reports);
+          print(json.dumps({'bridge_routing_bootstrap':reports},sort_keys=True))"
 
   bridge-bootstrap-admission-linux:
     runs-on: ubuntu-latest
