@@ -106,7 +106,10 @@ class EnvInjector(TokenInjector):
 
     async def _acquire(self) -> str | None:
         if self.spec.source_env:
-            return os.environ.get(self.spec.source_env)
+            value = os.environ.get(self.spec.source_env)
+            if not value:
+                self.last_failure = f"environment variable {self.spec.source_env} is not set"
+            return value
         return self.spec.value
 
 
@@ -318,6 +321,7 @@ class GitCredentialInjector(AuthInjector):
         user = creds.get("username", "")
         secret = creds.get("password") or creds.get("token")
         if not secret:
+            self.last_failure = f"git credential returned no secret for host {self._host}"
             return {}
         raw = f"{user}:{secret}".encode()
         return {self.spec.header: f"Basic {base64.b64encode(raw).decode()}"}
@@ -410,6 +414,7 @@ class CommandInjector(TokenInjector):
             )
         except (TimeoutError, asyncio.TimeoutError):
             log.error("auth command timed out (%.0fs): %s", self._timeout, argv[0])
+            self.last_failure = f"auth command timed out ({self._timeout:.0f}s): {argv[0]}"
             # wait_for cancelled communicate() but left the child running -- a
             # hung helper (e.g. an interactive credential prompt) would otherwise
             # leak a process, one per acquisition/401-retry. Reap the whole
@@ -419,6 +424,7 @@ class CommandInjector(TokenInjector):
             return None, True
         except FileNotFoundError:
             log.error("auth command not found on PATH: %s", argv[0])
+            self.last_failure = f"auth command not found on PATH: {argv[0]}"
             return None, True
 
         if proc.returncode != 0:
@@ -426,9 +432,15 @@ class CommandInjector(TokenInjector):
             # and/or sensitive diagnostics inherited by the MCP host's logs.
             log.error("auth command failed (exit %s): %s -- %s",
                       proc.returncode, argv[0], self._bound_err(stderr))
+            # stderr stays in the log only: the failure reason may be surfaced
+            # to the MCP client, and helper diagnostics can be sensitive.
+            self.last_failure = f"auth command failed (exit {proc.returncode}): {argv[0]}"
             return None, True
 
-        return self._parse_token(stdout.decode(errors="replace")), False
+        token = self._parse_token(stdout.decode(errors="replace"))
+        if not token:
+            self.last_failure = f"auth command returned no token: {argv[0]}"
+        return token, False
 
     async def _run_repair(self) -> bool:
         """Run the configured ``auth.repair`` command once; True on a clean exit.

@@ -1,0 +1,9 @@
+{
+  "comment": "Fail fast when a configured HTTP credential source yields no token instead of sending an anonymous request",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    }
+  ]
+}

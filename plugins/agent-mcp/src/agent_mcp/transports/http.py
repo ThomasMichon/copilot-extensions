@@ -33,6 +33,7 @@ import urllib.error
 import urllib.request
 
 from .. import protocol as proto
+from ..auth.base import CredentialUnavailableError
 from .base import Transport
 from .happy_eyeballs import build_opener
 from .sse import parse_sse_events
@@ -59,6 +60,11 @@ class HttpTransport(Transport):
         self._url_resolved = not bool(cfg.server.url_secrets)
         self._session_id: str | None = None
         self._lock = asyncio.Lock()
+        # Configured (non-``none``) auth is required: never send a request
+        # without the credential the bridge was configured to carry.
+        self._auth_kind = next(
+            (a.kind for a in cfg.auths if a.normalized_kind != "none"), None,
+        )
 
     async def _ensure_url_resolved(self) -> None:
         """Resolve any ``${name}`` URL secret placeholders once, before first use."""
@@ -74,7 +80,13 @@ class HttpTransport(Transport):
             "Accept": "application/json, text/event-stream",
         }
         headers.update(self.cfg.headers)
-        headers.update(await self.injector.headers())
+        auth_headers = await self.injector.headers()
+        if self._auth_kind and (not auth_headers or not all(auth_headers.values())):
+            reason = getattr(self.injector, "last_failure", None) or "no credential acquired"
+            raise CredentialUnavailableError(
+                f"credential unavailable for '{self._auth_kind}' auth: {reason}"
+            )
+        headers.update(auth_headers)
         version = proto.request_protocol_version(msg)
         if version is not None:
             # Modern: mirror the request's metadata into HTTP headers so gateways
@@ -102,7 +114,14 @@ class HttpTransport(Transport):
 
     async def _send_locked(self, msg: dict, *, retried: bool = False) -> None:
         await self._ensure_url_resolved()
-        headers = await self._base_headers(msg)
+        try:
+            headers = await self._base_headers(msg)
+        except CredentialUnavailableError as exc:
+            # Never fall back to an anonymous request: upstream would answer an
+            # opaque 401 that hides the real (credential-source) failure.
+            log.error("not sending request upstream: %s", exc)
+            await self._error(msg, str(exc))
+            return
         body = json.dumps(msg).encode("utf-8")
         try:
             status, resp_headers, text = await asyncio.to_thread(self._post, headers, body)

@@ -441,6 +441,79 @@ async def test_command_nonzero_exit_is_empty():
     assert await inj.child_env() == {}
 
 
+async def test_command_failure_records_reason_without_stderr():
+    inj = build_injector(_command_cfg({
+        "command": _py("import sys; sys.stderr.write('do-not-leak'); sys.exit(3)"),
+        "target_env": "API_KEY",
+    }))
+    assert await inj.child_env() == {}
+    assert inj.last_failure.startswith("auth command failed (exit 3): ")
+    assert "do-not-leak" not in inj.last_failure
+
+
+async def test_failed_acquisition_is_negatively_cached_until_invalidate():
+    inj = build_injector(_command_cfg({"command": _py("import sys; sys.exit(3)")}))
+    calls = {"n": 0}
+
+    async def failing():
+        calls["n"] += 1
+        inj.last_failure = "boom"
+        return None
+
+    inj._acquire = failing
+    assert await inj.headers() == {}
+    assert await inj.headers() == {}
+    assert calls["n"] == 1  # recent failure: source not re-run per request
+    await inj.invalidate()  # e.g. a 401 retry or an explicit refresh
+    assert await inj.headers() == {}
+    assert calls["n"] == 2
+
+
+async def test_empty_token_is_not_cached_as_success(monkeypatch):
+    import agent_mcp.auth.base as auth_base
+
+    inj = build_injector(_command_cfg({"command": _py("import sys; sys.exit(3)")}))
+    calls = {"n": 0}
+
+    async def empty():
+        calls["n"] += 1
+        return ""
+
+    inj._acquire = empty
+    assert await inj.headers() == {}
+    monkeypatch.setattr(auth_base, "NEGATIVE_CACHE_SECONDS", 0.0)
+    assert await inj.headers() == {}
+    assert calls["n"] == 2  # retried after the negative window, not stuck on ""
+
+
+async def test_negative_cache_skipped_when_caching_disabled():
+    inj = build_injector(_command_cfg({
+        "command": _py("import sys; sys.exit(3)"), "cache": {"scope": "none"},
+    }))
+    calls = {"n": 0}
+
+    async def failing():
+        calls["n"] += 1
+        return None
+
+    inj._acquire = failing
+    await inj.headers()
+    await inj.headers()
+    assert calls["n"] == 2
+    assert inj.last_failure == "'command' credential source returned no token"
+
+
+async def test_success_after_failure_clears_reason(monkeypatch):
+    monkeypatch.delenv("FLAKY_TOK", raising=False)
+    inj = build_injector(_cfg({"kind": "env", "source_env": "FLAKY_TOK"}))
+    assert await inj.headers() == {}
+    assert inj.last_failure == "environment variable FLAKY_TOK is not set"
+    monkeypatch.setenv("FLAKY_TOK", "ok")
+    await inj.invalidate()
+    assert await inj.headers() == {"Authorization": "Bearer ok"}
+    assert inj.last_failure is None
+
+
 async def test_command_not_found_is_empty():
     inj = build_injector(_command_cfg({
         "command": ["definitely-not-a-real-cmd-xyz"],

@@ -14,10 +14,25 @@ and retries once, so cached tokens can be refreshed.
 from __future__ import annotations
 
 import abc
+import time
 
 from ..config import AuthSpec
 from . import token_cache
 from credential_relay.http_auth import format_token_header
+
+#: How long a failed acquisition is remembered before the credential source is
+#: tried again. The HTTP transport is single-flight, so without this every
+#: queued request would re-run a failing (possibly 30s-timeout) source in turn.
+NEGATIVE_CACHE_SECONDS = 30.0
+
+
+class CredentialUnavailableError(RuntimeError):
+    """A configured credential source produced no credential.
+
+    Raised instead of letting a request go upstream unauthenticated, where the
+    real cause (a timed-out or failing credential command) would surface only
+    as an opaque ``401``.
+    """
 
 
 class AuthInjector:
@@ -27,6 +42,9 @@ class AuthInjector:
     """
 
     name: str = "auth"
+    #: Short, non-secret reason the most recent acquisition produced nothing
+    #: (e.g. ``"auth command timed out (30s): vault"``); None when unknown.
+    last_failure: str | None = None
 
     async def headers(self) -> dict[str, str]:
         """Headers to add to an HTTP upstream request (empty if none)."""
@@ -92,22 +110,38 @@ class TokenInjector(AuthInjector, abc.ABC):
 
     Subclasses implement :meth:`_acquire` to fetch a token string. Header
     placement (name + value template) and the stdio target env var come from the
-    :class:`AuthSpec`. Tokens are cached until :meth:`invalidate`.
+    :class:`AuthSpec`. Tokens are cached until :meth:`invalidate`; a failed
+    acquisition is remembered for :data:`NEGATIVE_CACHE_SECONDS` (unless caching
+    is disabled) with its reason in :attr:`last_failure`.
     """
 
     def __init__(self, spec: AuthSpec) -> None:
         self.spec = spec
         self._cached: str | None = None
+        self._failed_at: float | None = None
 
     @abc.abstractmethod
     async def _acquire(self) -> str | None:
         """Fetch a fresh token (or None on failure)."""
 
+    async def _acquire_tracked(self) -> str | None:
+        """:meth:`_acquire`, recording whether (and why) it produced nothing."""
+        self.last_failure = None
+        token = await self._acquire()
+        if token:
+            self._failed_at = None
+            self.last_failure = None
+        else:
+            self._failed_at = time.monotonic()
+            if self.last_failure is None:
+                self.last_failure = f"'{self.spec.kind}' credential source returned no token"
+        return token
+
     async def _get(self) -> str | None:
         cache = getattr(self.spec, "cache", None)
         scope = cache.scope if cache else "memory"
         if scope == "none":
-            return await self._acquire()  # caching disabled entirely
+            return await self._acquire_tracked()  # caching disabled entirely
         if self._cached is not None:
             return self._cached
         if scope == "shared":
@@ -116,7 +150,10 @@ class TokenInjector(AuthInjector, abc.ABC):
             if hit:
                 self._cached = hit
                 return hit
-        self._cached = await self._acquire()
+        if (self._failed_at is not None
+                and time.monotonic() - self._failed_at < NEGATIVE_CACHE_SECONDS):
+            return None  # recent failure: don't re-run a failing source per request
+        self._cached = (await self._acquire_tracked()) or None
         if self._cached and scope == "shared":
             token_cache.write(cache.key or self._cache_key(), self._cached, ttl=cache.ttl)
         return self._cached
@@ -134,6 +171,7 @@ class TokenInjector(AuthInjector, abc.ABC):
 
     async def invalidate(self) -> None:
         self._cached = None
+        self._failed_at = None
         cache = getattr(self.spec, "cache", None)
         if cache and cache.scope == "shared":
             token_cache.invalidate(cache.key or self._cache_key())
