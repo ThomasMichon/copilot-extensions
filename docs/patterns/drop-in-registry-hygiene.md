@@ -62,6 +62,17 @@ absence so resilience cannot accidentally become stale authority.
 
 ### 2. Presence is a candidate, not authorization
 
+Where a contributor is an active Copilot plugin shipping static manifests
+inside its own payload (for example `references/bridge-provider.json`,
+`references/cold-store-provider.json`, or `references/agent-dispatch/registrar/`),
+prefer **cached, on-demand discovery directly over active plugin roots**
+(`plugin_activation.resolve_active_plugins()`, bounded by a TTL + mtime
+fingerprint cache) over a `sessionStart` `register-*` drop-in hook. This avoids
+per-session startup spawns while retaining drop-in directory compatibility for
+operator-authored or standalone manifests (deduplicating matching entries
+without false duplicate findings, and preferring live plugin metadata over
+stale legacy drop-ins).
+
 A plugin-written entry carries enough provenance to identify its canonical
 `name@marketplace` source and current plugin root. The consumer activates it only
 while that source is effectively enabled in the applicable scope and the target

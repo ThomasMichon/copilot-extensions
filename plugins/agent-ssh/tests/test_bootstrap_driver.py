@@ -39,12 +39,12 @@ def test_ssh_bootstrap_routes_only_fixed_actions_without_an_outer_owner(suffix: 
 
 def test_ssh_bootstrap_preserves_declared_deadline_and_independent_hooks() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
-    assert len(hooks) == 2
-    assert [hook["timeoutSec"] for hook in hooks] == [10, 45]
+    assert len(hooks) == 1
+    assert [hook["timeoutSec"] for hook in hooks] == [45]
     assert "bootstrap-check" not in json.dumps(hooks)
+    assert "register-dispatch-companion" not in json.dumps(hooks)
     for shell, suffix in (("powershell", "ps1"), ("bash", "sh")):
-        assert "register-dispatch-companion" in hooks[0][shell]
-        assert "write-session-guidance" in hooks[1][shell]
+        assert "write-session-guidance" in hooks[0][shell]
 
 
 def test_ssh_foundation_uses_existing_source_materialization_owner() -> None:

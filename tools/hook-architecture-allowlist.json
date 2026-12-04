@@ -8,10 +8,6 @@
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
     },
-    "plugins/agent-codespaces/scripts/register-bridge-provider.sh": {
-      "status": "pending-conversion",
-      "reason": "Provider registration starts Python; port it to native shell or have the installer publish the registration."
-    },
     "plugins/agent-codespaces/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
@@ -20,10 +16,6 @@
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
     },
-    "plugins/agent-containers/scripts/register-bridge-provider.sh": {
-      "status": "pending-conversion",
-      "reason": "Provider registration starts Python; port it to native shell or have the installer publish the registration."
-    },
     "plugins/agent-containers/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
@@ -31,10 +23,6 @@
     "plugins/agent-containers/scripts/write-session-guidance.sh": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-dispatch/scripts/register-bridge-provider.sh": {
-      "status": "pending-conversion",
-      "reason": "Provider registration starts Python; port it to native shell or have the installer publish the registration."
     },
     "plugins/agent-dispatch/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
@@ -51,10 +39,6 @@
     "plugins/agent-index/scripts/write-session-guidance.sh": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-logger/scripts/register-cold-store-provider.sh": {
-      "status": "pending-conversion",
-      "reason": "Provider registration starts Python; port it to native shell or have the installer publish the registration."
     },
     "plugins/agent-logger/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
@@ -87,10 +71,6 @@
     "plugins/agent-pull-requests/scripts/write-session-guidance.sh": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-ssh/scripts/register-dispatch-companion.sh": {
-      "status": "pending-conversion",
-      "reason": "Provider registration starts Python; port it to native shell or have the installer publish the registration."
     },
     "plugins/agent-ssh/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",

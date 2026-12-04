@@ -618,16 +618,15 @@ def test_payload_cwd_is_authoritative_when_process_cwd_differs(
 
 def test_hook_registration_is_separate_from_bootstrap_contract() -> None:
     entries = json.loads(HOOKS.read_text(encoding="utf-8"))["hooks"]["sessionStart"]
-    assert len(entries) == 2
+    assert len(entries) == 1
     assert "bootstrap-check" not in json.dumps(entries)
-    assert "register-bridge-provider" in entries[0]["bash"]
-    assert "register-bridge-provider" in entries[0]["powershell"]
-    assert "write-session-guidance" in entries[1]["bash"]
-    assert "write-session-guidance" in entries[1]["powershell"]
-    assert "COPILOT_PLUGIN_ROOT" in entries[1]["bash"]
-    assert "COPILOT_PLUGIN_ROOT" in entries[1]["powershell"]
-    assert "else printf '{}'" in entries[1]["bash"]
-    assert "else { [Console]::Out.Write('{}') }" in entries[1]["powershell"]
+    assert "register-bridge-provider" not in json.dumps(entries)
+    assert "write-session-guidance" in entries[0]["bash"]
+    assert "write-session-guidance" in entries[0]["powershell"]
+    assert "COPILOT_PLUGIN_ROOT" in entries[0]["bash"]
+    assert "COPILOT_PLUGIN_ROOT" in entries[0]["powershell"]
+    assert "else printf '{}'" in entries[0]["bash"]
+    assert "else { [Console]::Out.Write('{}') }" in entries[0]["powershell"]
     assert "focus-guidance" not in json.dumps(entries)
     assert "emit-command-catalog" not in json.dumps(entries)
     for bootstrap in (
