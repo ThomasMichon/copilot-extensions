@@ -6310,6 +6310,12 @@ sources, transferring owners or turning partial/planning gains into completion.
   accepted receiving relation, implementation assignment or closure is claimed.
 - [ ] Coalesce thematic duplicates into canonical issues and existing efforts;
   transfer explicit residual checklists before closing superseded reports.
+  The [five further complete-request correspondences](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-further-complete-request-correspondences-verified)
+  compare #777/#1181/#1195/#1859/#2386 with actual whole OPEN receivers and
+  discussions. Both #777 lanes now have direct correspondence; all technical,
+  owner and source/resource boundaries remain. The finite remainder is 38
+  primary and seven other cases, with no issue effect, credit or final unit.
+  Actual admission-cause history is retained, not retroactively certified.
   The [five existing-receiver correspondences](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-existing-receiver-correspondences-verified)
   independently retain #438/#1087/#2070/#3959/#5558 in whole current OPEN
   #6389 and all 23 comments. Only those documentary gaps resolve: 43 primary
@@ -7979,6 +7985,11 @@ incumbent parent check state remains unchanged.
   The earlier 151/56 frame is historical, not a current remainder.
   Unmarked coverage, historical procedure attribution and every universal
   gate stay OPEN; neither issue writes nor new closure credit accompanies it.
+  The [next complete-request comparison](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-further-complete-request-correspondences-verified)
+  supports five further historical explanations: 162 in total and 45
+  particular leads remain. The original 151/56 and later 157/50 frames stay
+  historical; original acquisition-order compliance, unmarked coverage and
+  all fifteen primary gates remain unresolved. No tracker update follows.
 - [ ] Each newly researched or mutated issue, including a transfer target, has
   current collaborator-author eligibility or qualifies under the narrow
   fulfilled-third-party request rule or the approved repository-automation

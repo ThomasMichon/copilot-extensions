@@ -7,6 +7,17 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [next five whole-request correspondences](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-further-complete-request-correspondences-verified)
+and [exact historical frame](graph/closure-explanation-audit-20261202.json)
+support #777/#1181/#1195/#1859/#2386 at their actual OPEN receivers,
+including both #777 lanes. The finite older-marker remainder is **45:
+38 primary receiving gaps and seven other cases**, with **162 supported
+explanations: 32 COMPLETED and 130 NOT_PLANNED**. This is documentary
+correspondence, not new product acceptance, historical procedural
+certification, issue updates, closure credit, final units or custody release.
+All fifteen parent gates remain OPEN; the dated 635-open census below is
+not refreshed by this comparison.
+
 The [Main-status and activity-retention outcomes](journal/2026/12.03-main-status-and-activity-retention.md)
 and [exact frame](graph/main-status-and-activity-retention-20261203.json)
 verify #15339/#15344 CLOSED/COMPLETED for actual #15320/#15356 delivery,

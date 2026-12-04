@@ -2,7 +2,7 @@
   "schema": "backlog-reconciliation.closure-explanation-audit",
   "version": 1,
   "date": "2026-12-02",
-  "scope": "A finite historical-explanation audit tranche, one later verified current-home amendment and five independently verified existing-receiver correspondences, not universal campaign coverage or new technical acceptance.",
+  "scope": "A finite historical-explanation audit tranche, one later verified current-home amendment and ten independently verified existing-receiver correspondences, not universal campaign coverage or new technical acceptance.",
   "later_outcome_date": "2026-12-03",
   "journal": "../journal/2026/12.02-historical-explanations-and-receiving-gaps.md",
   "completed_explanations": [
@@ -12,8 +12,8 @@
     7942, 8410, 8551, 8566, 8682, 8972, 9862, 9916
   ],
   "not_planned_explanations": [
-    229, 433, 438, 580, 841, 873, 1012, 1087, 1100, 1103, 1110, 1246,
-    1488, 1615, 1666, 2060, 2070, 2339, 2422, 2475, 2567, 2798, 2816,
+    229, 433, 438, 580, 777, 841, 873, 1012, 1087, 1100, 1103, 1110, 1181, 1195, 1246,
+    1488, 1615, 1666, 1859, 2060, 2070, 2339, 2386, 2422, 2475, 2567, 2798, 2816,
     2877, 2974, 3002, 3004, 3005, 3369, 3582, 3789, 3791, 3941,
     3942, 3947, 3959, 3962, 3963, 4046, 4097, 4101, 4117, 4138, 4175, 4186,
     4194, 4199, 4233, 4274, 4411, 4496, 4744, 4960, 5001, 5003,
@@ -41,14 +41,14 @@
     "initial_leads_outside_registered_audit_union": 669,
     "remaining_leads_outside_registered_audit_union": [
       2155, 1584, 2711, 2715, 2714, 2717, 2713,
-      2710, 2716, 2712, 3973, 3331, 1181,
-      1195, 907, 1238, 2599, 910, 2386, 1859, 2523,
+      2710, 2716, 2712, 3973, 3331,
+      907, 1238, 2599, 910, 2523,
       1645, 2437, 2628, 2404, 2053, 2749, 544, 2726,
-      2477, 543, 2649, 1632, 4585, 777,
+      2477, 543, 2649, 1632, 4585,
       1663, 2062, 399, 2597, 2221, 2385, 2396,
       403, 358, 2583, 2660, 4035, 2256, 1918, 2914
     ],
-    "remaining_primary_receiving_gaps": 43,
+    "remaining_primary_receiving_gaps": 38,
     "remaining_secondary_receiving_gaps": [2062, 2256, 1918],
     "remaining_metadata_only_exclusions": [2155, 1584, 4585],
     "remaining_unread_source_hold": [4035],
@@ -98,6 +98,41 @@
     "new_completion_check_units": 0,
     "not_product_completion_or_historical_procedure_compliance": true,
     "not_source_hold_release_or_resource_transfer": true
+  },
+  "later_complete_request_receiver_audit": {
+    "issues": [777, 1181, 1195, 1859, 2386],
+    "new_whole_receiver_originals_read": [5472, 6476, 7030],
+    "new_complete_receiver_comments_read": 82,
+    "whole_receiver_and_23_comments_reused": 6389,
+    "primary_originals_requalified_and_reacquired_after_missing_cache": [1181, 1195, 1859, 2386],
+    "complete_primary_comments_reacquired": 6,
+    "prior_whole_primary_and_discussion_reused": [777],
+    "complete_current_roster_members": 15,
+    "all_current_original_and_comment_author_editor_histories_qualified": true,
+    "not_new_identity_coverage": true,
+    "specific_retained_rows": {
+      "777": {
+        "immutable_receiver": 5472,
+        "immutable_rows": 3,
+        "separate_listener_receiver": 6389
+      },
+      "1181": {"receiver": 6476, "rows": 4},
+      "1195": {"receiver": 7030, "rows": 4},
+      "1859": {"receiver": 6476, "rows": 5},
+      "2386": {"receiver": 6389, "rows": 8, "live_coordination_lane_preserved": true}
+    },
+    "prior_777_partial_lane_status_is_historical": true,
+    "actual_receiver_exclusion_causes_reconciled": true,
+    "5472_cause_reconciliation_after_current_text_acquisition": true,
+    "non_text_cross_reference_source_originals_not_read": [6824, 6848],
+    "old_withheld_packets_or_linked_held_sources_recovered": false,
+    "not_retroactive_guard_procedure_certification": true,
+    "not_new_whole_effort_home_qualification": true,
+    "historical_documentary_gap_resolutions": 5,
+    "issue_effects": 0,
+    "new_retirement_credits": 0,
+    "new_completion_check_units": 0,
+    "not_product_completion_or_source_resource_transfer": true
   },
   "effects": {
     "issue_comments": 0,
