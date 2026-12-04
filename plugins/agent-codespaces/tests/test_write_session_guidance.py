@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -29,7 +30,9 @@ def _target(home: Path) -> Path:
     )
 
 
-def test_writes_catalog_and_replaces_stale_content(monkeypatch, tmp_path):
+def test_writes_catalog_and_replaces_stale_content(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(
         writer,
         "_run_producer",
@@ -46,7 +49,9 @@ def test_writes_catalog_and_replaces_stale_content(monkeypatch, tmp_path):
     assert "stale" not in content
 
 
-def test_writes_combined_catalog_and_codespace_map(monkeypatch, tmp_path):
+def test_writes_combined_catalog_and_codespace_map(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda root, payload: "catalog")
     monkeypatch.setattr(
         writer, "_run_codespace_map", lambda root, payload: "codespace map"
@@ -57,10 +62,12 @@ def test_writes_combined_catalog_and_codespace_map(monkeypatch, tmp_path):
     assert "codespace map" in content
 
 
-def test_run_codespace_map_passes_authoritative_payload_cwd(monkeypatch, tmp_path):
-    seen = {}
+def test_run_codespace_map_passes_authoritative_payload_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: dict[str, list[str]] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         seen["argv"] = argv
         return SimpleNamespace(returncode=0, stdout=b'{"additionalContext":"map"}')
 
@@ -73,10 +80,12 @@ def test_run_codespace_map_passes_authoritative_payload_cwd(monkeypatch, tmp_pat
     assert seen["argv"][seen["argv"].index("--cwd") + 1] == str(repo)
 
 
-def test_run_codespace_map_ignores_invalid_cwd(monkeypatch, tmp_path):
-    seen = {}
+def test_run_codespace_map_ignores_invalid_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: dict[str, list[str]] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         seen["argv"] = argv
         return SimpleNamespace(returncode=0, stdout=b'{"additionalContext":"map"}')
 
@@ -88,8 +97,8 @@ def test_run_codespace_map_ignores_invalid_cwd(monkeypatch, tmp_path):
 
 
 def test_rejects_invalid_session_ids_without_running_producer(
-    monkeypatch, tmp_path, 
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setattr(
         writer, "_run_producer",
         lambda *args: pytest.fail("producer must not run"),
@@ -101,7 +110,9 @@ def test_rejects_invalid_session_ids_without_running_producer(
     assert not (tmp_path / ".copilot").exists()
 
 
-def test_rejects_ancestor_symlink_escape(monkeypatch, tmp_path):
+def test_rejects_ancestor_symlink_escape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "catalog")
     monkeypatch.setattr(writer, "_run_codespace_map", lambda *args: "")
     outside = tmp_path / "outside"
@@ -117,7 +128,9 @@ def test_rejects_ancestor_symlink_escape(monkeypatch, tmp_path):
     assert not (outside / "session-state").exists()
 
 
-def test_over_budget_output_is_replaced_with_bounded_status(monkeypatch, tmp_path):
+def test_over_budget_output_is_replaced_with_bounded_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(writer, "_run_producer", lambda *args: "x" * 5000)
     monkeypatch.setattr(writer, "_run_codespace_map", lambda *args: "")
     assert writer.write_session_guidance({"sessionId": "session-1"}, home=tmp_path)
@@ -126,7 +139,7 @@ def test_over_budget_output_is_replaced_with_bounded_status(monkeypatch, tmp_pat
     assert len(content.encode("utf-8")) <= writer._GUIDANCE_MAX_BYTES
 
 
-def test_reparse_detection_is_fail_closed():
+def test_reparse_detection_is_fail_closed() -> None:
     path = SimpleNamespace(
         lstat=lambda: SimpleNamespace(
             st_mode=stat.S_IFDIR,
@@ -136,18 +149,21 @@ def test_reparse_detection_is_fail_closed():
     assert writer._is_link_or_reparse(path)
 
 
-def test_main_always_emits_empty_object(monkeypatch, capsys):
+def test_main_always_emits_empty_object(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"bad")))
     assert writer.main() == 0
     assert capsys.readouterr().out == "{}"
 
 
-def test_wrapper_writes_exact_session_file(tmp_path):
+def test_wrapper_writes_exact_session_file(tmp_path: Path) -> None:
     shell = shutil.which("pwsh") or (
         shutil.which("powershell.exe") if os.name == "nt" else None
     )
-    command = [shell, "-NoProfile", "-File", str(PLUGIN / "scripts" / "write-session-guidance.ps1")]
-    if not shell:
+    if shell:
+        command = [shell, "-NoProfile", "-File", str(PLUGIN / "scripts" / "write-session-guidance.ps1")]
+    else:
         shell = shutil.which("bash")
         if not shell:
             pytest.skip("no supported shell")
@@ -167,13 +183,13 @@ def test_wrapper_writes_exact_session_file(tmp_path):
     assert _target(home).is_file()
 
 
-def test_hook_and_projection_contracts():
+def test_hook_and_projection_contracts() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    writer_entries = [entry for entry in entries if "write-session-guidance" in entry["bash"]]
-    assert len(writer_entries) == 1
-    assert writer_entries[0]["timeoutSec"] == 45
+    assert entries == []
+    assert "write-session-guidance" not in json.dumps(entries)
     assert "emit-command-catalog" not in json.dumps(entries)
+    assert (PLUGIN / "scripts" / "write_session_guidance.py").is_file()
     declaration = json.loads(
         (PLUGIN / "session-context.json").read_text(encoding="utf-8")
     )

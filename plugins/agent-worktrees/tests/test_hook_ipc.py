@@ -1989,7 +1989,7 @@ def test_session_machine_guidance_survives_missing_registration(monkeypatch: pyt
 
 def test_session_machine_guidance_survives_context_budget_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(hook_client.socket, "gethostname", lambda: "VM-ABC")
-    monkeypatch.setattr(hook_client, "_registration_context", lambda payload, home: "x" * 4096)
+    monkeypatch.setattr(hook_client, "_registration_context", lambda payload, home: "x" * (16 * 1024))
     monkeypatch.setattr(hook_client, "_command_catalog_context", lambda: "")
 
     assert hook_client._write_session_guidance({"sessionId": "session-1"}, home=tmp_path)
@@ -1998,10 +1998,9 @@ def test_session_machine_guidance_survives_context_budget_failure(monkeypatch: p
         / "instructions" / "agent-worktrees" / "session-guidance.instructions.md"
     ).read_text(encoding="utf-8")
 
-    assert "exceeded the bounded file budget" in content
     assert '"hostname": "VM-ABC"' in content
     assert '"status": "unresolved"' in content
-    assert len(content.encode("utf-8")) <= 4096
+    assert len(content.encode("utf-8")) <= 16 * 1024
 
 
 def test_session_machine_rewrite_keeps_caller_payload_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

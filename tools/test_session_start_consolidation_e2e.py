@@ -696,5 +696,105 @@ print(json.dumps({"ok": True, "commands": cmd_ids, "written": written, "bin_dir"
                 self.assertIn(plugin, payload["written"])
 
 
+class TestPhase4DynamicGuidanceConsolidationE2E(unittest.TestCase):
+    """End-to-end regression guards for Phase 4 single-hook dynamic guidance & 16 KiB budget (#15386)."""
+
+    DYNAMIC_GUIDANCE_PLUGINS = (
+        "agent-codespaces",
+        "agent-dispatch",
+        "agent-index",
+        "agent-ssh",
+        "ai-attribution",
+        "budget-guidance",
+        "context-handoff",
+    )
+
+    def test_single_session_start_hook_across_entire_marketplace(self) -> None:
+        marketplace = json.loads(MARKETPLACE_JSON.read_text(encoding="utf-8"))
+        hooks_by_plugin: dict[str, int] = {}
+        for entry in marketplace.get("plugins", []):
+            name = str(entry["name"])
+            plugin_dir = REPO / str(entry["source"])
+            manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+            hooks_rel = manifest.get("hooks")
+            if not hooks_rel:
+                continue
+            hooks_doc = json.loads((plugin_dir / hooks_rel).read_text(encoding="utf-8"))
+            session_start = (hooks_doc.get("hooks") or {}).get("sessionStart") or []
+            if session_start:
+                hooks_by_plugin[name] = len(session_start)
+        self.assertEqual(
+            hooks_by_plugin,
+            {"agent-worktrees": 1},
+            f"Expected only agent-worktrees to register 1 sessionStart hook, got: {hooks_by_plugin}",
+        )
+        for plugin in self.DYNAMIC_GUIDANCE_PLUGINS:
+            self.assertTrue(
+                (PLUGINS_DIR / plugin / "scripts" / "write_session_guidance.py").is_file(),
+                f"{plugin} must retain scripts/write_session_guidance.py for consolidated execution",
+            )
+
+    def test_dynamic_guidance_runner_caches_and_preserves_16k_budget_e2e(self) -> None:
+        dyn_script = PLUGINS_DIR / "agent-worktrees" / "scripts" / "session_dynamic_guidance.py"
+        hc_script = PLUGINS_DIR / "agent-worktrees" / "scripts" / "hook_client.py"
+        self.assertTrue(dyn_script.is_file())
+        self.assertTrue(hc_script.is_file())
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        probe = r"""
+import importlib.util, json, os, sys
+from pathlib import Path
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+hc = load("hc_p4_e2e", Path(os.environ["CE_HOOK_CLIENT"]))
+assert hc._SESSION_GUIDANCE_MAX_BYTES == 16 * 1024
+dyn = hc._load_sibling("session_dynamic_guidance.py")
+assert dyn is not None
+
+home = Path(os.environ["HOME"])
+copilot = home / ".copilot"
+copilot.mkdir(parents=True, exist_ok=True)
+(copilot / "settings.json").write_text(
+    json.dumps({"enabledPlugins": {"ai-attribution@copilot-extensions": True, "budget-guidance@copilot-extensions": True}}),
+    encoding="utf-8",
+)
+os.environ["COPILOT_HOME"] = str(copilot)
+wt_home = home / ".agent-worktrees"
+wt_home.mkdir(parents=True, exist_ok=True)
+os.environ["AGENT_WORKTREES_HOME"] = str(wt_home)
+
+plugins_root = Path(os.environ["CE_PLUGINS_ROOT"])
+r1 = dyn.materialize_dynamic_session_guidance({"sessionId": "p4-s1", "cwd": str(home)}, home=home, plugins_root=plugins_root)
+r2 = dyn.materialize_dynamic_session_guidance({"sessionId": "p4-s2", "cwd": str(home)}, home=home, plugins_root=plugins_root)
+assert r1 is not None and r2 is not None
+assert "budget-guidance" in r1.executed and "budget-guidance" in r2.executed
+print(json.dumps({"ok": True, "r1_exec": list(r1.executed), "r2_hits": list(r2.cache_hits), "r2_exec": list(r2.executed)}))
+"""
+        with tempfile.TemporaryDirectory(prefix="ce-p4-e2e-") as raw_tmp:
+            home = Path(raw_tmp) / "home"
+            home.mkdir()
+            env = _base_subprocess_env(home)
+            env["CE_HOOK_CLIENT"] = str(hc_script)
+            env["CE_PLUGINS_ROOT"] = str(PLUGINS_DIR)
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", probe],
+                cwd=home,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                creationflags=creationflags,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
