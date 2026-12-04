@@ -104,8 +104,12 @@ def test_guidance_deadline_settles_actual_hook(
         shutil.copy2(REPO / "libs/agent-procutil/src/agent_procutil/__init__.py", dependency / "__init__.py")
     hooks = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"]
     command = [h["powershell"] for h in hooks if "write-session-guidance.ps1" in h["powershell"]]
-    assert len(command) == 1
-    argv = [shell, "-NoProfile", "-NonInteractive", "-Command", command[0]]
+    script_command = (
+        command[0]
+        if command
+        else "& (Join-Path $env:COPILOT_PLUGIN_ROOT 'scripts\\write-session-guidance.ps1')"
+    )
+    argv = [shell, "-NoProfile", "-NonInteractive", "-Command", script_command]
     if scenario == "held-input":
         worker = (
             "import json,os,subprocess,sys,time\n"

@@ -21,12 +21,12 @@ pytestmark = pytest.mark.guard
 def test_session_start_bootstrap_and_exact_session_writer_are_output_free() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    assert len(entries) == 1
+    assert entries == []
     assert "bootstrap-check" not in json.dumps(entries)
     assert "invoke-context-contributor" not in json.dumps(entries)
-    assert "write-session-guidance" in entries[0]["bash"]
-    assert "write-session-guidance" in entries[0]["powershell"]
+    assert "write-session-guidance" not in json.dumps(entries)
     assert "additionalContext" not in json.dumps(entries)
+    assert (PLUGIN / "scripts" / "write_session_guidance.py").is_file()
 
     declaration = json.loads(
         (PLUGIN / "session-context.json").read_text(encoding="utf-8")

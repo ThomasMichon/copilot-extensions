@@ -1,37 +1,5 @@
 {
   "entries": {
-    "plugins/agent-codespaces/scripts/write-session-guidance.ps1": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-codespaces/scripts/write-session-guidance.sh": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-dispatch/scripts/write-session-guidance.ps1": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-dispatch/scripts/write-session-guidance.sh": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-index/scripts/write-session-guidance.ps1": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-index/scripts/write-session-guidance.sh": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-ssh/scripts/write-session-guidance.ps1": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-ssh/scripts/write-session-guidance.sh": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
     "plugins/agent-worktrees/hooks.json#postToolUse[0].bash": {
       "status": "pending-conversion",
       "reason": "Inline hook calls the Python hook client; redirect to the installed hook binstub that uses the resident daemon."
@@ -59,30 +27,6 @@
     "plugins/agent-worktrees/scripts/managed-session.ps1": {
       "status": "pending-conversion",
       "reason": "Hook script starts Python; port it to native shell or a fire-and-forget binstub call."
-    },
-    "plugins/ai-attribution/scripts/write-session-guidance.ps1": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/ai-attribution/scripts/write-session-guidance.sh": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/budget-guidance/scripts/write-session-guidance.ps1": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/budget-guidance/scripts/write-session-guidance.sh": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/context-handoff/scripts/write-session-guidance.ps1": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/context-handoff/scripts/write-session-guidance.sh": {
-      "status": "pending-conversion",
-      "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
     }
   }
 }

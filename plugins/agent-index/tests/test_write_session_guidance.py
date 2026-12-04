@@ -275,11 +275,12 @@ def test_wrapper_writes_exact_session_file(tmp_path: Path) -> None:
 def test_hook_and_projection_contracts() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    writer_entries = [entry for entry in entries if "write-session-guidance" in entry["bash"]]
-    assert len(writer_entries) == 1
+    assert entries == []
+    assert "write-session-guidance" not in json.dumps(entries)
     assert "bootstrap-check" not in json.dumps(entries)
     assert "ensure" not in json.dumps(entries)
     assert "emit-command-catalog" not in json.dumps(entries)
+    assert (PLUGIN / "scripts" / "write_session_guidance.py").is_file()
     declaration = json.loads(
         (PLUGIN / "session-context.json").read_text(encoding="utf-8")
     )

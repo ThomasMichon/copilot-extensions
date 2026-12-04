@@ -59,24 +59,8 @@ def test_payload_manifest_describes_agent_dispatch_runtime() -> None:
 def test_session_catalog_hook_is_payload_root_aware_and_fail_open() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     session_hooks = hooks["hooks"]["sessionStart"]
-    assert all(
-        "COPILOT_PLUGIN_ROOT" in hook["bash"]
-        and "COPILOT_PLUGIN_ROOT" in hook["powershell"]
-        for hook in session_hooks
-    )
-    # The command catalog is no longer emitted directly by a sessionStart
-    # hook; the output-free write-session-guidance writer composes
-    # emit-command-catalog internally and writes it into the exact-session
-    # guidance file instead (see write_session_guidance.py).
-    writer_hooks = [
-        hook
-        for hook in session_hooks
-        if "write-session-guidance" in hook["bash"]
-        and "write-session-guidance" in hook["powershell"]
-    ]
-    assert len(writer_hooks) == 1
-    assert "else printf '{}'" in writer_hooks[0]["bash"]
-    assert "else { [Console]::Out.Write('{}') }" in writer_hooks[0]["powershell"]
+    assert session_hooks == []
+    assert "write-session-guidance" not in json.dumps(session_hooks)
 
     writer = (PLUGIN / "scripts" / "write_session_guidance.py").read_text(
         encoding="utf-8"

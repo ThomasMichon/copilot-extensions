@@ -32,7 +32,7 @@ _SESSION_END_TIMEOUT_S = 8.0
 _FALLBACK_PRE_BUDGET_S = 25.0
 _MAX_RESPONSE = 64 * 1024
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
-_SESSION_GUIDANCE_MAX_BYTES = 4 * 1024
+_SESSION_GUIDANCE_MAX_BYTES = 16 * 1024
 _COMMAND_CATALOG_HEADING = "## agent-worktrees session command catalog"
 _GUIDANCE_HEADER = "# Agent Worktrees session guidance\n\n"
 
@@ -399,13 +399,12 @@ def _guidance_content(enriched: Payload, home: Path, decision_context: str) -> s
     marker = cast(str, _RUNTIME.guidance_marker(enriched))
     content = _GUIDANCE_HEADER + "\n\n".join([*contexts, machine]) + "\n" + marker
     if len(content.encode("utf-8")) > _SESSION_GUIDANCE_MAX_BYTES:
+        helper = _load_sibling("session_dynamic_guidance.py")
+        fitter = getattr(helper, "fit_guidance_budget", None) if helper else None
         content = (
-            _GUIDANCE_HEADER
-            + "Current agent-worktrees session guidance was omitted because "
-            "it exceeded the bounded file budget. Treat guidance as "
-            "unavailable for this session-start invocation.\n\n"
-            + (floor + "\n\n" if floor else "")
-            + machine + "\n" + marker
+            cast(str, fitter(header=_GUIDANCE_HEADER, contexts=contexts, floor=floor, machine=machine, marker=marker, max_bytes=_SESSION_GUIDANCE_MAX_BYTES))
+            if callable(fitter)
+            else _GUIDANCE_HEADER + "Current agent-worktrees session guidance was omitted because it exceeded the bounded file budget.\n\n" + (floor + "\n\n" if floor else "") + machine + "\n" + marker
         )
     return content
 
@@ -437,13 +436,12 @@ def _write_session_guidance(
             target, lambda: _render_guidance(enriched, home, decision_context),
             enriched, claim_launch=claim_launch,
         ))
-        if claim_launch and wrote:
+        if wrote:
             consolidator = _load_sibling("session_catalog_consolidator.py")
-            if consolidator is not None:
+            handler = getattr(consolidator, "on_guidance_written", None) if consolidator else None
+            if callable(handler):
                 try:
-                    consolidator.consolidate_for_launch(
-                        _RUNTIME, target, enriched, home=home
-                    )
+                    handler(_RUNTIME, target, enriched, home=home, claim_launch=claim_launch)
                 except Exception:
                     pass
         return wrote
@@ -934,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
         if strict_policy and "--only-pr-observations" in argv:
             policy = cast(ModuleType, _load_sibling("hook_pre_policy.py"))
             payload, initial = policy.deferred_frame(payload)
+        session_start_t0 = time.monotonic()
         if kind == "sessionStart":
             # The start marker precedes product work so a runtime-stopped hook stays observable.
             journal = _load_sibling("hook_telemetry.py")
@@ -968,6 +967,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(str(diagnostic))
         if kind == "sessionStart":
             decision_context = result.get("additionalContext")
+            payload["_dynamicBudgetS"] = max(0.0, 14.0 - (time.monotonic() - session_start_t0))
             _write_session_guidance(
                 payload,
                 claim_launch=False,
