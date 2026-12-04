@@ -222,6 +222,11 @@ class EntraInjector(TokenInjector):
             # client doesn't leak processes per acquisition/401 retry.
             await _terminate_tree(proc)
             return None
+        except asyncio.CancelledError:
+            # Cancelled by an enclosing deadline: reap the helper tree before
+            # propagating, and shield the reap from a repeated cancellation.
+            await asyncio.shield(_terminate_tree(proc))
+            raise
         except OSError as exc:
             log.error("%s get-access-token failed to launch: %s", helper, exc)
             return None
@@ -318,6 +323,10 @@ class GitCredentialInjector(AuthInjector):
         self._cached = None
         self._failed_at = None
 
+    async def prime(self) -> None:
+        if self.spec.cache.scope != "none":
+            await self._creds()
+
     async def _creds(self) -> dict[str, str]:
         if self._cached is not None:
             return self._cached
@@ -327,9 +336,16 @@ class GitCredentialInjector(AuthInjector):
         if (self.spec.cache.scope != "none" and self._failed_at is not None
                 and time.monotonic() - self._failed_at < _base.NEGATIVE_CACHE_SECONDS):
             return {}
-        resp = await self._source.resolve(
-            "get", {"protocol": "https", "host": self._host}, timeout=self._timeout
-        )
+        try:
+            resp = await self._source.resolve(
+                "get", {"protocol": "https", "host": self._host}, timeout=self._timeout
+            )
+        except asyncio.CancelledError:
+            self._failed_at = time.monotonic()
+            self.last_failure = (
+                f"git credential lookup for host {self._host} was cancelled before completing"
+            )
+            raise
         creds = parse_response(resp)
         if creds.get("password") or creds.get("token"):
             self._failed_at = None
@@ -445,6 +461,13 @@ class CommandInjector(TokenInjector):
             # multi-process wrapper, not a guaranteed single process.
             await _terminate_tree(proc)
             return None, True
+        except asyncio.CancelledError:
+            # Cancelled by an enclosing deadline before our own timeout fired:
+            # record why (the tracked acquisition negative-caches it) and reap
+            # the helper tree, shielded so a repeated cancellation can't skip it.
+            self.last_failure = f"auth command cancelled before completing: {argv[0]}"
+            await asyncio.shield(_terminate_tree(proc))
+            raise
         except FileNotFoundError:
             log.error("auth command not found on PATH: %s", argv[0])
             self.last_failure = f"auth command not found on PATH: {argv[0]}"
@@ -492,6 +515,9 @@ class CommandInjector(TokenInjector):
             log.error("auth repair timed out (%.0fs): %s", self._repair_timeout, argv[0])
             await _terminate_tree(proc)
             return False
+        except asyncio.CancelledError:
+            await asyncio.shield(_terminate_tree(proc))
+            raise
         except FileNotFoundError:
             log.error("auth repair not found on PATH: %s", argv[0])
             return False
@@ -572,6 +598,9 @@ class RequiredAuthInjector(AuthInjector):
 
     async def invalidate(self) -> None:
         await self.inner.invalidate()
+
+    async def prime(self) -> None:
+        await self.inner.prime()
 
 
 def build_injector(cfg: BridgeConfig) -> AuthInjector:

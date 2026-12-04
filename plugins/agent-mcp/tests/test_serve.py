@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+from agent_mcp.auth import base as auth_base
 from agent_mcp.client import UpstreamError
 from agent_mcp.config import parse_config
 from agent_mcp.ipc import list_tools_via_socket
@@ -94,9 +95,11 @@ async def test_warmpool_cli_bridge_recovers_from_transient_auth_failure(
     many calls over hours (exactly this test's ``pool.call`` reuse), so a
     one-time hiccup in the auth command (e.g. a cold vault) permanently broke
     every subsequent call for that bridge until the daemon restarted. The
-    auth command here fails on its first invocation and succeeds afterward;
-    the second ``pool.call`` against the same warm session must receive the
-    token, not the poisoned/ambient environment from the first failure.
+    auth command here fails on its first invocation and succeeds afterward.
+    Within the injector's brief negative-cache window the failing source is
+    not re-run; once that window elapses, the next ``pool.call`` against the
+    same warm session must receive the token, not the poisoned/ambient
+    environment from the first failure.
     """
     # Hermetic: the first call's assertion depends on MY_TOKEN being absent
     # from the base environment CliTransport merges in.
@@ -140,6 +143,12 @@ async def test_warmpool_cli_bridge_recovers_from_transient_auth_failure(
         sess1 = entry.session
         assert r1["content"][0]["text"] == "<unset>"
 
+        # Inside the negative-cache window the failing source is not re-run.
+        r_cached = await pool.call("k", cfg, "whoami", {})
+        assert r_cached["content"][0]["text"] == "<unset>"
+        assert counter.read_text() == "1"
+
+        monkeypatch.setattr(auth_base, "NEGATIVE_CACHE_SECONDS", 0.0)
         r2 = await pool.call("k", cfg, "whoami", {})
         # Same warm session/transport reused, not reopened.
         assert pool._entries["k"].session is sess1

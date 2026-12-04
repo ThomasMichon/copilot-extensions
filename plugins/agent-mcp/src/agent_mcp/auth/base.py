@@ -14,6 +14,7 @@ and retries once, so cached tokens can be refreshed.
 from __future__ import annotations
 
 import abc
+import asyncio
 import time
 
 from ..config import AuthSpec
@@ -68,6 +69,16 @@ class AuthInjector:
         """Drop any cached credential so the next call re-acquires."""
         return None
 
+    async def prime(self) -> None:
+        """Acquire and cache the credential ahead of a deadline-bounded request.
+
+        Lets a caller run credential acquisition under the injector's own
+        timeouts (and failure tracking) instead of inside an upstream request
+        deadline of the same length, which would cancel a slow source before
+        it could time out and record why. No-op when nothing is cacheable.
+        """
+        return None
+
 
 class NoneInjector(AuthInjector):
     """Passthrough -- inject nothing."""
@@ -104,6 +115,10 @@ class CompositeInjector(AuthInjector):
         for inj in self.injectors:
             await inj.invalidate()
 
+    async def prime(self) -> None:
+        for inj in self.injectors:
+            await inj.prime()
+
 
 class TokenInjector(AuthInjector, abc.ABC):
     """Base for single-bearer-token injectors.
@@ -127,7 +142,16 @@ class TokenInjector(AuthInjector, abc.ABC):
     async def _acquire_tracked(self) -> str | None:
         """:meth:`_acquire`, recording whether (and why) it produced nothing."""
         self.last_failure = None
-        token = await self._acquire()
+        try:
+            token = await self._acquire()
+        except asyncio.CancelledError:
+            # A cancelled acquisition (e.g. an enclosing request deadline) also
+            # produced nothing: remember it so the next request uses the
+            # negative cache instead of immediately re-running the source.
+            self._failed_at = time.monotonic()
+            if self.last_failure is None:
+                self.last_failure = "credential acquisition was cancelled before completing"
+            raise
         if token:
             self._failed_at = None
             self.last_failure = None
@@ -171,6 +195,12 @@ class TokenInjector(AuthInjector, abc.ABC):
     async def acquire_secret(self) -> str | None:
         """The raw acquired token (for URL/secret interpolation, not injection)."""
         return await self._get()
+
+    async def prime(self) -> None:
+        cache = getattr(self.spec, "cache", None)
+        if cache is not None and cache.scope == "none":
+            return  # uncached: priming would only run the source twice
+        await self._get()
 
     async def invalidate(self) -> None:
         self._cached = None

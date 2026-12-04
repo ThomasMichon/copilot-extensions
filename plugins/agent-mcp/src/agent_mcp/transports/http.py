@@ -76,6 +76,13 @@ class HttpTransport(Transport):
         self._url = await resolve_url(self.cfg)
         self._url_resolved = True
 
+    async def prime_credentials(self) -> None:
+        # Same single-flight lock as ``send``: concurrent primes must not run
+        # the credential source (or URL secret lookup) more than once.
+        async with self._lock:
+            await self._ensure_url_resolved()
+            await self.injector.prime()
+
     async def _base_headers(self, msg: dict[str, Any]) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",

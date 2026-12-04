@@ -6,7 +6,10 @@ refusal to send an unauthenticated request when auth is configured.
 """
 from __future__ import annotations
 
+import asyncio
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,6 +17,7 @@ import pytest
 from agent_mcp.auth import GitCredentialInjector, build_injector
 from agent_mcp.auth import base as auth_base
 from agent_mcp.auth.base import TokenInjector
+from agent_mcp.client import OneShotSession
 from agent_mcp.config import BridgeConfig, parse_config
 from agent_mcp.transports.http import HttpTransport
 
@@ -29,6 +33,27 @@ def _cfg(auth: dict[str, Any], *, stdio: bool = False) -> BridgeConfig:
         {"type": "stdio", "command": "npx"} if stdio else {"type": "http", "url": _URL}
     )
     return parse_config({"server": server, "auth": auth})
+
+
+def _hung_helper(marker: Path) -> list[str]:
+    """An auth command that records its pid in ``marker`` and then hangs."""
+    return _py(
+        "import os, time\n"
+        f"with open({str(marker)!r}, 'a') as f: f.write(str(os.getpid()) + '\\n')\n"
+        "time.sleep(60)\n"
+    )
+
+
+def _helper_pids(marker: Path) -> list[int]:
+    return [int(line) for line in marker.read_text().split()] if marker.exists() else []
+
+
+def _assert_reaped(pids: list[int]) -> None:
+    if sys.platform == "win32":
+        return  # no signal-0 liveness probe; the POSIX run covers the reap
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 def _token_injector(auth: dict[str, Any], *, stdio: bool = True) -> TokenInjector:
@@ -181,3 +206,60 @@ async def test_configured_auth_failure_is_not_sent_anonymously() -> None:
     assert received[0]["error"]["message"].startswith(
         "credential unavailable for 'command' auth: auth command failed (exit 2): "
     )
+
+
+async def test_hung_source_fails_as_credential_error_within_equal_request_deadline(
+        tmp_path: Path) -> None:
+    # The command source's own timeout defaults to cfg.timeout, the same bound
+    # the one-shot request uses. Credentials are primed before that request
+    # deadline starts, so the source times out under its own bound and is
+    # reported (and negatively cached) as a credential failure -- not a generic
+    # upstream timeout that re-runs the hung helper on the next request.
+    marker = tmp_path / "runs"
+    cfg = parse_config({
+        # modern: no handshake request inside __aenter__
+        "server": {"type": "http", "url": _URL, "protocol": "modern"},
+        "auth": {"kind": "command", "command": _hung_helper(marker), "parse": "raw"},
+        "timeout": 1,
+    })
+    t = HttpTransport(cfg, build_injector(cfg))
+    posts: list[dict[str, str]] = []
+
+    def post(headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], str]:
+        posts.append(headers)
+        return 500, {}, ""
+
+    t._post = post  # type: ignore[method-assign]
+    async with OneShotSession(cfg, transport=t) as sess:
+        for request_id in (1, 2):
+            resp = await sess._request(
+                {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"})
+            assert resp is not None
+            message = resp["error"]["message"]
+            assert "did not respond within" not in message
+            assert message.startswith(
+                "credential unavailable for 'command' auth: auth command timed out (1s): ")
+    assert posts == []  # never sent anonymously
+    pids = _helper_pids(marker)
+    assert len(pids) == 1  # the second request used the negative cache
+    _assert_reaped(pids)
+
+
+async def test_cancelled_acquisition_is_negatively_cached_and_reaped(tmp_path: Path) -> None:
+    marker = tmp_path / "runs"
+    inj = _token_injector({"kind": "command", "command": _hung_helper(marker)})
+    task = asyncio.create_task(inj.headers())
+    for _ in range(200):
+        if _helper_pids(marker):
+            break
+        await asyncio.sleep(0.05)
+    assert _helper_pids(marker), "auth helper never started"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert inj.last_failure is not None
+    assert inj.last_failure.startswith("auth command cancelled before completing: ")
+    assert await inj.headers() == {}  # negative cache: helper not re-run
+    pids = _helper_pids(marker)
+    assert len(pids) == 1
+    _assert_reaped(pids)
