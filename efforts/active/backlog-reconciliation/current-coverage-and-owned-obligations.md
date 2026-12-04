@@ -10,13 +10,22 @@ work queue, source-admission exception or closure oracle.
 The [bounded current-source outcome](journal/2026/12.03-bounded-current-source-completions.md)
 and [exact frame](graph/bounded-source-completions-20261203.json) verify #15295
 and #15297 CLOSED/COMPLETED for actual #15296/#15299 delivery, preserving
-originals and prior discussion. The complete **20:20:47 America/Los_Angeles**
+originals and prior discussion. The later independently acknowledged #15310
+completion records actual #15312 matcher delivery, one further credit and a
+spent final unit. #15308 retains missing phase attribution and reread-audit
+evidence; #15314's examined reports retain the WSL test debt; #15316 retains
+its explicit project-root TTL residual. These are not new implementation
+or installed-host claims.
+
+The complete **20:20:47 America/Los_Angeles**
 snapshot is **640 OPEN: 278 original and 362 inflow**: exactly the separately
 verified #15297 completion since 641, with no arrival or external departure.
 All 543 current-member creators and 97 others count. Three other primary
 originals retain unverified whole fulfillment; the examined #15304 reference
 does not fulfill #15302/#15303's test contracts. #15309 is independently retained, and all
 fifteen parent gates remain OPEN.
+That observation precedes #15310's later completion; no new whole-open count
+is inferred by subtraction.
 
 On **2026-12-03 at 17:32:33 America/Los_Angeles**, reviewed #15289 merged as
 `867b2e69a3ca73788012fbf24cab0f6a89682d9b`. The

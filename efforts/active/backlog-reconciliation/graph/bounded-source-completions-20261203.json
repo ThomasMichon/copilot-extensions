@@ -3,9 +3,9 @@
   "attribution": "The following contribution was assisted using Copilot.",
   "parent": "../README.md",
   "narrative": "../journal/2026/12.03-bounded-current-source-completions.md",
-  "scope": "Two independently verified already-delivered source completions and dated metadata accounting, not implementation, installed-host proof or universal campaign completion.",
-  "new_whole_originals_read": [15295, 15297, 15302, 15303, 15308, 15309],
-  "complete_existing_comments_read": 1,
+  "scope": "Three independently verified already-delivered source completions and separately dated metadata accounting, not implementation, installed-host proof or universal campaign completion.",
+  "new_whole_originals_read": [15295, 15297, 15302, 15303, 15308, 15309, 15310, 15314, 15316],
+  "complete_existing_comments_read": 3,
   "complete_current_roster_members": 15,
   "actual_creator_editor_history_and_discussion_qualification_before_text": true,
   "completed": [
@@ -138,15 +138,52 @@
       "source_or_resource_custody_released": false
     }
   ],
-  "total_verified_new_retirement_credits": 2,
+  "later_hook_scope_completion": {
+    "issue": 15310,
+    "actual_state": "CLOSED",
+    "actual_state_reason": "COMPLETED",
+    "actual_acknowledgment": 7401767643,
+    "independently_verified_at_utc": "2026-12-04T04:54:38.902041+00:00",
+    "actual_delivering_pr": 15312,
+    "actual_delivering_head": "be2bb1738f2de035913146680f8092735a958b51",
+    "actual_delivering_merge": "9f6e707a654309196391916f9527f6bce70b798d",
+    "actual_head_copilot_approval": 6168285104,
+    "actual_source_review_threads": 0,
+    "whole_new_regression_lines_read": 77,
+    "new_regression_blob": "ee38abcb0832e66ec17480fc3cfb9163069b05ce",
+    "exact_authored_matcher_and_documentation_diff_read": true,
+    "whole_old_hook_or_guard_modules_read": false,
+    "introducing_pr_creator_and_unedited_report_qualified": true,
+    "commit_author_identity_not_a_source_filter": true,
+    "both_matcher_fields_and_regression_match_source_head_merge_dev_and_retained_main": true,
+    "studied_dev_snapshot": "1a4c0e93135eb75acbd7820a453e461d92ca09ae",
+    "retained_main_snapshot": "0d97755557f7c66806591ee665d0641ec97e80b3",
+    "new_main_freshness_or_installed_claim": false,
+    "complete_source_contexts": 12,
+    "relevant_premerge_checks_succeeded": true,
+    "conditional_refresh_jobs_skipped": 2,
+    "reported_focused_cases_passed": 38,
+    "reported_reverted_matcher_negative_control_failed": true,
+    "reported_tests_or_host_measurements_reexecuted": false,
+    "one_distinct_final_verification_unit_spent": true,
+    "acknowledgment_independently_read_back_before_close": true,
+    "original_fields_assignments_and_labels_preserved": true,
+    "new_retirement_credit": 1,
+    "broader_7935_matched_call_budget_not_completed": true,
+    "source_or_resource_custody_released": false,
+    "not_in_the_earlier_640_counting_delta": true
+  },
+  "total_verified_new_retirement_credits": 3,
   "other_qualified_originals_pending_technical_assessment": [
-    15302, 15303, 15308
+    15302, 15303, 15308, 15314, 15316
   ],
   "pending_case_boundaries": {
     "15309": "Whole follow-up original read to distinguish remaining observers, Picker, recovery and backstop costs from #15297; no fulfillment judgment on its separate delivering PR.",
     "15302": "The examined #15304 reference does not change either capture-probe import, the renamed-test definition or the contract fixture; no collection-fix fulfillment is established by that reference.",
     "15303": "The examined #15304 reference changes only one of the five named test files and expressly retains this reported debt; no whole five-file fulfillment is established.",
-    "15308": "Require the requested I/O attribution and fresh-discovery preservation, not only a lazy-import claim."
+    "15308": "Qualified whole #15318 report records a real token-fetch/import improvement and retained fresh-child contract, but not the complete requested phase attribution or file/log/state reread audit. No code bodies, final unit or closure.",
+    "15314": "Qualified complete #15325/#15345 reports explicitly retain the environment-specific test failures instead of repairing the original 74 and additional 22 reported WSL cases; no code bodies, final unit or closure.",
+    "15316": "Whole original and sole comment retain the explicitly deferred project-root TTL cache despite three merged partial-delivery references. No implementation-body, final-unit or whole-fulfillment claim."
   },
   "examined_non_delivering_merged_reference": {
     "subjects": [15302, 15303],
@@ -189,7 +226,9 @@
     "creator_classification_is_not_text_or_automation_report_admission": true,
     "new_campaign_retirement_credit": 1
   },
-  "verified_completions_after_the_counting_snapshot": [15297],
+  "verified_completions_after_the_counting_snapshot": [15297, 15310],
+  "verified_completions_after_the_latest_640_snapshot": [15310],
+  "new_post_15310_whole_open_count_claimed": false,
   "new_post_15297_whole_open_count_claimed": true,
   "latest_paired_post_completion_census": {
     "observed_local": "2026-12-03T20:20:47.080951-08:00",
