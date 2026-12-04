@@ -36,6 +36,21 @@ class CredentialUnavailableError(RuntimeError):
     """
 
 
+#: ``error.data`` stamped on the JSON-RPC error a transport synthesizes locally
+#: for a :class:`CredentialUnavailableError`, so a client can tell it apart from
+#: an upstream reply and surface the cause instead of treating it as "no data".
+CREDENTIAL_UNAVAILABLE_DATA: dict[str, str] = {"agentMcp": "credential-unavailable"}
+
+
+def is_credential_unavailable(error: object) -> bool:
+    """Whether a JSON-RPC ``error`` object is a local credential failure."""
+    if not isinstance(error, dict):
+        return False
+    data = error.get("data")
+    marker = CREDENTIAL_UNAVAILABLE_DATA["agentMcp"]
+    return isinstance(data, dict) and data.get("agentMcp") == marker
+
+
 class AuthInjector:
     """Applies credentials to outgoing requests for one bridge.
 
@@ -177,13 +192,17 @@ class TokenInjector(AuthInjector, abc.ABC):
             if hit:
                 self._cached = hit
                 return hit
-        if (self._failed_at is not None
-                and time.monotonic() - self._failed_at < NEGATIVE_CACHE_SECONDS):
+        if self._cooling_down():
             return None  # recent failure: don't re-run a failing source per request
         self._cached = (await self._acquire_tracked()) or None
         if self._cached and shared is not None:
             token_cache.write(shared.key or self._cache_key(), self._cached, ttl=shared.ttl)
         return self._cached
+
+    def _cooling_down(self) -> bool:
+        """Whether a recent failed acquisition is still negatively cached."""
+        return (self._failed_at is not None
+                and time.monotonic() - self._failed_at < NEGATIVE_CACHE_SECONDS)
 
     def _cache_key(self) -> str:
         s = self.spec
@@ -200,6 +219,11 @@ class TokenInjector(AuthInjector, abc.ABC):
         cache = getattr(self.spec, "cache", None)
         if cache is not None and cache.scope == "none":
             return  # uncached: priming would only run the source twice
+        if self._cached is not None or self._cooling_down():
+            # Already primed (or a recent failure is cached): the send-time
+            # ``headers()``/``child_env()`` path serves it, including any
+            # subclass checks, so priming would only repeat that work.
+            return
         await self._get()
 
     async def invalidate(self) -> None:

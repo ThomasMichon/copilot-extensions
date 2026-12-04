@@ -34,7 +34,11 @@ import urllib.request
 from typing import Any
 
 from .. import protocol as proto
-from ..auth.base import AuthInjector, CredentialUnavailableError
+from ..auth.base import (
+    CREDENTIAL_UNAVAILABLE_DATA,
+    AuthInjector,
+    CredentialUnavailableError,
+)
 from ..config import BridgeConfig
 from .base import Transport
 from .happy_eyeballs import build_opener
@@ -129,7 +133,7 @@ class HttpTransport(Transport):
             # Never fall back to an anonymous request: upstream would answer an
             # opaque 401 that hides the real (credential-source) failure.
             log.error("not sending request upstream: %s", exc)
-            await self._error(msg, str(exc))
+            await self._error(msg, str(exc), data=dict(CREDENTIAL_UNAVAILABLE_DATA))
             return
         body = json.dumps(msg).encode("utf-8")
         try:
@@ -183,12 +187,15 @@ class HttpTransport(Transport):
             if obj is not None:
                 await self._emit_message(obj)
 
-    async def _error(self, msg: dict[str, Any], message: str) -> None:
+    async def _error(self, msg: dict[str, Any], message: str, *,
+                     data: dict[str, Any] | None = None) -> None:
         mid = msg.get("id")
         if mid is None:
             return
-        err = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": message}}
-        await self._emit_message(err)
+        error: dict[str, Any] = {"code": -32603, "message": message}
+        if data is not None:
+            error["data"] = data
+        await self._emit_message({"jsonrpc": "2.0", "id": mid, "error": error})
 
 
 def _safe_json(text: str) -> dict[str, Any] | None:

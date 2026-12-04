@@ -29,11 +29,13 @@ from typing import TYPE_CHECKING, Any
 from . import __version__
 from . import protocol as proto
 from .auth import build_injector
+from .auth.base import CREDENTIAL_UNAVAILABLE_DATA, is_credential_unavailable
 from .config import BridgeConfig, ToolFilter
 from .decorators import build_decorators
 from .decorators._catalog import fetch_all_tools
 from .decorators.base import BridgeContext
-from .pipeline import Pipeline, UpstreamClient, error_response
+from .pipeline import Pipeline, UpstreamClient
+from .routing_errors import RoutingError
 from .transports import Transport, build_transport
 
 if TYPE_CHECKING:
@@ -407,24 +409,35 @@ class OneShotSession:
         so acquiring inside the request deadline would cancel a hung source just
         before it could time out and record why -- surfacing a generic upstream
         timeout and bypassing the negative cache on the next request.
+
+        A credential failure (while priming, or the transport's locally tagged
+        refusal to send anonymously) raises :class:`UpstreamError` carrying the
+        cause, so callers that read only ``result`` -- e.g. ``tools/list``
+        pagination -- cannot mistake it for an empty upstream answer.
         """
         client = self._need_client()
         if msg.get("id") is None:
             return await client.request(msg)
+        method = str(msg.get("method", "request"))
         if self._transport is not None:
             try:
                 await self._transport.prime_credentials()
             except Exception as exc:
-                # Same surface as a send-time failure (UpstreamClient.request).
                 log.error("upstream send failed: %s", exc)
-                return error_response(msg, f"upstream send failed: {exc}")
+                if isinstance(exc, RoutingError):  # keep its routed contract code/data
+                    raise UpstreamError(f"{method}: {exc}", code=exc.code,
+                                        data=exc.data) from exc
+                raise UpstreamError(f"{method}: upstream send failed: {exc}", code=-32603,
+                                    data=dict(CREDENTIAL_UNAVAILABLE_DATA)) from exc
         try:
-            return await asyncio.wait_for(client.request(msg), timeout=self.cfg.timeout)
+            resp = await asyncio.wait_for(client.request(msg), timeout=self.cfg.timeout)
         except (TimeoutError, asyncio.TimeoutError) as exc:
-            method = msg.get("method", "request")
             raise UpstreamError(
                 f"{method}: upstream did not respond within {self.cfg.timeout}s"
             ) from exc
+        if isinstance(resp, dict) and is_credential_unavailable(resp.get("error")):
+            _raise_error(resp["error"], context=method)
+        return resp
 
     async def _paginated_request(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """The ``Next``-shaped callable handed to :func:`fetch_all_tools`."""
@@ -513,8 +526,6 @@ class OneShotSession:
         return filter_tools(tools, self.cfg.tools)
 
     async def _routed_tools(self) -> list[dict[str, Any]]:
-        from .routing_errors import RoutingError
-
         if self._router is None:
             raise RuntimeError("OneShotSession is not routed")
         try:

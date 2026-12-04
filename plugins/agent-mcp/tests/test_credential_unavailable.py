@@ -244,17 +244,78 @@ async def test_hung_source_fails_as_credential_error_within_equal_request_deadli
     t._post = post  # type: ignore[method-assign]
     async with OneShotSession(cfg, transport=t) as sess:
         for request_id in (1, 2):
-            resp = await sess._request(
-                {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"})
-            assert resp is not None
-            message = resp["error"]["message"]
+            with pytest.raises(UpstreamError) as raised:
+                await sess._request(
+                    {"jsonrpc": "2.0", "id": request_id, "method": "tools/list"})
+            message = str(raised.value)
             assert "did not respond within" not in message
-            assert message.startswith(
-                "credential unavailable for 'command' auth: auth command timed out (1s): ")
+            assert message.startswith("tools/list: credential unavailable for 'command' "
+                                      "auth: auth command timed out (1s): ")
     assert posts == []  # never sent anonymously
     pids = _helper_pids(marker)
     assert len(pids) == 1  # the second request used the negative cache
     _assert_reaped(pids)
+
+
+async def test_modern_list_tools_raises_credential_failure_instead_of_empty_catalog(
+        tmp_path: Path) -> None:
+    # Modern protocol skips the handshake, so tools/list is the first request
+    # that needs credentials. Its local credential error must surface as the
+    # cause, not end pagination as "upstream advertised no tools".
+    marker = tmp_path / "runs"
+    cfg = parse_config({
+        "server": {"type": "http", "url": _URL, "protocol": "modern"},
+        "auth": {"kind": "command", "command": _failing_helper(marker), "parse": "raw"},
+    })
+    t = HttpTransport(cfg, build_injector(cfg))
+    posts: list[dict[str, str]] = []
+
+    def post(headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], str]:
+        posts.append(headers)
+        return 500, {}, ""
+
+    t._post = post  # type: ignore[method-assign]
+    async with OneShotSession(cfg, transport=t) as sess:
+        with pytest.raises(UpstreamError, match=(
+                r"^tools/list: credential unavailable for 'command' auth: "
+                r"auth command failed \(exit 2\)")) as raised:
+            await sess.list_tools()
+    assert raised.value.data == {"agentMcp": "credential-unavailable"}
+    assert posts == []  # never sent anonymously
+    assert len(_helper_pids(marker)) == 1
+
+
+@pytest.mark.parametrize("scope", ["memory", "shared"])
+async def test_warm_prime_skips_entra_identity_probes(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scope: str) -> None:
+    # One-shot requests prime before every send. Once a token is cached, the
+    # send-time headers() path runs the bound-identity checks, so priming again
+    # must not add its own pair of ``az account show`` subprocesses.
+    from agent_mcp.auth import identity
+    from agent_mcp.auth.injectors import EntraInjector
+
+    monkeypatch.setenv("AGENT_MCP_HOME", str(tmp_path))
+    probes: list[list[str]] = []
+    account = {"user": {"name": "alpha", "type": "user"}, "tenantId": "tenant",
+               "id": "subscription", "environmentName": "AzureCloud"}
+
+    async def azure_json(args: list[str], *, timeout: float) -> object:
+        probes.append(args[:2])
+        return account if args[:2] == ["account", "show"] else {"accessToken": "tok"}
+
+    monkeypatch.setattr(identity, "azure_json", azure_json)
+    spec = _cfg({"kind": "entra", "resource": "resource", "tenant": "tenant",
+                 "format": "{token}", "cache": {"scope": scope, "key": "k", "ttl": 600}}).auth
+    spec.identity_context = await identity.resolve_entra_identity(spec, timeout=1)
+    inj = EntraInjector(spec)
+    await inj.prime()
+    assert await inj.headers() == {"Authorization": "tok"}
+
+    probes.clear()
+    await inj.prime()
+    assert probes == []  # warm: nothing to prime
+    assert await inj.headers() == {"Authorization": "tok"}
+    assert probes == [["account", "show"], ["account", "show"]]
 
 
 async def test_cancelled_acquisition_is_negatively_cached_and_reaped(tmp_path: Path) -> None:
