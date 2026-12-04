@@ -1,0 +1,9 @@
+{
+  "comment": "Bound native pre-tool file reads to the opened length, refuse files that change during the read, and reuse the decoded event for the resident policy request",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

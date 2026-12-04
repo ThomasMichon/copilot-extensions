@@ -222,7 +222,7 @@ def test_registered_full_policy_composition(
     declaration = "function Invoke-SelectedResidentToolHook {"
     assert source.count(declaration) == 1
     source = source.replace(declaration, """function Invoke-SelectedResidentToolHook {
-    param([string]$Kind, [string]$Raw, [bool]$PreparedMembership = $false)
+    param([string]$Kind, [string]$Raw, [bool]$PreparedMembership = $false, [object]$DecodedPayload)
     [Console]::Error.WriteLine('NATURAL_POLICY_START')
     try { return Invoke-FixtureOriginalResidentPolicy @PSBoundParameters }
     finally { [Console]::Error.WriteLine('NATURAL_POLICY_COMPLETE') }
