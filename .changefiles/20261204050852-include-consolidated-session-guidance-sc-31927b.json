@@ -1,0 +1,9 @@
+{
+  "comment": "Include consolidated session-guidance scripts in runtime_install_publication HOOKS and uninstall-profile",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
