@@ -304,11 +304,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     db.start_writer()
     app.state.db = db
 
-    if independent_source:
+    passive = bool(getattr(app.state, "passive", False))
+    if independent_source or passive:
         from .session_host.host_index import HostIndex
 
         HostIndex.provision_root(db_path.parent / "hosts")
+        # A passive successor must not stop, interrupt or collect sessions the
+        # still-serving predecessor owns; it refreshes them once it owns maintenance.
         mgr = session_manager_from_config(db, cfg, read_only_rehydrate=True)
+        if passive and not independent_source:
+            for inherited in mgr.list_sessions():
+                inherited.awaiting_maintenance_refresh = True
     else:
         mgr = session_manager_from_config(db, cfg)
     app.state.session_manager = mgr
@@ -562,13 +568,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # is what lets `sessions`/`status` report a real liveness signal instead of
     # the misleading turn-boundary `updated_at`. Always on; an idle tick stays in
     # memory (see heartbeat_loop).
+    async def _refresh_then_recover_cold() -> int:
+        if getattr(app.state, "ready", False) and not getattr(app.state, "shutting_down", False):
+            from .config import config_dir
+            from .passive_maintenance import refresh_when_owned
+
+            await refresh_when_owned(mgr, Path(config_dir()), getattr(app.state, "bound_port", None))
+        return await _recover_owned_cold(app, published_endpoint, automatic=True)
+
     heartbeat_task = asyncio.create_task(run_heartbeat_loop(mgr, app.state, HeartbeatHooks(
         interval=lambda: _HEARTBEAT_INTERVAL_S,
         idle_interval=lambda: _HEARTBEAT_IDLE_INTERVAL_S,
         backoff=lambda checkpoint: _governance_backoff(
             governance, checkpoint, loop_name="heartbeat loop",
         ),
-        recover_cold=lambda: _recover_owned_cold(app, published_endpoint, automatic=True),
+        recover_cold=_refresh_then_recover_cold,
         maintenance_ready=_session_maintenance_ready,
     )))
 
