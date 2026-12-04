@@ -248,7 +248,7 @@ if ($_py) {
     exit @@PAYLOAD_ROOT_ENV_POWERSHELL_EXIT_CODE@@
 }
 @@PREPARED_RUNTIME_POWERSHELL@@if (Test-Path "env:@@NO_SELFPROVISION_ENV@@") {
-    [Console]::Error.WriteLine("[$_command] runtime not provisioned (@@NO_SELFPROVISION_ENV@@ set).")
+    [Console]::Error.WriteLine("[$_command] runtime not provisioned (@@NO_SELFPROVISION_ENV@@ set). Install or update the runtime explicitly (e.g. via Worktree Manager or 'agent-worktrees update') before retrying.")
     exit 1
 }
 

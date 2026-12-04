@@ -15,7 +15,7 @@ PLUGIN = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("suffix", ["ps1", "sh"])
-def test_bootstrap_has_one_installation_owner(suffix):
+def test_bootstrap_has_one_installation_owner(suffix: str) -> None:
     text = (PLUGIN / "scripts" / f"bootstrap-check.{suffix}").read_text()
     assert ("first-use.$suffix" if suffix == "ps1" else "first-use.sh") in text
     for required in (
@@ -32,18 +32,20 @@ def test_bootstrap_has_one_installation_owner(suffix):
         assert "$env:AGENT_BRIDGE_NONINTERACTIVE =" not in text
 
 
-def test_deadlines_and_guidance_remain_independent():
+def test_deadlines_and_guidance_remain_independent() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
-    assert [hook["timeoutSec"] for hook in hooks] == [15, 45]
+    assert [hook["timeoutSec"] for hook in hooks] == [45]
     for shell, suffix in (("powershell", "ps1"), ("bash", "sh")):
-        assert f"bootstrap-check.{suffix}" in hooks[0][shell]
-        assert f"write-session-guidance.{suffix}" in hooks[1][shell]
+        assert "bootstrap-check" not in json.dumps(hooks)
+        assert f"write-session-guidance.{suffix}" in hooks[0][shell]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows bootstrap and selected installer")
 @pytest.mark.parametrize("phase", ["drift", "incomplete"])
 @pytest.mark.parametrize("opt_in", ["default", "operator-env"])
-def test_automatic_bootstrap_keeps_scheduling_explicit(tmp_path, phase, opt_in):
+def test_automatic_bootstrap_keeps_scheduling_explicit(
+    tmp_path: Path, phase: str, opt_in: str,
+) -> None:
     from update_driver.first_use import BRIDGE_CONTEXT_KEYS, _run_installer
 
     home, project = tmp_path / "home", tmp_path / "project"
@@ -79,7 +81,7 @@ def test_automatic_bootstrap_keeps_scheduling_explicit(tmp_path, phase, opt_in):
     )
     source = (PLUGIN / "scripts" / "install.ps1").read_text(encoding="utf-8-sig")
 
-    def function(name):
+    def function(name: str) -> str:
         start = source.index(f"function {name} ")
         return source[start:source.index("\nfunction ", start + 1)]
 
@@ -151,7 +153,9 @@ def test_automatic_bootstrap_keeps_scheduling_explicit(tmp_path, phase, opt_in):
     "no-ack", "foreign-ack", "driver-refused",
     "old-driver", "wrong-plugin", "array-plugin", "snapshot", "ordinary-copy",
 ])
-def test_native_handoff_preserves_project_history_and_unattended_mode(tmp_path, phase, condition):
+def test_native_handoff_preserves_project_history_and_unattended_mode(
+    tmp_path: Path, phase: str, condition: str,
+) -> None:
     home, project = tmp_path / "home", tmp_path / "project"
     home.mkdir()
     project.mkdir()
@@ -253,7 +257,10 @@ def test_native_handoff_preserves_project_history_and_unattended_mode(tmp_path, 
         assert shutil.which("python", path=env["PATH"]) is None
     if os.name == "nt":
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+
+        def quote(value: object) -> str:
+            return "'" + str(value).replace("'", "''") + "'"
+
         command = [
             str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
             f"Set-Location -LiteralPath {quote(project)}; "

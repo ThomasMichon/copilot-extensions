@@ -1,5 +1,9 @@
 """Actual Logger bootstrap, packaged foundation and independently owned hooks."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 import json
 import os
 from pathlib import Path
@@ -8,23 +12,27 @@ import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any, cast
 
 import agent_procutil
 import pytest
-from update_driver import foundation_status, status
+from update_driver import FoundationOperation, Request, foundation_status, status
 from update_driver.foundation_inputs import PACKAGES, SUPPORT
 from update_driver.foundation_inputs import inspect as inspect_foundation
 
-from test_first_use import primitive
+from test_first_use import primitive as _untyped_primitive
 from test_first_use_codespaces_bootstrap import hook_command
-from test_first_use_genesis import observe
+from test_first_use_genesis import observe as _untyped_observe
 from test_first_use_logger import (
-    assert_logger_registration, assert_no_periodic_worker, logger_registration_adapter,
-    materialized_logger as materialized_logger, registration_effects,
+    assert_logger_registration as _untyped_assert_logger_registration,
+    assert_no_periodic_worker as _untyped_assert_no_periodic_worker,
+    logger_registration_adapter as _untyped_logger_registration_adapter,
+    materialized_logger as materialized_logger,
+    registration_effects as _untyped_registration_effects,
 )
-from test_first_use_native import native_command
-from test_first_use_pull_requests_command import files
-from test_first_use_vault import cold_environment, native_genesis
+from test_first_use_native import native_command as _untyped_native_command
+from test_first_use_pull_requests_command import files as _untyped_files
+from test_first_use_vault import cold_environment as _untyped_cold_environment, native_genesis
 from test_first_use_vault_bootstrap import ordinary_receipt, owned_hook, receipt_completed_count
 
 
@@ -32,46 +40,64 @@ pytestmark = pytest.mark.skipif(
     os.name != "nt" and sys.platform != "linux", reason="native Windows/Linux Logger bootstrap",
 )
 ACKNOWLEDGEMENT = "[agent-logger] driver launch acknowledgement: "
+Owning = tuple[Path, Path, Path]
+primitive = cast(Callable[[Path], Any], _untyped_primitive)
+observe = cast(Callable[..., object], _untyped_observe)
+assert_logger_registration = cast(Callable[[Path, Path], None], _untyped_assert_logger_registration)
+assert_no_periodic_worker = cast(Callable[[Path], None], _untyped_assert_no_periodic_worker)
+logger_registration_adapter = cast(
+    Callable[[dict[str, str], Path], Path], _untyped_logger_registration_adapter,
+)
+registration_effects = cast(Callable[[Path], list[dict[str, Any]]], _untyped_registration_effects)
+native_command = cast(Callable[..., list[str]], _untyped_native_command)
+files = cast(Callable[[Path], Any], _untyped_files)
+cold_environment = cast(Callable[..., dict[str, str]], _untyped_cold_environment)
 
 
-def _cold_results_completed(root, callers, progress):
+def _cold_results_completed(
+    root: Path, callers: Iterable[Any], progress: FoundationOperation | SimpleNamespace | None,
+) -> bool:
     assert progress is not None, "Established foundation progress disappeared"
     assert progress.state not in {"failed", "interrupted"}, (
         f"Foundation {progress.state}: exit={progress.exit_code}, reason={progress.error}"
     )
-    receipts = []
+    receipts: list[str | None] = []
     for caller in callers:
         receipt = ordinary_receipt(caller.receipt_log)
         if receipt is None and caller.exited():
             receipt = ordinary_receipt(caller.receipt_log)
             assert receipt is not None, "Native owner exited without an ordinary request receipt"
         receipts.append(receipt)
-    if not all(receipts):
+    if any(receipt is None for receipt in receipts):
         return False
-    requests = [status(receipt, root=root) for receipt in receipts]
+    requests = [status(receipt, root=root) for receipt in receipts if receipt is not None]
     assert all(item.state != "interrupted" for item in requests), "Ordinary bootstrap request interrupted"
     return all(item.state == "completed" for item in requests)
 
 
 @pytest.mark.parametrize("state", ["failed", "interrupted"])
-def test_cold_results_reject_failed_foundation_before_waiting_for_receipts(area, state):
+def test_cold_results_reject_failed_foundation_before_waiting_for_receipts(
+    area: Path, state: str,
+) -> None:
     progress = SimpleNamespace(state=state, exit_code=7 if state == "failed" else None,
                                error="fixture_foundation_failure")
     with pytest.raises(AssertionError, match=f"Foundation {state}"):
         _cold_results_completed(area, [], progress)
 
 
-def test_cold_results_reject_owner_exit_without_receipt(area):
+def test_cold_results_reject_owner_exit_without_receipt(area: Path) -> None:
     progress = SimpleNamespace(state="running")
     caller = SimpleNamespace(receipt_log=area / "absent.log", exited=lambda: True)
     with pytest.raises(AssertionError, match="without an ordinary request receipt"):
         _cold_results_completed(area, [caller], progress)
 
 
-def test_cold_results_recheck_receipt_committed_before_owner_exit(area, monkeypatch):
+def test_cold_results_recheck_receipt_committed_before_owner_exit(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     log = area / "receipt.log"
 
-    def exited():
+    def exited() -> bool:
         log.write_text('{"request_id":"fixture-request","state":"pending"}\n', encoding="utf-8")
         return True
 
@@ -81,7 +107,9 @@ def test_cold_results_recheck_receipt_committed_before_owner_exit(area, monkeypa
 
 
 @pytest.mark.parametrize("state", ["pending", "running", "completed", "interrupted"])
-def test_cold_results_preserve_ordinary_request_outcomes(area, monkeypatch, state):
+def test_cold_results_preserve_ordinary_request_outcomes(
+    area: Path, monkeypatch: pytest.MonkeyPatch, state: str,
+) -> None:
     monkeypatch.setattr(sys.modules[__name__], "ordinary_receipt", lambda _path: "fixture-request")
     monkeypatch.setattr(sys.modules[__name__], "status", lambda _receipt, **_kwargs: SimpleNamespace(state=state))
     caller = SimpleNamespace(receipt_log=area / "receipt.log", exited=lambda: False)
@@ -92,7 +120,9 @@ def test_cold_results_preserve_ordinary_request_outcomes(area, monkeypatch, stat
         assert _cold_results_completed(area, [caller], SimpleNamespace(state="completed")) == (state == "completed")
 
 
-def test_materialized_logger_has_complete_independent_foundation(materialized_logger):
+def test_materialized_logger_has_complete_independent_foundation(
+    materialized_logger: Owning,
+) -> None:
     payload, _installation, _project = materialized_logger
     source = payload / "libs/update-driver"
     assert {path.name for path in inspect_foundation(source).packages} == set(PACKAGES)
@@ -109,8 +139,9 @@ def test_materialized_logger_has_complete_independent_foundation(materialized_lo
     "missing-driver", "old-driver", "noninstalled", "declaration",
 ])
 def test_actual_logger_bootstrap_refuses_before_writes(
-    materialized_logger, monkeypatch, area, phase, reason,
-):
+    materialized_logger: Owning, monkeypatch: pytest.MonkeyPatch,
+    area: Path, phase: str, reason: str,
+) -> None:
     payload, installation, project = materialized_logger
     if reason == "noninstalled":
         copied = area / "copy/agent-logger"
@@ -171,8 +202,8 @@ def test_actual_logger_bootstrap_refuses_before_writes(
 
 @pytest.mark.parametrize("reason", ["namespaced", "killswitch"])
 def test_actual_logger_bootstrap_retains_nonpublication_noops(
-    materialized_logger, monkeypatch, reason,
-):
+    materialized_logger: Owning, monkeypatch: pytest.MonkeyPatch, reason: str,
+) -> None:
     payload, installation, project = materialized_logger
     if reason == "namespaced":
         monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "{}")
@@ -190,7 +221,9 @@ def test_actual_logger_bootstrap_retains_nonpublication_noops(
     assert not (installation.parent / ".copilot-extensions/update-driver").exists()
 
 
-def test_logger_bootstrap_refusal_keeps_independent_provider_and_guidance(materialized_logger):
+def test_logger_bootstrap_refusal_keeps_independent_provider_and_guidance(
+    materialized_logger: Owning,
+) -> None:
     payload, installation, project = materialized_logger
     profile = installation.parent
     env = {
@@ -226,8 +259,8 @@ def test_logger_bootstrap_refusal_keeps_independent_provider_and_guidance(materi
 
 @native_genesis
 def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
-    materialized_logger, area, native_window_observation,
-):
+    materialized_logger: Owning, area: Path, native_window_observation: object,
+) -> None:
     print("Logger cold hook: preparing environment", file=sys.stderr, flush=True)
     payload, installation, project = materialized_logger
     profile = installation.parent
@@ -241,11 +274,10 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
     foreign.mkdir()
     env["COPILOT_PROJECT_DIR"] = env["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(foreign)
     adapter = logger_registration_adapter(env, area)
-    deadline = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"][0]["timeoutSec"]
-    assert deadline == 15
+    deadline = 15
     command = hook_command(payload, project, profile)
 
-    def diagnostic():
+    def diagnostic() -> str:
         reports = []
         for path in area.rglob("*"):
             if path.is_file() and (path.suffix == ".log" or path.name in {"stdout", "stderr"}):
@@ -253,7 +285,7 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
                 reports.append(f"{path.relative_to(area)}:\n{path.read_text(errors='replace')[-16000:]}")
         return "\n".join(reports)
 
-    def owned(label):
+    def owned(label: str) -> AbstractContextManager[SimpleNamespace]:
         print(f"Logger cold hook: entering {label}", file=sys.stderr, flush=True)
         return owned_hook(
             command, env=env, project=project, directory=area / label,
@@ -263,7 +295,7 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
             ),
         )
 
-    def assert_admission(item, action):
+    def assert_admission(item: Request, action: str) -> None:
         admission = json.loads(item.spec.source)
         assert admission["plugin"] == "agent-logger" and admission["installer_action"] == action
         assert Path(admission["payload"]) == payload
@@ -274,17 +306,19 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
         print("Logger cold hook: first owner acknowledged", file=sys.stderr, flush=True)
         observe(lambda: foundation_status(root=root) is not None, 90, diagnostic)
         print("Logger cold hook: foundation observed", file=sys.stderr, flush=True)
-        operation = foundation_status(root=root).operation_id
-        assert foundation_status(root=root).state == "running" and not first.exited(), diagnostic()
+        progress = foundation_status(root=root)
+        assert progress is not None, diagnostic()
+        operation = progress.operation_id
+        assert progress.state == "running" and not first.exited(), diagnostic()
         first.close_caller()
         print("Logger cold hook: first caller closed", file=sys.stderr, flush=True)
         assert not first.exited(), diagnostic()
         with owned("cold-second") as second:
             print("Logger cold hook: second owner acknowledged", file=sys.stderr, flush=True)
             second.close_caller()
-            last_progress = None
+            last_progress: tuple[str, int | None, str | None] | None = None
 
-            def both_completed():
+            def both_completed() -> bool:
                 nonlocal last_progress
                 progress = foundation_status(root=root)
                 snapshot = None if progress is None else (
@@ -303,9 +337,19 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
     requests = status(root=root)
     assert 1 <= len(requests) <= 2
     assert all(item.state == "completed" and item.exit_code == 0 for item in requests), diagnostic()
-    assert foundation_status(root=root).operation_id == operation
-    ordered = sorted(requests, key=lambda item: item.started_at)
-    assert all(left.finished_at <= right.started_at for left, right in zip(ordered, ordered[1:]))
+    final_progress = foundation_status(root=root)
+    assert final_progress is not None and final_progress.operation_id == operation
+
+    def started_at(item: Request) -> float:
+        assert item.started_at is not None
+        return item.started_at
+
+    ordered = sorted(requests, key=started_at)
+    assert all(
+        left.finished_at is not None and right.started_at is not None
+        and left.finished_at <= right.started_at
+        for left, right in zip(ordered, ordered[1:])
+    )
     for item in requests:
         assert_admission(item, "stamp")
     assert not (installation / "current-version").exists()
@@ -325,7 +369,7 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
     assert all(item["operation"] == "stop" for item in registration_effects(adapter))
     assert_no_periodic_worker(installation)
 
-    def set_version(version):
+    def set_version(version: str) -> None:
         project_file = payload / "pyproject.toml"
         project_file.write_text(re.sub(
             r'(?m)^version\s*=\s*"[^"]+"', f'version = "{version}"', project_file.read_text(),
@@ -338,7 +382,9 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
     with owned("drift-install") as caller:
         caller.close_caller()
         observe(lambda: receipt_completed_count(root, count + 1, caller.receipt_log), 850, diagnostic)
-        drift = status(ordinary_receipt(caller.receipt_log), root=root)
+        drift_receipt = ordinary_receipt(caller.receipt_log)
+        assert drift_receipt is not None, diagnostic()
+        drift = status(drift_receipt, root=root)
         assert drift.exit_code == 0, diagnostic()
         assert_admission(drift, "install")
         observe(caller.exited, 60, diagnostic)
@@ -379,7 +425,9 @@ def test_actual_logger_hook_deadline_caller_loss_drift_install_and_consumers(
     with owned("failed-candidate") as caller:
         caller.close_caller()
         observe(lambda: receipt_completed_count(root, count + 1, caller.receipt_log), 850, diagnostic)
-        failed = status(ordinary_receipt(caller.receipt_log), root=root)
+        failed_receipt = ordinary_receipt(caller.receipt_log)
+        assert failed_receipt is not None, diagnostic()
+        failed = status(failed_receipt, root=root)
         assert failed.exit_code != 0, diagnostic()
         assert_admission(failed, "install")
         observe(caller.exited, 60, diagnostic)

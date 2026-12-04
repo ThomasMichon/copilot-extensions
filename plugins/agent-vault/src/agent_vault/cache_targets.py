@@ -72,8 +72,15 @@ def preferences(data: dict[str, Any], base: Path) -> dict[str, Any]:
 
 
 def configured(cwd: str | None = None) -> dict[str, Any]:
+    from configuration_context import RepositoryContextRequired
+
     from . import config, configuration
     from .extensions import get_registry
+    from .repo_discovery import (
+        eligible_discovered_repo,
+        has_native_selection,
+        matches_discovered_anchor,
+    )
 
     machine = config.load_global_config(strict=True)
     path, repository = config._discover_repo_config(cwd, strict=True)
@@ -84,9 +91,54 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
     ):
         config._validate_config_data(data, f"{label} vault configuration")
     directory = path.parent if path is not None else root
-    composed = configuration.compose_preferences(
-        cwd, repository, machine, extension, repository_directory=directory,
-    )
+    composed: Any = None
+
+    def _apply_discovered(discovered_path: Path, discovered_values: dict[str, Any]) -> None:
+        nonlocal composed, repository, directory
+        repository = dict(discovered_values)
+        directory = discovered_path
+        try:
+            recomposed = configuration.compose_preferences(
+                str(discovered_path), repository, machine, extension,
+                repository_directory=discovered_path,
+            )
+        except RepositoryContextRequired:
+            recomposed = None
+        if recomposed is not None:
+            composed = recomposed
+
+    try:
+        composed = configuration.compose_preferences(
+            cwd, repository, machine, extension, repository_directory=directory,
+        )
+    except RepositoryContextRequired:
+        if path is None:
+            discovered = eligible_discovered_repo(
+                cwd, global_data=machine, ext_data=extension, strict=True,
+            )
+            if discovered is not None:
+                composed = None
+                _apply_discovered(discovered.path, discovered.values)
+            elif has_native_selection(machine, extension):
+                composed = None
+            else:
+                raise
+        elif (
+            path is not None
+            and matches_discovered_anchor(
+                directory, global_data=machine, ext_data=extension, strict=True,
+            )
+        ):
+            composed = None
+        else:
+            raise
+    else:
+        if composed is None and path is None:
+            discovered = eligible_discovered_repo(
+                cwd, global_data=machine, ext_data=extension, strict=True,
+            )
+            if discovered is not None:
+                _apply_discovered(discovered.path, discovered.values)
     if composed is not None:
         return {
             **{key: composed["values"][key] for key in FIELDS},
@@ -103,12 +155,22 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
 def manifest_path(value: str, cwd: str | None = None) -> Path:
     """Resolve an explicit relative manifest against the selected repository."""
     from . import config
+    from .extensions import get_registry
+    from .repo_discovery import eligible_discovered_repo
 
     path = Path(value)
     if path.is_absolute():
         return path
     owner, _data = config._discover_repo_config(cwd, strict=True)
-    base = owner.parent if owner is not None else Path(config.configuration_root(cwd))
+    if owner is not None:
+        base = owner.parent
+    else:
+        machine = config.load_global_config(strict=True)
+        extension = get_registry().collect_config(config.configuration_source(cwd), strict=True)
+        discovered = eligible_discovered_repo(
+            cwd, global_data=machine, ext_data=extension, strict=True,
+        )
+        base = discovered.path if discovered is not None else Path(config.configuration_root(cwd))
     return base / path
 
 

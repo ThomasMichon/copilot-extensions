@@ -7630,12 +7630,13 @@ installation-mode resolver proves that actual mode. Transition cleanup
 removes only ownership-proven legacy wrappers, preserving unrelated user
 commands; a desired flag or environment hint alone is insufficient.
 
-Most Python runtime plugins **self-reconcile at session start**: they declare
-a `sessionStart` hook that re-runs its own installer **only when the deployed
-version drifts** from the payload -- **unless the bootstrap-killswitch is
-active**, in which case that plugin's hook skips its own reconcile entirely for
-this session (see `libs/bootstrap-killswitch/README.md`; amends the
-*self-provisioning-runtime* vision in `visions/plugin-services/README.md`).
+**Runtime reconciliation is owned by explicit setup/update and Worktree Manager —
+not `sessionStart` hooks.** Runtime plugins do **not** wire `bootstrap-check`
+entries in `hooks.json` `sessionStart`. Explicit `<repo> update`,
+`worktree-manager update`, and first-use payload shims own runtime installation
+and upgrades while `plugins/*/scripts/install.{ps1,sh}` and `init.{ps1,sh}`
+remain intact in repository folders as installer sources.
+
 Explicit `<repo> update` and `worktree-manager update` calls are manual by
 default and do not require clearing an automatic-update hold. All automatic
 producers pass `--auto`, including Manager pre-launch/resume maintenance and
@@ -7656,57 +7657,12 @@ installed schedules or settle an already-running updater.
 Legacy launch-maintenance verbs retain their automatic admission semantics
 while their updated producers also spell out `--auto`.
 
-Every adopting plugin's `bootstrap-check.{ps1,sh}` checks its vendored
-`bootstrap-killswitch-guard.{ps1,sh}` as its very first step, before any
-version comparison below, against one shared, cross-plugin state file
-(`~/.copilot-extensions/killSwitches/bootstrap-killswitch.json`) -- an operator/agent hand-
-diagnosing a venv or install path directly sets this switch so a background
-reconcile can never race that diagnosis; it fails open to "reconcile proceeds
-normally" on a missing or malformed state file. This switch applies **only to
-the default (non-namespaced) installation**: a namespaced marketplace cell's
-own `COPILOT_EXTENSIONS_CONTEXT` reconcile path is a deliberate no-op for this
-guard, so the switch can never cross an installation-cell boundary (see the
-[Marketplace Installation Cells](../visions/plugin-services/installation-cells/README.md)
-vision).
-
-- `plugin.json` sets `"hooks": "hooks.json"`.
-- `hooks.json` `hooks.sessionStart` runs the plugin's `scripts/bootstrap-check.{ps1,sh}`
-  — either the copy the installer deploys to `~/.<plugin>/bin/`, or (the
-  self-locating variant) the one shipped in the plugin payload's `scripts/` dir.
-- For those self-reconciling plugins, `scripts/bootstrap-check.{ps1,sh}` is a **version-gated reconcile**: it compares
-  the deployed version (`~/.<plugin>/deploy-manifest.json` → `source.version`) to
-  the payload (`pyproject.toml`) and, on drift (or a missing venv), re-runs the
-  plugin's canonical installer (`init.*`, or `install.* install`) **in the
-  background** — the atomic versioned-venv swap keeps concurrent use safe, and
-  backgrounding keeps session start non-blocking.
-- **Index is the explicit-first-use exception:** its session-start bootstrap
-  checks the default-installation killswitch, resolves repository and installation
-  admission, then publishes only metadata/binstubs. A validated namespaced-active
-  context stamps only cell-local metadata, never a global compatibility launcher;
-  the default-installation killswitch does not apply to that cell. The hook never
-  invokes an installer, provisions a venv or starts/registers a service or engine.
-  First admitted operational binstub use or explicit `<repo> update` owns
-  provisioning and reconciliation. A stamp is not runtime readiness.
-- A namespaced Agent Machines cell uses the schema-4 distinction defined above:
-  bootstrap compares the loaded payload only with reconciled `source`
-  provenance, validates `runtime` against the cell-local marker/interpreter, and
-  does not treat an intentionally selected historical runtime as payload drift.
-- A separate `sessionStart` command hook runs
-  `scripts/emit-command-catalog.{ps1,sh}` from `COPILOT_PLUGIN_ROOT` and emits
-  exact payload-local `argv` plus `availability`. It never snapshots dynamic
-  runtime state or falls through to the legacy global wrapper. Agent Worktrees
-  additionally reports a read-only, source-qualified ownership binding from
-  lifecycle metadata or validated cell receipts; this is not runtime health.
-  The [shared catalog binding contract](../libs/payload-invocation/README.md#source-qualified-command-binding)
-  owns its schema, compatibility, and refusal rules.
-- Roster-wide tests run every runtime `agent-*` plugin's cheap stamp in an
-  isolated profile with no installation-mode policy and require all declared
-  commands to have a `~/.local/bin` fallback. This protects legacy/default
-  operation while namespaced rollout is still opt-in.
-
-This reconciles the **tool**, never machine state or config. First install remains
-the one-time setup step; a self-reconciling hook keeps an installed runtime
-current. Index instead defers that work to admitted first use or explicit update.
+Retained standalone compatibility `scripts/bootstrap-check.{ps1,sh}` files
+continue to check their vendored `bootstrap-killswitch-guard.{ps1,sh}` against
+`~/.copilot-extensions/killSwitches/bootstrap-killswitch.json` for default
+(non-namespaced) installations, but are no longer invoked from `hooks.json`
+`sessionStart`. Missing-runtime CLI invocations surface an explicit
+setup/update diagnostic when self-provisioning is disabled.
 
 ## Enforcement
 
@@ -7728,13 +7684,9 @@ runtime entrypoint (`install.*` if present, else `init.*`):
   unregistered plugin carries a drifted copy (`python
   tools/sync-installer-engine.py --check`, wired into CI's `guards + lint`
   job; see [Shared installer-engine helpers](#shared-installer-engine-helpers-libsinstaller-engine)),
-- each Python runtime wires the **session-start reconcile hook** above
-  (`plugin.json` `hooks` → a `sessionStart` `bootstrap-check`), unless its
-  payload manifest explicitly sets `sessionStartBootstrap: false` for a
-  repository-gated, explicit-first-use runtime whose session start is required
-  to remain non-mutating. Plugins predating
-  the invariant are listed in `EXEMPT_SESSION_HOOK` (tracked in dotfiles#779) —
-  new runtime plugins must comply, not be added to that set.
+- no Python runtime wires a legacy `bootstrap-check` hook in `hooks.json`
+  `sessionStart` (explicit setup/update and Worktree Manager own runtime
+  installation; `hooks.json`, when declared, must remain readable JSON),
 - every plugin PowerShell script routes persistent User/Machine environment
   access through the shared contained-test adapter; direct access is rejected.
 - every plugin's declared `runtimeScope` is one the reconciler accepts, and a

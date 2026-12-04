@@ -1,5 +1,8 @@
 """Actual bootstrap publication and caller loss on disposable native runners."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -13,39 +16,63 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any, cast
 
 import agent_procutil
 import pytest
-from update_driver import RequestSpec, StateError, TrustedRunner, drain, enqueue, foundation_status, status
+from update_driver import (
+    Request, RequestSpec, StateError, TrustedRunner, drain, enqueue, foundation_status, status,
+)
 from update_driver import core
 
-from test_first_use_genesis import observe
-from test_first_use_native import native_command
+from test_first_use_genesis import observe as _untyped_observe
+from test_first_use_native import native_command as _untyped_native_command
 from test_first_use_vault import (
-    assert_stamp_only, cold_environment, default_service_environment,
+    assert_stamp_only as _untyped_assert_stamp_only,
+    cold_environment as _untyped_cold_environment,
+    default_service_environment as _untyped_default_service_environment,
     materialized_vault as materialized_vault,
-    native_genesis, selected_service_probe, vault_command,
+    native_genesis,
+    selected_service_probe as _untyped_selected_service_probe,
+    vault_command as _untyped_vault_command,
 )
-from test_first_use_vault_command import uninstall_child_diagnostic
+from test_first_use_vault_command import (
+    uninstall_child_diagnostic as _untyped_uninstall_child_diagnostic,
+)
 
 
 ACKNOWLEDGEMENT = "[agent-vault] driver launch acknowledgement: "
+Owning = tuple[Path, Path, Path]
+observe = cast(Callable[..., object], _untyped_observe)
+native_command = cast(Callable[..., list[str]], _untyped_native_command)
+assert_stamp_only = cast(Callable[[Path], None], _untyped_assert_stamp_only)
+cold_environment = cast(Callable[..., dict[str, str]], _untyped_cold_environment)
+default_service_environment = cast(
+    Callable[[dict[str, str]], dict[str, str]], _untyped_default_service_environment,
+)
+selected_service_probe = cast(
+    Callable[[Path, dict[str, str], Path], subprocess.CompletedProcess[str]],
+    _untyped_selected_service_probe,
+)
+vault_command = cast(Callable[[Path], list[str]], _untyped_vault_command)
+uninstall_child_diagnostic = cast(Callable[..., str], _untyped_uninstall_child_diagnostic)
 
 
-def ordinary_receipt(log):
+def ordinary_receipt(log: Path) -> str | None:
     if not log.is_file():
         return None
     for line in log.read_text(encoding="utf-8-sig").splitlines(keepends=True):
         if line.startswith('{"request_id"') and line.endswith("\n"):
             document = json.loads(line)
             assert set(document) == {"request_id", "state"}
-            assert isinstance(document["request_id"], str)
+            request_id = document["request_id"]
+            assert isinstance(request_id, str)
             assert document["state"] in {"pending", "running"}
-            return document["request_id"]
+            return request_id
     return None
 
 
-def receipt_completed_count(root, count, log):
+def receipt_completed_count(root: Path, count: int, log: Path) -> bool:
     receipt = ordinary_receipt(log)
     if receipt is None:
         return False
@@ -54,13 +81,15 @@ def receipt_completed_count(root, count, log):
     return len(requests) == count and all(item.state == "completed" for item in requests)
 
 
-def test_bootstrap_observer_waits_for_committed_receipt_without_masking_bad_state(area, monkeypatch):
+def test_bootstrap_observer_waits_for_committed_receipt_without_masking_bad_state(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     root = area / "queue"
     log = area / "first-use.log"
     entered, release = threading.Event(), threading.Event()
     validate = core._validate_db
 
-    def pause_initial_commit(db):
+    def pause_initial_commit(db: sqlite3.Connection) -> None:
         if db.in_transaction:
             entered.set()
             assert release.wait(10), "fixture database release missing"
@@ -101,11 +130,12 @@ def test_bootstrap_observer_waits_for_committed_receipt_without_masking_bad_stat
 
 @contextmanager
 def owned_hook(
-    command, *, env, project, directory, timeout, diagnostic,
-    acknowledgement_prefix=ACKNOWLEDGEMENT,
-    keep_contained_job_until_settlement=None,
-    production_lifetime=False,
-):
+    command: list[str], *, env: dict[str, str], project: Path, directory: Path,
+    timeout: float, diagnostic: Callable[[], str],
+    acknowledgement_prefix: str = ACKNOWLEDGEMENT,
+    keep_contained_job_until_settlement: bool | None = None,
+    production_lifetime: bool = False,
+) -> Iterator[SimpleNamespace]:
     if keep_contained_job_until_settlement is None:
         keep_contained_job_until_settlement = (
             os.name == "nt" and env.get("COPILOT_EXTENSIONS_TEST_CONTAINED") == "1"
@@ -122,9 +152,12 @@ def owned_hook(
     directory.mkdir()
     output = directory / "stdout"
     errors = directory / "stderr"
-    caller = job = owner = descriptor = None
+    caller: subprocess.Popen[Any] | None = None
+    job: Any = None
+    owner: Any = None
+    descriptor: int | None = None
 
-    def close_caller():
+    def close_caller() -> None:
         nonlocal job
         if keep_contained_job_until_settlement:
             if caller is not None and caller.poll() is None:
@@ -138,12 +171,15 @@ def owned_hook(
             if os.name == "nt":
                 caller.kill()
             else:
-                os.killpg(caller.pid, signal.SIGKILL)
+                cast(Callable[[int, int], None], getattr(os, "killpg"))(
+                    caller.pid, int(getattr(signal, "SIGKILL")),
+                )
             caller.wait(timeout=10)
 
-    def exited():
+    def exited() -> bool:
         if owner is not None:
-            return owner.poll() is not None
+            return bool(owner.poll() is not None)
+        assert descriptor is not None
         from agent_procutil._caller_owned import _pidfd_exited
         return _pidfd_exited(descriptor)
 
@@ -151,7 +187,8 @@ def owned_hook(
         try:
             started = time.monotonic()
             if os.name == "nt":
-                from test_foundation_genesis_process import pinned_worker
+                from test_foundation_genesis_process import pinned_worker as _untyped_pinned_worker
+                pinned_worker = cast(Callable[[dict[str, Any]], Any], _untyped_pinned_worker)
                 caller, job = agent_procutil.spawn_sync_in_kill_on_close_job(
                     command, env=env, cwd=project, require_job=True,
                     allow_breakaway=production_lifetime,
@@ -171,7 +208,7 @@ def owned_hook(
                 )
                 observe(
                     lambda: "hook-status:" in errors.read_text(errors="replace")
-                    or caller.poll() is not None,
+                    or (caller is not None and caller.poll() is not None),
                     90, diagnostic,
                 )
                 assert "hook-status:0" in errors.read_text(errors="replace"), diagnostic()
@@ -224,12 +261,15 @@ def owned_hook(
 @pytest.mark.skipif(os.name != "nt", reason="Windows owner cleanup reporting")
 @pytest.mark.parametrize("keep_job", [False, True, None])
 @pytest.mark.parametrize("wait_fails", [False, True])
-def test_hook_failure_reports_before_waiting_for_owner_cleanup(area, monkeypatch, capsys, keep_job, wait_fails):
+def test_hook_failure_reports_before_waiting_for_owner_cleanup(
+    area: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    keep_job: bool | None, wait_fails: bool,
+) -> None:
     import test_foundation_genesis_process as native
 
-    events = []
+    events: list[str] = []
 
-    def wait_for_owner(timeout):
+    def wait_for_owner(timeout: float) -> None:
         error = capsys.readouterr().err
         assert "controlled hook failure" in error and "retained native diagnostic" in error
         events.append("wait")
@@ -238,7 +278,7 @@ def test_hook_failure_reports_before_waiting_for_owner_cleanup(area, monkeypatch
 
     owner = SimpleNamespace(wait=wait_for_owner, close=lambda: events.append("owner-close"))
 
-    def launch(_command, **kwargs):
+    def launch(_command: Any, **kwargs: Any) -> tuple[SimpleNamespace, SimpleNamespace]:
         kwargs["stdout"].write(b"{}\n")
         kwargs["stdout"].flush()
         frame = ACKNOWLEDGEMENT + json.dumps({"log": str(area / "receipt.log")}) + "\n"
@@ -265,7 +305,7 @@ def test_hook_failure_reports_before_waiting_for_owner_cleanup(area, monkeypatch
                       ["caller-close", "wait", "owner-close"])
 
 
-def test_hook_cannot_retain_a_job_outside_contained_windows_test(area):
+def test_hook_cannot_retain_a_job_outside_contained_windows_test(area: Path) -> None:
     with pytest.raises(ValueError, match="contained Windows test"):
         with owned_hook(
             ["fixture"], env={}, project=area, directory=area / "hook", timeout=15,
@@ -285,8 +325,8 @@ def test_hook_cannot_retain_a_job_outside_contained_windows_test(area):
     reason="Linux default service remains unqualified until a matching user-systemd venue is admitted (#9448 F9)",
 )
 def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service(
-    materialized_vault, area, native_window_observation,
-):
+    materialized_vault: Owning, area: Path, native_window_observation: object,
+) -> None:
     payload, installation, project = materialized_vault
     profile = installation.parent
     root = profile / ".copilot-extensions" / "update-driver"
@@ -297,11 +337,14 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
     env["AGENT_VAULT_INSTALLATION_ID"] = "fixture-foreign-installation"
     env["AGENT_VAULT_PIPE"] = "fixture-foreign-pipe"
     env["BOOTSTRAP_KILLSWITCH_STATE_FILE"] = str(profile / "bootstrap-killswitch.json")
-    hooks = json.loads((payload / "hooks.json").read_text())
-    deadline = hooks["hooks"]["sessionStart"][0]["timeoutSec"]
+    deadline = 30
+    base_executable = str(getattr(sys, "_base_executable", sys.executable))
     if os.name == "nt":
         shell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
-        quote = lambda path: "'" + str(path).replace("'", "''") + "'"
+
+        def quote(path: Path) -> str:
+            return "'" + str(path).replace("'", "''") + "'"
+
         hook = payload / "scripts" / "bootstrap-check.ps1"
         command = [
             shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
@@ -314,7 +357,7 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
     else:
         tools = Path(env["PATH"])
         # Only the existing hook's metadata/killswitch reader uses this interpreter.
-        (tools / "python3").symlink_to(sys._base_executable)
+        (tools / "python3").symlink_to(base_executable)
         systemctl = shutil.which("systemctl", path=env["PATH"])
         assert systemctl, "hosted qualification requires the real platform service manager client"
         if not os.environ.get("UPDATE_DRIVER_NATIVE_USER_BUS"):
@@ -328,7 +371,7 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
         cleanup = [str(tools / "bash"), str(payload / "scripts" / "install.sh"),
                    "uninstall", "--install-dir", str(installation)]
 
-    def diagnostic():
+    def diagnostic() -> str:
         return "\n".join(
             f"{path.relative_to(area)}:\n{path.read_text(errors='replace')[-16000:]}"
             for directory in (root, area / "cold-hook", area / "drift-hook")
@@ -336,11 +379,11 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
             if path.is_file() and (path.suffix == ".log" or path.name in {"stdout", "stderr"})
         )
 
-    def completed_count(count):
+    def completed_count(count: int) -> bool:
         requests = status(root=root)
         return len(requests) == count and all(item.state == "completed" for item in requests)
 
-    def assert_request(request, action):
+    def assert_request(request: Request, action: str) -> None:
         assert request.exit_code == 0, diagnostic()
         admission = json.loads(request.spec.source)
         assert admission.get("installer_action", "provision") == action
@@ -352,9 +395,11 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
         launcher = (root / "foundation" / "versions" / selected / ".runtime-bootstrap" / "runtime_launcher.py").resolve()
         assert any(Path(arg).resolve() == launcher for arg in request.runner.argv if arg.endswith("runtime_launcher.py"))
 
-    def healthy_hook(count, completion):
+    def healthy_hook(count: int, completion: Path) -> None:
         before = completion.read_bytes()
-        operation = foundation_status(root=root).operation_id
+        before_operation = foundation_status(root=root)
+        assert before_operation is not None
+        operation = before_operation.operation_id
         result = subprocess.run(
             command, env=env, cwd=project, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", timeout=deadline,
@@ -362,7 +407,8 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
         )
         assert result.returncode == 0 and json.loads(result.stdout) == {}, result.stdout + result.stderr
         assert not result.stderr and len(status(root=root)) == count
-        assert foundation_status(root=root).operation_id == operation
+        after_operation = foundation_status(root=root)
+        assert after_operation is not None and after_operation.operation_id == operation
         assert completion.read_bytes() == before
 
     try:
@@ -373,6 +419,7 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
         ) as cold:
             observe(lambda: foundation_status(root=root) is not None, 90, diagnostic)
             operation = foundation_status(root=root)
+            assert operation is not None, diagnostic()
             assert operation.state == "running", diagnostic()
             cold.close_caller()
             assert not cold.exited(), diagnostic()
@@ -382,7 +429,8 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
             stamp = status(root=root)[0]
             assert_request(stamp, "stamp")
             assert_stamp_only(installation)
-            assert foundation_status(root=root).operation_id == operation.operation_id
+            final_operation = foundation_status(root=root)
+            assert final_operation is not None and final_operation.operation_id == operation.operation_id
             observe(cold.exited, 60, diagnostic)
         provision = subprocess.run(
             native_command(
@@ -447,7 +495,7 @@ def test_actual_bootstrap_keeps_deadline_caller_independence_and_default_service
         clean_env = {key: value for key, value in env.items()
                      if key not in {"AGENT_VAULT_INSTALLATION_ID", "AGENT_VAULT_PIPE"}}
         # Cold construction is complete; uninstall needs its existing external interpreter.
-        clean_env["PATH"] = str(Path(sys._base_executable).parent) + os.pathsep + clean_env["PATH"]
+        clean_env["PATH"] = str(Path(base_executable).parent) + os.pathsep + clean_env["PATH"]
         removed = subprocess.run(
             cleanup, env=clean_env, cwd=project, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=90, **agent_procutil.no_window_kwargs(),

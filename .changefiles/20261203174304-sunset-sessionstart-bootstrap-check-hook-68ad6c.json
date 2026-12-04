@@ -1,0 +1,9 @@
+{
+  "comment": "Sunset sessionStart bootstrap-check hook; explicit setup/update and Manager own runtime installation",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

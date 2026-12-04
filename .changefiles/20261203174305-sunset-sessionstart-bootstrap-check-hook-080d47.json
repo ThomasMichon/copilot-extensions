@@ -1,0 +1,9 @@
+{
+  "comment": "Sunset sessionStart bootstrap-check hook and add self-contained repos.yaml anchor discovery",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}

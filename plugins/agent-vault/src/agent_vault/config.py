@@ -453,13 +453,76 @@ def resolve_context(
                     "AGENT_VAULT_PORT environment override",
                 )
 
-    from .configuration import compose_preferences
+    from configuration_context import RepositoryContextRequired
 
-    ordinary = compose_preferences(
-        cwd, repo_data, global_data, ext_data, repository_directory=repo_base_dir, strict=strict,
+    from .configuration import compose_preferences
+    from .repo_discovery import (
+        eligible_discovered_repo,
+        has_native_selection,
+        matches_discovered_anchor,
     )
-    if ordinary is not None:
-        repo_data = {**repo_data, **ordinary["values"]}
+
+    def _can_use_discovered() -> bool:
+        if repo_path is not None:
+            return False
+        if not strict and _global_config_path().exists():
+            try:
+                load_global_config(strict=True)
+            except RuntimeError:
+                return False
+        return True
+
+    ordinary: Any = None
+
+    def _apply_discovered(discovered_path: Path, discovered_values: dict[str, Any]) -> None:
+        nonlocal ordinary, repo_data, repo_base_dir
+        repo_data = dict(discovered_values)
+        repo_base_dir = discovered_path
+        try:
+            recomposed = compose_preferences(
+                str(discovered_path), repo_data, global_data, ext_data,
+                repository_directory=discovered_path, strict=strict,
+            )
+        except RepositoryContextRequired:
+            recomposed = None
+        if recomposed is not None:
+            ordinary = recomposed
+            repo_data = {**repo_data, **recomposed["values"]}
+
+    try:
+        ordinary = compose_preferences(
+            cwd, repo_data, global_data, ext_data, repository_directory=repo_base_dir, strict=strict,
+        )
+    except RepositoryContextRequired:
+        if _can_use_discovered():
+            discovered = eligible_discovered_repo(
+                cwd, global_data=global_data, ext_data=ext_data, strict=strict,
+            )
+            if discovered is not None:
+                ordinary = None
+                _apply_discovered(discovered.path, discovered.values)
+            elif has_native_selection(global_data, ext_data):
+                ordinary = None
+            else:
+                raise
+        elif (
+            repo_base_dir is not None
+            and matches_discovered_anchor(
+                repo_base_dir, global_data=global_data, ext_data=ext_data, strict=strict,
+            )
+        ):
+            ordinary = None
+        else:
+            raise
+    else:
+        if ordinary is not None:
+            repo_data = {**repo_data, **ordinary["values"]}
+        elif _can_use_discovered():
+            discovered = eligible_discovered_repo(
+                cwd, global_data=global_data, ext_data=ext_data, strict=strict,
+            )
+            if discovered is not None:
+                _apply_discovered(discovered.path, discovered.values)
 
     vault_name, vault_source = _pick_vault_name(registry, repo_data, global_data, ext_data)
     named_base = registry.get(vault_name or "")

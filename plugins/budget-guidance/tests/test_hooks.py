@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+from typing import Any, cast
 
 import pytest
 
@@ -17,16 +18,14 @@ PWSH = shutil.which("pwsh")
 pytestmark = pytest.mark.guard
 
 
-def test_session_start_bootstrap_and_exact_session_writer_are_output_free():
+def test_session_start_bootstrap_and_exact_session_writer_are_output_free() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
-    assert len(entries) == 2
-    entry = entries[0]
-    assert "bootstrap-check" in entry["bash"]
-    assert "bootstrap-check" in entry["powershell"]
-    assert "invoke-context-contributor" not in json.dumps(entry)
-    assert "write-session-guidance" in entries[1]["bash"]
-    assert "write-session-guidance" in entries[1]["powershell"]
+    assert len(entries) == 1
+    assert "bootstrap-check" not in json.dumps(entries)
+    assert "invoke-context-contributor" not in json.dumps(entries)
+    assert "write-session-guidance" in entries[0]["bash"]
+    assert "write-session-guidance" in entries[0]["powershell"]
     assert "additionalContext" not in json.dumps(entries)
 
     declaration = json.loads(
@@ -66,15 +65,16 @@ def _python_disabled_environment(tmp_path: Path) -> dict[str, str]:
     }
 
 
-def _catalog_from_output(output: str) -> dict:
+def _catalog_from_output(output: str) -> dict[str, Any]:
     outer = json.loads(output)
     match = re.search(r"```json\n(.*?)\n```", outer["additionalContext"], re.S)
     assert match
-    return json.loads(match.group(1))
+    return cast(dict[str, Any], json.loads(match.group(1)))
 
 
 @pytest.mark.skipif(BASH is None or os.name == "nt", reason="POSIX hook coverage")
-def test_posix_fresh_host_stamps_and_advertises_without_python(tmp_path: Path):
+def test_posix_fresh_host_stamps_and_advertises_without_python(tmp_path: Path) -> None:
+    assert BASH is not None
     env = _python_disabled_environment(tmp_path)
 
     bootstrap = subprocess.run(
@@ -103,7 +103,8 @@ def test_posix_fresh_host_stamps_and_advertises_without_python(tmp_path: Path):
 
 
 @pytest.mark.skipif(PWSH is None or os.name == "nt", reason="portable pwsh hook coverage")
-def test_powershell_catalog_remains_available_without_python(tmp_path: Path):
+def test_powershell_catalog_remains_available_without_python(tmp_path: Path) -> None:
+    assert PWSH is not None
     env = _python_disabled_environment(tmp_path)
 
     result = subprocess.run(
@@ -127,7 +128,8 @@ def test_powershell_catalog_remains_available_without_python(tmp_path: Path):
 
 
 @pytest.mark.skipif(BASH is None or os.name == "nt", reason="POSIX hook coverage")
-def test_posix_update_reconciles_old_runtime_without_python(tmp_path: Path):
+def test_posix_update_reconciles_old_runtime_without_python(tmp_path: Path) -> None:
+    assert BASH is not None
     env = _python_disabled_environment(tmp_path)
     # This test proves the reconcile itself works without python (the whole
     # point of the 'pythonless' family). No opt-in config is needed -- the
@@ -206,7 +208,7 @@ EOF
     assert (root / "current-version").read_text(encoding="utf-8").strip() == "0.1.0-dev5"
 
 
-def test_powershell_bootstrap_version_reconciliation_is_python_independent():
+def test_powershell_bootstrap_version_reconciliation_is_python_independent() -> None:
     source = (PLUGIN / "scripts" / "bootstrap-check.ps1").read_text(encoding="utf-8")
     assert "ConvertFrom-Json" in source
     assert "Get-Command python" not in source

@@ -22,16 +22,16 @@ def _read(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_session_start_hooks_use_payload_root_and_fail_open():
+def test_session_start_hooks_use_payload_root_and_fail_open() -> None:
     hooks = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))
     session_hooks = hooks["hooks"]["sessionStart"]
     expected_order = [
-        "bootstrap-check",
         "register-bridge-provider",
         "write-session-guidance",
     ]
 
-    assert len(session_hooks) == 3
+    assert len(session_hooks) == 2
+    assert "bootstrap-check" not in json.dumps(session_hooks)
     assert [
         next(name for name in expected_order if name in hook["bash"])
         for hook in session_hooks
@@ -42,7 +42,7 @@ def test_session_start_hooks_use_payload_root_and_fail_open():
             assert "COPILOT_PLUGIN_ROOT" in command
             assert "'{}'" in command
 
-def test_provider_management_boundary_stays_explicit():
+def test_provider_management_boundary_stays_explicit() -> None:
     text = _read("codespaces-lifecycle")
     normalized = " ".join(text.split())
 
@@ -52,7 +52,7 @@ def test_provider_management_boundary_stays_explicit():
     assert "marketplace-isolation: allow agent-bridge-management" not in text
 
 
-def test_cleaning_codespaces_skill_contract():
+def test_cleaning_codespaces_skill_contract() -> None:
     text = _read("cleaning-codespaces")
     lowered = text.lower()
 
@@ -76,7 +76,7 @@ def test_cleaning_codespaces_skill_contract():
     assert not any(term in lowered for term in FORBIDDEN)
 
 
-def test_recovering_codespaces_skill_contract():
+def test_recovering_codespaces_skill_contract() -> None:
     text = _read("recovering-codespaces")
     lowered = text.lower()
 
