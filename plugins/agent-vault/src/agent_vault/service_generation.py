@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 PROTOCOL = 1
+# Bound, after lease acquisition, for a live donor to finish its post-release auth send.
+HANDOFF_SETTLE_SECONDS = 5.0
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -166,6 +168,7 @@ class ServiceGeneration:
         self.generation_lease = generation_lease(home_dir())
         self.has_generation = False
         self.has_writer = False
+        self.writer_acquired_at = 0.0
         self.socket: str | None = None
         self.pipe: str | None = None
         self.port: int | None = None
@@ -177,6 +180,7 @@ class ServiceGeneration:
         self.hooks_started = False
         self.receiver: AuthReceiver | None = None
         self.handoff_result = "not-requested"
+        self.predecessor_writer_released = False
         self.predecessor: Predecessor | None = None
         self.predecessor_deadline = 0.0
         self.predecessor_retirement = "not-requested"
@@ -192,21 +196,44 @@ class ServiceGeneration:
     def _take_writer(self) -> bool:
         if self.has_writer:
             return True
-        waiting_for_exit = (
-            self.legacy_predecessor and self.previous and pid_alive(self.previous.pid)
-            and not (self.receiver and self.receiver.writer_released())
-            and not (self.predecessor and self.predecessor.exited())
-        )
         try:
             self.writer.acquire()
         except AlreadyRunningError as error:
             self.writer_candidate_pid = error.holder_pid
             return False
-        if waiting_for_exit:
-            self.writer.release()
-            return False
         self.has_writer = True
+        self.writer_acquired_at = time.monotonic()
         return True
+
+    def _legacy_writer_pending(self) -> bool:
+        """Exclude an identity-captured predecessor that may write outside the lease.
+
+        A bare discovery PID never blocks. A captured service owner defers
+        mutable work until it exits or sends its release receipt; a refused
+        retirement does not end that exclusion.
+        """
+        predecessor = self.predecessor
+        return not (
+            predecessor is None
+            or self.predecessor_retirement in {"exited", "cold-retired"}
+            or self.predecessor_writer_released
+            or (self.receiver is not None and self.receiver.writer_released())
+            or predecessor.exited()
+        )
+
+    def _handoff_pending(self) -> bool:
+        """Let a donor that released its lease finish sending auth state."""
+        receiver = self.receiver
+        if (
+            receiver is None or receiver.task is None or receiver.task.done()
+            or self.previous is None or not pid_alive(self.previous.pid)
+            or (self.predecessor is not None and self.predecessor.exited())
+        ):
+            return False
+        settle = self.writer_acquired_at + HANDOFF_SETTLE_SECONDS
+        if self.predecessor is not None:
+            settle = max(settle, self.predecessor_deadline)
+        return time.monotonic() < settle
 
     async def _tcp(self, port: int) -> None:
         listener = await asyncio.start_server(
@@ -266,7 +293,10 @@ class ServiceGeneration:
                 except Exception:
                     self.handoff_result = "private-channel-unavailable"
             replacing = bool(self.previous and pid_alive(self.previous.pid))
-            self.service._runtime_can_work = self._take_writer()
+            self.service._runtime_can_work = (
+                self._take_writer() and self.receiver is None
+                and not self._legacy_writer_pending()
+            )
             await self._capture_writer()
             suffix = f".{os.getpid()}"
             if not api.IS_WINDOWS:
@@ -443,7 +473,7 @@ class ServiceGeneration:
         )
 
     async def tick(self) -> None:
-        recovery_settled = await self._recover_predecessors(for_admission=True)
+        recovery_settled = await self._recover_predecessors()
         if self.retiring is not None:
             await self._retire()
             return
@@ -463,7 +493,7 @@ class ServiceGeneration:
             else:
                 self.superseded = 0
             return
-        if not recovery_settled or not selected() or endpoint is None:
+        if not selected() or endpoint is None:
             return
         previous_exited = self.predecessor_retirement in {"exited", "cold-retired"}
         if self.previous and not previous_exited:
@@ -473,17 +503,23 @@ class ServiceGeneration:
             )
             if previous_exited:
                 self.predecessor_retirement = "exited"
-        if self.predecessor_retirement == "grace":
+        if recovery_settled and self.predecessor_retirement == "grace":
             if previous_exited:
                 self.predecessor_retirement = "exited"
-            elif time.monotonic() >= self.predecessor_deadline:
+            elif (
+                time.monotonic() >= self.predecessor_deadline
+                and not (self._take_writer() and self._handoff_pending())
+            ):
                 self.predecessor_retirement = await settle_owned(asyncio.to_thread(
                     self._retire_previous,
                 ))
                 previous_exited = bool(
                     self.predecessor and self.predecessor.exited()
                 )
-        if self.writer_predecessor_retirement == "grace" and self.writer_predecessor is not None:
+        if (
+            recovery_settled and self.writer_predecessor_retirement == "grace"
+            and self.writer_predecessor is not None
+        ):
             if self.writer_predecessor.exited():
                 self.writer_predecessor_retirement = "exited"
             elif time.monotonic() >= self.predecessor_deadline:
@@ -492,6 +528,10 @@ class ServiceGeneration:
                 ))
         if not self._take_writer():
             await self._capture_writer()
+            return
+        if not self.hooks_started and (
+            self._legacy_writer_pending() or self._handoff_pending()
+        ):
             return
         if not self.hooks_started:
             await self.close_handoff()
@@ -510,17 +550,16 @@ class ServiceGeneration:
         if not self.aliases_after_exit:
             self.aliases_after_exit = await self._legacy_aliases()
 
-    async def _recover_predecessors(self, *, for_admission: bool = False) -> bool:
+    async def _recover_predecessors(self) -> bool:
         settled = True
         for target, status in (
             (self.predecessor, "predecessor_retirement"),
             (self.writer_predecessor, "writer_predecessor_retirement"),
         ):
             if target is not None and getattr(target, "custody", None) is not None:
-                exited = getattr(target, "exited", None)
                 if await settle_owned(asyncio.to_thread(target.recover)):
                     setattr(self, status, "refused-native-retirement")
-                elif not for_admission or not (callable(exited) and exited()):
+                else:
                     settled = False
         return settled
 
@@ -537,6 +576,10 @@ class ServiceGeneration:
         if relay is not None:
             await settle_owned(relay.pause())
         if self.connections.work:
+            return
+        if self._legacy_writer_pending():
+            # Keep the lease (and so the exclusion) until the pre-lease writer is gone;
+            # releasing now would let a successor overlap it.
             return
         expected = selected_generation()
         if expected is None or self.retiring.get("runtime_generation") == expected:
@@ -603,6 +646,10 @@ class ServiceGeneration:
 
             receiver, self.receiver = self.receiver, None
             await receiver.close()
+            # Retain the receipt beyond the receiver so a failed publication cannot lose it.
+            self.predecessor_writer_released = (
+                self.predecessor_writer_released or receiver.writer_released()
+            )
             payload = receiver.take()
             if payload is not None and selected():
                 warmed = apply_auth_state(self.service, payload)

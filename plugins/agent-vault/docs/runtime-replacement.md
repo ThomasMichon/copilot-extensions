@@ -89,7 +89,11 @@ treats only not-found as absent; busy, denied and unknown outcomes preserve the
 incumbent. Successfully restored transports are not rebound on later retries.
 
 One shared OS lease, keyed by the durable Vault home, excludes concurrent
-credential work across generations. A published endpoint can answer health
+credential work across participating generations. This lease, not discovery-PID
+liveness, predecessor provenance or an auth-handoff receipt, determines writer
+admission. An unowned discovery predecessor cannot veto an incoming generation
+that has acquired the lease; inability to prove cleanup authority remains a
+separate diagnostic and never authorizes signalling that PID. A published endpoint can answer health
 requests while waiting for that lease, but reports `accepting_work=false`.
 Credential requests receive a retriable transition refusal; CLI and installer
 readiness do not mistake endpoint reachability for credential readiness.
@@ -116,8 +120,8 @@ password-expiration checks.
 The old build observes a different, live, selected build and closes its work
 admission. It settles already-admitted native requests, optionally transfers
 compatible auth state, and releases the credential-work lease before transport
-cleanup. A native-authenticated release receipt allows the newcomer to take
-that shared lease without waiting for final process exit. No late credential
+cleanup. The newcomer can acquire that shared lease without waiting for final
+process exit or a native-authenticated release receipt. No late credential
 request can reactivate the donor. Its cleanup preserves the successor's
 endpoint and PID publication. Confirmed retirement commits forward even if the
 successor subsequently disappears; it does not reactivate a displaced writer.
@@ -174,16 +178,16 @@ an ambiguous resume. The worker holds an ambiguously closed pin until original
 process exit instead of guessing whether another resume is safe. Shutdown closes
 work admission and waits for settlement, not a discarded handle or false success.
 
-Incoming writer admission distinguishes cleanup of that finite custodian from
-the original predecessor's lifetime. Once the identity-bound original exit is
-confirmed, unsettled custodian cleanup does not veto an otherwise selected
-incoming writer acquiring the exclusive credential-work lease. A live or
-unconfirmed original still blocks admission. The custodian reference is retained
-and settlement continues; shutdown still waits for full cleanup. Neither a
+Incoming writer admission is independent of cleanup of that finite custodian
+and the original predecessor's lifetime. Unsettled custody does not veto an
+otherwise selected incoming writer acquiring the exclusive credential-work
+lease. A live original still holding that lease blocks admission; PID liveness
+alone does not. The custodian reference is retained and settlement continues;
+shutdown still waits for full cleanup. Neither a
 health response nor the exited discovery predecessor can override another
 generation's occupied writer lease.
-Pending recovery prevents new writer acquisition or further cold
-attempts, but never suppresses successor detection: an already-ready generation
+Pending recovery prevents further cold attempts, but neither new writer
+acquisition nor successor detection: an already-ready generation
 still closes admission, drains admitted work and transfers its writer before
 waiting for its retained pins during shutdown.
 
@@ -191,11 +195,24 @@ Health's additive `predecessor_retirement` and
 `writer_predecessor_retirement` report `grace`, `exited`,
 `cold-retired` or a specific `refused-*` outcome independently of
 `accepting_work`. A healthy incoming service is not rolled back for refused
-cleanup. Without a valid release receipt, credential admission still needs
-original-predecessor exit and acquisition of the shared writer lease.
-Unavailable owner/exit proof can therefore leave credential readiness unresolved;
-neither code publication nor a requested termination is reported as full
-replacement success. Interrupted requests have unknown outcomes, not permission
+cleanup. Credential admission requires acquisition of the shared writer lease;
+unavailable owner/exit proof does not independently block readiness. A bare
+discovery PID never defers admission. An identity-captured predecessor service
+that has neither exited nor sent a release receipt may predate the lease, so the
+incoming generation holds the lease but defers mutable work until that
+predecessor exits, sends the receipt or is retired (`exited`/`cold-retired`).
+Grace expiry alone does not end the exclusion: a refused retirement, such as
+`refused-live-workers`, keeps credential work disabled so a pre-lease writer
+with live database work is never overlapped. A generation superseded while
+that exclusion is outstanding keeps its writer lease, and sends no release
+receipt, until the pre-lease writer exits or is retired, so the exclusion
+carries across further replacements. If a later generation must force-exit
+that intermediate generation after its own grace expires, the original
+pre-lease writer's identity is not yet carried forward; that residual remains
+part of the authoritative-replacement target. A release receipt received before endpoint
+publication completes is retained even if publication must be retried. Neither code publication nor
+a requested termination is reported as full replacement success.
+Interrupted requests have unknown outcomes, not permission
 for blind mutation replay.
 
 ## Versioned, private auth handoff
@@ -209,8 +226,15 @@ The version-1 private frame accepts an optional boolean
 donor establishes settled writer custody; missing or malformed values do not.
 The sender includes it only after closing admission, settling credential work
 and releasing its lease. Prior readers tolerate and ignore the additive field;
-prior senders omit it. Both mixed directions retain auth transfer and the
-original process-exit gate. No CLI syntax or auth-payload version is retired.
+prior senders omit it. Both mixed directions retain auth transfer and shared
+writer-lease exclusion. A donor releases its lease before sending auth state, so
+lease acquisition does not end reception: while the private receive is still
+pending and the donor is alive, the incoming generation defers closing the
+handoff until the later of the predecessor grace deadline and a short settle
+window after its own lease acquisition, so a donor that releases after grace
+expiry can still deliver auth state. Older incoming readers may still
+require original process exit when no receipt is available. No CLI syntax or
+auth-payload version is retired.
 
 Each fixed Unix bind atomically records its installation, native owner birth
 and socket device/inode in a private `legacy-unix-owner.json` under the run

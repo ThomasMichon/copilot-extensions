@@ -41,8 +41,14 @@ def resolve_bound_copilots(
     results: list[dict[str, Any]] = []
     if not strict and not state_dir.exists():
         return results
+    listed_dirs: set[str] | None = None
     if session_ids is None:
-        entries = sorted(state_dir.iterdir())
+        # One scandir pass: dirent types answer is_dir without a stat per entry.
+        with os.scandir(state_dir) as scanned:
+            listed = [(item.name, item.is_dir()) for item in scanned]
+        names = sorted((name for name, _is_dir in listed), key=os.path.normcase)
+        entries = [state_dir / name for name in names]
+        listed_dirs = {name for name, is_dir in listed if is_dir}
     else:
         from .session_projection import _valid_session_id
 
@@ -57,7 +63,9 @@ def resolve_bound_copilots(
     pane_ttys: list[set[str] | None] = [None]
 
     for entry in entries:
-        if not strict and not entry.is_dir():
+        if not strict and not (
+            entry.name in listed_dirs if listed_dirs is not None else entry.is_dir()
+        ):
             continue
         sid = entry.name
         if session_id and not (sid == session_id or sid.startswith(session_id)):
