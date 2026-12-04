@@ -472,16 +472,17 @@ def test_stalled_separate_session_contributor_cleaned_before_outer_cutoff(
 
     child_pid = int(child_pid_file.read_text(encoding="utf-8"))
     # Separate-session stalled child must already be dead (reaped by writer before outer cutoff).
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x100000, False, child_pid)
+        windll = getattr(ctypes, "windll")
+        handle = windll.kernel32.OpenProcess(0x100000, False, child_pid)
         if handle:
             try:
-                wait_rc = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+                wait_rc = windll.kernel32.WaitForSingleObject(handle, 0)
                 assert wait_rc == 0, f"stalled child {child_pid} still alive"
             finally:
-                ctypes.windll.kernel32.CloseHandle(handle)
+                windll.kernel32.CloseHandle(handle)
     else:
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid, 0)
