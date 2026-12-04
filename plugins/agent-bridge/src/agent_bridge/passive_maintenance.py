@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from single_instance_lease import AlreadyRunningError
 from single_instance_lease.supersession import pid_alive
 from zdd import process_exit, routing
-from zdd.claims import ClaimConflict
+from zdd.claims import ClaimConflict, decide_acquire
 from zdd.diagnostics import process_start_time
 
 from . import restart_stop
@@ -22,6 +22,7 @@ from .app_lifecycle import settled_thread_call
 from .db import Database
 from .passive_refresh import InheritedRefresh, RefreshTarget
 from .session_host.host_index import HostIndex, HostRecord
+from .session_manager import DaemonDrainingError
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
@@ -45,10 +46,11 @@ def may_refresh_inherited(
     dormant = status == SessionStatus.STOPPED.value and (
         row["runtime_custody_json"] is not None or not row["background_recovery_enabled"]
     )
+    record = index.get(sid)
     if row["cold_recovery_stop_token"] is not None or row["runtime_custody_json"] is not None:
         # Stop intent or custody: admit metadata without claiming; the caller then applies cold-start semantics.
-        return True
-    record = index.get(sid)
+        # A live other generation still owning the Host may run it, so its claim remains a fence.
+        return not live_other_owner(record, generation)
     if dormant and (record is None or not db.has_stopped_host_receipt(row, record)):
         return True
     if db.retained_recovery_held(sid):
@@ -81,6 +83,15 @@ def may_refresh_inherited(
         log.warning("Deferring inherited session %s: %s", sid, exc)
         return False
     return True
+
+
+def live_other_owner(record: HostRecord | None, generation: str) -> bool:
+    try:
+        decide_acquire(record, key=record.session_id if record else "", generation=generation,
+                       owner_pid=os.getpid(), pid_alive=pid_alive)
+    except ClaimConflict:
+        return True
+    return False
 
 
 def _prepare(
@@ -137,6 +148,35 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
                         await settled_thread_call(worker_index.release, sid, manager._generation_id, expected=record)
         except (AlreadyRunningError, OSError, ValueError, sqlite3.Error):
             log.warning("Session %s refresh deferred", sid, exc_info=True)
+
+
+def reap_deleted_session_host(manager: SessionManager, record: HostRecord | None) -> None:
+    """Treat a deleted durable row as cold start does: a live local Host with no adoptable session is reaped.
+
+    Dead and remote records, and container or Codespace locks, are left to the existing sweeps.
+    """
+    index = manager._host_index
+    if (index is None or record is None or record.boundary != "local"
+            or live_other_owner(record, manager._generation_id) or not manager._rec_host_alive(record)):
+        return
+    with index.retiring_current(record) as admitted:
+        if admitted:
+            manager._reap_host_record(record, "inherited session row was deleted", remove_index=False)
+
+
+class HistoryRefreshPending(DaemonDrainingError):
+    """Retryable: attaching waits for the session's inherited history to install."""
+
+    def __init__(self, session_id: str) -> None:
+        self.what = "attachment"
+        Exception.__init__(self, f"session {session_id} history is merging from the previous bridge; retry shortly")
+
+
+def refuse_attach_while_refreshing(session: Session) -> None:
+    """A retained Host's history is retired until readers detach and its replacement installs."""
+    log_ = session.event_log
+    if session.awaiting_maintenance_refresh and log_ is not None and log_.source_refreshing:
+        raise HistoryRefreshPending(session.session_id)
 
 
 def _stop_blocked_restart(manager: SessionManager, session: Session) -> None:

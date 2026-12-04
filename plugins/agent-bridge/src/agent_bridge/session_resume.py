@@ -280,7 +280,9 @@ class _SessionResumeMixin:
                 if cold_pending and session.target.project and not session.target.worktree_id:
                     raise ValueError("cold native recovery has no retained project workspace")
             from .acquisition_gates import assert_resume_allowed
+            from .passive_maintenance import refuse_attach_while_refreshing
             assert_resume_allowed(self._db, session)
+            refuse_attach_while_refreshing(session)
             if relay_agent(session.target) is not None or CONTEXT_KEY in (session.target.venue or {}):
                 allow_recreate = False
             worktree_id = session.target.worktree_id

@@ -567,7 +567,8 @@ async def test_missing_source_retirement_waits_for_remote_host_recovery(
     assert await asyncio.wait_for(recovery, 1) == 1
     assert mgr._host_index is not None and mgr._host_index.get(sid) == record
     retire()
-    assert mgr.get_session(sid) is session and session.awaiting_maintenance_refresh
+    # A deleted row is final once no probe is in flight; the remote record and lock are left to their sweeps.
+    assert mgr.get_session(sid) is None and session.event_log.source_unavailable
     mgr._release_unprotected_codespace_lock(sid)
 
 

@@ -143,6 +143,11 @@ def _stream_feed(
                         return "complete"
                     continue
 
+                if etype == "bridge_control" and (evt.get("data") or {}).get("code") == "history_refreshing":
+                    # The replacement history does not continue this cursor: replay it from the start.
+                    print(f"\n[>] Session {session_id} history was replaced; replaying it", file=sys.stderr)
+                    cursor = 0
+                    break
                 if etype == "bridge_control" and (evt.get("data") or {}).get("code") == "source_unavailable":
                     # The bridge retired this session's event source; reconnecting cannot revive it.
                     prior_session_id = session_id

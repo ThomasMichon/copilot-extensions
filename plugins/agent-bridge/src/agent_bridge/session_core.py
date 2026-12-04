@@ -692,12 +692,21 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                     or prepared.target is None or not prepared.target.matches(pending)):
                 return
             with prepared.if_current(self._db) as current:
-                if current and (prepared.row is None or not pending.event_log.continues(prepared.history)):
+                if current and prepared.row is None:
+                    # The row is gone for good; only an in-flight Host probe could still bind it.
+                    cursor = prepared.target.cursor
+                    if not pending._remote_recovery_probes and pending.event_log.retire_missing_source(cursor):
+                        self._sessions.pop(session_id)
+                        from . import passive_maintenance
+                        passive_maintenance.reap_deleted_session_host(cast("SessionManager", self), prepared.host)
+                elif current and (row := prepared.row) is not None \
+                        and not pending.event_log.continues(prepared.history):
                     owned = cast("SessionManager", self)._holds_remote_ownership(pending)
-                    if owned and prepared.row is not None and not pending.event_log.attached(pending.subscriber_count):
+                    if owned and not pending.event_log.attached(pending.subscriber_count):
                         # Retaining Host ownership: no reader holds a cursor this history could skip.
-                        self._restore_rows([prepared.row], merge=True, read_only=True, prepared=prepared)
-                    elif pending.event_log.retire_missing_source(prepared.target.cursor) and not owned:
+                        self._restore_rows([row], merge=True, read_only=True, prepared=prepared)
+                    elif pending.event_log.retire_missing_source(prepared.target.cursor, refreshing=owned) \
+                            and not owned:
                         self._sessions.pop(session_id)
                 elif current and prepared.row is not None:
                     self._restore_rows([prepared.row], merge=True, read_only=True, prepared=prepared)

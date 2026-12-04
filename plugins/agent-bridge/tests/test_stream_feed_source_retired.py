@@ -155,3 +155,41 @@ def test_reader_ignores_the_cursor_neutral_status_notice() -> None:
     result = _stream_feed(client, "s1", caller_id=None, renderer=_Renderer(), command_timeout=0)
     assert result == "complete"
     assert client.acks == [1, 2]
+
+
+class _RefreshingClient(_Client):
+    """The first stream reports a replaced history; the reconnect replays it from the start."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.afters: list[int] = []
+        self.settled = False
+
+    def get_cursor(self, sid: str, *, caller_id: str | None = None) -> int:
+        return 3
+
+    def stream_events(
+        self, sid: str, *, after: int = 0, caller_id: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        self.afters.append(after)
+        if len(self.afters) == 1:
+            yield {"id": "", "event": "bridge_control",
+                   "data": {"code": "history_refreshing", "message": "replaced", "action": "reconnect", "after": 0}}
+            return
+        yield {"id": "1", "event": "agent_message", "data": {"text": "replayed"}}
+        self.settled = True
+        yield {"id": "2", "event": "turn_complete", "data": {}}
+
+    def get_session(self, sid: str) -> dict[str, str]:
+        return {"status": "idle" if self.settled else "running"}
+
+
+def test_stream_feed_replays_a_replaced_history_instead_of_reporting_unavailable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(m, "_RECONNECT_BACKOFF", 0)
+    client = _RefreshingClient()
+    result = _stream_feed(client, "s1", caller_id=None, renderer=_Renderer(), command_timeout=0)
+    assert result == "complete"
+    assert client.afters == [3, 0]
+    assert "unavailable" not in capsys.readouterr().err

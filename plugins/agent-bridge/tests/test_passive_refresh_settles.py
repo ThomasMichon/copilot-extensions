@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 import time
 
 import pytest
+from contextlib import aclosing
+from typing import AsyncGenerator, cast
+from unittest.mock import Mock
+
+from fastapi import HTTPException
 from zdd import diagnostics, process_exit
 
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
-from agent_bridge.passive_maintenance import refresh_inherited_sessions
+from agent_bridge import passive_maintenance
+from agent_bridge.models import AttentionReason
+from agent_bridge.passive_maintenance import HistoryRefreshPending, refresh_inherited_sessions
+from agent_bridge.routes.sessions import _sse_event_stream, wait_for_attention
 from agent_bridge.runtime_custody import RuntimeInstallation, RuntimeProducer
 from agent_bridge.session_host.host_index import HostIndex, HostRecord
 from agent_bridge.session_manager import SessionManager
@@ -47,11 +56,14 @@ def _create(db: Database, sid: str, status: str, cwd: Path, blocker: str | None 
         db.request_cold_recovery_stop(sid)
 
 
-def _live_host(manager: SessionManager, sid: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def _live_host(
+    manager: SessionManager, sid: str, monkeypatch: pytest.MonkeyPatch,
+    owner: tuple[str, int] = ("exited-predecessor", _DEAD_OWNER_PID),
+) -> None:
     pid = os.getpid()
     birth = diagnostics.process_start_time(pid)
     manager._host_index.register(HostRecord(
-        sid, 9001, pid, pid, owner_generation="exited-predecessor", owner_pid=_DEAD_OWNER_PID,
+        sid, 9001, pid, pid, owner_generation=owner[0], owner_pid=owner[1],
         extra={"host_process_start": birth, "child_process_start": birth},
     ))
     monkeypatch.setattr(process_exit, "observe_original_exit", lambda _pid, _birth: False)
@@ -141,16 +153,141 @@ async def test_owned_maintenance_leaves_no_inherited_session_deferred(
     try:
         for sid, status, blocker in (("plain", "running", None), ("stopped", "stopped", None),
                                      ("token", "idle", "stop-token"), ("custody", "running", "custody"),
-                                     ("rebuilt", "running", None), ("ended", "ended", None)):
+                                     ("rebuilt", "running", None), ("ended", "ended", None),
+                                     ("deleted-live", "running", None), ("deleted-dead", "running", None)):
             _create(db, sid, status, tmp_path, blocker)
             EventLog(db=db, session_id=sid).append("agent_message", {"text": sid})
         db.flush()
         manager = _passive(db)
         _live_host(manager, "rebuilt", monkeypatch)
+        _live_host(manager, "deleted-live", monkeypatch)
+        _dead_host(manager, "deleted-dead")
+        monkeypatch.setattr(manager, "_reap_host_record", Mock())
         EventLog.from_db(db, "rebuilt").rebuild([("agent_message", {"text": "replayed"})])
+        # The predecessor deleted these rows without removing their Host records.
+        for sid in ("deleted-live", "deleted-dead"):
+            db.delete_session(sid)
         db.flush()
         await _own_maintenance(manager)
         deferred = [s.session_id for s in manager.list_sessions() if s.maintenance_deferred]
         assert deferred == []
+        assert manager.get_session("deleted-live") is None and manager.get_session("deleted-dead") is None
+    finally:
+        db.close()
+
+
+def _dead_host(manager: SessionManager, sid: str) -> None:
+    manager._host_index.register(HostRecord(
+        sid, 9002, _DEAD_OWNER_PID, _DEAD_OWNER_PID,
+        owner_generation="exited-predecessor", owner_pid=_DEAD_OWNER_PID,
+    ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["stop-token", "custody"])
+async def test_blocked_stop_stays_fenced_while_an_earlier_generation_still_owns_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        sid = "still-running-on-a"
+        _create(db, sid, "running", tmp_path, blocker)
+        db.create_turn(sid, 0, "unfinished", time.time())
+        db.flush()
+        manager = _passive(db)
+        session = manager.get_session(sid)
+        assert session is not None
+        # Generation A outlived B: the routing table no longer names it, but it still owns the Host.
+        _live_host(manager, sid, monkeypatch, owner=("generation-a", os.getpid()))
+        await _own_maintenance(manager)
+        assert session.status == SessionStatus.RUNNING and session.awaiting_maintenance_refresh
+        turn = db.get_turn(sid, 0)
+        assert turn is not None and not turn["completed_at"]
+        # Once A is gone the fence lifts and the cold-start boundary applies.
+        manager._host_index.remove(sid)
+        _live_host(manager, sid, monkeypatch)
+        await _own_maintenance(manager)
+        assert cast(SessionStatus, session.status) == SessionStatus.STOPPED
+        assert not session.awaiting_maintenance_refresh
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["live", "dead"])
+async def test_deleted_row_is_final_even_while_a_host_record_remains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        sid = "gc-deleted"
+        _create(db, sid, "running", tmp_path)
+        db.flush()
+        manager = _passive(db)
+        session = manager.get_session(sid)
+        assert session is not None and session.event_log is not None
+        if host == "live":
+            _live_host(manager, sid, monkeypatch)
+        else:
+            _dead_host(manager, sid)
+        reaped = Mock()
+        monkeypatch.setattr(manager, "_reap_host_record", reaped)
+        db.delete_session(sid)
+        db.flush()
+        await _own_maintenance(manager)
+        assert manager.get_session(sid) is None and session.event_log.source_unavailable
+        assert not session.event_log.source_refreshing
+        assert reaped.call_count == (1 if host == "live" else 0)
+        if host == "dead":
+            # No longer skipped as a deferred owner, the dead record goes to the normal prune.
+            manager._prune_dead_hosts()
+            assert manager._host_index.get(sid) is None
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_retained_host_refresh_refuses_attachment_and_tells_readers_to_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        sid = "resynced"
+        db.create_session(sid, sid, None, str(tmp_path), "local", "running", time.time())
+        writer = EventLog(db=db, session_id=sid)
+        writer.append("agent_message", {"text": "before resync"})
+        db.flush()
+        manager = _passive(db)
+        session = manager.get_session(sid)
+        assert session is not None and session.event_log is not None
+        log = session.event_log
+        _live_host(manager, sid, monkeypatch)
+        writer.rebuild([("agent_message", {"text": "replayed"})])
+        db.flush()
+        manager.add_subscriber(sid)
+        await _own_maintenance(manager)
+        assert log.source_unavailable and log.source_refreshing
+        # Attaching a client now would keep the refresh from ever installing.
+        with pytest.raises(HistoryRefreshPending, match="merging"):
+            passive_maintenance.refuse_attach_while_refreshing(session)
+        req = Mock()
+        req.app.state.session_manager = manager
+        with pytest.raises(HTTPException) as busy:
+            await wait_for_attention(sid, req, [AttentionReason.INPUT_REQUIRED], None, 30)
+        assert busy.value.status_code == 503
+        detail: object = getattr(busy.value, "detail")
+        assert isinstance(detail, dict) and detail["code"] == "history_refreshing"
+        raw = _sse_event_stream(session, 1, server=None, is_disconnected=None, mgr=manager)
+        async with aclosing(cast(AsyncGenerator[str, None], raw)) as events:
+            frame = await asyncio.wait_for(anext(events), 1)
+        assert "history_refreshing" in frame and "source_unavailable" not in frame
+        manager.remove_subscriber(sid)
+        await _own_maintenance(manager)
+        assert not log.source_unavailable and not log.source_refreshing
+        assert not session.awaiting_maintenance_refresh
+        passive_maintenance.refuse_attach_while_refreshing(session)
     finally:
         db.close()

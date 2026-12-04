@@ -330,7 +330,8 @@ async def _sse_event_stream(  # noqa: ANN001
                     return
             wait_result = wait_task.result()
             if getattr(session.event_log, "source_unavailable", False) is True:
-                yield _control_sse("source_unavailable", "the inherited event source is no longer available")
+                code, message, details = session.event_log.retirement_outcome()
+                yield _control_sse(code, message, **details)
                 return
             if (
                 isinstance(wait_result, tuple)
@@ -1059,10 +1060,10 @@ async def wait_for_attention(
     deadline = time.monotonic() + timeout_seconds
     while True:
         if session.event_log.source_unavailable:
-            raise HTTPException(
-                status_code=410,
-                detail={"code": "source_unavailable", "message": "The inherited event source is gone"},
-            )
+            code, message, _ = session.event_log.retirement_outcome()
+            transient = session.event_log.source_refreshing
+            raise HTTPException(status_code=503 if transient else 410, headers={"Retry-After": "1"} if transient else None,
+                                detail={"code": code, "message": message})
         after = session.event_log.latest_id
         try:
             result = evaluate_owned_attention(
