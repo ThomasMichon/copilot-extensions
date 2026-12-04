@@ -993,6 +993,13 @@ already confirmed discarding is correct. The durable fix is for the owning
 service to `remove-system` on task
 completion.
 
+An unclean shutdown can leave a just-created `sys-*` tracking record as 0 bytes.
+`gc` skips such an unparseable record, so `remove-system <id>` retires it: it
+deletes the empty record once no checkout remains at `<worktree_root>/<id>` in
+any configured repository, and otherwise names the remaining checkout to remove
+first. The branch, if any, is left in place. Every record write is flushed before
+its atomic replace so this truncation should not recur.
+
 ### The managed-reap invariant — what `gc` will never touch
 
 A **system/bridge** worktree is reaped only when **all** hold: it is **FINAL or
