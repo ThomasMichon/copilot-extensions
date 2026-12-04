@@ -18,9 +18,11 @@ import yaml
 from agent_mcp.auth import GitCredentialInjector, build_injector
 from agent_mcp.auth import base as auth_base
 from agent_mcp.auth.base import TokenInjector
+from agent_mcp.auth.injectors import CommandInjector
 from agent_mcp.client import OneShotSession, UpstreamError, result_text
 from agent_mcp.config import BridgeConfig, parse_config
 from agent_mcp.serve import WarmPool
+from agent_mcp.session import BridgeSession
 from agent_mcp.transports.cli import CliTransport
 from agent_mcp.transports.http import HttpTransport
 
@@ -182,6 +184,21 @@ async def test_git_credential_failure_recovers_after_negative_window(
     assert await inj.headers() == {"Authorization": "Basic dTpw"}
     assert source.calls == 2  # the recovered credential is cached
 
+
+async def test_git_credential_raising_helper_is_negatively_cached() -> None:
+    inj, source = _git_injector([])
+
+    async def denied(action: str, fields: dict[str, str], *, timeout: float = 30.0) -> str:
+        source.calls += 1
+        raise PermissionError(13, "Permission denied", "/private/git-helper")
+
+    source.resolve = denied  # type: ignore[method-assign]
+    with pytest.raises(PermissionError):
+        await inj.headers()
+    assert inj.last_failure == ("git credential lookup for host mcp.example failed: "
+                                "credential source raised PermissionError: Permission denied")
+    assert await inj.headers() == {}  # cooling down: the helper is not re-run
+    assert source.calls == 1
 
 async def test_git_credential_failure_cleared_by_invalidate() -> None:
     inj, source = _git_injector(["", "username=u\npassword=p\n"])
@@ -430,3 +447,76 @@ async def test_cli_requests_skip_credential_priming(
         result = await sess.call_tool("whoami", {})
     assert result_text(result) == "ambient"
     assert attempts == [1]  # only the spawn tried, then fell back
+
+
+async def test_raising_source_reports_sanitized_cause_and_cools_down(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # A credential command that cannot start (e.g. not executable) raises
+    # instead of returning nothing. Its first failure must read exactly like the
+    # negatively cached retry -- the tagged, sanitized cause, never the
+    # exception text naming the command path -- and the retry must not re-run it.
+    attempts: list[int] = []
+
+    async def denied(self: CommandInjector) -> str | None:
+        attempts.append(1)
+        raise PermissionError(13, "Permission denied", "/private/mint-token")
+
+    monkeypatch.setattr(CommandInjector, "_acquire", denied)
+    cfg = _cfg({"kind": "command", "command": ["/private/mint-token"], "parse": "raw"})
+    posts: list[dict[str, str]] = []
+
+    def post(self: HttpTransport, headers: dict[str, str],
+             body: bytes) -> tuple[int, dict[str, str], str]:
+        posts.append(headers)
+        return 500, {}, ""
+
+    monkeypatch.setattr(HttpTransport, "_post", post)
+    pool = WarmPool()
+    messages: list[str] = []
+    try:
+        for _ in range(2):
+            with pytest.raises(UpstreamError) as raised:
+                await pool.call("bridge", cfg, "any_tool", {})
+            assert raised.value.data == {"agentMcp": "credential-unavailable"}
+            messages.append(str(raised.value))
+    finally:
+        await pool.close_all()
+    assert messages[0] == messages[1]
+    assert messages[0].endswith("credential unavailable for 'command' auth: "
+                                "credential source raised PermissionError: Permission denied")
+    assert "/private/mint-token" not in messages[0]
+    assert posts == []  # never sent anonymously
+    assert attempts == [1]  # the retry used the negative cache
+
+
+async def test_long_lived_code_mode_catalog_reports_credential_failure() -> None:
+    # A long-lived bridge's code-mode decorator fetches the catalog itself. The
+    # transport's refusal to send without its credential must reach the client
+    # as that tagged error, not as an empty API interface.
+    cfg = parse_config({
+        "server": {"type": "http", "url": _URL, "protocol": "modern"},
+        "auth": {"kind": "command", "command": _py("import sys; sys.exit(2)"), "parse": "raw"},
+        "decorators": [{"type": "code-mode"}],
+    })
+    t = HttpTransport(cfg, build_injector(cfg))
+    posts: list[dict[str, str]] = []
+
+    def post(headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], str]:
+        posts.append(headers)
+        return 500, {}, ""
+
+    t._post = post  # type: ignore[method-assign]
+    sent: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, sent.append, transport=t)
+    await session.start()
+    try:
+        await session.submit({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                              "params": {"name": "code_apis", "arguments": {}}})
+    finally:
+        await session.aclose()
+    assert posts == []  # never sent anonymously
+    assert [m.get("id") for m in sent] == [7]
+    assert "result" not in sent[0]
+    assert sent[0]["error"]["data"] == {"agentMcp": "credential-unavailable"}
+    assert sent[0]["error"]["message"].startswith(
+        "credential unavailable for 'command' auth: auth command failed (exit 2): ")

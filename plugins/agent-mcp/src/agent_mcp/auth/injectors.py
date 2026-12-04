@@ -352,6 +352,14 @@ class GitCredentialInjector(AuthInjector):
                 f"git credential lookup for host {self._host} was cancelled before completing"
             )
             raise
+        except Exception as exc:
+            # Remember a raising helper too, so retries observe the cooldown.
+            self._failed_at = time.monotonic()
+            self.last_failure = (
+                f"git credential lookup for host {self._host} failed: "
+                f"{_base.describe_acquisition_error(exc)}"
+            )
+            raise
         creds = parse_response(resp)
         if creds.get("password") or creds.get("token"):
             self._failed_at = None

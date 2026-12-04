@@ -29,7 +29,11 @@ from typing import TYPE_CHECKING, Any
 from . import __version__
 from . import protocol as proto
 from .auth import build_injector
-from .auth.base import CREDENTIAL_UNAVAILABLE_DATA, is_credential_unavailable
+from .auth.base import (
+    CREDENTIAL_UNAVAILABLE_DATA,
+    CredentialUnavailableError,
+    is_credential_unavailable,
+)
 from .config import BridgeConfig, ToolFilter
 from .decorators import build_decorators
 from .decorators._catalog import fetch_all_tools
@@ -430,6 +434,12 @@ class OneShotSession:
                     admission_timeout=self.cfg.timeout)
             except AdmissionTimeoutError as exc:
                 raise UpstreamError(timed_out) from exc
+            except CredentialUnavailableError as exc:
+                # Same sanitized cause (and tag) as the transport's refusal to
+                # send, so a first failure reads like its negatively cached retries.
+                log.error("not sending %s upstream: %s", method, exc)
+                raise UpstreamError(f"{method}: {exc}", code=-32603,
+                                    data=dict(CREDENTIAL_UNAVAILABLE_DATA)) from exc
             except Exception as exc:
                 log.error("upstream send failed: %s", exc)
                 if isinstance(exc, RoutingError):  # keep its routed contract code/data
@@ -482,10 +492,12 @@ class OneShotSession:
 
         :func:`agent_mcp.decorators._catalog.fetch_all_tools` treats *any*
         response missing a well-formed top-level ``result`` -- a genuine
-        JSON-RPC ``error``, a non-dict response, or a ``result`` that isn't a
-        mapping -- as "no more pages" and returns whatever it already
-        collected (possibly an empty list). That's the right lenient default
-        for a live decorator (``defer``/``code-mode``) mid-session, but it
+        upstream JSON-RPC ``error``, a non-dict response, or a ``result`` that
+        isn't a mapping -- as "no more pages" and returns whatever it already
+        collected (possibly an empty list); only the transport's locally tagged
+        credential-unavailable error is raised instead. That's the right
+        lenient default for a live decorator (``defer``/``code-mode``)
+        mid-session, but it
         means a caller that needs to know the catalog fetch itself *failed*
         (``agent-mcp diagnose``) cannot tell a healthy empty catalog from a
         broken one via :meth:`list_tools` alone. This variant duplicates the

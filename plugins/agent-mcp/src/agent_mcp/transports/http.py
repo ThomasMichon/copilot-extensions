@@ -31,20 +31,25 @@ import json
 import logging
 import urllib.error
 import urllib.request
-from typing import Any
+from collections.abc import Awaitable
+from typing import Any, TypeVar
 
 from .. import protocol as proto
 from ..auth.base import (
     CREDENTIAL_UNAVAILABLE_DATA,
     AuthInjector,
     CredentialUnavailableError,
+    describe_acquisition_error,
 )
 from ..config import BridgeConfig
+from ..routing_errors import RoutingError
 from .base import AdmissionTimeoutError, Transport
 from .happy_eyeballs import build_opener
 from .sse import parse_sse_events
 
 log = logging.getLogger("agent-mcp.http")
+
+_T = TypeVar("_T")
 
 #: One opener shared by every transport instance -- it holds no per-endpoint
 #: state (its handlers build a fresh connection per request, same as
@@ -101,10 +106,35 @@ class HttpTransport(Transport):
         waited = loop.time() - started
         try:
             await self._ensure_url_resolved()
-            await self.injector.prime()
+            await self._guard_acquisition(self.injector.prime())
         finally:
             self._lock.release()
         return waited
+
+    async def _guard_acquisition(self, acquisition: Awaitable[_T]) -> _T:
+        """Await a credential acquisition, reporting a raising source as unavailable.
+
+        A source that raises (e.g. a credential command that is not executable)
+        fails like one that produced nothing: a :class:`CredentialUnavailableError`
+        with the injector's sanitized reason, so the first failure and the
+        negatively cached retries report the same cause and never leak the
+        exception's own text (which can name a secret-bearing path).
+        Routed-contract failures keep their own code and data.
+        """
+        try:
+            return await acquisition
+        except (CredentialUnavailableError, RoutingError):
+            raise
+        except Exception as exc:
+            if not self._auth_kind:
+                raise
+            raise self._unavailable(
+                getattr(self.injector, "last_failure", None)
+                or describe_acquisition_error(exc)) from exc
+
+    def _unavailable(self, reason: str) -> CredentialUnavailableError:
+        return CredentialUnavailableError(
+            f"credential unavailable for '{self._auth_kind}' auth: {reason}")
 
     async def _base_headers(self, msg: dict[str, Any]) -> dict[str, str]:
         headers = {
@@ -112,12 +142,10 @@ class HttpTransport(Transport):
             "Accept": "application/json, text/event-stream",
         }
         headers.update(self.cfg.headers)
-        auth_headers = await self.injector.headers()
+        auth_headers = await self._guard_acquisition(self.injector.headers())
         if self._auth_kind and (not auth_headers or not all(auth_headers.values())):
-            reason = getattr(self.injector, "last_failure", None) or "no credential acquired"
-            raise CredentialUnavailableError(
-                f"credential unavailable for '{self._auth_kind}' auth: {reason}"
-            )
+            raise self._unavailable(
+                getattr(self.injector, "last_failure", None) or "no credential acquired")
         headers.update(auth_headers)
         version = proto.request_protocol_version(msg)
         if version is not None:

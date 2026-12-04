@@ -16,6 +16,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import time
+from typing import Any
 
 from ..config import AuthSpec
 from . import token_cache
@@ -35,6 +36,19 @@ class CredentialUnavailableError(RuntimeError):
     as an opaque ``401``.
     """
 
+    def __init__(self, message: str, *, error: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        #: The locally tagged JSON-RPC ``error`` object, when the failure was
+        #: reported as a transport response rather than raised directly.
+        self.error = error
+
+    def rpc_error(self) -> dict[str, Any]:
+        """The tagged JSON-RPC ``error`` object to answer a client with."""
+        if self.error is not None:
+            return dict(self.error)
+        return {"code": -32603, "message": str(self),
+                "data": dict(CREDENTIAL_UNAVAILABLE_DATA)}
+
 
 #: ``error.data`` stamped on the JSON-RPC error a transport synthesizes locally
 #: for a :class:`CredentialUnavailableError`, so a client can tell it apart from
@@ -49,6 +63,18 @@ def is_credential_unavailable(error: object) -> bool:
     data = error.get("data")
     marker = CREDENTIAL_UNAVAILABLE_DATA["agentMcp"]
     return isinstance(data, dict) and data.get("agentMcp") == marker
+
+
+def describe_acquisition_error(exc: BaseException) -> str:
+    """A short, non-secret reason for a credential source that raised.
+
+    Keeps only the exception type and, for an ``OSError``, its ``strerror``:
+    the message or arguments can carry a secret-bearing command line or path.
+    """
+    detail = exc.strerror if isinstance(exc, OSError) else None
+    name = type(exc).__name__
+    return f"credential source raised {name}: {detail}" if detail else (
+        f"credential source raised {name}")
 
 
 class AuthInjector:
@@ -178,6 +204,16 @@ class TokenInjector(AuthInjector, abc.ABC):
             self._failed_at = time.monotonic()
             if self.last_failure is None:
                 self.last_failure = "credential acquisition was cancelled before completing"
+            raise
+        except Exception as exc:
+            # E.g. a credential command that is not executable. Remember it like
+            # any other failure, so queued requests and warm-pool admission
+            # retries observe the cooldown instead of re-running the source;
+            # still raise, so callers keep their own handling (the CLI
+            # transport falls back to its ambient environment).
+            self._failed_at = time.monotonic()
+            if self.last_failure is None:
+                self.last_failure = describe_acquisition_error(exc)
             raise
         if token:
             self._failed_at = None
