@@ -225,7 +225,8 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     copilot = home / ".copilot"
     copilot.mkdir(parents=True)
     repo_cwd = tmp_path / "repo"
-    (repo_cwd / ".copilot").mkdir(parents=True)
+    (repo_cwd / ".claude").mkdir(parents=True)
+    (repo_cwd / ".github" / "copilot").mkdir(parents=True)
     monkeypatch.setenv("COPILOT_HOME", str(copilot))
     plugins_root = tmp_path / "copilot-extensions"
     plugins_root.mkdir()
@@ -233,8 +234,9 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     _make_sibling_plugin(plugins_root, "agent-bridge", has_own_guidance_hook=False)
     _make_sibling_plugin(plugins_root, "agent-logger", has_own_guidance_hook=False)
 
-    # User disables agent-vault and agent-logger via supported enabledPlugins;
-    # repo settings re-enables agent-logger; local settings disables agent-bridge.
+    # User settings.json disables agent-vault and agent-logger; user settings.local.json
+    # disables agent-bridge; repo .claude/settings.json re-enables agent-logger;
+    # repo .github/copilot/settings.local.json keeps agent-bridge disabled.
     (copilot / "settings.json").write_text(
         json.dumps(
             {
@@ -246,11 +248,15 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
         ),
         encoding="utf-8",
     )
-    (repo_cwd / ".copilot" / "settings.json").write_text(
+    (copilot / "settings.local.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-bridge@copilot-extensions": False}}),
+        encoding="utf-8",
+    )
+    (repo_cwd / ".claude" / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"agent-logger@copilot-extensions": True}}),
         encoding="utf-8",
     )
-    (repo_cwd / ".copilot" / "settings.local.json").write_text(
+    (repo_cwd / ".github" / "copilot" / "settings.local.json").write_text(
         json.dumps({"enabledPlugins": {"agent-bridge@copilot-extensions": False}}),
         encoding="utf-8",
     )
@@ -297,9 +303,13 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     assert logger_guidance.is_file()
     assert index_file.is_file()
 
-    # Now disable agent-logger too -> resume refresh prunes stale owned shim, guidance, and index
-    # while leaving the foreign file intact.
-    (repo_cwd / ".copilot" / "settings.local.json").write_text(
+    # If another writer replaces a previously owned guidance file before the next pass,
+    # content-hash receipt verification must preserve the other writer's file.
+    logger_guidance.write_text("# replaced by another writer\n", encoding="utf-8")
+
+    # Now disable agent-logger too -> resume refresh prunes our unmodified index & shim,
+    # preserves the foreign file AND preserves the replaced logger_guidance.
+    (repo_cwd / ".github" / "copilot" / "settings.local.json").write_text(
         json.dumps(
             {
                 "enabledPlugins": {
@@ -319,9 +329,86 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     )
     assert second is not None
     assert second.commands == ()
-    assert not logger_guidance.exists()
     assert not index_file.exists()
+    assert logger_guidance.read_text(encoding="utf-8") == "# replaced by another writer\n"
     assert foreign.is_file()
+
+
+def test_output_dir_pipeline_forwarding_and_locked_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+
+    consolidator = _load_consolidator()
+    home = tmp_path / "home"
+    copilot = home / ".copilot"
+    copilot.mkdir(parents=True)
+    monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    plugins_root = tmp_path / "copilot-extensions"
+    custom = plugins_root / "agent-custom"
+    (custom / "bin" / "payload").mkdir(parents=True)
+    (custom / "scripts").mkdir(parents=True)
+    (custom / "plugin.json").write_text(
+        json.dumps({"name": "agent-custom", "version": "1.0.0"}), encoding="utf-8"
+    )
+    (custom / "payload-invocation.json").write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.payload-invocation",
+                "version": 1,
+                "outputDir": "bin/payload",
+                "command": "agent-custom",
+                "purpose": "Custom outputDir command",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ps1 = custom / "bin" / "payload" / "agent-custom.ps1"
+    ps1.write_text("Write-Output 'ok'\n", encoding="utf-8")
+    (custom / "hooks.json").write_text(
+        json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8"
+    )
+
+    # 1. Non-default outputDir (`bin/payload`) is respected and PowerShell shim forwards pipeline input.
+    res = consolidator.materialize_session_launchers_and_catalogs(
+        "session-output-dir",
+        home=home,
+        plugins_root=plugins_root,
+        windows=True,
+    )
+    assert res is not None
+    assert len(res.commands) == 1
+    assert res.commands[0].target_path == ps1.resolve()
+    shim_text = res.commands[0].launcher_path.read_text(encoding="utf-8")
+    assert "$MyInvocation.ExpectingInput" in shim_text
+    assert "(Get-Variable input -ValueOnly) |" in shim_text
+
+    # 2. Overlapping launch: ownership flips while waiting for the shared lock before mutation.
+    lock_entries = 0
+    is_owner = True
+
+    @contextmanager
+    def _tracking_lock() -> Iterator[None]:
+        nonlocal lock_entries, is_owner
+        lock_entries += 1
+        # Simulate newer launch taking ownership right as the older launch acquires the lock for its write.
+        if lock_entries >= 2:
+            is_owner = False
+        yield
+
+    res.commands[0].launcher_path.write_text("# newer launch shim\n", encoding="utf-8")
+    preempted = consolidator.materialize_session_launchers_and_catalogs(
+        "session-output-dir",
+        home=home,
+        plugins_root=plugins_root,
+        windows=True,
+        is_current_owner=lambda: is_owner,
+        mutation_lock=_tracking_lock,
+    )
+    assert preempted is None
+    assert lock_entries >= 2
+    assert res.commands[0].launcher_path.read_text(encoding="utf-8") == "# newer launch shim\n"
 
 
 def test_hook_client_production_loader_deployed_root_preemption_and_failure_status(
