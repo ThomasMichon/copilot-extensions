@@ -488,5 +488,129 @@ def test_stalled_separate_session_contributor_cleaned_before_outer_cutoff(
             os.kill(child_pid, 0)
 
 
+def test_terminate_process_tree_safety_and_outer_timeout_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct safety tests for _terminate_process_tree across both platforms plus outer timeout."""
+    dyn = _load_script("session_dynamic_guidance.py", "_test_dyn_term_safety")
+
+    class _FakeProc:
+        def __init__(self, pid: int, exit_code: int | None = None) -> None:
+            self.pid = pid
+            self._exit_code = exit_code
+            self.killed = 0
+            self.waits: list[float] = []
+
+        def poll(self) -> int | None:
+            return self._exit_code
+
+        def kill(self) -> None:
+            self.killed += 1
+            self._exit_code = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waits.append(0.0 if timeout is None else timeout)
+            return 0 if self._exit_code is None else self._exit_code
+
+    # 1. Exited root refuses destructive PID-based teardown on both platforms.
+    killpg_calls: list[tuple[int, int]] = []
+    run_calls: list[list[str]] = []
+    monkeypatch.setattr(dyn.os, "killpg", lambda pgid, sig: killpg_calls.append((pgid, sig)), raising=False)
+    monkeypatch.setattr(dyn.os, "getpgid", lambda pid: pid, raising=False)
+    monkeypatch.setattr(dyn.subprocess, "run", lambda argv, **kw: run_calls.append(list(argv)))
+
+    exited = _FakeProc(pid=4242, exit_code=0)
+    dyn._terminate_process_tree(exited)
+    assert killpg_calls == []
+    assert run_calls == []
+    assert exited.killed == 0
+    assert exited.waits == []
+
+    # 2. Invalid/non-positive PID refuses destructive calls.
+    bad_pid = _FakeProc(pid=0, exit_code=None)
+    dyn._terminate_process_tree(bad_pid)
+    assert killpg_calls == []
+    assert run_calls == []
+    assert bad_pid.killed == 0
+
+    # 3. POSIX branch: owned group (pgid == pid) uses killpg and settles wait();
+    #    mismatched group (pgid != pid) refuses killpg and kills only proc.
+    monkeypatch.setattr(dyn.os, "name", "posix")
+    monkeypatch.setattr(dyn.signal, "SIGKILL", 9, raising=False)
+    owned_posix = _FakeProc(pid=5150, exit_code=None)
+    monkeypatch.setattr(dyn.os, "getpgid", lambda pid: 5150, raising=False)
+    dyn._terminate_process_tree(owned_posix)
+    assert killpg_calls == [(5150, 9)]
+    assert owned_posix.killed == 0
+    assert owned_posix.waits == [1.0]
+
+    killpg_calls.clear()
+    foreign_pgid = _FakeProc(pid=5151, exit_code=None)
+    monkeypatch.setattr(dyn.os, "getpgid", lambda pid: 1, raising=False)
+    dyn._terminate_process_tree(foreign_pgid)
+    assert killpg_calls == [], "must never killpg a mismatched/foreign process group"
+    assert foreign_pgid.killed == 1
+    assert foreign_pgid.waits == [1.0]
+
+    # 4. Windows branch: live owned pid invokes taskkill /T /F /PID <pid> + wait();
+    #    missing taskkill falls back to proc.kill() + wait().
+    monkeypatch.setattr(dyn.os, "name", "nt")
+    monkeypatch.setattr(dyn.shutil, "which", lambda name: "C:\\Windows\\System32\\taskkill.exe")
+    owned_win = _FakeProc(pid=6160, exit_code=None)
+    dyn._terminate_process_tree(owned_win)
+    assert run_calls == [["C:\\Windows\\System32\\taskkill.exe", "/T", "/F", "/PID", "6160"]]
+    assert owned_win.waits == [1.0]
+
+    run_calls.clear()
+    monkeypatch.setattr(dyn.shutil, "which", lambda name: None)
+    fallback_win = _FakeProc(pid=6161, exit_code=None)
+    dyn._terminate_process_tree(fallback_win)
+    assert run_calls == []
+    assert fallback_win.killed == 1
+    assert fallback_win.waits == [1.0]
+
+    # 5. Restore real OS hooks and exercise the outer timeout path end-to-end.
+    monkeypatch.undo()
+    dyn_real = _load_script("session_dynamic_guidance.py", "_test_dyn_outer_timeout")
+    terminated_pids: list[int] = []
+    orig_term = dyn_real._terminate_process_tree
+
+    def _spy_term(proc: object) -> None:
+        terminated_pids.append(int(getattr(proc, "pid", 0)))
+        orig_term(proc)
+
+    monkeypatch.setattr(dyn_real, "_terminate_process_tree", _spy_term)
+    home = tmp_path / "timeout-home"
+    copilot = home / ".copilot"
+    copilot.mkdir(parents=True)
+    plugins_root = tmp_path / "timeout-plugins"
+    hang_dir = plugins_root / "agent-codespaces"
+    (hang_dir / "scripts").mkdir(parents=True)
+    (hang_dir / "plugin.json").write_text(json.dumps({"name": "agent-codespaces", "version": "1.0.0"}), encoding="utf-8")
+    (hang_dir / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8")
+    (hang_dir / "scripts" / "write_session_guidance.py").write_text(
+        "import time\ntime.sleep(30)\n", encoding="utf-8"
+    )
+    (copilot / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-codespaces@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "wt-home-to"))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    res = dyn_real.materialize_dynamic_session_guidance(
+        {"sessionId": "session-outer-to", "cwd": str(tmp_path)},
+        home=home,
+        plugins_root=plugins_root,
+        specs=(dyn_real.DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=0.6),),
+        overall_deadline_s=0.8,
+    )
+    assert res is not None
+    assert "agent-codespaces" in res.failed
+    assert len(terminated_pids) == 1 and terminated_pids[0] > 0
+
+
+
 
 

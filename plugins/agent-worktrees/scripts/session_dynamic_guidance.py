@@ -428,31 +428,43 @@ def _session_instructions_dir(home_dir: Path, session_id: str) -> Path | None:
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate the spawned writer and any descendant shells/Python processes."""
+    """Terminate a live, owned writer process/group and settle cleanup safely.
+
+    Refuses PID-based teardown once the root process has exited (to avoid PID
+    reuse races) or when the process identity is invalid/mismatched.
+    """
     if proc.poll() is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
         return
     try:
         if os.name == "posix":
-            getattr(os, "killpg")(
-                getattr(os, "getpgid")(proc.pid), getattr(signal, "SIGKILL")
-            )
+            # Writers are spawned with start_new_session=True, so an owned group
+            # always satisfies pgid == pid; never killpg a foreign/parent group.
+            pgid = getattr(os, "getpgid")(pid)
+            if pgid == pid and proc.poll() is None:
+                getattr(os, "killpg")(pgid, getattr(signal, "SIGKILL"))
+            elif proc.poll() is None:
+                proc.kill()
         else:
             taskkill = shutil.which("taskkill")
-            if taskkill:
+            if taskkill and proc.poll() is None:
                 subprocess.run(
-                    [taskkill, "/T", "/F", "/PID", str(proc.pid)],
+                    [taskkill, "/T", "/F", "/PID", str(pid)],
                     capture_output=True,
                     timeout=3.0,
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-            else:
+            elif proc.poll() is None:
                 proc.kill()
     except (OSError, subprocess.SubprocessError):
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
     try:
         proc.wait(timeout=1.0)
     except (OSError, subprocess.SubprocessError):
