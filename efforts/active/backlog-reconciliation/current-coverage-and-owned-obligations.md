@@ -83,6 +83,17 @@ acceptance. The finite older-marker remainder is 55: 48 primary receiving
 gaps and seven secondary/excluded/unread cases. No further issue effect or
 whole-open census follows; the separately dated 639 observation remains above.
 
+The [later five-request comparison](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-existing-receiver-correspondences-verified)
+reads whole current OPEN #6389 and all 23 discussions against the complete
+#438/#1087/#2070/#3959/#5558 requests. Their particular historical documentary
+receiving gaps resolve; all technical clauses and owners remain OPEN.
+#777 retains its independently unverified immutable-generation receiver.
+The finite marker remainder is now **50: 43 primary and seven other cases**,
+with **157 supported explanations: 32 COMPLETED and 125 NOT_PLANNED**.
+No tracker update, new closure/credit, final unit or custody change follows.
+The latest complete queue observation remains the separately dated 635 above.
+All fifteen parent gates remain OPEN.
+
 The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
 accounts for all 267 typed CLOSED leads: 226 whole originals/364 comments
 plus 41 metadata-only closures predating the campaign. Those 41 are outside
