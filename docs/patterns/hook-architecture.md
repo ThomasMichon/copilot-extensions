@@ -76,8 +76,10 @@ event). Read it before you add or change a hook.
    (kept equal to the handler's tool sets by a test) so unmatched tool calls
    start no shell. Never run network requests, `git` history walks, or uncached
    directory scans inside a tool hook; read published files or make one
-   strictly bounded local IPC call to an existing warm resident, and degrade
-   fast when the backend is busy or absent.
+   strictly bounded local IPC call to an existing warm resident (or, where
+   listed in [Allowed exceptions](#allowed-exceptions), one bounded
+   `binstub-runtime` call for a policy decision that cannot be precomputed),
+   and degrade fast when the backend is busy or absent.
 9. **SDK extensions (`extension.mjs`) follow the same readiness and callback
    discipline.** Extensions load concurrently at session start under a shared
    readiness window. Reach `joinSession` / `ready` immediately: defer
