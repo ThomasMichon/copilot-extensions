@@ -522,6 +522,17 @@ the non-public approval conversation.
 
 ## Plan
 
+The [native-tail and reviewed-cohort comparison](journal/2026/12.04-native-tail-and-reviewed-cohort-correspondence.md)
+records two further supported historical explanations (#2649/#2749) and
+two separate secondary documentary receiving resolutions (#2256/#1918).
+The finite frame is **169 explanations: 32 COMPLETED and 137 NOT_PLANNED**,
+with **36 leads: 31 primary and five other cases**. Reviewed #15417 and
+whole current-home readback establish the retained native-tail intake;
+existing reviewed #10852 and matching whole OPEN #6620 establish the cohort
+correspondence. No issue, credit, final-unit, implementation, native or custody
+effect follows. All five Plan and ten global Validation gates remain OPEN;
+the complete 635-open observation remains dated December 3, not refreshed.
+
 The [whole-frame assessment-or-gap audit](journal/2026/11.30-whole-frame-assessment-or-gap-audit.md)
 resolves that literal Validation criterion at the retained complete 574-issue
 basis: 568 particular unfinished-issue gaps, one canonical coordination
@@ -7997,9 +8008,14 @@ incumbent parent check state remains unchanged.
   historical; original acquisition-order compliance, unmarked coverage and
   all fifteen primary gates remain unresolved. No tracker update follows.
   The [actual current-home receiving and retained native tail](journal/2026/12.04-current-conformance-receiving.md#actual-four-lane-receiving-verified)
-  support 167 historical explanations with forty particular leads remaining.
-  The four-lane merge and whole readback are verified; the separate native-tail
-  proposal is not counted as accepted receiving. Historical procedure,
+  supported 167 historical explanations with forty particular leads at that
+  observation. The four-lane merge and whole readback were verified; the then
+  separate native-tail proposal was not counted before actual acceptance.
+  The [later native-tail and reviewed-cohort comparison](journal/2026/12.04-native-tail-and-reviewed-cohort-correspondence.md)
+  supports 169 historical explanations and 36 remaining leads, after two
+  primary explanations and two distinct secondary receiving resolutions.
+  No new primary #1038/#2256 identity or already-supported #1488/#1666/#4101
+  is counted. Historical procedure,
   unmarked coverage and every universal gate remain independent; no issue
   effect, final unit or implementation credit follows.
 - [ ] Each newly researched or mutated issue, including a transfer target, has
