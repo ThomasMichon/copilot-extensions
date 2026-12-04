@@ -471,6 +471,15 @@ slower than a mint.
 > re-reads it. http bridges invalidate cached credentials and retry once on a
 > `401`.
 
+> **Credential failures fail fast.** When an http bridge has auth configured
+> (any kind except `none`) and the credential source yields nothing — a command
+> timed out, exited non-zero or printed no token, an env var is unset — the
+> request is **not** sent unauthenticated. It fails locally with
+> `credential unavailable for '<kind>' auth: <reason>` instead of an opaque
+> upstream `401`. The failure is remembered for 30 seconds so queued requests
+> do not each re-run a slow failing source; a `401` invalidate clears it, and
+> `cache: {scope: none}` disables it.
+
 ### Token caching (`auth.cache`) — opt-in, shared across sessions
 
 By default a token injector caches its acquired token **in-process** (re-minted per
