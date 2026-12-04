@@ -18,6 +18,7 @@ OPERATIONS: dict[str, tuple[set[str], set[str]]] = {
     "query": (set(), {"after", "limit", "number"}),
     "next-actions": ({"reviewer"}, {"after", "limit", "cursor", "max_age_seconds"}),
     "audit": (set(), {"number", "reviewer", "max_age_seconds"}),
+    "worklists": ({"role"}, {"reviewer", "after", "limit", "cursor", "max_age_seconds"}),
     "subscribe": ({"request_id", "ttl"}, {"after", "not_after"}),
     "inspect-request": ({"request_id"}, set()),
     "inspect": ({"registration_id"}, set()),
@@ -121,6 +122,16 @@ class RepositorySubscriptions:
                 lambda state: audit(
                     state, identity, consumer, now=int(self.store.clock()),
                     activity=bool(self.store.repository_activity), **payload,
+                ),
+                **authority,
+            )
+        if operation == "worklists":
+            if not self.store.repository_activity:
+                raise ValueError("worklists require selected activity storage")
+            from .repository_worklists import page as worklist_page
+            return self.projection._transaction(
+                lambda state: worklist_page(
+                    state, identity, consumer, now=int(self.store.clock()), **payload,
                 ),
                 **authority,
             )
@@ -279,5 +290,7 @@ def contract(*, reviewer_actions: bool = False) -> dict[str, object]:
     result["audit"] = audit_capability()
     if reviewer_actions:
         from .repository_reviewer import capability
+        from .repository_worklists import capability as worklists_capability
         result["reviewer_actions"] = capability()
+        result["worklists"] = worklists_capability()
     return result
