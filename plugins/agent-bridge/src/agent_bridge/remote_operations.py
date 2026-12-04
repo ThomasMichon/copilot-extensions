@@ -681,6 +681,9 @@ class CarrierRequestRouter:
                             },
                         )
                         continue
+                    if event_name == "session_status" and not event.get("id"):
+                        # Cursor-neutral notice from a peer that emits it; not a durable event.
+                        continue
                     raw_id = event.get("id")
                     event_id = _validate_cursor(raw_id, field="event_id")
                     event_continuity = event.get("continuity_id")
