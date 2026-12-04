@@ -318,3 +318,112 @@ def test_doctor_ok_when_cold_store_registry_empty(monkeypatch, tmp_path, capsys)
     assert payload["cold_store_active"] == []
     assert payload["cold_store_findings"] == []
 
+
+# -- On-demand active-plugin walking & TTL/mtime cache (Phase 2) --------------
+
+
+def _make_cold_store_plugin(
+    root,
+    *,
+    name="agent-logger",
+    marketplace="copilot-extensions",
+    capability="session-fetch",
+    description="v1",
+):
+    import os
+
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "plugin.json").write_text(
+        json.dumps({"name": name, "version": "1.0.0"}), encoding="utf-8"
+    )
+    refs = root / "references"
+    refs.mkdir(exist_ok=True)
+    template = refs / "cold-store-provider.json"
+    template.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugin": f"{name}@{marketplace}",
+                "capability": capability,
+                "description": description,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_dir = root / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    shim = bin_dir / (f"{name}.cmd" if os.name == "nt" else name)
+    shim.write_text("@echo off\n" if os.name == "nt" else "#!/bin/sh\n", encoding="utf-8")
+    if os.name != "nt":
+        shim.chmod(0o755)
+    return template, shim
+
+
+def test_cold_store_discovers_active_plugin_on_demand_and_caches(tmp_path, monkeypatch):
+    import os
+    from agent_bridge import cold_store_sources
+
+    cold_store_sources.clear_cold_store_discovery_cache()
+    plugin_root = tmp_path / "plugins" / "agent-logger"
+    template, shim = _make_cold_store_plugin(plugin_root, description="cold-v1")
+    bridge_cfg = tmp_path / "bridge-cfg"
+    bridge_cfg.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+    monkeypatch.setenv("AGENT_BRIDGE_DISCOVERY_CACHE_TTL_S", "60")
+
+    calls = 0
+
+    def fake_resolve():
+        nonlocal calls
+        calls += 1
+        return _activation(plugin_root)
+
+    monkeypatch.setattr(cold_store_sources, "resolve_active_plugins", fake_resolve)
+
+    first = scan_cold_store_registry()
+    second = scan_cold_store_registry()
+    assert calls == 1
+    assert second is first
+    assert first.manifests["session-fetch"].command == (str(shim.resolve()),)
+    assert first.manifests["session-fetch"].description == "cold-v1"
+    assert first.findings == ()
+
+    # Legacy drop-in for the same plugin/capability deduplicates without error.
+    dropins = bridge_cfg / "cold-store-providers.d"
+    _write(
+        dropins,
+        "agent-logger.json",
+        {
+            "schema_version": 1,
+            "plugin": "agent-logger@copilot-extensions",
+            "plugin_root": str(plugin_root.resolve()),
+            "capability": "session-fetch",
+            "command": [str(shim.resolve())],
+        },
+    )
+    third = scan_cold_store_registry()
+    assert calls == 2
+    assert list(third.manifests) == ["session-fetch"]
+    assert not any(f.reason == "duplicate" for f in third.findings)
+
+    # Updating template mtime invalidates cache.
+    template.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugin": "agent-logger@copilot-extensions",
+                "capability": "session-fetch",
+                "description": "cold-v2-updated",
+            }
+        ),
+        encoding="utf-8",
+    )
+    st = template.stat()
+    os.utime(template, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    fourth = scan_cold_store_registry()
+    assert calls == 3
+    assert fourth.manifests["session-fetch"].description == "cold-v2-updated"
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+

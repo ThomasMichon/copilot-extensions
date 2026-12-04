@@ -26,6 +26,11 @@ from dropin_registry import (
 )
 from plugin_activation import ActivationReport, ActivePlugin, resolve_active_plugins
 
+from ._registrar_plugin_cache import (
+    REGISTRAR_REL,
+    RegistrarDiscoveryCache,
+    discover_plugin_registrar_roots,
+)
 from .install_paths import install_dir, normalized_path
 from .registrar import ProfileDeclaration, RegistrarError
 from .registrar_discovery import RegistrarIndeterminateError, read_declaration_file
@@ -34,6 +39,14 @@ REGISTRY_NAME = "registrar.d"
 REGISTRAR_DROPINS_DIR_ENV = "AGENT_DISPATCH_REGISTRAR_DROPINS_DIR"
 _DECL_SUFFIXES = (".yaml", ".yml", ".json")
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_DISCOVERY_CACHE: RegistrarDiscoveryCache[RegistrarRegistryReport] = (
+    RegistrarDiscoveryCache()
+)
+
+
+def clear_registrar_discovery_cache() -> None:
+    """Clear the cached registrar registry reports (primarily for tests)."""
+    _DISCOVERY_CACHE.clear()
 
 
 def registrar_dropins_dir() -> Path:
@@ -902,9 +915,27 @@ def scan_registrar_registry(
     previous: Mapping[str, RegistrarCandidate] | None = None,
     activation_report: ActivationReport | None = None,
     activation_source: Callable[[], ActivationReport] | None = None,
+    include_plugins: bool | None = None,
+    use_cache: bool = True,
 ) -> RegistrarRegistryReport:
     """Scan and reconcile attributed plugin registrar candidates."""
     root = Path(directory) if directory is not None else registrar_dropins_dir()
+    walk_plugins = (
+        (directory is None and not os.environ.get(REGISTRAR_DROPINS_DIR_ENV))
+        if include_plugins is None
+        else include_plugins
+    )
+    if (
+        use_cache
+        and walk_plugins
+        and previous is None
+        and activation_report is None
+        and activation_source is None
+    ):
+        cached = _DISCOVERY_CACHE.get(root, walk_plugins=walk_plugins)
+        if cached is not None:
+            return cached
+
     prior = dict(previous or {})
     resolved_activation = activation_report
     observed_sources: set[str] = set()
@@ -924,7 +955,7 @@ def scan_registrar_registry(
         registry=REGISTRY_NAME,
         suffixes=(".json",),
     )
-    entries = snapshot.reconcile(prior)
+    entries: dict[str, RegistrarCandidate] = dict(snapshot.reconcile(prior))
     retention_findings: list[Finding] = []
     if entries:
         activation = current_activation()
@@ -936,6 +967,81 @@ def scan_registrar_registry(
             else:
                 retention_findings.append(rejection)
         entries = retained
+
+    plugin_scan_findings: list[Finding] = []
+    watched_extra: list[Path] = []
+    if walk_plugins:
+        activation = current_activation()
+        covered_identities = {
+            (
+                cand.manifest.plugin,
+                cand.manifest.plugin_root,
+                cand.manifest.registrar,
+            )
+            for cand in entries.values()
+        }
+        for source, canonical_root, registrar_target in discover_plugin_registrar_roots(
+            activation
+        ):
+            watched_extra.append(canonical_root / "plugin.json")
+            watched_extra.append(registrar_target)
+            try:
+                for decl_file in sorted(registrar_target.iterdir()):
+                    if decl_file.suffix in _DECL_SUFFIXES:
+                        watched_extra.append(decl_file)
+            except OSError:
+                pass
+            identity = (source, str(canonical_root), REGISTRAR_REL)
+            if identity in covered_identities:
+                continue
+            observed_sources.add(source)
+            active_decision = activation.decisions.get(source)
+            active_plugin = (
+                active_decision.value if active_decision is not None else None
+            )
+            synth_manifest = RegistrarManifest(
+                plugin=source,
+                plugin_root=str(canonical_root),
+                registrar=REGISTRAR_REL,
+                source_path=str(registrar_target),
+            )
+            decl_snapshot = scan_directory(
+                registrar_target,
+                lambda decl_path, _m=synth_manifest, _r=canonical_root, _ap=active_plugin: _classify_declaration(
+                    decl_path,
+                    manifest=_m,
+                    plugin_root=_r,
+                    active_plugin=_ap,
+                ),
+                registry=REGISTRY_NAME,
+                suffixes=_DECL_SUFFIXES,
+            )
+            prior_cand = prior.get(str(registrar_target))
+            prior_decls = (
+                prior_cand.declaration_entries
+                if prior_cand is not None
+                and _manifest_identity_matches(
+                    synth_manifest, prior_cand, canonical_root=canonical_root
+                )
+                else None
+            )
+            decl_entries = decl_snapshot.reconcile(prior_decls)
+            plugin_scan_findings.extend(
+                _ensure_indeterminate_remedy(finding)
+                for finding in decl_snapshot.findings
+            )
+            if (
+                active_decision is not None
+                and active_decision.status is EntryStatus.ACTIVE_WITH_ADVISORY
+            ):
+                plugin_scan_findings.extend(
+                    _activation_advisories(registrar_target, source, active_decision)
+                )
+            entries[str(registrar_target)] = _candidate(
+                synth_manifest, canonical_root, decl_entries
+            )
+            covered_identities.add(identity)
+
     active_entries, source_duplicate_findings = _quarantine_source_duplicates(
         entries
     )
@@ -962,18 +1068,33 @@ def scan_registrar_registry(
             continue
         seen_activation_findings.add(fingerprint)
         unique_activation_findings.append(finding)
-    return RegistrarRegistryReport(
+    report = RegistrarRegistryReport(
         snapshot=snapshot,
         entries=entries,
         declarations=declarations,
         findings=(
             *scan_findings,
+            *plugin_scan_findings,
             *unique_activation_findings,
             *retention_findings,
             *source_duplicate_findings,
             *duplicate_findings,
         ),
     )
+    if (
+        use_cache
+        and walk_plugins
+        and previous is None
+        and activation_report is None
+        and activation_source is None
+    ):
+        _DISCOVERY_CACHE.put(
+            root,
+            walk_plugins=walk_plugins,
+            report=report,
+            watched_extra=watched_extra,
+        )
+    return report
 
 
 def combine_registrar_sources(

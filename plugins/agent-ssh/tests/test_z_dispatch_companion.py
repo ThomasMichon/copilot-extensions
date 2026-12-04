@@ -260,10 +260,11 @@ def test_companion_declaration_and_hook_remain_non_provisioning() -> None:
 
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     session_start = hooks["hooks"]["sessionStart"]
-    assert any("register-dispatch-companion.sh" in hook["bash"] for hook in session_start)
-    for hook in session_start:
-        if "register-dispatch-companion" in hook.get("bash", ""):
-            assert hook["timeoutSec"] == 10
+    assert not any(
+        "register-dispatch-companion" in hook.get("bash", "")
+        or "register-dispatch-companion" in hook.get("powershell", "")
+        for hook in session_start
+    )
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell is unavailable")

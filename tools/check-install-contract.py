@@ -131,10 +131,17 @@ EXEMPT_SESSION_HOOK: frozenset[str] = frozenset()
 BASELINE_NO_STAMP_PS1: frozenset[str] = frozenset()
 
 
+_RETIRED_REGISTER_HOOKS = (
+    "register-bridge-provider",
+    "register-cold-store-provider",
+    "register-dispatch-companion",
+)
+
+
 def _session_hook_problem(plugin: Path) -> str | None:
     """Return a violation string if a runtime plugin wires a legacy
-    ``bootstrap-check`` hook in ``sessionStart`` or declares an unreadable hooks
-    file, else None."""
+    ``bootstrap-check`` or retired ``register-*`` hook in ``sessionStart`` or
+    declares an unreadable hooks file, else None."""
     try:
         data = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
     except Exception:
@@ -147,11 +154,20 @@ def _session_hook_problem(plugin: Path) -> str | None:
     except Exception:
         return f"hooks file '{hooks_ref}' is missing or unreadable"
     session = (hooks_doc.get("hooks") or {}).get("sessionStart")
-    if session and "bootstrap-check" in json.dumps(session):
+    if not session:
+        return None
+    serialized = json.dumps(session)
+    if "bootstrap-check" in serialized:
         return (
             "sessionStart hook must not run bootstrap-check; explicit "
             "setup/update and Manager own runtime installation"
         )
+    for retired in _RETIRED_REGISTER_HOOKS:
+        if retired in serialized:
+            return (
+                f"sessionStart hook must not run {retired}; services discover "
+                "active plugin manifests on demand with TTL/mtime caching"
+            )
     return None
 
 

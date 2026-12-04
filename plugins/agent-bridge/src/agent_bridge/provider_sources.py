@@ -63,9 +63,20 @@ from dropin_registry import (
 from plugin_activation import ActivationReport, resolve_active_plugins
 
 from .install_paths import effective_config_dir, normalized_path
+from ._plugin_provider_discovery import (
+    BRIDGE_PROVIDER_REL,
+    DiscoveryCache,
+    walk_active_plugin_manifests,
+)
 from .remote_acp_sources import RemoteContributionReport
 
 REGISTRY_NAME = "providers.d"
+_DISCOVERY_CACHE: DiscoveryCache[ProviderRegistryReport] = DiscoveryCache()
+
+
+def clear_provider_discovery_cache() -> None:
+    """Clear the cached provider registry reports (primarily for tests)."""
+    _DISCOVERY_CACHE.clear()
 
 #: Environment override for the provider-manifest directory (tests use it for
 #: hermetic isolation; also an operator escape hatch).
@@ -411,9 +422,16 @@ def scan_provider_registry(
     *,
     previous: Mapping[str, ProviderManifest] | None = None,
     activation_report: ActivationReport | None = None,
+    include_plugins: bool | None = None,
+    use_cache: bool = True,
 ) -> ProviderRegistryReport:
     """Scan, reconcile, and de-duplicate provider manifests."""
     root = Path(directory) if directory is not None else providers_dir()
+    walk_plugins = (
+        (directory is None and not os.environ.get(PROVIDERS_DIR_ENV))
+        if include_plugins is None
+        else include_plugins
+    )
     if not _registry_targets_current_install(root):
         detail = (
             "provider registry targets a different agent-bridge installation: "
@@ -441,6 +459,11 @@ def scan_provider_registry(
                 ),
             ),
         )
+    if use_cache and walk_plugins and previous is None and activation_report is None:
+        cached = _DISCOVERY_CACHE.get(root, walk_plugins=walk_plugins)
+        if cached is not None:
+            return cached
+
     resolved_activation = activation_report
 
     def current_activation() -> ActivationReport:
@@ -455,13 +478,57 @@ def scan_provider_registry(
         registry=REGISTRY_NAME,
         suffixes=(".json",),
     )
-    entries = snapshot.reconcile(previous)
-    manifests: dict[str, ProviderManifest] = {}
+    entries: dict[str, ProviderManifest] = dict(snapshot.reconcile(previous))
     findings = list(snapshot.findings)
+    watched_extra: list[Path] = []
+
+    plugin_entry_keys: set[str] = set()
+    if walk_plugins:
+        activation = current_activation()
+        templates, plugin_findings, watched_extra = walk_active_plugin_manifests(
+            activation,
+            relative_manifest=BRIDGE_PROVIDER_REL,
+            registry=REGISTRY_NAME,
+        )
+        findings.extend(plugin_findings)
+        for template in templates:
+            try:
+                discovered = parse_manifest(
+                    template.data, source_path=str(template.source_path)
+                )
+            except ManifestError as exc:
+                findings.append(
+                    Finding(
+                        registry=REGISTRY_NAME,
+                        entry=str(template.source_path),
+                        status="inactive",
+                        reason="invalid-entry",
+                        target=str(template.source_path),
+                        owner=template.plugin,
+                        remedy="Run `agent-bridge doctor` and repair the provider template.",
+                        detail=str(exc),
+                    )
+                )
+                continue
+            entry_key = str(template.source_path)
+            entries[entry_key] = discovered
+            plugin_entry_keys.add(entry_key)
+            findings.extend(template.advisories)
+
+    manifests: dict[str, ProviderManifest] = {}
     for entry, manifest in sorted(entries.items()):
         prior = manifests.get(manifest.namespace)
         if prior is None:
             manifests[manifest.namespace] = manifest
+            continue
+        if (
+            prior.plugin is not None
+            and prior.plugin == manifest.plugin
+            and prior.plugin_root == manifest.plugin_root
+            and prior.command == manifest.command
+        ):
+            if entry in plugin_entry_keys and prior.source_path not in plugin_entry_keys:
+                manifests[manifest.namespace] = manifest
             continue
         findings.append(
             Finding(
@@ -475,12 +542,20 @@ def scan_provider_registry(
                 detail=f"namespace already claimed by {prior.source_path}",
             )
         )
-    return ProviderRegistryReport(
+    report = ProviderRegistryReport(
         snapshot=snapshot,
         entries=entries,
         manifests=manifests,
         findings=tuple(findings),
     )
+    if use_cache and walk_plugins and previous is None and activation_report is None:
+        _DISCOVERY_CACHE.put(
+            root,
+            walk_plugins=walk_plugins,
+            report=report,
+            watched_extra=watched_extra,
+        )
+    return report
 
 
 def discover_provider_manifests(

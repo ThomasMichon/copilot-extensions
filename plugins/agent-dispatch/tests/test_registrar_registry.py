@@ -1340,3 +1340,54 @@ def test_manifest_bound_to_another_dispatch_install_is_rejected(tmp_path, monkey
     assert report.declarations == ()
     assert report.findings[0].entry == str(manifest)
     assert report.findings[0].reason == "dispatch-install-mismatch"
+
+
+def test_registrar_discovers_active_plugin_on_demand_dedups_and_caches(
+    tmp_path, monkeypatch
+):
+    import os
+    from agent_dispatch import registrar_registry
+
+    registrar_registry.clear_registrar_discovery_cache()
+    root = _plugin_root(tmp_path, "agent-ssh")
+    decl_path = _write_declaration(root, "ssh-companion-v1")
+    source = "agent-ssh@copilot-extensions"
+    install_root = tmp_path / "dispatch-install"
+    install_root.mkdir()
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(install_root))
+    monkeypatch.delenv("AGENT_DISPATCH_REGISTRAR_DROPINS_DIR", raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_DISCOVERY_CACHE_TTL_S", "60")
+
+    calls = 0
+
+    def fake_resolve():
+        nonlocal calls
+        calls += 1
+        return _activation({source: root})
+
+    monkeypatch.setattr(registrar_registry, "resolve_active_plugins", fake_resolve)
+
+    # 1. Discovered without any registrar.d drop-in and cached on repeat calls.
+    first = scan_registrar_registry()
+    second = scan_registrar_registry()
+    assert calls == 1
+    assert second is first
+    assert [d.declaration.name for d in first.declarations] == ["ssh-companion-v1"]
+    assert first.findings == ()
+
+    # 2. Legacy registrar.d manifest for the same plugin/root deduplicates cleanly.
+    _write_manifest(install_root / "registrar.d", root, source=source)
+    third = scan_registrar_registry()
+    assert calls == 2
+    assert [d.declaration.name for d in third.declarations] == ["ssh-companion-v1"]
+    assert not any(f.reason == "duplicate" for f in third.findings)
+
+    # 3. Editing a declaration file invalidates the cache immediately.
+    decl_path.write_text(json.dumps({"name": "ssh-companion-v2"}), encoding="utf-8")
+    st = decl_path.stat()
+    os.utime(decl_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    fourth = scan_registrar_registry()
+    assert calls == 3
+    assert [d.declaration.name for d in fourth.declarations] == ["ssh-companion-v2"]
+    registrar_registry.clear_registrar_discovery_cache()
+
