@@ -7,6 +7,15 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [bounded current-source outcome](journal/2026/12.03-bounded-current-source-completions.md)
+and [exact frame](graph/bounded-source-completions-20261203.json) verify #15295
+CLOSED/COMPLETED for actual #15296 delivery, preserving the original and
+claim discussion. The complete **19:05:31 America/Los_Angeles** snapshot is
+**641 OPEN: 278 original and 363 inflow**: three metadata-only arrivals minus
+that one completion since 639, with no external departure. All 544
+current-member creators and 97 others count. Four other new whole originals
+remain technically unassessed; all fifteen parent gates remain OPEN.
+
 On **2026-12-03 at 17:32:33 America/Los_Angeles**, reviewed #15289 merged as
 `867b2e69a3ca73788012fbf24cab0f6a89682d9b`. The
 [publication record](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-reviewed-publication)
@@ -23,6 +32,12 @@ arrivals since the preceding 600, with no departures. All creators count.
 All five Plan and ten global Validation gates remain OPEN. The dated
 pre-correction observations below remain historical, not the current effect
 or queue state.
+
+The [actual #3947 receiving readback](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-actual-current-receiving-verified)
+after #15393 resolves that particular documentary gap, not its technical
+acceptance. The finite older-marker remainder is 55: 48 primary receiving
+gaps and seven secondary/excluded/unread cases. No further issue effect or
+whole-open census follows; the separately dated 639 observation remains above.
 
 The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
 accounts for all 267 typed CLOSED leads: 226 whole originals/364 comments

@@ -3,6 +3,21 @@
   "repository": "ThomasMichon/copilot-extensions",
   "parent": "../README.md",
   "narrative": "../current-coverage-and-owned-obligations.md",
+  "latest_bounded_current_source_completion": {
+    "frame": "bounded-source-completions-20261203.json",
+    "issue": 15295,
+    "actual_state": "CLOSED",
+    "actual_reason": "COMPLETED",
+    "actual_delivering_pr": 15296,
+    "actual_acknowledgment": 7399578401,
+    "new_retirement_credit": 1,
+    "one_distinct_final_unit_spent": true,
+    "observed_local": "2026-12-03T19:05:31.327092-08:00",
+    "whole_open": 641,
+    "original_cohort_open": 278,
+    "inflow_open": 363,
+    "all_fifteen_parent_gates_remain_open": true
+  },
   "latest_reviewed_citation_correction_outcome": {
     "frame": "citation-restoration-outcomes-20261203.json",
     "reviewed_proposal_pr": 15289,

@@ -2,7 +2,8 @@
   "schema": "backlog-reconciliation.closure-explanation-audit",
   "version": 1,
   "date": "2026-12-02",
-  "scope": "A finite historical-explanation audit tranche, not universal campaign coverage or new technical acceptance.",
+  "scope": "A finite historical-explanation audit tranche and one later verified current-receiving reconciliation, not universal campaign coverage or new technical acceptance.",
+  "later_outcome_date": "2026-12-03",
   "journal": "../journal/2026/12.02-historical-explanations-and-receiving-gaps.md",
   "completed_explanations": [
     55, 85, 104, 810, 1104, 2426, 2882, 3557,
@@ -14,7 +15,7 @@
     229, 433, 580, 841, 873, 1012, 1100, 1103, 1110, 1246,
     1488, 1615, 1666, 2060, 2339, 2422, 2475, 2567, 2798, 2816,
     2877, 2974, 3002, 3004, 3005, 3369, 3582, 3789, 3791, 3941,
-    3942, 3962, 3963, 4046, 4097, 4101, 4117, 4138, 4175, 4186,
+    3942, 3947, 3962, 3963, 4046, 4097, 4101, 4117, 4138, 4175, 4186,
     4194, 4199, 4233, 4274, 4411, 4496, 4744, 4960, 5001, 5003,
     5063, 5140, 5245, 5257, 5302, 5493, 5557, 5574, 5598, 5664,
     5675, 5683, 5686, 5703, 5861, 5890, 5896, 5910, 5941, 5954,
@@ -39,7 +40,7 @@
     "indexed_closed_issues": 1172,
     "initial_leads_outside_registered_audit_union": 669,
     "remaining_leads_outside_registered_audit_union": [
-      2155, 1584, 3947, 2711, 2715, 2714, 2717, 2713,
+      2155, 1584, 2711, 2715, 2714, 2717, 2713,
       2710, 2716, 2712, 3973, 5558, 3331, 1181, 1087,
       1195, 907, 1238, 2599, 910, 2386, 1859, 2523,
       1645, 2437, 2628, 2404, 2053, 2749, 544, 2726,
@@ -47,7 +48,7 @@
       1663, 2062, 399, 2597, 438, 2221, 2385, 2396,
       403, 358, 2583, 2660, 4035, 2256, 1918, 2914
     ],
-    "remaining_primary_receiving_gaps": 49,
+    "remaining_primary_receiving_gaps": 48,
     "remaining_secondary_receiving_gaps": [2062, 2256, 1918],
     "remaining_metadata_only_exclusions": [2155, 1584, 4585],
     "remaining_unread_source_hold": [4035],
@@ -55,6 +56,14 @@
     "not_unmarked_closure_completeness": true,
     "not_a_current_open_queue_census": true
   },
+  "later_registered_audit_additions": [
+    {
+      "issue": 3947,
+      "actual_receiving_pr": 15393,
+      "whole_actual_home_and_finite_annex_model_read": true,
+      "not_metadata_only_or_name_based_coverage": true
+    }
+  ],
   "effects": {
     "issue_comments": 0,
     "issue_state_changes": 0,
@@ -63,7 +72,8 @@
     "source_or_resource_custody_changes": 0
   },
   "proposed_current_receiving_3947": {
-    "state": "PROPOSED_REVIEWED_MERGE_AND_FULL_READBACK_PENDING",
+    "state": "REVIEWED_MERGED_COMPLETE_CURRENT_HOME_READBACK_VERIFIED",
+    "prior_proposal_state": "PROPOSED_REVIEWED_MERGE_AND_FULL_READBACK_PENDING",
     "actual_historical_receiver": 2256,
     "historical_receiver_state": "CLOSED",
     "historical_receiver_reason": "COMPLETED",
@@ -78,7 +88,15 @@
     "local_validation_rows": 4,
     "own_root_plan_and_global_validation_links": true,
     "incumbent_home_text_and_checkbox_states_preserved": true,
-    "actual_gap_resolutions": 0,
+    "actual_receiving_pr": 15393,
+    "actual_receiving_merge": "fcd788b55f6cbfb230545d326419c5c59e24e875",
+    "actual_receiving_head": "5ba3ace66f99e7d75cf2b2f6a55b123e468e00e5",
+    "actual_current_head_copilot_approval": 6182196959,
+    "actual_required_current_head_checks_passed": true,
+    "all_six_actual_merged_blobs_match_reviewed_head": true,
+    "whole_actual_home_lines_read_after_merge": 499,
+    "whole_actual_finite_contract_read_after_merge": true,
+    "actual_gap_resolutions": 1,
     "issue_effects": 0,
     "new_final_units": 0,
     "not_product_failure_or_historical_audit_reopen_authority": true
