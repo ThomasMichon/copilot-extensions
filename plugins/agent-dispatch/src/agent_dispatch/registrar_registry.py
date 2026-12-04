@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -26,14 +25,35 @@ from dropin_registry import (
 )
 from plugin_activation import ActivationReport, ActivePlugin, resolve_active_plugins
 
+from ._registrar_plugin_cache import (
+    RegistrarDiscoveryCache,
+    RegistrarPluginSweep,
+    merge_active_plugin_registrars,
+    quarantine_plugin_duplicates,
+    quarantine_source_duplicates,
+    retention_rejection,
+)
 from .install_paths import install_dir, normalized_path
 from .registrar import ProfileDeclaration, RegistrarError
-from .registrar_discovery import RegistrarIndeterminateError, read_declaration_file
+from .registrar_configuration import RegistrarIndeterminateError
+from .registrar_discovery import read_declaration_file
 
 REGISTRY_NAME = "registrar.d"
 REGISTRAR_DROPINS_DIR_ENV = "AGENT_DISPATCH_REGISTRAR_DROPINS_DIR"
 _DECL_SUFFIXES = (".yaml", ".yml", ".json")
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_DISCOVERY_CACHE: RegistrarDiscoveryCache[RegistrarRegistryReport] = (
+    RegistrarDiscoveryCache()
+)
+_PLUGIN_SWEEP_CACHE: RegistrarDiscoveryCache[RegistrarPluginSweep] = (
+    RegistrarDiscoveryCache()
+)
+
+
+def clear_registrar_discovery_cache() -> None:
+    """Clear the cached registrar registry reports (primarily for tests)."""
+    _DISCOVERY_CACHE.clear()
+    _PLUGIN_SWEEP_CACHE.clear()
 
 
 def registrar_dropins_dir() -> Path:
@@ -227,7 +247,7 @@ def _indeterminate(
 def _activation_advisories(
     path: Path,
     plugin: str,
-    decision: EntryDecision,
+    decision: EntryDecision[ActivePlugin],
 ) -> list[Finding]:
     return [
         _finding(
@@ -774,65 +794,13 @@ def _classify_manifest(
 def _quarantine_plugin_duplicates(
     entries: Mapping[str, RegistrarCandidate],
 ) -> tuple[tuple[PluginDeclaration, ...], tuple[Finding, ...]]:
-    claims: dict[str, list[PluginDeclaration]] = defaultdict(list)
-    for _, candidate in sorted(entries.items()):
-        for _, contributed in sorted(candidate.declaration_entries.items()):
-            claims[contributed.declaration.name].append(contributed)
-
-    active: list[PluginDeclaration] = []
-    findings: list[Finding] = []
-    for name, peers in sorted(claims.items()):
-        if len(peers) == 1:
-            active.append(peers[0])
-            continue
-        peer_paths = sorted(peer.source_path for peer in peers)
-        for peer in peers:
-            conflicts = [path for path in peer_paths if path != peer.source_path]
-            findings.append(
-                _finding(
-                    peer.source_path,
-                    "duplicate",
-                    target=name,
-                    owner=peer.plugin,
-                    detail=(
-                        "plugin declaration name is also claimed by "
-                        + ", ".join(conflicts)
-                    ),
-                )
-            )
-    return tuple(active), tuple(findings)
+    return quarantine_plugin_duplicates(entries, _finding)
 
 
 def _quarantine_source_duplicates(
     entries: Mapping[str, RegistrarCandidate],
 ) -> tuple[dict[str, RegistrarCandidate], tuple[Finding, ...]]:
-    by_source: dict[str, list[tuple[str, RegistrarCandidate]]] = defaultdict(list)
-    for entry, candidate in sorted(entries.items()):
-        by_source[candidate.manifest.plugin].append((entry, candidate))
-
-    active: dict[str, RegistrarCandidate] = {}
-    findings: list[Finding] = []
-    for source, peers in sorted(by_source.items()):
-        if len(peers) == 1:
-            entry, candidate = peers[0]
-            active[entry] = candidate
-            continue
-        peer_entries = [entry for entry, _ in peers]
-        for entry, _ in peers:
-            conflicts = [peer for peer in peer_entries if peer != entry]
-            findings.append(
-                _finding(
-                    entry,
-                    "duplicate",
-                    target=source,
-                    owner=source,
-                    detail=(
-                        "plugin source is also claimed by "
-                        + ", ".join(conflicts)
-                    ),
-                )
-            )
-    return active, tuple(findings)
+    return quarantine_source_duplicates(entries, _finding)
 
 
 def _ensure_indeterminate_remedy(finding: Finding) -> Finding:
@@ -858,42 +826,7 @@ def _retention_rejection(
     candidate: RegistrarCandidate,
     activation: ActivationReport,
 ) -> Finding | None:
-    """Return a definitive reason a last-known candidate may not be retained."""
-    if activation.authority is ScanAuthority.INDETERMINATE:
-        return None
-    decision = activation.decisions.get(candidate.manifest.plugin)
-    if decision is None:
-        return _finding(
-            entry,
-            "not-enabled",
-            target=candidate.manifest.plugin_root,
-            owner=candidate.manifest.plugin,
-            detail="plugin is not enabled globally or in any registered project",
-        )
-    if decision.status is EntryStatus.INDETERMINATE:
-        return None
-    if decision.status is EntryStatus.INACTIVE or decision.value is None:
-        cause = decision.findings[0]
-        return _finding(
-            entry,
-            cause.reason,
-            target=cause.target or candidate.manifest.plugin_root,
-            owner=candidate.manifest.plugin,
-            detail=cause.detail,
-        )
-    live_roots = {selected.root for selected in decision.value.live_roots}
-    if Path(candidate.manifest.plugin_root) not in live_roots:
-        return _finding(
-            entry,
-            "identity-mismatch",
-            target=candidate.manifest.plugin_root,
-            owner=candidate.manifest.plugin,
-            detail=(
-                "active plugin roots are now "
-                + ", ".join(str(root) for root in sorted(live_roots))
-            ),
-        )
-    return None
+    return retention_rejection(entry, candidate, activation, _finding)
 
 
 def scan_registrar_registry(
@@ -902,9 +835,27 @@ def scan_registrar_registry(
     previous: Mapping[str, RegistrarCandidate] | None = None,
     activation_report: ActivationReport | None = None,
     activation_source: Callable[[], ActivationReport] | None = None,
+    include_plugins: bool | None = None,
+    use_cache: bool = True,
 ) -> RegistrarRegistryReport:
     """Scan and reconcile attributed plugin registrar candidates."""
     root = Path(directory) if directory is not None else registrar_dropins_dir()
+    walk_plugins = (
+        (directory is None and not os.environ.get(REGISTRAR_DROPINS_DIR_ENV))
+        if include_plugins is None
+        else include_plugins
+    )
+    if (
+        use_cache
+        and walk_plugins
+        and previous is None
+        and activation_report is None
+        and activation_source is None
+    ):
+        cached = _DISCOVERY_CACHE.get(root, walk_plugins=walk_plugins)
+        if cached is not None:
+            return cached
+
     prior = dict(previous or {})
     resolved_activation = activation_report
     observed_sources: set[str] = set()
@@ -924,7 +875,7 @@ def scan_registrar_registry(
         registry=REGISTRY_NAME,
         suffixes=(".json",),
     )
-    entries = snapshot.reconcile(prior)
+    entries: dict[str, RegistrarCandidate] = dict(snapshot.reconcile(prior))
     retention_findings: list[Finding] = []
     if entries:
         activation = current_activation()
@@ -936,6 +887,34 @@ def scan_registrar_registry(
             else:
                 retention_findings.append(rejection)
         entries = retained
+
+    plugin_scan_findings: list[Finding] = []
+    watched_extra: list[Path] = []
+    if walk_plugins:
+        resolved_activation, plugin_scan_findings, watched_extra = (
+            merge_active_plugin_registrars(
+                root=root,
+                entries=entries,
+                prior=prior,
+                observed_sources=observed_sources,
+                current_activation=current_activation,
+                sweep_cache=_PLUGIN_SWEEP_CACHE,
+                use_cache=use_cache,
+                bypass_sweep_cache=(
+                    activation_report is not None or activation_source is not None
+                ),
+                decl_suffixes=_DECL_SUFFIXES,
+                registry_name=REGISTRY_NAME,
+                make_manifest=RegistrarManifest,
+                classify_declaration=_classify_declaration,
+                manifest_identity_matches=_manifest_identity_matches,
+                make_candidate=_candidate,
+                ensure_indeterminate_remedy=_ensure_indeterminate_remedy,
+                activation_advisories=_activation_advisories,
+                make_finding=_finding,
+            )
+        )
+
     active_entries, source_duplicate_findings = _quarantine_source_duplicates(
         entries
     )
@@ -962,18 +941,33 @@ def scan_registrar_registry(
             continue
         seen_activation_findings.add(fingerprint)
         unique_activation_findings.append(finding)
-    return RegistrarRegistryReport(
+    report = RegistrarRegistryReport(
         snapshot=snapshot,
         entries=entries,
         declarations=declarations,
         findings=(
             *scan_findings,
+            *plugin_scan_findings,
             *unique_activation_findings,
             *retention_findings,
             *source_duplicate_findings,
             *duplicate_findings,
         ),
     )
+    if (
+        use_cache
+        and walk_plugins
+        and previous is None
+        and activation_report is None
+        and activation_source is None
+    ):
+        _DISCOVERY_CACHE.put(
+            root,
+            walk_plugins=walk_plugins,
+            report=report,
+            watched_extra=watched_extra,
+        )
+    return report
 
 
 def combine_registrar_sources(

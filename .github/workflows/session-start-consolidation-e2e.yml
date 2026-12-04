@@ -16,6 +16,11 @@ on:
       - plugins/agent-vault/src/agent_vault/configuration.py
       - plugins/agent-vault/src/agent_vault/cache_targets.py
       - plugins/agent-vault/scripts/runtime-activation.py
+      - plugins/agent-bridge/src/agent_bridge/_plugin_provider_discovery.py
+      - plugins/agent-bridge/src/agent_bridge/provider_sources.py
+      - plugins/agent-bridge/src/agent_bridge/cold_store_sources.py
+      - plugins/agent-dispatch/src/agent_dispatch/_registrar_plugin_cache.py
+      - plugins/agent-dispatch/src/agent_dispatch/registrar_registry.py
       - libs/payload-invocation/templates/posix-shim.tmpl
       - libs/payload-invocation/templates/powershell-shim.tmpl
       - tools/check-install-contract.py
@@ -40,6 +45,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: 0.12.6
+      - name: Install seasoned E2E dependencies
+        run: python tools/seasoned_uv.py --uv uv -- --system pyyaml pydantic
       - name: Run session-start consolidation E2E regression suite
         run: python tools/test_session_start_consolidation_e2e.py
   e2e-windows:
@@ -54,5 +64,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: 0.12.6
+      - name: Install seasoned E2E dependencies
+        run: python tools/seasoned_uv.py --uv uv -- --system pyyaml pydantic
       - name: Run session-start consolidation E2E regression suite
         run: python tools/test_session_start_consolidation_e2e.py
