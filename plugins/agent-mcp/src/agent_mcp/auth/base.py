@@ -134,19 +134,22 @@ class TokenInjector(AuthInjector, abc.ABC):
         else:
             self._failed_at = time.monotonic()
             if self.last_failure is None:
-                self.last_failure = f"'{self.spec.kind}' credential source returned no token"
+                kind = getattr(self.spec, "kind", None) or self.name
+                self.last_failure = f"'{kind}' credential source returned no token"
         return token
 
     async def _get(self) -> str | None:
-        cache = self.spec.cache
-        scope = cache.scope
+        # A TokenInjector used only for raw-secret acquisition may carry no spec.
+        cache = getattr(self.spec, "cache", None)
+        scope = cache.scope if cache is not None else "memory"
         if scope == "none":
             return await self._acquire_tracked()  # caching disabled entirely
         if self._cached is not None:
             return self._cached
-        if scope == "shared":
-            key = cache.key or self._cache_key()
-            hit = token_cache.read(key, skew=cache.skew)
+        shared = cache if cache is not None and scope == "shared" else None
+        if shared is not None:
+            key = shared.key or self._cache_key()
+            hit = token_cache.read(key, skew=shared.skew)
             if hit:
                 self._cached = hit
                 return hit
@@ -154,8 +157,8 @@ class TokenInjector(AuthInjector, abc.ABC):
                 and time.monotonic() - self._failed_at < NEGATIVE_CACHE_SECONDS):
             return None  # recent failure: don't re-run a failing source per request
         self._cached = (await self._acquire_tracked()) or None
-        if self._cached and scope == "shared":
-            token_cache.write(cache.key or self._cache_key(), self._cached, ttl=cache.ttl)
+        if self._cached and shared is not None:
+            token_cache.write(shared.key or self._cache_key(), self._cached, ttl=shared.ttl)
         return self._cached
 
     def _cache_key(self) -> str:
