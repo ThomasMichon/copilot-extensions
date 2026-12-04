@@ -1538,7 +1538,41 @@ above). Pending: this repo's automated PR review on the resolution PR, and
 confirming `module-componentization-discipline`'s `tracking.py` split has
 reached a stable resting point before Phase 2 actually starts cutting code.
 
+**Vision-alignment steering (2026-12-04, `#15438`):** Keep all remaining
+Phase 3–6 write-path migrations, `status-monitor` consolidation, and hook
+integration strictly aligned with
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`proportionate-cooperation-safeguards`) and
+[`visions/plugins/agent-worktrees/README.md`](../../../visions/plugins/agent-worktrees/README.md):
+
+1. **Short shared-data lock critical sections only:** never hold `_RecordLock`,
+   state locks, or SQLite write locks across Git commands, subprocesses,
+   network I/O, or directory scans. Background reconciliation must snapshot
+   under a short lock, compute lock-free, and commit atomically (or via CAS) so
+   hot-path `preToolUse`/`postToolUse`/`sessionEnd` hooks and interactive
+   readers are not starved into `state-lock-busy` failures. Dedicated
+   singleton, cutover, and installation ownership leases stay separate from
+   shared-data locks.
+2. **Hot-path hook latency and shutdown ceilings:** `preToolUse`/`postToolUse`
+   and `sessionEnd` daemon requests must stay narrow, warm, and well inside host
+   budgets (including the host's 1.5 s `sessionEnd` shutdown ceiling / `<= 1.0 s`
+   binstub runtime); avoid synchronous cold daemon boot or uncached re-scans on
+   hook paths.
+3. **Cache unchanged observations and back off persistent failures:** Phase 6's
+   unified compute path must reuse mtime/generation/TTL-validated observations
+   and place persistently failing worktree classifications (such as `git cherry`
+   timeouts) into bounded backoff rather than retrying on every cycle.
+
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Added explicit lock-discipline, hot-path hook budget (`<= 1.5 s` `sessionEnd`
+  ceiling), and cached/backed-off compute alignment to Proposal for remaining
+  Phases 3–6, matching `proportionate-cooperation-safeguards` and
+  `visions/plugins/agent-worktrees/README.md` (`#15438`).
+- Preserved all existing Plan phases, `#13208`/`#4120`/`#2558`/`#2706` retained
+  clauses, and custody boundaries unchanged.
 
 ### 2026-11-19 UTC - Proposed retained-cleanup publication receiving
 

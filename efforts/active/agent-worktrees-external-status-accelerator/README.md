@@ -446,9 +446,33 @@ _Correlated via a facility-driven sweep of open `bug`-labeled issues against act
 
 ## Proposal
 
-_Pending operator review of Phase 1's design above._
+_Phase 1 design approved 2026-09-20; Phases 2–3 landed (see Plan above)._
+
+**Vision-alignment steering (2026-12-04, `#15438`):** For any remaining
+accelerator work and for Phase 6 consolidation in
+`agent-worktrees-authoritative-daemon`, enforce
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`proportionate-cooperation-safeguards`) and
+[`visions/plugins/agent-worktrees/README.md`](../../../visions/plugins/agent-worktrees/README.md):
+
+1. **Compute lock-free; commit short:** never hold SQLite or shared-data locks
+   across `git_ops.classify_worktree`, `mux_status_many`, or subprocess/I/O
+   assembly; assemble bundles lock-free and keep SQLite write-through
+   transactions brief.
+2. **Avoid redundant write-through churn and back off persistent failures:**
+   skip write-through SQLite updates when the assembled fact values are
+   unchanged, and apply bounded failure backoff for worktrees whose Git or mux
+   probes persistently time out (`confirmed: false`) rather than re-running
+   failing probes on every TTL tick.
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal so remaining accelerator maintenance and its downstream
+  Phase 6 consolidation keep SQLite/shared-data locks off Git/mux assembly
+  paths, skip unchanged write-through churn, and apply bounded backoff to
+  persistently failing worktree probes (`#15438`).
 
 ### 2026-09-20 — Kickoff + Phase 1 design drafted
 - Effort created following the operator's explicit request ("make a proper

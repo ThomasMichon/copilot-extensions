@@ -324,10 +324,50 @@ from the full payload snapshot the eventual `provision` step consumes.
 
 ## Proposal
 
-_Pending — this section fills in once Phase 1's design is drafted in full and
-ready for review._
+**Vision-alignment steering (2026-12-04, `#15438`):** Re-anchor this Draft
+before Phase 1/2/3 implementation to match
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`consolidated-session-hooks-and-batched-discovery`,
+`proportionate-cooperation-safeguards`) and
+[`docs/patterns/runtime-agent-plugin.md`](../../../docs/patterns/runtime-agent-plugin.md):
+
+1. **Do not revive per-plugin `sessionStart` hooks (`bootstrap-check.ps1` /
+   `write-session-guidance.ps1`).** All 12 `bootstrap-check` hooks and all
+   per-plugin `write-session-guidance` hooks were retired in `#15387`, `#15412`,
+   and `#15420`. The original Phase 1/2/3 design placed the stamp step inside
+   per-plugin `bootstrap-check.ps1`/`.sh` hooks and modeled `hookCriticalFiles`
+   around `write-session-guidance.ps1`. That hook-side trigger is superseded.
+2. **Route unified stamp + provision-on-first-use through binstubs and explicit
+   installer/update flows**, not per-plugin `sessionStart` hooks. Keep the
+   single consolidated `agent-worktrees` `sessionStart` pass thin and
+   subprocess-free with respect to venv provisioning; any dynamic plugin
+   guidance runs through the consolidated runner (`session_dynamic_guidance.py`,
+   registered in `DYNAMIC_PLUGIN_SPECS` and `_DYNAMIC_GUIDANCE_PLUGINS`) rather
+   than per-plugin shell scripts or mini-payload `sessionStart` stampers.
+3. **Keep installation ownership leases separate from shared-data locks.**
+   Per `proportionate-cooperation-safeguards`, dedicated installation/provision
+   ownership leases (`single_instance_lease`) remain valid lifecycle-serialization
+   primitives, but must never block hot-path hooks or shared-state readers, and
+   must use cheap mtime/commit/marker debounce checks plus bounded failure
+   backoff.
+4. **Update `tools/check-install-contract.py` (Phase 3)** to enforce the
+   retired-hook invariant (no per-plugin `bootstrap-check` or eager
+   subprocess-spawning `sessionStart` reconcile hooks) rather than expecting a
+   `bootstrap-check` stamp hook per plugin.
+
+_Remaining design detail fills in once the binstub- and installer-owned stamp
+contract is drafted for review._
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+- Steered Proposal and Phases 1–3 away from retired per-plugin
+  `bootstrap-check` and `write-session-guidance` `sessionStart` hooks
+  (`#15387`, `#15412`, `#15420`, `#15438`).
+- Preserved the core operator goal (uniform cheap stamp + serialized, debounced
+  provision-on-first-use for every version update) while routing ownership to
+  binstubs and explicit installer/update flows with installation leases kept
+  separate from shared-data locks.
 
 ### 2026-09-09 — Kickoff
 

@@ -777,8 +777,32 @@ lane inherits the whole-parent/native gate as a prerequisite to planned intake.
 
 ## Proposal
 
-_Pending — first 20-attempt baseline batch (Phase 1) will inform whether this
-needs a design doc beyond the Round Ledger itself._
+**Vision-alignment steering (2026-12-04, `#15438`):** Re-anchor Phases 1–3
+and the Round Ledger to the consolidated `sessionStart` architecture landed in
+`#15387`, `#15405`, `#15412`, `#15420`, and `#15423` and ratified in
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`consolidated-session-hooks-and-batched-discovery`,
+`proportionate-cooperation-safeguards`, `self-auditing-drop-in-composition`):
+
+1. **Per-plugin `bootstrap-check`, `register-*`, and `write-session-guidance`
+   `sessionStart` hooks are retired (32 -> 1).** Do not add or tune individual
+   per-plugin `sessionStart` hooks to fix startup regressions; marketplace
+   `sessionStart` work executes in one consolidated `agent-worktrees` pass
+   (declarative catalog projection via `session_catalog_consolidator.py` +
+   concurrent dynamic guidance via `session_dynamic_guidance.py` within the
+   16 KiB budget, with input-keyed caching and failure backoff).
+2. **Focus Phase 1–3 measurement and regression guards on the live startup
+   surface:** (a) the single consolidated `agent-worktrees` `sessionStart` pass
+   and its dynamic plugin runners, (b) plugin extension host initialization
+   (`ready` without mid-turn `exit code=1`), (c) non-marketplace consumer
+   `sessionStart` hooks, and (d) preventing multi-hop shell wrapper chains
+   (`cmd -> conhost -> pwsh -> python`), defensive uncached re-scans, or coarse
+   shared-data lock holds during startup.
+3. Preserve all retained `#1151`/`#2830`/`#3944`/`#3945`/`#4547`/`#4307`
+   acceptance clauses, Round Ledger history, and existing custody unchanged.
+
+_Further design detail beyond the Round Ledger awaits the next post-consolidation
+20-attempt baseline batch._
 
 ## Round Ledger
 
@@ -947,6 +971,18 @@ correction inline, per the effort's own journal discipline)._
   round.
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal to reflect the landed 32 -> 1 marketplace `sessionStart`
+  consolidation (`#15387`, `#15405`, `#15412`, `#15420`, `#15423`) and `#15438`'s
+  vision updates (`consolidated-session-hooks-and-batched-discovery`,
+  `proportionate-cooperation-safeguards`).
+- Clarified that future test-bench rounds and Phase 3 regression guards target
+  the single consolidated `sessionStart` pass, extension host `ready`
+  reliability, and non-marketplace consumer hooks rather than retired per-plugin
+  `bootstrap-check`, `register-*`, or `write-session-guidance` hooks. All
+  retained acceptance clauses and historical Round Ledger entries remain intact.
 
 ### 2026-09-22 — Kickoff
 

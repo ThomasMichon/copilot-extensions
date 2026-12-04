@@ -417,10 +417,49 @@ not behavioral completion, a new driver or permission to execute a native probe.
 
 ## Proposal
 
-_Pending — to be filled in during Phase 0/1 once the umbrella issue and
-initial sweep exist._
+**Vision-alignment steering (2026-12-04, `#15438`):** Re-anchor Phases 0–3 to
+the consolidated `sessionStart` architecture landed in `#15387`, `#15405`,
+`#15412`, `#15420`, and `#15423` and ratified in
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`consolidated-session-hooks-and-batched-discovery`,
+`self-auditing-drop-in-composition`),
+[`docs/patterns/session-scoped-dynamic-guidance.md`](../../../docs/patterns/session-scoped-dynamic-guidance.md),
+and [`docs/patterns/runtime-agent-plugin.md`](../../../docs/patterns/runtime-agent-plugin.md):
+
+1. **Per-plugin `write-session-guidance` `sessionStart` hooks are retired
+   (32 -> 1).** Static command catalogs are projected declaratively in one pass
+   by `session_catalog_consolidator.py` (with `$SESSION_STATE/.local/bin`
+   launchers); static policy prose is projected via
+   `.github/instructions/agent-worktrees-generated/**/*.local.instructions.md`;
+   genuine per-session dynamic facts execute concurrently inside the single
+   consolidated runner (`session_dynamic_guidance.py`, registered in both
+   `DYNAMIC_PLUGIN_SPECS` and `_DYNAMIC_GUIDANCE_PLUGINS`) under the 16 KiB
+   `agent-worktrees` budget.
+2. **Steer Phase 2 and Phase 3 accordingly:**
+   - Phase 2's low-priority item (deduping 11 copies of per-plugin
+     `write_session_guidance.py` boilerplate) is superseded by the consolidated
+     runner; keep the two high-priority static-prose migrations
+     (`agent-worktrees` conduct fragments and `agent-index` scope-binding
+     essay) focused on trimming the consolidated dynamic emitter output.
+   - Phase 3's mechanical conformance guard must audit the consolidated
+     dynamic guidance modules and enforce the **single-consolidated-`sessionStart`
+     invariant** (rejecting new per-plugin `bootstrap-check`, `register-*`, or
+     `write-session-guidance` `sessionStart` hooks) rather than normalizing a
+     fleet of per-plugin `sessionStart` hooks.
+3. Preserve all retained `#907`/`#2221`/`#2396`/`#2523`/`#1038`/`#3947`/
+   `#11239`/`#11240`/`#1946` acceptance clauses and owners unchanged.
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+
+- Steered Proposal to reflect the landed 32 -> 1 marketplace `sessionStart`
+  consolidation (`#15387`–`#15423`) and `#15438`'s vision/pattern updates.
+- Clarified that per-plugin `write-session-guidance` hooks are retired,
+  superseding Phase 2's 11-copy template dedupe, and aligned Phase 3's
+  mechanical check to audit consolidated dynamic emitters
+  (`session_dynamic_guidance.py`) and reject new per-plugin `sessionStart`
+  hooks. All retained acceptance clauses remain unchecked and unchanged.
 
 ### 2026-12-04 - Accepted guidance receiving and proposed Windows tail
 
