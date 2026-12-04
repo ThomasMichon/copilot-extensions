@@ -94,6 +94,15 @@ class AuthInjector:
         """
         return None
 
+    def needs_priming(self) -> bool:
+        """Whether :meth:`prime` would do any work right now.
+
+        Lets a transport skip its single-flight priming lock for a warm (or
+        negatively cached) credential, so a request queued behind another never
+        waits for that lock outside its own deadline. False by default.
+        """
+        return False
+
 
 class NoneInjector(AuthInjector):
     """Passthrough -- inject nothing."""
@@ -133,6 +142,9 @@ class CompositeInjector(AuthInjector):
     async def prime(self) -> None:
         for inj in self.injectors:
             await inj.prime()
+
+    def needs_priming(self) -> bool:
+        return any(inj.needs_priming() for inj in self.injectors)
 
 
 class TokenInjector(AuthInjector, abc.ABC):
@@ -215,16 +227,18 @@ class TokenInjector(AuthInjector, abc.ABC):
         """The raw acquired token (for URL/secret interpolation, not injection)."""
         return await self._get()
 
-    async def prime(self) -> None:
+    def needs_priming(self) -> bool:
         cache = getattr(self.spec, "cache", None)
         if cache is not None and cache.scope == "none":
-            return  # uncached: priming would only run the source twice
-        if self._cached is not None or self._cooling_down():
-            # Already primed (or a recent failure is cached): the send-time
-            # ``headers()``/``child_env()`` path serves it, including any
-            # subclass checks, so priming would only repeat that work.
-            return
-        await self._get()
+            return False  # uncached: priming would only run the source twice
+        # Already primed (or a recent failure is cached): the send-time
+        # ``headers()``/``child_env()`` path serves it, including any subclass
+        # checks, so priming would only repeat that work.
+        return self._cached is None and not self._cooling_down()
+
+    async def prime(self) -> None:
+        if self.needs_priming():
+            await self._get()
 
     async def invalidate(self) -> None:
         self._cached = None

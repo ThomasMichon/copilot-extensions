@@ -36,7 +36,7 @@ from .decorators._catalog import fetch_all_tools
 from .decorators.base import BridgeContext
 from .pipeline import Pipeline, UpstreamClient
 from .routing_errors import RoutingError
-from .transports import Transport, build_transport
+from .transports import AdmissionTimeoutError, Transport, build_transport
 
 if TYPE_CHECKING:
     from .auth import AuthInjector
@@ -408,7 +408,10 @@ class OneShotSession:
         sources carry their own timeouts (equal to ``cfg.timeout`` by default),
         so acquiring inside the request deadline would cancel a hung source just
         before it could time out and record why -- surfacing a generic upstream
-        timeout and bypassing the negative cache on the next request.
+        timeout and bypassing the negative cache on the next request. Waiting to
+        *start* priming (queued behind another request on the same transport)
+        is not acquisition: it shares ``cfg.timeout`` with the send, so a queued
+        request still fails within its deadline.
 
         A credential failure (while priming, or the transport's locally tagged
         refusal to send anonymously) raises :class:`UpstreamError` carrying the
@@ -419,9 +422,14 @@ class OneShotSession:
         if msg.get("id") is None:
             return await client.request(msg)
         method = str(msg.get("method", "request"))
+        timed_out = f"{method}: upstream did not respond within {self.cfg.timeout}s"
+        waited = 0.0
         if self._transport is not None:
             try:
-                await self._transport.prime_credentials()
+                waited = await self._transport.prime_credentials(
+                    admission_timeout=self.cfg.timeout)
+            except AdmissionTimeoutError as exc:
+                raise UpstreamError(timed_out) from exc
             except Exception as exc:
                 log.error("upstream send failed: %s", exc)
                 if isinstance(exc, RoutingError):  # keep its routed contract code/data
@@ -430,11 +438,10 @@ class OneShotSession:
                 raise UpstreamError(f"{method}: upstream send failed: {exc}", code=-32603,
                                     data=dict(CREDENTIAL_UNAVAILABLE_DATA)) from exc
         try:
-            resp = await asyncio.wait_for(client.request(msg), timeout=self.cfg.timeout)
+            resp = await asyncio.wait_for(client.request(msg),
+                                          timeout=max(self.cfg.timeout - waited, 0.0))
         except (TimeoutError, asyncio.TimeoutError) as exc:
-            raise UpstreamError(
-                f"{method}: upstream did not respond within {self.cfg.timeout}s"
-            ) from exc
+            raise UpstreamError(timed_out) from exc
         if isinstance(resp, dict) and is_credential_unavailable(resp.get("error")):
             _raise_error(resp["error"], context=method)
         return resp

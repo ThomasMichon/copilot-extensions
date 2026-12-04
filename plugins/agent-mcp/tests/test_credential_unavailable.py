@@ -257,6 +257,37 @@ async def test_hung_source_fails_as_credential_error_within_equal_request_deadli
     _assert_reaped(pids)
 
 
+@pytest.mark.parametrize("warm", [True, False])
+async def test_request_queued_behind_busy_transport_fails_within_its_deadline(
+        tmp_path: Path, warm: bool) -> None:
+    # Another request holds the transport's single-flight lock (e.g. a slow
+    # send). Waiting for it is not credential acquisition, so it must count
+    # against this request's own deadline instead of blocking before it: a
+    # warm request skips the priming lock, and a cold one bounds admission.
+    marker = tmp_path / "runs"
+    cfg = parse_config({
+        "server": {"type": "http", "url": _URL, "protocol": "modern"},
+        "auth": {"kind": "command", "command": _failing_helper(marker), "parse": "raw"},
+        "timeout": 1,
+    })
+    inj = build_injector(cfg)
+    assert isinstance(inj, TokenInjector)
+    if warm:
+        inj._cached = "tok"
+    t = HttpTransport(cfg, inj)
+    async with OneShotSession(cfg, transport=t) as sess:
+        await t._lock.acquire()
+        try:
+            with pytest.raises(UpstreamError, match=r"^tools/list: upstream did not "
+                                                    r"respond within 1"):
+                await asyncio.wait_for(
+                    sess._request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), 5)
+        finally:
+            t._lock.release()
+    assert not t._lock.locked()
+    assert _helper_pids(marker) == []  # never started acquisition while queued
+
+
 async def test_modern_list_tools_raises_credential_failure_instead_of_empty_catalog(
         tmp_path: Path) -> None:
     # Modern protocol skips the handshake, so tools/list is the first request

@@ -323,8 +323,14 @@ class GitCredentialInjector(AuthInjector):
         self._cached = None
         self._failed_at = None
 
+    def needs_priming(self) -> bool:
+        if self.spec.cache.scope == "none" or self._cached is not None:
+            return False
+        return not (self._failed_at is not None
+                    and time.monotonic() - self._failed_at < _base.NEGATIVE_CACHE_SECONDS)
+
     async def prime(self) -> None:
-        if self.spec.cache.scope != "none":
+        if self.needs_priming():
             await self._creds()
 
     async def _creds(self) -> dict[str, str]:
@@ -601,6 +607,9 @@ class RequiredAuthInjector(AuthInjector):
 
     async def prime(self) -> None:
         await self.inner.prime()
+
+    def needs_priming(self) -> bool:
+        return self.inner.needs_priming()
 
 
 def build_injector(cfg: BridgeConfig) -> AuthInjector:

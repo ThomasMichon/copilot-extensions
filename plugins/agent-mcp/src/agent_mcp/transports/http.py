@@ -40,7 +40,7 @@ from ..auth.base import (
     CredentialUnavailableError,
 )
 from ..config import BridgeConfig
-from .base import Transport
+from .base import AdmissionTimeoutError, Transport
 from .happy_eyeballs import build_opener
 from .sse import parse_sse_events
 
@@ -80,12 +80,31 @@ class HttpTransport(Transport):
         self._url = await resolve_url(self.cfg)
         self._url_resolved = True
 
-    async def prime_credentials(self) -> None:
+    async def prime_credentials(self, *, admission_timeout: float | None = None) -> float:
+        # Warm (URL resolved; credential cached or negatively cached): nothing
+        # to prime, so don't queue on the lock -- a request waiting here would
+        # wait outside its own deadline.
+        if self._url_resolved and not self.injector.needs_priming():
+            return 0.0
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         # Same single-flight lock as ``send``: concurrent primes must not run
-        # the credential source (or URL secret lookup) more than once.
-        async with self._lock:
+        # the credential source (or URL secret lookup) more than once. Only
+        # admission is bounded here; acquisition stays bounded by the
+        # credential source's own timeouts.
+        try:
+            await asyncio.wait_for(self._lock.acquire(), admission_timeout)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise AdmissionTimeoutError(
+                f"credential priming did not start within {admission_timeout}s"
+            ) from exc
+        waited = loop.time() - started
+        try:
             await self._ensure_url_resolved()
             await self.injector.prime()
+        finally:
+            self._lock.release()
+        return waited
 
     async def _base_headers(self, msg: dict[str, Any]) -> dict[str, str]:
         headers = {
