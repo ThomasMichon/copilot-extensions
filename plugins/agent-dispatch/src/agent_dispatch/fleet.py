@@ -44,7 +44,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from . import embody
@@ -456,6 +456,24 @@ class FleetSpawner:
 
     # -- spawn ---------------------------------------------------------------
 
+    def admission_agents(
+        self, task: Mapping[str, object], reservation: Mapping[str, object] | None = None
+    ) -> list[str]:
+        """Agent names an admission hold may target for this lane's body."""
+        if not self.headless:
+            return ["fleet-cli"]
+        agents = [self.agent, "fleet-headless"]
+        host = self._selection.get(str(task.get("id")))
+        if host is None and reservation is not None:
+            from .spawn_factories import _parse_fleet_body_handle
+
+            handle = reservation.get("session_handle")
+            parsed = _parse_fleet_body_handle(handle if isinstance(handle, str) else None)
+            host = parsed[0] if parsed else None
+        if self.agent == embody.HOST_AGENT_SENTINEL and host:
+            agents.append(host)
+        return agents
+
     def __call__(self, task: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         """Spawn the task's body on its selected (or freshly selected) pool host.
 
@@ -486,7 +504,7 @@ class FleetSpawner:
                     owner=owner,
                     worker_id=owner,
                     machine=host,
-                    agent=self.agent,
+                    agent=host if self.agent == embody.HOST_AGENT_SENTINEL else self.agent,
                     charter=self.charter,
                     repo=None if self.all_repos else task.get("repo"),
                     all_repos=self.all_repos,

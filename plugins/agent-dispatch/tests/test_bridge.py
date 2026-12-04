@@ -1258,3 +1258,21 @@ def test_preflight_fleet_probes_each_pool_host(monkeypatch: pytest.MonkeyPatch) 
     # Only pool-b (present-but-absent-agent) warns; pool-a present, pool-c unknown.
     assert len(warnings) == 1
     assert "pool-b" in warnings[0]
+
+
+def test_preflight_fleet_host_sentinel_probes_host_named_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_dispatch import embody
+
+    probed: list[tuple[str, str]] = []
+
+    def fake_remote(host: str, agent: str, **_kw: Any) -> bridge._NotFound:
+        probed.append((host, agent))
+        return bridge._AGENT_NOT_FOUND
+
+    monkeypatch.setattr(embody, "remote_registered_agent_record", fake_remote)
+    warnings = bridge.preflight_headless_agent(
+        embody.HOST_AGENT_SENTINEL, pool=["pool-a", "pool-b"]
+    )
+    assert probed == [("pool-a", "pool-a"), ("pool-b", "pool-b")]
+    assert "'pool-a' is not registered" in warnings[0]
+    assert "@host" not in warnings[0]

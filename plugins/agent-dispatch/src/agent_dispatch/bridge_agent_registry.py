@@ -322,7 +322,7 @@ def preflight_headless_agent(
     accordingly (was 20s, sized for the full listing this no longer calls in
     the common case).
     """
-    checks: list[tuple[str, object]] = []
+    checks: list[tuple[str, str, object]] = []
     if pool:
         from . import embody
 
@@ -330,12 +330,14 @@ def preflight_headless_agent(
             h = host.strip()
             if not h:
                 continue
+            target = h if agent == embody.HOST_AGENT_SENTINEL else agent
             checks.append(
                 (
                     h,
+                    target,
                     embody.remote_registered_agent_record(
                         h,
-                        agent=agent,
+                        agent=target,
                         timeout=remote_timeout,
                     ),
                 )
@@ -346,9 +348,9 @@ def preflight_headless_agent(
             timeout=local_timeout,
             include_unaddressable=True,
         )
-        checks.append(("this host", row))
+        checks.append(("this host", agent, row))
     warnings: list[str] = []
-    for where, record in checks:
+    for where, agent, record in checks:
         if record is _AGENT_NOT_FOUND:
             warnings.append(
                 f"agent-dispatch supervise: WARNING -- headless embody agent "

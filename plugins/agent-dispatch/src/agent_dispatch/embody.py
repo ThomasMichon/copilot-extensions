@@ -596,6 +596,9 @@ def spawn_fleet_embodied_worker(
 
 
 DEFAULT_HEADLESS_AGENT = "task-worker"
+#: Fleet-only ``--headless-agent`` value: target the agent named after the
+#: selected pool host itself.
+HOST_AGENT_SENTINEL = "@host"
 #: Remote-create deadline for a headless fleet body: the Bridge route maximum.
 #: A cold pool host can take minutes to create the session's worktree and
 #: stage its plugins, so a 120 s deadline orphans the late session.
