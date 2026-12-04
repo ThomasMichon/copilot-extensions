@@ -662,7 +662,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
     def _rehydrate(
         self, *, read_only: bool = False, merge: bool = False,
-        session_id: str | None = None, prepared: InheritedRefresh | None = None,
+        session_id: str | None = None, prepared: InheritedRefresh | None = None, owns_refresh_locks: bool = False,
     ) -> None:
         """Reload session metadata from DB on startup.
 
@@ -675,9 +675,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         independent hosts may still own live turns. Preserve status/cursors,
         do not append restart events, delete sessions or run startup GC.
 
-        A merge is read-only and refreshes unowned metadata in place. Never
-        replace a live successor's client, event stream, locks or turn state.
-        A prepared history that would renumber consumed events retires the source.
+        A merge is read-only and refreshes unowned metadata in place, never a live successor's client,
+        event stream, locks or turn state. A prepared history renumbering consumed events retires the source.
         """
         read_only = read_only or merge
         if prepared is not None:
@@ -687,7 +686,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 raise ValueError("Expected complete metadata for the inherited session")
             pending = self._sessions.get(session_id)
             if (pending is None or not pending.awaiting_maintenance_refresh or pending.event_log is None
-                    or pending._retained_recovery_owner is not None or pending.metadata_in_use(include_readers=False)
+                    or pending._retained_recovery_owner is not None
+                    or pending.metadata_in_use(include_readers=False, owns_refresh_locks=owns_refresh_locks)
                     or prepared.target is None or not prepared.target.matches(pending)):
                 return
             with prepared.if_current(self._db) as current:
@@ -920,7 +920,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             # Safety: never prune a session whose client is still running,
             # even if its persisted status looks terminal.
             sess = self._sessions.get(sid)
-            if sess is not None and sess.client and sess.client.is_running:
+            if sess is not None and (sess.maintenance_deferred or (sess.client and sess.client.is_running)):
                 continue
             try:
                 self._db.delete_session(sid)

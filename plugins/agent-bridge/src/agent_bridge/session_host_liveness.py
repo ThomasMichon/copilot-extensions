@@ -175,12 +175,13 @@ class _HostLivenessMixin:
         ``refresh_host_reapable`` (including the managed-message drain
         backstop) and ``reconcile_wedged_running`` would touch: a RUNNING
         session, any session holding a client, or a non-terminal session with a
-        Session Host record. When it is False every one of those steps is a
+        Session Host record, or an inherited snapshot still awaiting refresh. When it is False every one of those steps is a
         no-op, so the heartbeat skips them (and their host probes) safely.
         """
         self = cast("SessionManager", self)
         for session in list(self._sessions.values()):
-            if session.status == SessionStatus.RUNNING or session.client is not None:
+            if (session.status == SessionStatus.RUNNING or session.client is not None
+                    or session.awaiting_maintenance_refresh):
                 return True
         if self._host_index is None:
             return False
@@ -199,6 +200,10 @@ class _HostLivenessMixin:
             return
         for r in [r for r in self._host_index.all() if not self._rec_host_alive(r)]:
             if self._db.retained_recovery_held(r.session_id):
+                continue
+            owner = self._sessions.get(r.session_id)
+            # Exit settlement needs the inherited Host and child identities.
+            if owner is not None and owner.maintenance_deferred:
                 continue
             with contextlib.suppress(Exception):
                 self._host_index.remove(r.session_id)

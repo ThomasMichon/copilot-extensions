@@ -865,21 +865,25 @@ class Session:
     def touch(self) -> None:
         self.updated_at = time.time()
 
+    @property
+    def maintenance_deferred(self) -> bool:  # stale passive snapshot until its serialized refresh
+        return self.awaiting_maintenance_refresh and self.client is None
+
     def finish_inherited_refresh(self) -> None:
         """Record the status this refresh applied, so readers never mistake a transient local status for it."""
         self.awaiting_maintenance_refresh = False
         self.refreshed_status = ((self.refreshed_status[0] if self.refreshed_status else 0) + 1, self.status)
 
-    def metadata_in_use(self, *, include_readers: bool = True) -> bool:
+    def metadata_in_use(self, *, include_readers: bool = True, owns_refresh_locks: bool = False) -> bool:
         return (
             self.client is not None
             or self._local_launch_owner is not None
             or self._native_turn_transport is not None
             or self._handoff_in_progress
             or (include_readers and self.subscriber_count > 0)
-            or self._lifecycle_lock.locked()
+            or (not owns_refresh_locks and self._lifecycle_lock.locked())
             or self._codespace_ownership_lock.locked()
-            or self._turn_start_lock.locked()
+            or (not owns_refresh_locks and self._turn_start_lock.locked())
             or (self._prompt_task is not None and not self._prompt_task.done())
         )
 

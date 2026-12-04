@@ -929,6 +929,8 @@ async def recover(
         if session is None:
             log.error("Cold recovery has no retained session %s", row["session_id"])
             continue
+        if session.maintenance_deferred:
+            continue
         if _stop_token(manager, session.session_id) is not None:
             continue
         if manager._generation_id == cast(
