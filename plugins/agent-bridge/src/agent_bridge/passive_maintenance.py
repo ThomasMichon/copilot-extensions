@@ -1,25 +1,41 @@
-"""Host admission for refreshing a passive frontend's inherited metadata."""
+"""Refresh a passive frontend's inherited metadata once it owns session maintenance."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import logging
 import os
-from typing import Any
+from pathlib import Path
+import sqlite3
+from typing import TYPE_CHECKING, Any
 
+from single_instance_lease import AlreadyRunningError
 from single_instance_lease.supersession import pid_alive
-from zdd import process_exit
+from zdd import process_exit, routing
 from zdd.claims import ClaimConflict
+from zdd.diagnostics import process_start_time
 
+from .app_lifecycle import settled_thread_call
 from .db import Database
+from .passive_refresh import InheritedRefresh, RefreshTarget
 from .session_host.host_index import HostIndex, HostRecord
 from .session_status import SessionStatus
+
+if TYPE_CHECKING:
+    from .session_manager import SessionManager
+
+log = logging.getLogger("agent-bridge")
 
 
 def may_refresh_inherited(
     db: Database, index: HostIndex, generation: str, row: dict[str, Any], on_acquired: Callable[[HostRecord], None],
 ) -> bool:
-    """Admit metadata, not a launch. Return newly acquired claims via the callback."""
+    """Admit metadata, not a launch. Return newly acquired claims via the callback.
+
+    The caller must already have established that the predecessor frontend
+    exited. An absent Host record then means no Host remains to reattach.
+    """
     status = row["status"]
     if status in {SessionStatus.ENDED.value, SessionStatus.FAILED.value}:
         return True
@@ -32,8 +48,10 @@ def may_refresh_inherited(
     record = index.get(sid)
     if dormant and (record is None or not db.has_stopped_host_receipt(row, record)):
         return True
-    if record is None or db.retained_recovery_held(sid):
+    if db.retained_recovery_held(sid):
         return dormant
+    if record is None:
+        return True
     try:
         if record.boundary == "local":
             exited = []
@@ -57,6 +75,100 @@ def may_refresh_inherited(
     except (ClaimConflict, KeyError):
         return False
     except (OSError, ValueError, NotImplementedError) as exc:
-        logging.getLogger("agent-bridge").warning("Deferring inherited session %s: %s", sid, exc)
+        log.warning("Deferring inherited session %s: %s", sid, exc)
         return False
     return True
+
+
+def _prepare(
+    db: Database, index: HostIndex, generation: str, sid: str, route: Callable[[], bool],
+    on_acquired: Callable[[HostRecord], None], target: RefreshTarget,
+) -> InheritedRefresh | None:
+    if not route():
+        return None
+    index.refresh(strict=True)
+    row = db.get_session(sid)
+    if row is None:
+        return InheritedRefresh(None, index.get(sid), target=target) if route() else None
+    if not may_refresh_inherited(db, index, generation, row, on_acquired):
+        return None
+    host = index.get(sid)
+    result = InheritedRefresh.read(db, row, host, target=target)
+    index.refresh(strict=True)
+    return result if host == index.get(sid) and route() else None
+
+
+async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[], bool]) -> None:
+    """Serialize each inherited snapshot's refresh with this frontend's local session work."""
+    index = manager._host_index
+    if index is None:
+        return
+    for session in manager.list_sessions():
+        if not session.awaiting_maintenance_refresh or session.metadata_in_use(include_readers=False):
+            continue
+        sid = session.session_id
+        try:
+            async with session._turn_start_lock, session._lifecycle_lock:
+                if session.event_log is None or manager.get_session(sid) is not session:
+                    continue
+                target = RefreshTarget.capture(session)
+                expected = index.get(sid)
+                worker_index = index.independent_cache()
+                acquired: list[HostRecord] = []
+                try:
+                    prepared = await settled_thread_call(
+                        _prepare, manager.db, worker_index, manager._generation_id, sid, route,
+                        acquired.append, target,
+                    )
+                    if (prepared is not None and manager.get_session(sid) is session
+                            and session.awaiting_maintenance_refresh
+                            and index.accept_prepared(sid, expected, prepared.host)):
+                        # This task holds the turn and lifecycle locks; they do not mark local use.
+                        manager._rehydrate(merge=True, session_id=sid, prepared=prepared, owns_refresh_locks=True)
+                        if not session.awaiting_maintenance_refresh:
+                            acquired.clear()
+                finally:
+                    # Claims taken only for an abandoned preparation must not outlive it.
+                    for record in acquired:
+                        await settled_thread_call(worker_index.release, sid, manager._generation_id, expected=record)
+        except (AlreadyRunningError, OSError, ValueError, sqlite3.Error):
+            log.warning("Session %s refresh deferred", sid, exc_info=True)
+
+
+def awaiting_refresh(manager: SessionManager) -> bool:
+    return any(session.awaiting_maintenance_refresh for session in manager.list_sessions())
+
+
+async def refresh_when_owned(manager: SessionManager, root: Path, port: int | None) -> None:
+    """Refresh inherited snapshots only after the route flip and predecessor exit."""
+    if not awaiting_refresh(manager):
+        return
+    def route() -> bool:
+        return owns_session_maintenance(root, port)
+    if await asyncio.to_thread(route):
+        await refresh_inherited_sessions(manager, route)
+
+
+def owns_session_maintenance(root: Path, port: int | None) -> bool:
+    """This frontend is the active route and any previous frontend has exited."""
+    try:
+        table = routing.read_table(root, strict=True)
+        if not table:
+            return False
+        raw = table.get("active")
+        active = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+        pid = os.getpid()
+        if (
+            active is None or active.pid != pid or active.port != port
+            or not active.process_start_time or active.process_start_time != process_start_time(pid)
+        ):
+            return False
+        if "previous" not in table:
+            return True
+        raw = table["previous"]
+        previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+        if previous is None or previous.pid is None or not previous.process_start_time:
+            return False
+        return bool(process_exit.observe_original_exit(previous.pid, previous.process_start_time))
+    except (OSError, ValueError, NotImplementedError):
+        return False
