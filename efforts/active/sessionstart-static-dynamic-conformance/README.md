@@ -46,6 +46,9 @@ live in a static, checked-in `instructions/*.instructions.md` file.
 
 ## Coordination
 
+The [#3947 size-policy intake](context-size-policy-acceptance.md) retains its
+existing class/diagnostic/safety contract under these same owners.
+
 The proposed finite #11239 guidance-floor and separate #11240 writer/
 interpreter lanes below remain with the existing Worktrees startup,
 exact-session guidance, runtime/interpreter, launch/write-claim, fixture and
@@ -217,6 +220,8 @@ was "the point of this effort, or so I thought":
   `docs/patterns/session-scoped-dynamic-guidance.md` and the
   `reviewing-customizations` skill's Mode B section, citing the
   `agent-worktrees` conduct case as the canonical example this effort fixed.
+- [ ] Resolve the seven [#3947 size-policy clauses and local validation](context-size-policy-acceptance.md)
+  without a blanket Markdown cap, dropped sources or weakened independent safety.
 
 ### Phase 4 — Facility-side (private-downstream-repo) audit
 - [ ] Once the plugin-suite-side fixes land and reach the version floor this
@@ -348,6 +353,9 @@ not behavioral completion, a new driver or permission to execute a native probe.
 
 ## Validation Plan
 
+- [ ] **G3947:** Resolve every P3947/V3947 [size-policy obligation](context-size-policy-acceptance.md)
+  at its actual evidence tier under unchanged owners and independent safety.
+
 - [ ] **G11239:** Resolve every P11239/V11239 and continuing Coordination
   clause, including the any-enrichment-failure truthful floor, import-time
   catalog degradation, Windows interpreter/fallback behavior and actual
@@ -384,6 +392,10 @@ _Pending — to be filled in during Phase 0/1 once the umbrella issue and
 initial sweep exist._
 
 ## Journal
+
+### 2026-12-03 - Proposed retained size-policy receiving
+
+The [#3947 intake](context-size-policy-acceptance.md) retains seven existing clauses; no implementation, #2256 reopening or parent completion follows.
 
 ### 2026-11-19 - Proposed distinct guidance-floor and writer receiving
 

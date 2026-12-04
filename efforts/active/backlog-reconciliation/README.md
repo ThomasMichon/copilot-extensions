@@ -6278,6 +6278,11 @@ sources, transferring owners or turning partial/planning gains into completion.
   accepted receiving relation, implementation assignment or closure is claimed.
 - [ ] Coalesce thematic duplicates into canonical issues and existing efforts;
   transfer explicit residual checklists before closing superseded reports.
+  The [#3947 size-policy receiving proposal](../sessionstart-static-dynamic-conformance/context-size-policy-acceptance.md)
+  retains seven existing #2256 clauses in the Active conformance home's own
+  Plan/local and global Validation. Reviewed merge and complete receiving
+  readback remain pending; no issue effect, budget-policy change or parent
+  completion follows from this proposal.
   The agent-recommended [accepted public-prose casing contract](public-prose-casing-receiving.md)
   directly retains #4215's complete wording-only scope and token
   exclusions in existing #5799 acceptance. Its

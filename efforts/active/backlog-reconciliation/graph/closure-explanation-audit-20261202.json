@@ -62,6 +62,27 @@
     "product_or_native_execution": 0,
     "source_or_resource_custody_changes": 0
   },
+  "proposed_current_receiving_3947": {
+    "state": "PROPOSED_REVIEWED_MERGE_AND_FULL_READBACK_PENDING",
+    "actual_historical_receiver": 2256,
+    "historical_receiver_state": "CLOSED",
+    "historical_receiver_reason": "COMPLETED",
+    "actual_active_home": "efforts/active/sessionstart-static-dynamic-conformance/README.md",
+    "qualified_prior_home_blob": "1659ebeb59ad323c568720801288a5d899b8dbde",
+    "whole_prior_home_lines_read": 487,
+    "actual_current_line_delivering_prs": [2236, 4693, 13535, 3609, 7883, 4704],
+    "complete_current_roster_members": 15,
+    "actual_file_publication_author_and_editor_histories_qualified": true,
+    "new_finite_contract": "efforts/active/sessionstart-static-dynamic-conformance/context-size-policy-acceptance.md",
+    "retained_plan_clauses": 7,
+    "local_validation_rows": 4,
+    "own_root_plan_and_global_validation_links": true,
+    "incumbent_home_text_and_checkbox_states_preserved": true,
+    "actual_gap_resolutions": 0,
+    "issue_effects": 0,
+    "new_final_units": 0,
+    "not_product_failure_or_historical_audit_reopen_authority": true
+  },
   "completion": {
     "effort_done": false,
     "remaining_plan_gates": 5,
