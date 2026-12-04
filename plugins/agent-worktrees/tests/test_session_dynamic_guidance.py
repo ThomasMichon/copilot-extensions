@@ -321,8 +321,9 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     assert preempted is None
     assert newer_file.read_text(encoding="utf-8") == "# newer launch wins\n"
 
-    # 4b. Deadline-degraded guidance is never cached, and agent-ssh declares 7s inner_reserve_s.
-    assert spec_by_name["agent-ssh"].inner_reserve_s == 7.0
+    # 4b. Deadline-degraded guidance is never cached, and agent-ssh stays within outer cutoff.
+    assert spec_by_name["agent-ssh"].timeout_s == 10.0
+    assert not hasattr(spec_by_name["agent-ssh"], "inner_reserve_s")
     assert dyn._is_cacheable_guidance("# Agent SSH\n\nGuidance unavailable for this session.\n") is False
     assert dyn._is_cacheable_guidance("# Agent SSH\n\n## agent-ssh session command catalog\n") is True
 
@@ -395,6 +396,96 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     observed = float(deadline_probe.read_text(encoding="utf-8"))
     # Must be a perf_counter deadline bounded by writer's timeout (6s), NOT Unix epoch (~1.7e9).
     assert t_before < observed <= t_after + 6.5
+
+
+def test_stalled_separate_session_contributor_cleaned_before_outer_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writer cleanup reserve stays strictly inside outer cutoff so separate-session children exit."""
+    import os
+    import time as _time
+
+    dyn = _load_script("session_dynamic_guidance.py", "_test_dyn_stalled_ssh")
+    home = tmp_path / "home"
+    copilot = home / ".copilot"
+    copilot.mkdir(parents=True)
+    plugins_root = tmp_path / "copilot-extensions"
+    ssh_dir = plugins_root / "agent-ssh"
+    (ssh_dir / "scripts").mkdir(parents=True)
+    (ssh_dir / "plugin.json").write_text(json.dumps({"name": "agent-ssh", "version": "1.0.0"}), encoding="utf-8")
+    (ssh_dir / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8")
+    (copilot / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-ssh@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "wt-home"))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    child_pid_file = tmp_path / "stalled-child.pid"
+    deadline_file = tmp_path / "ssh-deadline.txt"
+    (ssh_dir / "scripts" / "write_session_guidance.py").write_text(
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "p = json.loads(sys.stdin.read() or '{}')\n"
+        "raw_dl = os.environ.get('COPILOT_EXTENSIONS_GUIDANCE_DEADLINE', '')\n"
+        f"Path({str(deadline_file)!r}).write_text(raw_dl, encoding='utf-8')\n"
+        "dl = float(raw_dl)\n"
+        "kw = {'start_new_session': True} if os.name != 'nt' else {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)}\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)\n"
+        f"Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+        "work_timeout = max(0.1, dl - time.perf_counter() - 1.5)\n"
+        "try:\n"
+        "    child.communicate(timeout=work_timeout)\n"
+        "except subprocess.TimeoutExpired:\n"
+        "    if os.name != 'nt':\n"
+        "        try:\n"
+        "            os.killpg(child.pid, signal.SIGKILL)\n"
+        "        except ProcessLookupError:\n"
+        "            pass\n"
+        "    else:\n"
+        "        child.kill()\n"
+        "    child.wait(timeout=2.0)\n"
+        "out = Path.home() / '.copilot' / 'session-state' / p['sessionId'] / 'instructions' / 'agent-ssh' / 'session-guidance.instructions.md'\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text('# Agent SSH session guidance\\n\\n## SSH snapshot unavailable\\n', encoding='utf-8')\n"
+        "print('{}')\n",
+        encoding="utf-8",
+    )
+
+    spec = dyn.DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=2.5)
+    t_before = _time.perf_counter()
+    res = dyn.materialize_dynamic_session_guidance(
+        {"sessionId": "session-stalled-ssh", "cwd": str(tmp_path)},
+        home=home,
+        plugins_root=plugins_root,
+        specs=(spec,),
+        overall_deadline_s=2.5,
+    )
+    t_after = _time.perf_counter()
+    assert res is not None
+    assert "agent-ssh" in res.executed
+    observed_dl = float(deadline_file.read_text(encoding="utf-8"))
+    # Outer deadline must NOT be inflated above the true outer cutoff (t_before + 2.5s).
+    assert t_before < observed_dl <= t_before + 3.0
+    assert (t_after - t_before) < 2.5
+
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    # Separate-session stalled child must already be dead (reaped by writer before outer cutoff).
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x100000, False, child_pid)
+        if handle:
+            try:
+                wait_rc = ctypes.windll.kernel32.WaitForSingleObject(handle, 0)
+                assert wait_rc == 0, f"stalled child {child_pid} still alive"
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+    else:
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
 
 
 

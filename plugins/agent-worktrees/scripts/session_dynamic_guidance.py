@@ -55,16 +55,15 @@ class DynamicPluginSpec:
     cacheable: bool
     cache_ttl_s: float
     timeout_s: float
-    inner_reserve_s: float = 0.0
 
 
 DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
     DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
     DynamicPluginSpec("agent-dispatch", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
     DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=12.0),
-    # agent-ssh subtracts a 7s cleanup reserve from COPILOT_EXTENSIONS_GUIDANCE_DEADLINE;
-    # our outer process-tree timeout still bounds wall time to remaining hook budget.
-    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=9.0, inner_reserve_s=7.0),
+    # agent-ssh subtracts a 7s cleanup reserve from COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
+    # so separate-session contributors are terminated before our outer cutoff fires.
+    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=10.0),
     # ai-attribution maintains its own input-invalidated cache and AI_ATTRIBUTION_FORCE_REFRESH.
     DynamicPluginSpec("ai-attribution", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
     DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=6.0),
@@ -490,11 +489,10 @@ def _run_dynamic_writer(
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HOME"] = str(home_dir)
     # Sibling writers (e.g. agent-ssh) compare COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
-    # against time.perf_counter(), and agent-ssh subtracts its own 7s cleanup reserve.
-    # Compensate for any declared inner_reserve_s while our outer Popen timeout still
-    # enforces the exact remaining wall budget.
+    # against time.perf_counter() and reserve their own cleanup margin before this
+    # exact outer cutoff so separate-session contributors are reaped cleanly.
     env["COPILOT_EXTENSIONS_GUIDANCE_DEADLINE"] = (
-        f"{time.perf_counter() + remaining + spec.inner_reserve_s:.3f}"
+        f"{time.perf_counter() + remaining:.3f}"
     )
     if os.name == "nt":
         env["USERPROFILE"] = str(home_dir)
