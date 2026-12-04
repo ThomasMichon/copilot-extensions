@@ -1,0 +1,9 @@
+{
+  "comment": "Name the discovery sources that keep a fail-closed target inventory incomplete, and log only diagnostic codes and exception types for failed worktree sources.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

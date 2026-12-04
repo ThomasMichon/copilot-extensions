@@ -196,6 +196,31 @@ async def test_projection_age_is_not_renewed_by_repeated_reads() -> None:
     assert abs(first - second) < 0.1
 
 
+async def test_failed_source_logs_its_reason_token_not_a_type_placeholder(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owner = refresh.WorktreeRefreshOwner()
+    owner.bind("source", ["stale", "broken"], available=True)
+    with caplog.at_level("WARNING", logger="agent-bridge"):
+        owner.update_results(
+            owner.epoch, {}, ["stale", "broken"],
+            [refresh.DiscoveryReadError("source-stale"), OSError("private detail")],
+        )
+    records = [
+        record for record in caplog.records
+        if record.getMessage().startswith("Worktree discovery failed")
+    ]
+    assert [record.getMessage() for record in records] == [
+        "Worktree discovery failed for stale: source-stale (DiscoveryReadError)",
+        "Worktree discovery failed for broken: source-read-failed (OSError)",
+    ]
+    # The shared buffered log keeps primitive arguments; objects become placeholders.
+    assert all(type(arg) is str for record in records for arg in record.args)
+    sources = owner.metadata()["sources"]
+    assert sources["stale"]["diagnostic"] == "source-stale"
+    assert sources["broken"]["diagnostic"] == "source-read-failed"
+
+
 async def test_python310_async_timeout_preserves_pending_holder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -418,10 +418,15 @@ class WorktreeRefreshOwner:
         windows: dict[str, float] = {}
         for name, result in zip(names, results, strict=True):
             if isinstance(result, BaseException):
-                log.warning("Worktree discovery failed for %s: %s", name, result)
-                errors[name] = (
+                # The buffered log renders exception objects as type placeholders.
+                reason = (
                     str(result) if isinstance(result, DiscoveryReadError) else "source-read-failed"
                 )
+                log.warning(
+                    "Worktree discovery failed for %s: %s (%s)",
+                    name, reason, type(result).__name__,
+                )
+                errors[name] = reason
                 continue
             diagnostic = getattr(result, "diagnostic", None)
             if diagnostic is not None:
