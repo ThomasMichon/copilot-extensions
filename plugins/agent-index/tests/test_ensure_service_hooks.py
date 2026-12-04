@@ -147,8 +147,7 @@ def test_actual_session_hook_stamps_only_metadata(
         command = ([executable, "-c", hook["bash"]] if shell == "bash" else
                    [executable, "-NoProfile", "-Command", hook["powershell"]])
     else:
-        command = ([executable, str(scripts / "write-session-guidance.sh")] if shell == "bash" else
-                   [executable, "-NoProfile", "-File", str(scripts / "write-session-guidance.ps1")])
+        command = _shell_command(shell, scripts / f"bootstrap-check.{suffix}")
     result = subprocess.run(command, cwd=repo, env=environment,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr

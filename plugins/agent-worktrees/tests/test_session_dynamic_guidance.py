@@ -314,5 +314,65 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     assert ctx_res is not None
     assert ctx_res.executed == ()
     assert "agent-codespaces" in ctx_res.skipped
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    # 6. Leading // comment header in config.json is stripped, malformed sibling hooks.json shape
+    #    (`[]`) does not crash other writers, and COPILOT_EXTENSIONS_GUIDANCE_DEADLINE uses perf_counter().
+    import time as _time
+
+    trusted_repo = tmp_path / "trusted-repo"
+    (trusted_repo / ".github" / "copilot").mkdir(parents=True)
+    (copilot / "config.json").write_text(
+        "// Managed by Copilot CLI\n// Do not edit header\n"
+        + json.dumps({"trustedFolders": [str(trusted_repo.resolve())]}),
+        encoding="utf-8",
+    )
+    (copilot / "settings.json").write_text(json.dumps({"enabledPlugins": {}}), encoding="utf-8")
+    (trusted_repo / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {
+                    "agent-dispatch@copilot-extensions": True,
+                    "budget-guidance@copilot-extensions": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Malformed hooks.json shape (`[]`) on agent-dispatch must be isolated, not raise AttributeError.
+    malformed_dir = plugins_root / "agent-dispatch"
+    (malformed_dir / "scripts").mkdir(parents=True)
+    (malformed_dir / "hooks.json").write_text("[]", encoding="utf-8")
+    (malformed_dir / "scripts" / "write_session_guidance.py").write_text("print('{}')\n", encoding="utf-8")
+
+    # budget-guidance records the handed-off COPILOT_EXTENSIONS_GUIDANCE_DEADLINE for perf_counter verification.
+    deadline_probe = tmp_path / "observed-deadline.txt"
+    bg_dir = plugins_root / "budget-guidance"
+    (bg_dir / "scripts").mkdir(parents=True)
+    (bg_dir / "hooks.json").write_text(json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8")
+    (bg_dir / "scripts" / "write_session_guidance.py").write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "p = json.loads(sys.stdin.read() or '{}')\n"
+        f"Path({str(deadline_probe)!r}).write_text(os.environ.get('COPILOT_EXTENSIONS_GUIDANCE_DEADLINE', ''), encoding='utf-8')\n"
+        "out = Path.home() / '.copilot' / 'session-state' / p['sessionId'] / 'instructions' / 'budget-guidance' / 'session-guidance.instructions.md'\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text('# budget ok\\n', encoding='utf-8')\n"
+        "print('{}')\n",
+        encoding="utf-8",
+    )
+    t_before = _time.perf_counter()
+    res_hc = dyn.materialize_dynamic_session_guidance(
+        {"sessionId": "session-hc", "cwd": str(trusted_repo)},
+        home=home,
+        plugins_root=plugins_root,
+        overall_deadline_s=8.0,
+    )
+    t_after = _time.perf_counter()
+    assert res_hc is not None
+    assert "budget-guidance" in res_hc.executed
+    observed = float(deadline_probe.read_text(encoding="utf-8"))
+    # Must be a perf_counter deadline bounded by writer's timeout (6s), NOT Unix epoch (~1.7e9).
+    assert t_before < observed <= t_after + 6.5
+
 
 

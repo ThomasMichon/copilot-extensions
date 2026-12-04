@@ -216,7 +216,12 @@ def _has_own_guidance_hook(plugin_dir: Path) -> bool:
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
-    session_start = (data.get("hooks") or {}).get("sessionStart")
+    if not isinstance(data, dict):
+        return False
+    hooks_obj = data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False
+    session_start = hooks_obj.get("sessionStart")
     if not isinstance(session_start, list):
         return False
     return "write-session-guidance" in json.dumps(session_start)
@@ -363,13 +368,21 @@ _REPO_SETTINGS_RELS: tuple[tuple[str, ...], ...] = (
 )
 
 
+def _strip_leading_json_comments(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    idx = 0
+    while idx < len(lines) and (not lines[idx].strip() or lines[idx].lstrip().startswith("//")):
+        idx += 1
+    return "".join(lines[idx:])
+
+
 def _is_repo_trusted(copilot_home: Path, cwd: Path) -> bool:
     """Return True only when ``cwd`` is inside a folder trusted in Copilot ``config.json``."""
     config_path = copilot_home / "config.json"
     if not config_path.is_file() or _is_link_or_reparse(config_path):
         return False
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        raw = json.loads(_strip_leading_json_comments(config_path.read_text(encoding="utf-8-sig")))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not isinstance(raw, dict):
@@ -770,30 +783,51 @@ def consolidate_for_launch(
 
     raw_cwd = payload.get("cwd")
     cwd_path = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None
-    result = materialize_session_launchers_and_catalogs(
+    return materialize_session_launchers_and_catalogs(
         session_id,
         home=home,
         cwd=cwd_path,
         is_current_owner=_still_owner,
         mutation_lock=lambda: runtime._guidance_lock(target),
     )
-    if result is not None and _still_owner():
-        import importlib.util
 
-        dyn_path = Path(__file__).resolve().with_name("session_dynamic_guidance.py")
-        if dyn_path.is_file():
-            try:
-                spec = importlib.util.spec_from_file_location(
-                    "_agent_worktrees_hook_session_dynamic_guidance", dyn_path
-                )
-                if spec is not None and spec.loader is not None:
-                    mod = importlib.util.module_from_spec(spec)
-                    sys.modules[spec.name] = mod
-                    spec.loader.exec_module(mod)
-                    runner = getattr(mod, "materialize_for_launch", None)
-                    if callable(runner):
-                        runner(runtime, target, payload, home=home)
-            except Exception:
-                pass
-    return result
+
+def on_guidance_written(
+    runtime: Any,
+    target: Path,
+    payload: dict[str, object],
+    *,
+    home: Path | None = None,
+    claim_launch: bool,
+) -> None:
+    """Dispatch static consolidation on launch claim and dynamic guidance post-lifecycle."""
+    if claim_launch:
+        consolidate_for_launch(runtime, target, payload, home=home)
+        return
+    remaining = payload.get("_dynamicBudgetS")
+    if not isinstance(remaining, (int, float)) or remaining < 1.5:
+        return
+    import importlib.util
+
+    dyn_path = Path(__file__).resolve().with_name("session_dynamic_guidance.py")
+    if not dyn_path.is_file():
+        return
+    spec = importlib.util.spec_from_file_location(
+        "_agent_worktrees_hook_session_dynamic_guidance", dyn_path
+    )
+    if spec is None or spec.loader is None:
+        return
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    runner = getattr(mod, "materialize_for_launch", None)
+    if callable(runner):
+        runner(
+            runtime,
+            target,
+            payload,
+            home=home,
+            overall_deadline_s=float(remaining),
+        )
+
 

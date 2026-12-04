@@ -60,7 +60,7 @@ class DynamicPluginSpec:
 DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
     DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
     DynamicPluginSpec("agent-dispatch", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
-    DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=9.0),
+    DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=12.0),
     DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
     # ai-attribution maintains its own input-invalidated cache and AI_ATTRIBUTION_FORCE_REFRESH.
     DynamicPluginSpec("ai-attribution", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
@@ -198,12 +198,20 @@ _REPO_SETTINGS_RELS: tuple[tuple[str, ...], ...] = (
 )
 
 
+def _strip_leading_json_comments(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    idx = 0
+    while idx < len(lines) and (not lines[idx].strip() or lines[idx].lstrip().startswith("//")):
+        idx += 1
+    return "".join(lines[idx:])
+
+
 def _is_repo_trusted(copilot_home: Path, cwd: Path) -> bool:
     config_path = copilot_home / "config.json"
     if not config_path.is_file() or _is_link_or_reparse(config_path):
         return False
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        raw = json.loads(_strip_leading_json_comments(config_path.read_text(encoding="utf-8-sig")))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not isinstance(raw, dict):
@@ -279,7 +287,12 @@ def _has_own_guidance_hook(plugin_dir: Path) -> bool:
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
-    session_start = (data.get("hooks") or {}).get("sessionStart")
+    if not isinstance(data, dict):
+        return False
+    hooks_obj = data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False
+    session_start = hooks_obj.get("sessionStart")
     if not isinstance(session_start, list):
         return False
     return "write-session-guidance" in json.dumps(session_start)
@@ -455,7 +468,9 @@ def _run_dynamic_writer(
     env["PLUGIN_ROOT"] = str(plugin_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HOME"] = str(home_dir)
-    env["COPILOT_EXTENSIONS_GUIDANCE_DEADLINE"] = str(int(wall_deadline))
+    # Sibling writers (e.g. agent-ssh) compare COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
+    # against time.perf_counter(), not Unix epoch time.
+    env["COPILOT_EXTENSIONS_GUIDANCE_DEADLINE"] = f"{time.perf_counter() + remaining:.3f}"
     if os.name == "nt":
         env["USERPROFILE"] = str(home_dir)
     env.pop("PYTHONPATH", None)
@@ -567,40 +582,44 @@ def materialize_dynamic_session_guidance(
     for spec in specs:
         if not owner_ok():
             return None
-        plugin_dir = root / spec.name
-        if (
-            states.get(spec.name) is not True
-            or not plugin_dir.is_dir()
-            or _is_link_or_reparse(plugin_dir)
-            or _has_own_guidance_hook(plugin_dir)
-        ):
-            skipped.append(spec.name)
+        try:
+            plugin_dir = root / spec.name
+            if (
+                states.get(spec.name) is not True
+                or not plugin_dir.is_dir()
+                or _is_link_or_reparse(plugin_dir)
+                or _has_own_guidance_hook(plugin_dir)
+            ):
+                skipped.append(spec.name)
+                continue
+            writer_script = _resolve_contained_file(
+                plugin_dir, ("scripts", "write_session_guidance.py")
+            )
+            if writer_script is None:
+                skipped.append(spec.name)
+                continue
+            ttl_s = _effective_ttl(spec)
+            cache_file = (
+                (cache_root / _cache_key(spec.name, plugin_dir, cwd_str))
+                if (cache_root is not None and ttl_s > 0.0)
+                else None
+            )
+            if cache_file is not None:
+                cached = _read_cache(cache_file, ttl_s, now=now)
+                if cached is not None:
+                    with lock_factory():
+                        if not owner_ok():
+                            return None
+                        plugin_instr_dir = _safe_subdir(instructions_dir, spec.name)
+                        if plugin_instr_dir is not None and _atomic_write_text(
+                            plugin_instr_dir / "session-guidance.instructions.md", cached
+                        ):
+                            cache_hits.append(spec.name)
+                            continue
+            to_execute.append((spec, plugin_dir, writer_script, cache_file))
+        except Exception:
+            failed.append(spec.name)
             continue
-        writer_script = _resolve_contained_file(
-            plugin_dir, ("scripts", "write_session_guidance.py")
-        )
-        if writer_script is None:
-            skipped.append(spec.name)
-            continue
-        ttl_s = _effective_ttl(spec)
-        cache_file = (
-            (cache_root / _cache_key(spec.name, plugin_dir, cwd_str))
-            if (cache_root is not None and ttl_s > 0.0)
-            else None
-        )
-        if cache_file is not None:
-            cached = _read_cache(cache_file, ttl_s, now=now)
-            if cached is not None:
-                with lock_factory():
-                    if not owner_ok():
-                        return None
-                    plugin_instr_dir = _safe_subdir(instructions_dir, spec.name)
-                    if plugin_instr_dir is not None and _atomic_write_text(
-                        plugin_instr_dir / "session-guidance.instructions.md", cached
-                    ):
-                        cache_hits.append(spec.name)
-                        continue
-        to_execute.append((spec, plugin_dir, writer_script, cache_file))
 
     if to_execute and owner_ok():
         stage_sid = _make_stage_session_id(session_id)
@@ -711,6 +730,7 @@ def materialize_for_launch(
     payload: Mapping[str, object],
     *,
     home: Path | None = None,
+    overall_deadline_s: float = _DEFAULT_OVERALL_DEADLINE_S,
 ) -> DynamicGuidanceResult | None:
     """Run dynamic guidance consolidation guarded by ``hook_runtime`` launch ownership."""
     incoming_owner = runtime._guidance_owner(runtime.guidance_marker(dict(payload)))
@@ -726,6 +746,7 @@ def materialize_for_launch(
     return materialize_dynamic_session_guidance(
         payload,
         home=home,
+        overall_deadline_s=overall_deadline_s,
         is_current_owner=_still_owner,
         mutation_lock=lambda: runtime._guidance_lock(target),
     )
