@@ -7,6 +7,18 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [Main-status and activity-retention outcomes](journal/2026/12.03-main-status-and-activity-retention.md)
+and [exact frame](graph/main-status-and-activity-retention-20261203.json)
+verify #15339/#15344 CLOSED/COMPLETED for actual #15320/#15356 delivery,
+including #15339's explicit Main-release condition. The complete **21:44:46
+America/Los_Angeles** observation is **636 OPEN: 278 original and 358
+inflow**, including all 539 current-member creators and 97 others. The full
+identity delta from 638 is exactly those two completions, with no arrival or
+external departure. Actual source reviews are accepted owner-authored
+COMMENTED reports with their compatibility/performance advisories retained,
+not new approvals or universal passes. #15338 remains OPEN; all fifteen
+parent gates and existing custody limits remain.
+
 The [namespace completion and retained hooks](journal/2026/12.03-namespace-source-completion-and-retained-hooks.md)
 and [exact outcome frame](graph/namespace-source-completion-20261203.json)
 verify #15321 CLOSED/COMPLETED for #15337's actual reviewed namespace patch,
