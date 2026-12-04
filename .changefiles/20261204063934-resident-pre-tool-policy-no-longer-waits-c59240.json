@@ -1,0 +1,9 @@
+{
+  "comment": "Resident pre-tool policy no longer waits on the monitor state lock, so a long sweep doesn't make every pre-tool call fall back",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

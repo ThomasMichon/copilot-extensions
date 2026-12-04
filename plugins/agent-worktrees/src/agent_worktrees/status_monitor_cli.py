@@ -314,11 +314,18 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     return {}
                 lifecycle_count += 1
                 lifecycle_priority.set()
+        # Pre-tool policy runs only the standalone guard scripts; it reads no
+        # roster or segment state, so a long sweep holding state_lock must not
+        # turn every pre-tool call into an unevaluated fallback.
+        locked = kind != "preToolUse"
         try:
-            acquire_policy_lock(
-                kind, deadline, state_lock, lifecycle_priority, resident_lifecycle_runway,
-                timeout=resident_hook_lock_timeout, should_yield=resident_hook_should_yield,
-            )
+            if locked:
+                acquire_policy_lock(
+                    kind, deadline, state_lock, lifecycle_priority, resident_lifecycle_runway,
+                    timeout=resident_hook_lock_timeout, should_yield=resident_hook_should_yield,
+                )
+            elif deadline <= time.time():
+                raise HookUnavailable("deadline-expired")
             try:
                 core._status_monitor_recheck(governance, "pre-mutation:hook-response")
                 targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
@@ -339,7 +346,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     wake_event.set()
                 return cast(dict[str, Any] | None, result)
             finally:
-                state_lock.release()
+                if locked:
+                    state_lock.release()
                 if provisioning_start_event is not None:
                     provisioning_start_event.set()
         except status_monitor_governance_deferred as exc:
