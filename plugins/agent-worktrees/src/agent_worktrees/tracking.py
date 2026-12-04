@@ -3242,7 +3242,7 @@ def find_worktree_id_by_session(session_id: str, *, project: str | None = None) 
     tracking_path = cfg.project_dir(project) / "worktrees" if project else cfg.tracking_dir()
     matches = {
         rec.worktree_id
-        for rec in list_records(tracking_path)
+        for rec in list_records(tracking_path, copy_records=False)
         if any(s.session_id == session_id for s in (rec.sessions or ()))
     }
     return next(iter(matches)) if len(matches) == 1 else None
