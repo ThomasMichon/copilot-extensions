@@ -282,7 +282,7 @@ if ($_py) {
 [Console]::Error.WriteLine("[$_command] runtime is not prepared; run the owning scripts/install.ps1 install.")
 exit 1
 if (Test-Path "env:BUDGET_GUIDANCE_NO_SELFPROVISION") {
-    [Console]::Error.WriteLine("[$_command] runtime not provisioned (BUDGET_GUIDANCE_NO_SELFPROVISION set).")
+    [Console]::Error.WriteLine("[$_command] runtime not provisioned (BUDGET_GUIDANCE_NO_SELFPROVISION set). Install or update the runtime explicitly (e.g. via Worktree Manager or 'agent-worktrees update') before retrying.")
     exit 1
 }
 

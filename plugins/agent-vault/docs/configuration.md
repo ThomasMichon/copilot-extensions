@@ -91,9 +91,31 @@ retains the existing preservation and coordination behavior.
 A malformed, missing or unsafe selected default refuses rather than selecting
 another database; an unrelated default cannot veto an explicit owner.
 Without this setting, existing repository and optional-peer
-behavior is unchanged. This explicit native source is a bounded part of
-[#12042](https://github.com/ThomasMichon/copilot-extensions/issues/12042), not
-automatic discovery or aggregation of all registered project owners.
+behavior is unchanged.
+
+## Registered-repository anchor discovery
+
+When no explicit `--configuration-root`, retained resident root, delivered
+configuration context, caller-ancestor `.agent-vault.json`, explicit
+`default_configuration_root`, or existing machine/environment/extension vault or
+database selection (`default_vault`, `kpdb`, `AGENT_VAULT`, `KPDB`, or extension
+`vault`/`kpdb`) applies, `agent-vault` discovers opted-in repository anchors on
+its own by reading machine-level `repos.yaml` (and `projects.yaml` when present)
+from `~/.agent-worktrees/` (relocatable via `AGENT_HOME` or, for a validated
+namespaced installation cell, `<cellRoot>/plugins/agent-worktrees/`).
+
+- Only portable fields (`enabled`, `vault`, `group`, `cache_entries`,
+  `cache_manifests`, `cache_maintenance`) are admitted on discovered anchors;
+  native custody fields (`kpdb`, `vaults`, `port`, `http_bindings`, etc.) are
+  rejected.
+- Adopted repositories (`projects.yaml`) take precedence over unadopted ones;
+  ambiguous multi-repository opt-in, malformed/unreadable registries or
+  candidate configs, and duplicate keys fail closed (raise in strict mode;
+  select no anchor in tolerant mode).
+- Both cold activation (`scripts/runtime-activation.py`), CLI context/cache
+  resolution, and resident service-root capture apply the same eligibility and
+  Worktrees layer-composition rules without requiring a `sessionStart` hook or
+  drop-in. Set `AGENT_VAULT_NO_REPO_DISCOVERY=1` to disable registry discovery.
 
 ## Dependency selection
 

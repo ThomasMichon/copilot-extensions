@@ -18,7 +18,9 @@ NATIVE = pytest.mark.skipif(
 )
 
 
-def bootstrap_fixture(tmp_path, *, phase="cold", condition="ordinary"):
+def bootstrap_fixture(
+    tmp_path: Path, *, phase: str = "cold", condition: str = "ordinary",
+) -> tuple[Path, Path, Path, Path, dict[str, str]]:
     home, project = tmp_path / "home-caf\u00e9", tmp_path / "project-\u6d4b\u8bd5"
     home.mkdir()
     project.mkdir()
@@ -82,10 +84,15 @@ def bootstrap_fixture(tmp_path, *, phase="cold", condition="ordinary"):
     return payload, installation, project, driver, env
 
 
-def run_hook(payload, project, env):
+def run_hook(
+    payload: Path, project: Path, env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
     if os.name == "nt":
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+
+        def quote(value: object) -> str:
+            return "'" + str(value).replace("'", "''") + "'"
+
         command = [
             str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
             f"Set-Location -LiteralPath {quote(project)}; "
@@ -106,7 +113,9 @@ def run_hook(payload, project, env):
     "ordinary", "empty-no-self", "no-self", "pinned", "nested", "old-driver",
     "missing-driver", "no-ack", "foreign-ack", "driver-refused", "malformed-manifest",
 ])
-def test_native_bootstrap_handoff_and_refusals(tmp_path, phase, condition):
+def test_native_bootstrap_handoff_and_refusals(
+    tmp_path: Path, phase: str, condition: str,
+) -> None:
     payload, installation, project, driver, env = bootstrap_fixture(
         tmp_path, phase=phase, condition=condition,
     )
@@ -144,14 +153,15 @@ def test_native_bootstrap_handoff_and_refusals(tmp_path, phase, condition):
     assert {p.relative_to(home): p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
 
 
-def test_hook_keeps_deadline_guidance_and_single_execution_owner():
+def test_hook_keeps_deadline_guidance_and_single_execution_owner() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
-    assert [hook["timeoutSec"] for hook in hooks] == [15, 45]
+    assert [hook["timeoutSec"] for hook in hooks] == [45]
+    assert "bootstrap-check" not in json.dumps(hooks)
     for suffix in ("ps1", "sh"):
         text = (PLUGIN / "scripts" / f"bootstrap-check.{suffix}").read_text()
         assert "mcp-recipes-v1" in text
         assert "Launch is not durable request acceptance." in text
-        assert f"write-session-guidance.{suffix}" in hooks[1][
+        assert f"write-session-guidance.{suffix}" in hooks[0][
             "powershell" if suffix == "ps1" else "bash"
         ]
         for removed in ("reconcile.lock", "staleSeconds", "Stop-Process", "nohup", "conhost.exe"):

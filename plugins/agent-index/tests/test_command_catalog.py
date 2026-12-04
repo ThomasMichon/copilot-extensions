@@ -155,11 +155,10 @@ def test_catalog_is_empty_without_valid_opt_in(
 def test_hooks_keep_only_guidance_and_stamp_side_effects() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     session_start = hooks["hooks"]["sessionStart"]
-    assert len(session_start) == 2
+    assert len(session_start) == 1
     assert "write-session-guidance" in session_start[0]["bash"]
     assert "write-session-guidance" in session_start[0]["powershell"]
-    assert "bootstrap-check.sh" in session_start[1]["bash"]
-    assert "bootstrap-check.ps1" in session_start[1]["powershell"]
+    assert "bootstrap-check" not in str(session_start)
     assert "install." not in str(session_start)
     assert "ensure" not in str(session_start)
     assert not any("emit-command-catalog" in str(hook) for hook in session_start)

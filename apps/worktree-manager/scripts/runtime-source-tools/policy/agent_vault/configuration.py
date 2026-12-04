@@ -19,15 +19,45 @@ FIELDS = {"vault", "group", "enabled", CACHE_MAINTENANCE_FIELD, *CACHE_TARGET_FI
 
 def service_configuration_root(cwd: str | None = None) -> str:
     """Qualify the native discovery directory before a resident changes cwd."""
-    from .config import configuration_selection
+    from configuration_context import RepositoryContextRequired
+
+    from .config import configuration_selection, load_global_config
+    from .repo_discovery import eligible_discovered_repo
 
     selected, native_default = configuration_selection(cwd, strict=True)
     root = Path(selected or os.getcwd())
     if not root.is_absolute() or not root.is_dir():
         raise ConfigurationError("service configuration root must be an existing absolute directory")
-    report = owner_report(root, native_default=True) if native_default else owner_report(root)
-    if report is not None:
-        context_from_owner(report)
+
+    def _eligible_discovered() -> Path | None:
+        machine = load_global_config(strict=True)
+        found = eligible_discovered_repo(cwd, global_data=machine, strict=True)
+        return found.path if found is not None else None
+
+    try:
+        report = owner_report(root, native_default=True) if native_default else owner_report(root)
+    except RepositoryContextRequired:
+        discovered = _eligible_discovered()
+        if discovered is None:
+            raise
+        try:
+            discovered_report = owner_report(discovered)
+        except RepositoryContextRequired:
+            discovered_report = None
+        if discovered_report is not None:
+            context_from_owner(discovered_report)
+    else:
+        if report is not None:
+            context_from_owner(report)
+        elif not native_default:
+            discovered = _eligible_discovered()
+            if discovered is not None:
+                try:
+                    discovered_report = owner_report(discovered)
+                except RepositoryContextRequired:
+                    discovered_report = None
+                if discovered_report is not None:
+                    context_from_owner(discovered_report)
     root_text = str(root)
     if any(ord(character) < 32 for character in root_text):
         raise ConfigurationError("service configuration root contains control characters")
@@ -250,10 +280,50 @@ def runtime_enabled(cwd: str | None = None) -> bool:
     machine = load_global_config(strict=True)
     _validate_config_data(repository, "repository vault configuration")
     _validate_config_data(machine, "global vault configuration")
-    result = compose_preferences(
-        cwd, repository, machine, {},
-        repository_directory=path.parent if path is not None else None, strict=True,
-    )
+    from configuration_context import RepositoryContextRequired
+
+    from .repo_discovery import eligible_discovered_repo
+
+    def _discovered_enabled() -> bool | None:
+        if path is not None:
+            return None
+        discovered = eligible_discovered_repo(cwd, global_data=machine, strict=True)
+        if discovered is None:
+            return None
+        try:
+            composed = compose_preferences(
+                str(discovered.path), discovered.values, machine, {},
+                repository_directory=discovered.path, strict=True,
+            )
+        except RepositoryContextRequired:
+            composed = None
+        if composed is not None:
+            return cast(bool, composed["values"]["enabled"])
+        if "enabled" in machine:
+            return cast(bool, machine["enabled"])
+        return True
+
+    try:
+        result = compose_preferences(
+            cwd, repository, machine, {},
+            repository_directory=path.parent if path is not None else None, strict=True,
+        )
+    except RepositoryContextRequired:
+        discovered_flag = _discovered_enabled()
+        if discovered_flag is not None:
+            return discovered_flag
+        if "enabled" in machine:
+            return cast(bool, machine["enabled"])
+        if "enabled" in repository:
+            return cast(bool, repository["enabled"])
+        raise
     if result is not None:
         return cast(bool, result["values"]["enabled"])
-    return cast(bool, machine.get("enabled", repository.get("enabled", False)))
+    discovered_flag = _discovered_enabled()
+    if discovered_flag is not None:
+        return discovered_flag
+    if "enabled" in machine:
+        return cast(bool, machine["enabled"])
+    if "enabled" in repository:
+        return cast(bool, repository["enabled"])
+    return False

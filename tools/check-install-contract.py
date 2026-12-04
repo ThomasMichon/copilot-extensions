@@ -106,17 +106,11 @@ FORBIDDEN_TRAMPOLINE = re.compile(
     re.IGNORECASE,
 )
 
-# Session-start runtime-reconcile invariant: every Python runtime plugin (it
-# installs a ~/.local/bin binstub) MUST wire a sessionStart hook that reconciles
-# that runtime at launch, so a `copilot plugin update` redeploys the binstub
-# without a manual reinstall. Detected structurally: plugin.json "hooks" -> a
-# hooks file with a non-empty hooks.sessionStart whose command runs a
-# `bootstrap-check`. See docs/install-contract.md § "Runtime self-reconcile".
-#
-# The baseline is now EMPTY -- every runtime plugin complies (dotfiles#779 burned
-# it down). Do NOT add plugins here to silence the check: wire the hook instead.
-# This set exists only as the explicit, greppable seam for a deliberate,
-# time-boxed exemption should one ever be genuinely needed.
+# Session-start bootstrap-check sunset invariant: explicit setup/update and
+# Worktree Manager own runtime installation and updates. Runtime plugins MUST
+# NOT wire `bootstrap-check` (or `bootstrap-check.admission`) in `hooks.json`
+# `sessionStart`; cold-starting per-plugin installers/version-checks on session
+# launch creates a multi-process startup storm.
 EXEMPT_SESSION_HOOK: frozenset[str] = frozenset()
 
 # Thread-A self-provision invariant (dotfiles#1393): every Python runtime plugin's
@@ -138,50 +132,26 @@ BASELINE_NO_STAMP_PS1: frozenset[str] = frozenset()
 
 
 def _session_hook_problem(plugin: Path) -> str | None:
-    """Return a violation string if a runtime plugin lacks the sessionStart
-    reconcile hook, else None."""
+    """Return a violation string if a runtime plugin wires a legacy
+    ``bootstrap-check`` hook in ``sessionStart`` or declares an unreadable hooks
+    file, else None."""
     try:
         data = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
     except Exception:
-        return "plugin.json unreadable (cannot verify sessionStart reconcile hook)"
-    try:
-        invocation = json.loads(
-            (plugin / "payload-invocation.json").read_text(encoding="utf-8")
-        )
-    except Exception:
-        invocation = {}
-    if invocation.get("sessionStartBootstrap") is False:
-        dispatcher = invocation.get("payloadDispatcher")
-        if not isinstance(invocation.get("catalogGate"), str) or not invocation[
-            "catalogGate"
-        ]:
-            return (
-                "sessionStartBootstrap false requires a fail-closed catalogGate"
-            )
-        if not isinstance(dispatcher, dict) or not all(
-            isinstance(dispatcher.get(platform), str)
-            and dispatcher[platform]
-            for platform in ("posix", "windows")
-        ):
-            return (
-                "sessionStartBootstrap false requires gated payload dispatchers "
-                "for both platforms"
-            )
-        return None
+        return "plugin.json unreadable (cannot verify sessionStart hooks)"
     hooks_ref = data.get("hooks")
     if not hooks_ref:
-        return ('no sessionStart runtime-reconcile hook -- set plugin.json "hooks" to a '
-                "hooks file with a sessionStart bootstrap-check (docs/install-contract.md "
-                "\u00a7 'Runtime self-reconcile')")
+        return None
     try:
         hooks_doc = json.loads((plugin / hooks_ref).read_text(encoding="utf-8"))
     except Exception:
         return f"hooks file '{hooks_ref}' is missing or unreadable"
     session = (hooks_doc.get("hooks") or {}).get("sessionStart")
-    if not session:
-        return f"hooks file '{hooks_ref}' has no sessionStart entry"
-    if "bootstrap-check" not in json.dumps(session):
-        return "sessionStart hook does not run a bootstrap-check runtime reconcile"
+    if session and "bootstrap-check" in json.dumps(session):
+        return (
+            "sessionStart hook must not run bootstrap-check; explicit "
+            "setup/update and Manager own runtime installation"
+        )
     return None
 
 

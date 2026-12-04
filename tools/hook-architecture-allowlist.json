@@ -1,9 +1,5 @@
 {
   "entries": {
-    "plugins/agent-bridge/scripts/bootstrap-check.sh": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
-    },
     "plugins/agent-bridge/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
@@ -24,10 +20,6 @@
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
     },
-    "plugins/agent-containers/scripts/bootstrap-check.sh": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
-    },
     "plugins/agent-containers/scripts/register-bridge-provider.sh": {
       "status": "pending-conversion",
       "reason": "Provider registration starts Python; port it to native shell or have the installer publish the registration."
@@ -39,14 +31,6 @@
     "plugins/agent-containers/scripts/write-session-guidance.sh": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-dispatch/scripts/bootstrap-check.ps1": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
-    },
-    "plugins/agent-dispatch/scripts/bootstrap-check.sh": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
     },
     "plugins/agent-dispatch/scripts/register-bridge-provider.sh": {
       "status": "pending-conversion",
@@ -88,14 +72,6 @@
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
     },
-    "plugins/agent-mcp/scripts/bootstrap-check.ps1": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
-    },
-    "plugins/agent-mcp/scripts/bootstrap-check.sh": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
-    },
     "plugins/agent-mcp/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
@@ -123,14 +99,6 @@
     "plugins/agent-ssh/scripts/write-session-guidance.sh": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/agent-vault/scripts/bootstrap-check.ps1": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
-    },
-    "plugins/agent-vault/scripts/bootstrap-check.sh": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
     },
     "plugins/agent-vault/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
@@ -175,14 +143,6 @@
     "plugins/ai-attribution/scripts/write-session-guidance.sh": {
       "status": "pending-conversion",
       "reason": "Session guidance is computed in Python at hook time; move it to a file the owning service publishes and read it natively."
-    },
-    "plugins/budget-guidance/scripts/bootstrap-check.ps1": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
-    },
-    "plugins/budget-guidance/scripts/bootstrap-check.sh": {
-      "status": "pending-conversion",
-      "reason": "Bootstrap check starts Python; port the check to native shell and start the installer only fire-and-forget."
     },
     "plugins/budget-guidance/scripts/write-session-guidance.ps1": {
       "status": "pending-conversion",
