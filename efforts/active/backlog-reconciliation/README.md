@@ -6079,6 +6079,13 @@ sources, transferring owners or turning partial/planning gains into completion.
   #5665 handoff remains separate from documentary publication.
 - [ ] Verify and publish supported dispositions, preserving source versus
   release versus rollout distinctions and all active ownership.
+  The [namespace source completion](journal/2026/12.03-namespace-source-completion-and-retained-hooks.md)
+  independently verifies #15321 CLOSED/COMPLETED for actual #15337 delivery,
+  preserving its prior discussion and one spent final unit. The complete
+  21:14:57 PST observation is 638 OPEN, 278 original and 360 inflow:
+  exactly #15310/#15321 departed since 640, with no arrivals or external
+  departures. #15328's four residuals and #15324's unproven native-failure
+  cause remain actionable; all fifteen parent gates remain OPEN.
   The [bounded current-source completion](journal/2026/12.03-bounded-current-source-completions.md)
   independently verifies #15295 and #15297 CLOSED/COMPLETED for actual
   #15296/#15299 delivery, with one spent final unit and credit each.
