@@ -627,6 +627,11 @@ class _EventsMixin:
 
         The stored value never regresses: a smaller or duplicate ack is
         ignored. Returns the cursor value in effect after the call.
+
+        A plain ack carries no history generation. While the caller's cursor
+        is invalidated, an ack at or below the replaced head may come from a
+        stream still draining the old history, so it is ignored and the
+        invalidation kept: replaying is safe, skipping is not.
         """
         self = cast("Database", self)
         with self._write_lock:
@@ -637,6 +642,13 @@ class _EventsMixin:
                 (caller_id, session_id),
             ).fetchone()
             current = row["last_acked_id"] if row else 0
+            fence = conn.execute(
+                "SELECT prior_head_id FROM delivery_cursor_invalidations "
+                "WHERE caller_id=? AND session_id=?",
+                (caller_id, session_id),
+            ).fetchone()
+            if fence is not None and last_acked_id <= fence["prior_head_id"]:
+                return int(current)
             new_val = max(current, last_acked_id)
             conn.execute(
                 "INSERT INTO delivery_cursors "

@@ -93,6 +93,8 @@ class InheritedRefresh:
                     yield current
         finally:
             db._write_lock.release()
+        if self.target.session.event_log is not None:
+            self.target.session.event_log.invalidate_replaced_cursors()
 
     @contextmanager
     def _if_durable_current(self, db: Database) -> Iterator[bool]:

@@ -597,3 +597,43 @@ async def test_plain_reader_rewinds_onto_a_shorter_refreshed_history(tmp_db: Dat
         following = await asyncio.wait_for(anext(events), 1)
         assert following.startswith("id: 3\n") and "next" in following
     assert session.subscriber_count == 0
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_plain_reader_replays_a_shorter_refreshed_history(tmp_db: Database) -> None:
+    sid = "worker"
+    tmp_db.create_session(sid, sid, None, ".", "local", "running", 1.0)
+    writer = EventLog(db=tmp_db, session_id=sid)
+    for text in ("one", "two", "three"):
+        writer.append("agent_message", {"text": text})
+    tmp_db.flush()
+    mgr = _passive_manager(tmp_db)
+    session = mgr.get_session(sid)
+    assert session is not None and session.event_log is not None
+    session.awaiting_maintenance_refresh = True
+    writer.rebuild([("agent_message", {"text": "new-one"}), ("agent_message", {"text": "new-two"})])
+    # A reader still draining the old history acknowledges its old head.
+    assert tmp_db.set_cursor("reader", sid, 3, 1.0) == 3
+    row = tmp_db.get_session(sid)
+    assert row is not None
+    prepared = InheritedRefresh.read(tmp_db, row, None, target=RefreshTarget.capture(session))
+    assert prepared is not None
+    mgr._rehydrate(merge=True, session_id=sid, prepared=prepared)
+    assert session.event_log.latest_id == 2
+    assert tmp_db.get_cursor("reader", sid) == 0
+    # A late ack from the old stream cannot re-advance past the replacement.
+    assert tmp_db.set_cursor("reader", sid, 3, 2.0) == 0
+    start = tmp_db.get_cursor("reader", sid)
+    raw = _sse_event_stream(session, start, server=None, is_disconnected=None, mgr=mgr, heartbeat_interval=0.2)
+    async with aclosing(cast(AsyncGenerator[str, None], raw)) as events:
+        replayed = [await asyncio.wait_for(anext(events), 1) for _ in range(2)]
+        assert replayed[0].startswith("id: 1\n") and "new-one" in replayed[0]
+        assert replayed[1].startswith("id: 2\n") and "new-two" in replayed[1]
+        session.event_log.append("agent_message", {"text": "next"})
+        following = await asyncio.wait_for(anext(events), 1)
+        assert following.startswith("id: 3\n") and "next" in following
+        session.event_log.append("agent_message", {"text": "beyond"})
+        assert (await asyncio.wait_for(anext(events), 1)).startswith("id: 4\n")
+    # An ack beyond the replaced head can only name the replacement history.
+    assert tmp_db.set_cursor("reader", sid, 4, 3.0) == 4
+    assert tmp_db.get_cursor_state("reader", sid)["invalidation"] is None
