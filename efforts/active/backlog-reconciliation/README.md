@@ -6310,6 +6310,12 @@ sources, transferring owners or turning partial/planning gains into completion.
   accepted receiving relation, implementation assignment or closure is claimed.
 - [ ] Coalesce thematic duplicates into canonical issues and existing efforts;
   transfer explicit residual checklists before closing superseded reports.
+  The [five existing-receiver correspondences](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-existing-receiver-correspondences-verified)
+  independently retain #438/#1087/#2070/#3959/#5558 in whole current OPEN
+  #6389 and all 23 comments. Only those documentary gaps resolve: 43 primary
+  and seven other marker leads remain. #777's separate immutable-generation
+  receiver is still unverified. No issue update, closure credit, final unit,
+  product result or custody change follows; all fifteen parent gates stay OPEN.
   The [#3947 size-policy receiving](../sessionstart-static-dynamic-conformance/context-size-policy-acceptance.md)
   merged in #15393. All six actual blobs match the reviewed head; the complete
   499-line Active home and finite annex were read back, retaining all seven
@@ -7967,6 +7973,12 @@ incumbent parent check state remains unchanged.
   secondary, metadata-only or unread-source gaps. The index does not prove
   unmarked-closure completeness; all universal scope and verification
   obligations remain open, with no issue effects or renewed final units.
+  Its [later whole-receiver comparison](journal/2026/12.02-historical-explanations-and-receiving-gaps.md#december-3-five-existing-receiver-correspondences-verified)
+  supports five further explanations after the separately verified #3947
+  amendment: 157 supported explanations and fifty particular leads remain.
+  The earlier 151/56 frame is historical, not a current remainder.
+  Unmarked coverage, historical procedure attribution and every universal
+  gate stay OPEN; neither issue writes nor new closure credit accompanies it.
 - [ ] Each newly researched or mutated issue, including a transfer target, has
   current collaborator-author eligibility or qualifies under the narrow
   fulfilled-third-party request rule or the approved repository-automation

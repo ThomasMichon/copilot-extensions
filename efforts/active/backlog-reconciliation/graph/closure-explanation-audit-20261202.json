@@ -2,7 +2,7 @@
   "schema": "backlog-reconciliation.closure-explanation-audit",
   "version": 1,
   "date": "2026-12-02",
-  "scope": "A finite historical-explanation audit tranche and one later verified current-receiving reconciliation, not universal campaign coverage or new technical acceptance.",
+  "scope": "A finite historical-explanation audit tranche, one later verified current-home amendment and five independently verified existing-receiver correspondences, not universal campaign coverage or new technical acceptance.",
   "later_outcome_date": "2026-12-03",
   "journal": "../journal/2026/12.02-historical-explanations-and-receiving-gaps.md",
   "completed_explanations": [
@@ -12,12 +12,12 @@
     7942, 8410, 8551, 8566, 8682, 8972, 9862, 9916
   ],
   "not_planned_explanations": [
-    229, 433, 580, 841, 873, 1012, 1100, 1103, 1110, 1246,
-    1488, 1615, 1666, 2060, 2339, 2422, 2475, 2567, 2798, 2816,
+    229, 433, 438, 580, 841, 873, 1012, 1087, 1100, 1103, 1110, 1246,
+    1488, 1615, 1666, 2060, 2070, 2339, 2422, 2475, 2567, 2798, 2816,
     2877, 2974, 3002, 3004, 3005, 3369, 3582, 3789, 3791, 3941,
-    3942, 3947, 3962, 3963, 4046, 4097, 4101, 4117, 4138, 4175, 4186,
+    3942, 3947, 3959, 3962, 3963, 4046, 4097, 4101, 4117, 4138, 4175, 4186,
     4194, 4199, 4233, 4274, 4411, 4496, 4744, 4960, 5001, 5003,
-    5063, 5140, 5245, 5257, 5302, 5493, 5557, 5574, 5598, 5664,
+    5063, 5140, 5245, 5257, 5302, 5493, 5557, 5558, 5574, 5598, 5664,
     5675, 5683, 5686, 5703, 5861, 5890, 5896, 5910, 5941, 5954,
     6004, 6026, 6060, 6068, 6093, 6132, 6184, 6185, 6186, 6187,
     6189, 6239, 6269, 6301, 6424, 6462, 6660, 6662, 6681, 6747,
@@ -41,14 +41,14 @@
     "initial_leads_outside_registered_audit_union": 669,
     "remaining_leads_outside_registered_audit_union": [
       2155, 1584, 2711, 2715, 2714, 2717, 2713,
-      2710, 2716, 2712, 3973, 5558, 3331, 1181, 1087,
+      2710, 2716, 2712, 3973, 3331, 1181,
       1195, 907, 1238, 2599, 910, 2386, 1859, 2523,
       1645, 2437, 2628, 2404, 2053, 2749, 544, 2726,
-      2477, 543, 2070, 2649, 1632, 4585, 3959, 777,
-      1663, 2062, 399, 2597, 438, 2221, 2385, 2396,
+      2477, 543, 2649, 1632, 4585, 777,
+      1663, 2062, 399, 2597, 2221, 2385, 2396,
       403, 358, 2583, 2660, 4035, 2256, 1918, 2914
     ],
-    "remaining_primary_receiving_gaps": 48,
+    "remaining_primary_receiving_gaps": 43,
     "remaining_secondary_receiving_gaps": [2062, 2256, 1918],
     "remaining_metadata_only_exclusions": [2155, 1584, 4585],
     "remaining_unread_source_hold": [4035],
@@ -64,6 +64,41 @@
       "not_metadata_only_or_name_based_coverage": true
     }
   ],
+  "later_existing_receiver_audit": {
+    "issues": [438, 1087, 2070, 3959, 5558],
+    "actual_receiver": 6389,
+    "actual_receiver_state": "OPEN",
+    "new_whole_primary_originals_read": [438, 777, 1087, 2070, 3959],
+    "new_complete_primary_comments_read": 7,
+    "reused_prior_whole_primary_and_discussion": [5558],
+    "new_whole_receiver_originals_read": 1,
+    "new_complete_receiver_comments_read": 23,
+    "complete_current_roster_members": 15,
+    "actual_original_and_all_comment_editor_histories_qualified": true,
+    "current_primary_and_receiver_generations_verified": true,
+    "not_additive_new_identity_coverage": true,
+    "not_new_whole_effort_home_qualification": true,
+    "specific_retained_rows": {
+      "438": 3,
+      "1087": 5,
+      "2070": 5,
+      "3959": 7,
+      "5558": 7
+    },
+    "unresolved_other_lane": {
+      "issue": 777,
+      "verified_receiver_lane": "listener survival in 6389",
+      "unverified_receiver": 5472,
+      "distinct_implementation_owners": [7028, 7029],
+      "whole_original_gap_resolved": false
+    },
+    "historical_documentary_gap_resolutions": 5,
+    "issue_effects": 0,
+    "new_retirement_credits": 0,
+    "new_completion_check_units": 0,
+    "not_product_completion_or_historical_procedure_compliance": true,
+    "not_source_hold_release_or_resource_transfer": true
+  },
   "effects": {
     "issue_comments": 0,
     "issue_state_changes": 0,
