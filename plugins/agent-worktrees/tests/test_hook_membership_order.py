@@ -24,7 +24,7 @@ from test_status_monitor import _elect_monitor_for_one_iteration
     ("nativeToolMutation", False), ("nativeToolBatchMutation", False),
     ("shellToolMutation", False), ("mixedToolBatchMutation", False),
     ("sessionStart", False), ("sessionEnd", False),
-    ("preToolUse", True), ("nativeToolMutation", True),
+    ("preToolUse", True), ("postToolUse", True), ("nativeToolMutation", True),
 ])
 def test_managed_hook_membership_precedes_busy_policy_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, admitted: bool,
@@ -54,10 +54,13 @@ def test_managed_hook_membership_precedes_busy_policy_lock(
     monkeypatch.setattr(m, "_runtime_superseded", lambda **kw: False)
     monkeypatch.setattr(m, "_monitor_sweep", lambda *a, **k: pytest.fail("unexpected sweep"))
     monkeypatch.setattr(time, "sleep", lambda *a: None)
-    monkeypatch.setattr(
-        m, "_resident_hook_decision",
-        lambda *a, **k: pytest.fail("policy must not run while its state lock is held"),
-    )
+    def decision(request_kind: str, *a: Any, **k: Any) -> dict[str, Any]:
+        if request_kind != "preToolUse":
+            pytest.fail("policy must not run while its state lock is held")
+        events.append("policy")
+        return {"additionalContext": "evaluated"}
+
+    monkeypatch.setattr(m, "_resident_hook_decision", decision)
 
     class Governance:
         def recheck(self, checkpoint: str) -> dict[str, str]:
@@ -124,7 +127,11 @@ def test_managed_hook_membership_precedes_busy_policy_lock(
     else:
         reply = replies[0]
         assert isinstance(reply, dict)
-        if admitted:
+        if admitted and kind == "preToolUse":
+            # Pre-tool policy reads no state_lock-guarded state.
+            assert events == ["membership", "policy"]
+            assert reply["result"] == {"additionalContext": "evaluated"}
+        elif admitted:
             assert events == ["membership", "lock"]
             assert reply["fallback"] is True
         else:
