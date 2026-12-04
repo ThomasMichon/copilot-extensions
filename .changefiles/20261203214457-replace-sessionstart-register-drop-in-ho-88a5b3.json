@@ -1,0 +1,9 @@
+{
+  "comment": "Replace sessionStart register-* drop-in hooks with cached on-demand active-plugin discovery (#15384)",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "minor"
+    }
+  ]
+}

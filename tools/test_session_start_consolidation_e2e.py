@@ -421,5 +421,185 @@ class TestPhase1BootstrapCheckSunsetE2E(unittest.TestCase):
             self.assertIn("Worktree Manager", res.stderr)
 
 
+class TestPhase2OnDemandDropInDiscoveryE2E(unittest.TestCase):
+    """End-to-end regression guards for Phase 2 cached on-demand discovery (#15384)."""
+
+    def test_zero_register_dropin_hooks_and_templates_preserved(self) -> None:
+        marketplace = json.loads(MARKETPLACE_JSON.read_text(encoding="utf-8"))
+        retired = (
+            "register-bridge-provider",
+            "register-cold-store-provider",
+            "register-dispatch-companion",
+        )
+        offenders: list[str] = []
+        for entry in marketplace.get("plugins", []):
+            name = str(entry["name"])
+            plugin_dir = REPO / str(entry["source"])
+            manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+            hooks_rel = manifest.get("hooks")
+            if not hooks_rel:
+                continue
+            hooks_doc = json.loads((plugin_dir / hooks_rel).read_text(encoding="utf-8"))
+            session_start = (hooks_doc.get("hooks") or {}).get("sessionStart") or []
+            serialized = json.dumps(session_start)
+            if any(token in serialized for token in retired):
+                offenders.append(name)
+        self.assertEqual(
+            offenders,
+            [],
+            f"Plugins still wiring retired register-* hooks in sessionStart: {offenders}",
+        )
+        for plugin in ("agent-codespaces", "agent-containers", "agent-dispatch"):
+            self.assertTrue(
+                (PLUGINS_DIR / plugin / "references" / "bridge-provider.json").is_file(),
+                f"{plugin} must keep references/bridge-provider.json",
+            )
+        self.assertTrue(
+            (PLUGINS_DIR / "agent-logger" / "references" / "cold-store-provider.json").is_file()
+        )
+        self.assertTrue(
+            (PLUGINS_DIR / "agent-ssh" / "references" / "agent-dispatch" / "registrar").is_dir()
+        )
+
+        checker = _load_module(
+            "check_install_contract_p2_e2e", REPO / "tools" / "check-install-contract.py"
+        )
+        with tempfile.TemporaryDirectory(prefix="ce-p2-contract-") as raw_tmp:
+            bad = Path(raw_tmp) / "bad-plugin"
+            bad.mkdir()
+            (bad / "plugin.json").write_text(
+                json.dumps({"name": "bad-plugin", "hooks": "hooks.json"}), encoding="utf-8"
+            )
+            (bad / "hooks.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "hooks": {
+                            "sessionStart": [
+                                {
+                                    "type": "command",
+                                    "bash": "bash scripts/register-bridge-provider.sh",
+                                    "powershell": "& scripts\\register-bridge-provider.ps1",
+                                    "timeoutSec": 10,
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            problem = checker._session_hook_problem(bad)
+            self.assertIsNotNone(problem)
+            self.assertIn("register-bridge-provider", str(problem))
+
+    def test_bridge_and_dispatch_discover_active_plugins_without_dropins_e2e(self) -> None:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        lib_srcs = sorted(
+            str(lib / "src") for lib in (REPO / "libs").iterdir() if (lib / "src").is_dir()
+        )
+        pythonpath = os.pathsep.join(
+            [
+                str(PLUGINS_DIR / "agent-bridge" / "src"),
+                str(PLUGINS_DIR / "agent-dispatch" / "src"),
+                *lib_srcs,
+            ]
+        )
+        probe = r"""
+import json, os, sys
+from pathlib import Path
+from dropin_registry import EntryDecision, ScanAuthority
+from plugin_activation import ActivationReport, ActivePlugin
+
+home = Path(os.environ["HOME"])
+repo = Path(os.environ["CE_REPO_ROOT"])
+plugins_dir = repo / "plugins"
+bridge_cfg = home / ".agent-bridge"
+bridge_cfg.mkdir(parents=True, exist_ok=True)
+dispatch_dir = home / ".agent-dispatch"
+dispatch_dir.mkdir(parents=True, exist_ok=True)
+os.environ["AGENT_BRIDGE_CONFIG_DIR"] = str(bridge_cfg)
+os.environ["AGENT_DISPATCH_INSTALL_DIR"] = str(dispatch_dir)
+
+def mk_activation(names):
+    decisions = {}
+    for name in names:
+        root = (plugins_dir / name).resolve()
+        source = f"{name}@copilot-extensions"
+        decisions[source] = EntryDecision.active(
+            ActivePlugin(source=source, name=name, marketplace="copilot-extensions", root=root, scopes=("global",))
+        )
+    return ActivationReport(authority=ScanAuthority.COMPLETE, decisions=decisions)
+
+# 1. agent-bridge namespace providers (zero providers.d files!)
+from agent_bridge import provider_sources
+provider_sources.clear_provider_discovery_cache()
+ns_calls = 0
+def fake_ns_resolve():
+    global ns_calls
+    ns_calls += 1
+    return mk_activation(["agent-codespaces", "agent-containers", "agent-dispatch"])
+provider_sources.resolve_active_plugins = fake_ns_resolve
+r1 = provider_sources.scan_provider_registry()
+r2 = provider_sources.scan_provider_registry()
+assert ns_calls == 1, f"expected cached hit, got {ns_calls}"
+assert r2 is r1
+assert sorted(r1.manifests) == ["codespace", "container", "dispatch"], sorted(r1.manifests)
+assert r1.findings == (), r1.findings
+
+# 2. agent-bridge cold-store providers (zero cold-store-providers.d files!)
+from agent_bridge import cold_store_sources
+cold_store_sources.clear_cold_store_discovery_cache()
+cs_calls = 0
+def fake_cs_resolve():
+    global cs_calls
+    cs_calls += 1
+    return mk_activation(["agent-logger"])
+cold_store_sources.resolve_active_plugins = fake_cs_resolve
+c1 = cold_store_sources.scan_cold_store_registry()
+c2 = cold_store_sources.scan_cold_store_registry()
+assert cs_calls == 1, f"expected cached hit, got {cs_calls}"
+assert c2 is c1
+assert list(c1.manifests) == ["session-fetch"], list(c1.manifests)
+assert c1.findings == (), c1.findings
+
+# 3. agent-dispatch registrar companions (zero registrar.d files!)
+from agent_dispatch import registrar_registry
+registrar_registry.clear_registrar_discovery_cache()
+reg_calls = 0
+def fake_reg_resolve():
+    global reg_calls
+    reg_calls += 1
+    return mk_activation(["agent-ssh"])
+registrar_registry.resolve_active_plugins = fake_reg_resolve
+d1 = registrar_registry.scan_registrar_registry()
+d2 = registrar_registry.scan_registrar_registry()
+assert reg_calls == 1, f"expected cached hit, got {reg_calls}"
+assert d2 is d1
+decl_names = [d.declaration.name for d in d1.declarations]
+assert "agent-ssh-dtssh-host" in decl_names, decl_names
+assert d1.findings == (), d1.findings
+print(json.dumps({"ok": True, "namespaces": sorted(r1.manifests), "cold_store": list(c1.manifests), "registrars": decl_names}))
+"""
+        with tempfile.TemporaryDirectory(prefix="ce-p2-e2e-") as raw_tmp:
+            home = Path(raw_tmp) / "home"
+            home.mkdir()
+            env = _base_subprocess_env(home)
+            env["PYTHONPATH"] = pythonpath
+            env["CE_REPO_ROOT"] = str(REPO)
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", probe],
+                cwd=home,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                creationflags=creationflags,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            payload = json.loads(res.stdout)
+            self.assertTrue(payload["ok"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
