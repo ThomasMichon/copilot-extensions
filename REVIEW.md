@@ -178,7 +178,9 @@ specifically when reviewing a pull request, not a replacement for them.
     entries that multiply cold-shell spawns.
   - **`preToolUse` and `postToolUse` hot paths:** require a tight `matcher`
     kept in sync with handled tool names; flag synchronous Python, `uv`,
-    network, or `git` history spawns on tool invocations; require bounded
+    network, or `git` history spawns on tool invocations (except an allowlisted
+    `binstub-runtime` policy call bounded per
+    `docs/patterns/hook-architecture.md#allowed-exceptions`); require bounded
     timeouts, minimal I/O, and safe degraded responses (`{}` or no-op) when a
     backing daemon or published file is missing or busy.
   - **`extension.mjs` readiness and isolation:** flag synchronous filesystem
