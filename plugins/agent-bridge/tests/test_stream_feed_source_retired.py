@@ -69,3 +69,57 @@ def test_stream_feed_ends_when_the_event_source_is_retired(
     err = capsys.readouterr().err
     assert "Session s1 is unavailable" in err
     assert "[RETRY]" not in err
+
+
+class _HandoffClient(_Client):
+    """``s1`` retires its source; ``s2`` is the live successor and completes a turn."""
+
+    def __init__(self, *, handoff: bool) -> None:
+        super().__init__()
+        self.handoff = handoff
+        self.streamed: list[str] = []
+        self.successor_settled = False
+
+    def stream_events(
+        self, sid: str, *, after: int = 0, caller_id: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        self.streamed.append(sid)
+        if sid == "s1":
+            events = [{"id": "1", "event": "session_handoff", "data": {"rolled_to": "s2"}}] if self.handoff else []
+            events.append({"id": "", "event": "bridge_control",
+                           "data": {"code": "source_unavailable", "message": "retired"}})
+            return iter(events)
+        return self._successor_turn()
+
+    def _successor_turn(self) -> Iterator[dict[str, Any]]:
+        yield {"id": "1", "event": "agent_message", "data": {"text": "done"}}
+        self.successor_settled = True
+        yield {"id": "2", "event": "turn_complete", "data": {}}
+
+    def get_session(self, sid: str) -> dict[str, str]:
+        return {"status": "idle" if sid == "s2" and self.successor_settled else "running"}
+
+
+def _successor_lookup(
+    client: Any, target: str, *, prior_session_id: str | None = None,
+    require_successor: bool = False, grace_s: float | None = None,
+) -> str | None:
+    # Inventory still projects the retired predecessor until a successor is required.
+    if not require_successor:
+        return "s1"
+    return None if prior_session_id == "s2" else "s2"
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_followed_reader_switches_to_the_successor_when_the_source_retires(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], handoff: bool,
+) -> None:
+    monkeypatch.setattr(m, "_RECONNECT_BACKOFF", 0)
+    monkeypatch.setattr(m, "_STREAM_404_GRACE_S", 0.0)
+    monkeypatch.setattr(m, "_wait_for_worktree_read_target", _successor_lookup)
+    client = _HandoffClient(handoff=handoff)
+    result = _stream_feed(client, "s1", caller_id=None, renderer=_Renderer(), command_timeout=0,
+                          follow_handle="tree")
+    assert result == "complete"
+    assert client.streamed == ["s1", "s2"]
+    assert "continuing to follow" in capsys.readouterr().err
