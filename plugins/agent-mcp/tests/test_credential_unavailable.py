@@ -117,7 +117,7 @@ async def test_command_failure_records_reason_without_stderr() -> None:
     })
     assert await inj.child_env() == {}
     assert inj.last_failure is not None
-    assert inj.last_failure.startswith("auth command failed (exit 3): ")
+    assert inj.last_failure == "auth command failed (exit 3)"
     assert "do-not-leak" not in inj.last_failure
 
 
@@ -233,8 +233,39 @@ async def test_configured_auth_failure_is_not_sent_anonymously() -> None:
     assert len(received) == 1
     assert received[0]["id"] == 3
     assert received[0]["error"]["message"].startswith(
-        "credential unavailable for 'command' auth: auth command failed (exit 2): "
+        "credential unavailable for 'command' auth: auth command failed (exit 2)"
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang helper")
+@pytest.mark.parametrize(("body", "reason"), [
+    ("exit 2", "auth command failed (exit 2)"),
+    ("exit 0", "auth command returned no token"),
+    ("exec sleep 60", "auth command timed out (1s)"),
+    (None, "auth command not found on PATH"),
+])
+async def test_command_failure_reply_never_discloses_helper_path(
+        tmp_path: Path, body: str | None, reason: str) -> None:
+    private = tmp_path / "private-account-dir"
+    private.mkdir()
+    helper = private / "mint-helper"
+    if body is not None:
+        helper.write_text(f"#!/bin/sh\n{body}\n")
+        helper.chmod(0o755)
+    cfg = parse_config({
+        "server": {"type": "http", "url": _URL},
+        "auth": {"kind": "command", "command": [str(helper)], "parse": "raw"},
+        "timeout": 1,
+    })
+    t = HttpTransport(cfg, build_injector(cfg))
+    received: list[dict[str, Any]] = []
+    t.on_message(received.append)
+    await t.send({"jsonrpc": "2.0", "id": 9, "method": "initialize"})
+    assert len(received) == 1
+    message = received[0]["error"]["message"]
+    assert message.startswith(f"credential unavailable for 'command' auth: {reason}")
+    assert "private-account-dir" not in message
+    assert str(tmp_path) not in message
 
 
 async def test_hung_source_fails_as_credential_error_within_equal_request_deadline(
@@ -267,7 +298,7 @@ async def test_hung_source_fails_as_credential_error_within_equal_request_deadli
             message = str(raised.value)
             assert "did not respond within" not in message
             assert message.startswith("tools/list: credential unavailable for 'command' "
-                                      "auth: auth command timed out (1s): ")
+                                      "auth: auth command timed out (1s)")
     assert posts == []  # never sent anonymously
     pids = _helper_pids(marker)
     assert len(pids) == 1  # the second request used the negative cache
@@ -379,7 +410,7 @@ async def test_cancelled_acquisition_is_negatively_cached_and_reaped(tmp_path: P
     with pytest.raises(asyncio.CancelledError):
         await task
     assert inj.last_failure is not None
-    assert inj.last_failure.startswith("auth command cancelled before completing: ")
+    assert inj.last_failure == "auth command cancelled before completing"
     assert await inj.headers() == {}  # negative cache: helper not re-run
     pids = _helper_pids(marker)
     assert len(pids) == 1
@@ -519,4 +550,4 @@ async def test_long_lived_code_mode_catalog_reports_credential_failure() -> None
     assert "result" not in sent[0]
     assert sent[0]["error"]["data"] == {"agentMcp": "credential-unavailable"}
     assert sent[0]["error"]["message"].startswith(
-        "credential unavailable for 'command' auth: auth command failed (exit 2): ")
+        "credential unavailable for 'command' auth: auth command failed (exit 2)")

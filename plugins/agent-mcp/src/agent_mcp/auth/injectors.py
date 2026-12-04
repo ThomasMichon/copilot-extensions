@@ -449,6 +449,10 @@ class CommandInjector(TokenInjector):
         clean exit whose output merely lacks a token is **not** a hard failure
         (returns ``(None, False)``), so repair never fires on a well-behaved-but-
         empty response.
+
+        ``last_failure`` can reach MCP client replies, so it names only the neutral
+        "auth command"; the resolved helper path (which may reveal private
+        directory or account names) stays in the local log.
         """
         proc: asyncio.subprocess.Process | None = None
         try:
@@ -467,7 +471,7 @@ class CommandInjector(TokenInjector):
             )
         except (TimeoutError, asyncio.TimeoutError):
             log.error("auth command timed out (%.0fs): %s", self._timeout, argv[0])
-            self.last_failure = f"auth command timed out ({self._timeout:.0f}s): {argv[0]}"
+            self.last_failure = f"auth command timed out ({self._timeout:.0f}s)"
             # wait_for cancelled communicate() but left the child running -- a
             # hung helper (e.g. an interactive credential prompt) would otherwise
             # leak a process, one per acquisition/401-retry. Reap the whole
@@ -479,12 +483,13 @@ class CommandInjector(TokenInjector):
             # Cancelled by an enclosing deadline before our own timeout fired:
             # record why (the tracked acquisition negative-caches it) and reap
             # the helper tree, shielded so a repeated cancellation can't skip it.
-            self.last_failure = f"auth command cancelled before completing: {argv[0]}"
+            log.warning("auth command cancelled before completing: %s", argv[0])
+            self.last_failure = "auth command cancelled before completing"
             await asyncio.shield(_terminate_tree(proc))
             raise
         except FileNotFoundError:
             log.error("auth command not found on PATH: %s", argv[0])
-            self.last_failure = f"auth command not found on PATH: {argv[0]}"
+            self.last_failure = "auth command not found on PATH"
             return None, True
 
         if proc.returncode != 0:
@@ -494,12 +499,13 @@ class CommandInjector(TokenInjector):
                       proc.returncode, argv[0], self._bound_err(stderr))
             # stderr stays in the log only: the failure reason may be surfaced
             # to the MCP client, and helper diagnostics can be sensitive.
-            self.last_failure = f"auth command failed (exit {proc.returncode}): {argv[0]}"
+            self.last_failure = f"auth command failed (exit {proc.returncode})"
             return None, True
 
         token = self._parse_token(stdout.decode(errors="replace"))
         if not token:
-            self.last_failure = f"auth command returned no token: {argv[0]}"
+            log.warning("auth command returned no token: %s", argv[0])
+            self.last_failure = "auth command returned no token"
         return token, False
 
     async def _run_repair(self) -> bool:
