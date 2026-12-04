@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-12-04 - Exact 227-identity closed-period complement: ten historical explanations, 205 owner contexts and twelve reused current-intake cases; qualified automation publishers and no issue effects](journal/2026/12.04-closed-period-complement.md)
+
 - [2026-12-04 - Verified native-tail intake and existing reviewed cohort correspondence: two primary explanations, two secondary gaps resolved, 169/36 finite frame; no issue effects](journal/2026/12.04-native-tail-and-reviewed-cohort-correspondence.md)
 
 - [2026-12-04 - Actual four-lane conformance receiving, proposed distinct Windows tail and forty retained historical leads; no issue effects](journal/2026/12.04-current-conformance-receiving.md)

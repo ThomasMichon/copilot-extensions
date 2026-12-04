@@ -522,6 +522,16 @@ the non-public approval conversation.
 
 ## Plan
 
+The [closed-period complement](journal/2026/12.04-closed-period-complement.md)
+and [exact 227-identity frame](graph/closed-period-complement-20261204.json)
+separate ten supported existing historical campaign explanations, 205
+owner/source contexts and twelve previously whole current-intake cases.
+Actual reading, unchanged-original reuse and twelve qualified automation
+publisher targets are distinct; no issue, credit, final-unit or product
+effect follows. This does not add to the older-marker **169/36** frame or
+refresh the dated **635-open** observation. All fifteen parent gates remain
+OPEN, including universal unmarked-closure coverage and actual unfinished work.
+
 The [native-tail and reviewed-cohort comparison](journal/2026/12.04-native-tail-and-reviewed-cohort-correspondence.md)
 records two further supported historical explanations (#2649/#2749) and
 two separate secondary documentary receiving resolutions (#2256/#1918).
@@ -6985,6 +6995,14 @@ reserved guidance before renewed research. It does not resolve other
 parent/global gates or declare the Active effort complete.
 
 ## Validation Plan
+
+The [complementary audit's reading and provenance boundaries](journal/2026/12.04-closed-period-complement.md#actual-reading-and-deliberate-reuse)
+retain 214 new whole primary originals/305 comments, thirteen reused whole
+originals, five refreshed owner discussions, one separately reacquired receiver
+and 28 whole PR originals. Exact identity accounting and actual successful
+automation publishers do not certify historical acquisition order, repeat
+spent completion checks, qualify held source/copies or close universal gates.
+All five Plan and ten global Validation items remain OPEN.
 
 The [obsolete-report delivery gates](journal/2026/11.27-obsolete-same-generation-test-report.md#delivery-gates)
 separate qualified report evidence and deliberate source-contract replacement

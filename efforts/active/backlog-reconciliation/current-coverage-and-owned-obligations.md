@@ -7,6 +7,20 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+The [closed-period complementary audit](journal/2026/12.04-closed-period-complement.md)
+and [exact identity/publisher frame](graph/closed-period-complement-20261204.json)
+account for 227 further closed-period identities: ten supported existing
+historical explanations, 205 attributed owner/source contexts and twelve
+previously whole current-intake cases. The new primary reading is 214 whole
+originals and all 305 comments; thirteen unchanged originals are reused,
+five owner discussions refreshed and one current receiver separately
+reacquired. Twelve actual successful publisher targets qualify eleven new
+automation report originals and one recurrence, not bot code or linked source.
+No issue, credit, final-unit, implementation, native or custody effect occurs.
+The separate older-marker **169/36** frame and dated complete **635-open**
+census remain unchanged. All fifteen parent gates remain OPEN; finite
+complement accounting is not universal unmarked-closure or product completion.
+
 The [native-tail and reviewed-cohort comparison](journal/2026/12.04-native-tail-and-reviewed-cohort-correspondence.md)
 records the dated whole-read result: two further primary explanations,
 #2649/#2749, and two separately resolved secondary receiving gaps,
