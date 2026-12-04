@@ -3,6 +3,8 @@
 Canonical contract: [README.md](README.md). Entries are append-only; this thin
 index lists dated checkpoints newest-first.
 
+- [2026-12-03 - Acknowledged namespace source completion, retained hook/native work and complete 638-open observation](journal/2026/12.03-namespace-source-completion-and-retained-hooks.md)
+
 - [2026-12-03 - Three acknowledged bounded source completions, retained useful requests and the separately dated complete 640-open observation](journal/2026/12.03-bounded-current-source-completions.md)
 
 - [2026-12-02 - All 267 typed citation leads accounted, proven automation cases retained, earlier closures distinguished and complete 600-open frame unchanged](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md)
