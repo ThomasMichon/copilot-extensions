@@ -1,0 +1,9 @@
+{
+  "comment": "Remove legacy bootstrap-check fallback from sessionStart hook and update migration verify check",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

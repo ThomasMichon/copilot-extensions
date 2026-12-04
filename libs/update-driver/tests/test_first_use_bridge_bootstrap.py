@@ -1,5 +1,8 @@
 """Actual Bridge hook, independently materialized foundation and native effects."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import json
 import os
@@ -7,23 +10,26 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
+from typing import Any, cast
 
 import agent_procutil
 import pytest
-from update_driver import core, foundation_status, status
+from single_instance_lease.operation import OperationLock, OperationLockedError
+from update_driver import Request, foundation_status, status
 from update_driver.foundation_inputs import PACKAGES, SUPPORT
 from update_driver.foundation_inputs import inspect as inspect_foundation
 
-from test_first_use import primitive
+from test_first_use import primitive as _untyped_primitive
 from test_first_use_bridge import (
     assert_bridge_registration, bridge_service_adapter,
     materialized_bridge as materialized_bridge, set_payload_version,
 )
 from test_first_use_codespaces_bootstrap import hook_command
-from test_first_use_genesis import observe
-from test_first_use_logger import registration_effects
-from test_first_use_pull_requests_command import files
-from test_first_use_vault import cold_environment, native_genesis
+from test_first_use_genesis import observe as _untyped_observe
+from test_first_use_logger import registration_effects as _untyped_registration_effects
+from test_first_use_pull_requests_command import files as _untyped_files
+from test_first_use_vault import cold_environment as _untyped_cold_environment, native_genesis
 from test_first_use_vault_bootstrap import ordinary_receipt, owned_hook, receipt_completed_count
 
 
@@ -38,10 +44,16 @@ pytestmark = [
 ]
 ACKNOWLEDGEMENT = "[agent-bridge] driver launch acknowledgement: "
 REPOSITORY = Path(__file__).resolve().parents[3]
+Owning = tuple[Path, Path, Path]
+primitive = cast(Callable[[Path], Any], _untyped_primitive)
+observe = cast(Callable[..., object], _untyped_observe)
+registration_effects = cast(Callable[[Path], list[dict[str, Any]]], _untyped_registration_effects)
+files = cast(Callable[[Path], Any], _untyped_files)
+cold_environment = cast(Callable[..., dict[str, str]], _untyped_cold_environment)
 
 
 @pytest.fixture
-def bridge_admission_payload(owning_bridge):
+def bridge_admission_payload(owning_bridge: Owning) -> Owning:
     """Real admission code; refusal cases need no copied runtime/dependency graph."""
     payload, installation, project = owning_bridge
     for name in ("hooks.json", "scripts/bootstrap-check.ps1", "scripts/bootstrap-check.sh"):
@@ -54,20 +66,23 @@ def bridge_admission_payload(owning_bridge):
 
 
 @pytest.fixture
-def settle_bootstrap():
-    roots = []
+def settle_bootstrap() -> Iterator[list[tuple[Path, Callable[[], str]]]]:
+    roots: list[tuple[Path, Callable[[], str]]] = []
     yield roots
     for root, diagnostic in roots:
-        observe(lambda: foundation_status(root=root) is None or
-                foundation_status(root=root).state != "running", 900, diagnostic)
+        def foundation_settled(target: Path = root) -> bool:
+            progress = foundation_status(root=target)
+            return progress is None or progress.state != "running"
+
+        observe(foundation_settled, 900, diagnostic)
         observe(lambda: all(item.state not in {"pending", "running"}
                             for item in status(root=root)), 900, diagnostic)
 
-        def released():
-            lock = core.OperationLock(root / "execution.lock")
+        def released() -> bool:
+            lock = OperationLock(root / "execution.lock")
             try:
                 lock.acquire()
-            except core.OperationLockedError:
+            except OperationLockedError:
                 return False
             lock.release()
             return True
@@ -75,7 +90,9 @@ def settle_bootstrap():
         observe(released, 900, diagnostic)
 
 
-def test_materialized_bridge_has_complete_canonical_foundation(materialized_bridge):
+def test_materialized_bridge_has_complete_canonical_foundation(
+    materialized_bridge: Owning,
+) -> None:
     payload, _installation, _project = materialized_bridge
     source = payload / "libs/update-driver"
     assert {path.name for path in inspect_foundation(source).packages} == set(PACKAGES)
@@ -86,7 +103,9 @@ def test_materialized_bridge_has_complete_canonical_foundation(materialized_brid
     assert "../../libs/" not in (payload / "pyproject.toml").read_text()
 
 
-def test_complete_materialized_bridge_managed_refusal_is_read_only(materialized_bridge):
+def test_complete_materialized_bridge_managed_refusal_is_read_only(
+    materialized_bridge: Owning,
+) -> None:
     payload, installation, project = materialized_bridge
     api = primitive(payload)
     arguments = dict(
@@ -123,8 +142,9 @@ def test_complete_materialized_bridge_managed_refusal_is_read_only(materialized_
     "missing-driver", "old-driver", "noninstalled", "declaration",
 ])
 def test_actual_bridge_bootstrap_refuses_before_writes(
-    bridge_admission_payload, monkeypatch, area, phase, reason,
-):
+    bridge_admission_payload: Owning, monkeypatch: pytest.MonkeyPatch,
+    area: Path, phase: str, reason: str,
+) -> None:
     payload, installation, project = bridge_admission_payload
     if reason == "noninstalled":
         copied = area / "copy/agent-bridge"
@@ -187,8 +207,8 @@ def test_actual_bridge_bootstrap_refuses_before_writes(
 
 @pytest.mark.parametrize("reason", ["namespaced", "killswitch"])
 def test_actual_bridge_bootstrap_retains_nonpublication_noops(
-    bridge_admission_payload, monkeypatch, reason,
-):
+    bridge_admission_payload: Owning, monkeypatch: pytest.MonkeyPatch, reason: str,
+) -> None:
     payload, installation, project = bridge_admission_payload
     if reason == "namespaced":
         monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "{}")
@@ -206,7 +226,9 @@ def test_actual_bridge_bootstrap_retains_nonpublication_noops(
     assert not (installation.parent / ".copilot-extensions/update-driver").exists()
 
 
-def test_bootstrap_refusal_keeps_independent_bridge_guidance(materialized_bridge):
+def test_bootstrap_refusal_keeps_independent_bridge_guidance(
+    materialized_bridge: Owning,
+) -> None:
     payload, installation, project = materialized_bridge
     profile = installation.parent
     env = {**os.environ, "AGENT_BRIDGE_NO_SELFPROVISION": "1", "COPILOT_PLUGIN_ROOT": str(payload)}
@@ -239,8 +261,9 @@ def test_bootstrap_refusal_keeps_independent_bridge_guidance(materialized_bridge
 
 @native_genesis
 def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
-    materialized_bridge, area, native_window_observation, settle_bootstrap,
-):
+    materialized_bridge: Owning, area: Path, native_window_observation: object,
+    settle_bootstrap: list[tuple[Path, Callable[[], str]]],
+) -> None:
     payload, installation, project = materialized_bridge
     profile = installation.parent
     root = profile / ".copilot-extensions/update-driver"
@@ -252,11 +275,10 @@ def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
     foreign.mkdir()
     env["COPILOT_PROJECT_DIR"] = env["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(foreign)
     adapter = bridge_service_adapter(env)
-    deadline = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"][0]["timeoutSec"]
-    assert deadline == 15
+    deadline = 15
     command = hook_command(payload, project, profile)
 
-    def diagnostic():
+    def diagnostic() -> str:
         return "\n".join(
             f"{path.relative_to(area)}:\n{path.read_text(errors='replace')[-16000:]}"
             for path in area.rglob("*")
@@ -264,7 +286,7 @@ def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
         )
 
     @contextmanager
-    def owned(label):
+    def owned(label: str) -> Iterator[SimpleNamespace]:
         directory = area / label
         with owned_hook(
             command, env=env, project=project, directory=directory,
@@ -275,7 +297,7 @@ def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
 
     settle_bootstrap.append((root, diagnostic))
 
-    def assert_admission(item, action):
+    def assert_admission(item: Request, action: str) -> None:
         admission = json.loads(item.spec.source)
         assert admission["plugin"] == "agent-bridge" and admission["installer_action"] == action
         assert Path(admission["payload"]) == payload
@@ -284,16 +306,19 @@ def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
 
     with owned("cold-first") as first:
         observe(lambda: foundation_status(root=root) is not None, 90, diagnostic)
-        operation = foundation_status(root=root).operation_id
-        assert foundation_status(root=root).state == "running" and not first.exited(), diagnostic()
+        progress = foundation_status(root=root)
+        assert progress is not None, diagnostic()
+        operation = progress.operation_id
+        assert progress.state == "running" and not first.exited(), diagnostic()
         first.close_caller()
         with owned("cold-second") as second:
             second.close_caller()
 
-            def both_completed():
+            def both_completed() -> bool:
                 receipts = [ordinary_receipt(caller.receipt_log) for caller in (first, second)]
-                return all(receipts) and all(
-                    status(receipt, root=root).state == "completed" for receipt in receipts
+                resolved = [receipt for receipt in receipts if receipt is not None]
+                return len(resolved) == len(receipts) and all(
+                    status(receipt, root=root).state == "completed" for receipt in resolved
                 )
 
             observe(both_completed, 850, diagnostic)
@@ -302,9 +327,19 @@ def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
     requests = status(root=root)
     assert 1 <= len(requests) <= 2
     assert all(item.state == "completed" and item.exit_code == 0 for item in requests), diagnostic()
-    assert foundation_status(root=root).operation_id == operation
-    ordered = sorted(requests, key=lambda item: item.started_at)
-    assert all(left.finished_at <= right.started_at for left, right in zip(ordered, ordered[1:]))
+    final_progress = foundation_status(root=root)
+    assert final_progress is not None and final_progress.operation_id == operation
+
+    def started_at(item: Request) -> float:
+        assert item.started_at is not None
+        return item.started_at
+
+    ordered = sorted(requests, key=started_at)
+    assert all(
+        left.finished_at is not None and right.started_at is not None
+        and left.finished_at <= right.started_at
+        for left, right in zip(ordered, ordered[1:])
+    )
     for item in requests:
         assert_admission(item, "stamp")
     assert not (installation / "current-version").exists()
@@ -323,7 +358,9 @@ def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
     with owned("drift-install") as caller:
         caller.close_caller()
         observe(lambda: receipt_completed_count(root, count + 1, caller.receipt_log), 850, diagnostic)
-        drift = status(ordinary_receipt(caller.receipt_log), root=root)
+        drift_receipt = ordinary_receipt(caller.receipt_log)
+        assert drift_receipt is not None, diagnostic()
+        drift = status(drift_receipt, root=root)
         assert drift.exit_code == 0, diagnostic()
         assert_admission(drift, "install")
         observe(caller.exited, 60, diagnostic)
@@ -352,7 +389,9 @@ def test_actual_bridge_hook_deadline_caller_loss_drift_install_and_consumers(
     with owned("failed-candidate") as caller:
         caller.close_caller()
         observe(lambda: receipt_completed_count(root, count + 1, caller.receipt_log), 850, diagnostic)
-        failed = status(ordinary_receipt(caller.receipt_log), root=root)
+        failed_receipt = ordinary_receipt(caller.receipt_log)
+        assert failed_receipt is not None, diagnostic()
+        failed = status(failed_receipt, root=root)
         assert failed.exit_code != 0, diagnostic()
         assert_admission(failed, "install")
         observe(caller.exited, 60, diagnostic)

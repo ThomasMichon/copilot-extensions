@@ -126,7 +126,7 @@ jobs:
           for p in c.findall('properties/property') if p.attrib['name']=='mcp_composed_hook_performance'];
           assert len(composed)==int(os.environ['MCP_COMPOSED_REPORTS']);
           assert all(r['expected_cycles']==r['completed_cycles']==2 and not r['errors']
-          and r['roster_size']==2 and r['target_seconds']==2 and
+          and r['roster_size']==1 and r['target_seconds']==2 and
           r['target_met']==(max(r['samples_seconds']) < 2) and
           r['complete_enabled_host_dispatch'].startswith('unavailable:') for r in composed);
           summary='MCP plugin-only dispatch samples (seconds); full enabled-host dispatch unavailable; '

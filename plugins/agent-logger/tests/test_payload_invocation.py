@@ -64,12 +64,12 @@ def test_session_start_emits_payload_catalog_after_bootstrap() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     session_hooks = hooks["hooks"]["sessionStart"]
     expected_order = [
-        "bootstrap-check",
         "register-cold-store-provider",
         "write-session-guidance",
     ]
 
-    assert len(session_hooks) == 3
+    assert len(session_hooks) == 2
+    assert "bootstrap-check" not in json.dumps(session_hooks)
     assert [
         next(name for name in expected_order if name in hook["bash"])
         for hook in session_hooks
