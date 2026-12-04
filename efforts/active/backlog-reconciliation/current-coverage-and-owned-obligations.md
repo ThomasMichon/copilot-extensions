@@ -7,13 +7,27 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
-The [actual current conformance receiving](journal/2026/12.04-current-conformance-receiving.md#actual-four-lane-receiving-verified)
+The [native-tail and reviewed-cohort comparison](journal/2026/12.04-native-tail-and-reviewed-cohort-correspondence.md)
+records the dated whole-read result: two further primary explanations,
+#2649/#2749, and two separately resolved secondary receiving gaps,
+#2256/#1918. The finite frame now supports **169 historical explanations:
+32 COMPLETED and 137 NOT_PLANNED**, with **36 leads: 31 primary,
+secondary #2062, three metadata-only exclusions and unread #4035**.
+Actual reviewed #15417 and whole current conformance-home/appendix readback
+resolve #2256's inherited native-tail documentation, not native execution.
+Existing reviewed #10852 and the matching whole OPEN #6620 original and
+discussion support the cohort correspondence; #3114's distinct owner gate
+remains OPEN. No issues changed, no closure credit or final units accrued,
+and every source/copy/resource hold and all fifteen parent gates remain.
+The complete 635-open census below is still the dated December 3 observation.
+
+The [earlier actual current conformance receiving](journal/2026/12.04-current-conformance-receiving.md#actual-four-lane-receiving-verified)
 after reviewed #15415 and whole parent/appendix readback resolves only
 #907/#2221/#2396 source conformance/#2523 correspondence. The finite frame
 supports **167 explanations: 32 COMPLETED and 135 NOT_PLANNED**, with
-**40 leads: 33 primary and seven other cases**. Historical #2256 remains
-CLOSED/COMPLETED; its separate #1038 native tail is proposed, not accepted
-current-home receiving or a secondary-gap resolution. OPEN #2173 retains
+**40 leads: 33 primary and seven other cases** at that earlier observation.
+Historical #2256 remains CLOSED/COMPLETED; its then-proposed separate #1038
+native tail was not counted before the later verified receiving above. OPEN #2173 retains
 ordinary delivery. No issue effect, new credit, final unit, product/native
 result or custody change follows. All fifteen parent gates remain OPEN;
 the dated queue census below is not refreshed.
