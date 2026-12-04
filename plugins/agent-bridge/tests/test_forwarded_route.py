@@ -721,6 +721,7 @@ def _install_sh_active_is_forward(active: dict[str, Any], tmp_path: Path) -> boo
     fn = text.split("_active_is_forward() {", 1)[1].split("\n}\n\n_active_host", 1)[0]
     script = (
         f"INSTALL_DIR={install_dir!s}; VENV_DIR={tmp_path!s}/missing\n"
+        f"_bootstrap_python() {{ printf '%s' '{sys.executable}'; }}\n"
         "_active_is_forward() {"
         + fn
         + "\n}\n_active_is_forward\n"
@@ -744,25 +745,25 @@ def test_install_sh_forward_classifier(active: dict[str, Any], expected: bool, t
 
 @pytest.mark.skipif(os.name == "nt", reason="a POSIX bash environment is needed")
 @pytest.mark.parametrize(
-    ("active", "runtime", "expected"),
+    ("active", "prepared", "expected"),
     [
         (FORWARD, True, True),
         (BOUND_PIDLESS, True, False),
         (BOUND_PIDLESS, False, True),  # nothing can read the table: fail closed
     ],
 )
-def test_install_sh_forward_guard_uses_the_managed_runtime(active: dict[str, Any], runtime: bool, expected: bool, tmp_path: Path) -> None:
-    """Before this run's slot exists, the guard still reads the route through the
-    managed runtime resolver; with no interpreter at all it fails closed."""
+def test_install_sh_forward_guard_uses_prepared_bootstrap(active: dict[str, Any], prepared: bool, expected: bool, tmp_path: Path) -> None:
+    """The guard reads through prepared Python, or fails closed without it."""
     install_dir = tmp_path / "agent-bridge"
     install_dir.mkdir()
     (install_dir / "active.json").write_text(json.dumps({"active": active}))
     text = _INSTALL_SH.read_text(encoding="utf-8")
     fn = text.split("_active_is_forward() {", 1)[1].split("\n}\n\n_active_host", 1)[0]
-    rt = f"printf '%s' '{sys.executable}'" if runtime else "return 1"
+    bootstrap = f"printf '%s' '{sys.executable}'" if prepared else "return 1"
     script = (
         f"INSTALL_DIR={install_dir!s}; VENV_DIR={tmp_path!s}/missing; PATH=/nonexistent\n"
-        f"_rt_python() {{ {rt}; }}\n_bootstrap_python() {{ return 1; }}\n"
+        "_rt_python() { echo INCUMBENT >&2; return 99; }\n"
+        f"_bootstrap_python() {{ {bootstrap}; }}\n"
         "_active_is_forward() {" + fn + "\n}\n_active_is_forward\n"
     )
     bash = shutil.which("bash")
