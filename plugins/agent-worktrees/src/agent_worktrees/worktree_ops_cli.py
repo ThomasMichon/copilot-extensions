@@ -331,17 +331,30 @@ def cmd_remove_system(args: argparse.Namespace) -> int:
     if not yaml_path.exists():
         output.err(f"no such worktree: {wt_id}")
         return 1
-    rec = tracking.load_record(yaml_path)
-    if rec.kind not in tracking.MANAGED_KINDS:
-        output.err(
-            f"{wt_id} is not a managed (system/bridge) worktree (kind={rec.kind}); refusing"
-        )
-        return 1
 
     def _fail(message: str) -> int:
         if getattr(args, "json", False):
             return output._json_error(message)
         output.err(message)
+        return 1
+
+    from . import empty_record_removal
+
+    if empty_record_removal.is_empty(yaml_path):
+        removed, message = empty_record_removal.remove(wt_id, yaml_path, config)
+        if not removed:
+            return _fail(message)
+        activity.log_event("system_worktree_removed", worktree_id=wt_id, empty_record=True)
+        if getattr(args, "json", False):
+            output._json_output({"removed": wt_id, "empty_record": True, "note": message})
+        else:
+            print(f"✅ {message}")
+        return 0
+    rec = tracking.load_record(yaml_path)
+    if rec.kind not in tracking.MANAGED_KINDS:
+        output.err(
+            f"{wt_id} is not a managed (system/bridge) worktree (kind={rec.kind}); refusing"
+        )
         return 1
 
     outcome = cast(Callable[..., remove_guard.GuardedRemoval], remove_guard.perform)(

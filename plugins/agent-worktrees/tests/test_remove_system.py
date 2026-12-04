@@ -971,3 +971,76 @@ def test_remove_system_refuses_empty_scaffold_owner_claim_despite_trivial_merge(
     assert result == 1
     message = json_error.call_args.args[0]
     assert "owned as a resource by machine-a/some-project/some-worktree-id" in message
+
+
+def _empty_system_record(tmp_path: Path) -> tuple[str, Path]:
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    wt_id = "sys-config-reflect-20261203-172744-e6d4"
+    (tracking_dir / f"{wt_id}.yaml").write_bytes(b"")
+    return wt_id, tracking_dir
+
+
+def test_remove_system_removes_empty_system_record_without_checkout(tmp_path):
+    wt_id, tracking_dir = _empty_system_record(tmp_path)
+    args = argparse.Namespace(worktree_id=wt_id, json=True)
+
+    with patch("agent_worktrees.config.load_config", return_value=_config(tmp_path)), \
+         patch("agent_worktrees.config.tracking_dir", return_value=tracking_dir), \
+         patch("agent_worktrees.git_ops.list_worktree_paths", return_value=[]), \
+         patch("agent_worktrees.activity.log_event"), \
+         patch("agent_worktrees.output._json_output") as json_output:
+        result = cli.cmd_remove_system(args)
+
+    assert result == 0
+    assert json_output.call_args.args[0]["empty_record"] is True
+    assert not (tracking_dir / f"{wt_id}.yaml").exists()
+
+
+def test_remove_system_retains_empty_record_while_checkout_remains(tmp_path):
+    wt_id, tracking_dir = _empty_system_record(tmp_path)
+    config = _config(tmp_path)
+    checkout = Path(config.repos["demo"].worktree_root) / wt_id
+    args = argparse.Namespace(worktree_id=wt_id, json=True)
+
+    with patch("agent_worktrees.config.load_config", return_value=config), \
+         patch("agent_worktrees.config.tracking_dir", return_value=tracking_dir), \
+         patch("agent_worktrees.git_ops.list_worktree_paths", return_value=[checkout]), \
+         patch("agent_worktrees.output._json_error", return_value=1) as json_error:
+        result = cli.cmd_remove_system(args)
+
+    assert result == 1
+    assert str(checkout) in json_error.call_args.args[0]
+    assert (tracking_dir / f"{wt_id}.yaml").exists()
+
+
+def test_remove_system_refuses_empty_non_system_record(tmp_path):
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    (tracking_dir / "managed-1.yaml").write_bytes(b"")
+    args = argparse.Namespace(worktree_id="managed-1", json=True)
+
+    with patch("agent_worktrees.config.load_config", return_value=_config(tmp_path)), \
+         patch("agent_worktrees.config.tracking_dir", return_value=tracking_dir), \
+         patch("agent_worktrees.output._json_error", return_value=1):
+        result = cli.cmd_remove_system(args)
+
+    assert result == 1
+    assert (tracking_dir / "managed-1.yaml").exists()
+
+
+def test_remove_system_retains_empty_record_when_checkout_probe_fails(tmp_path):
+    wt_id, tracking_dir = _empty_system_record(tmp_path)
+    args = argparse.Namespace(worktree_id=wt_id, json=True)
+
+    with patch("agent_worktrees.config.load_config", return_value=_config(tmp_path)), \
+         patch("agent_worktrees.config.tracking_dir", return_value=tracking_dir), \
+         patch(
+             "agent_worktrees.git_ops.list_worktree_paths",
+             side_effect=git_ops.GitError(["git"], 128, "not a git repository"),
+         ), \
+         patch("agent_worktrees.output._json_error", return_value=1):
+        result = cli.cmd_remove_system(args)
+
+    assert result == 1
+    assert (tracking_dir / f"{wt_id}.yaml").exists()

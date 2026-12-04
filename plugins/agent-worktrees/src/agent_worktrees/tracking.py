@@ -1273,13 +1273,16 @@ def _atomic_write(path: Path, content: str | bytes) -> None:
     ``PermissionError``) for the rarer cross-process race. Without this a
     foreground write -- e.g. a Picker resume's ``mark_resumed`` -- failed hard
     with "the process cannot access the file because it is being used by another
-    process". POSIX has no such sharing restriction.
+    process". POSIX has no such sharing restriction. The fsync stops an unclean
+    shutdown committing the rename before the data (a 0-byte record).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with _path_write_lock(path):
         fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         try:
             os.write(fd, content if isinstance(content, bytes) else content.encode())
+            if os.name != "nt" or not path.exists():
+                os.fsync(fd)  # ~1 ms on POSIX; Windows only for a new record
             os.close(fd)
             from .checkout_legacy_identity import prepare_record_replace
 

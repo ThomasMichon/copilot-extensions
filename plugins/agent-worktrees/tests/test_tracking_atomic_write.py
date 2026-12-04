@@ -1,0 +1,45 @@
+"""Durability of tracking-record writes across an unclean shutdown."""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from agent_worktrees import tracking
+
+
+def _record_flushes(tmp_path, monkeypatch, *, existing: bool) -> list[str]:
+    path = tmp_path / "sys-demo.yaml"
+    if existing:
+        path.write_text("worktree_id: sys-demo\n", encoding="utf-8")
+    events: list[str] = []
+    real_fsync, real_replace = os.fsync, tracking._replace_with_retry
+
+    def fsync(fd: int) -> None:
+        events.append("fsync")
+        real_fsync(fd)
+
+    def replace(src: str, dst: str) -> None:
+        events.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(tracking, "_replace_with_retry", replace)
+    tracking._atomic_write(path, "worktree_id: sys-demo\nkind: system\n")
+    assert path.read_text(encoding="utf-8").endswith("kind: system\n")
+    return events
+
+
+def test_new_record_is_flushed_before_replace(tmp_path, monkeypatch):
+    assert _record_flushes(tmp_path, monkeypatch, existing=False) == ["fsync", "replace"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows flushes only new records")
+def test_existing_record_is_flushed_before_replace_on_posix(tmp_path, monkeypatch):
+    assert _record_flushes(tmp_path, monkeypatch, existing=True) == ["fsync", "replace"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only flush policy")
+def test_existing_record_rewrite_skips_flush_on_windows(tmp_path, monkeypatch):
+    assert _record_flushes(tmp_path, monkeypatch, existing=True) == ["replace"]
