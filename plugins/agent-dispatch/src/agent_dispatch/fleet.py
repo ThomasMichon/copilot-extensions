@@ -61,6 +61,8 @@ LivenessFn = Callable[[str], bool]
 #: How long a host's liveness result is trusted before it is re-probed. Keeps the
 #: capacity gate + the spawn from double-probing the same host within a cycle.
 _LIVENESS_TTL = 15.0
+#: Fleet-only ``--headless-agent`` value: target the agent named after the selected pool host.
+HOST_AGENT_SENTINEL = "@host"
 
 
 def _ssh_alias(host: str) -> str:
@@ -470,7 +472,7 @@ class FleetSpawner:
             handle = reservation.get("session_handle")
             parsed = _parse_fleet_body_handle(handle if isinstance(handle, str) else None)
             host = parsed[0] if parsed else None
-        if self.agent == embody.HOST_AGENT_SENTINEL and host:
+        if self.agent == HOST_AGENT_SENTINEL and host:
             agents.append(host)
         return agents
 
@@ -504,7 +506,7 @@ class FleetSpawner:
                     owner=owner,
                     worker_id=owner,
                     machine=host,
-                    agent=host if self.agent == embody.HOST_AGENT_SENTINEL else self.agent,
+                    agent=host if self.agent == HOST_AGENT_SENTINEL else self.agent,
                     charter=self.charter,
                     repo=None if self.all_repos else task.get("repo"),
                     all_repos=self.all_repos,

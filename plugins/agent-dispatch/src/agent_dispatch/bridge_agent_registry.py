@@ -325,12 +325,13 @@ def preflight_headless_agent(
     checks: list[tuple[str, str, object]] = []
     if pool:
         from . import embody
+        from .fleet import HOST_AGENT_SENTINEL
 
         for host in pool:
             h = host.strip()
             if not h:
                 continue
-            target = h if agent == embody.HOST_AGENT_SENTINEL else agent
+            target = h if agent == HOST_AGENT_SENTINEL else agent
             checks.append(
                 (
                     h,

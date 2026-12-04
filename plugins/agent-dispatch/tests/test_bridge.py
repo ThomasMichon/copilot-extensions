@@ -1262,6 +1262,7 @@ def test_preflight_fleet_probes_each_pool_host(monkeypatch: pytest.MonkeyPatch) 
 
 def test_preflight_fleet_host_sentinel_probes_host_named_agent(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_dispatch import embody
+    from agent_dispatch.fleet import HOST_AGENT_SENTINEL
 
     probed: list[tuple[str, str]] = []
 
@@ -1271,7 +1272,7 @@ def test_preflight_fleet_host_sentinel_probes_host_named_agent(monkeypatch: pyte
 
     monkeypatch.setattr(embody, "remote_registered_agent_record", fake_remote)
     warnings = bridge.preflight_headless_agent(
-        embody.HOST_AGENT_SENTINEL, pool=["pool-a", "pool-b"]
+        HOST_AGENT_SENTINEL, pool=["pool-a", "pool-b"]
     )
     assert probed == [("pool-a", "pool-a"), ("pool-b", "pool-b")]
     assert "'pool-a' is not registered" in warnings[0]
