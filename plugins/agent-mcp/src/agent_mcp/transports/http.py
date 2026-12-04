@@ -31,9 +31,11 @@ import json
 import logging
 import urllib.error
 import urllib.request
+from typing import Any
 
 from .. import protocol as proto
-from ..auth.base import CredentialUnavailableError
+from ..auth.base import AuthInjector, CredentialUnavailableError
+from ..config import BridgeConfig
 from .base import Transport
 from .happy_eyeballs import build_opener
 from .sse import parse_sse_events
@@ -50,7 +52,7 @@ _opener = build_opener()
 class HttpTransport(Transport):
     """Wrap a remote Streamable HTTP MCP endpoint."""
 
-    def __init__(self, cfg, injector) -> None:
+    def __init__(self, cfg: BridgeConfig, injector: AuthInjector) -> None:
         super().__init__(cfg, injector)
         self._url = cfg.server.url or ""
         # Secret ``${name}`` placeholders in the URL are resolved lazily on first
@@ -74,7 +76,7 @@ class HttpTransport(Transport):
         self._url = await resolve_url(self.cfg)
         self._url_resolved = True
 
-    async def _base_headers(self, msg: dict) -> dict[str, str]:
+    async def _base_headers(self, msg: dict[str, Any]) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -108,11 +110,11 @@ class HttpTransport(Transport):
             text = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
             return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, text
 
-    async def send(self, msg: dict) -> None:
+    async def send(self, msg: dict[str, Any]) -> None:
         async with self._lock:
             await self._send_locked(msg)
 
-    async def _send_locked(self, msg: dict, *, retried: bool = False) -> None:
+    async def _send_locked(self, msg: dict[str, Any], *, retried: bool = False) -> None:
         await self._ensure_url_resolved()
         try:
             headers = await self._base_headers(msg)
@@ -174,7 +176,7 @@ class HttpTransport(Transport):
             if obj is not None:
                 await self._emit_message(obj)
 
-    async def _error(self, msg: dict, message: str) -> None:
+    async def _error(self, msg: dict[str, Any], message: str) -> None:
         mid = msg.get("id")
         if mid is None:
             return
@@ -182,9 +184,10 @@ class HttpTransport(Transport):
         await self._emit_message(err)
 
 
-def _safe_json(text: str) -> dict | None:
+def _safe_json(text: str) -> dict[str, Any] | None:
     try:
-        return json.loads(text)
+        obj: dict[str, Any] | None = json.loads(text)
+        return obj
     except json.JSONDecodeError:
         log.warning("non-JSON upstream payload: %s", text[:200])
         return None

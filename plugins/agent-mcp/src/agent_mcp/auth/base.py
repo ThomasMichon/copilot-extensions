@@ -138,8 +138,8 @@ class TokenInjector(AuthInjector, abc.ABC):
         return token
 
     async def _get(self) -> str | None:
-        cache = getattr(self.spec, "cache", None)
-        scope = cache.scope if cache else "memory"
+        cache = self.spec.cache
+        scope = cache.scope
         if scope == "none":
             return await self._acquire_tracked()  # caching disabled entirely
         if self._cached is not None:

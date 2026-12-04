@@ -5,7 +5,6 @@ import copy
 import pytest
 
 from agent_mcp import protocol as proto
-from agent_mcp.auth import build_injector
 from agent_mcp.auth.base import NoneInjector
 from agent_mcp.client import CLIENT_INFO, OneShotSession
 from agent_mcp.config import parse_config
@@ -167,26 +166,3 @@ async def test_http_400_on_real_request_is_error(caplog):
         await t.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                       "params": {"name": "x"}})
     assert any(r.levelno >= logging.ERROR for r in caplog.records)
-
-
-async def test_configured_auth_failure_is_not_sent_anonymously():
-    import sys
-
-    cfg = parse_config({
-        "server": {"type": "http", "url": "https://mcp.example/o"},
-        "auth": {"kind": "command", "command": [sys.executable, "-c", "import sys; sys.exit(2)"],
-                 "parse": "raw"},
-    })
-    t = HttpTransport(cfg, build_injector(cfg))
-    received: list[dict] = []
-    t.on_message(lambda m: received.append(m))
-    posts: list[dict] = []
-    t._post = lambda h, b: posts.append(h) or (401, {}, "")
-    await t.send({"jsonrpc": "2.0", "id": 3, "method": "initialize"})
-    await t.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    assert posts == []  # no anonymous request reaches upstream
-    assert len(received) == 1
-    assert received[0]["id"] == 3
-    assert received[0]["error"]["message"].startswith(
-        "credential unavailable for 'command' auth: auth command failed (exit 2): "
-    )

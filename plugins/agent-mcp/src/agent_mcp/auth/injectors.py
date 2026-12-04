@@ -15,6 +15,8 @@ import contextlib
 import logging
 import os
 import shutil
+import time
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from agent_procutil import windowless_daemon_kwargs
@@ -22,7 +24,11 @@ from agent_procutil import windowless_daemon_kwargs
 from .._exec import no_window_creationflags, resolve_argv
 from ..config import AuthSpec, BridgeConfig
 from ..routing_errors import RoutingError
+from . import base as _base
 from .base import AuthInjector, CompositeInjector, NoneInjector, TokenInjector
+
+if TYPE_CHECKING:
+    from credential_relay.sources.az_login import AzLoginSource
 
 log = logging.getLogger("agent-mcp.auth")
 
@@ -141,7 +147,7 @@ class EntraInjector(TokenInjector):
         self._source = self._new_source()
 
     @staticmethod
-    def _new_source():
+    def _new_source() -> AzLoginSource:
         from credential_relay.sources.az_login import AzLoginSource
 
         # The bridge config is itself the allowlist boundary, so permit any scope
@@ -245,10 +251,11 @@ class EntraInjector(TokenInjector):
             if self.spec.tenant:
                 args += ["--tenant", self.spec.tenant]
             result = await azure_json(args, timeout=self._timeout)
-            if not isinstance(result, dict) or not isinstance(result.get("accessToken"), str):
+            token = result.get("accessToken") if isinstance(result, dict) else None
+            if not isinstance(token, str):
                 raise RoutingError("routing target authentication failed: missing Azure token")
             await self._assert_identity()
-            return result["accessToken"]
+            return token
         helper = None if self.spec.tenant else shutil.which(self._RELAY_HELPER)
         if helper:
             token = await self._acquire_via_helper(helper)
@@ -301,27 +308,42 @@ class GitCredentialInjector(AuthInjector):
         self._host = host
         self._timeout = timeout
         self._cached: dict[str, str] | None = None
+        self._failed_at: float | None = None
         from credential_relay.sources.git_credential import GitCredentialSource
 
         self._source = GitCredentialSource()
 
     async def invalidate(self) -> None:
         self._cached = None
+        self._failed_at = None
 
     async def _creds(self) -> dict[str, str]:
-        if self._cached is None:
-            resp = await self._source.resolve(
-                "get", {"protocol": "https", "host": self._host}, timeout=self._timeout
-            )
-            self._cached = parse_response(resp)
-        return self._cached
+        if self._cached is not None:
+            return self._cached
+        # A response with no secret is a failure, not a credential: remember it
+        # only briefly (like TokenInjector), so a transient helper failure
+        # recovers without a bridge restart. ``scope: none`` disables it.
+        if (self.spec.cache.scope != "none" and self._failed_at is not None
+                and time.monotonic() - self._failed_at < _base.NEGATIVE_CACHE_SECONDS):
+            return {}
+        resp = await self._source.resolve(
+            "get", {"protocol": "https", "host": self._host}, timeout=self._timeout
+        )
+        creds = parse_response(resp)
+        if creds.get("password") or creds.get("token"):
+            self._failed_at = None
+            self.last_failure = None
+            self._cached = creds
+        else:
+            self._failed_at = time.monotonic()
+            self.last_failure = f"git credential returned no secret for host {self._host}"
+        return creds
 
     async def headers(self) -> dict[str, str]:
         creds = await self._creds()
         user = creds.get("username", "")
         secret = creds.get("password") or creds.get("token")
         if not secret:
-            self.last_failure = f"git credential returned no secret for host {self._host}"
             return {}
         raw = f"{user}:{secret}".encode()
         return {self.spec.header: f"Basic {base64.b64encode(raw).decode()}"}
