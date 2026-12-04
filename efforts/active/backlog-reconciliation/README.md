@@ -6083,6 +6083,11 @@ sources, transferring owners or turning partial/planning gains into completion.
   independently verify #15339/#15344 CLOSED/COMPLETED with their original
   discussion and separate spent final units preserved. #15339's explicit
   Main condition is met; #15338's separate per-plugin retention remains OPEN.
+  The later acknowledged #15357 generic-example completion preserves runtime
+  behavior and spends one further final unit. A separate complete 22:50:06
+  PST observation verifies 635 OPEN, 278 original and 357 inflow: only that
+  completion departed since 636, with no arrival or external departure.
+  #15353/#15354 retain the job-budget and route-test/CI requirements.
   The complete 21:44:46 PST observation is 636 OPEN, 278 original and 358
   inflow: exactly those two completions since 638, with no arrival or external
   departure. All fifteen parent gates remain OPEN.
