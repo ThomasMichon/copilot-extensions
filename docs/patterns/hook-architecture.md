@@ -59,6 +59,33 @@ event). Read it before you add or change a hook.
    keeps the same stdout contract, exit code and written files as the program
    it replaces. Prove it with the plugin's existing hook tests plus tests for
    the native entry on both Windows PowerShell 5.1 and `sh`.
+7. **Keep `sessionStart` free of install checks, rote drop-ins, and static
+   writers.**
+   - Do not add `bootstrap-check`, version-check, or installer-launching logic
+     to `sessionStart`. Explicit setup, updates, and package installers own
+     runtime installation and upgrades.
+   - Do not add per-session `register-*` drop-in hooks for static plugin
+     manifests. Consuming services discover static manifests on demand through
+     registered repositories and active plugin roots with TTL/mtime caching.
+   - Deliver static policy prose and static command catalogs through
+     declarative `instruction-projection`. Reserve dynamic `sessionStart`
+     writers for genuine per-session computed facts with bounded output and
+     caching.
+8. **Keep `preToolUse` and `postToolUse` hot paths narrow and bounded.** Every
+   tool hook declares a tight `matcher` covering only the tool names it handles
+   (kept equal to the handler's tool sets by a test) so unmatched tool calls
+   start no shell. Never run network requests, `git` history walks, or uncached
+   directory scans inside a tool hook; read published files or make one
+   strictly bounded local IPC call to an existing warm resident, and degrade
+   fast when the backend is busy or absent.
+9. **SDK extensions (`extension.mjs`) follow the same readiness and callback
+   discipline.** Extensions load concurrently at session start under a shared
+   readiness window. Reach `joinSession` / `ready` immediately: defer
+   background initialization, scheduler probes, subprocess launches, and
+   filesystem walks until *after* the readiness handshake succeeds. Keep
+   extension-registered `sessionStart`, `preToolUse`, `postToolUse`, and
+   `sessionEnd` callbacks non-blocking, strictly time-bounded, isolated against
+   non-critical errors, and cleanly torn down on shutdown or opt-out.
 
 ## Time budget
 

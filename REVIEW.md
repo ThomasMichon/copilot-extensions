@@ -164,6 +164,30 @@ specifically when reviewing a pull request, not a replacement for them.
   it never permits recurring reporters or an extra helper on success.
   Missing native measurements are not a passing budget; do not require private
   execution artifacts or add effectful matrices to required unit-only CI.
+- **Performance- and reliability-critical hooks and extensions (`hooks.json`
+  and `extension.mjs`).** Whenever a PR adds or modifies a `hooks.json` entry,
+  a hook script, or an `extensions/**/extension.mjs` module, apply
+  `docs/patterns/hook-architecture.md` and
+  `docs/patterns/cold-spawn-latency-budget.md` as a high-priority review
+  pathway:
+  - **`sessionStart` storm prevention:** flag new `bootstrap-check`,
+    version-check, or installer-launching hooks; flag per-session `register-*`
+    drop-in hooks where cached on-demand service discovery applies; flag
+    `sessionStart` writers whose output is static (route to declarative
+    `instruction-projection` instead); and challenge avoidable extra command
+    entries that multiply cold-shell spawns.
+  - **`preToolUse` and `postToolUse` hot paths:** require a tight `matcher`
+    kept in sync with handled tool names; flag synchronous Python, `uv`,
+    network, or `git` history spawns on tool invocations; require bounded
+    timeouts, minimal I/O, and safe degraded responses (`{}` or no-op) when a
+    backing daemon or published file is missing or busy.
+  - **`extension.mjs` readiness and isolation:** flag synchronous filesystem
+    walks, subprocess spawns, scheduler probes, or network calls executed before
+    `joinSession` / `ready` completes; flag unguarded exceptions or unbounded
+    awaited work inside hook callbacks; require clean teardown on shutdown or
+    opt-out.
+  - **Cross-platform parity:** confirm matching `bash` and Windows PowerShell
+    5.1 behavior for declarative hooks.
 - **Unattended Windows validation.** Require the focused automated launch,
   result, deadline and cleanup controls described in CONTRIBUTING.md.
   Desktop/window/focus observation is opportunistic on an already active console
