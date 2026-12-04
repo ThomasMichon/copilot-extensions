@@ -149,8 +149,8 @@ def _resolve_contained_file(root: Path, rel_parts: tuple[str, ...]) -> Path | No
     return resolved
 
 
-def _plugin_command_specs(plugin_dir: Path) -> list[tuple[str, str, str]]:
-    """Return ``(command_id, relative_path, purpose)`` specs from ``payload-invocation.json``."""
+def _plugin_command_specs(plugin_dir: Path) -> list[tuple[str, str, str, str]]:
+    """Return ``(command_id, relative_path, purpose, windows_shim)`` specs from ``payload-invocation.json``."""
     manifest_path = _resolve_contained_file(plugin_dir, ("payload-invocation.json",))
     if manifest_path is None:
         return []
@@ -168,12 +168,15 @@ def _plugin_command_specs(plugin_dir: Path) -> list[tuple[str, str, str]]:
     )
     if not output_dir or any(part in ("", ".", "..") for part in output_dir.split("/")):
         output_dir = "bin"
-    specs: list[tuple[str, str, str]] = []
+    default_win_shim = str(raw.get("windowsCatalogShim") or "ps1").strip().lower()
+    if default_win_shim not in ("cmd", "ps1"):
+        default_win_shim = "ps1"
+    specs: list[tuple[str, str, str, str]] = []
     if isinstance(raw.get("command"), str):
         cmd_id = raw["command"].strip()
         purpose = str(raw.get("purpose") or "").strip()
         if _COMMAND_NAME.fullmatch(cmd_id):
-            specs.append((cmd_id, f"{output_dir}/{cmd_id}", purpose))
+            specs.append((cmd_id, f"{output_dir}/{cmd_id}", purpose, default_win_shim))
     raw_commands = raw.get("commands")
     if isinstance(raw_commands, list):
         for item in raw_commands:
@@ -187,7 +190,10 @@ def _plugin_command_specs(plugin_dir: Path) -> list[tuple[str, str, str]]:
                 continue
             rel = str(item.get("relativePath") or f"{output_dir}/{cmd_id}").strip()
             purpose = str(item.get("purpose") or "").strip()
-            specs.append((cmd_id, rel, purpose))
+            item_shim = str(item.get("windowsCatalogShim") or default_win_shim).strip().lower()
+            if item_shim not in ("cmd", "ps1"):
+                item_shim = default_win_shim
+            specs.append((cmd_id, rel, purpose, item_shim))
     return specs
 
 
@@ -236,6 +242,7 @@ def _write_launcher_shims(
     rel_path: str,
     *,
     windows: bool,
+    windows_shim: str = "ps1",
 ) -> tuple[Path, Path] | None:
     rel_parts = tuple(part for part in rel_path.replace("\\", "/").split("/") if part)
     if not rel_parts:
@@ -245,8 +252,8 @@ def _write_launcher_shims(
         cmd_parts = (*rel_parts[:-1], f"{rel_parts[-1]}.cmd")
         ps1_target = _resolve_contained_file(plugin_dir, ps1_parts)
         cmd_target = _resolve_contained_file(plugin_dir, cmd_parts)
-        primary_launcher: Path | None = None
-        primary_target: Path | None = None
+        ps1_pair: tuple[Path, Path] | None = None
+        cmd_pair: tuple[Path, Path] | None = None
         if ps1_target is not None and "\r" not in str(ps1_target) and "\n" not in str(ps1_target):
             escaped = str(ps1_target).replace("'", "''")
             launcher = bin_dir / f"{cmd_id}.ps1"
@@ -259,20 +266,17 @@ def _write_launcher_shims(
                 "exit $LASTEXITCODE\n"
             )
             if _atomic_write_text(launcher, body, newline="\n"):
-                primary_launcher = launcher
-                primary_target = ps1_target
+                ps1_pair = (launcher, ps1_target)
         if cmd_target is not None and not any(
             ch in str(cmd_target) for ch in _CMD_UNSAFE
         ):
             launcher_cmd = bin_dir / f"{cmd_id}.cmd"
             body_cmd = f'@echo off\r\ncall "{cmd_target}" %*\r\n'
             if _atomic_write_text(launcher_cmd, body_cmd, newline=""):
-                if primary_launcher is None:
-                    primary_launcher = launcher_cmd
-                    primary_target = cmd_target
-        if primary_launcher is None or primary_target is None:
-            return None
-        return primary_launcher, primary_target
+                cmd_pair = (launcher_cmd, cmd_target)
+        if windows_shim == "cmd":
+            return cmd_pair or ps1_pair
+        return ps1_pair or cmd_pair
 
     posix_target = _resolve_contained_file(plugin_dir, rel_parts)
     if (
@@ -479,15 +483,10 @@ def materialize_session_launchers_and_catalogs(
     if root is None:
         return None
 
-    copilot_home = _copilot_home(home_dir)
-    if copilot_home == home_dir / ".copilot":
-        copilot_dir = _safe_subdir(home_dir, ".copilot")
-    else:
-        try:
-            copilot_home.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return None
-        copilot_dir = None if _is_link_or_reparse(copilot_home) else copilot_home.resolve()
+    # Keep artifact placement under home/.copilot/session-state to match
+    # hook_runtime.guidance_target() and standalone writers even when
+    # COPILOT_HOME points elsewhere for settings and payload discovery.
+    copilot_dir = _safe_subdir(home_dir, ".copilot")
     if copilot_dir is None:
         return None
     state_root = _safe_subdir(copilot_dir, "session-state")
@@ -534,24 +533,32 @@ def materialize_session_launchers_and_catalogs(
             plugin_name = _declared_plugin_name(plugin_dir)
             if plugin_name is None:
                 continue
-            if states.get(plugin_name, True) is False:
+            # Treat missing activation as inactive so cached siblings enabled
+            # only in another repository never get shims or run renderers here.
+            if states.get(plugin_name) is not True:
                 continue
             plugin_cmds: list[ConsolidatedCommand] = []
-            for cmd_id, rel_path, purpose in _plugin_command_specs(plugin_dir):
+            for cmd_id, rel_path, purpose, windows_shim in _plugin_command_specs(plugin_dir):
                 with lock_factory():
                     if not owner_ok():
                         preempted = True
                         break
                     shimmed = _write_launcher_shims(
-                        bin_dir, plugin_dir, cmd_id, rel_path, windows=windows
+                        bin_dir,
+                        plugin_dir,
+                        cmd_id,
+                        rel_path,
+                        windows=windows,
+                        windows_shim=windows_shim,
                     )
                     if shimmed is not None:
                         launcher, target = shimmed
                         _record_owned(launcher)
                         if windows:
-                            alt_cmd = bin_dir / f"{cmd_id}.cmd"
-                            if alt_cmd.is_file():
-                                _record_owned(alt_cmd)
+                            for ext in (".ps1", ".cmd"):
+                                alt = bin_dir / f"{cmd_id}{ext}"
+                                if alt.is_file():
+                                    _record_owned(alt)
                 if shimmed is None:
                     continue
                 launcher, target = shimmed

@@ -88,12 +88,28 @@ def _make_sibling_plugin(
     return plugin_dir
 
 
+def _enable_plugins(copilot_home: Path, *names: str) -> None:
+    copilot_home.mkdir(parents=True, exist_ok=True)
+    (copilot_home / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {
+                    f"{name}@copilot-extensions": True for name in names
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def test_consolidator_materializes_launchers_and_static_catalogs_in_one_pass(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     consolidator = _load_consolidator()
     home = tmp_path / "home"
     home.mkdir()
+    _enable_plugins(home / ".copilot", "agent-bridge", "agent-logger", "agent-ssh")
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
     plugins_root = tmp_path / "plugins"
     plugins_root.mkdir()
 
@@ -109,6 +125,8 @@ def test_consolidator_materializes_launchers_and_static_catalogs_in_one_pass(
         "agent-ssh",
         has_own_guidance_hook=True,
     )
+    # Cached sibling with NO activation entry must remain inactive (never shimmed or rendered).
+    _make_sibling_plugin(plugins_root, "agent-unactivated", has_own_guidance_hook=False)
 
     result = consolidator.materialize_session_launchers_and_catalogs(
         "session-abc-123",
@@ -191,10 +209,14 @@ def test_consolidator_rejects_unsafe_session_ids(tmp_path: Path, bad_id: str) ->
     assert not (tmp_path / ".copilot").exists()
 
 
-def test_consolidator_isolates_broken_sibling_plugin(tmp_path: Path) -> None:
+def test_consolidator_isolates_broken_sibling_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     consolidator = _load_consolidator()
     home = tmp_path / "home"
     home.mkdir()
+    _enable_plugins(home / ".copilot", "agent-vault", "agent-broken")
+    monkeypatch.setenv("COPILOT_HOME", str(home / ".copilot"))
     plugins_root = tmp_path / "plugins"
     plugins_root.mkdir()
 
@@ -234,13 +256,13 @@ def test_consolidator_skips_disabled_plugins_and_reconciles_stale_artifacts(
     _make_sibling_plugin(plugins_root, "agent-bridge", has_own_guidance_hook=False)
     _make_sibling_plugin(plugins_root, "agent-logger", has_own_guidance_hook=False)
 
-    # User settings.json disables agent-vault and agent-logger; user settings.local.json
-    # disables agent-bridge; repo .claude/settings.json re-enables agent-logger;
-    # repo .github/copilot/settings.local.json keeps agent-bridge disabled.
+    # User settings.json enables agent-bridge, disables agent-vault and agent-logger;
+    # user settings.local.json disables agent-bridge; repo .claude/settings.json re-enables agent-logger.
     (copilot / "settings.json").write_text(
         json.dumps(
             {
                 "enabledPlugins": {
+                    "agent-bridge@copilot-extensions": True,
                     "agent-vault@copilot-extensions": False,
                     "agent-logger@copilot-extensions": False,
                 }
@@ -342,9 +364,12 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
 
     consolidator = _load_consolidator()
     home = tmp_path / "home"
-    copilot = home / ".copilot"
-    copilot.mkdir(parents=True)
-    monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    home.mkdir()
+    # Non-default COPILOT_HOME differs from home/.copilot: settings & installed
+    # plugins live under COPILOT_HOME while session artifacts stay under home/.copilot/session-state.
+    custom_copilot = tmp_path / "custom-copilot-home"
+    _enable_plugins(custom_copilot, "agent-custom", "agent-cmd")
+    monkeypatch.setenv("COPILOT_HOME", str(custom_copilot))
     plugins_root = tmp_path / "copilot-extensions"
     custom = plugins_root / "agent-custom"
     (custom / "bin" / "payload").mkdir(parents=True)
@@ -370,7 +395,34 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
         json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8"
     )
 
-    # 1. Non-default outputDir (`bin/payload`) is respected and PowerShell shim forwards pipeline input.
+    # CMD-preferring plugin (windowsCatalogShim: "cmd", e.g. agent-mcp / agent-pull-requests).
+    cmd_plugin = plugins_root / "agent-cmd"
+    (cmd_plugin / "bin").mkdir(parents=True)
+    (cmd_plugin / "scripts").mkdir(parents=True)
+    (cmd_plugin / "plugin.json").write_text(
+        json.dumps({"name": "agent-cmd", "version": "1.0.0"}), encoding="utf-8"
+    )
+    (cmd_plugin / "payload-invocation.json").write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.payload-invocation",
+                "version": 1,
+                "command": "agent-cmd",
+                "windowsCatalogShim": "cmd",
+                "purpose": "CMD-first stdio command",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cmd_plugin / "bin" / "agent-cmd.ps1").write_text("Write-Output 'ps1'\n", encoding="utf-8")
+    cmd_target = cmd_plugin / "bin" / "agent-cmd.cmd"
+    cmd_target.write_text("@echo off\r\necho cmd\r\n", encoding="utf-8")
+    (cmd_plugin / "hooks.json").write_text(
+        json.dumps({"version": 1, "hooks": {"sessionStart": []}}), encoding="utf-8"
+    )
+
+    # 1. Non-default outputDir (`bin/payload`), windowsCatalogShim: "cmd", PowerShell pipeline
+    #    input, and non-default COPILOT_HOME artifact placement under home/.copilot/session-state.
     res = consolidator.materialize_session_launchers_and_catalogs(
         "session-output-dir",
         home=home,
@@ -378,9 +430,13 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
         windows=True,
     )
     assert res is not None
-    assert len(res.commands) == 1
-    assert res.commands[0].target_path == ps1.resolve()
-    shim_text = res.commands[0].launcher_path.read_text(encoding="utf-8")
+    assert res.session_dir == (home / ".copilot" / "session-state" / "session-output-dir").resolve()
+    assert not (custom_copilot / "session-state").exists()
+    by_id = {c.command_id: c for c in res.commands}
+    assert by_id["agent-custom"].target_path == ps1.resolve()
+    assert by_id["agent-cmd"].launcher_path.name == "agent-cmd.cmd"
+    assert by_id["agent-cmd"].target_path == cmd_target.resolve()
+    shim_text = by_id["agent-custom"].launcher_path.read_text(encoding="utf-8")
     assert "$MyInvocation.ExpectingInput" in shim_text
     assert "(Get-Variable input -ValueOnly) |" in shim_text
 
@@ -397,7 +453,7 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
             is_owner = False
         yield
 
-    res.commands[0].launcher_path.write_text("# newer launch shim\n", encoding="utf-8")
+    by_id["agent-custom"].launcher_path.write_text("# newer launch shim\n", encoding="utf-8")
     preempted = consolidator.materialize_session_launchers_and_catalogs(
         "session-output-dir",
         home=home,
@@ -408,7 +464,7 @@ def test_output_dir_pipeline_forwarding_and_locked_overlap(
     )
     assert preempted is None
     assert lock_entries >= 2
-    assert res.commands[0].launcher_path.read_text(encoding="utf-8") == "# newer launch shim\n"
+    assert by_id["agent-custom"].launcher_path.read_text(encoding="utf-8") == "# newer launch shim\n"
 
 
 def test_hook_client_production_loader_deployed_root_preemption_and_failure_status(
@@ -442,6 +498,7 @@ def test_hook_client_production_loader_deployed_root_preemption_and_failure_stat
     copilot = home / ".copilot"
     installed = copilot / "installed-plugins" / "copilot-extensions"
     installed.mkdir(parents=True)
+    _enable_plugins(copilot, "agent-vault")
     _make_sibling_plugin(installed, "agent-vault", has_own_guidance_hook=False)
     deployed_bin = home / ".agent-worktrees" / "bin"
     deployed_bin.mkdir(parents=True)

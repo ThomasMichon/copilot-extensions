@@ -651,6 +651,14 @@ spec.loader.exec_module(mod)
 
 home = Path(os.environ["HOME"])
 plugins_root = Path(os.environ["CE_PLUGINS_ROOT"])
+copilot_dir = home / ".copilot"
+copilot_dir.mkdir(parents=True, exist_ok=True)
+enabled = {}
+for pdir in plugins_root.iterdir():
+    if (pdir / "plugin.json").is_file():
+        enabled[f"{pdir.name}@copilot-extensions"] = True
+(copilot_dir / "settings.json").write_text(json.dumps({"enabledPlugins": enabled}), encoding="utf-8")
+os.environ["COPILOT_HOME"] = str(copilot_dir)
 res = mod.materialize_session_launchers_and_catalogs(
     "e2e-session-01",
     home=home,
