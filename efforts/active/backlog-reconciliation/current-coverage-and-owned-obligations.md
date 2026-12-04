@@ -7,6 +7,23 @@ research, metadata observations and unresolved current qualification from
 being mistaken for one another. It is not a new semantic model, product
 work queue, source-admission exception or closure oracle.
 
+On **2026-12-03 at 17:32:33 America/Los_Angeles**, reviewed #15289 merged as
+`867b2e69a3ca73788012fbf24cab0f6a89682d9b`. The
+[publication record](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-reviewed-publication)
+supersedes the historical publication-policy hold described below.
+The [actual guarded outcome](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#december-3-guarded-corrections)
+then restored all nine requests and corrected #9468's reason to `COMPLETED`.
+Originals, all prior discussions, assignments, receiving work and owners remain;
+nine historical retirement credits are withdrawn. The reason correction adds
+no closure or credit and does not renew #15268's spent procedure.
+The [exact current frame](graph/citation-restoration-outcomes-20261203.json)
+records **639 OPEN: 278 original and 361 inflow** at **17:52:01
+America/Los_Angeles**: nine restorations and thirty other metadata-only
+arrivals since the preceding 600, with no departures. All creators count.
+All five Plan and ten global Validation gates remain OPEN. The dated
+pre-correction observations below remain historical, not the current effect
+or queue state.
+
 The [finite citation-route closeout](journal/2026/12.02-proven-automation-citations-and-preserved-cases.md#earlier-closures-and-current-queue-boundary)
 accounts for all 267 typed CLOSED leads: 226 whole originals/364 comments
 plus 41 metadata-only closures predating the campaign. Those 41 are outside
