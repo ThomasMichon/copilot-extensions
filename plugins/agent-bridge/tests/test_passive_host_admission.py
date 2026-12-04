@@ -76,7 +76,9 @@ def test_live_host_claim_needs_matching_owner_and_no_pending_stop(
     acquired: list[HostRecord] = []
     row = tmp_db.get_session(sid)
     assert row is not None
-    assert may_refresh_inherited(tmp_db, index, "successor", row, acquired.append) is (case == "released")
+    # A pending stop admits metadata (cold-start semantics settle it) but never claims the Host.
+    admitted = case in {"released", "stop-requested"}
+    assert may_refresh_inherited(tmp_db, index, "successor", row, acquired.append) is admitted
     current = HostIndex(tmp_path / "index.json").get(sid)
     if case == "released":
         assert current == replace(record, owner_generation="successor", owner_pid=os.getpid()) and acquired == [current]

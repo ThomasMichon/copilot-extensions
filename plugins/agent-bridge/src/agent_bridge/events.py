@@ -199,6 +199,11 @@ class EventLog:
                 loop.call_soon_threadsafe(waiter.set)
         return True
 
+    def attached(self, subscribers: int) -> bool:
+        """Whether any stream or waiter could still hold a cursor into this history."""
+        with self._lock:
+            return subscribers > 0 or bool(self._waiters)
+
     def refresh_subscribed_history(
         self, hydrated: EventLog, *, expected: tuple[str | None, int, int] | None = None,
     ) -> bool:
@@ -220,6 +225,8 @@ class EventLog:
             self._open_tool_calls, hydrated._open_tool_calls = hydrated._open_tool_calls, self._open_tool_calls
             self._tool_statistics, hydrated._tool_statistics = hydrated._tool_statistics, self._tool_statistics
             self._telemetry, hydrated._telemetry = hydrated._telemetry, self._telemetry
+            # An earlier pass may have retired this source for readers that have since detached.
+            self.source_unavailable = False
             self._observation_revision += 1
             waiters = list(self._waiters)
         finally:

@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import time
 from typing import TYPE_CHECKING, Any
 
 from single_instance_lease import AlreadyRunningError
@@ -16,6 +17,7 @@ from zdd import process_exit, routing
 from zdd.claims import ClaimConflict
 from zdd.diagnostics import process_start_time
 
+from . import restart_stop
 from .app_lifecycle import settled_thread_call
 from .db import Database
 from .passive_refresh import InheritedRefresh, RefreshTarget
@@ -23,7 +25,7 @@ from .session_host.host_index import HostIndex, HostRecord
 from .session_status import SessionStatus
 
 if TYPE_CHECKING:
-    from .session_manager import SessionManager
+    from .session_manager import Session, SessionManager
 
 log = logging.getLogger("agent-bridge")
 
@@ -44,7 +46,8 @@ def may_refresh_inherited(
         row["runtime_custody_json"] is not None or not row["background_recovery_enabled"]
     )
     if row["cold_recovery_stop_token"] is not None or row["runtime_custody_json"] is not None:
-        return dormant
+        # Stop intent or custody: admit metadata without claiming; the caller then applies cold-start semantics.
+        return True
     record = index.get(sid)
     if dormant and (record is None or not db.has_stopped_host_receipt(row, record)):
         return True
@@ -127,12 +130,27 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
                         manager._rehydrate(merge=True, session_id=sid, prepared=prepared, owns_refresh_locks=True)
                         if not session.awaiting_maintenance_refresh:
                             acquired.clear()
+                            _stop_blocked_restart(manager, session)
                 finally:
                     # Claims taken only for an abandoned preparation must not outlive it.
                     for record in acquired:
                         await settled_thread_call(worker_index.release, sid, manager._generation_id, expected=record)
         except (AlreadyRunningError, OSError, ValueError, sqlite3.Error):
             log.warning("Session %s refresh deferred", sid, exc_info=True)
+
+
+def _stop_blocked_restart(manager: SessionManager, session: Session) -> None:
+    """Apply a cold start's restart boundary to a session whose stop intent or custody blocked Host settlement.
+
+    The previous frontend exited without completing that stop, so no process of
+    this generation runs the session; a cold start would mark it STOPPED.
+    """
+    row = manager.db.get_session(session.session_id)
+    if (row is None or session.event_log is None or row["status"] not in restart_stop.ACTIVE
+            or (row["cold_recovery_stop_token"] is None and row["runtime_custody_json"] is None)):
+        return
+    interrupted = restart_stop.stop_after_restart(manager.db, session, time.time())
+    restart_stop.publish_restart_stop(session.event_log, interrupted)
 
 
 def awaiting_refresh(manager: SessionManager) -> bool:
