@@ -1,0 +1,9 @@
+{
+  "comment": "Consolidate and cache dynamic session-guidance writers into agent-worktrees single sessionStart pass and raise guidance budget to 16 KiB (#15386)",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "minor"
+    }
+  ]
+}

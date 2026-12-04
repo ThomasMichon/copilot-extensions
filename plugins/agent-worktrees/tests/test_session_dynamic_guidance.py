@@ -1,0 +1,210 @@
+"""Strictly typed tests for consolidated dynamic session guidance and 16 KiB budget."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _load_script(name: str, module_name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(module_name, _SCRIPTS / name)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_dynamic_plugin(
+    plugins_root: Path,
+    name: str,
+    *,
+    counter_file: Path,
+    has_own_hook: bool = False,
+    crash: bool = False,
+    version: str = "1.0.0",
+) -> Path:
+    plugin_dir = plugins_root / name
+    (plugin_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.json").write_text(
+        json.dumps({"name": name, "version": version}), encoding="utf-8"
+    )
+    hooks = (
+        {"version": 1, "hooks": {"sessionStart": [{"type": "command", "bash": "write-session-guidance"}]}}
+        if has_own_hook
+        else {"version": 1, "hooks": {"sessionStart": []}}
+    )
+    (plugin_dir / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
+    if crash:
+        writer_src = "import sys\nsys.exit(2)\n"
+    else:
+        writer_src = (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "payload = json.loads(sys.stdin.read() or '{}')\n"
+            "sid = payload['sessionId']\n"
+            f"counter = Path({str(counter_file)!r})\n"
+            "n = int(counter.read_text(encoding='utf-8')) + 1 if counter.exists() else 1\n"
+            "counter.write_text(str(n), encoding='utf-8')\n"
+            "copilot = Path(os.environ.get('COPILOT_HOME') or (Path.home() / '.copilot'))\n"
+            f"out = copilot / 'session-state' / sid / 'instructions' / {name!r} / 'session-guidance.instructions.md'\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"out.write_text(f'# {name} guidance run={{n}} cwd={{payload.get(\"cwd\", \"\")}}\\n', encoding='utf-8')\n"
+            "print('{}')\n"
+        )
+    (plugin_dir / "scripts" / "write_session_guidance.py").write_text(
+        writer_src, encoding="utf-8"
+    )
+    return plugin_dir
+
+
+def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_script("session_dynamic_guidance.py", "_test_session_dynamic_guidance")
+    home = tmp_path / "home"
+    copilot = home / ".copilot"
+    copilot.mkdir(parents=True)
+    plugins_root = tmp_path / "copilot-extensions"
+    plugins_root.mkdir()
+    wt_home = tmp_path / "wt-home"
+    wt_home.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(copilot))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(wt_home))
+    monkeypatch.delenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_CACHE_TTL_S", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH", raising=False)
+
+    (copilot / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {
+                    "agent-codespaces@copilot-extensions": True,
+                    "context-handoff@copilot-extensions": True,
+                    "agent-ssh@copilot-extensions": True,
+                    "ai-attribution@copilot-extensions": True,
+                    "agent-index@copilot-extensions": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    c_cs = tmp_path / "count-codespaces.txt"
+    c_ch = tmp_path / "count-handoff.txt"
+    c_ssh = tmp_path / "count-ssh.txt"
+    c_idx = tmp_path / "count-index.txt"
+    c_attr = tmp_path / "count-attr.txt"
+    _make_dynamic_plugin(plugins_root, "agent-codespaces", counter_file=c_cs)
+    _make_dynamic_plugin(plugins_root, "context-handoff", counter_file=c_ch)
+    _make_dynamic_plugin(plugins_root, "agent-ssh", counter_file=c_ssh, has_own_hook=True)
+    _make_dynamic_plugin(plugins_root, "agent-index", counter_file=c_idx)
+    _make_dynamic_plugin(plugins_root, "ai-attribution", counter_file=c_attr, crash=True)
+
+    # First session: cache miss for agent-codespaces, fresh run for context-handoff,
+    # agent-ssh skipped (has own hook), agent-index skipped (disabled), ai-attribution isolated failure.
+    first = mod.materialize_dynamic_session_guidance(
+        {"sessionId": "sess-one", "cwd": str(tmp_path / "repo-a")},
+        home=home,
+        plugins_root=plugins_root,
+    )
+    assert first is not None
+    assert first.cache_hits == ()
+    assert set(first.executed) == {"agent-codespaces", "context-handoff"}
+    assert "agent-ssh" in first.skipped
+    assert "agent-index" in first.skipped
+    assert first.failed == ("ai-attribution",)
+    assert c_cs.read_text(encoding="utf-8") == "1"
+    assert c_ch.read_text(encoding="utf-8") == "1"
+    assert not c_ssh.exists()
+    assert not c_idx.exists()
+
+    # Second session in same cwd: agent-codespaces served from cache (0 subprocesses!),
+    # while non-cacheable context-handoff runs fresh.
+    second = mod.materialize_dynamic_session_guidance(
+        {"sessionId": "sess-two", "cwd": str(tmp_path / "repo-a")},
+        home=home,
+        plugins_root=plugins_root,
+    )
+    assert second is not None
+    assert second.cache_hits == ("agent-codespaces",)
+    assert second.executed == ("context-handoff",)
+    assert c_cs.read_text(encoding="utf-8") == "1"
+    assert c_ch.read_text(encoding="utf-8") == "2"
+    cached_out = (
+        copilot
+        / "session-state"
+        / "sess-two"
+        / "instructions"
+        / "agent-codespaces"
+        / "session-guidance.instructions.md"
+    )
+    assert cached_out.is_file()
+    assert "agent-codespaces guidance run=1" in cached_out.read_text(encoding="utf-8")
+
+    # Force refresh bypasses cache.
+    monkeypatch.setenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH", "1")
+    third = mod.materialize_dynamic_session_guidance(
+        {"sessionId": "sess-three", "cwd": str(tmp_path / "repo-a")},
+        home=home,
+        plugins_root=plugins_root,
+    )
+    assert third is not None
+    assert third.cache_hits == ()
+    assert "agent-codespaces" in third.executed
+    assert c_cs.read_text(encoding="utf-8") == "2"
+
+
+def test_hook_client_16k_budget_preserves_6k_guidance_and_gracefully_trims_overflow() -> None:
+    hook_client = _load_script("hook_client.py", "_test_hook_client_budget")
+    assert hook_client._SESSION_GUIDANCE_MAX_BYTES == 16 * 1024
+
+    catalog = (
+        "## agent-worktrees session command catalog\n\n"
+        "```json\n" + json.dumps({"agent-worktrees": {"argv": ["aw"]}}) + "\n```"
+    )
+    # 6 KiB payload (previously dropped by 4 KiB cap) fits completely now.
+    medium_reg = catalog + "\n\n" + ("Checkout: repo=demo; " + "x" * 100 + "\n") * 50
+    machine = "Machine: host-a"
+    marker = "<!-- marker:v1 -->"
+    medium_doc = hook_client._GUIDANCE_HEADER + medium_reg + "\n\n" + machine + "\n" + marker
+    assert 4 * 1024 < len(medium_doc.encode("utf-8")) < 16 * 1024
+
+    # >16 KiB payload trims gracefully while keeping command catalog, machine, and marker.
+    dyn = _load_script("session_dynamic_guidance.py", "_test_dyn_budget")
+    huge_reg = catalog + "\n\n" + ("Related: entry=" + "y" * 200 + "\n") * 120
+    fitted = dyn.fit_guidance_budget(
+        header=hook_client._GUIDANCE_HEADER,
+        contexts=[huge_reg, "Optional decision context"],
+        floor="",
+        machine=machine,
+        marker=marker,
+        max_bytes=hook_client._SESSION_GUIDANCE_MAX_BYTES,
+    )
+    assert len(fitted.encode("utf-8")) <= hook_client._SESSION_GUIDANCE_MAX_BYTES
+    assert "## agent-worktrees session command catalog" in fitted
+    assert machine in fitted
+    assert marker in fitted
+    assert "was omitted because it exceeded the bounded file budget" not in fitted
+    assert "truncated to fit 16 KiB budget" in fitted
+
+    # Production loader & installer copy-list parity check.
+    loaded = hook_client._load_sibling("session_dynamic_guidance.py")
+    assert loaded is not None and callable(loaded.materialize_for_launch)
+    plugin_root = _SCRIPTS.parent
+    for rel in (
+        "src/agent_worktrees/installer.py",
+        "scripts/install.ps1",
+        "scripts/install.sh",
+    ):
+        assert "session_dynamic_guidance.py" in (plugin_root / rel).read_text(
+            encoding="utf-8"
+        ), rel
+

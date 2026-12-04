@@ -25,22 +25,10 @@ def _read(name: str) -> str:
 def test_session_start_hooks_use_payload_root_and_fail_open() -> None:
     hooks = json.loads((PLUGIN_ROOT / "hooks.json").read_text(encoding="utf-8"))
     session_hooks = hooks["hooks"]["sessionStart"]
-    expected_order = [
-        "register-bridge-provider",
-        "write-session-guidance",
-    ]
-
-    assert len(session_hooks) == 2
+    assert session_hooks == []
     assert "bootstrap-check" not in json.dumps(session_hooks)
-    assert [
-        next(name for name in expected_order if name in hook["bash"])
-        for hook in session_hooks
-    ] == expected_order
-    for hook in session_hooks:
-        for shell in ("bash", "powershell"):
-            command = hook[shell]
-            assert "COPILOT_PLUGIN_ROOT" in command
-            assert "'{}'" in command
+    assert "register-bridge-provider" not in json.dumps(session_hooks)
+    assert "write-session-guidance" not in json.dumps(session_hooks)
 
 def test_provider_management_boundary_stays_explicit() -> None:
     text = _read("codespaces-lifecycle")

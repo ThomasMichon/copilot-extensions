@@ -1,0 +1,652 @@
+"""Consolidated, fault-isolated dynamic session-guidance runner with TTL cache.
+
+Invoked once per session from ``agent-worktrees`` ``sessionStart`` so dynamic
+session-guidance plugins (``agent-codespaces``, ``agent-dispatch``,
+``agent-index``, ``agent-ssh``, ``ai-attribution``, ``budget-guidance``,
+``context-handoff``) do not spawn separate per-plugin PowerShell/bash +
+``hook-uv-python`` launcher chains on every session launch (#15386).
+
+In one bounded pass from the already-running Python interpreter, this module:
+1. Discovers active sibling dynamic-guidance plugins in the marketplace root
+   (skipping plugins explicitly disabled in ``settings.json`` and plugins that
+   still run their own ``write-session-guidance`` hook in ``hooks.json``).
+2. Serves cache-eligible repo/machine-scoped plugins (``agent-codespaces``,
+   ``agent-index``, ``agent-ssh``, ``ai-attribution``) directly from a bounded
+   per-(plugin, version, cwd) disk cache under ``<runtime-root>/dynamic-guidance-cache/``
+   with zero subprocesses on warm starts.
+3. Executes cache misses and live-state plugins (``agent-dispatch``,
+   ``budget-guidance``, ``context-handoff``) concurrently via ``sys.executable -B``
+   with ``CREATE_NO_WINDOW`` on Windows and per-plugin timeout + fault isolation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+_SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
+_MAX_GUIDANCE_BYTES = 16 * 1024
+_DEFAULT_OVERALL_DEADLINE_S = 15.0
+_CACHE_TTL_OVERRIDE_ENV = "AGENT_WORKTREES_DYNAMIC_GUIDANCE_CACHE_TTL_S"
+_FORCE_REFRESH_ENV = "AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH"
+_CACHE_SCHEMA_VERSION = 1
+_MARKETPLACE_NAME = "copilot-extensions"
+
+
+@dataclass(frozen=True)
+class DynamicPluginSpec:
+    name: str
+    cacheable: bool
+    cache_ttl_s: float
+    timeout_s: float
+
+
+DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
+    DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=10.0),
+    DynamicPluginSpec("agent-dispatch", cacheable=False, cache_ttl_s=0.0, timeout_s=10.0),
+    DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=15.0),
+    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=10.0),
+    DynamicPluginSpec("ai-attribution", cacheable=True, cache_ttl_s=300.0, timeout_s=10.0),
+    DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
+    DynamicPluginSpec("context-handoff", cacheable=False, cache_ttl_s=0.0, timeout_s=10.0),
+)
+
+DYNAMIC_PLUGIN_NAMES: frozenset[str] = frozenset(spec.name for spec in DYNAMIC_PLUGIN_SPECS)
+
+
+@dataclass(frozen=True)
+class DynamicGuidanceResult:
+    session_id: str
+    cache_hits: tuple[str, ...]
+    executed: tuple[str, ...]
+    skipped: tuple[str, ...]
+    failed: tuple[str, ...]
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def _safe_subdir(parent: Path, name: str) -> Path | None:
+    target = parent / name
+    try:
+        target.mkdir(exist_ok=True)
+    except OSError:
+        return None
+    if _is_link_or_reparse(target):
+        return None
+    try:
+        resolved = target.resolve(strict=True)
+        resolved.relative_to(parent.resolve(strict=True))
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def _resolve_contained_file(root: Path, rel_parts: tuple[str, ...]) -> Path | None:
+    current = root
+    for part in rel_parts:
+        if not part or part in (".", "..") or "/" in part or "\\" in part:
+            return None
+        current = current / part
+        if _is_link_or_reparse(current):
+            return None
+    try:
+        info = current.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        resolved = current.resolve(strict=True)
+        resolved.relative_to(root.resolve(strict=True))
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def _atomic_write_text(target: Path, content: str) -> bool:
+    if target.exists() and _is_link_or_reparse(target):
+        return False
+    try:
+        if target.is_file() and target.read_text(encoding="utf-8") == content:
+            return True
+    except OSError:
+        pass
+    tmp_path: Path | None = None
+    try:
+        fd, raw_tmp = tempfile.mkstemp(
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            text=True,
+        )
+        tmp_path = Path(raw_tmp)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(content)
+            stream.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _copilot_home(home_dir: Path) -> Path:
+    env_home = os.environ.get("COPILOT_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return home_dir / ".copilot"
+
+
+def _resolve_plugins_root(home_dir: Path, explicit_root: Path | None) -> Path | None:
+    if explicit_root is not None:
+        return (
+            explicit_root
+            if explicit_root.is_dir() and not _is_link_or_reparse(explicit_root)
+            else None
+        )
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        plugin_dir = here.parents[1]
+        parent_root = here.parents[2]
+        if (
+            plugin_dir.name == "agent-worktrees"
+            and parent_root.name != "_direct"
+            and (plugin_dir / "plugin.json").is_file()
+            and not _is_link_or_reparse(parent_root)
+        ):
+            return parent_root
+    installed = _copilot_home(home_dir) / "installed-plugins" / _MARKETPLACE_NAME
+    if installed.is_dir() and not _is_link_or_reparse(installed):
+        return installed
+    return None
+
+
+_REPO_SETTINGS_RELS: tuple[tuple[str, ...], ...] = (
+    (".claude", "settings.json"),
+    (".claude", "settings.local.json"),
+    (".github", "copilot", "settings.json"),
+    (".github", "copilot", "settings.local.json"),
+)
+
+
+def _is_repo_trusted(copilot_home: Path, cwd: Path) -> bool:
+    config_path = copilot_home / "config.json"
+    if not config_path.is_file() or _is_link_or_reparse(config_path):
+        return False
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    folders: list[str] = []
+    for key in ("trustedFolders", "trusted_folders"):
+        value = raw.get(key)
+        if isinstance(value, list):
+            folders.extend(item for item in value if isinstance(item, str) and item.strip())
+    if not folders:
+        return False
+    try:
+        resolved_cwd = cwd.expanduser().resolve(strict=True)
+    except OSError:
+        return False
+    for entry in folders:
+        try:
+            trusted = Path(entry).expanduser().resolve(strict=True)
+            resolved_cwd.relative_to(trusted)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _activation_states(
+    home_dir: Path,
+    marketplace: str,
+    *,
+    cwd: Path | None = None,
+) -> dict[str, bool]:
+    copilot_home = _copilot_home(home_dir)
+    settings_paths: list[Path] = [
+        copilot_home / "settings.json",
+        copilot_home / "settings.local.json",
+    ]
+    if (
+        cwd is not None
+        and cwd.is_dir()
+        and not _is_link_or_reparse(cwd)
+        and _is_repo_trusted(copilot_home, cwd)
+    ):
+        for rel_parts in _REPO_SETTINGS_RELS:
+            settings_paths.append(cwd.joinpath(*rel_parts))
+    states: dict[str, bool] = {}
+    for settings_path in settings_paths:
+        if not settings_path.is_file() or _is_link_or_reparse(settings_path):
+            continue
+        try:
+            raw = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        installed = raw.get("installed_plugins")
+        if isinstance(installed, list):
+            for item in installed:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                mkt = item.get("marketplace")
+                enabled = item.get("enabled")
+                if (
+                    isinstance(name, str)
+                    and isinstance(enabled, bool)
+                    and (not isinstance(mkt, str) or not mkt or mkt == marketplace)
+                ):
+                    states[name] = enabled
+        enabled_map = raw.get("enabledPlugins")
+        if isinstance(enabled_map, dict):
+            for key, value in enabled_map.items():
+                if not isinstance(key, str) or not isinstance(value, bool):
+                    continue
+                if "@" not in key:
+                    continue
+                pname, mkt = key.split("@", 1)
+                if mkt == marketplace or mkt == _MARKETPLACE_NAME:
+                    states[pname] = value
+    return states
+
+
+def _has_own_guidance_hook(plugin_dir: Path) -> bool:
+    hooks_path = _resolve_contained_file(plugin_dir, ("hooks.json",))
+    if hooks_path is None:
+        return False
+    try:
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    session_start = (data.get("hooks") or {}).get("sessionStart")
+    if not isinstance(session_start, list):
+        return False
+    return "write-session-guidance" in json.dumps(session_start)
+
+
+def _plugin_version(plugin_dir: Path) -> str:
+    manifest = _resolve_contained_file(plugin_dir, ("plugin.json",))
+    if manifest is None:
+        return ""
+    try:
+        raw = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return ""
+    if isinstance(raw, dict):
+        ver = raw.get("version")
+        if isinstance(ver, str):
+            return ver.strip()
+    return ""
+
+
+def _effective_ttl(spec: DynamicPluginSpec) -> float:
+    if not spec.cacheable:
+        return 0.0
+    if os.environ.get(_FORCE_REFRESH_ENV, "").strip() in ("1", "true", "yes"):
+        return 0.0
+    override = os.environ.get(_CACHE_TTL_OVERRIDE_ENV, "").strip()
+    if override:
+        try:
+            return max(0.0, float(override))
+        except ValueError:
+            pass
+    return max(0.0, spec.cache_ttl_s)
+
+
+def _cache_dir(home_dir: Path) -> Path | None:
+    wt_home = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
+    if wt_home:
+        base = Path(wt_home).expanduser()
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        if _is_link_or_reparse(base):
+            return None
+        return _safe_subdir(base, "dynamic-guidance-cache")
+    base_parent = _safe_subdir(home_dir, ".agent-worktrees")
+    if base_parent is None:
+        return None
+    return _safe_subdir(base_parent, "dynamic-guidance-cache")
+
+
+def _cache_key(plugin_name: str, plugin_dir: Path, cwd: str) -> str:
+    parts = [
+        str(_CACHE_SCHEMA_VERSION),
+        plugin_name,
+        _plugin_version(plugin_dir),
+        str(plugin_dir.resolve()),
+        cwd,
+        os.environ.get("COPILOT_EXTENSIONS_CONTEXT", ""),
+        os.environ.get("COPILOT_HOME", ""),
+    ]
+    digest = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:24]
+    return f"{plugin_name}-{digest}.json"
+
+
+def _read_cache(cache_file: Path, ttl_s: float, *, now: float) -> str | None:
+    if ttl_s <= 0.0 or not cache_file.is_file() or _is_link_or_reparse(cache_file):
+        return None
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("schema_version") != _CACHE_SCHEMA_VERSION:
+        return None
+    stored_at = raw.get("stored_at")
+    content = raw.get("content")
+    if not isinstance(stored_at, (int, float)) or not isinstance(content, str):
+        return None
+    if (now - float(stored_at)) >= ttl_s:
+        return None
+    if not content or len(content.encode("utf-8")) > _MAX_GUIDANCE_BYTES:
+        return None
+    return content
+
+
+def _write_cache(cache_file: Path, content: str, *, now: float) -> None:
+    if not content or len(content.encode("utf-8")) > _MAX_GUIDANCE_BYTES:
+        return
+    payload = json.dumps(
+        {
+            "schema_version": _CACHE_SCHEMA_VERSION,
+            "stored_at": now,
+            "content": content,
+        },
+        separators=(",", ":"),
+    )
+    _atomic_write_text(cache_file, payload)
+
+
+def _session_instructions_dir(home_dir: Path, session_id: str) -> Path | None:
+    copilot_dir = _safe_subdir(home_dir, ".copilot")
+    if copilot_dir is None:
+        return None
+    state_root = _safe_subdir(copilot_dir, "session-state")
+    if state_root is None:
+        return None
+    session_dir = _safe_subdir(state_root, session_id)
+    if session_dir is None:
+        return None
+    return _safe_subdir(session_dir, "instructions")
+
+
+def _run_dynamic_writer(
+    spec: DynamicPluginSpec,
+    plugin_dir: Path,
+    writer_script: Path,
+    encoded_payload: bytes,
+    *,
+    home_dir: Path,
+    timeout_s: float,
+) -> bool:
+    python_path = Path(sys.executable)
+    if os.name == "nt" and python_path.name.casefold() == "pythonw.exe":
+        candidate = python_path.with_name("python.exe")
+        if candidate.is_file():
+            python_path = candidate
+    env = dict(os.environ)
+    env["COPILOT_PLUGIN_ROOT"] = str(plugin_dir)
+    env["PLUGIN_ROOT"] = str(plugin_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["HOME"] = str(home_dir)
+    if os.name == "nt":
+        env["USERPROFILE"] = str(home_dir)
+    env.pop("PYTHONPATH", None)
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        completed = subprocess.run(
+            [str(python_path), "-B", str(writer_script)],
+            input=encoded_payload,
+            capture_output=True,
+            timeout=max(0.5, timeout_s),
+            check=False,
+            env=env,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
+
+
+def materialize_dynamic_session_guidance(
+    payload: Mapping[str, object],
+    *,
+    home: Path | None = None,
+    plugins_root: Path | None = None,
+    specs: tuple[DynamicPluginSpec, ...] = DYNAMIC_PLUGIN_SPECS,
+    overall_deadline_s: float = _DEFAULT_OVERALL_DEADLINE_S,
+    is_current_owner: Callable[[], bool] | None = None,
+    mutation_lock: Callable[[], AbstractContextManager[object]] | None = None,
+) -> DynamicGuidanceResult | None:
+    """Run or serve cached dynamic session-guidance writers in one bounded pass."""
+    raw_session_id = payload.get("sessionId")
+    if not isinstance(raw_session_id, str) or not _SESSION_IDENTIFIER.fullmatch(raw_session_id):
+        return None
+    owner_ok = is_current_owner or (lambda: True)
+    lock_factory = mutation_lock or (lambda: nullcontext())
+    with lock_factory():
+        if not owner_ok():
+            return None
+    session_id = raw_session_id
+    home_dir = home or Path.home()
+    root = _resolve_plugins_root(home_dir, plugins_root)
+    if root is None:
+        return None
+    instructions_dir = _session_instructions_dir(home_dir, session_id)
+    if instructions_dir is None:
+        return None
+
+    cwd = payload.get("cwd")
+    cwd_str = cwd.strip() if isinstance(cwd, str) else ""
+    cwd_path = Path(cwd_str) if cwd_str else None
+    marketplace = root.name if root.name != "plugins" else _MARKETPLACE_NAME
+    states = _activation_states(home_dir, marketplace, cwd=cwd_path)
+    cache_root = _cache_dir(home_dir)
+    now = time.time()
+    deadline = time.monotonic() + max(1.0, overall_deadline_s)
+
+    cache_hits: list[str] = []
+    skipped: list[str] = []
+    executed: list[str] = []
+    failed: list[str] = []
+    to_execute: list[tuple[DynamicPluginSpec, Path, Path, Path | None]] = []
+
+    for spec in specs:
+        if not owner_ok():
+            return None
+        plugin_dir = root / spec.name
+        if (
+            states.get(spec.name) is not True
+            or not plugin_dir.is_dir()
+            or _is_link_or_reparse(plugin_dir)
+            or _has_own_guidance_hook(plugin_dir)
+        ):
+            skipped.append(spec.name)
+            continue
+        writer_script = _resolve_contained_file(
+            plugin_dir, ("scripts", "write_session_guidance.py")
+        )
+        if writer_script is None:
+            skipped.append(spec.name)
+            continue
+        ttl_s = _effective_ttl(spec)
+        cache_file = (
+            (cache_root / _cache_key(spec.name, plugin_dir, cwd_str))
+            if (cache_root is not None and ttl_s > 0.0)
+            else None
+        )
+        if cache_file is not None:
+            cached = _read_cache(cache_file, ttl_s, now=now)
+            if cached is not None:
+                with lock_factory():
+                    if not owner_ok():
+                        return None
+                    plugin_instr_dir = _safe_subdir(instructions_dir, spec.name)
+                    if plugin_instr_dir is not None and _atomic_write_text(
+                        plugin_instr_dir / "session-guidance.instructions.md", cached
+                    ):
+                        cache_hits.append(spec.name)
+                        continue
+        to_execute.append((spec, plugin_dir, writer_script, cache_file))
+
+    if to_execute and owner_ok():
+        encoded = json.dumps(dict(payload), separators=(",", ":")).encode("utf-8")
+        workers = min(4, len(to_execute))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {}
+            for spec, plugin_dir, writer_script, cache_file in to_execute:
+                if not owner_ok():
+                    break
+                remaining = max(0.5, deadline - time.monotonic())
+                fut = pool.submit(
+                    _run_dynamic_writer,
+                    spec,
+                    plugin_dir,
+                    writer_script,
+                    encoded,
+                    home_dir=home_dir,
+                    timeout_s=min(spec.timeout_s, remaining),
+                )
+                futures[fut] = (spec, cache_file)
+            for fut in as_completed(futures):
+                spec, cache_file = futures[fut]
+                ok = False
+                try:
+                    ok = bool(fut.result())
+                except Exception:
+                    ok = False
+                target_file = (
+                    instructions_dir
+                    / spec.name
+                    / "session-guidance.instructions.md"
+                )
+                if ok:
+                    executed.append(spec.name)
+                    if cache_file is not None:
+                        with lock_factory():
+                            if owner_ok():
+                                try:
+                                    if target_file.is_file() and not _is_link_or_reparse(target_file):
+                                        content = target_file.read_text(encoding="utf-8")
+                                        _write_cache(cache_file, content, now=time.time())
+                                except OSError:
+                                    pass
+                else:
+                    failed.append(spec.name)
+                    # On resume/refresh failure, remove stale guidance so it is not treated as current.
+                    with lock_factory():
+                        if owner_ok() and target_file.is_file() and not _is_link_or_reparse(target_file):
+                            try:
+                                target_file.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
+    return DynamicGuidanceResult(
+        session_id=session_id,
+        cache_hits=tuple(sorted(cache_hits)),
+        executed=tuple(sorted(executed)),
+        skipped=tuple(sorted(skipped)),
+        failed=tuple(sorted(failed)),
+    )
+
+
+def materialize_for_launch(
+    runtime: Any,
+    target: Path,
+    payload: Mapping[str, object],
+    *,
+    home: Path | None = None,
+) -> DynamicGuidanceResult | None:
+    """Run dynamic guidance consolidation guarded by ``hook_runtime`` launch ownership."""
+    incoming_owner = runtime._guidance_owner(runtime.guidance_marker(dict(payload)))
+    if incoming_owner is None:
+        return None
+
+    def _still_owner() -> bool:
+        existing = runtime.read_bounded_text(target, limit=4096)
+        return existing is not None and bool(
+            runtime._guidance_owner(existing) == incoming_owner
+        )
+
+    return materialize_dynamic_session_guidance(
+        payload,
+        home=home,
+        is_current_owner=_still_owner,
+        mutation_lock=lambda: runtime._guidance_lock(target),
+    )
+
+
+def fit_guidance_budget(
+    *,
+    header: str,
+    contexts: list[str],
+    floor: str,
+    machine: str,
+    marker: str,
+    max_bytes: int = _MAX_GUIDANCE_BYTES,
+) -> str:
+    """Trim trailing prose to fit ``max_bytes`` while preserving catalog, machine, and marker."""
+    truncation_notice = "\n... (session guidance truncated to fit 16 KiB budget)"
+    suffix = "\n\n" + machine + "\n" + marker
+    overhead = len((header + suffix).encode("utf-8"))
+    kept = list(contexts)
+    while len(kept) > 1:
+        kept.pop()
+        candidate = header + "\n\n".join(kept) + suffix
+        if len(candidate.encode("utf-8")) <= max_bytes:
+            return candidate
+    if kept:
+        notice_bytes = len(truncation_notice.encode("utf-8"))
+        available = max_bytes - overhead - notice_bytes
+        if available > 0:
+            trimmed = (
+                kept[0].encode("utf-8")[:available].decode("utf-8", errors="ignore").rstrip()
+            )
+            candidate = header + trimmed + truncation_notice + suffix
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                return candidate
+    return (
+        header
+        + "Current agent-worktrees session guidance was omitted because "
+        "it exceeded the bounded file budget. Treat guidance as "
+        "unavailable for this session-start invocation.\n\n"
+        + (floor + "\n\n" if floor else "")
+        + machine + "\n" + marker
+    )
+
+

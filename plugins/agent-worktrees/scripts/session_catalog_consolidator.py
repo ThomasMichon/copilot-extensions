@@ -39,6 +39,17 @@ _MAX_SCRIPT_BYTES = 64 * 1024
 _GUIDANCE_MAX_BYTES = 8 * 1024
 _OWNED_MANIFEST_NAME = ".owned-artifacts.json"
 _MARKETPLACE_NAME = "copilot-extensions"
+_DYNAMIC_GUIDANCE_PLUGINS: frozenset[str] = frozenset(
+    {
+        "agent-codespaces",
+        "agent-dispatch",
+        "agent-index",
+        "agent-ssh",
+        "ai-attribution",
+        "budget-guidance",
+        "context-handoff",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -633,8 +644,12 @@ def materialize_session_launchers_and_catalogs(
 
             # Write per-plugin session-guidance file for static-catalog plugins
             # that retired their own write-session-guidance sessionStart hook.
+            # Dynamic-guidance plugins are owned by session_dynamic_guidance.py.
             has_static_emitter = (
-                _resolve_contained_file(plugin_dir, ("scripts", "emit_command_catalog.py"))
+                plugin_name not in _DYNAMIC_GUIDANCE_PLUGINS
+                and _resolve_contained_file(
+                    plugin_dir, ("scripts", "emit_command_catalog.py")
+                )
                 is not None
             )
             if has_static_emitter and not _has_own_guidance_hook(plugin_dir):
@@ -769,11 +784,30 @@ def consolidate_for_launch(
 
     raw_cwd = payload.get("cwd")
     cwd_path = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None
-    return materialize_session_launchers_and_catalogs(
+    result = materialize_session_launchers_and_catalogs(
         session_id,
         home=home,
         cwd=cwd_path,
         is_current_owner=_still_owner,
         mutation_lock=lambda: runtime._guidance_lock(target),
     )
+    if result is not None and _still_owner():
+        import importlib.util
+
+        dyn_path = Path(__file__).resolve().with_name("session_dynamic_guidance.py")
+        if dyn_path.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "_agent_worktrees_hook_session_dynamic_guidance", dyn_path
+                )
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[spec.name] = mod
+                    spec.loader.exec_module(mod)
+                    runner = getattr(mod, "materialize_for_launch", None)
+                    if callable(runner):
+                        runner(runtime, target, payload, home=home)
+            except Exception:
+                pass
+    return result
 

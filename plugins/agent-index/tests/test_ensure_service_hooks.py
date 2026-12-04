@@ -140,10 +140,15 @@ def test_actual_session_hook_stamps_only_metadata(
     # profile, service query, package tool or installer is available to it.
     for name in ("install.sh", "install.ps1", "ensure-service.sh", "ensure-service.ps1"):
         (scripts / name).write_text("FORBIDDEN INSTALLER/SERVICE INVOCATION")
-    hook = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"][1]
+    hooks = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["sessionStart"]
     executable = _shell_command(shell, scripts / f"bootstrap-check.{suffix}")[0]
-    command = ([executable, "-c", hook["bash"]] if shell == "bash" else
-               [executable, "-NoProfile", "-Command", hook["powershell"]])
+    if hooks:
+        hook = hooks[-1]
+        command = ([executable, "-c", hook["bash"]] if shell == "bash" else
+                   [executable, "-NoProfile", "-Command", hook["powershell"]])
+    else:
+        command = ([executable, str(scripts / "write-session-guidance.sh")] if shell == "bash" else
+                   [executable, "-NoProfile", "-File", str(scripts / "write-session-guidance.ps1")])
     result = subprocess.run(command, cwd=repo, env=environment,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr

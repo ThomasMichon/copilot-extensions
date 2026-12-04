@@ -169,7 +169,11 @@ def test_powershell_guidance_actual_hook(
     }
     hooks = json.loads((payload / "hooks.json").read_text())["hooks"]["sessionStart"]
     hook_commands = [h["powershell"] for h in hooks if "write-session-guidance.ps1" in h["powershell"]]
-    assert len(hook_commands) == 1
+    script_command = (
+        hook_commands[0]
+        if hook_commands
+        else "& (Join-Path $env:COPILOT_PLUGIN_ROOT 'scripts\\write-session-guidance.ps1')"
+    )
     session_id = "../outside" if mode == "invalid-session" else "session-1"
     text = "x" * 65537 if mode == "oversized" else json.dumps(
         {"sessionId": session_id, "text": "snowman \u2603"}, ensure_ascii=False,
@@ -192,7 +196,7 @@ def test_powershell_guidance_actual_hook(
             handle = getattr(_winapi, "CreateFile")(str(stale), 0x40000000, 6, 0, 3, 0x80, 0)
         try:
             result = run_caller_owned(
-                [found, "-NoProfile", "-NonInteractive", "-Command", hook_commands[0]],
+                [found, "-NoProfile", "-NonInteractive", "-Command", script_command],
                 env=env, cwd=tmp_path, input_text=text,
                 timeout=45, max_stdout_bytes=65536, max_stderr_bytes=65536,
                 budget=OwnedExecutionBudget.from_timeout(50, cleanup_reserve=5),

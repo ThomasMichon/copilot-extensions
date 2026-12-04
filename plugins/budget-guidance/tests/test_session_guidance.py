@@ -292,9 +292,8 @@ def test_projection_and_hook_declarations_are_output_free_and_owner_scoped() -> 
         assert (PLUGIN / declaration["template"]).is_file()
         assert declaration["destination"].startswith(".github/instructions/budget-guidance/")
     hooks = json.loads((PLUGIN / "hooks.json").read_text())
-    assert len(hooks["hooks"]["sessionStart"]) == 2
-    assert "write-session-guidance.sh" in hooks["hooks"]["sessionStart"][1]["bash"]
-    assert "write-session-guidance.ps1" in hooks["hooks"]["sessionStart"][1]["powershell"]
+    assert hooks["hooks"]["sessionStart"] == []
+    assert (PLUGIN / "scripts" / "write_session_guidance.py").is_file()
     assert json.loads((PLUGIN / "session-context.json").read_text())["sessionStart"]["context"] == "none"
     pointer = (PLUGIN / "instructions/session-guidance.instructions.md").read_text()
     assert "as authoritative for this session" in pointer
