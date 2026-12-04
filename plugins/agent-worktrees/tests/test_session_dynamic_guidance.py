@@ -148,7 +148,8 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     assert cached_out.is_file()
     assert "agent-codespaces guidance run=1" in cached_out.read_text(encoding="utf-8")
 
-    # Force refresh bypasses cache.
+    # Force refresh bypasses cache read AND updates the cache so a subsequent
+    # normal launch sees run=2 rather than reverting to stale run=1.
     monkeypatch.setenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH", "1")
     third = mod.materialize_dynamic_session_guidance(
         {"sessionId": "sess-three", "cwd": str(tmp_path / "repo-a")},
@@ -159,6 +160,26 @@ def test_dynamic_guidance_runs_caches_isolates_and_respects_flags(
     assert third.cache_hits == ()
     assert "agent-codespaces" in third.executed
     assert c_cs.read_text(encoding="utf-8") == "2"
+
+    monkeypatch.delenv("AGENT_WORKTREES_DYNAMIC_GUIDANCE_REFRESH", raising=False)
+    fourth = mod.materialize_dynamic_session_guidance(
+        {"sessionId": "sess-four", "cwd": str(tmp_path / "repo-a")},
+        home=home,
+        plugins_root=plugins_root,
+    )
+    assert fourth is not None
+    assert fourth.cache_hits == ("agent-codespaces",)
+    assert c_cs.read_text(encoding="utf-8") == "2"
+    refreshed_out = (
+        home
+        / ".copilot"
+        / "session-state"
+        / "sess-four"
+        / "instructions"
+        / "agent-codespaces"
+        / "session-guidance.instructions.md"
+    )
+    assert "agent-codespaces guidance run=2" in refreshed_out.read_text(encoding="utf-8")
 
 
 def test_hook_client_16k_budget_preserves_6k_guidance_and_gracefully_trims_overflow() -> None:
@@ -277,32 +298,33 @@ def test_over_4k_owner_read_silent_exit_preemption_inventory_and_context_isolati
     assert "agent-ssh" in silent_res.failed
     assert not stale.exists()
 
-    # 4. Preempted overlapping launch never overwrites newer launch's guidance.
+    # 4. Preempted overlapping launch: writer actually executes (creates c_cs), then ownership
+    #    is lost before publication so completed staged output is rejected under lock.
     c_cs = tmp_path / "c-preempt.txt"
     _make_dynamic_plugin(plugins_root, "agent-codespaces", counter_file=c_cs)
     (copilot / "settings.json").write_text(
-        json.dumps({"enabledPlugins": {"agent-codespaces@copilot-extensions": True}}),
+        "// Managed settings header\n"
+        + json.dumps({"enabledPlugins": {"agent-codespaces@copilot-extensions": True}}),
         encoding="utf-8",
     )
     newer_file = copilot / "session-state" / "session-preempt" / "instructions" / "agent-codespaces" / "session-guidance.instructions.md"
     newer_file.parent.mkdir(parents=True)
     newer_file.write_text("# newer launch wins\n", encoding="utf-8")
-    calls = 0
-
-    def _owner_flips() -> bool:
-        nonlocal calls
-        calls += 1
-        # Stay owner until the staged subprocess finishes, then lose ownership right before publish.
-        return calls <= 3
 
     preempted = dyn.materialize_dynamic_session_guidance(
         {"sessionId": "session-preempt", "cwd": str(tmp_path)},
         home=home,
         plugins_root=plugins_root,
-        is_current_owner=_owner_flips,
+        is_current_owner=lambda: not c_cs.exists(),
     )
+    assert c_cs.exists()
     assert preempted is None
     assert newer_file.read_text(encoding="utf-8") == "# newer launch wins\n"
+
+    # 4b. Deadline-degraded guidance is never cached, and agent-ssh declares 7s inner_reserve_s.
+    assert spec_by_name["agent-ssh"].inner_reserve_s == 7.0
+    assert dyn._is_cacheable_guidance("# Agent SSH\n\nGuidance unavailable for this session.\n") is False
+    assert dyn._is_cacheable_guidance("# Agent SSH\n\n## agent-ssh session command catalog\n") is True
 
     # 5. Explicit COPILOT_EXTENSIONS_CONTEXT skips sibling dynamic writers instead of forwarding foreign receipts.
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "foreign-receipt.json"))

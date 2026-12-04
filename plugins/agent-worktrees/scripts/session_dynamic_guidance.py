@@ -55,13 +55,16 @@ class DynamicPluginSpec:
     cacheable: bool
     cache_ttl_s: float
     timeout_s: float
+    inner_reserve_s: float = 0.0
 
 
 DYNAMIC_PLUGIN_SPECS: tuple[DynamicPluginSpec, ...] = (
     DynamicPluginSpec("agent-codespaces", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
     DynamicPluginSpec("agent-dispatch", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
     DynamicPluginSpec("agent-index", cacheable=True, cache_ttl_s=120.0, timeout_s=12.0),
-    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=8.0),
+    # agent-ssh subtracts a 7s cleanup reserve from COPILOT_EXTENSIONS_GUIDANCE_DEADLINE;
+    # our outer process-tree timeout still bounds wall time to remaining hook budget.
+    DynamicPluginSpec("agent-ssh", cacheable=True, cache_ttl_s=120.0, timeout_s=9.0, inner_reserve_s=7.0),
     # ai-attribution maintains its own input-invalidated cache and AI_ATTRIBUTION_FORCE_REFRESH.
     DynamicPluginSpec("ai-attribution", cacheable=False, cache_ttl_s=0.0, timeout_s=8.0),
     DynamicPluginSpec("budget-guidance", cacheable=False, cache_ttl_s=0.0, timeout_s=6.0),
@@ -261,7 +264,9 @@ def _activation_states(
         if not settings_path.is_file() or _is_link_or_reparse(settings_path):
             continue
         try:
-            raw = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+            raw = json.loads(
+                _strip_leading_json_comments(settings_path.read_text(encoding="utf-8-sig"))
+            )
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
         if not isinstance(raw, dict):
@@ -313,10 +318,12 @@ def _plugin_version(plugin_dir: Path) -> str:
     return ""
 
 
+def _is_force_refresh() -> bool:
+    return os.environ.get(_FORCE_REFRESH_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
 def _effective_ttl(spec: DynamicPluginSpec) -> float:
     if not spec.cacheable:
-        return 0.0
-    if os.environ.get(_FORCE_REFRESH_ENV, "").strip() in ("1", "true", "yes"):
         return 0.0
     override = os.environ.get(_CACHE_TTL_OVERRIDE_ENV, "").strip()
     if override:
@@ -325,6 +332,20 @@ def _effective_ttl(spec: DynamicPluginSpec) -> float:
         except ValueError:
             pass
     return max(0.0, spec.cache_ttl_s)
+
+
+def _is_cacheable_guidance(content: str) -> bool:
+    """Reject deadline-degraded or unavailable placeholder guidance from the TTL cache."""
+    lowered = content.lower()
+    for marker in (
+        "unavailable for this session",
+        "was omitted because",
+        "command catalog unavailable",
+        "guidance degraded",
+    ):
+        if marker in lowered:
+            return False
+    return True
 
 
 def _cache_dir(home_dir: Path) -> Path | None:
@@ -469,8 +490,12 @@ def _run_dynamic_writer(
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HOME"] = str(home_dir)
     # Sibling writers (e.g. agent-ssh) compare COPILOT_EXTENSIONS_GUIDANCE_DEADLINE
-    # against time.perf_counter(), not Unix epoch time.
-    env["COPILOT_EXTENSIONS_GUIDANCE_DEADLINE"] = f"{time.perf_counter() + remaining:.3f}"
+    # against time.perf_counter(), and agent-ssh subtracts its own 7s cleanup reserve.
+    # Compensate for any declared inner_reserve_s while our outer Popen timeout still
+    # enforces the exact remaining wall budget.
+    env["COPILOT_EXTENSIONS_GUIDANCE_DEADLINE"] = (
+        f"{time.perf_counter() + remaining + spec.inner_reserve_s:.3f}"
+    )
     if os.name == "nt":
         env["USERPROFILE"] = str(home_dir)
     env.pop("PYTHONPATH", None)
@@ -599,12 +624,13 @@ def materialize_dynamic_session_guidance(
                 skipped.append(spec.name)
                 continue
             ttl_s = _effective_ttl(spec)
+            force_refresh = _is_force_refresh()
             cache_file = (
                 (cache_root / _cache_key(spec.name, plugin_dir, cwd_str))
                 if (cache_root is not None and ttl_s > 0.0)
                 else None
             )
-            if cache_file is not None:
+            if cache_file is not None and not force_refresh:
                 cached = _read_cache(cache_file, ttl_s, now=now)
                 if cached is not None:
                     with lock_factory():
@@ -675,7 +701,7 @@ def materialize_dynamic_session_guidance(
                             if staged_content is not None and target_file is not None:
                                 if _atomic_write_text(target_file, staged_content):
                                     executed.append(spec.name)
-                                    if cache_file is not None:
+                                    if cache_file is not None and _is_cacheable_guidance(staged_content):
                                         _write_cache(cache_file, staged_content, now=time.time())
                                 else:
                                     failed.append(spec.name)

@@ -442,7 +442,9 @@ def _activation_states(
         if not settings_path.is_file() or _is_link_or_reparse(settings_path):
             continue
         try:
-            raw = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+            raw = json.loads(
+                _strip_leading_json_comments(settings_path.read_text(encoding="utf-8-sig"))
+            )
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
         if not isinstance(raw, dict):
