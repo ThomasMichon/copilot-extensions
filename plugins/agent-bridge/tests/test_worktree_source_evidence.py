@@ -8,18 +8,20 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from agent_procutil._interpreter import physical_executable
 
-from agent_bridge.agent_registry import AgentConfig
+from agent_bridge.agent_registry import AgentConfig, AgentResolver
 from agent_bridge.routes import worktree_refresh as refresh
 from agent_bridge.routes import worktrees as wt
+from agent_bridge.routes.worktree_entry import parse_worktree_list
 
 pytestmark = [pytest.mark.guard, pytest.mark.asyncio]
 
 
-def envelope(**extra: object) -> dict:
+def envelope(**extra: object) -> dict[str, Any]:
     return {
         "ok": True,
         "contract_version": 1,
@@ -29,11 +31,18 @@ def envelope(**extra: object) -> dict:
     }
 
 
-def reporter(name: str = "current", environment: str = "wsl") -> dict:
+def reporter(name: str = "current", environment: str = "wsl") -> dict[str, Any]:
     return {
         "version": 1, "status": "resolved", "hostname": "reporter-host",
         "machine": name, "environment": environment, "execution_machine": name + "-slot",
     }
+
+
+def resolver_for(*names: str, project: str | None = None) -> AgentResolver:
+    # The crawl reads only the configured agents; a full resolver adds unrelated state.
+    return cast(AgentResolver, SimpleNamespace(agents={
+        name: AgentConfig(name=name, project=project or name) for name in names
+    }))
 
 
 @pytest.mark.parametrize("environment", ["windows", "wsl", "linux"])
@@ -45,18 +54,18 @@ async def test_reporter_naming_overrides_stored_names_without_retargeting_agent(
         reporting_context=reporter(environment=environment),
         worktrees=[{"id": "legacy-worktree", "machine": "old-host"}],
     )
-    row = wt._parse_worktree_list(json.dumps(body), "configured-agent")[0]
+    row = parse_worktree_list(json.dumps(body), "configured-agent")[0]
     assert row.machine == "current-slot"
     assert row.agent_name == "configured-agent"
     assert row.id == "legacy-worktree"
     assert body["worktrees"][0]["machine"] == "old-host"
     body["reporting_context"] = {"version": 1, "status": "unavailable"}
-    row = wt._parse_worktree_list(json.dumps(body), "configured-agent")[0]
+    row = parse_worktree_list(json.dumps(body), "configured-agent")[0]
     assert row.machine == "" and row.agent_name == "configured-agent"
     del body["reporting_context"]
-    assert wt._parse_worktree_list(json.dumps(body), "configured-agent")[0].machine == "old-host"
+    assert parse_worktree_list(json.dumps(body), "configured-agent")[0].machine == "old-host"
     del body["worktrees"][0]["machine"]
-    assert wt._parse_worktree_list(json.dumps(body), "configured-agent")[0].machine == "configured-agent"
+    assert parse_worktree_list(json.dumps(body), "configured-agent")[0].machine == "configured-agent"
 
 
 @pytest.mark.parametrize("context", [
@@ -72,10 +81,10 @@ async def test_invalid_reporting_context_does_not_replace_last_good_inventory(
     monkeypatch: pytest.MonkeyPatch, context: object,
 ) -> None:
     cache = wt.WorktreeDiscoveryCache()
-    resolver = SimpleNamespace(agents={"route": AgentConfig(name="route", project="sample")})
+    resolver = resolver_for("route", project="sample")
     body = envelope(reporting_context=reporter())
 
-    async def source(*args, **kwargs) -> tuple[str, str]:
+    async def source(*args: object, **kwargs: object) -> tuple[str, str]:
         return json.dumps(body), ""
 
     monkeypatch.setattr(wt, "_run_local_ex", source)
@@ -98,16 +107,16 @@ async def test_real_source_stdout_refresh_renames_and_withdraws_without_row_chan
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cache = wt.WorktreeDiscoveryCache()
-    resolver = SimpleNamespace(agents={"route": AgentConfig(name="route", project="sample")})
+    resolver = resolver_for("route", project="sample")
     body = envelope(reporting_context=reporter("first"), worktrees=[{
         "id": "legacy-worktree", "machine": "old-host", "path": "unchanged-checkout",
     }])
     original_rows = json.dumps(body["worktrees"], sort_keys=True)
-    calls = []
+    calls: list[tuple[str, list[str]]] = []
     interpreter = physical_executable(getattr(sys, "_base_executable", sys.executable))
     assert interpreter is not None
 
-    async def source(project: str, args: list[str], **kwargs) -> tuple[str | None, str]:
+    async def source(project: str, args: list[str], **kwargs: object) -> tuple[str | None, str]:
         calls.append((project, args))
         script = Path(__file__).parent / "fixtures" / "worktree_list_source.py"
         return await wt._exec_ex([interpreter, str(script), json.dumps(body)])
@@ -138,23 +147,21 @@ async def test_real_source_stdout_refresh_renames_and_withdraws_without_row_chan
     {"projection": {"quality": "current", "observed_at": True}},
 ])
 async def test_degraded_empty_projection_preserves_last_good_rows(
-    monkeypatch: pytest.MonkeyPatch, degraded: dict,
+    monkeypatch: pytest.MonkeyPatch, degraded: dict[str, object],
 ) -> None:
     cache = wt.WorktreeDiscoveryCache()
-    cache._resolver = SimpleNamespace(agents={
-        "local": AgentConfig(name="local", project="sample"),
-    })
+    resolver = cache._resolver = resolver_for("local", project="sample")
     body = envelope()
 
-    async def source(*args, **kwargs) -> tuple[str, str]:
+    async def source(*args: object, **kwargs: object) -> tuple[str, str]:
         return json.dumps(body), ""
 
     monkeypatch.setattr(wt, "_run_local_ex", source)
-    await cache.crawl(cache._resolver)
+    await cache.crawl(resolver)
     before = cache._refresh.metadata()["sources"]["local"]
     assert 11 <= before["age_seconds"] < 15
     body = envelope(worktrees=[], **degraded)
-    await cache.crawl(cache._resolver)
+    await cache.crawl(resolver)
     after = cache._refresh.metadata()["sources"]["local"]
     assert cache.get_all()["local"][0].id == "good"
     assert after["generation"] == before["generation"]
@@ -168,15 +175,13 @@ async def test_current_roster_read_is_not_acknowledged_live_refresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cache = wt.WorktreeDiscoveryCache()
-    cache._resolver = SimpleNamespace(agents={
-        "local": AgentConfig(name="local", project="sample"),
-    })
+    resolver = cache._resolver = resolver_for("local", project="sample")
 
-    async def source(*args, **kwargs) -> tuple[str, str]:
+    async def source(*args: object, **kwargs: object) -> tuple[str, str]:
         return json.dumps(envelope()), ""
 
     monkeypatch.setattr(wt, "_run_local_ex", source)
-    await cache.crawl(cache._resolver)
+    await cache.crawl(resolver)
     generation = cache._refresh.generation
     result = await cache.refresh_live()
     assert result["outcome"] == "partial"
@@ -200,12 +205,13 @@ async def test_failed_source_logs_its_reason_token_not_a_type_placeholder(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     owner = refresh.WorktreeRefreshOwner()
-    owner.bind("source", ["stale", "broken"], available=True)
+    owner.bind(("source",), ["stale", "broken"], available=True)
     with caplog.at_level("WARNING", logger="agent-bridge"):
-        owner.update_results(
-            owner.epoch, {}, ["stale", "broken"],
-            [refresh.DiscoveryReadError("source-stale"), OSError("private detail")],
-        )
+        rows: dict[str, list[object]] = {}
+        results: list[list[object] | BaseException] = [
+            refresh.DiscoveryReadError("source-stale"), OSError("private detail"),
+        ]
+        owner.update_results(owner.epoch, rows, ["stale", "broken"], results)
     records = [
         record for record in caplog.records
         if record.getMessage().startswith("Worktree discovery failed")
@@ -215,7 +221,10 @@ async def test_failed_source_logs_its_reason_token_not_a_type_placeholder(
         "Worktree discovery failed for broken: source-read-failed (OSError)",
     ]
     # The shared buffered log keeps primitive arguments; objects become placeholders.
-    assert all(type(arg) is str for record in records for arg in record.args)
+    assert all(
+        isinstance(record.args, tuple) and all(type(arg) is str for arg in record.args)
+        for record in records
+    )
     sources = owner.metadata()["sources"]
     assert sources["stale"]["diagnostic"] == "source-stale"
     assert sources["broken"]["diagnostic"] == "source-read-failed"
@@ -228,16 +237,17 @@ async def test_python310_async_timeout_preserves_pending_holder(
         pass
 
     owner = refresh.WorktreeRefreshOwner()
-    owner.bind("source", ["local"], available=True)
+    owner.bind(("source",), ["local"], available=True)
     release = asyncio.Event()
 
     async def read(epoch: int) -> None:
         await release.wait()
 
-    async def expire(*args, **kwargs) -> None:
+    async def expire(*args: object, **kwargs: object) -> None:
         raise LegacyAsyncTimeout
 
     task = owner.ensure(read)
+    assert task is not None
     monkeypatch.setattr(asyncio, "TimeoutError", LegacyAsyncTimeout)
     monkeypatch.setattr(asyncio, "wait_for", expire)
     try:
@@ -267,12 +277,10 @@ async def test_fast_legacy_source_ages_while_a_peer_remains_pending(
         monotonic=lambda: clock.now, time=time.time,
     ))
     cache = wt.WorktreeDiscoveryCache()
-    cache._resolver = SimpleNamespace(agents={
-        name: AgentConfig(name=name, project=name) for name in ("fast", "slow")
-    })
+    resolver = cache._resolver = resolver_for("fast", "slow")
     fast_read = asyncio.Event()
 
-    async def source(project: str, *args, **kwargs) -> tuple[str, str]:
+    async def source(project: str, *args: object, **kwargs: object) -> tuple[str, str]:
         if project == "fast":
             fast_read.set()
         else:
@@ -281,7 +289,7 @@ async def test_fast_legacy_source_ages_while_a_peer_remains_pending(
         return json.dumps({"worktrees": [{"id": project}]}), ""
 
     monkeypatch.setattr(wt, "_run_local_ex", source)
-    await cache.crawl(cache._resolver)
+    await cache.crawl(resolver)
     evidence = cache._refresh.metadata()["sources"]
     assert evidence["fast"]["age_seconds"] == 45
     assert evidence["fast"]["freshness"] == "stale"
