@@ -1282,8 +1282,7 @@ def _atomic_write(path: Path, content: str | bytes) -> None:
         try:
             try:
                 os.write(fd, content if isinstance(content, bytes) else content.encode())
-                if os.name != "nt" or not path.exists():
-                    os.fsync(fd)  # ~1 ms on POSIX; Windows only for a new record
+                os.fsync(fd)  # ~1 ms on both POSIX and Windows
             finally:
                 os.close(fd)
             from .checkout_legacy_identity import prepare_record_replace

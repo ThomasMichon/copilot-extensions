@@ -997,9 +997,8 @@ An unclean shutdown can leave a just-created `sys-*` tracking record as 0 bytes.
 `gc` skips such an unparseable record, so `remove-system <id>` retires it: it
 deletes the empty record once no checkout remains at `<worktree_root>/<id>` in
 any configured repository, and otherwise names the remaining checkout to remove
-first. The branch, if any, is left in place. Record writes are flushed before
-their atomic replace (always on POSIX, new records only on Windows) so this
-truncation should not recur.
+first. The branch, if any, is left in place. Every record write is flushed before
+its atomic replace so this truncation should not recur.
 
 ### The managed-reap invariant — what `gc` will never touch
 

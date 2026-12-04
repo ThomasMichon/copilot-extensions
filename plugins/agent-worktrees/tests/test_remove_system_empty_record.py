@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from agent_worktrees import config as cfg
 from agent_worktrees import git_ops
@@ -92,6 +95,29 @@ def test_retains_empty_record_when_checkout_probe_fails(tmp_path: Path) -> None:
          patch(
              "agent_worktrees.git_ops.list_worktree_paths",
              side_effect=git_ops.GitError(["git"], 128, "not a git repository"),
+         ), \
+         patch("agent_worktrees.output._json_error", return_value=1):
+        result = cli.cmd_remove_system(_args())
+
+    assert result == 1
+    assert (tracking_dir / f"{SYSTEM_ID}.yaml").exists()
+
+
+def test_retains_record_registered_through_symlinked_root(tmp_path: Path) -> None:
+    tracking_dir = _empty_record(tmp_path)
+    config = _config(tmp_path)
+    physical_root = tmp_path / "physical_root"
+    physical_root.mkdir()
+    try:
+        os.symlink(physical_root, config.repos["demo"].worktree_root, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unsupported")
+
+    with patch("agent_worktrees.config.load_config", return_value=config), \
+         patch("agent_worktrees.config.tracking_dir", return_value=tracking_dir), \
+         patch(
+             "agent_worktrees.git_ops.list_worktree_paths",
+             return_value=[physical_root / SYSTEM_ID],
          ), \
          patch("agent_worktrees.output._json_error", return_value=1):
         result = cli.cmd_remove_system(_args())

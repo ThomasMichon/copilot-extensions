@@ -25,13 +25,19 @@ def is_empty(yaml_path: Path) -> bool:
         return False
 
 
+def _path_key(path: str | Path) -> str:
+    # realpath: git reports a worktree's physical path, while worktree_root may
+    # reach it through a symlink or junction.
+    return os.path.normcase(os.path.realpath(path))
+
+
 def _remaining_checkout(wt_id: str, config: Any) -> str | None:
     """The first configured checkout path still present for ``wt_id``."""
     for repo in getattr(config, "repos", {}).values():
         candidate = Path(repo.worktree_root) / wt_id
-        key = os.path.normcase(os.path.abspath(candidate))
+        key = _path_key(candidate)
         registered = {
-            os.path.normcase(os.path.abspath(str(path)))
+            _path_key(path)
             for path in git_ops.list_worktree_paths(
                 cwd=repo.anchor, fail_on_error=True, isolated_repository=True,
             )
