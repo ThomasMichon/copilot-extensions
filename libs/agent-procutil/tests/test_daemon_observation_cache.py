@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_procutil import _daemon_instance_identity as identity
 from agent_procutil import _daemon_instance_store as store
 from agent_procutil.daemon_observation import InspectionCache, observe_instances
 
@@ -58,6 +59,36 @@ def test_unchanged_registrations_are_not_reread(registry: tuple[Path, list[Path]
     third = observe_instances(root, keep=keep, cache=cache)
     assert [row["instance_id"] for row in third] == [added.stem]
     assert sorted(reads) == sorted([running, added])
+
+
+def test_warm_cache_rechecks_process_identity(
+    registry: tuple[Path, list[Path]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, reads = registry
+    path = root / f"{1:032x}.instance"
+    store._write(path, {
+        "schema": "2", "instance_id": path.stem, "service": "svc", "state": "running",
+        "pid": "123", "birth": "birth",
+    })
+    states = ("matching", "dead", "reused", "unknown")
+    remaining = iter(states)
+    probes: list[tuple[int, str]] = []
+
+    def probe(pid: int, birth: str) -> str:
+        probes.append((pid, birth))
+        return next(remaining)
+
+    def keep(record: dict[str, str]) -> bool:
+        return record["state"] == "running"
+
+    monkeypatch.setattr(identity, "identity_state", probe)
+    cache = InspectionCache()
+    for index, state in enumerate(states):
+        reads.clear()
+        observed = observe_instances(root, keep=keep, cache=cache)
+        assert [row["process_identity_state"] for row in observed] == [state]
+        assert reads == ([path] if index == 0 else [])
+    assert probes == [(123, "birth")] * len(states)
 
 
 def test_unreadable_registrations_stay_visible_and_uncached(
