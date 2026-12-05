@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +41,7 @@ from .proxy_jump import expand_proxy_tokens as _expand_tokens
 log = logging.getLogger("ssh-manager.proxy")
 _DRAIN_TIMEOUT = 2.0
 WINDOWS_OWNED_PROBE_VERSION = 1
+_CLIENT_SHELLS: dict[tuple[str, int], str | None] = {}
 
 
 def _is_windows() -> bool:
@@ -49,6 +49,8 @@ def _is_windows() -> bool:
 
 
 def _split_windows_command(command: str) -> list[str]:
+    if sys.platform != "win32":
+        raise OSError("Windows command splitting requires Windows")
     from ctypes import wintypes
 
     shell = ctypes.WinDLL("shell32", use_last_error=True)
@@ -69,22 +71,27 @@ def _split_windows_command(command: str) -> list[str]:
         kernel.LocalFree(argv)
 
 
-@lru_cache(maxsize=8)
-def _client_shell(executable: str, modified: int) -> str | None:
-    result = subprocess.run(
-        [executable, "-V"], capture_output=True, text=True, timeout=5, **no_window_kwargs(),
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Could not identify SSH client: {result.stderr.strip()}")
-    if "OpenSSH_for_Windows" in result.stdout + result.stderr:
-        return None
-    shell = Path(executable).with_name("sh.exe")
-    return str(shell) if shell.is_file() else None
+async def _resolve_shell(
+    executable: str, *, cwd: str | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> str | None:
+    from .profile_probe import capture
 
-
-async def _resolve_shell(executable: str) -> str | None:
     path = Path(shutil.which(executable) or executable)
-    return await asyncio.to_thread(_client_shell, str(path), path.stat().st_mtime_ns)
+    key = str(path), path.stat().st_mtime_ns
+    if key not in _CLIENT_SHELLS:
+        result = await capture([str(path), "-V"], timeout=5, cwd=cwd, environment=environment)
+        if result.returncode != 0:
+            raise RuntimeError(f"Could not identify SSH client: {result.stderr.strip()}")
+        shell = path.with_name("sh.exe")
+        selected = (
+            str(shell) if "OpenSSH_for_Windows" not in result.stdout + result.stderr
+            and shell.is_file() else None
+        )
+        if len(_CLIENT_SHELLS) >= 8:
+            _CLIENT_SHELLS.pop(next(iter(_CLIENT_SHELLS)))
+        _CLIENT_SHELLS[key] = selected
+    return _CLIENT_SHELLS[key]
 
 
 def _client_command(port: int, capability: str, *, shell: bool = False) -> str:
@@ -150,11 +157,11 @@ class _ProxyBroker:
         self._ssh_route = ssh_route
         self.capability = capability or secrets.token_hex(32)
         self._server: asyncio.Server | None = None
-        self._clients: set[asyncio.Task] = set()
-        self._cleanups: set[asyncio.Task] = set()
+        self._clients: set[asyncio.Task[Any]] = set()
+        self._cleanups: set[asyncio.Task[Any]] = set()
         self._child_jobs: set[JobHandle] = set()
         self._used = False
-        self._close_task: asyncio.Task | None = None
+        self._close_task: asyncio.Task[Any] | None = None
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
@@ -171,7 +178,7 @@ class _ProxyBroker:
         task.add_done_callback(self._clients.discard)
 
     async def _spawn_child(self) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
-        options = {
+        options: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
@@ -193,7 +200,7 @@ class _ProxyBroker:
     ) -> None:
         process = None
         child_job = None
-        tasks: list[asyncio.Task] = []
+        tasks: list[asyncio.Task[Any]] = []
         stderr_tail = bytearray()
 
         async def drain_stderr(stream: asyncio.StreamReader) -> None:
@@ -260,7 +267,7 @@ class _ProxyBroker:
 
     async def _cleanup_connection(
         self, process: asyncio.subprocess.Process | None,
-        tasks: list[asyncio.Task],
+        tasks: list[asyncio.Task[Any]],
         writer: asyncio.StreamWriter,
         child_job: JobHandle | None,
     ) -> None:
@@ -314,11 +321,11 @@ async def _watch_process(process: asyncio.subprocess.Process) -> None:
         await run_process_cleanup(process, timeout=_WATCHER_CLEANUP_TIMEOUT)
 
 
-_WATCHERS: set[asyncio.Task] = set()
-_OWNER_JOB_WATCHERS: set[asyncio.Task] = set()
+_WATCHERS: set[asyncio.Task[Any]] = set()
+_OWNER_JOB_WATCHERS: set[asyncio.Task[Any]] = set()
 
 
-def _watcher_done(task: asyncio.Task) -> None:
+def _watcher_done(task: asyncio.Task[Any]) -> None:
     _WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
         log.warning(
@@ -336,7 +343,7 @@ async def _close_owner_job_when_process_ends(
         close_process_job(process)
 
 
-def _job_watcher_done(task: asyncio.Task) -> None:
+def _job_watcher_done(task: asyncio.Task[Any]) -> None:
     _OWNER_JOB_WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
         log.debug(
@@ -417,7 +424,10 @@ async def _create_prepared_ssh(
         )
         _track_owner_job(process, job_handle)
         return process
-    shell = await _resolve_shell(kwargs.get("executable") or args[0])
+    shell = await _resolve_shell(
+        kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
+        environment=kwargs.get("env"),
+    )
     if route is not None:
         command = list(route.argv)
     else:

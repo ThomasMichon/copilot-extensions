@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import getpass
 import re
 from collections.abc import Mapping, Sequence
@@ -278,7 +277,7 @@ async def prepare_windows_launch(
         resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
         process_env=environment, resolve_args=resolution_args,
     )
-    selected = await asyncio.to_thread(source.get_ssh_config)
+    selected = await source.get_ssh_config_async()
     if programmatic is not None:
         explicit_keys = {key.casefold() for key in programmatic.extra_options}
         selected = replace(
@@ -331,7 +330,7 @@ async def resolve_jump_route(
         resolve_timeout=15, ssh_executable=executable, resolve_cwd=cwd,
         process_env=environment,
     )
-    child = await asyncio.to_thread(source.get_ssh_config)
+    child = await source.get_ssh_config_async()
     if len(jumps) > 1:
         child = _override_jump(child, ",".join(jumps[:-1]))
     upstream = await resolve_jump_route(

@@ -259,6 +259,15 @@ that plain configuration; partial CLI overrides are not proof of a direct route.
 Native profile matching and explicit overrides remain authoritative; every hop
 uses the selected configuration file. This adds one fresh local root query per
 Windows launch, including plain programmatic configurations.
+Root and hop lookups use caller-owned asynchronous capture. Cancellation or
+timeout joins spawn, whole-tree retirement and pipe completion before the
+launch caller returns. Unconfirmed cleanup retains that caller and its native
+custody for retry. The cached Windows client-version query uses the same
+capture owner, selected environment and working directory. Configuration and
+version lookup allowances remain fifteen and five seconds.
+Windows retirement pins the original Job members and waits for their process
+handles, not only an empty active-member count. An unavailable native retirement
+provider refuses before creating a probe.
 With an unchanged profile selection, explicit programmatic fields and proxy
 options remain overrides rather than cached file values. CLI selections take
 precedence; choosing another `-F` file does not resurrect the previous

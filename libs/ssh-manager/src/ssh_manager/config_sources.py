@@ -17,6 +17,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Mapping, Protocol, Sequence, runtime_checkable
 
+from agent_procutil import no_window_kwargs
+
 from .process import redirected_ssh_env
 
 
@@ -182,8 +184,21 @@ class SSHProfileSource:
         # Static profiles don't change -- just return current config
         return self.get_ssh_config()
 
-    def _resolve_effective_config(self) -> tuple[tuple[str, str], ...]:
-        """Resolve the routing identity OpenSSH will actually use."""
+    async def get_ssh_config_async(self) -> SSHConfig:
+        """Resolve a fresh snapshot with cancellation-joined native probe custody."""
+        from .profile_probe import capture
+
+        result = await capture(
+            self._resolution_arguments(), timeout=self._resolve_timeout,
+            cwd=self._resolve_cwd, environment=self._process_env,
+        )
+        return SSHConfig(
+            host_alias=self._host_alias, user=self._user, port=self._port,
+            config_file=self._config_file, process_env=self._process_env,
+            effective_config=self._parse_effective_config(result),
+        )
+
+    def _resolution_arguments(self) -> list[str]:
         ssh = self._ssh_executable or shutil.which("ssh")
         if not ssh:
             raise SSHProfileResolutionError("OpenSSH client executable `ssh` is not available")
@@ -198,8 +213,12 @@ class SSHProfileSource:
             if self._user:
                 args.extend(["-l", self._user])
             args.append(self._host_alias)
+        return args
+
+    def _resolve_effective_config(self) -> tuple[tuple[str, str], ...]:
+        """Resolve the routing identity OpenSSH will actually use."""
         proc = subprocess.run(
-            args,
+            self._resolution_arguments(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -208,10 +227,12 @@ class SSHProfileSource:
             env=redirected_ssh_env(self._process_env, windows=sys.platform == "win32"),
             timeout=self._resolve_timeout,
             cwd=self._resolve_cwd,
-            creationflags=(
-                subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            ),
+            creationflags=no_window_kwargs().get("creationflags", 0),
         )
+        return self._parse_effective_config(proc)
+
+    @staticmethod
+    def _parse_effective_config(proc: subprocess.CompletedProcess[str]) -> tuple[tuple[str, str], ...]:
         if proc.returncode != 0:
             detail = (proc.stderr or "").strip()
             raise SSHProfileResolutionError(

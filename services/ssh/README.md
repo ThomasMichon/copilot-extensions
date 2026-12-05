@@ -280,6 +280,9 @@ cleanup before retiring the listener. Startup and membership-refresh keygen
 and syntax probes also honor stop, with their original native Job retained
 until whole-tree settlement. An authorization transaction already in progress
 is joined before listener retirement; cancellation does not abandon its write.
+Windows launch preparation also joins its configuration, hop and client-version
+probes before either observation or reverse-forward startup can return the
+receiver's lease.
 This source integration does not itself prepare
 a synchronized handoff, install a provider, register logon activation, admit
 a machine or prove the complete one-command fresh-machine flow.
