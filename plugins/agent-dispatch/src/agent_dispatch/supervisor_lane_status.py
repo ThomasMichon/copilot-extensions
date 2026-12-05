@@ -418,9 +418,14 @@ def require_observed_incumbents(root: Path) -> None:
 
 
 def ensure(
-    root: Path, profile: Path, arguments: list[str], *, timeout=60.0, generation=None,
+    root: Path,
+    profile: Path,
+    arguments: list[str],
+    *,
+    timeout: float = 60.0,
+    generation: str | None = None,
     pending_on_timeout: bool = False,
-):
+) -> dict[str, object]:
     from .action_controls import action_decision
     from .procutil import resolve_own_runtime_python, spawn_dispatch_daemon
     from .single_instance import SingleInstance, lock_path_for

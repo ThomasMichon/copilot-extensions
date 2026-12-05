@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 
 @pytest.fixture
-def native(monkeypatch, tmp_path):
+def native(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, ...]:
     from agent_dispatch import companion, config, self_update, supervisor_lane_status as lane
     from agent_procutil import _daemon_instance_identity as identity, daemon_instances
 
@@ -41,7 +43,7 @@ def native(monkeypatch, tmp_path):
     return lane, root, profile, arguments, guard, calls, records
 
 
-def test_native_life_or_started_cycle_is_not_completed_readiness(native):
+def test_native_life_or_started_cycle_is_not_completed_readiness(native: Any) -> None:
     lane, root, profile, argv, guard, calls, _ = native
     with lane.LaneStatus(root, profile, argv, guard) as status:
         assert lane.observation(root, profile, argv)["status"] == "starting"
@@ -57,7 +59,7 @@ def test_native_life_or_started_cycle_is_not_completed_readiness(native):
         assert len(calls) == 1, "native artifact custody must not grow each cycle"
 
 
-def test_repeated_clean_incarnations_reclaim_only_their_own_status(native):
+def test_repeated_clean_incarnations_reclaim_only_their_own_status(native: Any) -> None:
     lane, root, profile, argv, guard, _, _ = native
     for number in range(130):
         guard.receipt.instance_id = f"{number:032x}"
@@ -69,7 +71,7 @@ def test_repeated_clean_incarnations_reclaim_only_their_own_status(native):
     assert not list((root / "run").glob("lane-*.status.json"))
 
 
-def test_clean_exit_refuses_replaced_status_artifact_but_releases_lease(native):
+def test_clean_exit_refuses_replaced_status_artifact_but_releases_lease(native: Any) -> None:
     lane, _, profile, argv, guard, _, _ = native
     from agent_dispatch.single_instance import is_locked
 
@@ -84,7 +86,9 @@ def test_clean_exit_refuses_replaced_status_artifact_but_releases_lease(native):
     assert not is_locked(status.lock.lock_path)
 
 
-def test_dead_crash_records_are_pruned_before_profile_and_installation_bounds(native, monkeypatch):
+def test_dead_crash_records_are_pruned_before_profile_and_installation_bounds(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, guard, _, records = native
     from agent_dispatch import supervisor_processes
     from agent_procutil import _daemon_instance_identity as identity
@@ -133,7 +137,9 @@ def test_dead_crash_records_are_pruned_before_profile_and_installation_bounds(na
 
 
 @pytest.mark.parametrize("change", ["settings", "version", "profile-generation", "birth", "custody", "nonfinite", "no-cycle"])
-def test_readiness_binds_profile_settings_cycle_and_native_generation(native, change, monkeypatch):
+def test_readiness_binds_profile_settings_cycle_and_native_generation(
+    native: Any, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, guard, _, records = native
     with lane.LaneStatus(root, profile, argv, guard) as status:
         status.start()
@@ -162,7 +168,9 @@ def test_readiness_binds_profile_settings_cycle_and_native_generation(native, ch
             assert lane.observation(root, profile, argv)["status"] != "ready"
 
 
-def test_supersession_leaves_classic_loop_at_boundary_without_worker_retirement(native, monkeypatch):
+def test_supersession_leaves_classic_loop_at_boundary_without_worker_retirement(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, guard, _, _ = native
     from agent_dispatch import self_update
     monkeypatch.setattr(self_update, "stale_target", lambda *_: root / "incoming-python")
@@ -172,7 +180,9 @@ def test_supersession_leaves_classic_loop_at_boundary_without_worker_retirement(
         assert not status.path.exists()
 
 
-def test_failed_classic_cycle_never_publishes_completion(monkeypatch):
+def test_failed_classic_cycle_never_publishes_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_dispatch import diagnostic_logs
     from agent_dispatch.supervisor import Supervisor
 
@@ -192,7 +202,9 @@ def test_failed_classic_cycle_never_publishes_completion(monkeypatch):
     assert completions == []
 
 
-def test_unavailable_cycle_observation_never_clears_a_hold_to_spawn(native, monkeypatch):
+def test_unavailable_cycle_observation_never_clears_a_hold_to_spawn(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, _, _, _ = native
     from agent_dispatch import action_controls, procutil
 
@@ -209,7 +221,9 @@ def test_unavailable_cycle_observation_never_clears_a_hold_to_spawn(native, monk
         lane.ensure(root, profile, argv, timeout=0)
 
 
-def test_installer_accepts_native_supervisor_with_first_cycle_pending(native, monkeypatch):
+def test_installer_accepts_native_supervisor_with_first_cycle_pending(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     lane, root, profile, argv, _, _, _ = native
     from agent_dispatch import action_controls, procutil
 
@@ -229,7 +243,9 @@ def test_installer_accepts_native_supervisor_with_first_cycle_pending(native, mo
 
 
 @pytest.mark.parametrize("identity", [None, "fixture-settings"])
-def test_optional_readiness_extension_preserves_existing_master_status(native, identity):
+def test_optional_readiness_extension_preserves_existing_master_status(
+    native: Any, identity: str | None,
+) -> None:
     from agent_dispatch import supervise_cli
 
     supervise_cli._write_supervisor_cycle_start(
