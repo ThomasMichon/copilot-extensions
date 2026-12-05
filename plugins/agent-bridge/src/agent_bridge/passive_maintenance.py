@@ -86,6 +86,9 @@ def may_refresh_inherited(
 
 
 def live_other_owner(record: HostRecord | None, generation: str) -> bool:
+    if record is not None and bool(record.owner_generation) != bool(record.owner_pid):
+        # The claim path rejects a partial owner pair; a live recorded pid may still be an earlier frontend.
+        return 0 < record.owner_pid <= 0x7fff_ffff and pid_alive(record.owner_pid)
     try:
         decide_acquire(record, key=record.session_id if record else "", generation=generation,
                        owner_pid=os.getpid(), pid_alive=pid_alive)

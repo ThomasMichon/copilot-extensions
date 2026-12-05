@@ -204,8 +204,9 @@ def _dead_host(manager: SessionManager, sid: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocker", ["stop-token", "custody"])
+@pytest.mark.parametrize("pair", ["complete", "partial"])
 async def test_blocked_stop_stays_fenced_while_an_earlier_generation_still_owns_the_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str, pair: str,
 ) -> None:
     (tmp_path / "hosts").mkdir()
     db = Database(str(tmp_path / "sessions.db"))
@@ -218,14 +219,16 @@ async def test_blocked_stop_stays_fenced_while_an_earlier_generation_still_owns_
         session = manager.get_session(sid)
         assert session is not None
         # Generation A outlived B: the routing table no longer names it, but it still owns the Host.
-        _live_host(manager, sid, monkeypatch, owner=("generation-a", os.getpid()))
+        # A partial pair (no generation, live pid) is just as unverifiable as a live complete claim.
+        generation_a = "generation-a" if pair == "complete" else ""
+        _live_host(manager, sid, monkeypatch, owner=(generation_a, os.getpid()))
         await _own_maintenance(manager)
         assert session.status == SessionStatus.RUNNING and session.awaiting_maintenance_refresh
         turn = db.get_turn(sid, 0)
         assert turn is not None and not turn["completed_at"]
         # Once A is gone the fence lifts and the cold-start boundary applies.
         manager._host_index.remove(sid)
-        _live_host(manager, sid, monkeypatch)
+        _live_host(manager, sid, monkeypatch, owner=(generation_a, _DEAD_OWNER_PID))
         await _own_maintenance(manager)
         assert cast(SessionStatus, session.status) == SessionStatus.STOPPED
         assert not session.awaiting_maintenance_refresh
