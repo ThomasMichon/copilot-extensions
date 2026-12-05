@@ -159,6 +159,26 @@ not an environment identity, complete recovery descriptor, whole-scope settlemen
 receipt or permission to restore execution. Windows restart/recovery support is
 not enabled by this observation.
 
+### Child launch options
+
+The Session Host starts its child with its own environment plus the launch
+overlay and normally discards the child's stderr. A launcher that hosts a
+transport command (an `ssh` client or a provider command) may set two optional
+variables in the launch environment. The Host consumes both and removes them
+before the child starts:
+
+- `AGENT_REMOTE_DRIVER_CHILD_ENV_UNSET`: a JSON list of variable names the
+  child must not inherit, applied after the overlay (case-insensitive on
+  Windows). A malformed value refuses the launch.
+- `AGENT_REMOTE_DRIVER_CHILD_STDERR_LOG`: a file path that receives the newest
+  64 KiB of the child's stderr. The file is created private (0600, no-follow)
+  and truncated at launch. The Host keeps draining stderr even when the file
+  cannot be written, so the child never stalls on a full pipe.
+
+Launches that set neither variable behave as before. An older Host does not
+know these names: it passes them through to the child and still discards
+stderr.
+
 ### Read-only Host inspection
 
 The executing Host's `--support-json` declares

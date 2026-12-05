@@ -51,6 +51,7 @@ _DRIVER_MODULES = (
     "session_host/startup_admission.py",
     "session_host/legacy_launcher.py",
     "session_host/receiver_policy.py",
+    "session_host/child_io.py",
 )
 _PROCUTIL_MODULES = (
     "__init__.py", "_async.py", "_caller_owned.py", "_darwin_caller_owned.py", "_job_scopes.py",
