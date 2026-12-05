@@ -598,6 +598,17 @@ or whole-parent completion gate is added.
   Immediate2446/2106/2397/2398 diagnostics remain independently actionable; broader
   migration or the whole installation effort is NOT their completion prerequisite.
 
+- [ ] **P.566.mesh-ssh-slicing:** Deliver the POSIX mesh SSH far-side Host in
+  stacked slices, each reviewed on its own: (1) transport, launch/attach,
+  credential relay, startup recovery and a signal-free stop (a Host-owned,
+  nonce-authenticated terminate confirmed by a read-only probe; uncertain state
+  fails closed, keeps records and locks, and refuses relaunch); (2) the
+  identity-verified external reap, with canonical start ticks in the authority
+  writer and every reader, retained cleanup ownership and a per-session far-side
+  lifecycle lease; (3) session-start wiring after the local Session Host
+  cut-over; (4) the Windows far side; (5) the elevated far side. No single slice
+  satisfies P.566.all-original-boundaries.
+
 - [ ] **P.566.finite-credit-and-independent-lanes:** Credit587 local/CodeSpace and
   current finite wrapper/native/release foundations without calling them the whole
   remote/elevated matrix. Keep fresh2446 versus590 resume, direct2106/2397 remote ACP
@@ -1094,6 +1105,15 @@ and does not delay final Copilot exit indefinitely merely to deliver a lifecycle
 notice; the existing bounded/quiet absent-handler contract remains intact.
 
 ## Journal
+
+### 2026-12-05 UTC - Mesh SSH far-side Host sliced
+
+Review of the first mesh SSH far-side slice kept finding races and
+false-kill cases in its external reap. Per P.566.mesh-ssh-slicing, the
+first slice now ships only transport, launch/attach, relay, recovery and a
+signal-free stop, failing closed on any uncertain far-side state; the
+identity-verified reap moves to a stacked follow-up. Nothing is wired into
+session start and no acceptance row is checked.
 
 ### 2026-11-19 UTC - Proposed finite reaper attachment receiving
 
