@@ -3640,7 +3640,12 @@ if ensure:
     from agent_dispatch.supervisor_lane_status import ensure as ensure_profile
     arguments = description['arguments']
     module = arguments.index('agent_dispatch')
-    ensure_profile(Path(sys.argv[1]), profile, arguments[module + 1:], generation=generation)
+    readiness = ensure_profile(
+        Path(sys.argv[1]), profile, arguments[module + 1:],
+        generation=generation, pending_on_timeout=True,
+    )
+    if readiness.get('status') == 'first-cycle-pending':
+        print('WARNING: The supervisor is running, but its first cycle is not complete yet.')
     raise SystemExit(0)
 spawn_daemon(
     [description['executable'], '-X', 'agent_dispatch_install_dir=' + sys.argv[1],

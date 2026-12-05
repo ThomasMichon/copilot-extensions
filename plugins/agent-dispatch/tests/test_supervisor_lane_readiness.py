@@ -179,6 +179,7 @@ def test_failed_classic_cycle_never_publishes_completion(monkeypatch):
     monkeypatch.setattr(diagnostic_logs, "maintain_file_logging", lambda: None)
     supervisor = Supervisor.__new__(Supervisor)
     supervisor.event_wake = None
+    supervisor.placement_audit = None
     supervisor._recheck_governance = lambda _: None
     supervisor.poll_once = lambda: (_ for _ in ()).throw(RuntimeError("fixture failed cycle"))
     supervisor.wait_for_turn_end = lambda _: (_ for _ in ()).throw(KeyboardInterrupt())
@@ -206,6 +207,25 @@ def test_unavailable_cycle_observation_never_clears_a_hold_to_spawn(native, monk
     ))
     with pytest.raises(RuntimeError, match="readiness remains unconfirmed"):
         lane.ensure(root, profile, argv, timeout=0)
+
+
+def test_installer_accepts_native_supervisor_with_first_cycle_pending(native, monkeypatch):
+    lane, root, profile, argv, _, _, _ = native
+    from agent_dispatch import action_controls, procutil
+
+    monkeypatch.setattr(action_controls, "action_decision", lambda *_, **__: (
+        SimpleNamespace(inhibited=False, error=None)
+    ))
+    monkeypatch.setattr(lane, "observation", lambda *_, **__: (
+        {"status": "starting", "pid": 123, "native_observed": True}
+    ))
+    monkeypatch.setattr(procutil, "spawn_dispatch_daemon", lambda *_, **__: (
+        pytest.fail("an observed successor must not be started again")
+    ))
+
+    assert lane.ensure(root, profile, argv, timeout=0, pending_on_timeout=True) == {
+        "status": "first-cycle-pending", "pid": 123,
+    }
 
 
 @pytest.mark.parametrize("identity", [None, "fixture-settings"])

@@ -417,7 +417,10 @@ def require_observed_incumbents(root: Path) -> None:
         )
 
 
-def ensure(root: Path, profile: Path, arguments: list[str], *, timeout=60.0, generation=None):
+def ensure(
+    root: Path, profile: Path, arguments: list[str], *, timeout=60.0, generation=None,
+    pending_on_timeout: bool = False,
+):
     from .action_controls import action_decision
     from .procutil import resolve_own_runtime_python, spawn_dispatch_daemon
     from .single_instance import SingleInstance, lock_path_for
@@ -473,6 +476,13 @@ def ensure(root: Path, profile: Path, arguments: list[str], *, timeout=60.0, gen
             if child is not None and child.poll() is not None:
                 raise RuntimeError("classic supervisor exited before a completed cycle")
             if time.monotonic() >= deadline:
+                if (
+                    pending_on_timeout and result is not None
+                    and result.get("status") == "starting"
+                    and result.get("native_observed") is True
+                    and type(result.get("pid")) is int and result["pid"] > 0
+                ):
+                    return {"status": "first-cycle-pending", "pid": result["pid"]}
                 raise RuntimeError("classic completed-cycle readiness remains unconfirmed")
             time.sleep(0.1)
     finally:
