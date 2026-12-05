@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -280,6 +281,42 @@ def test_shutdown_cancels_in_flight_deferred_reattach_before_releasing_claims(
         assert _wait(lambda: client.get("/health").json()["sessions_loaded"] is True)
         assert events == ["reattach"]  # loaded and serving; the reattach is in flight
     assert events == ["reattach", "reattach-cancelled", "release"]
+
+
+def test_shutdown_endpoint_cancels_deferred_reattach_before_releasing_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    async def slow_reattach(self: SessionManager, *args: Any, **kwargs: Any) -> int:
+        events.append("reattach")
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            events.append("reattach-cancelled")
+            raise
+        events.append("claimed")
+        return 0
+
+    monkeypatch.setattr(SessionManager, "reattach_session_hosts", slow_reattach)
+    monkeypatch.setattr(DeferredColdStart, "REATTACH_WAIT_S", 0.1)
+    _seed(tmp_path / "test.db")
+    _write_routing(_runtime_root(), _endpoint(os.getpid(), PORT))
+    app = _app(tmp_path, passive=True)
+    with _client(app) as client:
+        assert _wait(lambda: client.get("/health").json()["sessions_loaded"] is True)
+        index = app.state.session_manager._host_index
+        release_all: Callable[[str], list[str]] = index.release_all
+
+        def recording_release_all(generation: str) -> list[str]:
+            events.append("release")
+            return release_all(generation)
+
+        monkeypatch.setattr(index, "release_all", recording_release_all)
+        app.state.uvicorn_server = SimpleNamespace(should_exit=False)
+        response = client.post("/api/v1/shutdown")
+        assert response.status_code == 200 and response.json()["shutting_down"] is True
+        assert events == ["reattach", "reattach-cancelled", "release"]
 
 
 def test_deferred_load_keeps_the_event_loop_responsive(

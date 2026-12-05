@@ -110,6 +110,13 @@ async def shutdown(request: Request) -> dict[str, Any]:
         return {"shutting_down": False, "reason": "no server handle",
                 "released_claims": []}
 
+    # Stop a passive frontend's deferred cold start first, so its in-flight
+    # Session-Host reattach cannot claim a Host after the release below.
+    request.app.state.shutting_down = True
+    deferred = getattr(request.app.state, "deferred_cold_start", None)
+    if deferred is not None:
+        await deferred.close()
+
     mgr: SessionManager = request.app.state.session_manager
     released: list[str] = []
     try:
