@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
+import json
 from pathlib import Path
-import sys
 import tomllib
 from types import SimpleNamespace
 from typing import Any
@@ -15,33 +14,31 @@ import pytest
 from agent_vault import launch, service, service_generation as generation
 
 
-def test_application_start_callback_budget_covers_generation_wait(tmp_path: Path) -> None:
+def test_application_start_callback_budget_covers_generation_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     plugin = Path(__file__).resolve().parents[1]
     repository = plugin.parents[1]
-    original_path = sys.path.copy()
-    sys.path.insert(0, str(repository / "tools"))
-    try:
-        from runtime_application_project import emit, install_callbacks
+    monkeypatch.syspath_prepend(str(repository / "tools"))
+    from runtime_application_project import emit, install_callbacks
 
-        metadata = tomllib.loads((plugin / "pyproject.toml").read_text(encoding="utf-8"))
-        application_settings = metadata["tool"]["copilot-extensions"]["application"]
-        setup, start = install_callbacks("agent-vault", metadata=metadata)
-        wheel = tmp_path / "agent_vault-0.1.1-py3-none-any.whl"
-        wheel.write_bytes(b"fixture")
-        application = emit(
-            tmp_path / "application",
-            distribution="agent-vault",
-            version="0.1.1",
-            requires_python=">=3.11",
-            commands=metadata["project"]["scripts"],
-            setup=setup,
-            start=start,
-            callback_timeout_seconds=application_settings["callback_timeout_seconds"],
-            wheels={"agent-vault": wheel},
-        )
-        declaration = json.loads((application / "application.json").read_text(encoding="utf-8"))
-    finally:
-        sys.path[:] = original_path
+    metadata = tomllib.loads((plugin / "pyproject.toml").read_text(encoding="utf-8"))
+    application_settings = metadata["tool"]["copilot-extensions"]["application"]
+    setup, start = install_callbacks("agent-vault", metadata=metadata)
+    wheel = tmp_path / "agent_vault-0.1.1-py3-none-any.whl"
+    wheel.write_bytes(b"fixture")
+    application = emit(
+        tmp_path / "application",
+        distribution="agent-vault",
+        version="0.1.1",
+        requires_python=">=3.11",
+        commands=metadata["project"]["scripts"],
+        setup=setup,
+        start=start,
+        callback_timeout_seconds=application_settings["callback_timeout_seconds"],
+        wheels={"agent-vault": wheel},
+    )
+    declaration = json.loads((application / "application.json").read_text(encoding="utf-8"))
 
     assert declaration["start"] == ["__source-start"]
     assert declaration["callback_timeout_seconds"] == {"start": 360}
@@ -98,24 +95,24 @@ def test_ready_selected_generation_is_idempotent(
 def test_ensure_selected_waits_for_a_slow_writer_handoff(
     selected_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    now = [0.0]
+    ticks = [0]
     launches: list[list[str]] = []
 
     def sleep(seconds: float) -> None:
-        now[0] += seconds
+        ticks[0] += round(seconds * 10)
 
     def health(_: object) -> dict[str, Any]:
-        return _health("older" if now[0] < 120.0 else "a" * 32)
+        return _health("older" if ticks[0] < 1200 else "a" * 32)
 
     monkeypatch.setattr(
         generation, "time",
-        SimpleNamespace(monotonic=lambda: now[0], sleep=sleep),
+        SimpleNamespace(monotonic=lambda: ticks[0] / 10, sleep=sleep),
     )
     monkeypatch.setattr(generation, "endpoint_health", health)
     monkeypatch.setattr(launch, "spawn_service", lambda arguments: launches.append(arguments))
 
     assert generation.ensure_selected()
-    assert now[0] >= 120.0
+    assert ticks[0] >= 1200
     assert launches == [["--foreground", "--persistent"]]
 
 

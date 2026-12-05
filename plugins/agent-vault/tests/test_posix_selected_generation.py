@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import venv
 
@@ -35,7 +36,9 @@ def test_posix_generation_wait_allows_300_seconds_and_rejects_larger_values(
     calls = tmp_path / "python-calls"
     python = tmp_path / "python"
     python.write_text(
-        "#!/bin/sh\nprintf '%s %s %s\\n' \"$5\" \"$6\" \"$7\" >> \"$ARGS_FILE\"\n",
+        "#!/bin/sh\n"
+        "printf '%s\\000' \"$@\" >> \"$ARGS_FILE\"\n"
+        "printf '\\000' >> \"$ARGS_FILE\"\n",
         encoding="utf-8",
     )
     python.chmod(0o755)
@@ -58,10 +61,31 @@ def test_posix_generation_wait_allows_300_seconds_and_rejects_larger_values(
         env={**os.environ, "ARGS_FILE": str(calls), "PYTHON": str(python)},
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    invocations = calls.read_text(encoding="utf-8").splitlines()
-    assert invocations[0].endswith(" ready 120")
-    assert invocations[1].endswith(" ready 300")
-    assert len(invocations) == 2
+    records = [record for record in calls.read_bytes().split(b"\0\0") if record]
+    invocations = [record.split(b"\0") for record in records]
+    assert [arguments[-2:] for arguments in invocations] == [
+        [b"ready", b"120"],
+        [b"ready", b"300"],
+    ]
+
+
+def test_posix_embedded_generation_probe_rejects_long_timeout_before_conversion() -> None:
+    source = _function("_vault_selected_generation")
+    start = source.index("try:\n    mode, raw_timeout")
+    end = source.index("\ndeadline = time.monotonic()", start)
+    validation = source[start:end]
+    code = (
+        "import sys\n"
+        "def int(_value):\n    raise RuntimeError('timeout was converted')\n"
+        + validation
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, "root", "ready", "9" * 10_000],
+        capture_output=True, text=True, timeout=5,
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "timeout is invalid" in result.stderr
 
 
 @pytest.mark.parametrize(

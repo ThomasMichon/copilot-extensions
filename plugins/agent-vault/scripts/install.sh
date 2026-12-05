@@ -877,7 +877,12 @@ except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueErro
     raise SystemExit(2)
 try:
     mode, raw_timeout = sys.argv[2], sys.argv[3]
-    if mode != "ready" or not raw_timeout.isascii() or not raw_timeout.isdigit():
+    if (
+        mode != "ready"
+        or not raw_timeout.isascii()
+        or not raw_timeout.isdigit()
+        or len(raw_timeout) > 3
+    ):
         raise ValueError
     timeout = int(raw_timeout)
     if timeout > 300:
