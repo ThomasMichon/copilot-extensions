@@ -543,6 +543,49 @@ def test_a_copied_library_depending_on_a_sibling_application_skips_only_that_app
     assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
 
 
+@pytest.mark.parametrize("selected", ["alpha-lib[feature]", "Alpha_Lib[ other , feature ]"])
+def test_a_base_dependency_selecting_a_library_extra_that_needs_a_sibling_skips_only_that_application(
+    candidate: Path, selected: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    alpha = plugin / "libs/alpha/pyproject.toml"
+    alpha.write_text(alpha.read_text() + (
+        '[project.optional-dependencies]\n'
+        'feature = ["beta-lib[deep]", "alpha-lib[other]"]\nother = ["alpha-lib[feature]", "requests"]\n'
+    ))
+    beta = plugin / "libs/beta/pyproject.toml"
+    beta.write_text(beta.read_text() + '[project.optional-dependencies]\ndeep = ["Agent_Sibling>=1"]\n')
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace(
+        'dependencies = ["alpha-lib"]', f'dependencies = ["{selected}"]',
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "outside its source closure: agent-sibling" in next(
+        line for line in report if line.startswith("SKIP")
+    )
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
+def test_a_library_extra_that_needs_a_sibling_blocks_only_where_it_is_selected(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    alpha = plugin / "libs/alpha/pyproject.toml"
+    alpha.write_text(alpha.read_text() + '[project.optional-dependencies]\nfeature = ["agent-sibling"]\n')
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text() + (
+        '[project.optional-dependencies]\nfleet = ["alpha-lib[feature]", "requests"]\n'
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {"fleet": ["requests"]}
+    assert "extra:fleet:agent-sibling" in next(line for line in report if "agent-example" in line)
+
+
 @pytest.mark.parametrize("table", ["optional-dependencies", "dependency-groups"])
 def test_a_malformed_requirement_table_skips_only_that_application(
     candidate: Path, table: str,
