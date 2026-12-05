@@ -60,6 +60,30 @@ def test_ready_selected_generation_is_idempotent(
     assert generation.ensure_selected()
 
 
+def test_ensure_selected_waits_for_a_slow_writer_handoff(
+    selected_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    launches: list[list[str]] = []
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    def health(_: object) -> dict[str, Any]:
+        return _health("older" if now[0] < 120.0 else "a" * 32)
+
+    monkeypatch.setattr(
+        generation, "time",
+        SimpleNamespace(monotonic=lambda: now[0], sleep=sleep),
+    )
+    monkeypatch.setattr(generation, "endpoint_health", health)
+    monkeypatch.setattr(launch, "spawn_service", lambda arguments: launches.append(arguments))
+
+    assert generation.ensure_selected()
+    assert now[0] >= 120.0
+    assert launches == [["--foreground", "--persistent"]]
+
+
 @pytest.mark.parametrize("change_during_probe", [False, True])
 @pytest.mark.parametrize("peer_current", [False, True])
 def test_ready_process_loses_management_authority_after_reselection(
