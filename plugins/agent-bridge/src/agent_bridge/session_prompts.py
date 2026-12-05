@@ -156,6 +156,7 @@ class _SessionPromptMixin:
             from .hosting_policy import require_session_hosting
 
             await require_session_hosting(self, session, operation="implicit resume")
+            refuse_while_refreshing(session)  # a refresh may have retired the history during admission
             log.info(
                 "Session %s (%s) process is dead -- auto-%s",
                 session_id,

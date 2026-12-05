@@ -893,6 +893,9 @@ class _SessionResumeMixin:
 
             await require_session_hosting(self, session, operation="resync", fence=hosting_fence)
             require_unassociated_session(self, session, operation="resync")
+            from .passive_maintenance import refuse_while_refreshing
+
+            refuse_while_refreshing(session)  # a refresh may have retired the history during admission
             core = _core()
             if session.status == SessionStatus.RUNNING:
                 turn_live = (

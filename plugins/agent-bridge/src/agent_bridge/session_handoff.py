@@ -348,6 +348,7 @@ class _SessionHandoffMixin:
         from .cold_outages import assert_prompt_allowed
 
         hosting_fence = await require_session_hosting(self, session, operation="handoff successor")
+        refuse_while_refreshing(session)  # a refresh may have retired the history during admission
         require_unassociated_session(self, session, operation="lifecycle handoff")
         assert_prompt_allowed(self._db, session_id, None)
         # A cooperative stop announced before or at any point during this

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from agent_bridge import hosting_policy, session_resume
 from agent_bridge.app_routes import answer_history_refreshing
 from agent_bridge.db import Database
 from agent_bridge.passive_maintenance import HistoryRefreshPending
@@ -105,6 +107,51 @@ async def test_a_retired_history_refuses_appends_and_rebuilds(
             log.append("agent_message", {"text": "stale"})
         with pytest.raises(HistoryRefreshPending):
             log.rebuild([("agent_message", {"text": "stale"})])
+        assert _histories(manager, session) == before
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_resync_rechecks_a_refresh_that_retired_the_history_during_hosting_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        manager, session, writer = _resynced(tmp_path, monkeypatch, db)
+        session.acp_session_id = "native-resynced"
+        sid = session.session_id
+        writer.rebuild([("agent_message", {"text": "replayed"})])
+        paused, release = asyncio.Event(), asyncio.Event()
+        real = hosting_policy.require_session_hosting
+        started: list[str] = []
+
+        async def admit(manager_: SessionManager, session_: Session, **kwargs: Any) -> Any:
+            if kwargs.get("fence") is None:
+                paused.set()
+                await asyncio.wait_for(release.wait(), timeout=10)
+            return await real(manager_, session_, **kwargs)
+
+        async def start(session_: Session, _db: Database) -> None:
+            started.append(session_.session_id)
+            raise RuntimeError("client start reached")
+
+        monkeypatch.setattr(hosting_policy, "require_session_hosting", admit)
+        monkeypatch.setattr(session_resume, "prepare_owned_workspace", start)
+        assert session.event_log is not None and not session.event_log.source_refreshing
+        resync = asyncio.create_task(manager.resync_session(sid))
+        await asyncio.wait_for(paused.wait(), timeout=10)
+        # The refresh retires the history while resync waits for hosting admission.
+        manager.add_subscriber(sid)
+        await _own_maintenance(manager, passes=1)
+        manager.remove_subscriber(sid)
+        assert session.event_log.source_refreshing
+        before = _histories(manager, session)
+        release.set()
+        with pytest.raises(HistoryRefreshPending):
+            await asyncio.wait_for(resync, timeout=10)
+        assert started == [] and session.client is None
         assert _histories(manager, session) == before
     finally:
         db.close()
