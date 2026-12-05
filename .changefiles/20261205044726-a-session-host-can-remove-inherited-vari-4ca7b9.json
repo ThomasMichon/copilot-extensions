@@ -1,0 +1,25 @@
+{
+  "comment": "A Session Host can remove inherited variables from its child's environment and keep a private, bounded log of the child's stderr when the launch asks for it. The log is always a newly created private file that never follows a link, and the Host flushes its final snapshot before exiting.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
