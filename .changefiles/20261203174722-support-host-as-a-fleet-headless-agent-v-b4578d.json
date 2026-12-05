@@ -1,0 +1,9 @@
+{
+  "comment": "Support '@host' as a fleet --headless-agent value that targets the agent named after each selected pool host.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

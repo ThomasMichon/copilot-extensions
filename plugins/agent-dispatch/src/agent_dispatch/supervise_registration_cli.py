@@ -40,7 +40,7 @@ def register_supervise_commands(
         help="never send the generic idle-confirm nudge to a task carrying this label (repeatable) -- for a task type that owns its own resume path (an in-process evaluator, or an external one driven entirely through this CLI), an idle STARTED task with no new activity is its correct resting state, not an unfinished turn",
     )
     p.add_argument("--no-pair", action="store_true")
-    p.add_argument("--headless-agent", default="task-worker", metavar="AGENT")
+    p.add_argument("--headless-agent", default="task-worker", metavar="AGENT", help="agent-bridge agent for headless bodies (default: task-worker); with --pool, '@host' targets the agent named after each selected pool host")
     p.add_argument("--charter", metavar="AGENT", help="optional .github/agents/<charter>.agent.md behavior overlay -- passed as Copilot's own --agent flag on the launched session, independent of the venue targeted by --headless-agent")
     p.add_argument("--ci-repair-bindings", metavar="JSON", help="explicit allowed CI repair venue/charter/workspace selections")
     p.add_argument("--restricted-worker", metavar="JSON", help="trusted provider command and pinned dispatch-only container projection")
