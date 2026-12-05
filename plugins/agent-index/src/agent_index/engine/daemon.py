@@ -69,7 +69,8 @@ _ENGINE_SELECTORS = ("current-version", "last-known-good")
 
 
 def _has_engine_selector(root: Path) -> bool:
-    return any((root / name).exists() or (root / name).is_symlink() for name in _ENGINE_SELECTORS)
+    """Whether ``root`` carries a plain-file (or symlinked) runtime selector."""
+    return any((root / name).is_file() or (root / name).is_symlink() for name in _ENGINE_SELECTORS)
 
 
 def _own_application_slot() -> Path | None:
@@ -103,11 +104,12 @@ def engine_home() -> Path:
     sibling engine application; otherwise the legacy durable root.
     """
     explicit = os.environ.get("AGENT_INDEX_ENGINE_HOME")
-    if explicit is None:
-        managed = manager_engine_home()
-        if managed is not None:
-            return managed
-    return Path(os.path.abspath(Path(explicit).expanduser())) if explicit is not None else _legacy_engine_home()
+    if explicit is not None:
+        return Path(os.path.abspath(Path(explicit).expanduser()))
+    managed = manager_engine_home()
+    if managed is not None:
+        return managed
+    return _legacy_engine_home()
 
 
 def _legacy_engine_home() -> Path:
@@ -115,17 +117,24 @@ def _legacy_engine_home() -> Path:
     return Path(os.path.abspath(Path(_default).expanduser()))
 
 
-def _engine_resolver_source(home: Path) -> Path:
-    """The engine root's staged resolver, else this Manager slot's own bootstrap copy."""
-    helper = home / "versioned_runtime.py"
-    if helper.is_file():
-        return helper
+def _engine_resolver_candidates(home: Path) -> list[Path]:
+    """Resolver locations in precedence order: the engine root's staged copy, then this slot's bootstrap copy."""
+    candidates = [home / "versioned_runtime.py"]
     slot = _own_application_slot()
     if slot is not None:
-        bootstrap = slot / ".runtime-bootstrap" / "versioned_runtime.py"
-        if bootstrap.is_file() and not bootstrap.is_symlink():
-            return bootstrap
-    return helper
+        candidates.append(slot / ".runtime-bootstrap" / "versioned_runtime.py")
+    return candidates
+
+
+def _engine_resolver_source(home: Path) -> Path | None:
+    """The first usable resolver; a symlinked bootstrap copy is never trusted."""
+    helper, *bootstrap = _engine_resolver_candidates(home)
+    if helper.is_file():
+        return helper
+    for candidate in bootstrap:
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
 
 
 def engine_venv_python(home: Path | None = None) -> Path:
@@ -133,8 +142,9 @@ def engine_venv_python(home: Path | None = None) -> Path:
     home = home or engine_home()
     if _has_engine_selector(home):
         helper = _engine_resolver_source(home)
-        if not helper.is_file():
-            raise FileNotFoundError("Durable engine runtime resolver is unavailable")
+        if helper is None:
+            attempted = ", ".join(str(path) for path in _engine_resolver_candidates(home))
+            raise FileNotFoundError(f"Durable engine runtime resolver is unavailable (looked for: {attempted})")
         spec = importlib.util.spec_from_file_location("_agent_index_engine_runtime", helper)
         if spec is None or spec.loader is None:
             raise FileNotFoundError("Durable engine runtime resolver is unavailable")

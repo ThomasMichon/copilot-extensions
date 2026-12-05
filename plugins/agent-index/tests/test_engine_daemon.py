@@ -250,8 +250,21 @@ def test_selected_engine_without_resolver_fails_fast(
     (apps / "agent-index/versions/1.0.0/.runtime-bootstrap/versioned_runtime.py").unlink()
     root = apps / daemon.ENGINE_APPLICATION
     _manager_engine_slot(root, "0.1.0")
-    with pytest.raises(FileNotFoundError, match="resolver is unavailable"):
+    with pytest.raises(FileNotFoundError, match="resolver is unavailable") as missing:
         daemon.engine_venv_python(root)
+    assert str(root / "versioned_runtime.py") in str(missing.value)
+    assert str(apps / "agent-index/versions/1.0.0/.runtime-bootstrap/versioned_runtime.py") in str(missing.value)
+
+
+def test_selector_directory_does_not_record_manager_engine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    (apps / daemon.ENGINE_APPLICATION / "current-version").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    assert daemon.manager_engine_home() is None
+    assert daemon.engine_home() == tmp_path / "home/.agent-index/engine"
 
 
 def test_stop_and_status_find_live_legacy_engine_after_manager_selection(
