@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 
-from .events import EventLog
 from .session_status import SessionStatus
 from .provider_process import run_captured
+from .refresh_fence import RefreshFence
 from .session_host_liveness import _HostLivenessMixin
 from .session_lifecycle_cli import _agent_worktrees_environment, _agent_worktrees_launch_prefix
 from .session_recovery_dormancy import (
@@ -744,7 +744,7 @@ def _default_cwd(target: SpawnTarget) -> str:
 _STALL_AFTER_S = 300.0
 
 
-class Session:
+class Session(RefreshFence):
     """In-memory state for a single agent-bridge session."""
 
     def __init__(
@@ -768,7 +768,7 @@ class Session:
 
         if not preserve_target:
             migrate_selected_instance(target)
-        self.client: AcpClient | None = None
+        self.client = None
         self._local_launch_owner: LocalLaunchOwner | None = None
         self._retained_recovery_owner: Any = None
         self._remote_recovery_probes = 0
@@ -779,10 +779,8 @@ class Session:
         self._remote_affinity_cookies: Any = None
         self._remote_requested_session_id: str | None = None
         self.status = SessionStatus.CREATED
-        # Status read from durable storage during daemon startup before
-        # rehydrate converts an adoptable session to STOPPED. Used only by the
-        # startup reattach path to decide whether a surviving Session Host needs
-        # an explicit driver nudge.
+        # Durable status read at startup before rehydrate converts an adoptable session to STOPPED;
+        # the startup reattach path uses it to decide whether a surviving Host needs a driver nudge.
         self.restart_status: str | None = None
         # Gates startup/heartbeat auto-recovery; stop clears it, resume arms it.
         self.background_recovery_enabled = True
@@ -812,7 +810,7 @@ class Session:
         # Drives the idle reaper (#1826): a session with zero subscribers is
         # "unwatched" and eligible for idle reclamation. In-memory only.
         self.subscriber_count = 0
-        self.event_log: EventLog | None = None
+        self.event_log = None
         self.acp_session_id: str | None = None
         # Effective per-session MCP configuration for any within-daemon fresh
         # recreation. Deliberately in-memory only: MCP definitions may contain

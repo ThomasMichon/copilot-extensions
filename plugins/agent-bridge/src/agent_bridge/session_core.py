@@ -824,10 +824,10 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 session.status = SessionStatus(status)
 
             # Restore event log from DB
-            if prepared is None:
-                session.event_log = EventLog.from_db(
+            if prepared is None:  # authoritative durable history: the rehydrate install bypasses the refresh fence
+                session.install_event_log(EventLog.from_db(
                     self._db, sid, acp_session_id=session.acp_session_id, worktree_id=target.worktree_id,
-                )
+                ))
             assert session.event_log is not None
             if restarted:
                 restart_stop.publish_restart_stop(session.event_log, interrupted_on_restart)
