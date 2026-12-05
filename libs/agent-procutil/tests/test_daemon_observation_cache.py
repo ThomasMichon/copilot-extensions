@@ -145,3 +145,16 @@ def test_cache_bounds_entries_across_roots_and_can_recover_evicted_records(
     for root in [*roots, roots[0]]:
         assert len(observe_instances(root, cache=cache)) == 1
     assert reads == [*paths, paths[0]]
+
+
+def test_repeated_scans_larger_than_cache_reuse_existing_entries(
+    registry: tuple[Path, list[Path]],
+) -> None:
+    root, reads = registry
+    records = [_record(root, number, "running") for number in range(1, 4)]
+    cache = InspectionCache(max_entries=2)
+    for expected_reads in (3, 1, 1):
+        reads.clear()
+        rows = observe_instances(root, cache=cache)
+        assert [row["instance_id"] for row in rows] == [path.stem for path in records]
+        assert len(reads) == expected_reads

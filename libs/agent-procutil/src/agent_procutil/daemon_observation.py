@@ -82,14 +82,16 @@ def _inspect(
     store._root(root)
     listed = _inventory_keys(root)
     cache_root = str(root)
+    hits = [
+        cache.get(cache_root, name, keep) if cache is not None and key is not None else None
+        for name, key in listed
+    ]
     results = []
-    for name, key in listed:
-        if cache is not None and key is not None:
-            hit = cache.get(cache_root, name, keep)
-            if hit is not None and hit[0] == key:
-                if hit[2] is not None:
-                    results.append(dict(hit[2]))
-                continue
+    for (name, key), hit in zip(listed, hits):
+        if hit is not None and hit[0] == key:
+            if hit[2] is not None:
+                results.append(dict(hit[2]))
+            continue
         path = root / name
         try:
             record = store._read(path)
