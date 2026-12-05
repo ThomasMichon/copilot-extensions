@@ -188,12 +188,14 @@ def test_actual_stop_keeps_selected_slot_immutable_with_cold_warm_cache(
     ],
 )
 def test_shipped_engine_launcher_uses_engine_cli_only_for_foreground_run(
-    tmp_path: Path, versioned: bool, env_content: str, expected_port: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    versioned: bool, env_content: str, expected_port: str,
 ) -> None:
     home = tmp_path / "engine"
     home.mkdir()
     env_file = home / "engine.env"
     env_file.write_text(env_content, encoding="utf-8")
+    monkeypatch.delenv("AGENT_INDEX_PORT", raising=False)
     if versioned:
         (home / "current-version").write_text("retained-engine", encoding="utf-8")
     support = home / "bin" / "service-runtime.ps1"
@@ -216,7 +218,6 @@ def test_shipped_engine_launcher_uses_engine_cli_only_for_foreground_run(
         "function Write-Ok { }\nfunction Write-Skip { }\n"
         "function Publish-IndexServiceSupport { param($Root); return 'prepared-uv' }\n"
         "function Get-ActiveSlotPython { throw 'Unexpected primary lookup' }\n"
-        "$env:AGENT_INDEX_PORT = ''\n"
         "function engine-python {\n"
         " Write-Host ('ENGINE:' + ($args -join '|'))\n"
         " Write-Host ('CONTEXT:' + $env:AGENT_INDEX_ENGINE_HOME + '|' + "

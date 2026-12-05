@@ -45,19 +45,21 @@ def test_engine_home_default_and_override(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert daemon.engine_home() == tmp_path
 
 
-def test_engine_endpoint_defaults_through_empty_port_values(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("legacy_port", ["", "not-an-integer"])
+def test_engine_endpoint_defaults_through_empty_or_invalid_legacy_port(
+    monkeypatch: pytest.MonkeyPatch, legacy_port: str,
 ) -> None:
     monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "")
-    monkeypatch.setenv("AGENT_INDEX_PORT", "")
+    monkeypatch.setenv("AGENT_INDEX_PORT", legacy_port)
     assert daemon.engine_endpoint() == ("127.0.0.1", 8421)
 
 
+@pytest.mark.parametrize("legacy_port", ["8420", "not-an-integer"])
 def test_engine_endpoint_prefers_engine_port_over_legacy_service_port(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, legacy_port: str,
 ) -> None:
     monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "19421")
-    monkeypatch.setenv("AGENT_INDEX_PORT", "8420")
+    monkeypatch.setenv("AGENT_INDEX_PORT", legacy_port)
     assert daemon.engine_endpoint() == ("127.0.0.1", 19421)
 
 
