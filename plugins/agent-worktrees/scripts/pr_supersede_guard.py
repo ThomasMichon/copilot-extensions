@@ -159,6 +159,12 @@ def _api_closes(tokens: list[str]) -> bool:
     while index < len(tokens):
         token = tokens[index]
         field = None
+        if token in {"--jq", "-q", "--template", "-t"}:
+            index += 2
+            continue
+        if token.startswith(("--jq=", "--template=")):
+            index += 1
+            continue
         if token in {"-f", "-F", "--field", "--raw-field"} and index + 1 < len(tokens):
             index += 1
             field = tokens[index]
@@ -283,6 +289,21 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
     pending = [(cmd, tool)]
     has_substitutions = False
     scan_budget = [max(1024, len(cmd) * 8)]
+    try:
+        _scan_close_attempts(pending, attempts, scan_budget, substitutions := [False])
+        has_substitutions = substitutions[0]
+    except ValueError:
+        # A bounded-parser failure keeps targets already found as incomplete.
+        if not attempts:
+            raise
+        return attempts, True
+    return attempts, has_substitutions
+
+
+def _scan_close_attempts(
+    pending: list[tuple[str, str]], attempts: list[CloseAttempt],
+    scan_budget: list[int], substitutions: list[bool],
+) -> None:
     while pending:
         command, shell = pending.pop()
         # Descriptor duplications contain "&"; mask them before command splitting.
@@ -293,7 +314,7 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
         for segment in shell_segments(command, shell):
             spans: list[tuple[int, int]] = []
             children = shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
-            has_substitutions |= bool(children)
+            substitutions[0] |= bool(children)
             pending.extend((child, shell) for child in children)
             for start, end in reversed(spans):
                 segment = segment[:start] + "__substitution__" + segment[end:]
@@ -305,9 +326,18 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
                         pending.append((" ".join(tokens[1:]), shell))
                     else:
                         for index, token in enumerate(tokens[1:], 1):
-                            posix_cluster = executable in {"bash", "sh"} and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", token)
-                            if (posix_cluster or token.lower() in {"-c", "--command", "-command", "/c"}) and index + 1 < len(tokens):
-                                pending.append((tokens[index + 1], executable))
+                            option = token.lower()
+                            if index + 1 >= len(tokens):
+                                break
+                            if executable in {"bash", "sh"}:
+                                if option == "--command" or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", token):
+                                    pending.append((tokens[index + 1], executable))
+                                    break
+                            elif executable == "cmd" and option in {"/c", "/k"}:
+                                pending.append((" ".join(tokens[index + 1:]), executable))
+                                break
+                            elif executable in {"powershell", "pwsh"} and option in {"-c", "-command", "--command"}:
+                                pending.append((" ".join(tokens[index + 1:]), executable))
                                 break
                 pr = _GH_PR_CLOSE.fullmatch(" ".join(tokens[:4]))
                 if pr:
@@ -317,7 +347,6 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
                 api = _GH_API_PULL.fullmatch(" ".join(tokens[:3]))
                 if api and _api_closes(tokens[3:]):
                     attempts.append({"number": int(api["number"]), "repo": api["repo"]})
-    return attempts, has_substitutions
 
 
 def needs_observations(payload: dict[str, Any]) -> bool:

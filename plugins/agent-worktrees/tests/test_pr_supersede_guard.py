@@ -454,6 +454,12 @@ def test_displayed_closure_text_needs_no_observations(command: str) -> None:
     ("bash", "2>&1 gh pr close 204 --repo example/other"),
     ("bash", "2>&1 gh api repos/example/other/pulls/204 -f state=closed"),
     ("powershell", "gh pr close 204 --repo example/other 2>&1"),
+    ("bash", "cmd.exe /d /c gh pr close 204 --repo example/other"),
+    ("bash", "cmd /c gh api repos/example/other/pulls/204 -f state=closed"),
+    ("powershell", "powershell.exe -NoProfile -Command gh pr close 204 --repo example/other"),
+    ("powershell", "pwsh -c gh api repos/example/other/pulls/204 -f state=closed"),
+    ("bash", "gh api repos/example/other/pulls/204 -X PATCH -f state=closed --jq '{\"state\":\"open\"}'"),
+    ("bash", "gh api repos/example/other/pulls/204 -f state=closed -t '{{.state}}' -q .state"),
     ("powershell", "$result = gh pr close 204 --repo example/other"),
     ("powershell", "if($true){gh pr close 204 --repo example/other}"),
 ])
@@ -492,6 +498,8 @@ def test_wrapped_closures_retain_their_target(tool: str, command: str, mode: str
     "timeout 15s gh api repos/example/other/pulls/204 -f state=closed",
     "2>&1 gh pr close 204 --repo example/other",
     "2>&1 gh api repos/example/other/pulls/204 -f state=closed",
+    "cmd.exe /d /c gh pr close 204 --repo example/other",
+    "powershell.exe -NoProfile -Command gh api repos/example/other/pulls/204 -f state=closed",
 ])
 def test_compound_confirmation_includes_wrapped_closures(command: str) -> None:
     result = guard.decide(
@@ -501,6 +509,39 @@ def test_compound_confirmation_includes_wrapped_closures(command: str) -> None:
     assert result and result["permissionDecision"] == "ask"
     assert "#203 in example/project" in result["permissionDecisionReason"]
     assert "#204 in example/other" in result["permissionDecisionReason"]
+
+
+def test_output_filters_do_not_override_a_closing_request() -> None:
+    attempts, _ = guard._find_close_attempts(
+        "gh api repos/example/other/pulls/204 -f state=closed --jq '{\"state\":\"open\"}'",
+    )
+    assert attempts == [{"number": 204, "repo": "example/other"}]
+    assert not guard._find_close_attempts(
+        "gh api repos/example/other/pulls/204 --jq '.state' -t 'state=closed'",
+    )[0]
+
+
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+def test_exhausted_parser_keeps_targets_already_found(
+    mode: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    literal_invocation = guard._literal_invocation
+
+    def bounded(segment: str, shell: str, scan_budget: list[int]) -> list[str]:
+        if "204" in segment:
+            raise ValueError("shell substitution scan budget exhausted")
+        return literal_invocation(segment, shell, scan_budget)
+
+    monkeypatch.setattr(guard, "_literal_invocation", bounded)
+    command = "gh pr close 203 --repo example/project; eval 'gh pr close 204 --repo example/other'"
+    attempts, incomplete = guard._find_close_attempts(command)
+    assert incomplete and {"number": 203, "repo": "example/project"} in attempts
+    result = guard.decide(
+        _shell(command), env={"PR_SUPERSEDE_GUARD_MODE": mode},
+        pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] == "deny"
+    assert "#203 in example/project" in result["permissionDecisionReason"]
 
 
 @pytest.mark.parametrize("command", [
