@@ -1,0 +1,110 @@
+"""Collection settles only the control record of an exited finished resident."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import NoReturn
+
+import pytest
+
+from agent_procutil import _daemon_instance_store as store
+from agent_procutil.daemon_instances import DaemonInstanceReceipt, DaemonInstanceSpec
+
+
+@pytest.fixture
+def instance_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    root = tmp_path / "registry"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_INSTANCE", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT", raising=False)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DAEMON_REGISTRY", str(root))
+    monkeypatch.setattr(store, "_ensure_monitor", lambda: None)
+    monkeypatch.setattr(store, "_admitted", None)
+    return root, runtime
+
+
+def _process_state(state: str) -> object:
+    return lambda *_args: state
+
+
+def _finished_resident(
+    runtime: Path, **fields: str,
+) -> tuple[DaemonInstanceReceipt, Path]:
+    receipt = store.reserve(DaemonInstanceSpec("resident", runtime, Path(__file__).resolve()))
+    store.bind_process(receipt, os.getpid())
+    artifact = runtime / "resident-artifact"
+    artifact.write_text("retain")
+    store.add_artifact(receipt, artifact)
+    with store._locked(receipt) as path:
+        row = store._read(path)
+        row.update({"pid": "4321", "birth": "fixture", "state": "finished", **fields})
+        store._write(path, row)
+    return receipt, artifact
+
+
+def test_reconcile_settles_only_control_record_of_exited_finished_resident(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_store
+    receipt, artifact = _finished_resident(runtime)
+
+    def refuse_stop(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("resident stop")
+
+    monkeypatch.setattr(store, "stop_identity", refuse_stop)
+    monkeypatch.setattr(store, "identity_state", _process_state("matching"))
+    assert [(r.status, r.reason) for r in store.reconcile(root, 128, 5)] == [
+        ("live", "resident-finished-running"),
+    ]
+    monkeypatch.setattr(store, "identity_state", _process_state("reused"))
+    assert store.reconcile(root, 128, 5)[0].reason == "process-reused"
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    result = store.reconcile(root, 128, 5)[0]
+    assert (result.status, result.reason, result.removed) == (
+        "settled", "resident-finished-exit-observed", (),
+    )
+    assert not receipt.record_path.exists()
+    assert artifact.read_text() == "retain"
+
+
+@pytest.mark.parametrize("fields", [
+    {"state": "running"}, {"protected": "1"}, {"spawn_failure": "exit-unconfirmed"},
+])
+def test_reconcile_keeps_other_resident_production_records(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, fields: dict[str, str],
+) -> None:
+    root, runtime = instance_store
+    receipt, _ = _finished_resident(runtime, **fields)
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    assert all(row.status != "settled" for row in store.reconcile(root, 128, 5))
+    assert receipt.record_path.exists()
+
+
+def test_reconcile_holds_finished_resident_until_supervised_tree_settles(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_store
+    receipt, _ = _finished_resident(
+        runtime, supervisor_pid="4322", supervisor_birth="supervisor",
+    )
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    assert store.reconcile(root, 128, 5)[0].reason == "descendant-settlement-unconfirmed"
+    witness = receipt.record_path.with_suffix(".settled")
+    store._write(witness, {**store._read(receipt.record_path), "tree_settled": "1"})
+    result = store.reconcile(root, 128, 5)[0]
+    assert (result.status, result.removed) == ("settled", (str(witness),))
+    assert not receipt.record_path.exists() and not witness.exists()
+
+
+def test_explicit_resident_cleanup_is_not_restricted_to_collection(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, runtime = instance_store
+    receipt, _ = _finished_resident(runtime)
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    assert store.cleanup(receipt, _collection=True).status == "settled"
+    receipt, _ = _finished_resident(runtime, state="running")
+    assert store.cleanup(receipt, _collection=True).reason == "resident-production"
+    assert store.cleanup(receipt).status == "settled"
