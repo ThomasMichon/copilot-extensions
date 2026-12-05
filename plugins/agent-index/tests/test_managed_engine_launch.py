@@ -298,6 +298,10 @@ def test_real_service_foreground_keeps_bound_uv_and_selected_environment(
     engine.mkdir(parents=True)
     for package in (index, engine):
         (package / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copyfile(
+        ROOT / "plugins/agent-index/src/agent_index/index_config.py",
+        index / "index_config.py",
+    )
     for name in ("daemon.py", "generation.py"):
         shutil.copyfile(ROOT / "plugins/agent-index/src/agent_index/engine" / name, engine / name)
     calls = tmp_path / "foreground-uv-calls"
