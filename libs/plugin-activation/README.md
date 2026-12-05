@@ -195,6 +195,9 @@ effective enablement, marketplace definitions and their relative-path bases,
 scan authority and findings. An indeterminate read is not permission to use a
 partial user fallback. This is declaration evidence only, not installed
 inventory, source verification, execution trust or mutation authority.
+Optional `copilot_home` selects separate CLI state instead of
+`<home>/.copilot`, and optional `plugin_names` narrows enablement reads to
+those plugins.
 `declared_payload_roots(declarations, home=Path(user_home))` resolves that
 effective stack through the existing root validators, using each marketplace's
 recorded base. Authored directory sources never fall back to an old installed

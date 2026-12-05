@@ -32,9 +32,10 @@ def _global(home: Path, generation: str = "first") -> Path:
 
 
 def _launch(home: Path) -> Path:
-    launch = home / "launch-checkout"
-    launch.mkdir(parents=True, exist_ok=True)
-    return launch.resolve()
+    checkout = home / "launch-checkout"
+    (checkout / ".git").mkdir(parents=True, exist_ok=True)
+    (checkout / "src").mkdir(exist_ok=True)
+    return checkout.resolve()
 
 
 def _environment(home: Path, root: Path) -> dict[str, str]:
@@ -42,7 +43,7 @@ def _environment(home: Path, root: Path) -> dict[str, str]:
         "COPILOT_HOME": str(home),
         "COPILOT_DRIVER_NATIVE_CONNECTOR": json.dumps({
             "contract": "driver-global-v1", "driverPluginRoot": str(root),
-            "cwd": str(_launch(home)),
+            "cwd": str(_launch(home) / "src"),
         }),
     }
 
@@ -76,7 +77,7 @@ def test_uncertain_disabled_or_duplicate_global_selection_refuses(
     {"enabledPlugins": {"agent-remote-driver@selected": False}},
     {"enabledPlugins": "invalid"},
 ])
-def test_launch_checkout_disabled_or_uncertain_override_refuses(
+def test_launch_subdirectory_applies_checkout_override(
     tmp_path: Path, override: object,
 ) -> None:
     home = tmp_path / "cli-state"
@@ -84,6 +85,23 @@ def test_launch_checkout_disabled_or_uncertain_override_refuses(
     environment = _environment(home, root)
     global_connector.require_selected_global(environment)
     _write(_launch(home) / ".github" / "copilot" / "settings.local.json", override)
+    with pytest.raises(ValueError, match="Global Driver activation"):
+        global_connector.require_selected_global(environment)
+
+
+@pytest.mark.parametrize("definition", [
+    "elsewhere", {"source": "directory"},
+])
+def test_checkout_marketplace_override_refuses(tmp_path: Path, definition: object) -> None:
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    environment = _environment(home, root)
+    if definition == "elsewhere":
+        other = _global(tmp_path / "other-state", "other")
+        definition = {"source": {"source": "directory", "path": str(other.parent)}}
+    _write(_launch(home) / ".github" / "copilot" / "settings.json", {
+        "extraKnownMarketplaces": {"selected": definition},
+    })
     with pytest.raises(ValueError, match="Global Driver activation"):
         global_connector.require_selected_global(environment)
 
