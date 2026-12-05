@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, cast
 
 import materialize_installer_engine as assets
@@ -86,11 +86,27 @@ def _setting(data: dict[str, Any], *path: str) -> dict[str, Any]:
     return current
 
 
-def _table(text: str, name: str, entries: dict[str, Any]) -> str:
-    pattern = re.compile(
-        r"^\[" + re.escape(name) + r"\][^\n]*\n.*?(?=^\[|\Z)", re.MULTILINE | re.DOTALL,
-    )
+def _headers(text: str) -> list[tuple[int, int]]:
+    """Spans of the table header lines, found outside strings and multi-line values.
 
+    A line inside a multi-line string or array that merely starts with a bracket is part of
+    that value, so it neither opens nor ends a table.
+    """
+    return [(start, end) for start, end in _entries(text) if text[start:end].lstrip(" \t").startswith("[")]
+
+
+def _sections(text: str, name: str) -> list[tuple[int, int, int]]:
+    """The header start, body start and end of each ``[name]`` table, ending at the next header."""
+    headers = _headers(text)
+    opener = "[" + name + "]"
+    return [
+        (start, end, headers[index + 1][0] if index + 1 < len(headers) else len(text))
+        for index, (start, end) in enumerate(headers)
+        if text[start:end].lstrip(" \t").startswith(opener)
+    ]
+
+
+def _table(text: str, name: str, entries: dict[str, Any]) -> str:
     def value(item: Any) -> str:
         if isinstance(item, dict):
             return "{ " + ", ".join(
@@ -107,18 +123,97 @@ def _table(text: str, name: str, entries: dict[str, Any]) -> str:
         + "".join(json.dumps(key) + " = " + value(item) + "\n" for key, item in entries.items())
         + "\n"
     ) if entries else ""
-    result, count = pattern.subn(lambda _match: replacement, text)
-    if count > 1:
+    parts = name.split(".")
+    regions = _sections(text, name)
+    if len(regions) > 1:
         raise ValueError("ambiguous application project table")
-    return result if count else text.rstrip() + "\n\n" + replacement
+    if regions:
+        (begin, _body, finish), = regions
+        result = text[:begin] + replacement + text[finish:]
+    else:
+        # No table header: the table may instead be an inline or dotted entry of its parent.
+        for split in range(len(parts)):
+            text = _without_entries(text, ".".join(parts[:split]), tuple(parts[split:]))
+        result = text.rstrip() + "\n\n" + replacement
+    current: Any = tomllib.loads(result)
+    for part in parts:
+        current = current.get(part, {}) if isinstance(current, dict) else None
+    if current != entries:
+        raise ValueError("application project table could not be rewritten: " + name)
+    return result
+
+
+def _entries(body: str) -> list[tuple[int, int]]:
+    """Spans of the lines of a table body, each key/value entry kept whole across its value."""
+    spans: list[tuple[int, int]] = []
+    start = depth = index = 0
+    while index < len(body):
+        character = body[index]
+        if character == "#":
+            end = body.find("\n", index)
+            index = len(body) if end < 0 else end
+            continue
+        if body.startswith(('"""', "'''"), index):
+            quote = body[index:index + 3]
+            index += 3
+            while index < len(body) and not body.startswith(quote, index):
+                index += 2 if quote[0] == '"' and body[index] == "\\" else 1
+            # The closing delimiter may follow up to two quotes of the string's own content.
+            while body.startswith(quote[0], index):
+                index += 1
+            continue
+        if character in "\"'":
+            index += 1
+            while index < len(body) and body[index] not in (character, "\n"):
+                index += 2 if character == '"' and body[index] == "\\" else 1
+            index += 1
+            continue
+        if character in "[{":
+            depth += 1
+        elif character in "]}":
+            depth -= 1
+        elif character == "\n" and depth <= 0:
+            spans.append((start, index + 1))
+            start = index + 1
+        index += 1
+    if start < len(body):
+        spans.append((start, len(body)))
+    return spans
+
+
+def _without_entries(text: str, header: str, key: tuple[str, ...]) -> str:
+    """Drop inline and dotted definitions of ``key`` from the body of ``[header]`` (root if empty)."""
+    if header:
+        sections = _sections(text, header)
+        if not sections:
+            return text
+        _opener, begin, finish = sections[0]
+    else:
+        headers = _headers(text)
+        begin, finish = 0, headers[0][0] if headers else len(text)
+    body = text[begin:finish]
+    segments = (r"(?:" + re.escape(part) + "|\"" + re.escape(part) + "\"|'" + re.escape(part) + "')" for part in key)
+    entry = re.compile(r"[ \t]*" + r"[ \t]*\.[ \t]*".join(segments) + r"[ \t]*[=.]")
+    kept: list[str] = []
+    position = 0
+    for start, end in _entries(body):
+        if entry.match(body, start):
+            kept.append(body[position:start])
+            position = end
+    kept.append(body[position:])
+    return text[:begin] + "".join(kept) + text[finish:]
+
+
+def _embedded(source: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
+    from standalone_build import embedded_projects as select_embedded
+
+    return cast(Callable[[Path], dict[str, tuple[Path, dict[str, Any]]]], select_embedded)(source)
 
 
 def _project_manifest(source: Path) -> str:
-    from standalone_build import embedded_projects as select_embedded
-
     text = (source / "pyproject.toml").read_text(encoding="utf-8")
     data = tomllib.loads(text)
-    embedded = cast(Callable[[Path], dict[str, tuple[Path, dict[str, Any]]]], select_embedded)(source)
+    embedded = _embedded(source)
     if not embedded:
         return text
     groups = dict(data.get("dependency-groups", {}))
@@ -142,29 +237,141 @@ def _project_manifest(source: Path) -> str:
     return text
 
 
-def _local_members(source: Path, mappings: dict[str, Any]) -> dict[str, Path]:
-    """Files of every local path-source tree the emitted project reaches, nested where they are."""
+def _path_sources(source: Path, mappings: dict[str, Any]) -> Iterator[tuple[str, Path]]:
+    """Each local path-source tree the project reaches, transitively, with its dependency name."""
     from python_project_inventory import contained_path
     from uv_editable_ref import read_uv_sources
 
-    members: dict[str, Path] = {}
     pending = [(source, mappings)]
     seen: set[Path] = set()
     while pending:
         current, sources = pending.pop()
-        for mapping in sources.values():
+        for name, mapping in sources.items():
             for entry in mapping if isinstance(mapping, list) else [mapping]:
                 if isinstance(entry, dict) and "path" in entry:
                     local = contained_path(current / entry["path"], source)
                     if local in seen:
                         continue
                     seen.add(local)
-                    for path in local.rglob("*") if local.is_dir() else [local]:
-                        if path.is_file():
-                            members[path.relative_to(source).as_posix()] = path
+                    yield name, local
                     if local.is_dir():
                         pending.append((local, read_uv_sources(local)))
+
+
+def _local_members(source: Path, mappings: dict[str, Any]) -> dict[str, Path]:
+    """Files of every local path-source tree the emitted project reaches, nested where they are."""
+    members: dict[str, Path] = {}
+    for _name, local in _path_sources(source, mappings):
+        for path in local.rglob("*") if local.is_dir() else [local]:
+            if path.is_file():
+                members[path.relative_to(source).as_posix()] = path
     return members
+
+
+def _normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _first_party(root: Path) -> set[str]:
+    """Names of the repository's own Python projects, which no package index can supply."""
+    from standalone_python_artifacts import COMPONENTS
+
+    directories = {root / location for location in COMPONENTS.values()}
+    for parent in ("plugins", "libs"):
+        if (root / parent).is_dir():
+            directories |= {entry for entry in (root / parent).iterdir() if entry.is_dir()}
+    names: set[str] = set()
+    for directory in directories:
+        try:
+            project = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8")).get("project")
+        except (OSError, ValueError):
+            continue
+        name = project.get("name") if isinstance(project, dict) else None
+        if isinstance(name, str):
+            names.add(_normalized(name))
+    return names
+
+
+def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]]:
+    """Keep first-party requirements inside the project's own source closure.
+
+    A source-form install locks every extra and dependency group, and a sibling application
+    outside the copied tree resolves from no index. Integration extras and groups that name one
+    are emptied of that requirement, matching a prepared footprint that selects no extras; a base
+    dependency on one, from the project or a library it copies, has no such fallback and refuses.
+    A requirement also reaches a sibling through the extras it selects on a copied library, so those
+    are followed through the copied libraries' own extras.
+    """
+    data = tomllib.loads(text)
+    project = data["project"]
+    first_party = _first_party(root)
+    reached = list(_path_sources(source, _setting(data, "tool", "uv", "sources")))
+    closure = {_normalized(str(project.get("name", "")))} | {_normalized(name) for name, _local in reached}
+
+    def requirements(value: Any) -> list[Any]:
+        if not isinstance(value, list):
+            raise ValueError("application source requirements must be lists")
+        return value
+
+    carried_projects: list[dict[str, Any]] = []
+    libraries: dict[str, dict[str, list[Any]]] = {}
+    for name, local in reached:
+        if (local / "pyproject.toml").is_file():
+            carried = tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")).get("project")
+            if isinstance(carried, dict):
+                carried_projects.append(carried)
+                libraries[_normalized(name)] = {
+                    _normalized(extra): requirements(items)
+                    for extra, items in _setting(carried, "optional-dependencies").items()
+                }
+
+    def outside(requirement: Any, followed: frozenset[tuple[str, str]] = frozenset()) -> list[str]:
+        """First-party projects outside the closure that a requirement reaches, through selected extras."""
+        match = re.match(
+            r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?", str(requirement),
+        )
+        if match is None:
+            return []
+        name = _normalized(match.group(1))
+        if name in first_party and name not in closure:
+            return [name]
+        found: set[str] = set()
+        for extra in (part.strip() for part in (match.group(2) or "").split(",")):
+            key = (name, _normalized(extra))
+            if extra and key not in followed:
+                for item in libraries.get(name, {}).get(key[1], []):
+                    found.update(outside(item, followed | {key}))
+        return sorted(found)
+
+    # A copied library's own base dependencies are locked with the application's.
+    base = list(requirements(project.get("dependencies", [])))
+    for library in carried_projects:
+        base += requirements(library.get("dependencies", []))
+    if blocked := sorted({name for item in base for name in outside(item)}):
+        raise ValueError(
+            "application source requires first-party projects outside its source closure: "
+            + ", ".join(blocked),
+        )
+    omitted: list[str] = []
+
+    def keep(table: dict[str, Any], label: str) -> dict[str, Any]:
+        kept = {}
+        for key, items in table.items():
+            items = requirements(items)
+            kept[key] = [item for item in items if not outside(item)]
+            omitted.extend(
+                f"{label}:{key}:{name}" for item in items for name in outside(item)
+            )
+        return kept
+
+    extras = keep(_setting(project, "optional-dependencies"), "extra")
+    groups = keep(_setting(data, "dependency-groups"), "group")
+    if extras != project.get("optional-dependencies", {}):
+        text = _table(text, "project.optional-dependencies", extras)
+    if groups != data.get("dependency-groups", {}):
+        text = _table(text, "dependency-groups", groups)
+    tomllib.loads(text)
+    return text, omitted
 
 
 def _data_files(source: Path, project: dict[str, Any]) -> dict[str, Path]:
@@ -233,9 +440,12 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
         raise ValueError("application source package is missing")
     resources = _resources(source, root)
     manifest = _project_manifest(source)
-    metadata = tomllib.loads(manifest).get("project")
-    if not isinstance(metadata, dict):
+    if not isinstance(tomllib.loads(manifest).get("project"), dict):
         raise ValueError("application source requires a [project] table")
+    omitted: list[str] = []
+    if not _embedded(source):
+        manifest, omitted = _close_manifest(manifest, source, root)
+    metadata = tomllib.loads(manifest)["project"]
     commands = metadata.get("scripts")
     python = metadata.get("requires-python")
     if (
@@ -332,7 +542,8 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
             path.chmod(0o700)
     if problems := materialized_local_source_problems(destination):
         raise ValueError("; ".join(problems))
-    return f"OK   {destination} <- {source} (embedded application source)"
+    note = f"; omitted outside its source closure: {', '.join(omitted)}" if omitted else ""
+    return f"OK   {destination} <- {source} (embedded application source{note})"
 
 
 def materialize(root: Path) -> list[str]:
