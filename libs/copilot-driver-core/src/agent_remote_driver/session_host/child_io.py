@@ -272,8 +272,9 @@ async def finish_stderr_capture(
         return True
     drain, writer = capture
     try:
-        await asyncio.wait({drain}, timeout=timeout)
-        drain.cancel()
+        _, pending = await asyncio.wait({drain}, timeout=timeout)
+        if pending:
+            drain.cancel()
         await asyncio.gather(drain, return_exceptions=True)
     finally:
         writer.close()
@@ -308,10 +309,12 @@ def _open_for_reading(path: str) -> int | None:
 def stderr_tail(stderr_log: str | None, lines: int = 10) -> str:
     """The last ``lines`` lines of a child stderr log.
 
-    Returns "" when the log is absent or the path is not the plain regular file
-    it named when checked (a link or reparse point is never read through).
+    Only the trailing line breaks are removed; other whitespace is kept. Returns
+    "" when ``lines`` is not positive, when the log is absent, or when the path
+    is not the plain regular file it named when checked (a link or reparse point
+    is never read through).
     """
-    if not stderr_log:
+    if lines <= 0 or not stderr_log:
         return ""
     fd = _open_for_reading(stderr_log)
     if fd is None:
@@ -324,5 +327,5 @@ def stderr_tail(stderr_log: str | None, lines: int = 10) -> str:
         return ""
     finally:
         os.close(fd)
-    text = data.decode("utf-8", errors="replace").rstrip()
+    text = data.decode("utf-8", errors="replace").rstrip("\r\n")
     return "\n".join(text.splitlines()[-lines:]) if text else ""

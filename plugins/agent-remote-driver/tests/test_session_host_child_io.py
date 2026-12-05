@@ -100,6 +100,22 @@ def test_stderr_tail_is_empty_without_a_log(tmp_path: Path) -> None:
     assert stderr_tail(str(tmp_path / "missing.log")) == ""
 
 
+@pytest.mark.parametrize("lines", [0, -1, -5])
+def test_stderr_tail_returns_nothing_for_a_non_positive_line_count(
+    tmp_path: Path, lines: int,
+) -> None:
+    log_path = tmp_path / "child-stderr.log"
+    log_path.write_bytes(b"first\nsecond\n")
+    assert stderr_tail(str(log_path), lines) == ""
+
+
+def test_stderr_tail_strips_only_trailing_line_breaks(tmp_path: Path) -> None:
+    log_path = tmp_path / "child-stderr.log"
+    log_path.write_bytes(b"first\r\n  indented  \t\r\n\r\n\n")
+    assert stderr_tail(str(log_path), 1) == "  indented  \t"
+    assert stderr_tail(str(log_path)).splitlines() == ["first", "  indented  \t"]
+
+
 class _FakeProcess:
     def __init__(self, stderr: asyncio.StreamReader) -> None:
         self.stderr = stderr
@@ -359,6 +375,26 @@ async def test_finish_waits_a_bounded_time_for_a_hung_log_writer(
         release.set()
     assert await asyncio.to_thread(child_io._flush_at_exit, 10)
     assert log_path.read_bytes() == b"final line\n"
+
+
+@pytest.mark.asyncio
+async def test_finish_cancels_only_a_drain_still_waiting_for_end_of_file(
+    tmp_path: Path,
+) -> None:
+    finished, finished_reader = _stderr_process(b"done\n")
+    finished_reader.feed_eof()
+    capture_stderr(finished, str(tmp_path / "finished.log"))
+    finished_drain = child_io._CAPTURES[finished][0]
+    await _drains_finished()
+    assert await finish_stderr_capture(finished)
+    assert finished_drain.done() and not finished_drain.cancelled()
+
+    # A grandchild still holding the pipe: the drain never sees end of file.
+    held, _ = _stderr_process(b"partial\n")
+    capture_stderr(held, str(tmp_path / "held.log"))
+    held_drain = child_io._CAPTURES[held][0]
+    assert await finish_stderr_capture(held, timeout=0.1)
+    assert held_drain.cancelled()
 
 
 _FRESH_PROCESS = """
