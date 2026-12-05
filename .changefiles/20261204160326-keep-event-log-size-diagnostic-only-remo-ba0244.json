@@ -1,0 +1,9 @@
+{
+  "comment": "Keep event-log size diagnostic only; remove automatic rollover prompts and guidance",
+  "changes": [
+    {
+      "plugin": "context-handoff",
+      "type": "patch"
+    }
+  ]
+}
