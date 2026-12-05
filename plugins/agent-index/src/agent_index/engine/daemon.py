@@ -22,6 +22,7 @@ fine over ``external`` mode -- that decoupling is the whole point.
 from __future__ import annotations
 
 from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_instance
+from agent_index.index_config import _default_engine_port
 
 import os
 import importlib.util
@@ -170,16 +171,7 @@ def _pid_file(home: Path | None = None) -> Path:
 def engine_endpoint() -> tuple[str, int]:
     """(host, port) the engine daemon binds/serves on."""
     host = os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
-    current_port = os.environ.get("AGENT_INDEX_ENGINE_PORT", "").strip()
-    if current_port:
-        port = int(current_port)
-    else:
-        legacy_port = os.environ.get("AGENT_INDEX_PORT", "").strip()
-        try:
-            port = int(legacy_port) if legacy_port else 8421
-        except ValueError:
-            port = 8421
-    return host, port
+    return host, _default_engine_port()
 
 
 def is_healthy(host: str, port: int, *, timeout: float = 3.0) -> bool:

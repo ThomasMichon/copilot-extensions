@@ -213,6 +213,9 @@ def test_native_launch_qualifies_selected_runtime_and_preserves_exec(
         ("AGENT_INDEX_PORT=19422\n", "19422"),
         ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=19422\n", "19422"),
         ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=not-an-integer\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=-1\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=0\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=65536\n", "8421"),
     ],
 )
 def test_engine_launch_exports_resolved_legacy_port(

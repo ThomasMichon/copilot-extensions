@@ -359,10 +359,11 @@ def test_real_service_foreground_keeps_bound_uv_and_selected_environment(
         "UV_PYTHON_INSTALL_DIR": str(tmp_path / "nondefault managed store"),
         "VIRTUAL_ENV": "unrelated", "PYTHONHOME": "unrelated", "PYTHONPATH": "unrelated",
     }
+    environment.pop("AGENT_INDEX_ENGINE_PORT", None)
+    environment.pop("AGENT_INDEX_PORT", None)
     if os.name == "nt":
         environment["AGENT_INDEX_ENGINE_PORT"] = expected_engine_port
-    else:
-        environment.pop("AGENT_INDEX_ENGINE_PORT", None)
+        environment["AGENT_INDEX_PORT"] = expected_engine_port
     before = {str(p.relative_to(slot)): p.read_bytes() for p in slot.rglob("*") if p.is_file()}
     samples = []
     with daemon_test_lifecycle(

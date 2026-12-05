@@ -136,10 +136,14 @@ def _default_engine_port() -> int:
     if current.strip():
         return _int_env("AGENT_INDEX_ENGINE_PORT", 8421)
     legacy = os.environ.get("AGENT_INDEX_PORT", "")
+    legacy = legacy.strip()
+    if not legacy.isascii() or not legacy.isdigit():
+        return 8421
     try:
-        return int(legacy) if legacy.strip() else 8421
+        port = int(legacy)
     except ValueError:
         return 8421
+    return port if 1 <= port <= 65535 else 8421
 
 
 def _default_device() -> str:
