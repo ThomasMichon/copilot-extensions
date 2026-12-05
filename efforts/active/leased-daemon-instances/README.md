@@ -11,8 +11,14 @@
   adapter merged in #9628; remaining Windows launchers open
 - **Vision:** `visions/plugin-services/README.md` - `attributed-daemon-instances`
 - **Umbrella issue:** #8403
+- **Cold foundation dependency coordination:** #7758, for the existing #9026 contribution
 
 ## Goal
+
+Complete the original cold contract across required bootstrap/lifetime owners
+through merge. This bounded cold-foundation dependency preserves interpreter-free
+admission/acquisition and the existing caller-Job loss guarantee; it does not
+change ordinary foreground-update or independently accepted service ownership.
 
 Retain attributable custody for every shipped daemon and safe disposable
 instance lifetime under the unchanged Guiding Intent below. The
@@ -37,6 +43,7 @@ ownership remain with their existing lifecycle owners.
 | Shared process owner | Common instance/lease/cleanup substrate and native bindings | Integration owner |
 | Caller owner | Complete daemon-entrypoint census, caller migration and coverage guard | Integration owner |
 | Installer owner | Normal install/update reconciliation adapters | Integration owner |
+| Cold foundation implementer | Bounded pre-interpreter bootstrap receiving support, consumer integration and qualification; not the remaining compiler-free campaign | #7758 |
 
 ## Coordination
 
@@ -63,6 +70,11 @@ ownership remain with their existing lifecycle owners.
   complete current source/receiver readback. It does not complete this effort,
   release an actual claim or retained artifact, or authorize native execution,
   cleanup, installation or rollout.
+- The separately assigned cold-foundation dependency uses coherent prerequisite
+  PRs against `dev` through the same shared-process and foundation owners. It is
+  not a delegate modifying another owner's integration branch, a replacement
+  coordinator, or a transfer of the remaining CF8403-P1/P2 work. Its completion
+  does not close this effort or the parent P4bD/P4bP/V8 gates.
 
 ## Context
 
@@ -115,6 +127,27 @@ PATH resolution, without interpreter signature, registry or physical-path
 attestation. The linked amendment owns that prerequisite and setup-hygiene
 boundary; process identity, leases, Job containment and safe cleanup retain
 their existing owners and guarantees.
+
+On 2026-12-05, after the current native cold-foundation run reached the
+pre-interpreter daemon-instance boundary, the operator selected:
+
+> Complete the original cold contract across required bootstrap/lifetime owners through merge (Recommended)
+
+The original cold contract was selected instead of requiring setup-prepared
+Python or retaining the contribution unmerged without native lifetime support.
+The scope includes the necessary existing bootstrap/lifetime source owners and
+normal review, qualification and merge. The setup-provided Python contract
+remains the normal general-purpose route; the bounded cold phase must not become
+a fail-open fallback when an arbitrary caller lacks Python.
+
+## Scope Approvals
+
+The 2026-12-05 cold-foundation source/qualification scope retains the original
+24-cell Windows/Linux portfolio, maximum of five Windows cells, 900-second
+case/aggregate including cleanup, 1080-second runner, 35-minute job and 2 GiB
+temporary-storage bounds. Preserve all original custody and caller-loss
+assertions. No host update, service rollout, credential/access change, elevation,
+unrelated harness maintenance or resource-custody transfer is included.
 
 ## Plan
 
@@ -248,6 +281,26 @@ compiled implementation or the separate retained-work proposal.
 | CF8403-V1 | Exercise each source-only outside-driver, PowerShell adapter and non-owning stage under the same containment owner, root, clock, resource limits and final settlement. Record source-only results without crediting native, desktop or installed behavior. |
 | CF8403-V2 | Requalify the actual remaining compiler-free entrypoints and construction/lifecycle consumers against every P2 identity, lifetime, descendant, protected-work, capability-refusal and exact-artifact condition. Preserve Windows Job/uncertainty controls and explicitly unavailable lanes; earlier compiled-helper, bounded adapter or synthetic-consumer results do not prove the full replacement. |
 
+### Phase 6 - Bounded pre-interpreter foundation lifetime
+
+This is the agent-recommended implementation of the newly captured cold scope,
+not completion credit for Phase 5 or the parent's ordinary foreground migration.
+
+- [ ] NCB0: Review and merge the [bounded receiving proposal](#native-cold-foundation-receiving-proposal)
+  before implementation.
+- [ ] NCB1: Extend the existing shared instance owner with an explicitly selected,
+  finite pre-interpreter bootstrap receiver. Preserve the canonical reservation,
+  process identity, lease, mutation, expiry and uncertain-outcome owners; leave
+  the ordinary prepared-Python backend unchanged.
+- [ ] NCB2: Expand the paired prepared receiver before migrating the fixed
+  foundation/first-use callers. Retain the same instance and process when
+  transferring to the prepared Python guard before ordinary installation or
+  any general-purpose resident work.
+- [ ] NCB3: Qualify the focused protocol/lifetime controls and the complete
+  original current-source portfolio, then merge the consumer contribution.
+  Record source, containing release and authorized installed state separately;
+  broader compiler-free and parent completion gates remain open.
+
 ## Validation Plan
 
 - [ ] Apply the relevant [L1-L4 identity/lifetime controls](../source-managed-runtime-installs/update-service-lifetimes.md#validation-and-completion)
@@ -264,6 +317,12 @@ compiled implementation or the separate retained-work proposal.
   validation above. Keep the original first Plan and first global Validation
   gates, every existing owner and actual source/resource hold intact. Reviewed
   tracking intake is not this technical acceptance.
+
+- [ ] **NCB-V:** Complete NCB0-NCB3 against the
+  [cold receiving controls](#cold-receiving-controls), retaining the original
+  case roster, native owner and resource/cleanup bounds. A reservation, launch
+  acknowledgement, source-only check or prepared-runner test is not cold
+  installation acceptance.
 
 - [x] Pure tests cover reservation/admission/renewal/expiry, production
   non-expiry, interactive-policy refusal, concurrent mutation, PID reuse,
@@ -303,11 +362,103 @@ The subsequent instance-adapter migration and its fresh 107-case qualification
 merged in #9628. The retained daemon/owned-process launchers and complete
 compiler-free construction/lifecycle qualification remain open.
 
+### Native cold foundation receiving proposal
+
+The reviewed, CI-passing source in
+[run 47543277465](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47543277465)
+completed with sixteen selected successes, eight failures and eighty-one
+unrelated skips. The Windows SDK now admits the source without Python/UV, but
+`Start-NativeDaemon` reaches the Python daemon-instance adapter before the
+foundation can establish its interpreter. The independent POSIX installer-helper
+preparation correction does not supply this missing Windows lifetime contract.
+
+**Agent-recommended receiving design:**
+
+1. Keep admission in its current owner: the fixed installation caller validates
+   source and publication authority before any acquisition. The shared process
+   library owns instance/lifetime records, not another installation-policy parser.
+   Default callers continue to require their prepared Python.
+2. Add an opt-in finite native-bootstrap instance path in the existing shared
+   owner. It must reserve before independent creation, bind the original retained
+   native process identity and admit before bootstrap work. It uses the canonical
+   inventory and transitions, not a second registry, PID file, election or
+   unleased launch. Only the addressed finite foundation/first-use phase adopts it.
+3. Keep the existing native creation/Job/caller-custody and bounded-child owners.
+   A native cold guard must enforce its finite operation bound and the applicable
+   runner-renewed test lease independently of the original caller. Stopping a root
+   is not descendant settlement: bounded children retain their existing private
+   containment, and independently accepted children retain their own instances.
+   Preserve monotonic observation of the hard bound, unattended defaults, the
+   explicit interactive exception and unknown-outcome holds. The finite bootstrap
+   operation deadline is not a production daemon expiry. Keep record locks short:
+   no source-tree walk, acquisition, subprocess or network wait under mutation
+   custody.
+4. Once the foundation's validated interpreter is available, authenticate a
+   transition of the same process and instance into the existing prepared Python
+   guard before ordinary request/installer or general-purpose daemon work.
+   Confirm prepared receiver support from its actual runtime before handoff;
+   never infer support from package versions. Do not reset the original hard
+   bound, mint a replacement instance or report completion from acknowledgement.
+5. Introduce no first-party native source/custom binary, helper compilation,
+   emitted interop, test-interpreter injection or per-request helper service.
+   Use stock PowerShell/platform facilities for the native adapter. Equivalent
+   native process and filesystem identity, private inventory ownership, bounded
+   snapshots and safe atomic replacement are mandatory. A new native identity
+   representation requires explicit paired receiver/cleanup support and native
+   parity evidence; unavailable or unsupported capabilities refuse before
+   reservation instead of falling back to timestamps, paths or PID-only checks.
+6. Publish receiver support before caller adoption. Keep normal prepared Python
+   semantics and independently updated consumers compatible. Regenerate declared
+   source/archive/vendoring inputs and changefiles through their existing owners.
+   This bounded compatibility work does not declare the remaining compiled
+   legacy callers compiler-free or complete CF8403-P1/P2.
+
+This targets a bounded portion of
+[attributed daemon custody](../../../visions/plugin-services/README.md#attributed-daemon-instances)
+and [boot from zero](../../../visions/installer/README.md#boot-from-zero), while
+preserving
+[authoritative runtime replacement](../../../visions/installer/README.md#authoritative-runtime-replacement):
+incoming readiness/current selection, user state and protected runtime generations
+remain independent from outgoing retirement and delayed cleanup. No new
+coordinator, maintenance enrollment or rollout is proposed.
+
+### Cold receiving controls
+
+- Import/capability probes with Python and UV absent must perform no acquisition
+  or registration; unsupported/partial receivers refuse before independent
+  creation. The new adapter itself must not compile or emit helper code.
+- Native/Python protocol controls must cover reservation, authenticated bind and
+  admission, positive refused-creation cancellation, normal finish, corrupt or
+  foreign records, source/runtime replacement, concurrent mutation and unknown
+  failed-launch preservation. Any identity extension must retain equivalent
+  kernel volume/file identity, owner and indirection checks.
+- Actual isolated Windows controls must close every fixture-owned caller Job and
+  retain the original native process/descendant identities. Verify caller-loss
+  survival, finite failure/expiry settlement and protected/unrelated preservation;
+  a live process before caller cleanup is insufficient.
+- Prepared handoff controls must retain one instance/process and its hard bound,
+  reject an incompatible receiver before ordinary work, and preserve failed or
+  interrupted preparation without a fabricated ordinary receipt.
+- Run existing prepared-backend regressions and affected archive/install
+  contracts. Keep effectful native coverage outside required unit-only CI and
+  reuse the existing admitted native owner; do not add a competing fixture family
+  or convert unavailable/platform skips into acceptance.
+- Measure cold/warm admission and lease-monitor work. Cache platform capability
+  discovery per process, observe the scoped record rather than scanning the
+  inventory, and back off bounded read failures without extending the hard bound.
+  Preserve the original caller-acknowledgement and operation/cleanup limits.
+- After current-source review and required CI, complete all original 24 selected
+  Windows/Linux cells with their original bounds and assertions. Merge the actual
+  consumer contribution only after that evidence passes. This does not qualify
+  the parent's later foreground/service migration, containing release or rollout.
+
 ## Journal
 
 All original entries and qualification details are retained in dated sidecars,
 newest first:
 
+- [2026-12-05 - bounded cold foundation scope and receiving proposal](#native-cold-foundation-receiving-proposal)
+  (proposal only; no source or native qualification credit).
 - [2026-11-14 - complete compiler-free tracking intake](../backlog-reconciliation/journal/2026/11.14-compiler-free-and-source-qualification.md)
 - [2026-11-02 - private inventory creation ownership](journal/2026/11.02%20private-inventory-ownership.md)
 - [2026-11-01 - merged finite source and non-UI safety preparation](../lean-runtime-dependencies/journal/2026/11.01%20non-ui-process-safety.md)
