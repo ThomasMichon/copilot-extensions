@@ -875,7 +875,16 @@ try:
 except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError) as error:
     print("Selected Vault generation cannot be inspected (" + type(error).__name__ + ")", file=sys.stderr)
     raise SystemExit(2)
-mode, timeout = sys.argv[2], float(sys.argv[3])
+try:
+    mode, raw_timeout = sys.argv[2], sys.argv[3]
+    if mode != "ready" or not raw_timeout.isascii() or not raw_timeout.isdigit():
+        raise ValueError
+    timeout = int(raw_timeout)
+    if timeout > 300:
+        raise ValueError
+except (IndexError, ValueError):
+    print("Selected Vault generation readiness timeout is invalid", file=sys.stderr)
+    raise SystemExit(2)
 deadline = time.monotonic() + timeout
 while True:
     if not selected():

@@ -296,17 +296,20 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         encoding="utf-8",
     )
     (package / "service.py").write_text("def run_dir(): return 'fixture'\n", encoding="utf-8")
-    generation_source = (
-        "import time\n"
-        "now = [0.0]\n"
-        "time.monotonic = lambda: now[0]\n"
-        "time.sleep = lambda seconds: now.__setitem__(0, now[0] + 30.0)\n"
-        "def endpoint_health(endpoint): return {'accepting_work': now[0] >= 120.0}\n"
-        "def same_generation(status): return status is not None and status.get('accepting_work') is True\n"
-        if delayed else
-        f"def endpoint_health(endpoint): return {{'accepting_work':{ready!r}}}\n"
-        f"def same_generation(status): return {ready!r}\n"
-    )
+    if delayed:
+        generation_source = (
+            "import time\n"
+            "now = [0.0]\n"
+            "time.monotonic = lambda: now[0]\n"
+            "time.sleep = lambda seconds: now.__setitem__(0, now[0] + 30.0)\n"
+            "def endpoint_health(endpoint): return {'accepting_work': now[0] >= 120.0}\n"
+            "def same_generation(status): return status is not None and status.get('accepting_work') is True\n"
+        )
+    else:
+        generation_source = (
+            f"def endpoint_health(endpoint): return {{'accepting_work':{ready!r}}}\n"
+            f"def same_generation(status): return {ready!r}\n"
+        )
     (package / "service_generation.py").write_text(
         "def read_endpoint(root): return root\n"
         f"def selected(): return {selected!r}\n"
