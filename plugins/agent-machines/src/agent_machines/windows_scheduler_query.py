@@ -1,0 +1,78 @@
+"""Read-only Scheduled Task evidence shared by the independent scheduler owners."""
+
+from __future__ import annotations
+
+
+def _ps_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
+    daily_trigger_type = (
+        "Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger"
+    )
+    return f"""
+if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{
+  throw 'ScheduledTasks cmdlets are unavailable'
+}}
+try {{
+  $matches = @(Get-ScheduledTask -TaskName {_ps_literal(task_name)} -ErrorAction Stop)
+}} catch {{
+  if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound -or
+      $_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_TaskName,Get-ScheduledTask') {{
+    throw
+  }}
+  $matches = @()
+}}
+if ($matches.Count -gt 1) {{ throw {_ps_literal(ambiguity_error)} }}
+if ($matches.Count -eq 0) {{
+  [ordered]@{{ present = $false }} | ConvertTo-Json -Compress
+  exit 0
+}}
+$task = $matches[0]
+$actions = @($task.Actions | Where-Object {{ $null -ne $_ }})
+$triggers = @($task.Triggers | Where-Object {{ $null -ne $_ }})
+if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
+  [ordered]@{{
+    present = $true
+    task_path = [string]$task.TaskPath
+    state = [string]$task.State
+    action_count = $actions.Count
+    trigger_count = $triggers.Count
+  }} | ConvertTo-Json -Compress
+  exit 0
+}}
+$action = $actions[0]
+$trigger = $triggers[0]
+$enabled = $null
+try {{
+  $enabled = [bool]$task.Settings.Enabled
+}} catch {{
+  $enabled = [string]$task.State -ne 'Disabled'
+}}
+$triggerKind = $null
+$triggerValue = $null
+if ($trigger.PSObject.TypeNames -contains {_ps_literal(daily_trigger_type)}) {{
+  $triggerKind = 'daily'
+  $triggerValue = [int]$trigger.DaysInterval
+}} elseif ($trigger.Repetition.Interval) {{
+  $triggerKind = 'hourly'
+  $triggerValue = 1
+}}
+[ordered]@{{
+  present = $true
+  task_path = [string]$task.TaskPath
+  action_count = $actions.Count
+  trigger_count = $triggers.Count
+  run_level = [string]$task.Principal.RunLevel
+  enabled = $enabled
+  state = [string]$task.State
+  logon_type = [string]$task.Principal.LogonType
+  description = [string]$task.Description
+  execute = [string]$action.Execute
+  arguments = [string]$action.Arguments
+  working_directory = [string]$action.WorkingDirectory
+  trigger_kind = $triggerKind
+  trigger_value = $triggerValue
+}} | ConvertTo-Json -Compress
+""".strip()
