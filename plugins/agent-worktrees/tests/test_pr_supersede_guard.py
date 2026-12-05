@@ -449,6 +449,11 @@ def test_displayed_closure_text_needs_no_observations(command: str) -> None:
     ("bash", "gh api repos/example/other/pulls/204 -f state=closed </dev/null"),
     ("powershell", "C:\\tools\\gh.exe pr close 204 --repo example/other"),
     ("powershell", "gh pr close 204 --repo example/other 2>$null"),
+    ("bash", "timeout 15s gh pr close 204 --repo example/other"),
+    ("bash", "timeout -k 5 15s gh api repos/example/other/pulls/204 -f state=closed"),
+    ("bash", "2>&1 gh pr close 204 --repo example/other"),
+    ("bash", "2>&1 gh api repos/example/other/pulls/204 -f state=closed"),
+    ("powershell", "gh pr close 204 --repo example/other 2>&1"),
     ("powershell", "$result = gh pr close 204 --repo example/other"),
     ("powershell", "if($true){gh pr close 204 --repo example/other}"),
 ])
@@ -483,6 +488,10 @@ def test_wrapped_closures_retain_their_target(tool: str, command: str, mode: str
     "2>/dev/null gh pr close 204 --repo example/other",
     "/usr/bin/gh pr close 204 --repo example/other",
     "/usr/bin/gh api repos/example/other/pulls/204 -f state=closed",
+    "timeout 15s gh pr close 204 --repo example/other",
+    "timeout 15s gh api repos/example/other/pulls/204 -f state=closed",
+    "2>&1 gh pr close 204 --repo example/other",
+    "2>&1 gh api repos/example/other/pulls/204 -f state=closed",
 ])
 def test_compound_confirmation_includes_wrapped_closures(command: str) -> None:
     result = guard.decide(

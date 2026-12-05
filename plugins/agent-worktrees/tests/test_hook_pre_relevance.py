@@ -252,6 +252,12 @@ def test_irrelevant_pre_tool_never_reaches_ipc_or_policy(client: ModuleType, mon
     assert client.decide("preToolUse", event, home=tmp_path) == {}
 
 
+@pytest.mark.parametrize("event", [payload("powershell", "Get-Date"), payload("bash", "pwd")])
+def test_safe_reads_are_irrelevant_when_no_closure_is_found(client: ModuleType, event: dict[str, Any]) -> None:
+    relevance = client._load_sibling("hook_pre_relevance.py")
+    assert relevance.is_irrelevant(event, False, client._load_sibling)
+
+
 @pytest.mark.parametrize("event", [
     payload("edit"), payload("create"),
     payload("powershell", "Set-Content file.txt value"),
