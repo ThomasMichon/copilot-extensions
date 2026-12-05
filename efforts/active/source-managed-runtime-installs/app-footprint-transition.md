@@ -158,15 +158,28 @@ One promotion publishes both footprints; neither replaces the other.
   declared Python.
 - **Selection (Stage 1).** The existing machine-level opt-in,
   `~/.copilot-extensions/install-footprint` containing `new`, stays the only
-  selector. The legacy installers remain the default and are not removed.
+  selector; no command option duplicates it. The legacy installers remain the
+  default and are not removed. Manager's finite install tool reads that file
+  before it plans anything from a promoted tree: a missing, `legacy` or
+  unrecognised value refuses, so a machine that never opted in cannot reach the
+  source-form path.
+- **Consumer.** `worktree-manager-install <Main checkout> --source --stage
+  --apply [--app <name>]...` copies each selected `apps/<app>` wholesale into
+  `<apps-root>/<app>/versions/<runtime_version>` (the version recorded in its
+  `runtime-source.json`) and runs the app's own `bin/setup` frontdoor with
+  `--stage`. It reads only `runtime-source.json`, the app's own setup files and
+  the same derived-path, size and no-symlink checks that prepared footprints
+  get; it never orders dependencies, because a source-form app carries its own
+  libraries. Staging is idempotent: a verified existing slot is reused.
 - **Known gap.** The emitted source-form app stages today. Full setup also needs
   the retained Source/profile construction record (`application.json`, wheels
   and the profile lock) that prepared footprints carry. Until the source-form
-  slot can construct its own wheels, Manager's Stage-1 consumer installs a
-  roster app through a prepared footprint produced from the same promoted
-  commit by the existing local promotion. The emitted `apps/<app>` is published
-  alongside it for staging and as the input of the later source-constructed
-  full setup.
+  slot can construct its own wheels, the source-form consumer is stage-only
+  (`--source --apply` without `--stage` is refused), and Manager's Stage-1 *activation*
+  of a roster app goes through a prepared footprint produced from the same
+  promoted commit by the existing local promotion. The emitted `apps/<app>` is
+  published alongside it for staging and as the input of the later
+  source-constructed full setup.
 
 ### Manager orchestrates; app setup realizes a version
 

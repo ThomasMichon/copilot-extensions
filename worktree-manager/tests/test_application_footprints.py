@@ -73,6 +73,41 @@ def application_set(
     return source
 
 
+def source_tree(root: Path, rows: list[tuple[str, str]]) -> Path:
+    """A promoted tree's source-form apps/<app>: no application.json, uv.lock or wheels."""
+    tree = root / "main"
+    for name, version in rows:
+        app = tree / "apps" / name
+        (app / "bin").mkdir(parents=True)
+        (app / "runtime-source.json").write_text(json.dumps({
+            "schema": "copilot-extensions.runtime-source", "version": 1,
+            "plugin": name, "runtime_version": version,
+        }), encoding="utf-8")
+        (app / "pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "{version}"\n', encoding="utf-8",
+        )
+        (app / "bin" / "setup.ps1").write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "$phase = if ($args -contains '--stage') { 'stage' } else { 'activate' }\n"
+            f'Add-Content -LiteralPath $env:FOOTPRINT_TEST_LOG -Value "{name}:$phase"\n',
+            encoding="utf-8",
+        )
+        (app / "bin" / "setup.sh").write_text(
+            "#!/bin/sh\nset -eu\n"
+            'phase=activate\nif [ "${1:-}" = "--stage" ]; then phase=stage; fi\n'
+            f'printf "%s\\n" "{name}:$phase" >> "$FOOTPRINT_TEST_LOG"\n',
+            encoding="utf-8",
+        )
+    return tree
+
+
+def opt_in(value: str | None) -> None:
+    selector = Path.home() / ".copilot-extensions" / "install-footprint"
+    if value is not None:
+        selector.parent.mkdir(parents=True, exist_ok=True)
+        selector.write_text(value, encoding="utf-8")
+
+
 def test_plan_selects_dependency_closure_without_touching_installation(tmp_path: Path) -> None:
     source = application_set(tmp_path, [
         ("consumer", "2.0", ["provider"]), ("unrelated", "1.0", []),
@@ -632,3 +667,114 @@ def test_real_cli_driver_and_slot_setup_complete_without_worktrees(
     assert isinstance(requests, tuple)
     assert requests[-1].spec.backend == "manager-application-footprints"
     assert requests[-1].state == "completed" and requests[-1].exit_code == expected
+
+
+def test_real_cli_source_stage_gates_the_parent_and_child_reruns_the_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import update_driver
+    from agent_procutil.owned_process import run_installation_owned
+
+    tree = source_tree(tmp_path, [("example", "1.0")])
+    log = tmp_path / "setup-events"
+    monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
+    target = tmp_path / "installed"
+    command = [
+        sys.executable, "-I", "-B", "-m", "worktree_manager.application_footprints",
+        str(tree), "--source", "--apps-root", str(target), "--apply", "--stage", "--timeout", "45",
+    ]
+    opt_in("legacy")
+    refused = run_installation_owned(command, timeout=50, max_stdout_bytes=65536, max_stderr_bytes=65536)
+    assert refused.returncode == 1 and "footprint" in refused.stderr
+    assert not target.exists() and not log.exists()
+    opt_in("new")
+    result = run_installation_owned(command, timeout=50, max_stdout_bytes=65536, max_stderr_bytes=65536)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
+    requests = update_driver.status()
+    assert isinstance(requests, tuple)
+    assert requests[-1].spec.backend == "manager-application-footprints"
+    assert requests[-1].state == "completed" and requests[-1].exit_code == 0
+
+
+def test_source_plan_reads_each_published_app_and_never_orders_dependencies(tmp_path: Path) -> None:
+    tree = source_tree(tmp_path, [("beta", "2.0+source.abc"), ("alpha", "1.0")])
+    target = tmp_path / "installed"
+    planned = footprints.plan_source(tree, target)
+    assert [(app.name, app.version, app.prepared) for app in planned] == [
+        ("alpha", "1.0", False), ("beta", "2.0+source.abc", False),
+    ]
+    assert planned[1].slot == target / "beta" / "versions" / "2.0+source.abc"
+    assert [app.name for app in footprints.plan_source(tree, target, selected=("beta",))] == ["beta"]
+    with pytest.raises(ValueError, match="absent"):
+        footprints.plan_source(tree, target, selected=("gamma",))
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("fault", [
+    {"plugin": "other"}, {"schema": "other"}, {"version": 2}, {"runtime_version": "1.0."},
+    "setup", "state",
+])
+def test_source_plan_refuses_an_unqualified_app_before_copy(
+    tmp_path: Path, fault: dict[str, object] | str,
+) -> None:
+    tree = source_tree(tmp_path, [("example", "1.0")])
+    app = tree / "apps" / "example"
+    if fault == "setup":
+        (app / "bin" / "setup.sh").unlink()
+    elif fault == "state":
+        (app / ".venv").mkdir()
+    else:
+        declaration = app / "runtime-source.json"
+        record = json.loads(declaration.read_text(encoding="utf-8"))
+        assert isinstance(fault, dict)
+        declaration.write_text(json.dumps({**record, **fault}), encoding="utf-8")
+    target = tmp_path / "installed"
+    with pytest.raises(ValueError):
+        footprints.plan_source(tree, target)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("selector", [None, "legacy\n", "unknown"])
+def test_source_install_requires_the_new_footprint_opt_in(
+    tmp_path: Path, selector: str | None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    opt_in(selector)
+    tree = source_tree(tmp_path, [("example", "1.0")])
+    target = tmp_path / "installed"
+    assert footprints.main([str(tree), "--source", "--apps-root", str(target)]) == 1
+    assert "footprint" in capsys.readouterr().err
+    assert not target.exists()
+    opt_in("new\n")
+    assert footprints.main([str(tree), "--source", "--apps-root", str(target)]) == 0
+    assert json.loads(capsys.readouterr().out)["applications"] == ["example"]
+
+
+def test_source_install_is_stage_only(tmp_path: Path) -> None:
+    opt_in("new")
+    tree = source_tree(tmp_path, [("example", "1.0")])
+    with pytest.raises(SystemExit) as refused:
+        footprints.main([str(tree), "--source", "--apply", "--apps-root", str(tmp_path / "installed")])
+    assert refused.value.code == 2
+    planned = footprints.plan_source(tree, tmp_path / "installed")
+    with pytest.raises(ValueError, match="can only be staged"):
+        footprints.install(planned, stage=False, deadline=time.monotonic() + 60)
+    assert not (tmp_path / "installed").exists()
+
+
+def test_source_apps_stage_through_their_own_frontdoor_without_a_root_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opt_in("new")
+    tree = source_tree(tmp_path, [("alpha", "1.0"), ("beta", "2.0")])
+    log = tmp_path / "setup-events"
+    monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
+    target = tmp_path / "installed"
+    arguments = [str(tree), "--source", "--apps-root", str(target), "--apply", "--stage", "--app", "beta"]
+    for repeat in (1, 2):
+        assert footprints.main(arguments) == 0
+        assert log.read_text(encoding="utf-8").splitlines() == ["beta:stage"] * repeat
+    slot = target / "beta" / "versions" / "2.0"
+    assert (slot / "runtime-source.json").is_file() and (slot / "bin" / "setup.ps1").is_file()
+    assert not (target / "alpha").exists()
+    assert not (slot / "uv.lock").exists()
