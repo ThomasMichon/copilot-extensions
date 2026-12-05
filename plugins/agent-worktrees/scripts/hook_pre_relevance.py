@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from typing import Any
 
 
 _READ_TOOLS = frozenset({"view", "rg", "glob"})
@@ -20,7 +22,7 @@ _GUARDS = (
 )
 
 
-def is_irrelevant(payload: dict, contextual: bool, load_guard) -> bool:
+def is_irrelevant(payload: dict[str, Any], contextual: bool, load_guard: Callable[[str], Any]) -> bool:
     # Cell admission and uncertain input retain the original policy path.
     if contextual or not isinstance(payload, dict):
         return False
@@ -48,7 +50,8 @@ def is_irrelevant(payload: dict, contextual: bool, load_guard) -> bool:
         if write_verbs is not None and write_verbs.search(command):
             return False
         close_attempts = getattr(guard, "_find_close_attempts", None)
-        if close_attempts is not None and close_attempts(command):
+        found = close_attempts(command) if close_attempts is not None else None
+        if found[0] if isinstance(found, tuple) else found:
             return False
     # No quoted text, substitutions, separators, redirection, or arbitrary programs.
     return tool in _READ_TOOLS or bool(_SAFE_READ_SHELL.fullmatch(command or ""))
