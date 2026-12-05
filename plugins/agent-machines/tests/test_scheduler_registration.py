@@ -186,6 +186,62 @@ function Unregister-ScheduledTask {
     )
 
 
+@pytest.mark.parametrize("tasks", [fleet_update_tasks, self_update_tasks], ids=["fleet", "self"])
+@pytest.mark.parametrize("operation,stage", [
+    ("register", "service-query"),
+    ("register", "timer-query"),
+    ("register", "reload"),
+    ("unregister", "service-query"),
+    ("unregister", "timer-query"),
+    ("unregister", "disable"),
+])
+@pytest.mark.parametrize("edit", ["content", "identity"])
+def test_linux_scheduler_preserves_edits_across_blocking_calls(
+    tmp_path: Path, tasks: ModuleType, operation: str, stage: str, edit: str,
+) -> None:
+    directory = tasks._linux_unit_dir(tmp_path)
+    directory.mkdir(parents=True)
+    unit = tasks.TIER_SPECS["sweep"].task_name
+    service = directory / f"{unit}.service"
+    timer = directory / f"{unit}.timer"
+    service.write_text(tasks.render_linux_service_unit("sweep", home=tmp_path), encoding="utf-8")
+    timer.write_text(tasks.render_linux_timer_unit("sweep"), encoding="utf-8")
+    timer_before = timer.read_bytes()
+    changed: list[tuple[bytes, int]] = []
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        calls.append(argv)
+        verb = argv[2]
+        event = (
+            "service-query" if argv[3].endswith(".service") else "timer-query"
+        ) if verb == "show" else "reload" if verb == "daemon-reload" else verb
+        if event == stage and not changed:
+            data = service.read_bytes()
+            if edit == "content":
+                data += b"# concurrent operator edit\n"
+                service.write_bytes(data)
+            else:
+                replacement = service.with_suffix(".replacement")
+                replacement.write_bytes(data)
+                replacement.replace(service)
+            changed.append((data, service.stat().st_ino))
+        value = fixture_unit_properties(argv[3], directory) if verb == "show" else ""
+        return fleet_update.CommandResult(argv, 0, value)
+
+    method = tasks.register_systemd_timer if operation == "register" else tasks.unregister_systemd_timer
+    with pytest.raises(RetirementRefused, match="changed") as failure:
+        method("sweep", runner=runner, resolve_binary=lambda name: name, home=tmp_path)
+    assert bool(getattr(failure.value, "changed", False)) is (stage in {"reload", "disable"})
+    assert len(changed) == 1
+    assert service.read_bytes() == changed[0][0]
+    assert service.stat().st_ino == changed[0][1]
+    assert timer.read_bytes() == timer_before
+    assert not any(call[2] == "enable" for call in calls)
+    if stage != "reload":
+        assert not any(call[2] == "daemon-reload" for call in calls)
+
+
 def windows_registration_runner(
     home: Path,
     initial: dict[str, Any],

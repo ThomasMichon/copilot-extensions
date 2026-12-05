@@ -504,18 +504,20 @@ def register_systemd_timer(
     resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
 ) -> CommandOutcome:
-    require_linux_retirement(
+    proof = require_linux_retirement(
         "self", _modules[__name__], tier, runner=runner, home=home,
     )
     unit_dir = _linux_unit_dir(home)
     unit_dir.mkdir(parents=True, exist_ok=True)
-    _linux_service_unit_path(tier, home).write_text(
-        render_linux_service_unit(tier, machine=machine, home=home), encoding="utf-8"
+    proof.write(
+        _linux_service_unit_path(tier, home),
+        render_linux_service_unit(tier, machine=machine, home=home),
     )
-    _linux_timer_unit_path(tier, home).write_text(render_linux_timer_unit(tier), encoding="utf-8")
+    proof.write(_linux_timer_unit_path(tier, home), render_linux_timer_unit(tier))
     reloaded = runner(["systemctl", "--user", "daemon-reload"], timeout=60)
     if reloaded.returncode != 0:
         return reloaded
+    proof.verify()
     return runner(["systemctl", "--user", "enable", "--now", _linux_timer_name(tier)], timeout=60)
 
 
@@ -527,19 +529,19 @@ def unregister_systemd_timer(
     home: Path | None = None,
     machine: str | None = None,
 ) -> CommandOutcome:
-    require_linux_retirement(
+    proof = require_linux_retirement(
         "self", _modules[__name__], tier, runner=runner, home=home, machine=machine,
     )
     timer_name = _linux_timer_name(tier)
     disabled = runner(["systemctl", "--user", "disable", "--now", timer_name], timeout=60)
     if disabled.returncode != 0:
         return disabled
+    proof.mutated = True
+    proof.verify()
     service_path = _linux_service_unit_path(tier, home)
     timer_path = _linux_timer_unit_path(tier, home)
-    if service_path.exists():
-        service_path.unlink()
-    if timer_path.exists():
-        timer_path.unlink()
+    proof.remove(service_path)
+    proof.remove(timer_path)
     return runner(["systemctl", "--user", "daemon-reload"], timeout=60)
 
 
@@ -656,7 +658,7 @@ def _reconcile_linux_timer(
             tier=tier,
             desired_state=desired_state,
             status="error",
-            changed=False,
+            changed=bool(getattr(exc, "changed", False)),
             detail=str(exc),
             snapshot=snapshot,
         )

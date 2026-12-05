@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, TypeVar
+from typing import Any, NoReturn, Protocol, TypeVar
 
 from .automatic_update_ownership import read_update_ownership
 from .legacy_fleet_definitions import historical_linux_bodies, historical_windows_arguments
@@ -44,6 +45,104 @@ class RetirementRefused(RuntimeError):
 
 class RetirementBusy(RetirementRefused):
     """An installer or queued invocation must be preserved."""
+
+
+class RetirementPartialMutation(RetirementRefused):
+    """A later refusal must not claim that earlier scheduler effects were absent."""
+
+    changed = True
+
+
+def _unit_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+@dataclass(frozen=True)
+class UnitFileSnapshot:
+    contents: bytes | None
+    identity: tuple[int, ...] | None
+
+
+def _unit_file_snapshot(path: Path) -> UnitFileSnapshot:
+    try:
+        named = path.lstat()
+    except FileNotFoundError:
+        return UnitFileSnapshot(None, None)
+    if not stat.S_ISREG(named.st_mode):
+        raise RetirementRefused(f"legacy unit is not an ordinary file: {path}")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        contents = stream.read()
+        after = os.fstat(stream.fileno())
+    if not (
+        _unit_identity(named) == _unit_identity(opened)
+        == _unit_identity(after) == _unit_identity(path.lstat())
+    ):
+        raise RetirementRefused(f"legacy unit changed while reading: {path}")
+    return UnitFileSnapshot(contents, _unit_identity(after))
+
+
+@dataclass
+class LinuxUnitProof:
+    files: dict[Path, UnitFileSnapshot]
+    mutated: bool = False
+
+    @classmethod
+    def capture(cls, paths: tuple[Path, ...]) -> LinuxUnitProof:
+        return cls({path: _unit_file_snapshot(path) for path in paths})
+
+    def verify(self) -> None:
+        for path, expected in self.files.items():
+            try:
+                matches = _unit_file_snapshot(path) == expected
+            except (OSError, RetirementRefused) as exc:
+                self._refuse(f"legacy unit changed or became unavailable: {path}: {exc}")
+            if not matches:
+                self._refuse(f"legacy unit changed during scheduler inspection: {path}")
+
+    def _refuse(self, detail: str) -> NoReturn:
+        if self.mutated:
+            raise RetirementPartialMutation(detail + "; scheduler mutation already started")
+        raise RetirementRefused(detail)
+
+    def write(self, path: Path, text: str) -> None:
+        self.verify()
+        if path not in self.files:
+            raise RetirementRefused(f"legacy unit path changed: {path}")
+        expected = self.files[path]
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        if expected.contents is None:
+            flags |= os.O_CREAT | os.O_EXCL
+        descriptor = os.open(path, flags, 0o666)
+        contents = text.encode("utf-8")
+        with os.fdopen(descriptor, "r+b") as stream:
+            if expected.identity is not None and (
+                _unit_identity(os.fstat(stream.fileno())) != expected.identity
+                or stream.read() != expected.contents
+                or _unit_identity(os.fstat(stream.fileno())) != expected.identity
+            ):
+                raise RetirementRefused(f"legacy unit changed before replacement: {path}")
+            stream.seek(0)
+            self.mutated = True
+            stream.write(contents)
+            stream.truncate()
+            stream.flush()
+            self.files[path] = UnitFileSnapshot(contents, _unit_identity(os.fstat(stream.fileno())))
+        self.verify()
+
+    def remove(self, path: Path) -> None:
+        self.verify()
+        if path not in self.files:
+            raise RetirementRefused(f"legacy unit path changed: {path}")
+        if self.files[path].contents is not None:
+            path.unlink()
+            self.mutated = True
+            self.files[path] = UnitFileSnapshot(None, None)
+        self.verify()
 
 
 @dataclass(frozen=True)
@@ -388,6 +487,16 @@ def owned_linux_service_bodies(
     return bodies
 
 
+def _single_linux_unit_directory(tasks: Any, home: Path | None) -> Path:
+    directories = linux_unit_directories(tasks, home)
+    if len(directories) != 1:
+        raise RetirementRefused(
+            "XDG_CONFIG_HOME differs from the legacy scheduler directory; "
+            f"inspect both {directories[0]} and {directories[1]} before retirement/adoption"
+        )
+    return directories[0]
+
+
 def inspect_linux_definition(
     kind: str,
     tasks: Any,
@@ -396,14 +505,8 @@ def inspect_linux_definition(
     home: Path | None,
     machine: str | None = None,
 ) -> tuple[bool, Path, str]:
-    directories = linux_unit_directories(tasks, home)
+    directory = _single_linux_unit_directory(tasks, home)
     unit = tasks.TIER_SPECS[tier].task_name
-    if len(directories) != 1:
-        raise RetirementRefused(
-            "XDG_CONFIG_HOME differs from the legacy scheduler directory; "
-            f"inspect both {directories[0]} and {directories[1]} before retirement/adoption"
-        )
-    directory = directories[0]
     service, timer = directory / f"{unit}.service", directory / f"{unit}.timer"
     present = any(path.exists() or path.is_symlink() for path in (service, timer))
     body = ""
@@ -439,16 +542,24 @@ def require_linux_retirement(
     runner: Callable[..., Any],
     home: Path | None,
     machine: str | None = None,
-) -> None:
+) -> LinuxUnitProof:
     pid = live_tier_lock_owner(kind, tier, home)
     if pid is not None:
         raise RetirementBusy(
             f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation"
         )
-    _, directory, _ = inspect_linux_definition(kind, tasks, tier, home=home, machine=machine)
+    directory = _single_linux_unit_directory(tasks, home)
     unit = tasks.TIER_SPECS[tier].task_name
+    proof = LinuxUnitProof.capture(tuple(
+        directory / f"{unit}.{suffix}" for suffix in ("service", "timer")
+    ))
+    _, selected, _ = inspect_linux_definition(kind, tasks, tier, home=home, machine=machine)
+    if selected != directory:
+        raise RetirementRefused("legacy unit directory changed during inspection")
+    proof.verify()
     for suffix in ("service", "timer"):
         activity = query_unit_activity(f"{unit}.{suffix}", runner=runner)
+        proof.verify()
         if activity.load_state == "loaded":
             expected = directory / f"{unit}.{suffix}"
             if (
@@ -467,3 +578,5 @@ def require_linux_retirement(
             or (activity.active_state == "active" and activity.sub_state != "waiting")
         ):
             raise RetirementBusy("legacy timer has a pending dispatch; no scheduler mutation")
+    proof.verify()
+    return proof
