@@ -1,7 +1,7 @@
 ---
 applyTo: "**"
 ---
-<!-- copilot-extension-instruction-projection {"applyTo":"**","deliveryKind":"selector","destination":".github/instructions/efforts/completion-gate.instructions.md","plugin":"efforts@copilot-extensions","pluginVersion":"0.1.0-dev22","renderedBytes":1398,"schema":"copilot-extensions.instruction-projection","sourceId":"completion-gate","templateSha256":"f972ef2fcfd713f24c6ffe1dace228869ffe793c86ae05c56065835c0209db72","version":2} -->
+<!-- copilot-extension-instruction-projection {"applyTo":"**","deliveryKind":"selector","destination":".github/instructions/efforts/completion-gate.instructions.md","plugin":"efforts@copilot-extensions","pluginVersion":"0.1.0-dev22","renderedBytes":1398,"schema":"copilot-extensions.instruction-projection","sourceId":"completion-gate","templateSha256":"426ce180220ce42eee566f6ab766e1b099547d84d6470cc03134796a0df02d2b","version":2} -->
 
 Guidance locator only; no instruction body is delivered here.
 Managed candidate: `.github/instructions/agent-worktrees-generated/copilot-extensions/efforts/completion-gate.local.instructions.md`; reviewed fallback: `.github/copilot/context-fallbacks/efforts/completion-gate.md`.

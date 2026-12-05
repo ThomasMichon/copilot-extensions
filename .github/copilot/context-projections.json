@@ -83,17 +83,17 @@
       "destination": ".github/instructions/customizing-copilot/session-guidance-writers.instructions.md",
       "fallback": {
         "destination": ".github/copilot/context-fallbacks/customizing-copilot/session-guidance-writers.md",
-        "renderedBytes": 2037,
-        "renderedSha256": "f703f73878b8ab05810ebf0cb152b54c452efa2d5352060c3c1239e3c9880d6b"
+        "renderedBytes": 2188,
+        "renderedSha256": "bc89e843ab35caf28380db8c1ee24e2eea3043913f5d7f503e8db58cfc322cbe"
       },
       "plugin": "customizing-copilot@copilot-extensions",
       "pluginVersion": "0.1.0-dev97",
       "renderedBytes": 1503,
-      "renderedSha256": "51bb0d6b220f27d9352019d6c6489b055f3e6a79944e9cd754307660d91fcc19",
+      "renderedSha256": "f1fc23fd169508e370f61de5004a37443118cfed71f56f4437e654493f6e6cf6",
       "sourceId": "session-guidance-writers",
       "template": "instructions/session-guidance-writers.instructions.md",
-      "templateBytes": 1234,
-      "templateSha256": "e0c5f42329ebdb53000e1fed2b66f447f89ac0419d1847d952f566cf02aa9b0c"
+      "templateBytes": 1385,
+      "templateSha256": "167db49bb1003160e85d8d7ba8d6b5eca518403aa33c2ef36248b86ceae5e2f8"
     },
     {
       "applyTo": "**",
@@ -102,17 +102,17 @@
       "destination": ".github/instructions/efforts/completion-gate.instructions.md",
       "fallback": {
         "destination": ".github/copilot/context-fallbacks/efforts/completion-gate.md",
-        "renderedBytes": 4540,
-        "renderedSha256": "6ea075e5494c4ab1540a96ed477d6d0a839a7c559c91eccef5a523b18e95fce9"
+        "renderedBytes": 4735,
+        "renderedSha256": "e29b4a4750e9f28d74b5341ba5e016258eaeecb196aa0bc19d70051a943755ca"
       },
       "plugin": "efforts@copilot-extensions",
       "pluginVersion": "0.1.0-dev22",
       "renderedBytes": 1398,
-      "renderedSha256": "f44253b9eebfc602f57237391e03c220d091410b14cddb82486085f5aed1b1ad",
+      "renderedSha256": "17c6477ce64cf99263727435f927959964695da93e71d039cd7d5dee585232f5",
       "sourceId": "completion-gate",
       "template": "instructions/completion-gate.instructions.md",
-      "templateBytes": 3788,
-      "templateSha256": "f972ef2fcfd713f24c6ffe1dace228869ffe793c86ae05c56065835c0209db72"
+      "templateBytes": 3983,
+      "templateSha256": "426ce180220ce42eee566f6ab766e1b099547d84d6470cc03134796a0df02d2b"
     }
   ],
   "schema": "copilot-extensions.context-projections",

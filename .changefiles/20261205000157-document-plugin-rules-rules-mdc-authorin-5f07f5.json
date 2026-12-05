@@ -1,0 +1,9 @@
+{
+  "comment": "Document plugin rules (rules/*.mdc) authoring spec, routing, review/contribution enforcement, and shipped-rule validation test",
+  "changes": [
+    {
+      "plugin": "customizing-copilot",
+      "type": "patch"
+    }
+  ]
+}

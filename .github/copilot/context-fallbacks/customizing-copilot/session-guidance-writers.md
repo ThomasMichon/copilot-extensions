@@ -1,7 +1,7 @@
 ---
 applyTo: "**"
 ---
-<!-- copilot-extension-instruction-projection {"applyTo":"**","bodySha256":"4c22acf1450f72a10515cb991739d3391d588bef0792aba73eb60b2da2baf0f8","customizationKind":"instructions","deliveryKind":"body","destination":".github/instructions/customizing-copilot/session-guidance-writers.instructions.md","plugin":"customizing-copilot@copilot-extensions","pluginVersion":"0.1.0-dev97","renderedBytes":2037,"schema":"copilot-extensions.instruction-projection","sourceId":"session-guidance-writers","template":"instructions/session-guidance-writers.instructions.md","templateBytes":1234,"templateSha256":"e0c5f42329ebdb53000e1fed2b66f447f89ac0419d1847d952f566cf02aa9b0c","version":1} -->
+<!-- copilot-extension-instruction-projection {"applyTo":"**","bodySha256":"6451a6b2d742c5cfe5b95185082f173ae52d03f5270b322124ef6f0bdf5d5f71","customizationKind":"instructions","deliveryKind":"body","destination":".github/instructions/customizing-copilot/session-guidance-writers.instructions.md","plugin":"customizing-copilot@copilot-extensions","pluginVersion":"0.1.0-dev97","renderedBytes":2188,"schema":"copilot-extensions.instruction-projection","sourceId":"session-guidance-writers","template":"instructions/session-guidance-writers.instructions.md","templateBytes":1385,"templateSha256":"167db49bb1003160e85d8d7ba8d6b5eca518403aa33c2ef36248b86ceae5e2f8","version":1} -->
 
 
 # Session-guidance writers are for computed facts
@@ -16,9 +16,11 @@ not add one for static text.
 
 Route static text by when it is needed:
 
-- Standing policy and critical safeguards that must apply before any skill is
-  chosen stay in a declared static projection (`instructions/<topic>` template
-  plus an `instruction-projections.json` entry), delivered automatically.
+- Static plugin-owned standing policy that must apply before any skill is
+  chosen ships as a plugin rule (`rules/<topic>.mdc`, `alwaysApply: true`),
+  loaded with the plugin. Use a declared static projection (`instructions/`
+  template plus an `instruction-projections.json` entry) only when consuming
+  repositories need a checked-in copy, such as hookless or non-plugin readers.
 - Task-specific reference material (definitions, trigger phrases, procedures,
   plugin-internal paths) belongs in the owning skill, loaded on demand. A
   skill resolves its plugin root from its own base directory, not from
@@ -29,4 +31,4 @@ pointer projection and reviewed fallback, and move each part to the home
 above. Use `reviewing-customizations` for the full session-guidance
 conformance classes.
 
-<!-- copilot-guidance-body-end:v1 {"bindingSha256":"679d3cbc2dbd46eaf6cb8e5cfd17434225d62f24db895aea8fb7cd374d4607b2"} -->
+<!-- copilot-guidance-body-end:v1 {"bindingSha256":"ee5f81dc84b9cc79f9ef2e6594858d27987f659c4ac8687c3f1934fee5034816"} -->

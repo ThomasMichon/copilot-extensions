@@ -14,9 +14,11 @@ not add one for static text.
 
 Route static text by when it is needed:
 
-- Standing policy and critical safeguards that must apply before any skill is
-  chosen stay in a declared static projection (`instructions/<topic>` template
-  plus an `instruction-projections.json` entry), delivered automatically.
+- Static plugin-owned standing policy that must apply before any skill is
+  chosen ships as a plugin rule (`rules/<topic>.mdc`, `alwaysApply: true`),
+  loaded with the plugin. Use a declared static projection (`instructions/`
+  template plus an `instruction-projections.json` entry) only when consuming
+  repositories need a checked-in copy, such as hookless or non-plugin readers.
 - Task-specific reference material (definitions, trigger phrases, procedures,
   plugin-internal paths) belongs in the owning skill, loaded on demand. A
   skill resolves its plugin root from its own base directory, not from
