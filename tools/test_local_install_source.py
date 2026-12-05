@@ -15,7 +15,7 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -37,6 +37,7 @@ preparation_process: ModuleType = vars(local)["preparation_process"]
 if TYPE_CHECKING:
     from typing import Mapping, Protocol, TypedDict
     from build_toolchain_lock import ToolchainLock
+    from installer_engine import FrozenInputs
     from standalone_python_artifacts import ArtifactBuilder
     from install_source import ProjectSource
     from installer_dependency_policy import RetainedUVInstall
@@ -318,6 +319,19 @@ print(json.dumps(provider._application_export_paths(Path(sys.argv[2]), ("agent-c
     assert "plugins/agent-containers" in json.loads(result.stdout)
 
 
+@pytest.mark.parametrize("published", [False, True], ids=["source", "published"])
+def test_published_export_retains_the_process_ownership_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool,
+) -> None:
+    for relative in ("plugins/agent-containers", "libs/agent-procutil"):
+        (tmp_path / relative).mkdir(parents=True)
+        (tmp_path / relative / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+    monkeypatch.setattr(local, "_build_input_roots", lambda source, selected, builder: ())
+    selected = local._application_export_paths(tmp_path, ("agent-containers",), published=published)
+    assert ("libs/agent-procutil" in selected) is published
+    assert "plugins/agent-containers/pyproject.toml" in selected
+
+
 @pytest.mark.parametrize("platform", ["nt", "posix"])
 def test_extraction_preserves_modes_without_repeating_parent_or_writable_windows_chmod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str,
@@ -538,6 +552,66 @@ def test_source_materializes_declared_project_assets_and_libraries(repository: t
     metadata = tomllib.loads((payload / "pyproject.toml").read_text())
     assert metadata["tool"]["uv"]["sources"]["shared"] == {"path": "libs/shared"}
     assert cast('Callable[[Path], list[str]]', getattr(getattr(materialization, 'uer'), 'materialized_local_source_problems'))(payload) == []
+
+
+@pytest.mark.parametrize("option", ["no-projects", "no-main", "finalized-main"])
+def test_published_applications_require_one_composed_selected_source(
+    repository: tuple[Path, str], tmp_path: Path, option: str,
+) -> None:
+    repo, main = repository
+    options: dict[str, dict[str, Any]] = {
+        "no-projects": {"projects": None},
+        "no-main": {"projects": ("example",)},
+        "finalized-main": {"projects": ("example",), "finalized_main": True},
+    }
+    arguments = options[option]
+    with pytest.raises(ValueError, match="published applications require explicit projects"):
+        local.compose(
+            repo, main, None if option == "no-main" else main, tmp_path / "refused",
+            published_applications=True, **arguments,
+        )
+    assert not (tmp_path / "refused").exists()
+
+
+def test_published_applications_replace_each_selected_project_of_the_composed_source(
+    repository: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import local_runtime_promotion as promotion_owner
+    import materialize_source_applications as applications
+
+    repo, main = repository
+    for relative in ("plugins/first", "plugins/second"):
+        directory = repo / relative
+        directory.mkdir(parents=True)
+        (directory / "pyproject.toml").write_text(
+            f'[project]\nname = "{directory.name}"\nversion = "1.0"\n',
+        )
+    preparation._git(repo, "add", ".")
+    preparation._git(
+        repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "-m", "Two selected projects",
+    )
+    commit = preparation._git(repo, "rev-parse", "HEAD")
+    tree = preparation._git(repo, "rev-parse", f"{commit}^{{tree}}")
+    monkeypatch.setattr(
+        promotion_owner, "compose",
+        lambda *_args, **_kwargs: SimpleNamespace(tree=commit, export_paths=None),
+    )
+    adopted: list[tuple[Path, str, str]] = []
+
+    def adopt(root: Path, project: Path, *, source_commit: str, source_tree: str) -> str | None:
+        adopted.append((project.relative_to(root), source_commit, source_tree))
+        return None if project.name == "second" else project.name
+
+    monkeypatch.setattr(applications, "adopt_published", adopt)
+    with pytest.raises(ValueError, match="project second is not a declared application"):
+        local.compose(
+            repo, commit, main, tmp_path / "prepared", projects=("first", "second"),
+            published_applications=True,
+        )
+    assert adopted == [
+        (Path("plugins/first"), commit, tree), (Path("plugins/second"), commit, tree),
+    ]
 
 
 @pytest.fixture
@@ -3423,6 +3497,53 @@ def test_application_cli_refuses_invalid_modes_before_source_access(monkeypatch:
     with pytest.raises(SystemExit) as error:
         source.main(["--install-source", "unused", "--component", "demo-app", *arguments])
     assert error.value.code == 2
+
+
+@pytest.fixture
+def embedded_procutil_source(tmp_path: Path) -> SimpleNamespace:
+    def project(directory: Path, name: str) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "1.0"\n', encoding="utf-8", newline="\n",
+        )
+
+    snapshot = tmp_path / "snapshot"
+    library = snapshot / "source" / "libs" / "agent-procutil"
+    payload = snapshot / "source" / "demo-app"
+    project(payload, "demo-app")
+    for root in (library / "src" / "agent_procutil", payload / "src" / "agent_procutil"):
+        root.mkdir(parents=True)
+        (root / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
+    (payload / "src" / "agent_procutil" / "LICENSE").write_text("license\n", encoding="utf-8", newline="\n")
+    declared = snapshot / "declared"
+    project(declared, "agent-procutil")
+    return SimpleNamespace(snapshot=snapshot, library=library, payload=payload, declared=declared)
+
+
+def test_embedded_procutil_root_is_built_from_the_shipped_copy_only_when_it_matches_the_closure(
+    embedded_procutil_source: SimpleNamespace,
+) -> None:
+    from installer_source_build import frozen_procutil
+
+    native: ModuleType = importlib.import_module("local_install_profile")
+    source = embedded_procutil_source
+    selected = SimpleNamespace(payload=source.payload)
+    roots = {source.payload}
+    with ExitStack() as owner:
+        (root,) = native._embedded_procutil(owner, source.snapshot, selected, roots)
+        assert frozen_procutil(cast("FrozenInputs", SimpleNamespace(packages=(root,)))).VALUE == 1
+        assert not (root / "src" / "agent_procutil" / "LICENSE").exists()
+        assert native._embedded_procutil(owner, source.snapshot, selected, {source.payload, source.declared}) == ()
+        (source.payload / "src" / "agent_procutil" / "__init__.py").write_text("VALUE = 2\n", encoding="utf-8")
+        with pytest.raises(native.ProfileError, match="differs from the selected source closure"):
+            native._embedded_procutil(owner, source.snapshot, selected, roots)
+        (source.payload / "src" / "agent_procutil" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (source.payload / "src" / "agent_procutil" / "extra.py").write_text("", encoding="utf-8")
+        with pytest.raises(native.ProfileError, match="differs from the selected source closure"):
+            native._embedded_procutil(owner, source.snapshot, selected, roots)
+        shutil.rmtree(source.payload / "src" / "agent_procutil")
+        assert native._embedded_procutil(owner, source.snapshot, selected, roots) == ()
+    assert not root.exists()
 
 
 @pytest.fixture

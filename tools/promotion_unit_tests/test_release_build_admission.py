@@ -302,6 +302,58 @@ def test_noncanonical_containers_location_does_not_borrow_hook_authority(
         resources.build_inputs(container_project, root=root)
 
 
+@pytest.fixture
+def published_container_project(tmp_path: Path) -> Path:
+    source = tmp_path / "plugins/agent-containers"
+    _write(
+        source / "pyproject.toml",
+        (STATIC_BUILD + '[project]\nname = "agent-containers"\nversion = "1.0"\n').encode(),
+    )
+    _write(source / "setup.py", (ROOT / "plugins/agent-containers/setup.py").read_bytes())
+    _write(source / "runtime-source.json", b"{}\n")
+    _write(
+        source / "_standalone_runtime_build.py",
+        (ROOT / "libs/versioned-runtime/standalone_build.py").read_bytes(),
+    )
+    for destination in RESOURCE_NAMES.values():
+        _write(source / "src" / destination, b"# embedded resource\n")
+    return source
+
+
+def test_containers_admits_a_published_application_with_its_resources_embedded(
+    published_container_project: Path, tmp_path: Path,
+) -> None:
+    data, admitted = resources.build_inputs(published_container_project, root=tmp_path)
+    assert data["project"] == {"name": "agent-containers", "version": "1.0"}
+    assert admitted == {}
+
+
+@pytest.mark.parametrize("destination", list(RESOURCE_NAMES.values()), ids=list(RESOURCE_NAMES))
+def test_containers_refuses_a_published_application_missing_an_embedded_resource(
+    published_container_project: Path, tmp_path: Path, destination: str,
+) -> None:
+    (published_container_project / "src" / destination).unlink()
+    with pytest.raises(PromotionArtifactError, match="missing runtime resource: " + destination):
+        resources.build_inputs(published_container_project, root=tmp_path)
+
+
+@pytest.mark.parametrize("fault", ["helper-missing", "helper-tamper", "unpublished"])
+def test_containers_refuses_a_published_application_with_foreign_build_ownership(
+    published_container_project: Path, tmp_path: Path, fault: str,
+) -> None:
+    source = published_container_project
+    message = "included runtime build helper differs"
+    if fault == "helper-missing":
+        (source / "_standalone_runtime_build.py").unlink()
+    elif fault == "helper-tamper":
+        (source / "_standalone_runtime_build.py").write_bytes(b"raise AssertionError\n")
+    else:
+        (source / "runtime-source.json").unlink()
+        message = "runtime build helper differs from the trusted builder"
+    with pytest.raises(PromotionArtifactError, match=message):
+        resources.build_inputs(source, root=tmp_path)
+
+
 def test_ordinary_static_package_needs_no_runtime_resources(tmp_path: Path) -> None:
     _write(
         tmp_path / "pyproject.toml",

@@ -5,13 +5,14 @@ These are construction inputs, not release approval or runtime activation.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from collections.abc import Callable, Iterator, Sequence
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -508,10 +509,68 @@ def _profile_feed(
     return policy, feed
 
 
+def _embedded_procutil(
+    owner: ExitStack, snapshot: Path, selected: source_inputs.ProjectSource, packages: set[Path],
+) -> tuple[Path, ...]:
+    """A package root for the process ownership a published application embeds.
+
+    The installer loads process ownership from a package root named ``agent-procutil``. An
+    application published with its first-party code in its own ``src`` no longer declares that
+    package, and the composition carries the library without its project metadata. The root is
+    therefore built, for the life of ``owner``, from the application's embedded copy, and only
+    when that copy is byte-identical to the composition's library, so the code that owns
+    processes while installing is the code the application ships.
+    """
+    for root in packages:
+        if dependencies._toml(root / "pyproject.toml")["project"]["name"] == "agent-procutil":
+            return ()
+    embedded = selected.payload / "src" / "agent_procutil"
+    if not embedded.is_dir():
+        return ()
+    library = source_inputs._member(snapshot, "source/libs/agent-procutil") / "src" / "agent_procutil"
+
+    def files(directory: Path) -> dict[str, bytes]:
+        found: dict[str, bytes] = {}
+        for path in sorted(directory.rglob("*")):
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ProfileError("process-ownership source must not contain links")
+            if path.is_file():
+                found[path.relative_to(directory).as_posix()] = path.read_bytes()
+        return found
+
+    shipped = {
+        name: content for name, content in files(embedded).items()
+        if not name.upper().startswith("LICENSE")
+    }
+    if shipped != files(library):
+        raise ProfileError("embedded process-ownership source differs from the selected source closure")
+    root = Path(owner.enter_context(tempfile.TemporaryDirectory(prefix="ce-procutil-"))).resolve(strict=True)
+    (root / "pyproject.toml").write_text('[project]\nname = "agent-procutil"\nversion = "0"\n', encoding="utf-8")
+    for name, content in shipped.items():
+        destination = root / "src" / "agent_procutil" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(content)
+    return (root,)
+
+
 def _prepare_profile(
     snapshot: Path, selected: source_inputs.ProjectSource, wheels: dict[str, dict[str, Any]],
     record: dict[str, Any], output: Path, transaction: dependencies.RetainedUVInstall,
     projections: Sequence[str], *,
+    uv: str, download_origins: tuple[str, ...], deadline: float,
+) -> Path:
+    with ExitStack() as owner:
+        return _prepare_profile_with(
+            owner, snapshot, selected, wheels, record, output, transaction, projections,
+            uv=uv, download_origins=download_origins, deadline=deadline,
+        )
+
+
+def _prepare_profile_with(
+    owner: ExitStack, snapshot: Path, selected: source_inputs.ProjectSource,
+    wheels: dict[str, dict[str, Any]], record: dict[str, Any], output: Path,
+    transaction: dependencies.RetainedUVInstall, projections: Sequence[str], *,
     uv: str, download_origins: tuple[str, ...], deadline: float,
 ) -> Path:
     from installer_wheel_acquisition import AcquisitionLimits, acquire_wheel_inputs
@@ -533,6 +592,7 @@ def _prepare_profile(
             packages.update(engine._package_roots(
                 source_inputs._member(snapshot, project["payload"]),
             ))
+    packages.update(_embedded_procutil(owner, snapshot, selected, packages))
     acquisition = acquire_wheel_inputs(
         record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
         cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,

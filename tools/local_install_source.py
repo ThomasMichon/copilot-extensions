@@ -197,6 +197,7 @@ def compose(
     projects: tuple[str, ...] | None = None,
     observer: Callable[[int, int, float], None] | None = None,
     closed_wheel_source: bool = False,
+    published_applications: bool = False,
 ) -> dict[str, Any]:
     """Materialize one Git object; only finalized Main selection needs ancestry."""
     started = time.monotonic()
@@ -206,6 +207,10 @@ def compose(
         projects is None or finalized_main or main_head is not None
     ):
         raise ValueError("closed-wheel source requires explicit projects from one uncomposed Git source")
+    if type(published_applications) is not bool or published_applications and (
+        projects is None or finalized_main or main_head is None
+    ):
+        raise ValueError("published applications require explicit projects from one composed Git source")
     if observer is not None and not callable(observer):
         raise ValueError("source phase observer must be callable")
     repository = repository.resolve(strict=True)
@@ -237,8 +242,9 @@ def compose(
 
         composition = compose_runtime(
             repository, source_commit=commit, main_seed=main_head, deadline=deadline,
-            **cast(_CompositionOptions, {"select_inputs": lambda source: _application_export_paths(source, projects)}
-                   if projects is not None else {}),
+            **cast(_CompositionOptions, {"select_inputs": lambda source: _application_export_paths(
+                source, projects, published=published_applications,
+            )} if projects is not None else {}),
         )
         preparation._remaining(deadline)
     preparation._private_output_directory(output)
@@ -278,6 +284,16 @@ def compose(
                     raise ValueError("Source payload already contains reserved deployment metadata")
     archive.unlink()
     source_tree = preparation._git(repository, "rev-parse", f"{commit}^{{tree}}", deadline=deadline)
+    if published_applications:
+        from materialize_source_applications import adopt_published
+
+        assert project_paths is not None
+        with _source_phase(observer, 3, started):
+            for key, relative in zip(projects or (), project_paths):
+                if adopt_published(
+                    source, source / relative, source_commit=commit, source_tree=source_tree,
+                ) is None:
+                    raise ValueError(f"project {key} is not a declared application")
     if not finalized_main and composition is None and not closed_wheel_source:
         with _source_phase(observer, 3, started):
             if project_paths is None:
@@ -362,7 +378,9 @@ def _build_input_fingerprint(roots: tuple[Path, ...]) -> tuple[tuple[str, ...], 
     )
 
 
-def _application_export_paths(source: Path, projects: tuple[str, ...]) -> tuple[str, ...]:
+def _application_export_paths(
+    source: Path, projects: tuple[str, ...], *, published: bool = False,
+) -> tuple[str, ...]:
     import build_python_artifacts as builder
     from application_sources import canonical_application, declared_projects
     from standalone_python_artifacts import COMPONENTS
@@ -383,6 +401,9 @@ def _application_export_paths(source: Path, projects: tuple[str, ...]) -> tuple[
         source / relative / "pyproject.toml"
         for relative in COMPONENTS.values() if (source / relative).exists()
     )
+    if published and (source / "libs" / "agent-procutil").is_dir():
+        # A published application embeds its process ownership; the library is its reference copy.
+        roots.add(source / "libs" / "agent-procutil")
     roots.update(
         source / relative
         for relative in ("pyproject.toml", "bundle/core.json", ".github/plugin/marketplace.json")
@@ -838,6 +859,7 @@ def prepare_applications(
     components: tuple[str, ...], branch: str, uv: str, deadline: float,
     extras: dict[str, tuple[str, ...]] | None = None,
     source_descriptor: dict[str, Any] | None = None,
+    published_applications: bool = False,
 ) -> dict[str, str]:
     """Prepare complete applications through the existing composition/profile owners."""
     from standalone_python_artifacts import COMPONENTS
@@ -880,9 +902,11 @@ def prepare_applications(
     owner.mkdir_private(output)
     permissions.check(output, private=True)
     built = output / "inputs"
+    published: dict[str, Any] = {"published_applications": True} if published_applications else {}
     record = compose(
         repository, commit, main_head, built, finalized_main=branch == "main",
         deadline=deadline, source_descriptor=source_descriptor, projects=projects,
+        **published,
     )
     if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
         raise ValueError("application composition differs from the admitted source")

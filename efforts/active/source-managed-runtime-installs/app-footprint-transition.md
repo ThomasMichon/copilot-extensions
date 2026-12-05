@@ -190,13 +190,35 @@ One promotion publishes both footprints; neither replaces the other.
   retained slot is refused before its setup runs.
 - **Known gap.** The emitted source-form app stages today. Full setup also needs
   the retained Source/profile construction record (`application.json`, wheels
-  and the profile lock) that prepared footprints carry. Until the source-form
-  slot can construct its own wheels, the source-form consumer is stage-only
-  (`--source --apply` without `--stage` is refused), and Manager's Stage-1 *activation*
-  of a roster app goes through a prepared footprint produced from the same
-  promoted commit by the existing local promotion. The emitted `apps/<app>` is
-  published alongside it for staging and as the input of the later
-  source-constructed full setup.
+  and the profile lock) that prepared footprints carry, so the source-form
+  consumer is stage-only (`--source --apply` without `--stage` is refused) and
+  Manager's Stage-1 *activation* of a roster app goes through a prepared
+  footprint (see *Activation source*).
+- **Release-scope-exact emission.** The bound `runtime-source.json` digest is
+  computed before promotion's release-scope projection, so the emitter copies
+  only members the reviewed scope releases (no library `tests/`) and refuses to
+  bind an app that contains anything outside it. The published bytes therefore
+  always recompute to the digest they carry.
+- **Activation source.** A source-form `apps/<app>` stages: Manager copies it
+  into its slot and runs its own `bin/setup`. Activation still needs the
+  retained Source/profile construction record (`application.json`, hash-pinned
+  wheels and the profile lock) that prepared footprints carry, and the
+  installer's qualification of that record is unchanged. A prepared footprint
+  for a roster app is built by `prepare_frozen(..., published_applications=True)`
+  from the same promotion that published `apps/<app>`: the slot source is the
+  published app itself (verified against its bound identity, then overlaid on
+  the project the build reads), not the legacy plugin project. The flag is
+  opt-in, applies only to a composed source, and refuses an app that has no
+  published `apps/<app>`; without it the build reads the legacy project as
+  before. Consuming a Main-published app in place, bound to that promotion's
+  commit, is a later step.
+- **Process ownership.** The installer loads process ownership from a package
+  root named `agent-procutil`. A published app that embeds its first-party code
+  in `src` (worktree-manager) declares no such package, and the composition
+  carries the library without project metadata. The preparation therefore builds
+  that root, for its own duration, from the app's embedded `agent_procutil` and
+  only when it is byte-identical to the composition's library (the license
+  excepted); any difference refuses the preparation.
 
 ### Manager orchestrates; app setup realizes a version
 
