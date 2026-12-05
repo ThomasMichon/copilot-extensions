@@ -72,6 +72,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         remote_acp_targets: dict[str, Any] | None = None,
         read_only_rehydrate: bool = False,
         captured_sessions: SessionSnapshot | None = None,
+        defer_rehydrate: bool = False,
     ) -> None:
         self._db = db
         self._remote_acp_targets = dict(remote_acp_targets or {})
@@ -159,9 +160,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         # ~/.agent-bridge/sessions.db, so this still resolves to
         # ~/.agent-bridge/hosts -- identical behavior -- but a test/embedded use
         # with a temp DB gets an isolated index instead of writing into (and
-        # sharing, across parallel runs) the real developer/CI home. Now that
-        # Session Hosts are always on the index is ALWAYS constructed, so this
-        # isolation matters (dotfiles#1478 review).
+        # sharing, across parallel runs) the real developer/CI home; the index
+        # is always constructed, so this isolation matters (dotfiles#1478).
         if session_host_state_dir:
             sd = _Path(session_host_state_dir).expanduser()
         else:
@@ -225,7 +225,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             from .session_snapshot import hydrate_sessions
 
             hydrate_sessions(cast("SessionManager", self), captured_sessions)
-        else:
+        elif not defer_rehydrate:  # deferred: a passive cutover loads once it owns sessions
             self._rehydrate(read_only=read_only_rehydrate)
 
     def set_resolver(self, resolver: Any) -> None:

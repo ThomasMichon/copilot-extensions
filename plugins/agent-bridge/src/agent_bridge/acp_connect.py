@@ -26,16 +26,36 @@ the pure-Python / no-native-build guarantee (see pyproject notes).
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import ssl
 import sys
 import threading
+import time
+from typing import Any
 from urllib.parse import urlsplit
+
+from .sessions_loading import SESSIONS_LOADING_WINDOW_S, error_detail
 
 log = logging.getLogger("agent-bridge")
 
 _ACP_SUBPROTOCOL = "acp.v1"
 _READ_CHUNK = 65536
+_LOADING_BACKOFF_S = (0.5, 2.0)  # first and maximum retry delay
+
+
+class _Rejected(Exception):
+    """The WebSocket handshake did not complete (``event`` is a ``RejectConnection``)."""
+
+    def __init__(self, event: Any = None, body: bytes = b"") -> None:
+        self.status: int | None = getattr(event, "status_code", None)
+        # A passive cutover successor refuses with 503 sessions_loading until
+        # its predecessor exits; that refusal is retryable.
+        try:
+            self.loading = self.status == 503 and error_detail(io.BytesIO(body))[1]
+        except (ValueError, AttributeError):
+            self.loading = False
+        super().__init__(f"status={self.status}")
 
 
 def _parse_ws_url(url: str) -> tuple[str, int, str, bool]:
@@ -52,17 +72,13 @@ def _parse_ws_url(url: str) -> tuple[str, int, str, bool]:
     return host, port, target, tls
 
 
-async def _relay(url: str, token: str | None) -> int:
-    """Connect to the ACP-WS endpoint and relay stdio <-> WebSocket frames."""
-    from wsproto import ConnectionType, WSConnection
-    from wsproto.events import (
-        AcceptConnection,
-        BytesMessage,
-        CloseConnection,
-        Ping,
-        RejectConnection,
-        Request,
-        TextMessage,
+async def _open(
+    url: str, token: str | None,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, Any]:
+    """Connect and complete the WebSocket handshake; raise ``_Rejected`` if refused."""
+    from wsproto import ConnectionType, WSConnection  # type: ignore[import-not-found]
+    from wsproto.events import (  # type: ignore[import-not-found]
+        AcceptConnection, RejectConnection, RejectData, Request,
     )
 
     host, port, target, tls = _parse_ws_url(url)
@@ -92,26 +108,53 @@ async def _relay(url: str, token: str | None) -> int:
     )
     await writer.drain()
 
-    # --- Complete the handshake before bridging stdio ----------------------
-    accepted = False
-    while not accepted:
+    rejected: RejectConnection | None = None
+    body = b""
+    while True:
         data = await reader.read(_READ_CHUNK)
         if not data:
-            log.error("acp-connect: connection closed during handshake")
-            return 1
+            writer.close()
+            raise _Rejected(rejected, body)
         ws.receive_data(data)
         for event in ws.events():
             if isinstance(event, AcceptConnection):
-                accepted = True
-            elif isinstance(event, RejectConnection):
-                log.error(
-                    "acp-connect: server rejected WebSocket (status=%s) -- "
-                    "check the URL and token",
-                    event.status_code,
-                )
-                return 1
-        if accepted:
+                return reader, writer, ws
+            if isinstance(event, RejectConnection):
+                rejected = event
+            elif isinstance(event, RejectData):
+                body += event.data
+            if rejected is not None and (
+                not rejected.has_body or getattr(event, "body_finished", False)
+            ):
+                writer.close()
+                raise _Rejected(rejected, body)
+
+
+async def _relay(url: str, token: str | None) -> int:
+    """Connect to the ACP-WS endpoint and relay stdio <-> WebSocket frames."""
+    from wsproto.events import BytesMessage, CloseConnection, Ping, TextMessage
+
+    # --- Complete the handshake before bridging stdio ----------------------
+    deadline = time.monotonic() + SESSIONS_LOADING_WINDOW_S
+    delay, max_delay = _LOADING_BACKOFF_S
+    while True:
+        try:
+            reader, writer, ws = await _open(url, token)
             break
+        except _Rejected as exc:
+            if not exc.loading or time.monotonic() + delay >= deadline:
+                if exc.status is None:
+                    log.error("acp-connect: connection closed during handshake")
+                else:
+                    log.error(
+                        "acp-connect: server rejected WebSocket (status=%s) -- "
+                        "check the URL and token",
+                        exc.status,
+                    )
+                return 1
+            log.info("acp-connect: bridge is loading sessions; retrying in %.1fs", delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_delay)
 
     loop = asyncio.get_running_loop()
     out_q: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -193,7 +236,7 @@ async def _relay(url: str, token: str | None) -> int:
     return 0
 
 
-def cmd_acp_connect(args) -> None:
+def cmd_acp_connect(args: Any) -> None:
     """CLI entry: ``agent-bridge acp-connect <ws-url> [--token T] [--stdio]``."""
     token = getattr(args, "token", None)
     if token is None and not getattr(args, "no_token", False):

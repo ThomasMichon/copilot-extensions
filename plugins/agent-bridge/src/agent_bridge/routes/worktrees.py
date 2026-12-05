@@ -698,7 +698,13 @@ async def list_worktrees(
                 "availability": "unavailable", "reason": REPOSITORY_INVENTORY_UNAVAILABLE,
             },
         }
-    if mgr is not None:
+    deferred = getattr(request.app.state, "deferred_cold_start", None)
+    if deferred is not None and not deferred.loaded:  # passive start before it owns sessions
+        metadata = {
+            **metadata, "completeness": "incomplete",
+            "bridge_sessions": {"availability": "unavailable", "reason": "sessions_not_loaded"},
+        }
+    elif mgr is not None:
         for session in mgr.list_sessions():
             wt_id = getattr(session.target, "worktree_id", None)
             if wt_id:

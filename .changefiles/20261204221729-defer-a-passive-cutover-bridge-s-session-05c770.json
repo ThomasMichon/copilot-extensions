@@ -1,0 +1,9 @@
+{
+  "comment": "Defer a passive cutover bridge's session cold start until it owns the route and its predecessor has exited, so a deploy no longer stops the old bridge's live sessions or interrupts their turns.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

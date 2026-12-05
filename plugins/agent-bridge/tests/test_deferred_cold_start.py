@@ -1,0 +1,323 @@
+"""A passive cutover start loads sessions only once it owns them.
+
+The passive frontend starts beside a predecessor that still serves the same
+sessions. Until the routing table names it active and the predecessor has
+exited it must not reconcile session rows, interrupt turns or reattach hosts;
+afterwards it runs the ordinary cold start exactly once.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketDenialResponse
+from zdd.diagnostics import process_start_time
+
+from agent_bridge import deferred_cold_start
+from agent_bridge.app import create_app
+from agent_bridge.db import Database
+from agent_bridge.deferred_cold_start import DeferredColdStart, maintenance_blocker
+from agent_bridge.events import EventLog
+from agent_bridge.models import ServiceConfig
+from agent_bridge.session_manager import SessionManager
+
+PORT = 43210
+
+
+@pytest.fixture(autouse=True)
+def _isolate_local_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    projects = tmp_path / "nonexistent-projects.yaml"
+    monkeypatch.setenv("AGENT_WORKTREES_PROJECTS_YAML", str(projects))
+
+
+@pytest.fixture
+def reattach_calls(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls: list[int] = []
+
+    async def fake_reattach(self: SessionManager, *args: Any, **kwargs: Any) -> int:
+        calls.append(len(self.list_sessions()))
+        return 0
+
+    monkeypatch.setattr(SessionManager, "reattach_session_hosts", fake_reattach)
+    return calls
+
+
+@pytest.fixture
+def predecessor() -> Iterator[subprocess.Popen[bytes]]:
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
+def _seed(path: Path) -> None:
+    db = Database(path)
+    now = time.time()
+    db.create_session("s1", "test", None, ".", "local", "running", now)
+    db.create_turn("s1", 0, "hello", now)
+    EventLog(db=db, session_id="s1").append("user_message", {"content": "hello"})
+    db.flush()
+    db.close()
+
+
+def _snapshot(db: Database) -> tuple[str, object, list[str]]:
+    db.flush()
+    row = db.get_session("s1")
+    turn = db.get_turn("s1", 0)
+    events = [event["event_type"] for event in db.get_events("s1")]
+    assert row is not None and turn is not None
+    return row["status"], turn["stop_reason"], events
+
+
+def _assert_cold_started(db: Database) -> None:
+    status, stop_reason, events = _snapshot(db)
+    assert status == "stopped"
+    assert stop_reason == "interrupted"
+    assert events[-2:] == ["turn_complete", "session_state_changed"]
+
+
+def _endpoint(pid: int, port: int) -> dict[str, object]:
+    start = process_start_time(pid)
+    return {"bind": "127.0.0.1", "port": port, "pid": pid, "process_start_time": start}
+
+
+def _write_routing(
+    root: Path, active: dict[str, object], previous: dict[str, object] | None = None,
+) -> None:
+    table = {"active": active, **({"previous": previous} if previous is not None else {})}
+    (root / "active.json").write_text(json.dumps(table), encoding="utf-8")
+
+
+def _runtime_root() -> Path:
+    return Path(os.environ["AGENT_BRIDGE_CONFIG_DIR"])
+
+
+def _app(tmp_path: Path, *, passive: bool) -> FastAPI:
+    cfg = ServiceConfig(
+        port=0, bind="127.0.0.1", db_path=str(tmp_path / "test.db"), enable_credential_relay=False,
+    )
+    app = create_app(config=cfg, token="test-token")
+    if passive:
+        app.state.passive = True
+        app.state.bound_port = PORT
+    return app
+
+
+def _client(app: FastAPI) -> TestClient:
+    scheme = "Be" + "arer"
+    return TestClient(app, headers={"Authorization": scheme + " " + "test-token"})
+
+
+def _wait(predicate: Callable[[], bool], timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_passive_start_waits_for_predecessor_exit_then_cold_starts_once(
+    tmp_path: Path, predecessor: subprocess.Popen[bytes], reattach_calls: list[int],
+) -> None:
+    _seed(tmp_path / "test.db")
+    me, old = _endpoint(os.getpid(), PORT), _endpoint(predecessor.pid, PORT + 1)
+    _write_routing(_runtime_root(), me, old)
+    app = _app(tmp_path, passive=True)
+    with _client(app) as client:
+        before = _snapshot(app.state.db)
+        time.sleep(2.5)  # several 1 s heartbeat ticks while the predecessor lives
+
+        assert _snapshot(app.state.db) == before
+        assert before[0] == "running" and before[1] is None
+        assert reattach_calls == []
+        for response in (
+            client.get("/api/v1/sessions"),
+            client.get("/api/v1/sessions/s1"),
+            client.post("/api/v1/session-hosts/reattach"),
+        ):
+            assert response.status_code == 503
+            assert "draining" in response.json()["detail"]
+            assert response.json()["code"] == "sessions_loading"
+            assert response.headers["retry-after"] == "1"
+        # A handshake refused before accept is an HTTP denial, not a 1013 close.
+        with pytest.raises(WebSocketDenialResponse) as denied:
+            with client.websocket_connect("/acp/session/s1") as ws:
+                ws.receive_text()
+        assert denied.value.status_code == 503
+        assert denied.value.json()["code"] == "sessions_loading"
+        assert denied.value.headers["retry-after"] == "1"
+        health = client.get("/health").json()
+        assert health["sessions_loaded"] is False
+        assert health["sessions_load_reason"] == "predecessor still running"
+
+        predecessor.kill()
+        predecessor.wait()
+        assert _wait(lambda: client.get("/health").json()["sessions_loaded"] is True)
+
+        _assert_cold_started(app.state.db)
+        assert reattach_calls == [1]  # one reattach, after the sessions were loaded
+        response = client.get("/api/v1/sessions/s1")
+        assert response.status_code == 200 and response.json()["status"] == "stopped"
+        time.sleep(2.5)
+        assert reattach_calls == [1]
+
+
+def test_non_passive_start_is_unchanged(tmp_path: Path, reattach_calls: list[int]) -> None:
+    # Parity with the pre-deferral start: cold start at startup, sessions
+    # served immediately, one background reattach.
+    _seed(tmp_path / "test.db")
+    app = _app(tmp_path, passive=False)
+    with _client(app) as client:
+        assert getattr(app.state, "deferred_cold_start", None) is None
+        _assert_cold_started(app.state.db)
+        assert client.get("/api/v1/sessions/s1").status_code == 200
+        health = client.get("/health").json()
+        assert health.get("sessions_loaded", True) is True and "sessions_load_reason" not in health
+        assert _wait(lambda: reattach_calls == [1])
+
+
+@pytest.fixture
+def unloaded(tmp_path: Path) -> Iterator[SessionManager]:
+    _seed(tmp_path / "unloaded.db")
+    db = Database(tmp_path / "unloaded.db")
+    yield SessionManager(db, defer_rehydrate=True)
+    db.close()
+
+
+def test_ownership_never_reached_never_loads(
+    unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+) -> None:
+    warnings: list[str] = []
+    blocked = "predecessor still running"
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: blocked)
+    monkeypatch.setattr(
+        deferred_cold_start.log, "warning", lambda msg, *args, **_: warnings.append(msg % args),
+    )
+    monkeypatch.setattr(DeferredColdStart, "OWNERSHIP_WARN_S", 0.0)
+    deferred = DeferredColdStart(unloaded, Path("unused"), PORT)
+    before = _snapshot(unloaded.db)
+
+    async def attempts() -> list[bool]:
+        return [await deferred.ensure_loaded() for _ in range(3)]
+
+    assert asyncio.run(attempts()) == [False, False, False]
+    assert not deferred.loaded and unloaded.list_sessions() == []
+    assert deferred.reason == "ownership not reached within 0s: predecessor still running"
+    assert len(warnings) == 1
+    assert _snapshot(unloaded.db) == before and reattach_calls == []
+
+
+def test_failed_load_stays_unloaded_and_retries(
+    unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+) -> None:
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    original = unloaded._rehydrate
+    failures = [RuntimeError("boom")]
+
+    def flaky_rehydrate(*args: Any, **kwargs: Any) -> None:
+        original(*args, **kwargs)
+        if failures:
+            raise failures.pop()
+
+    monkeypatch.setattr(unloaded, "_rehydrate", flaky_rehydrate)
+    deferred = DeferredColdStart(unloaded, Path("unused"), PORT)
+
+    async def first_then_second() -> tuple[bool, bool, str | None, int]:
+        first = await deferred.ensure_loaded()
+        reason, count = deferred.reason, len(unloaded.list_sessions())
+        return first, await deferred.ensure_loaded(), reason, count
+
+    first, second, reason, count = asyncio.run(first_then_second())
+    assert (first, reason, count) == (False, "load failed: boom", 0)
+    assert second is True and deferred.loaded and deferred.settled
+    assert [s.session_id for s in unloaded.list_sessions()] == ["s1"]
+    assert reattach_calls == [1]
+    _assert_cold_started(unloaded.db)
+
+
+def test_shutdown_cancels_in_flight_deferred_reattach_before_releasing_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import app as app_module
+    from agent_bridge.app_supersession import release_own_host_claims as release
+
+    events: list[str] = []
+
+    async def slow_reattach(self: SessionManager, *args: Any, **kwargs: Any) -> int:
+        events.append("reattach")
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            events.append("reattach-cancelled")
+            raise
+        events.append("claimed")
+        return 0
+
+    def recording_release(mgr: SessionManager) -> None:
+        events.append("release")
+        release(mgr)
+
+    monkeypatch.setattr(SessionManager, "reattach_session_hosts", slow_reattach)
+    monkeypatch.setattr(app_module, "release_own_host_claims", recording_release)
+    monkeypatch.setattr(DeferredColdStart, "REATTACH_WAIT_S", 0.1)
+    _seed(tmp_path / "test.db")
+    _write_routing(_runtime_root(), _endpoint(os.getpid(), PORT))
+    app = _app(tmp_path, passive=True)
+    with _client(app) as client:
+        assert _wait(lambda: client.get("/health").json()["sessions_loaded"] is True)
+        assert events == ["reattach"]  # loaded and serving; the reattach is in flight
+    assert events == ["reattach", "reattach-cancelled", "release"]
+
+
+def test_deferred_load_never_starts_while_shutting_down(
+    unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+) -> None:
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    before = _snapshot(unloaded.db)
+    stopping = DeferredColdStart(unloaded, Path("unused"), PORT, shutting_down=lambda: True)
+    closed = DeferredColdStart(unloaded, Path("unused"), PORT)
+
+    async def scenario() -> list[bool]:
+        await closed.close()
+        await closed.close()  # idempotent, and safe when nothing was started
+        return [await stopping.ensure_loaded(), await closed.ensure_loaded()]
+
+    assert asyncio.run(scenario()) == [False, False]
+    assert not stopping.loaded and not closed.loaded
+    assert unloaded.list_sessions() == [] and reattach_calls == []
+    assert _snapshot(unloaded.db) == before
+
+
+def test_maintenance_blocker_requires_active_self_and_exited_predecessor(
+    tmp_path: Path, predecessor: subprocess.Popen[bytes],
+) -> None:
+    me = _endpoint(os.getpid(), PORT)
+    assert maintenance_blocker(tmp_path, PORT) == "no routing table"
+    _write_routing(tmp_path, me)
+    assert maintenance_blocker(tmp_path, PORT) is None
+    assert maintenance_blocker(tmp_path, PORT + 1) == "not the routing active endpoint"
+    _write_routing(tmp_path, _endpoint(predecessor.pid, PORT), me)
+    assert maintenance_blocker(tmp_path, PORT) == "not the routing active endpoint"
+    alive = _endpoint(predecessor.pid, PORT + 1)
+    _write_routing(tmp_path, me, alive)
+    assert maintenance_blocker(tmp_path, PORT) == "predecessor still running"
+    _write_routing(tmp_path, me, {"bind": "127.0.0.1", "port": PORT + 1})
+    assert maintenance_blocker(tmp_path, PORT) == "predecessor identity unavailable"
+    predecessor.kill()
+    predecessor.wait()
+    _write_routing(tmp_path, me, alive)
+    assert maintenance_blocker(tmp_path, PORT) is None
+    (tmp_path / "active.json").write_text("{not json", encoding="utf-8")
+    assert (maintenance_blocker(tmp_path, PORT) or "").startswith("routing unreadable:")

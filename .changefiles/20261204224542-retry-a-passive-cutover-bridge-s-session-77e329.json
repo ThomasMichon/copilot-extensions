@@ -1,0 +1,9 @@
+{
+  "comment": "Retry a passive cutover bridge's sessions_loading 503 (Retry-After, 300 s client window; acp-connect retries the websocket attach)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
