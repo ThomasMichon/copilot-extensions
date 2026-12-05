@@ -23,7 +23,11 @@ def _load_source(name: str, path: Path, *, package: Path | None = None) -> Modul
     assert specification and specification.loader
     module = importlib.util.module_from_spec(specification)
     sys.modules[name] = module
-    specification.loader.exec_module(module)
+    try:
+        specification.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
     return module
 
 
@@ -34,7 +38,8 @@ for _library, _package in (
     ("plugin-activation", "plugin_activation"),
 ):
     if _package not in sys.modules:
-        _load_source(_package, ROOT / "libs" / _library / "src" / _package / "__init__.py")
+        _source = ROOT / "libs" / _library / "src" / _package
+        _load_source(_package, _source / "__init__.py", package=_source)
 
 
 @contextmanager
