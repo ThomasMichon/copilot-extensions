@@ -176,10 +176,13 @@ def settle_resident(
                 )
             ):
                 return "held", "descendant-settlement-unconfirmed"
-        if witness.exists():
-            store._remaining(deadline)
+        store._remaining(deadline)
+        try:
             store._plain(witness)
             witness.unlink()
+        except FileNotFoundError:
+            pass
+        else:
             removed.append(str(witness))
     store._remaining(deadline)
     path.unlink()
