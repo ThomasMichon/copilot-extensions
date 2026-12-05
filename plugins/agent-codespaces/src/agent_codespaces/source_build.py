@@ -1,6 +1,7 @@
 """Operational identity of an installed source-qualified runtime."""
 from __future__ import annotations
 
+import os
 import re
 import sys
 import importlib.util
@@ -85,6 +86,16 @@ def _owner_slot_identity(runtime: ModuleType, root: Path, version: str) -> str |
     return f"{slot}:{physical.st_dev}:{physical.st_ino}:{before.digest}"
 
 
+def _same_root(first: Path, second: Path) -> bool:
+    # A relative spelling would match through the process CWD; never accept it.
+    if not (first.is_absolute() and second.is_absolute()):
+        return False
+    try:
+        return first.resolve() == second.resolve() or os.path.samefile(first, second)
+    except (OSError, RuntimeError):  # resolve() raises RuntimeError on symlink loops before 3.13
+        return False
+
+
 def capture_owner_runtime(root: Path) -> OwnerRuntimeSelection | None:
     """Capture only this installed interpreter's immutable slot, once at birth.
 
@@ -93,10 +104,11 @@ def capture_owner_runtime(root: Path) -> OwnerRuntimeSelection | None:
     """
     prefix = Path(sys.prefix).resolve()
     layout = runtime_slot_paths(prefix)
-    root = root.resolve()
-    if (layout is None or layout[2] != root
+    if (layout is None or not _same_root(Path(layout[2]), root)
             or not Path(__file__).resolve().is_relative_to(prefix)):
         return None
+    # One spelling for every capture: a ``\\?\`` root names the same slot.
+    root = Path(layout[2])
     slot = Path(layout[1])
     helper = slot / ".runtime-bootstrap" / "versioned_runtime.py"
     try:

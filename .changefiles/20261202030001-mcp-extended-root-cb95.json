@@ -1,0 +1,1 @@
+{"changes":[{"type":"patch","plugin":"agent-mcp"}],"comment":"Accept the plain and Windows extended-length spellings of the same MCP installation root during callbacks."}

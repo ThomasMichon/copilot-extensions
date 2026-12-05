@@ -1,0 +1,9 @@
+{
+  "changes": [
+    {
+      "type": "patch",
+      "plugin": "agent-remote-driver"
+    }
+  ],
+  "comment": "Launch the Remote Driver service from a plain-form working directory so Windows durable creation accepts installed extended-length roots."
+}
