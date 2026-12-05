@@ -45,7 +45,7 @@ from installer_wheel_inputs import _check_deadline, _ordinary
 from installer_provider_roots import check_construction
 from installer_wheel_snapshot import (
     WheelInstallInputs, WheelReuseInputs as WheelReuseInputs, _digest as _snapshot_digest,
-    _open as _snapshot_open, _unchanged as _snapshot_unchanged, retained_procutil)
+    _open as _snapshot_open, _unchanged as _snapshot_unchanged)
 
 _open, _unchanged, _digest = _snapshot_open, _snapshot_unchanged, _snapshot_digest
 from installer_source_build import (
@@ -53,18 +53,14 @@ from installer_source_build import (
     SourceWheelInputs, _selected_extras as _selected_extras,
     _source_deadline, _source_phase, retained_input_graph, retained_source_wheels,
     retained_inputs, frozen_procutil as _procutil, _package_name as _package_name,
-    _load_procutil as _load_procutil, _LIMITS as _source_wheel_limits,
     revalidate_input_content, check_dev_owner,
     _construction_hash as _construction_hash,
     _wheel_construction_hash as _wheel_construction_hash)
 from installer_engine_health import (
     application_staging_environment as _application_staging_environment,
     application_uv_selection as application_uv_selection,
-    ContentRepairRequired as ContentRepairRequired,
     HealthRepairRequired as HealthRepairRequired,
-    ReadyCandidate as ReadyCandidate,
     _PREPARE_INSTALLED_CHECK,
-    refuse_admission as _refuse,
     verify_installed_inputs as verify_installed_inputs,
     verify_application_wheels as verify_application_wheels,
 )
@@ -78,19 +74,6 @@ _GENERATED_DIRECTORIES = {
     ".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".test-runs",
     "build", "dist", "node_modules",
 }
-
-
-class _FingerprintOptions(TypedDict, total=False):
-    on_progress: Callable[[], None]
-
-
-class _ChildRetentionOptions(TypedDict, total=False):
-    runtime_root: Path
-    runtime_version: str
-    runtime_path: Path
-    deadline: float
-
-
 @dataclass(frozen=True)
 class FrozenInputs:
     plugin: Path
@@ -107,6 +90,19 @@ class FrozenInputs:
     diagnostics: bool = False
 
 
+@dataclass(frozen=True)
+class ReadyCandidate:
+    slot: Path
+    payload_hash: str
+    reused: bool
+    descriptor: int | None
+    frozen_plugin: Path
+    extras: tuple[str, ...] = ()
+    local_packages: tuple[str, ...] | None = None
+
+
+class ContentRepairRequired(RuntimeError):
+    """Published bytes differ; a caller must select a distinct generation."""
 
 
 def _selected_local_packages(
@@ -188,7 +184,6 @@ def _source_input_files(
 
 def freeze_inputs(
     plugin: Path, destination: Path, *, deadline: float | None = None,
-    progress_deadline: Callable[[], float] | None = None,
     on_progress: Callable[[], None] | None = None,
     additional_plugins: tuple[Path, ...] = (),
     closed_wheel_source: bool = False,
@@ -200,13 +195,8 @@ def freeze_inputs(
     Numbered construction consumes these copies non-editably, never a live checkout.
     A complete operation may retain additional applications in the same closure.
     """
-    def check_time() -> None:
-        if deadline is not None:
-            _check_deadline(deadline)
-        if progress_deadline is not None:
-            _check_deadline(progress_deadline())
-
-    check_time()
+    if deadline is not None:
+        _check_deadline(deadline)
     if type(closed_wheel_source) is not bool:
         raise ValueError("Closed-wheel source selection must be a boolean")
     if not isinstance(additional_plugins, tuple):
@@ -234,7 +224,8 @@ def freeze_inputs(
             offsets: dict[Path, tuple[int, int]] = {}
 
             def retain_source(source: Path, data: bytes) -> None:
-                check_time()
+                if deadline is not None:
+                    _check_deadline(deadline)
                 offsets[source] = (buffer.tell(), len(data))
                 if buffer.tell() + len(data) > buffer_limit:
                     buffer.rollover()
@@ -245,7 +236,8 @@ def freeze_inputs(
             # Finish the full baseline before copying, preserving the mutation barrier.
             def retained_sources() -> Iterator[tuple[Path, bytes]]:
                 for source in files:
-                    check_time()
+                    if deadline is not None:
+                        _check_deadline(deadline)
                     offset, length = offsets[source]
                     buffer.seek(offset)
                     data = buffer.read(length)
@@ -255,7 +247,8 @@ def freeze_inputs(
 
             def write_source(item: tuple[Path, bytes]) -> None:
                 source, data = item
-                check_time()
+                if deadline is not None:
+                    _check_deadline(deadline)
                 target = destination / source.relative_to(common)
                 Path(_native_retained_path(target.parent)).mkdir(parents=True, exist_ok=True)
                 Path(_native_retained_path(target)).write_bytes(data)
@@ -263,7 +256,8 @@ def freeze_inputs(
                     _native_retained_path(source), _native_retained_path(target),
                     follow_symlinks=False,
                 )
-                check_time()
+                if deadline is not None:
+                    _check_deadline(deadline)
 
             _bounded_content_map(
                 write_source, retained_sources(),
@@ -293,7 +287,8 @@ def freeze_inputs(
         ), **progress)
         if before != after or before != frozen_hash:
             raise RuntimeError("Runtime input content changed while freezing inputs")
-        check_time()
+        if deadline is not None:
+            _check_deadline(deadline)
         return FrozenInputs(
             frozen_plugin, frozen_roots, frozen_hash,
             closed_wheel_source=closed_wheel_source,
@@ -334,86 +329,81 @@ def _child(
     if environment is None:
         for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
             env.pop(name, None)
-    with retained_procutil(
-        inputs, source_loader=_procutil, package_loader=_load_procutil, limits=_source_wheel_limits,
-    ) as procutil:
-        native_argv = argv
-        if os.name == "nt" and Path(argv[0]).is_absolute():
-            executable = _native_retained_path(argv[0])
-            if Path(argv[0]).name.lower() == "powershell.exe":
-                ordinary = runtime._normalize_windows_extended_path(argv[0])
-                if Path(ordinary).is_absolute() and len(ordinary) < 260:
-                    executable = ordinary
-            native_argv = [executable, *argv[1:]]
-        for attempt in range(len(delays) + 1):
-            decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace")
-                        for name in ("stdout", "stderr")}
-            try:
-                output_fds = {name: sys.stderr.fileno() for name in ("stdout", "stderr")}
-            except (AttributeError, io.UnsupportedOperation):
-                output_fds = {}
+    procutil = _procutil(inputs)
+    native_argv = argv
+    if os.name == "nt" and Path(argv[0]).is_absolute():
+        executable = _native_retained_path(argv[0])
+        if Path(argv[0]).name.lower() == "powershell.exe":
+            ordinary = runtime._normalize_windows_extended_path(argv[0])
+            if Path(ordinary).is_absolute() and len(ordinary) < 260:
+                executable = ordinary
+        native_argv = [executable, *argv[1:]]
+    for attempt in range(len(delays) + 1):
+        decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    for name in ("stdout", "stderr")}
+        try:
+            output_fds = {name: sys.stderr.fileno() for name in ("stdout", "stderr")}
+        except (AttributeError, io.UnsupportedOperation):
+            output_fds = {}
 
-            def relay(name: str, data: bytes) -> None:
-                if not output_fds:
-                    sys.stderr.write(decoders[name].decode(data))
-                    sys.stderr.flush()
-                if on_progress is not None:
-                    on_progress()
+        def relay(name: str, data: bytes) -> None:
+            if not output_fds:
+                sys.stderr.write(decoders[name].decode(data))
+                sys.stderr.flush()
+            if on_progress is not None:
+                on_progress()
 
-            remaining = timeout
+        remaining = timeout
+        if inputs.wheel_inputs is not None:
+            _check_deadline(inputs.wheel_inputs.deadline)
+            remaining = min(timeout, inputs.wheel_inputs.deadline - time.monotonic())
+        try:
+            result = run_owned(
+                native_argv, cwd=cwd or Path(Path(argv[0]).resolve().anchor), env=env, timeout=remaining,
+                procutil=procutil, construction_fd=descriptor,
+                on_output=relay if on_progress is not None or not output_fds else None,
+                output_fds=output_fds,
+                allow_breakaway=allow_breakaway,
+                **cast(_DiagnosticOptions, {
+                    "diagnostics_path": inputs.plugin / "scripts" / "installer_diagnostics.py",
+                } if getattr(inputs, "diagnostics", False) else {}),
+                **cast(dict[str, Any], {
+                    "runtime_root": candidate.parent.parent, "runtime_version": candidate.name,
+                    "runtime_path": Path(runtime.__file__),
+                } if candidate is not None else {}),
+                **cast(dict[str, Any], {"deadline": inputs.wheel_inputs.deadline} if inputs.wheel_inputs is not None else {}),
+            )
             if inputs.wheel_inputs is not None:
                 _check_deadline(inputs.wheel_inputs.deadline)
-                remaining = min(timeout, inputs.wheel_inputs.deadline - time.monotonic())
-            retention: _ChildRetentionOptions = {}
-            if candidate is not None:
-                retention["runtime_root"] = candidate.parent.parent
-                retention["runtime_version"] = candidate.name
-                retention["runtime_path"] = Path(runtime.__file__)
-            if inputs.wheel_inputs is not None:
-                retention["deadline"] = inputs.wheel_inputs.deadline
-            try:
-                result = run_owned(
-                    native_argv, cwd=cwd or Path(Path(argv[0]).resolve().anchor), env=env, timeout=remaining,
-                    procutil=procutil, construction_fd=descriptor,
-                    on_output=relay if on_progress is not None or not output_fds else None,
-                    output_fds=output_fds,
-                    allow_breakaway=allow_breakaway,
-                    **cast(_DiagnosticOptions, {
-                        "diagnostics_path": inputs.plugin / "scripts" / "installer_diagnostics.py",
-                    } if getattr(inputs, "diagnostics", False) else {}),
-                    **retention,
-                )
-                if inputs.wheel_inputs is not None:
-                    _check_deadline(inputs.wheel_inputs.deadline)
-                return result
-            except subprocess.CalledProcessError as error:
-                diagnostic = error.stdout + error.stderr
-                if attempt == len(delays) or not re.search(transient, diagnostic):
-                    if diagnostic:
-                        print(f"Installer child failed:\n{diagnostic}", file=sys.stderr, flush=True)
-                    raise
-                print(
-                    f"Installer child hit a transient failure; retrying in {delays[attempt]}s:\n"
-                    f"{diagnostic}", file=sys.stderr, flush=True,
-                )
-                if inputs.wheel_inputs is not None and (
-                    inputs.wheel_inputs.deadline - time.monotonic() <= delays[attempt]
-                ):
-                    _check_deadline(inputs.wheel_inputs.deadline)
-                    raise TimeoutError("closed wheel acquisition/assembly deadline would expire during retry")
-                time.sleep(delays[attempt])
-            except subprocess.TimeoutExpired as error:
-                diagnostic = str(error.stdout or "") + str(error.stderr or "")
-                print(
-                    f"Installer child timed out after {remaining}s:\n{diagnostic}",
-                    file=sys.stderr, flush=True,
-                )
+            return result
+        except subprocess.CalledProcessError as error:
+            diagnostic = error.stdout + error.stderr
+            if attempt == len(delays) or not re.search(transient, diagnostic):
+                if diagnostic:
+                    print(f"Installer child failed:\n{diagnostic}", file=sys.stderr, flush=True)
                 raise
-            finally:
-                for decoder in decoders.values():
-                    sys.stderr.write(decoder.decode(b"", final=True))
-                sys.stderr.flush()
-        raise AssertionError("installer retry loop did not settle")
+            print(
+                f"Installer child hit a transient failure; retrying in {delays[attempt]}s:\n"
+                f"{diagnostic}", file=sys.stderr, flush=True,
+            )
+            if inputs.wheel_inputs is not None and (
+                inputs.wheel_inputs.deadline - time.monotonic() <= delays[attempt]
+            ):
+                _check_deadline(inputs.wheel_inputs.deadline)
+                raise TimeoutError("closed wheel acquisition/assembly deadline would expire during retry")
+            time.sleep(delays[attempt])
+        except subprocess.TimeoutExpired as error:
+            diagnostic = str(error.stdout or "") + str(error.stderr or "")
+            print(
+                f"Installer child timed out after {remaining}s:\n{diagnostic}",
+                file=sys.stderr, flush=True,
+            )
+            raise
+        finally:
+            for decoder in decoders.values():
+                sys.stderr.write(decoder.decode(b"", final=True))
+            sys.stderr.flush()
+    raise AssertionError("installer retry loop did not settle")
 
 
 def _input_origins(inputs: FrozenInputs, slot: Path | None = None) -> dict[str, str]:
@@ -523,7 +513,7 @@ def _construct(
         if runtime.fingerprint_source(tuple(copied)) != before:
             raise RuntimeError("Application inputs changed while copying the slot project")
         _verify_application_wheels(inputs, slot)
-        child_environment = _application_staging_environment(inputs.application, uv, base_python)
+        environment = _application_staging_environment(inputs.application, uv, base_python)
         command = (
             [
                 str(Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0"
@@ -533,7 +523,7 @@ def _construct(
         )
         _child(
             command, inputs=inputs, descriptor=descriptor, timeout=timeout, candidate=slot,
-            environment=child_environment,
+            environment=environment,
         )
         if (
             _source_files((inputs.application,)) != files
@@ -603,6 +593,21 @@ def _prepare_installed(
     )
 
 
+def _refuse(decision: str, version: str) -> None:
+    if decision == runtime.ADMIT_CONTENT_CONFLICT:
+        raise ContentRepairRequired(
+            f"Published runtime {version} has different content; publish a new version "
+            "or use an explicitly owned dev slot. Force cannot rewrite a numbered runtime."
+        )
+    if decision == runtime.ADMIT_HEALTH_REPAIR_REQUIRED:
+        raise HealthRepairRequired(
+            f"Runtime {version} requires distinct-generation health repair; "
+            "ordinary construction cannot replace its published or selected identity."
+        )
+    if decision not in (runtime.ADMIT_CONSTRUCT, runtime.ADMIT_REUSE):
+        raise RuntimeError(f"Unrecognized runtime admission for {version}: {decision}")
+
+
 def _assert_source_pin(plugin: Path, expected: dict[str, Any] | None) -> None:
     if expected is None:
         return
@@ -662,9 +667,7 @@ def numbered_candidate(
     )
 
 
-def dev_candidate(
-    root: Path, *, owner: str, **kwargs: Any,
-) -> AbstractContextManager[ReadyCandidate]:
+def dev_candidate(root: Path, *, owner: str, **kwargs: Any) -> AbstractContextManager[ReadyCandidate]:
     """Construct or reuse immutable source content under its explicit dev claim."""
     return _candidate(root, runtime.DEV_VERSION, dev_owner=owner, **kwargs)
 
@@ -848,17 +851,17 @@ def _candidate(
                     slot = runtime.slot(root, version)
                     environment = slot / ".venv" if application is not None or nested_environment else slot
                     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-                    payload = inputs
-                    if construction_callable is not None and not inputs.closed_wheel_source:
+                    if construction_callable is not None:
                         # UV's non-editable metadata projection is a build input,
                         # not the selected source payload copied by preparation.
                         temporary = retained.enter_context(_temporary_inputs(None))
                         with _source_phase("payload-snapshot", child_timeout, {}) as source_progress:
+                            deadline = _source_deadline(source_progress)
+                            if inputs.wheel_inputs is not None:
+                                deadline = min(deadline, inputs.wheel_inputs.deadline)
                             frozen = freeze_inputs(
                                 inputs.plugin, _private_retained_root(Path(temporary)) / "source",
-                                deadline=inputs.wheel_inputs.deadline if inputs.wheel_inputs is not None else None,
-                                progress_deadline=lambda: source_progress.deadline,
-                                on_progress=selected,
+                                deadline=deadline, on_progress=source_progress.renew,
                                 closed_wheel_source=inputs.closed_wheel_source,
                             )
                         payload = replace(inputs, plugin=frozen.plugin, packages=frozen.packages)
@@ -868,26 +871,13 @@ def _candidate(
                     inputs = retained.enter_context(_retained_inputs(
                         inputs, uv, python, refresh=False, timeout=child_timeout,
                     ))
-                    if construction_callable is not None and inputs.closed_wheel_source:
-                        # Closed-wheel retention preserves the original Source metadata.
-                        payload = inputs
-                        _revalidate_input_content(payload)
-                        _assert_source_pin(payload.plugin, expected_source_identity)
                     report("retained-uv-inputs-ready")
                     if wheel_inputs is None:
-                        def run_source_build(
-                            argv: list[str], *, timeout: float = child_timeout,
-                            delays: tuple[float, ...] = (), transient: str = "",
-                            environment: dict[str, str] | None = None,
-                            cwd: Path | None = None,
-                            on_progress: Callable[[], None] | None = None,
-                            allow_breakaway: bool = False,
-                        ) -> subprocess.CompletedProcess[str]:
+                        def run_source_build(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
                             return _child(
                                 argv, inputs=inputs, descriptor=descriptor,
-                                timeout=min(child_timeout, timeout), candidate=slot,
-                                delays=delays, transient=transient, environment=environment,
-                                cwd=cwd, on_progress=on_progress, allow_breakaway=allow_breakaway,
+                                timeout=min(child_timeout, options.pop("timeout", child_timeout)),
+                                candidate=slot, **options,
                             )
 
                         cache_root = root if source_wheel_cache_root is None else source_wheel_cache_root

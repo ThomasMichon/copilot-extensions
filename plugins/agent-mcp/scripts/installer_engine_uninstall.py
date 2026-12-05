@@ -131,7 +131,7 @@ def _dependency(payload: Path, filename: str) -> Path:
 def profile_for(payload: Path, plugin: str, path: Path | None = None) -> Profile:
     """Read only the declared ordinary profile in this exact trusted payload."""
     declared = payload / "scripts" / "uninstall-profile.json"
-    if path is None and (plugin == "agent-mcp" or (plugin == "agent-logger" and os.path.lexists(declared))):
+    if path is None and plugin == "agent-mcp":
         path = declared
     if path is not None:
         expected = payload / "scripts" / "uninstall-profile.json"
@@ -165,12 +165,44 @@ def profile_for(payload: Path, plugin: str, path: Path | None = None) -> Profile
             nested_engine=record.get("nested_engine", False),
         )
     else:
-        footprint = _load(Path(os.path.abspath(__file__)).with_name("installer_engine_footprint.py"))
-        try:
-            roots, helpers, commands = footprint.legacy_uninstall_entries(plugin)
-        except ValueError as exc:
-            raise UninstallRefused(str(exc)) from exc
-        profile = Profile(BASE + roots, RESOLVERS + helpers,
+        extras = {
+            "agent-bridge": ("start-agent-bridge.ps1",),
+            "agent-dispatch": ("serve-service.ps1", "supervise-service.ps1", "supervise-service.sh"),
+            "agent-vault": ("service.ps1",),
+            "budget-guidance": (), "agent-logger": (),
+            "agent-index": ("service.ps1", "service.sh"),
+        }
+        if plugin not in extras:
+            raise UninstallRefused("This plugin requires an explicit trusted uninstall profile")
+        helpers: tuple[str, ...] = RESOLVERS
+        if plugin == "agent-bridge":
+            helpers += (
+                "bootstrap-uv.sh", "start-agent-bridge",
+                "native_owned.sh", "daemon_instance_runtime.pyz",
+                "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe",
+            )
+        if plugin == "agent-vault":
+            helpers += ("vault-service.sh", "vault-cache-service.sh", "vault-service-uv",
+                        "bootstrap-uv.sh", "native_owned.sh", "daemon_instance_runtime.pyz",
+                        "bootstrap-uv.ps1", "bootstrap-capture.ps1", "bootstrap-capture.exe")
+        if plugin == "agent-dispatch":
+            helpers += ("runtime-gate.ps1", "runtime-gate.sh",
+                        "delegated-waiter-callback.ps1", "delegated-waiter-callback.sh")
+        if plugin == "budget-guidance":
+            helpers += ("killswitch_mutation.py", "bootstrap-check.ps1", "bootstrap-check.sh",
+                        "bootstrap-killswitch-guard.ps1", "bootstrap-killswitch-guard.sh",
+                        "emit-mesh-pointer.ps1", "emit-mesh-pointer.sh")
+        commands: tuple[str, ...] = (plugin, plugin + ".ps1", plugin + ".cmd")
+        if plugin == "agent-dispatch":
+            commands += ("agent-dispatch-board", "agent-dispatch-board.ps1", "agent-dispatch-board.cmd")
+        if plugin == "agent-vault":
+            commands += ("vault-askpass",)
+        if plugin == "agent-logger":
+            commands += tuple(name + suffix for name in (
+                "session-sync", "collate-session", "read-session-digest",
+                "prepare-session-log", "ramp-up-session",
+            ) for suffix in ("", ".ps1", ".cmd"))
+        profile = Profile(BASE + extras[plugin], helpers,
                           RUNTIME_MODULES + ("versioned_runtime_identity.py",) if plugin == "agent-bridge" else (),
                           commands, plugin.replace("-", "_"), nested_engine=plugin == "agent-index")
     if (not isinstance(profile.module, str)
@@ -435,10 +467,6 @@ def _local_bindings(payload: Path, root: Path, profile: Profile, *, home: Path |
 
 def _plan(payload: Path, root: Path, profile: Profile, targets: tuple[Target, ...]) -> list[tuple[Path, tuple[str, ...]]]:
     operations: list[tuple[Path, tuple[str, ...]]] = []
-    engine_helpers = RESOLVERS
-    if profile.nested_engine:
-        footprint = _load(Path(os.path.abspath(__file__)).with_name("installer_engine_footprint.py"))
-        engine_helpers += footprint.legacy_uninstall_entries("agent-index")[1]
     for target in targets:
         current = target.root
         operations.extend(((current / "versions", target.versions),
@@ -466,7 +494,7 @@ def _plan(payload: Path, root: Path, profile: Profile, targets: tuple[Target, ..
         operations.append((current, tuple(leaves)))
         root_helpers = tuple(name for name in names if name.endswith(".py"))
         for directory, helpers in (("", root_helpers),
-                                   ("bin", profile.bin_entries if current == root else engine_helpers),
+                                   ("bin", profile.bin_entries if current == root else RESOLVERS),
                                    ("scripts", profile.script_entries if current == root else RUNTIME_MODULES),
                                    ("tool", ("uv", "uvx", "uv.exe", "uvx.exe"))):
             groups: dict[Path, list[str]] = {}
@@ -532,7 +560,6 @@ def _consumer_closure(shell: str, operations: list[tuple[Path, tuple[str, ...]]]
 
 
 def _run(payload: Path, command: list[str], *, timeout: float = 45) -> str:
-    result: subprocess.CompletedProcess[str]
     if os.name == "nt":
         result = subprocess.run(  # noqa: S603 - finite, validated native argument vector
             command, capture_output=True, text=True, timeout=timeout, check=False,
@@ -790,10 +817,12 @@ def refuse_consumers(payload: Path, plugin: str, root: Path, shell: str, profile
             controllers.update(_controller_proofs(payload).worktrees_controllers(
                 rows, payload, root, shell, controller_custody, lifecycle_lease,
             ))
-        else:
+        elif plugin == "agent-vault":
             controllers.update(_controller_proofs(payload).native_plugin_controllers(
-                rows, payload, root, shell, controller_custody, plugin,
+                rows, payload, root, shell, controller_custody,
             ))
+        else:
+            raise UninstallRefused("Driver controller qualification is unavailable for this plugin")
     gates: set[int] = set()
     for _ in range(2):
         gates.update(row["pid"] for row in rows
