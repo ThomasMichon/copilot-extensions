@@ -1281,12 +1281,23 @@ def test_cached_project_resolver_caches_by_stat_and_ttl(
     monkeypatch.setattr(installer, "read_projects_registry", fake_projects)
     monkeypatch.setattr(repos, "_repos_yaml_path", lambda: repos_file)
     monkeypatch.setattr(repos, "read_registry", lambda *, strict=False: fake_repo_reg)
-    resolver = resident_push.CachedProjectResolver({}, None, ttl=60.0, retry_backoff=15.0)
+    custom_wt = tmp_path / "custom-root" / "wt1"
+    obs_wt = tmp_path / "observed-root" / "wt2"
+    fake_seg_cache = SimpleNamespace(
+        _entry_projects={str(obs_wt): "obsproj"},
+        _project_scopes={},
+    )
+    sess_projects = {resident_push.CachedProjectResolver._norm(str(custom_wt)): "customproj"}
+    resolver = resident_push.CachedProjectResolver(
+        sess_projects, fake_seg_cache, ttl=60.0, retry_backoff=15.0,
+    )
     resolver.refresh()
     resolver.refresh()
     assert reads == 1
     assert resolver(str(anchor / "file.py")) == "myrepo"
     assert resolver(str(lean_anchor / "file.py")) == "leanrepo"
+    assert resolver(str(custom_wt / "sub" / "file.py")) == "customproj"
+    assert resolver(str(obs_wt / "nested" / "file.py")) == "obsproj"
     assert resolver(str(shared_anchor / "file.py")) is None
     assert resolver(str(tmp_path / "unrelated" / "file.py")) is None
 

@@ -237,6 +237,29 @@ class CachedProjectResolver:
                         norm = os.path.normcase(candidate).rstrip("/\\")
                         if norm:
                             pairs.append((norm, name))
+        cache_obj = self._segment_cache
+        if cache_obj is not None:
+            try:
+                lock = getattr(cache_obj, "_lock", None)
+                with lock if lock is not None else threading.Lock():
+                    entry_projects = list(getattr(cache_obj, "_entry_projects", {}).items())
+                    project_scopes = [
+                        (proj, list(scopes))
+                        for proj, scopes in getattr(cache_obj, "_project_scopes", {}).items()
+                    ]
+                for obs_path, proj in entry_projects:
+                    if isinstance(obs_path, str) and obs_path and isinstance(proj, str) and proj:
+                        pairs.append((self._norm(obs_path), proj))
+                for proj, scopes in project_scopes:
+                    if not isinstance(proj, str) or not proj:
+                        continue
+                    for kind, scope_path in scopes:
+                        if kind == "anchor" and isinstance(scope_path, str) and scope_path:
+                            for root in (scope_path, cfg.derive_worktree_root(scope_path)):
+                                pairs.append((self._norm(root), proj))
+            except Exception:
+                pass
+        pairs = list(dict.fromkeys(pairs))
         pairs.sort(key=lambda item: len(item[0]), reverse=True)
         with self._lock:
             self._prefixes = tuple(pairs)
@@ -257,10 +280,23 @@ class CachedProjectResolver:
         best_len = -1
         matches: set[str] = set()
         sep = os.sep
+        for sess_path, sess_proj in list(self._session_projects.items()):
+            if not sess_path or not sess_proj:
+                continue
+            sess_norm = sess_path.rstrip("/\\")
+            if norm == sess_norm or norm.startswith(sess_norm + sep):
+                if len(sess_norm) > best_len:
+                    best_len = len(sess_norm)
+                    matches = {sess_proj}
+                elif len(sess_norm) == best_len:
+                    matches.add(sess_proj)
         for prefix, name in prefixes:
             if best_len >= 0 and len(prefix) < best_len:
                 break
             if norm == prefix or norm.startswith(prefix + sep):
-                best_len = len(prefix)
-                matches.add(name)
+                if len(prefix) > best_len:
+                    best_len = len(prefix)
+                    matches = {name}
+                elif len(prefix) == best_len:
+                    matches.add(name)
         return next(iter(matches)) if len(matches) == 1 else None
