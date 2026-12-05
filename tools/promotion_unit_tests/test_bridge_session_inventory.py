@@ -1627,8 +1627,16 @@ def test_host_observation_filters_service_and_exact_birth_without_controller_ado
             "purpose": "production", "runtime_root": str(tmp_path), "instance_id": "original",
         },
     ]
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    for index in range(len(records)):
+        (registry / f"{index}.instance").write_text("", encoding="utf-8")
     monkeypatch.setitem(sys.modules, "_inventory_procutil._daemon_instance_store", SimpleNamespace(
         inspect=lambda root: records,
+        registry_root=lambda: registry,
+        _inventory_exists=lambda root: True,
+        _root=lambda root: root,
+        _read=lambda path: dict(records[int(path.stem)]),
     ))
     probes: list[tuple[int, str]] = []
 
@@ -1677,7 +1685,7 @@ def test_host_observation_filters_service_and_exact_birth_without_controller_ado
     }
     (tmp_path / "host-original.json").write_text(json.dumps(state), encoding="utf-8")
     rows, evidence = hosts.registered_hosts()
-    assert probes == [(999, "other"), (123, "native-birth")]
+    assert probes == [(123, "native-birth")]
     assert evidence["availability"] == "available"
     assert rows[0]["handle"] == "host-instance:original"
     assert rows[0]["registration"]["session_id"] is None

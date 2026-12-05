@@ -1,0 +1,9 @@
+{
+  "comment": "Reuse unchanged daemon instance records across observations",
+  "changes": [
+    {
+      "plugin": "libs/agent-procutil",
+      "type": "dev"
+    }
+  ]
+}
