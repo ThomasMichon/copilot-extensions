@@ -57,7 +57,9 @@ validator and consistent with other always-on text:
 
 - Write frontmatter in canonical single-line form: `description:` on one line,
   `alwaysApply: true`/`false` as a bare boolean, and `globs` as a quoted
-  comma-separated string. No block scalars, anchors or multi-line values.
+  comma-separated string. Quote any `description` that contains `: ` or ` #`,
+  starts with a YAML indicator, or would read as a boolean, null or number. No
+  block scalars, anchors or multi-line values; the closing `---` stands alone.
 - Plugin standing policy uses `alwaysApply: true`. Always write `alwaysApply`
   explicitly; `alwaysApply: false` is allowed only as a deliberate opt-in whose
   `description` says `Opt-in`.

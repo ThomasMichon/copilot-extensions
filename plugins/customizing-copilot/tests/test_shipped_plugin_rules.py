@@ -18,10 +18,44 @@ import pytest
 REPO = Path(__file__).resolve().parents[3]
 _PLUGINS_DIR = REPO / "plugins"
 _KNOWN_KEYS = {"description", "alwaysApply", "globs"}
-_FRONTMATTER = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", re.DOTALL)
+_FRONTMATTER = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)(.*)\Z", re.DOTALL)
 _FIELD = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 _MARKDOWN_LINK = re.compile(r"\]\([^)]*\)")
 _BLOCK_SCALARS = {"", "|", ">", "|-", ">-", "|+", ">+"}
+_NON_STRING_PLAIN = re.compile(
+    r"(?i)^(?:true|false|yes|no|on|off|y|n|null|~|[-+]?(?:\d[\d_]*)?\.?\d+(?:e[-+]?\d+)?|[-+]?\.(?:inf|nan))$"
+)
+_PLAIN_INDICATORS = "[]{}&*!|>%@`#,'\""
+
+
+def _string_value(key: str, value: str) -> tuple[str | None, str | None]:
+    """Return (string value, error) for a single-line YAML string scalar.
+
+    Accepts a quoted scalar or a plain scalar from the safe subset that YAML
+    reads unambiguously as a string.
+    """
+    if value in _BLOCK_SCALARS:
+        return None, f"{key!r} must be a non-empty single-line string"
+    if value[0] in "\"'":
+        quote = value[0]
+        inner = value[1:-1]
+        unescaped = inner.replace("''", "") if quote == "'" else re.sub(r"\\.", "", inner)
+        if len(value) < 2 or value[-1] != quote or quote in unescaped:
+            return None, f"{key!r} has an unterminated or malformed quoted string"
+        if not inner.strip():
+            return None, f"{key!r} must be a non-empty single-line string"
+        return inner, None
+    if _NON_STRING_PLAIN.match(value):
+        return None, f"{key!r} must be a string, got non-string YAML value {value!r}; quote it"
+    if (
+        value[0] in _PLAIN_INDICATORS
+        or value[:2] in {"- ", "? ", ": "}
+        or ": " in value
+        or value.endswith(":")
+        or " #" in value
+    ):
+        return None, f"{key!r} is not a plain YAML string; quote it"
+    return value, None
 
 
 def rule_errors(text: str) -> list[str]:
@@ -47,11 +81,13 @@ def rule_errors(text: str) -> list[str]:
     for key in sorted(set(fields) - _KNOWN_KEYS):
         errors.append(f"unknown key {key!r}")
 
-    description = fields.get("description")
-    if description is None:
+    description = None
+    if "description" not in fields:
         errors.append("missing required 'description'")
-    elif description in _BLOCK_SCALARS:
-        errors.append("'description' must be a non-empty single-line string")
+    else:
+        description, error = _string_value("description", fields["description"])
+        if error:
+            errors.append(error)
 
     always_apply = fields.get("alwaysApply")
     if always_apply is None:
@@ -65,9 +101,13 @@ def rule_errors(text: str) -> list[str]:
     elif always_apply != "true":
         errors.append(f"'alwaysApply' must be a bare boolean, got {always_apply!r}")
 
-    globs = fields.get("globs")
-    if globs is not None and (globs in _BLOCK_SCALARS or globs.startswith("[")):
-        errors.append("'globs' must be a single-line comma-separated string")
+    if "globs" in fields:
+        if fields["globs"].startswith("["):
+            errors.append("'globs' must be a single-line comma-separated string")
+        else:
+            _, error = _string_value("globs", fields["globs"])
+            if error:
+                errors.append(error)
 
     if not body.strip():
         errors.append("empty rule body")
@@ -139,8 +179,10 @@ _VALID = "---\ndescription: Standing policy.\nalwaysApply: true\n---\n\nBody.\n"
 def test_valid_rule_passes() -> None:
     assert rule_errors(_VALID) == []
     assert rule_errors(_VALID.replace("---\n\n", 'globs: "src/**, docs/**"\n---\n\n', 1)) == []
-    opt_in = _VALID.replace("Standing policy.", "Opt-in: strict style.")
+    opt_in = _VALID.replace("Standing policy.", '"Opt-in: strict style."')
     assert rule_errors(opt_in.replace("alwaysApply: true", "alwaysApply: false")) == []
+    assert rule_errors(_VALID.replace("---\n\nBody.\n", "---")) != []
+    assert rule_errors(_VALID.replace("\n\nBody.\n", "\nBody.")) == []
 
 
 @pytest.mark.parametrize(
@@ -155,6 +197,14 @@ def test_valid_rule_passes() -> None:
         (_VALID.replace("---\n\n", "globs: [a, b]\n---\n\n", 1), "'globs' must be"),
         (_VALID.replace("---\n\n", "apply: always\n---\n\n", 1), "unknown key 'apply'"),
         (_VALID.replace("Body.", "See [docs](docs/x.md)."), "Markdown link"),
+        (_VALID.replace("\n---\n\n", "\n---not-a-delimiter\n\n", 1), "missing '---' frontmatter"),
+        (_VALID.replace("Standing policy.", "true"), "non-string YAML value"),
+        (_VALID.replace("Standing policy.", "42"), "non-string YAML value"),
+        (_VALID.replace("Standing policy.", "Opt-in: strict style."), "not a plain YAML string"),
+        (_VALID.replace("Standing policy.", "policy # note"), "not a plain YAML string"),
+        (_VALID.replace("Standing policy.", '"unterminated'), "malformed quoted"),
+        (_VALID.replace("---\n\n", "globs: false\n---\n\n", 1), "non-string YAML value"),
+        (_VALID.replace("---\n\n", 'globs: ""\n---\n\n', 1), "'globs' must be a non-empty"),
     ],
 )
 def test_invalid_rule_is_reported(text: str, expected: str) -> None:
