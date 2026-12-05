@@ -21,7 +21,7 @@ _SCRIPTS = (
 )
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
-import instruction_projections as projections  # noqa: E402
+import instruction_projections as projections  # type: ignore[import-not-found]  # noqa: E402  # path-injected script module
 
 _SCANNER_PATH = _SCRIPTS / "scan-customizations.py"
 _scanner_spec = importlib.util.spec_from_file_location(

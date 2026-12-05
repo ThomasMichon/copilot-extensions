@@ -33,8 +33,8 @@ def test_external_collision_warning_does_not_assign_source_work(
 ) -> None:
     scripts = PLUGIN / "skills/reviewing-customizations/scripts"
     monkeypatch.syspath_prepend(str(scripts))
-    import scan_skills
-    from scan_plugin_sources import PluginSource
+    import scan_skills  # type: ignore[import-not-found]  # path-injected script module; project has no import root
+    from scan_plugin_sources import PluginSource  # type: ignore[import-not-found]  # path-injected script module; project has no import root
 
     root = tmp_path / "consumer"
     owned = root / ".github/skills/owned/SKILL.md"
@@ -92,7 +92,7 @@ def test_existing_consumer_checked_in_projection_retirement_rehearsal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.syspath_prepend(str(PLUGIN / "skills/reviewing-customizations/scripts"))
-    import instruction_projections as projections
+    import instruction_projections as projections  # type: ignore[import-not-found]  # path-injected script module; project has no import root
 
     retired = {
         "contribution-boundary", "cross-repo-debug-tracking",
