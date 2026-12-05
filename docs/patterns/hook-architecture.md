@@ -88,16 +88,28 @@ event). Read it before you add or change a hook.
    extension-registered `sessionStart`, `preToolUse`, `postToolUse`, and
    `sessionEnd` callbacks non-blocking, strictly time-bounded, isolated against
    non-critical errors, and cleanly torn down on shutdown or opt-out.
+10. **Keep shared-data critical sections short; never starve hooks on
+    background locks.** Shared-state, record, and SQLite locks guard brief
+    metadata transitions only—never subprocesses, `git` commands, network I/O,
+    or directory scans. Background monitors and reconcilers snapshot under a
+    short lock, compute lock-free, and publish atomically so synchronous
+    `preToolUse`/`postToolUse` hooks do not stall or degrade into
+    `state-lock-busy` policy blindness. Dedicated singleton, cutover, and
+    installation ownership leases remain separate from hot-path state locks.
 
 ## Time budget
 
 `timeoutSec` in `hooks.json` (10-45 s today) is a safety cap for a stuck
-host, not a budget. The design budget is:
+host, not a budget. The host also enforces a hard **1.5 s shutdown budget** on
+deferred `sessionEnd` hooks—any `sessionEnd` hook that spawns cold PowerShell
+plus heavy Python imports (~1.8–2.3 s) gets aborted by Copilot CLI before
+completing deregistration. The design budget is:
 
 | Hook kind | Budget for the hook's own work (after its shell started) |
 |---|---|
 | `preToolUse` / `postToolUse` (runs on every matched tool call) | 50 ms typical, 100 ms worst case |
-| `sessionStart` / `sessionEnd` | 100 ms typical, 250 ms worst case |
+| `sessionStart` | 100 ms typical, 250 ms worst case (for single-hook consolidated `agent-worktrees` pass, warm pass stays well under the remaining hook deadline) |
+| `sessionEnd` (must complete inside the host's 1.5 s shutdown budget including shell startup) | <= 250 ms typical, <= 500 ms worst case; prefer warm IPC or atomic file mark over cold Python imports |
 | Fire-and-forget daemon start | the detached spawn call only (under 30 ms); never the daemon's start-up |
 
 The shell start itself (about 210 ms for `powershell.exe` on Windows, see
@@ -175,8 +187,12 @@ inline `hooks.json` entry), the reason and its status:
   the hook may wait for the result of one call. It is bounded as follows:
   - The hook calls the installed CLI binstub once, synchronously, with a hard
     timeout that the hook itself enforces (2 s for `preToolUse` /
-    `postToolUse`, 5 s for `sessionStart` / `sessionEnd`). The time budget
-    above does not apply to that one call; it applies to the rest of the hook.
+    `postToolUse`, 5 s for `sessionStart`, and <= 1.0 s for `sessionEnd` so
+    shell startup, call execution, and cleanup all complete inside the host's
+    1.5 s total shutdown ceiling). The time budget above does not apply to that
+    one call for `preToolUse`, `postToolUse`, or `sessionStart`, but a
+    `sessionEnd` entry—exception or not—must still finish within the host's
+    1.5 s total shutdown deadline.
   - The binstub returns the decision as the complete hook JSON response on
     stdout. The hook passes it through unchanged and does not parse it.
   - On a missing binstub, a not-ready runtime, a timeout, a non-zero exit or

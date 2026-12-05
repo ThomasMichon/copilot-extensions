@@ -209,6 +209,9 @@ def _tool_progress_sse(active: dict[str, Any], now: float) -> str:
     return f": tool_progress {payload}\n\n"
 
 
+_TERMINAL_STATUSES = frozenset({SessionStatus.STOPPED, SessionStatus.ENDED, SessionStatus.FAILED})
+
+
 def _control_sse(code: str, message: str, **details: Any) -> str:
     """Frame a cursor-neutral subscription control signal."""
     payload = {
@@ -266,7 +269,26 @@ async def _sse_event_stream(  # noqa: ANN001
         return
 
     if mgr is not None:
-        mgr.add_subscriber(session.session_id)
+        # Count on this exact object: the registry may already hold a replacement.
+        session.subscriber_count += 1
+    reported_status = getattr(getattr(session, "status", None), "value", None)
+    seen_refresh = getattr(session, "refreshed_status", None)
+
+    def _status_notice(delivered: list[Any]) -> str | None:
+        # An inherited refresh's status (e.g. ENDED) need not have a durable event. Report only a
+        # status a refresh applied, once caught up; id-less frames stay off cursor-controlled streams.
+        nonlocal reported_status, seen_refresh
+        for e in delivered:
+            if e.event == "session_state_changed" and e.data.get("status"):
+                reported_status = e.data["status"]
+        refreshed = getattr(session, "refreshed_status", None)
+        if signal_gaps or refreshed is None or refreshed == seen_refresh or session.event_log.latest_id > cursor:
+            return None
+        seen_refresh, status = refreshed, refreshed[1]
+        if status not in _TERMINAL_STATUSES or status is not session.status or status.value == reported_status:
+            return None
+        reported_status = status.value
+        return f"event: session_status\ndata: {json.dumps({'data': {'status': status.value}})}\n\n"
 
     def _shutting_down() -> bool:
         return bool(server is not None and getattr(server, "should_exit", False))
@@ -307,6 +329,9 @@ async def _sse_event_stream(  # noqa: ANN001
                         await wait_task
                     return
             wait_result = wait_task.result()
+            if getattr(session.event_log, "source_unavailable", False) is True:
+                yield _control_sse("source_unavailable", "the inherited event source is no longer available")
+                return
             if (
                 isinstance(wait_result, tuple)
                 and len(wait_result) == 2
@@ -372,6 +397,9 @@ async def _sse_event_stream(  # noqa: ANN001
                     data = json.dumps(event_payload)
                     yield f"id: {evt.id}\nevent: {evt.event}\ndata: {data}\n\n"
                     cursor = evt.id
+            if notice := _status_notice(events):
+                yield notice
+            if events or notice:
                 continue
             # Quiet period -- cursor-neutral liveness beat.
             active = session.event_log.active_tool_call()
@@ -381,7 +409,9 @@ async def _sse_event_stream(  # noqa: ANN001
                 yield ": heartbeat\n\n"
     finally:
         if mgr is not None:
-            mgr.remove_subscriber(session.session_id)
+            session.subscriber_count = max(0, session.subscriber_count - 1)
+            if session.subscriber_count == 0:
+                session.touch()
 
 
 def _session_info(s: Session, manager: SessionManager | None = None) -> SessionInfo:
@@ -1028,6 +1058,11 @@ async def wait_for_attention(
 
     deadline = time.monotonic() + timeout_seconds
     while True:
+        if session.event_log.source_unavailable:
+            raise HTTPException(
+                status_code=410,
+                detail={"code": "source_unavailable", "message": "The inherited event source is gone"},
+            )
         after = session.event_log.latest_id
         try:
             result = evaluate_owned_attention(

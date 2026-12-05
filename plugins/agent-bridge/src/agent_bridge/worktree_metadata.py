@@ -14,12 +14,13 @@ from fastapi.responses import JSONResponse
 
 from .acquisition_contract import AcquisitionRefused
 from .acquisition_executor import executor
+from .discovery_sources import incomplete_owner_sources
 
 CAPABILITY = "worktree_metadata_hydration"
 
 
-def _refuse(reason: str, detail: str, *, status: int = 409) -> HTTPException:
-    return HTTPException(status, detail={"reason": reason, "detail": detail})
+def _refuse(reason: str, detail: str, *, status: int = 409, **evidence: Any) -> HTTPException:
+    return HTTPException(status, detail={"reason": reason, "detail": detail, **evidence})
 
 
 async def hydrate(worktree_id: str, request: Any) -> JSONResponse:
@@ -40,6 +41,7 @@ async def hydrate(worktree_id: str, request: Any) -> JSONResponse:
     if discovered["discovery"].get("completeness") != "complete":
         raise _refuse(
             "target_inventory_incomplete", "Discovery cannot exclude another workspace owner", status=503,
+            **incomplete_owner_sources(discovered["discovery"]),
         )
     candidates = [
         (owner, entry.path)

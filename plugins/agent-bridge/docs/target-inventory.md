@@ -1161,6 +1161,14 @@ in-memory ownership refuses rather than duplicating that persisted record.
 Changed or ambiguous heads/workspaces, pending handoffs, live transport custody,
 incomplete Host inventory and launch holds retain explicit refusals. A listed
 workspace without a usable head is not permission to create another conversation.
+A `target_inventory_incomplete` refusal, from this route or CLI target
+resolution, stays fail-closed but names what kept discovery incomplete:
+`incomplete_sources` lists up to 32 sources, sorted by name, with their bounded
+`completeness`, `availability`, `freshness` and `diagnostic` codes, and
+`incomplete_sources_omitted` counts the rest. When no owner explains the
+refusal, the entry names the `worktrees` inventory itself. The daemon log
+records each failed source's diagnostic code, such as `source-stale`, and its
+exception type, never the exception text.
 Both Python operations qualify the actual receiver on each transport attempt.
 Metadata POSTs are not automatically replayed after an unconfirmed response;
 unsupported older receivers refuse before mutation. CLI target discovery,

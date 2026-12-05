@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import stat
 import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
     from configuration_layers import LayerOwner
@@ -220,6 +227,141 @@ def save_global_config(data: dict[str, Any]) -> None:
     path = _global_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+NATIVE_CONFIG_LOCK_TIMEOUT = 10.0
+_F = TypeVar("_F", bound=Callable[..., Any])
+# Non-blocking lock refusals: flock reports EAGAIN/EWOULDBLOCK, msvcrt EACCES/EDEADLOCK.
+_LOCK_CONTENTION_ERRNOS = frozenset(
+    code for code in (
+        errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, getattr(errno, "EDEADLOCK", None),
+    ) if code is not None
+)
+
+
+class NativeConfigLockBusy(RuntimeError):
+    """Another agent-vault writer held the native-config lock past the timeout."""
+
+
+def _try_lock(fd: int, *, release: bool = False) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK if release else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN if release else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextmanager
+def native_config_lock() -> Iterator[None]:
+    """Serialize native-config read/modify/publish across agent-vault writers.
+
+    The lock is keyed by the resolved target, so a symlinked selection and a
+    direct selection of the same file contend for one lock.
+    """
+    path = _global_config_path()
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + NATIVE_CONFIG_LOCK_TIMEOUT
+    with open(target.with_name(target.name + ".lock"), "a+b") as handle:
+        while True:
+            try:
+                _try_lock(handle.fileno())
+                break
+            except OSError as exc:
+                if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise NativeConfigLockBusy(
+                        f"{path}: another native configuration writer is active",
+                    ) from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _try_lock(handle.fileno(), release=True)
+
+
+def _with_native_config_lock(func: _F) -> _F:
+    @wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with native_config_lock():
+            return func(*args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _preserve_access(source: Path, replacement: Path) -> None:
+    """Give an atomic replacement the existing file's mode and POSIX ownership."""
+    info = source.stat()
+    if hasattr(os, "chown"):
+        current = replacement.stat()
+        if (current.st_uid, current.st_gid) != (info.st_uid, info.st_gid):
+            try:
+                os.chown(replacement, info.st_uid, info.st_gid)
+            except PermissionError as exc:
+                raise RuntimeError(
+                    f"{source}: cannot preserve ownership on publication; not overwritten",
+                ) from exc
+    os.chmod(replacement, stat.S_IMODE(info.st_mode))
+
+
+@_with_native_config_lock
+def ensure_global_config_default(key: str, value: Any) -> dict[str, Any]:
+    """Publish ``key`` to the selected native file only when it is absent.
+
+    Present values (including falsy ones), unrelated keys and environment
+    overrides are never touched. A malformed present file is refused instead
+    of being replaced, and publication through a symbolic link is refused
+    so the link is never replaced by an independent file. The whole
+    transaction holds ``native_config_lock``;
+    a change by an editor outside that lock is refused when detected before
+    publication, which is best-effort rather than a guarantee.
+    """
+    path = _global_config_path()
+    original: bytes | None = None
+    data: dict[str, Any] = {}
+    if path.exists():
+        original = path.read_bytes()
+        try:
+            loaded = json.loads(original.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"{path}: invalid configuration: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"{path}: top-level configuration must be an object")
+        data = loaded
+    result: dict[str, Any] = {"path": str(path), "key": key}
+    if key in data:
+        result.update(status="preserved", value=data[key])
+        return result
+    if path.is_symlink():
+        raise RuntimeError(
+            f"{path}: refusing to publish through a symbolic link; edit its target instead",
+        )
+    data[key] = value
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if original is not None:
+            _preserve_access(path, temp)
+        current = path.read_bytes() if path.exists() else None
+        if current != original:
+            raise RuntimeError(
+                f"{path}: configuration changed during publication; not overwritten",
+            )
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    result.update(status="published", value=value)
+    return result
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -605,6 +747,7 @@ def list_vaults() -> dict[str, dict[str, Any]]:
     return _vault_registry(load_global_config())
 
 
+@_with_native_config_lock
 def add_vault(
     name: str,
     kpdb: str,
@@ -636,6 +779,7 @@ def add_vault(
     save_global_config(data)
 
 
+@_with_native_config_lock
 def set_default_vault(name: str) -> None:
     """Set the global default vault by name."""
     clean_name = name.strip()
@@ -646,6 +790,7 @@ def set_default_vault(name: str) -> None:
     save_global_config(data)
 
 
+@_with_native_config_lock
 def remove_vault(name: str) -> None:
     """Remove a named vault from the global registry."""
     clean_name = name.strip()

@@ -138,9 +138,13 @@ using the `sessionId` supplied in the hook's own stdin payload. The write:
 - is contained beneath the exact session's `session-state` root -- no
   symlink/reparse escape, no path outside `instructions/<plugin>/`;
 - uses the plugin's own topic-scoped subpath so two plugins never collide;
-- overwrites deterministically on every `sessionStart` invocation (fresh or
-  resume), so the content reflects the current live state rather than a stale
-  snapshot from an earlier launch;
+- overwrites deterministically on each `sessionStart` invocation (fresh or
+  resume) — using either a fresh live computation (for live-state plugins such
+  as `agent-dispatch`, `ai-attribution`, `budget-guidance`, `context-handoff`)
+  or an input-keyed TTL cache hit keyed on `(plugin, version, cwd)` (for
+  stable repo/machine-scoped plugins such as `agent-codespaces`,
+  `agent-index`, `agent-ssh`, bypassing cache on explicit refresh) — so the
+  session file stays accurate without launching redundant cold subprocesses;
 - stays within a bounded size (recommend the same 4 KiB per-file guidance as
   the static projection budget) -- this is a targeted per-session fact sheet,
   not a spill dump.
@@ -206,14 +210,17 @@ first, not a delivery-mechanism failure.
 ### 4. Current and future dynamic convergence
 
 The current reliable delivery path is the checked-in static pointer plus the
-exact-session guidance file above. A custom aggregation, rendezvous, cache, or
-spill authority is not part of this pattern and must not be recreated beside
-the host. Native host-composed `additionalContext` is the only future dynamic
-convergence path: it may become preferred after upstream behavior is proven at
-the supported version floor, but no current guidance may depend on its arrival.
-Until then, every plugin delivering guidance a harness depends on must implement
-the static-pointer plus session-folder-file pattern and emit no model context
-from its writer hook.
+exact-session guidance file above. A competing delivery channel, custom
+rendezvous, or spill authority is not part of this pattern and must not be
+recreated beside the host (bounded input-keyed disk caching of stable
+repo/machine-scoped plugin outputs inside the consolidated runner is a
+compute optimization for writing that exact session file, not a second
+delivery channel). Native host-composed `additionalContext` is the only future
+dynamic convergence path: it may become preferred after upstream behavior is
+proven at the supported version floor, but no current guidance may depend on
+its arrival. Until then, every plugin delivering guidance a harness depends on
+must implement the static-pointer plus session-folder-file pattern and emit no
+model context from its writer hook.
 
 ## Rationale
 

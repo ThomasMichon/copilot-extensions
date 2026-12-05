@@ -216,6 +216,8 @@ The separately selected [reviewer-action capability](REVIEWER.md) adds
 `next-actions` and finite local SSE subscriptions under this same envelope.
 Every continuing target also accepts the read-only
 [`audit` operation](REVIEWER.md#operator-audit).
+Activity-enabled targets additionally advertise read-only
+[`worklists`](REVIEWER.md#dispatcher-worklists) for scoped actor and dispatcher views.
 
 ### Original-request recovery
 

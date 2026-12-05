@@ -174,11 +174,14 @@ def test_reviewer_selection_refuses_event_only_page_cursor_support(
 
 
 @pytest.mark.parametrize("feature", ["absent", "other-protocol", "forge-reads", "current"])
+@pytest.mark.parametrize("operation", ["audit", "worklists"])
 def test_audit_requires_the_running_peer_to_advertise_audit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature: str, operation: str,
 ) -> None:
     audit: dict[str, Any] = {
-        "protocol": "agent-pull-requests.repository-audit/v1", "effects": "none", "forge_reads": False,
+        "protocol": f"agent-pull-requests.repository-{operation}/v1", "effects": "none", "forge_reads": False,
+        "storage": "repository_activity_version:1", "page_cursor": "projection-sha256",
+        "roles": ["author", "reviewer"],
     }
     if feature == "other-protocol":
         audit["protocol"] = "agent-pull-requests.repository-audit/v0"
@@ -190,7 +193,7 @@ def test_audit_requires_the_running_peer_to_advertise_audit(
         "forge_writes": False, "task_emissions": False,
     }
     if feature != "absent":
-        selection["audit"] = audit
+        selection[operation] = audit
     calls: list[tuple[str, str]] = []
 
     def respond(
@@ -204,12 +207,30 @@ def test_audit_requires_the_running_peer_to_advertise_audit(
     monkeypatch.setattr(LocalClient, "_http", respond)
     client = LocalClient(tmp_path / "socket", "test", "repo")
     if feature == "current":
-        assert client.request("audit", {})["protocol"] == audit["protocol"]
-        assert calls == [("GET", "capabilities"), ("POST", "audit")]
+        assert client.request(operation, {})["protocol"] == audit["protocol"]
+        assert calls == [("GET", "capabilities"), ("POST", operation)]
         return
-    with pytest.raises(LocalClientError, match="audit profile unsupported"):
-        client.request("audit", {})
+    with pytest.raises(LocalClientError, match=f"{operation} profile unsupported"):
+        client.request(operation, {})
     assert calls == [("GET", "capabilities")]
+
+
+def test_author_audit_cli_preserves_requested_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def request(_self: LocalClient, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append((operation, payload))
+        return {}
+
+    monkeypatch.setattr(LocalClient, "request", request)
+    assert main([
+        "audit", "--socket", str(tmp_path / "socket"), "--namespace", "test", "--target", "repo",
+        "--number", "7", "--max-age-seconds", "17",
+    ]) == 0
+    capsys.readouterr()
+    assert calls == [("audit", {"number": 7, "max_age_seconds": 17})]
 
 
 def test_actual_local_profile_adopts_and_queries_without_query_triggered_provider_reads(
@@ -287,6 +308,22 @@ def test_actual_local_profile_adopts_and_queries_without_query_triggered_provide
             assert code == 0 and audited["members"] == 2
             assert audited["pull"]["facts"]["head_sha"] == "a" * 40
             assert [row["action"] for row in audited["reviewer"]["next_actions"]] == ["initial_verdict"]
+            code = await asyncio.to_thread(main, [
+                "worklists", "--socket", str(selected.repositories.socket_path),
+                "--namespace", "test", "--target", "repo-github", "--role", "reviewer",
+                "--reviewer", "review-app[bot]",
+            ])
+            worklists = json.loads(capsys.readouterr().out)
+            assert code == 0 and worklists["total"] == 2
+            assert worklists["next_action"]["pr"] == 7
+            assert [row["pr"] for row in worklists["actors"][0]["items"]] == [7, 8]
+            code = await asyncio.to_thread(main, [
+                "worklists", "--socket", str(selected.repositories.socket_path),
+                "--namespace", "test", "--target", "repo-github", "--role", "author",
+            ])
+            authors = json.loads(capsys.readouterr().out)
+            assert code == 0 and authors["counts"]["waiting"] == 2
+            assert authors["next_action"] is None
             assert log.read_bytes() == calls and selected.store().path.read_bytes() == persisted
             assert not service.gateway.workspaces and not service.gateway.attention
         finally:

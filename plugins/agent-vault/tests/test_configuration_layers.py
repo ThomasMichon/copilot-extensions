@@ -444,6 +444,7 @@ def test_native_invocation_contract_is_read_only(monkeypatch: pytest.MonkeyPatch
             *(["key-attachment-exclusive-export-v1"] if os.name == "posix" else []),
             "service-cache-maintenance-v1",
             "native-password-lifetime-policy-v1",
+            "native-password-lifetime-ensure-default-v1",
         ],
     }
 

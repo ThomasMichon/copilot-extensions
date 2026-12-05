@@ -28,12 +28,14 @@ from .config import SOCKET_PATH, ResolvedVault
 from .command_transport import startup_ping
 from .credential_reads import cmd_get as cmd_get, legacy_cache_entry
 from .mutation_client import _ensure_unlocked_service as _ensure_unlocked_service, ordinary_mutation
+from .password_lifetime import register as register_password_policy
 from .prompt import prompt_password as gui_prompt_password
 from .terminal_input import (
     _has_controlling_tty as _has_controlling_tty,
     _read_password_from_tty as _read_password_from_tty,
 )
 from .transport_binding import MutationBinding
+from .vault_registry_cli import cmd_vault_add as cmd_vault_add, register as register_vault_registry
 from .winpipe import pipe_send
 
 if TYPE_CHECKING:
@@ -1132,37 +1134,6 @@ def cmd_vault_list(args: Any) -> int:
     return 0
 
 
-def cmd_vault_add(args: Any) -> int:
-    # A relative database path names the caller's directory, but the global
-    # settings resolve relative paths against their own directory: anchor it.
-    kpdb = args.kpdb
-    if kpdb and not os.path.isabs(os.path.expandvars(os.path.expanduser(kpdb))):
-        kpdb = os.path.abspath(kpdb)
-    config.add_vault(args.name, kpdb, group=args.group, port=args.port)
-    print(f"Vault added: {args.name}")
-    return 0
-
-
-def cmd_vault_set_default(args: Any) -> int:
-    try:
-        config.set_default_vault(args.name)
-    except KeyError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    print(f"Default vault: {args.name}")
-    return 0
-
-
-def cmd_vault_remove(args: Any) -> int:
-    try:
-        config.remove_vault(args.name)
-    except KeyError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    print(f"Vault removed: {args.name}")
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int | None:
     from .invocation import invoke_cli
     return invoke_cli(_main, sys.argv[1:] if argv is None else argv)
@@ -1406,6 +1377,7 @@ def _main(argv: list[str] | None = None) -> int | None:
     register_inspect(sub)
     register_prepare(sub)
     register_verify(sub)
+    register_password_policy(sub)
 
     p = sub.add_parser("vault", help="Manage named vaults")
     vault_sub = p.add_subparsers(dest="vault_command")
@@ -1414,20 +1386,7 @@ def _main(argv: list[str] | None = None) -> int | None:
     vp.add_argument("--json", action="store_true", help="Print JSON")
     vp.set_defaults(func=cmd_vault_list)
 
-    vp = vault_sub.add_parser("add", help="Add or update a named vault")
-    vp.add_argument("name", help="Vault name")
-    vp.add_argument("--kpdb", required=True, help="KeePass database path")
-    vp.add_argument("--group", help="Default group")
-    vp.add_argument("--port", type=int, help="Service TCP port")
-    vp.set_defaults(func=cmd_vault_add)
-
-    vp = vault_sub.add_parser("set-default", help="Set the default vault")
-    vp.add_argument("name", help="Vault name")
-    vp.set_defaults(func=cmd_vault_set_default)
-
-    vp = vault_sub.add_parser("remove", help="Remove a named vault")
-    vp.add_argument("name", help="Vault name")
-    vp.set_defaults(func=cmd_vault_remove)
+    register_vault_registry(vault_sub)
 
     from .extensions import get_registry
     get_registry().apply_cli_commands(sub)

@@ -542,13 +542,17 @@ boundary; local reachability alone is not authorization. Trust authorized agents
 to make reasonable decisions within their delegated scope.
 
 For additional hardening, name the concrete threat or failure, the affected
-boundary or operation, and why the benefit outweighs complexity, latency, recovery and
-interoperability costs. An imagined equally privileged hostile local agent is
-not sufficient justification by itself. Keep economical evidence: cheap revision
-identifiers can prevent stale actions, and hashes or receipts can detect real
-corruption or establish reliable ownership. Do not add exact-hash/exact-head
-attestation or chained receipts to routine already-authorized IPC without a
-specific need that simpler checks cannot meet.
+boundary or operation, and why the benefit outweighs complexity, latency, CPU,
+lock-contention, recovery, and interoperability costs. An imagined equally
+privileged hostile local agent is not sufficient justification by itself, and
+"safety" checks that cause timeouts, lock starvation, or process-spawn storms
+break reliability rather than protect it. Keep economical evidence: cheap
+revision identifiers can prevent stale actions, and hashes or receipts can
+detect real corruption or establish reliable ownership. Do not add
+exact-hash/exact-head attestation, uncached per-call re-scans, coarse locks
+held across I/O or subprocesses, or chained receipts to routine
+already-authorized paths without a specific need that simpler checks cannot
+meet.
 
 This is a design and review criterion, not permission to remove existing checks.
 Preserve authorization, consent, privacy, destructive/data-loss safeguards,
@@ -625,11 +629,27 @@ closure event is not by itself evidence that an agent called an issue-close API.
 
 ### Performance impact (launch, hook and repeated-work changes)
 
-Include a Performance impact statement for launch/callback/hook/repeated-scan
-or process-producing changes: caller/frequency, workload cardinality, blocking
-stages, process/network/tree/history work, evidence reuse/invalidation and
-reproducible measurement. Follow
+Include a Performance impact statement for launch/callback/hook/repeated-scan,
+state-lock, or process-producing changes: caller/frequency, workload
+cardinality, blocking stages, process/network/tree/history work, lock scope,
+evidence reuse/invalidation/backoff, and reproducible measurement. Follow
 [performance measurement](docs/patterns/performance-measurement.md).
+Avoid adding slowness in the name of safety:
+- Never hold a shared-state, record, or SQLite critical-section lock across
+  subprocesses, Git, network I/O, or directory walks (snapshot under a short
+  lock, compute lock-free, commit atomically or with CAS); keep dedicated
+  singleton, cutover, and installation ownership leases separate from hot-path
+  state locks.
+- Cache repeated discovery, slot resolution, and classification results behind
+  TTL + mtime/generation fingerprints, and apply backoff to persistently
+  failing or timing-out targets instead of spinning on every poll cycle.
+- Batch lookups into one cached or published map read instead of spawning one
+  CLI subprocess per repo, worktree, or provider; consolidate cross-plugin
+  `sessionStart` work into `agent-worktrees`' single pass rather than adding
+  per-plugin hooks; and avoid multi-hop shell wrapper chains
+  (`cmd -> pwsh -> python`) on hot or polling paths.
+- Keep `preToolUse`/`postToolUse` narrow and keep `sessionEnd` well inside the
+  host's 1.5 s shutdown budget.
 Pure work-count checks belong in required unit CI; native cold/warm composition
 belongs to an explicitly selected integration lane. Report unavailable
 measurements honestly rather than inferring a pass from unit tests, watchdogs

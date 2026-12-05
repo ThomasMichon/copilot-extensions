@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import importlib.util
 import subprocess
+import sys
 import time
 
 import pytest
@@ -197,6 +198,206 @@ def test_first_engine_migration_uses_published_selector(tmp_path: Path, selector
     (tmp_path / selector).write_text("2.0.0\n")
     assert daemon.engine_venv_python(tmp_path) == candidate
     assert legacy.read_bytes() == b"legacy"
+
+
+def _manager_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An apps root whose running agent-index slot carries Manager's bootstrap resolver."""
+    apps = tmp_path / "apps"
+    slot = apps / "agent-index/versions/1.0.0"
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir(parents=True)
+    (slot / ".venv").mkdir()
+    (slot / "application.json").write_text(json.dumps({"name": "agent-index"}))
+    _stage_engine_resolver(bootstrap)
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
+    monkeypatch.delenv("AGENT_INDEX_ENGINE_HOME", raising=False)
+    monkeypatch.delenv("AGENT_INDEX_ENGINE_HOST", raising=False)
+    return apps
+
+
+def _legacy_health(legacy: Path, pid: int) -> dict[str, object]:
+    return {"status": "ok", "pid": pid, "python_executable": str(legacy / "venv/bin/python")}
+
+
+def _manager_engine_slot(root: Path, version: str) -> Path:
+    slot = root / "versions" / version
+    py = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    py.parent.mkdir(parents=True)
+    py.write_bytes(b"")
+    (slot / ".install-complete.json").write_text(json.dumps({
+        "version": version, "completed_at": "2026-12-01T00:00:00Z",
+        "pid": 1, "payload_hash": "b" * 64,
+    }))
+    (root / "current-version").write_text(version + "\n")
+    return py
+
+
+def test_manager_recorded_engine_slot_is_preferred(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    root = apps / daemon.ENGINE_APPLICATION
+    selected = _manager_engine_slot(root, "0.1.0")
+    monkeypatch.setattr(daemon, "health", lambda host, port: {"status": "unreachable"})
+    assert not (root / "versioned_runtime.py").exists()
+    assert daemon.engine_home() == root
+    assert daemon.engine_venv_python() == selected
+    report = daemon.status()
+    assert report["engine_home"] == str(root)
+    assert report["venv_python"] == str(selected)
+    assert report["provisioned"] is True
+
+
+def test_selected_engine_without_resolver_fails_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    (apps / "agent-index/versions/1.0.0/.runtime-bootstrap/versioned_runtime.py").unlink()
+    root = apps / daemon.ENGINE_APPLICATION
+    _manager_engine_slot(root, "0.1.0")
+    with pytest.raises(FileNotFoundError, match="resolver is unavailable") as missing:
+        daemon.engine_venv_python(root)
+    assert str(root / "versioned_runtime.py") in str(missing.value)
+    assert str(apps / "agent-index/versions/1.0.0/.runtime-bootstrap/versioned_runtime.py") in str(missing.value)
+
+
+def test_selector_directory_does_not_record_manager_engine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    (apps / daemon.ENGINE_APPLICATION / "current-version").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    assert daemon.manager_engine_home() is None
+    assert daemon.engine_home() == tmp_path / "home/.agent-index/engine"
+
+
+def test_stop_and_status_find_live_legacy_engine_after_manager_selection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    root = apps / daemon.ENGINE_APPLICATION
+    _manager_engine_slot(root, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    live = {4242}
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid in live)
+    probes: list[object] = []
+
+    def observe(host: str, port: int) -> dict[str, object]:
+        probes.append(host)
+        return _legacy_health(legacy, 4242) if live else {}
+
+    monkeypatch.setattr(daemon, "health", observe)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: live.clear())
+    monkeypatch.setattr(os, "kill", lambda _pid, _sig: live.clear())
+    assert daemon.engine_home() == root
+    report = daemon.status()
+    assert report["engine_home"] == str(root)
+    assert (report["pid"], report["pid_alive"]) == (4242, True)
+    assert len(probes) == 1
+    assert daemon.stop() == "stopped (pid 4242)"
+    assert not live and not daemon._pid_file(legacy).exists()
+    assert daemon.stop() == "not running"
+
+
+@pytest.mark.parametrize("served", [
+    {"status": "ok", "pid": 9999, "python_executable": "LEGACY"},
+    {"status": "unreachable"},
+    {"status": "ok", "pid": 4242},
+    {"status": "ok", "pid": 4242, "python_executable": "/elsewhere/venv/bin/python"},
+])
+def test_legacy_pid_not_serving_endpoint_is_never_adopted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, served: dict[str, object],
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    if served.get("python_executable") == "LEGACY":
+        served = _legacy_health(legacy, 9999)
+    killed: list[object] = []
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(daemon, "health", lambda host, port: served)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: killed.append(a))
+    monkeypatch.setattr(os, "kill", lambda *a: killed.append(a))
+    assert daemon.status()["pid"] is None
+    assert daemon.stop() == "not running"
+    assert not killed and daemon._pid_file(legacy).exists()
+
+
+def test_stop_revalidates_legacy_endpoint_before_terminating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    answers = iter([_legacy_health(legacy, 4242), _legacy_health(legacy, 9999)])
+    killed: list[object] = []
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(daemon, "health", lambda host, port: next(answers))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: killed.append(a))
+    monkeypatch.setattr(os, "kill", lambda *a: killed.append(a))
+    assert daemon.stop() == "not running"
+    assert not killed and daemon._pid_file(legacy).exists()
+
+
+def test_remote_endpoint_pid_collision_never_adopts_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", "host.docker.internal")
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    killed: list[object] = []
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(daemon, "health", lambda host, port: _legacy_health(legacy, 4242))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: killed.append(a))
+    monkeypatch.setattr(os, "kill", lambda *a: killed.append(a))
+    assert daemon.status()["pid"] is None
+    assert daemon.stop() == "not running"
+    assert not killed and daemon._pid_file(legacy).exists()
+
+
+def test_explicit_engine_home_overrides_manager_slot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOME", str(tmp_path / "explicit"))
+    assert daemon.engine_home() == tmp_path / "explicit"
+
+
+def test_unrecorded_manager_engine_falls_back_to_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    (apps / daemon.ENGINE_APPLICATION / "versions/0.1.0").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    assert daemon.manager_engine_home() is None
+    assert daemon.engine_home() == tmp_path / "home/.agent-index/engine"
+
+
+def test_missing_manager_and_legacy_engine_keeps_provisioning_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _manager_apps(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setattr(daemon, "is_healthy", lambda host, port: False)
+    with pytest.raises(FileNotFoundError, match="durable engine venv not found"):
+        daemon.start()
 
 
 def test_engine_endpoint_env(monkeypatch: pytest.MonkeyPatch) -> None:

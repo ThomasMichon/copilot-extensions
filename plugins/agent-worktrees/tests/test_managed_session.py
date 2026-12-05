@@ -272,7 +272,7 @@ def instrument_native_transport(source: str) -> str:
         ("rpc-context", "    if (-not (Test-PostToolDiscoveryContext -Discovery $endpoint -RuntimeRoot $runtime)) {", False),
         ("rpc-dispatch", "    return Invoke-ResidentPostTool -Endpoint $endpoint -PayloadJson $payload -Kind $Kind -ValidatedContext", False),
         ("rpc-entry", "    $timer = [Diagnostics.Stopwatch]::StartNew()", True),
-        ("rpc-payload", "    $payload = ConvertFrom-PostToolJson $PayloadJson", True),
+        ("rpc-payload", "    if ($null -eq $payload -or", False),
         ("rpc-elevation", "        } finally { $identity.Dispose() }", True),
         ("rpc-encoded", '    $bytes = $utf8.GetBytes((ConvertTo-PostToolJson $request) + "`n")', True),
         ("rpc-connected", "        $offset = 0", False),
@@ -329,7 +329,7 @@ def qualify_complete_native_entry(
          "[bool]$WriteProof = $false, [string]$ShellCommand, [object]$ShellArguments, [object[]]$ShellBatch",
          "source-proof"),
         ("post-tool-hook.ps1", "Invoke-SelectedResidentToolHook",
-         "[string]$Kind, [string]$Raw, [bool]$PreparedMembership = $false", "policy"),
+         "[string]$Kind, [string]$Raw, [bool]$PreparedMembership = $false, [object]$DecodedPayload", "policy"),
     ):
         declaration = f"function {name}"
         assert instrumented[filename].count(declaration) == 1
@@ -358,7 +358,7 @@ function Read-PreToolJson([string]$Path, [int]$Limit) {
     return FixtureOriginalReadPreToolJson $Path $Limit
 }
 function FixtureOriginalReadPreToolJson""", 1)
-        statement = '            $text = [IO.File]::ReadAllText($path, $utf8).Replace("`r`n", "`n")'
+        statement = '            $text = (Read-PreToolText $path 131072 $true).Replace("`r`n", "`n")'
         assert source.count(statement) == 1
         instrumented["pre-tool-hook.ps1"] = source.replace(
             statement, "            $global:batchSourceReads++\n" + statement, 1,

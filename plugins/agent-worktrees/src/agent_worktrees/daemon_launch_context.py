@@ -9,6 +9,13 @@ import shutil
 from typing import Protocol
 
 
+# A fresh-environment refresh (the caller enables it on Windows) would otherwise replace
+# these with the OS account's values, re-pointing an app-slot resident at another profile.
+_PROFILE_KEYS = frozenset({
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+})
+
+
 class FreshReader(Protocol):
     def __call__(self, *, overrides: Mapping[str, str]) -> dict[str, str]: ...
 
@@ -67,18 +74,24 @@ def windowless(python: str, select: Callable[[str], str]) -> str:
 def build(
     inherited: Mapping[str, str], *, refresh: bool, fresh: FreshReader, git: GitReader,
     auth_excluded: Collection[str], scoped: Sequence[str], paths: Sequence[str],
+    app_slot: Callable[[], object | None] | None = None,
 ) -> dict[str, str]:
     """Apply the caller's current case-insensitive selectors and exclusions.
 
     The resident retains installation context and plugin-root selectors:
-    dropping them can redirect a cell to the legacy runtime root. Session IDs
-    and credential exclusions apply after fresh OS data and overrides merge.
+    dropping them can redirect a cell to the legacy runtime root. A refresh
+    consults ``app_slot``; when it reports an application slot, the resident
+    also keeps the profile whose footprint selection admitted it, rather
+    than re-reading another profile's selector.
+    Session IDs and credential exclusions apply after fresh OS data and
+    overrides merge.
     One-operation configuration reports never become resident context.
     Path-valued selectors are anchored before changing the child's cwd.
     """
     env = dict(inherited)
     if refresh:
         prefixes = ("AGENT_", "COPILOT_", "PSMUX_", "TMUX_", "UV_", "PYTHON")
+        keep_profile_env = app_slot is not None and app_slot() is not None
         overrides = {
             key: value for key, value in env.items()
             if key.upper().startswith(prefixes)
@@ -86,6 +99,7 @@ def build(
                 "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "TMUX", "PSMUX", "WORKTREE_MANAGER_ROOT",
                 "GH_CONFIG_DIR", "GH_HOST",
             }
+            or (keep_profile_env and key.upper() in _PROFILE_KEYS)
         }
         _, mux = monitor_mux(env)
         if mux:

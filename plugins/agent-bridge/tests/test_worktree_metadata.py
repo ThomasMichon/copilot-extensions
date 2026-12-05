@@ -129,6 +129,10 @@ async def test_hydration_requires_complete_owner_discovery(metadata_boundary: An
     detail = held.value.detail
     assert isinstance(detail, dict)
     assert detail["reason"] == "target_inventory_incomplete"
+    assert detail["incomplete_sources"] == [{
+        "source": "hidden", "completeness": "incomplete",
+        "freshness": "unknown", "diagnostic": "unavailable",
+    }]
     assert not bound.calls
     assert not bound.manager.list_sessions()
     bound.manager.start_session.assert_not_called()

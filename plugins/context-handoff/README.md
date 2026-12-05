@@ -1022,7 +1022,7 @@ thresholds:
   soft_percent: 65
   hard_tokens: 75000
   force_percent: 78
-event_log:          # session events.jsonl size signal (whole MiB)
+event_log:          # legacy keys, accepted but no longer used for rollover
   advisory_mb: 50
   rollover_mb: 100
 ```
@@ -1063,27 +1063,22 @@ percent-based tiers remain unknown, while absolute-token tiers still work.
 
 ### Session event-log size
 
-Independently of the token window, the extension watches the current
-session's `events.jsonl` (under `~/.copilot/session-state/<session-id>/`).
-Long-lived sessions can grow that log to hundreds of MB or more, and the
-CLI's per-turn bookkeeping (`turn_end`) slows measurably as it grows --
-most visibly on Windows, where sessions of ~500 MB showed turn_end gaps of
-several seconds while sessions under ~50 MB stayed near 10 ms. Compaction
-and a context-only rollover that keeps the same session id do not shrink it.
+Explicit pressure-control requests report the current session's `events.jsonl`
+size (under `~/.copilot/session-state/<session-id>/`) as a read-only diagnostic.
+`/handoff-pressure status` takes a fresh `stat()`; other pressure-control actions
+may reuse a recent result. An unknown or unreadable file reports `size unknown`.
+The file is never read, rotated, truncated or edited by this diagnostic.
 
-| Size (default) | Behavior |
-|----------------|----------|
-| `event_log.advisory_mb` (50 MB) | One advisory nudge: plan to continue in a fresh session at a clean boundary |
-| `event_log.rollover_mb` (100 MB) | One rollover nudge (warning): hand off to a fresh session now via `save_handoff_prompt` + `trigger_handoff`, or start a new session and resume from a checkpoint |
+**File size does not trigger prompts, handoffs or session rollover in any mode.**
+Usage updates and idle boundaries do not probe it. Large history files can be
+useful evidence when investigating CLI performance, but are not a reason to
+require a new session. Token/context-pressure handling is unchanged.
 
-The check is a single throttled `stat()` (at most once a minute; fresh on
-`/handoff-pressure status`) -- the file is never read, rotated, truncated or
-edited. If the session folder or file is unknown, the signal is silently
-skipped. Each tier nudges at most once per session (recorded in
-`context-handoff-event-log.json` beside the log, so a reload does not
-repeat it). It honors `mode: off` and `/handoff-pressure pause`, but is
-**not** suppressed by `native_pressure: defer`, because native context
-management cannot shrink the log.
+The legacy `event_log.advisory_mb` and `event_log.rollover_mb` keys remain
+accepted and validated for configuration compatibility, but no longer control
+behavior or appear as active thresholds in status. Existing
+`context-handoff-event-log.json` notification sidecars are left untouched and
+are no longer read or written.
 
 ### Live control within a session
 
