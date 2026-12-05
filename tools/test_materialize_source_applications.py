@@ -380,12 +380,15 @@ def test_second_application_emits_beside_manager_with_its_nested_libraries(
 
 
 @pytest.mark.parametrize(
-    "fault", ["name", "extra-key", "package", "escaping-library", "missing-data-file", "escaping-data-file"],
+    "fault",
+    ["name", "extra-key", "package", "escaping-library", "missing-data-file", "escaping-data-file", "no-project"],
 )
 def test_a_bad_application_is_skipped_without_blocking_the_others(
     candidate: Path, fault: str,
 ) -> None:
     plugin = _add_plugin_application(candidate)
+    if fault == "no-project":
+        _write(plugin, "pyproject.toml", '[tool.setuptools.packages.find]\nwhere = ["src"]\n')
     if fault == "missing-data-file":
         (plugin / "ready.json").unlink()
     elif fault == "escaping-data-file":
@@ -414,6 +417,21 @@ def test_a_bad_application_is_skipped_without_blocking_the_others(
     assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
     assert (candidate / "apps/worktree-manager/pyproject.toml").is_file()
     assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
+@pytest.mark.parametrize(
+    ("name", "package", "extra"),
+    [("agent-containers", "agent_containers", "_runtime_profile.py"), ("agent-worktrees", "agent_worktrees", None)],
+)
+def test_plugin_application_receives_the_complete_trusted_resource_map(
+    name: str, package: str, extra: str | None,
+) -> None:
+    resources = applications._resources(ROOT / "plugins" / name, ROOT)
+    expected = {f"{package}/{destination}" for destination in RUNTIME_RESOURCES.values()}
+    if extra:
+        expected.add(f"{package}/{extra}")
+    assert expected <= set(resources)
+    assert all(path.is_file() for path in resources.values())
 
 
 def test_every_declared_application_is_bound_and_exported(candidate: Path) -> None:

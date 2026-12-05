@@ -184,10 +184,10 @@ def _resources(source: Path, root: Path) -> dict[str, Path]:
         if Path(location).as_posix() == relative:
             return injected_resources(component, root)
     if source.parent == root / "plugins":
-        from plugin_runtime_resources import APPLICATIONS, application_resources
+        from plugin_runtime_resources import APPLICATIONS, CONSUMER, build_inputs
 
-        if source.name in APPLICATIONS:
-            return application_resources(source, APPLICATIONS[source.name])
+        if source.name in APPLICATIONS or source.relative_to(root) == CONSUMER:
+            return build_inputs(source, root=root)[1]
     return {}
 
 
@@ -222,7 +222,9 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
         raise ValueError("application source package is missing")
     resources = _resources(source, root)
     manifest = _project_manifest(source)
-    metadata = tomllib.loads(manifest)["project"]
+    metadata = tomllib.loads(manifest).get("project")
+    if not isinstance(metadata, dict):
+        raise ValueError("application source requires a [project] table")
     commands = metadata.get("scripts")
     python = metadata.get("requires-python")
     if (
