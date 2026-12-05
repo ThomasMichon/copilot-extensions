@@ -25,6 +25,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
+from starlette.websockets import WebSocketDisconnect
 from zdd.diagnostics import process_start_time
 
 from agent_bridge import deferred_cold_start
@@ -175,6 +176,36 @@ def test_passive_start_waits_for_predecessor_exit_then_cold_starts_once(
         assert response.status_code == 200 and response.json()["status"] == "stopped"
         time.sleep(2.5)
         assert reattach_calls == [1]
+
+
+def test_unloaded_refusals_check_credentials_first(
+    tmp_path: Path, predecessor: subprocess.Popen[bytes],
+) -> None:
+    # Missing or wrong credentials stay a terminal rejection while unloaded;
+    # only an authenticated request gets the retryable loading refusal.
+    _write_routing(
+        _runtime_root(), _endpoint(os.getpid(), PORT), _endpoint(predecessor.pid, PORT + 1),
+    )
+    app = _app(tmp_path, passive=True)
+    scheme = "Be" + "arer"
+    with TestClient(app) as client:
+        assert client.get("/api/v1/sessions").status_code == 401
+        for path in ("/acp/session/s1", "/acp/copilot"):
+            for credentials in (
+                {}, {"headers": {"Authorization": scheme + " wrong"}},
+                {"subprotocols": ["bearer.wrong"]},
+            ):
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    with client.websocket_connect(path, **credentials):  # type: ignore[arg-type]
+                        pass
+                assert type(closed.value) is WebSocketDisconnect  # not a loading denial
+                assert closed.value.code == 1008
+            with pytest.raises(WebSocketDenialResponse) as denied:
+                with client.websocket_connect(path, subprotocols=["bearer.test-token"]):
+                    pass
+            assert denied.value.status_code == 503
+            assert denied.value.json()["code"] == "sessions_loading"
+        assert client.get("/health").json()["sessions_loaded"] is False
 
 
 def test_non_passive_start_is_unchanged(tmp_path: Path, reattach_calls: list[int]) -> None:

@@ -1,0 +1,9 @@
+{
+  "comment": "A passive bridge still loading its sessions now checks WebSocket credentials before refusing an ACP attach, so a missing or wrong token is rejected as an authentication failure instead of a retryable loading refusal.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

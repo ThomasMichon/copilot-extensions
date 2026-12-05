@@ -28,11 +28,13 @@ from typing import TYPE_CHECKING
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.websockets import WebSocket
 from zdd import process_exit, routing
 from zdd.diagnostics import process_start_time
 
 from . import consumer_telemetry
 from .passive_refresh import JUST_LOADED
+from .routes.acp_ws import reject_unauthenticated
 from .session_manager import DaemonDrainingError
 from .sessions_loading import RETRY_AFTER_S, SESSIONS_LOADING_CODE, SESSIONS_LOADING_WINDOW_S
 
@@ -269,6 +271,11 @@ class SessionsUnloadedGate:
             or _allowed(scope.get("path", ""), scope.get("method"))
         ):
             await self.app(scope, receive, send)
+            return
+        # Credentials are checked before refusing: a bad token stays terminal.
+        if scope["type"] == "websocket" and await reject_unauthenticated(
+            WebSocket(scope, receive, send),
+        ):
             return
         if scope["type"] == "websocket" and "websocket.http.response" not in scope.get(
             "extensions", {}

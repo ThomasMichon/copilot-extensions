@@ -122,6 +122,20 @@ def _provided_token(ws: WebSocket, subprotocols: list[str]) -> str | None:
     return None
 
 
+async def reject_unauthenticated(ws: WebSocket) -> bool:
+    """Close a WebSocket whose bearer token does not match (1008); True if closed.
+
+    The ``websocket`` scope bypasses ``BearerAuthMiddleware``, so every
+    WebSocket refusal path applies this check first.
+    """
+    expected = getattr(ws.app.state, "auth_token", None)
+    if expected and _provided_token(ws, list(ws.scope.get("subprotocols", []))) != expected:
+        log.warning("ACP WS auth rejected (path=%s)", ws.url.path)
+        await ws.close(code=1008)  # policy violation
+        return True
+    return False
+
+
 @owned_auth_operation
 async def _run_bridge_ws(
     ws: WebSocket,
@@ -132,7 +146,6 @@ async def _run_bridge_ws(
     """Authenticate, accept, and bridge a WebSocket to an ACP ``BridgeAgent``."""
     mgr = ws.app.state.session_manager
     resolver = getattr(ws.app.state, "resolver", None)
-    expected = getattr(ws.app.state, "auth_token", None)
     offered = list(ws.scope.get("subprotocols", []))
 
     if agent_name is not None and not getattr(ws.app.state, "ready", True):
@@ -140,12 +153,8 @@ async def _run_bridge_ws(
         return
 
     # --- Auth (websocket scope bypasses BearerAuthMiddleware) ---------------
-    if expected:
-        provided = _provided_token(ws, offered)
-        if provided != expected:
-            log.warning("ACP WS auth rejected (path=%s)", ws.url.path)
-            await ws.close(code=1008)  # policy violation
-            return
+    if await reject_unauthenticated(ws):
+        return
 
     # --- Validate target before accepting for a clean rejection -------------
     if agent_name is not None and resolver:
