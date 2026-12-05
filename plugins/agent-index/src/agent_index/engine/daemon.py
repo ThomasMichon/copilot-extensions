@@ -1,11 +1,14 @@
 """Durable, persistent embedding-engine daemon management.
 
 The engine runs as a long-lived, **warm** daemon from a **durable venv**
-(``AGENT_INDEX_ENGINE_HOME``, default ``~/.agent-index/engine``) that lives
-**outside** the versioned service runtime -- so a routine service version cutover
-never rebuilds the model stack or restarts the engine (effort
-agent-index-engine-daemon; vision §warm-durable-engine). The light, torch-free
-service runs in ``external`` engine mode and only *talks* to this daemon.
+that lives **outside** the versioned service runtime -- so a routine service
+version cutover never rebuilds the model stack or restarts the engine (effort
+agent-index-engine-daemon; vision §warm-durable-engine). The engine root is an
+explicit ``AGENT_INDEX_ENGINE_HOME``; else, when this app runs from a Manager
+version slot, the sibling ``agent-index-engine`` application once Manager has
+recorded its active slot; else the legacy ``~/.agent-index/engine``. The light,
+torch-free service runs in ``external`` engine mode and only *talks* to this
+daemon.
 
 This module manages the daemon's lifecycle **cross-platform**: resolve the durable
 venv's interpreter, start the engine detached + persistent, probe ``/health``, and
@@ -22,9 +25,11 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_instance
 
 import os
 import importlib.util
+import ipaddress
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TYPE_CHECKING, cast
 
@@ -61,21 +66,87 @@ class EngineRuntimeAdmissionError(RuntimeError):
         )
 
 
+ENGINE_APPLICATION = "agent-index-engine"
+_ENGINE_SELECTORS = ("current-version", "last-known-good")
+
+
+def _has_engine_selector(root: Path) -> bool:
+    """Whether ``root`` carries a plain-file (or symlinked) runtime selector."""
+    return any((root / name).is_file() or (root / name).is_symlink() for name in _ENGINE_SELECTORS)
+
+
+def _own_application_slot() -> Path | None:
+    """This process's Manager version slot, when it runs from ``versions/<v>/.venv``."""
+    prefix = Path(os.path.abspath(sys.prefix))
+    slot = prefix.parent
+    if prefix.name != ".venv" or slot.parent.name != "versions":
+        return None
+    return slot if (slot / "application.json").is_file() else None
+
+
+def manager_engine_home() -> Path | None:
+    """The Manager-owned engine root beside this app, once it has a recorded selection.
+
+    Manager installs every application under one apps root as
+    ``<apps>/<name>/versions/<version>``; the engine is the sibling
+    ``<apps>/agent-index-engine``. Only a root whose ``current-version`` or
+    ``last-known-good`` selector exists counts as recorded.
+    """
+    slot = _own_application_slot()
+    if slot is None:
+        return None
+    root = slot.parent.parent.parent / ENGINE_APPLICATION
+    return root if _has_engine_selector(root) else None
+
+
 def engine_home() -> Path:
-    """Lexical absolute durable engine root, never a dereferenced filesystem alias."""
+    """Lexical absolute durable engine root, never a dereferenced filesystem alias.
+
+    An explicit ``AGENT_INDEX_ENGINE_HOME`` wins; otherwise a Manager-recorded
+    sibling engine application; otherwise the legacy durable root.
+    """
+    explicit = os.environ.get("AGENT_INDEX_ENGINE_HOME")
+    if explicit is not None:
+        return Path(os.path.abspath(Path(explicit).expanduser()))
+    managed = manager_engine_home()
+    if managed is not None:
+        return managed
+    return _legacy_engine_home()
+
+
+def _legacy_engine_home() -> Path:
     _default = "~/.agent-index/engine"  # marketplace-isolation: allow legacy-compatibility
-    return Path(os.path.abspath(Path(
-        os.environ.get("AGENT_INDEX_ENGINE_HOME", _default)
-    ).expanduser()))
+    return Path(os.path.abspath(Path(_default).expanduser()))
+
+
+def _engine_resolver_candidates(home: Path) -> list[Path]:
+    """Resolver locations in precedence order: the engine root's staged copy, then this slot's bootstrap copy."""
+    candidates = [home / "versioned_runtime.py"]
+    slot = _own_application_slot()
+    if slot is not None:
+        candidates.append(slot / ".runtime-bootstrap" / "versioned_runtime.py")
+    return candidates
+
+
+def _engine_resolver_source(home: Path) -> Path | None:
+    """The first usable resolver; a symlinked bootstrap copy is never trusted."""
+    helper, *bootstrap = _engine_resolver_candidates(home)
+    if helper.is_file():
+        return helper
+    for candidate in bootstrap:
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
 
 
 def engine_venv_python(home: Path | None = None) -> Path:
     """Resolve a completed engine slot, retaining pre-migration legacy engines."""
     home = home or engine_home()
-    helper = home / "versioned_runtime.py"
-    if any((home / name).exists() or (home / name).is_symlink() for name in (
-        "current-version", "last-known-good",
-    )):
+    if _has_engine_selector(home):
+        helper = _engine_resolver_source(home)
+        if helper is None:
+            attempted = ", ".join(str(path) for path in _engine_resolver_candidates(home))
+            raise FileNotFoundError(f"Durable engine runtime resolver is unavailable (looked for: {attempted})")
         spec = importlib.util.spec_from_file_location("_agent_index_engine_runtime", helper)
         if spec is None or spec.loader is None:
             raise FileNotFoundError("Durable engine runtime resolver is unavailable")
@@ -151,6 +222,69 @@ def _read_pid(home: Path | None = None) -> int | None:
         return int(pf.read_text(encoding="ascii").strip())
     except (OSError, ValueError):
         return None
+
+
+def _pid_owner_home(home: Path, observed: Mapping[str, Any] | None = None) -> Path:
+    """The root whose ``engine.pid`` names the running engine.
+
+    A legacy engine started before the Manager engine was selected keeps its
+    PID in the legacy root. While the Manager root records no live engine, the
+    legacy root is adopted only when a loopback endpoint identifies that local
+    legacy engine (see :func:`_serves_legacy_engine`), so a reused PID, another
+    port's engine or a remote engine is never adopted. ``observed`` reuses a
+    ``/health`` result the caller already fetched.
+    """
+    pid = _read_pid(home)
+    if pid is not None and _pid_alive(pid):
+        return home
+    if os.environ.get("AGENT_INDEX_ENGINE_HOME") is not None or home != manager_engine_home():
+        return home
+    legacy = _legacy_engine_home()
+    legacy_pid = _read_pid(legacy)
+    if legacy_pid is None or not _pid_alive(legacy_pid):
+        return home
+    return legacy if _serves_legacy_engine(legacy_pid, legacy, observed) else home
+
+
+def _is_loopback(host: str) -> bool:
+    name = host.strip().strip("[]").lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return any(
+        candidate.is_relative_to(base)
+        for candidate in (Path(os.path.abspath(path)), path.resolve())
+        for base in (Path(os.path.abspath(root)), root.resolve())
+    )
+
+
+def _serves_legacy_engine(
+    pid: int, legacy: Path, observed: Mapping[str, Any] | None = None
+) -> bool:
+    """True if the configured endpoint is this host's legacy engine ``pid``.
+
+    A non-loopback endpoint (e.g. ``host.docker.internal``) may report a PID
+    from another host or PID namespace, so it never identifies a local
+    process. A loopback endpoint must report both ``pid`` and an interpreter
+    inside the legacy engine root.
+    """
+    host, port = engine_endpoint()
+    if not _is_loopback(host):
+        return False
+    report = health(host, port) if observed is None else observed
+    executable = report.get("python_executable")
+    return (
+        report.get("pid") == pid
+        and isinstance(executable, str)
+        and bool(executable)
+        and _is_within(Path(executable), legacy)
+    )
 
 
 def _pid_alive(pid: int) -> bool:
@@ -329,10 +463,13 @@ def start(
 
 def stop(home: Path | None = None) -> str:
     """Stop the persistent engine daemon (best-effort)."""
-    home = home or engine_home()
+    requested = home or engine_home()
+    home = _pid_owner_home(requested)
     pid = _read_pid(home)
     if pid is None or not _pid_alive(pid):
         _pid_file(home).unlink(missing_ok=True)
+        return "not running"
+    if home != requested and not _serves_legacy_engine(pid, home):
         return "not running"
     if os.name == "nt":
         subprocess.run(  # noqa: S603
@@ -352,8 +489,8 @@ def status(home: Path | None = None) -> dict[str, Any]:
     """Report the daemon's health, bound endpoint, pid, and durable venv presence."""
     home = home or engine_home()
     host, port = engine_endpoint()
-    pid = _read_pid(home)
     observed = health(host, port)
+    pid = _read_pid(_pid_owner_home(home, observed))
     try:
         python = engine_venv_python(home)
     except FileNotFoundError:

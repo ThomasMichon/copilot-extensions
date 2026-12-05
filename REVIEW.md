@@ -108,13 +108,17 @@ specifically when reviewing a pull request, not a replacement for them.
   Trust authorized agents' reasonable decisions within their delegated scope.
   Before requesting additional hardening, identify a concrete threat or failure,
   its boundary and impact, and why the proposed check is worth its complexity,
-  latency, recovery and interoperability cost. Hypothetical equally privileged
-  hostile local peers alone do not justify blocking legitimate communication.
-  Cheap revision identifiers, integrity hashes and ownership receipts remain
-  useful for stale work, corruption and wrong-target actions; do not escalate
-  routine authorized IPC into exact-hash/exact-head attestation or proof chains
-  without a specific need simpler checks cannot meet. Continue to flag actual
-  authorization, consent, privacy, destructive/data-loss, stale-process,
+  latency, CPU, lock-contention, recovery, and interoperability cost.
+  Hypothetical equally privileged hostile local peers alone do not justify
+  blocking legitimate communication. Cheap revision identifiers, integrity
+  hashes and ownership receipts remain useful for stale work, corruption and
+  wrong-target actions; do not escalate routine authorized IPC into
+  exact-hash/exact-head attestation or proof chains without a specific need
+  simpler checks cannot meet. **Do not request extra per-call re-checks,
+  uncached filesystem or Git re-scans, extra subprocess wrappers, or wider lock
+  holds unless a concrete failure boundary requires them and cheaper caching,
+  invalidation, or short critical sections cannot satisfy it.** Continue to flag
+  actual authorization, consent, privacy, destructive/data-loss, stale-process,
   wrong-owner, corruption/race and test-correctness defects. This lens does not
   waive existing safeguards, binding invariants, or review/release/CI gates,
   and does not require public execution artifacts.
@@ -164,25 +168,52 @@ specifically when reviewing a pull request, not a replacement for them.
   it never permits recurring reporters or an extra helper on success.
   Missing native measurements are not a passing budget; do not require private
   execution artifacts or add effectful matrices to required unit-only CI.
-- **Performance- and reliability-critical hooks and extensions (`hooks.json`
-  and `extension.mjs`).** Whenever a PR adds or modifies a `hooks.json` entry,
-  a hook script, or an `extensions/**/extension.mjs` module, apply
-  `docs/patterns/hook-architecture.md` and
-  `docs/patterns/cold-spawn-latency-budget.md` as a high-priority review
-  pathway:
-  - **`sessionStart` storm prevention:** flag new `bootstrap-check`,
-    version-check, or installer-launching hooks; flag per-session `register-*`
-    drop-in hooks where cached on-demand service discovery applies; flag
-    `sessionStart` writers whose output is static (route to declarative
-    `instruction-projection` instead); and challenge avoidable extra command
-    entries that multiply cold-shell spawns.
-  - **`preToolUse` and `postToolUse` hot paths:** require a tight `matcher`
-    kept in sync with handled tool names; flag synchronous Python, `uv`,
-    network, or `git` history spawns on tool invocations (except an allowlisted
-    `binstub-runtime` policy call bounded per
-    `docs/patterns/hook-architecture.md#allowed-exceptions`); require bounded
-    timeouts, minimal I/O, and safe degraded responses (`{}` or no-op) when a
+- **Performance- and reliability-critical hooks, daemons, and extensions
+  (`hooks.json`, background loops, and `extension.mjs`).** Whenever a PR adds
+  or modifies a `hooks.json` entry, a hook script, a polling/reconciliation loop,
+  a state lock, or an `extensions/**/extension.mjs` module, apply
+  `docs/patterns/hook-architecture.md`,
+  `docs/patterns/cold-spawn-latency-budget.md`, and
+  `docs/patterns/performance-measurement.md` as a high-priority review pathway
+  and actively reject slowness added in the name of "safety":
+  - **`sessionStart` consolidation & storm prevention:** flag new
+    `bootstrap-check`, version-check, or installer-launching hooks; flag
+    per-session `register-*` drop-in hooks where cached on-demand active-plugin
+    discovery applies; flag `sessionStart` writers whose output is static (route
+    to declarative `instruction-projection` and the consolidated launcher
+    surface instead); and challenge any new per-plugin `sessionStart` entry
+    rather than integrating into `agent-worktrees`' single consolidated pass.
+  - **`preToolUse`, `postToolUse`, and `sessionEnd` hot paths:** require a
+    tight `matcher` kept in sync with handled tool names; flag synchronous
+    Python, `uv`, network, or `git` history spawns on tool invocations (except
+    an allowlisted `binstub-runtime` policy call bounded per
+    `docs/patterns/hook-architecture.md#allowed-exceptions`); flag `sessionEnd`
+    work that risks exceeding the host's 1.5 s shutdown budget; require bounded
+    timeouts, minimal I/O, and fast degraded responses (`{}` or no-op) when a
     backing daemon or published file is missing or busy.
+  - **Aggressive / coarse shared-data lock holds:** flag any shared-state,
+    record, or SQLite critical-section lock held across subprocess spawns,
+    `git` commands, network I/O, or directory walks. Shared-data locks guard
+    short state transitions only (snapshot under lock, compute lock-free,
+    commit atomically or with CAS) so background reconciliation cannot starve
+    hot-path hooks into `state-lock-busy` blindness or timeouts. Preserve
+    dedicated singleton, cutover, and installation ownership leases (per
+    `docs/patterns/graceful-daemon-cutover.md`) that serialize lifecycle
+    transitions without blocking hot-path readers.
+  - **Defensive uncached refreshes & backoff-free polling:** flag polling loops
+    or repeated handlers that re-walk directories, re-resolve plugin/slot paths
+    (`realpath`/`stat`), re-read drop-in registries, or re-run `git` checks
+    (such as `git cherry` on stale worktrees) on every tick without TTL +
+    mtime/generation caching and failure/timeout backoff. Flag unthrottled
+    retry logging or unbounded SQLite projection churn when a target repeatedly
+    fails.
+  - **Multi-hop process wrappers & unbatched N-per-item spawns:** flag hot or
+    polling paths that shell through multi-process wrapper chains
+    (`cmd.exe` -> `conhost.exe` -> `pwsh.exe` -> Python) or spawn one CLI
+    subprocess per repository, worktree, or provider instead of batching into
+    one cached/published map read, using warm local IPC, or invoking the
+    selected runtime directly. On Windows, short-lived process churn also
+    amplifies endpoint-security scanning CPU across the whole host.
   - **`extension.mjs` readiness and isolation:** flag synchronous filesystem
     walks, subprocess spawns, scheduler probes, or network calls executed before
     `joinSession` / `ready` completes; flag unguarded exceptions or unbounded

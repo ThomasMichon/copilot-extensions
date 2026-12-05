@@ -93,8 +93,63 @@ Missing review coverage, author or ordering evidence, or a failed latest
 refresh, or an observation outside the `max_age_seconds` freshness window
 (default 1800), reports `unknown` with a reason, never a guessed action.
 
-The capability lists the supported `perspectives`; per-actor dispatcher
-groupings are a later slice.
+The capability lists the supported per-PR `perspectives`.
+
+## Dispatcher worklists
+
+Activity-enabled targets separately advertise
+`agent-pull-requests.repository-worklists/v1`: `effects: none`,
+`forge_reads: false`, `page_cursor: projection-sha256` and author/reviewer
+roles. Clients refuse this operation when the running peer omits that
+capability; the audit protocol alone does not imply worklist support.
+
+```text
+agent-pull-requests-service worklists --socket /data/pr-cache/local.sock --namespace installation-a --target example-gitea --role author
+agent-pull-requests-service worklists --socket /data/pr-cache/local.sock --namespace installation-a --target example-gitea --role reviewer --reviewer reviewer-a
+```
+
+`POST /v1/repositories/TARGET/worklists` requires `role` (`author` or
+`reviewer`). The reviewer role requires an explicit `reviewer`; the author
+role rejects it. A scope is the admitted repository identity, including its
+provider, endpoint, account and namespace, not all repositories or all
+possible reviewers. No registration, task assignment or execution authority
+is created.
+
+The result groups current member PRs into `actors`, each with `actor`,
+`actor_role`, page-local `items` and its scope-wide `next_action`. Actor
+logins are grouped case-insensitively. A null actor means that the cache
+cannot attribute the item. The top-level `next_action` is the dispatcher's
+first actionable item across the complete scope, not merely this page.
+Waiting, unavailable and no-action items remain visible but are never
+selected as dispatch recommendations. Reviewer worklists preserve the
+existing reviewer ordering; an author rebase becomes `await_author` rather
+than reviewer work.
+
+Author worklists reuse the per-PR author decision and shared attention
+ranker. Their priority bands are rebase (60), failed checks (50), review
+response/re-request (40), draft readiness (30) and merge consent (20).
+Age adds one point per 300 seconds from the retained conflict/candidate
+cause, or the observation time when no cause is available. This is display
+ranking, not a claim that the cause timestamps when every author action
+first became necessary. Candidate identities and observation provenance
+remain attached to the advice.
+
+The full-scope `counts` distinguish `actionable`, `waiting`, `unavailable`
+and `none`; `total` includes every current member. `coverage: unavailable`
+distinguishes unknown, incomplete or expired inventory from a genuinely
+complete empty scope. It suppresses all dispatch recommendations, even when
+some retained PR facts are fresh. Per-PR freshness defaults to 1800 seconds
+and can be selected with `max_age_seconds` (1-86400).
+
+Pagination uses `after` (zero-based position, initially 0), `limit` (1-16),
+`cursor`, `returned`, `more` and `next_after`. Each item carries its global
+`position` so callers can reconstruct the order across actor groups.
+Continue with the returned cursor and next position; a scope, observation,
+freshness or ranking change refuses continuation and requires a fresh page.
+Actor recommendations remain scope-wide even on later pages. Responses
+share the existing 1-MiB envelope budget; an item that cannot fit is an
+explicit error, never an empty page that loops forever. Audit and worklists
+read the same cache and make no provider calls.
 
 ## Evidence and action ownership
 

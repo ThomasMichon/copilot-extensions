@@ -273,7 +273,58 @@ def test_incomplete_discovery_cannot_authorize_fresh_profile(source: Any) -> Non
     with pytest.raises(BridgeClientError) as refused:
         cli._resolve_target(client, "unknown")
     assert refused.value.detail["reason"] == "target_inventory_incomplete"
+    assert refused.value.detail["incomplete_sources"] == [
+        {"source": source, "availability": "unavailable"},
+    ]
     assert client.calls == []
+
+
+def test_missing_required_source_is_named_in_the_refusal() -> None:
+    client = _client()
+    observations = dict(client.list_targets()["sources"])
+    observations.pop("managed")
+    client.list_targets = lambda **kwargs: {"version": 1, "targets": [], "sources": observations}
+    with pytest.raises(BridgeClientError) as refused:
+        cli._resolve_target(client, "unknown")
+    assert refused.value.detail["incomplete_sources"] == [
+        {"source": "managed", "availability": "missing"},
+    ]
+    assert client.calls == []
+
+
+def test_workspace_refusal_names_each_incomplete_owner_and_its_reason_code() -> None:
+    owners = {
+        "reachable": {"completeness": "complete", "freshness": "fresh", "diagnostic": None},
+        "offline": {"completeness": "incomplete", "freshness": "stale", "diagnostic": "source-stale"},
+        **{
+            f"bulk-{index:02}": {"completeness": "unknown", "diagnostic": "x" * 300}
+            for index in range(40)
+        },
+    }
+    client = _client(_workspace(), sources={
+        "worktrees": {"completeness": "incomplete", "sources": owners},
+    })
+    with pytest.raises(BridgeClientError) as refused:
+        resolve_workspace(client, "workspace")
+    detail = refused.value.detail
+    assert detail["reason"] == "target_inventory_incomplete"
+    named = detail["incomplete_sources"]
+    assert len(named) == 32 and detail["incomplete_sources_omitted"] == 9
+    assert all(row["source"] != "reachable" for row in named)
+    assert named[0] == {"source": "bulk-00", "completeness": "unknown", "diagnostic": "x" * 128}
+    assert "offline" not in [row["source"] for row in named]
+    assert client.calls == []
+    small = _client(_workspace(), sources={"worktrees": {
+        "completeness": "incomplete",
+        "sources": {name: owners[name] for name in ("reachable", "offline")},
+    }})
+    with pytest.raises(BridgeClientError) as refused:
+        resolve_workspace(small, "workspace")
+    assert refused.value.detail["incomplete_sources"] == [{
+        "source": "offline", "completeness": "incomplete",
+        "freshness": "stale", "diagnostic": "source-stale",
+    }]
+    assert "incomplete_sources_omitted" not in refused.value.detail
 
 
 def test_unsupported_workspace_reports_contract_gap_without_old_effect() -> None:

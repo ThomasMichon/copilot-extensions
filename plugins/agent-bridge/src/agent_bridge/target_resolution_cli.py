@@ -12,6 +12,7 @@ import sys
 from typing import Any, cast
 
 from .client import BridgeClientError, BridgeConnectionError
+from .discovery_sources import incomplete_owner_sources, named_sources
 
 
 class HydrationOutcomeUnknown(SystemExit):
@@ -31,7 +32,11 @@ def _require_complete(discovery: Any) -> None:
         or discovery.get("availability") == "unavailable"
     ):
         raise BridgeClientError(
-            503, {"reason": "target_inventory_incomplete", "detail": "Discovery cannot exclude another workspace owner"},
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude another workspace owner",
+                **incomplete_owner_sources(discovery),
+            },
         )
 
 
@@ -173,16 +178,23 @@ def resolve_workspace(
     if _explicit_provider(target):
         return None
     _require_complete(result["sources"].get("worktrees"))
-    if any(
-        observation.get("completeness") not in {"complete", None}
+    required = ("managed", "session_host", "extension")
+    incomplete = [
+        (source, observation) for source, observation in result["sources"].items()
+        if observation.get("completeness") not in {"complete", None}
         or observation.get("availability") == "unavailable"
-        for observation in result["sources"].values()
-    ) or any(
-        result["sources"].get(source, {}).get("availability") != "available"
-        for source in ("managed", "session_host", "extension")
-    ):
+        or source in required and observation.get("availability") != "available"
+    ] + [
+        (source, {"availability": "missing"}) for source in required
+        if source not in result["sources"]
+    ]
+    if incomplete:
         raise BridgeClientError(
-            503, {"reason": "target_inventory_incomplete", "detail": "Discovery cannot exclude an existing target"},
+            503, {
+                "reason": "target_inventory_incomplete",
+                "detail": "Discovery cannot exclude an existing target",
+                **named_sources(incomplete),
+            },
         )
     return None
 

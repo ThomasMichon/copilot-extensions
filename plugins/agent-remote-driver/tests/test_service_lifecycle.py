@@ -411,6 +411,19 @@ def test_unresolved_existing_start_never_spawns_a_replacement(
         lifecycle.start(binding, deadline=time.monotonic() + 3)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path forms")
+@pytest.mark.parametrize(("root", "expected"), [
+    ("\\\\?\\C:\\apps\\agent-remote-driver", "C:\\apps\\agent-remote-driver"),
+    ("\\\\?\\UNC\\host\\share\\driver", "\\\\host\\share\\driver"),
+    ("C:\\apps\\agent-remote-driver", "C:\\apps\\agent-remote-driver"),
+    ("\\\\?\\C:\\" + "d" * 300, "C:\\"),
+])
+def test_windows_launch_directory_never_uses_extended_length_form(
+    root: str, expected: str,
+) -> None:
+    assert lifecycle._launch_directory(Path(root)) == expected
+
+
 def test_service_expired_deadline_refuses_before_native_creation(
     binding: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

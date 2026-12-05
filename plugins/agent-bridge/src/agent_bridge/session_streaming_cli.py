@@ -143,6 +143,16 @@ def _stream_feed(
                         return "complete"
                     continue
 
+                if etype == "bridge_control" and (evt.get("data") or {}).get("code") == "source_unavailable":
+                    # The bridge retired this session's event source; reconnecting cannot revive it.
+                    prior_session_id = session_id
+                    if follow_handle and _follow_successor(require_successor=True) and session_id != prior_session_id:
+                        follow_successor_pending = False
+                        break
+                    detail = (evt.get("data") or {}).get("message") or "its event source is no longer available"
+                    print(f"\n[>] Session {prior_session_id} is unavailable: {detail}", file=sys.stderr)
+                    return "unavailable"
+
                 evt_id = evt.get("id", "")
                 try:
                     new_id = int(evt_id) if evt_id else cursor

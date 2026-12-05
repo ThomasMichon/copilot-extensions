@@ -65,6 +65,9 @@ dev = [
     "pytest",
 ]
 
+[project.scripts]
+agent-index-engine = "agent_index_engine.app:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

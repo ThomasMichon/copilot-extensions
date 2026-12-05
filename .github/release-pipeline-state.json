@@ -6,16 +6,16 @@
         ".github/workflows/base-branch-reminder.yml": "0cff158925120b6ee5c72b3d9b7d0b631c161500",
         ".github/workflows/ci.yml": "e557a88a8634864e90abab39efbd5ead067978bf",
         ".github/workflows/copilot-code-review.yml": "e4e9b375d839f3b791c128739f59da3c9d6051a4",
-        ".github/workflows/validate-and-promote.yml": "397113c4cf5c5a8846970d67c6207c112c7bc0ee"
+        ".github/workflows/validate-and-promote.yml": "3af737a1500a984e28babcda9dbdc3c9cd757718"
       },
-      "main_head": "bf0c83e3a9ad8f6b9111915fe87a7e7080e21032",
+      "main_head": "bd49c31a7c7e30cba5e458e44c01c1f0e3598712",
       "manifest_blob": "afab28d33694384f5167b7d268e0586be2b691c5"
     },
-    "dev_head": "6dc93e3c85c7313ac180398fdc50955a55318846",
-    "main_before": "bf0c83e3a9ad8f6b9111915fe87a7e7080e21032",
-    "promoted_at": "2026-12-04T13:31:12Z",
-    "release_id": "6dc93e3c85c7313ac180398fdc50955a55318846",
-    "tag": "promote-dev-6dc93e3c85c7313ac180398fdc50955a55318846"
+    "dev_head": "e582590ef3de2ea0de032e8ecd0fc4e429752caf",
+    "main_before": "bd49c31a7c7e30cba5e458e44c01c1f0e3598712",
+    "promoted_at": "2026-12-05T07:08:01Z",
+    "release_id": "e582590ef3de2ea0de032e8ecd0fc4e429752caf",
+    "tag": "promote-dev-e582590ef3de2ea0de032e8ecd0fc4e429752caf"
   },
   "last_rollback": null,
   "pause_reason": null,

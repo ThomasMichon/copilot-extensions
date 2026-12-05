@@ -161,6 +161,33 @@ An explicit `VAULT_PASSWORD_TTL` environment value takes precedence, retaining
 its existing integer and nonpositive/unbounded semantics. A malformed present
 native file or invalid native field still refuses rather than being ignored.
 
+To publish a machine default without overriding an operator's choice, run
+`agent-vault password-policy ensure-default --seconds <n> [--json]`. The
+executing runtime advertises `native-password-lifetime-ensure-default-v1` for
+this command, separately from the older policy-field capability; setup tooling
+must find it in the selected runtime's `invocation-contract --json` before
+invoking the command. A runtime without it predates the command: leave the
+field unset (the `3600` default applies) rather than retrying or editing
+around it. It writes
+`password_ttl_seconds` to the exact selected native file (`AGENT_VAULT_CONFIG`,
+else the platform default) only when the field is absent, preserving explicit
+values including `0` and every unrelated key. It refuses a malformed present
+file or invalid existing value and publishes atomically, keeping the existing
+file's permission bits and, on POSIX, its owner and group (refusing when that
+ownership cannot be preserved). It also refuses to
+publish when the selected path is a symbolic link, because an atomic replace
+would detach the link from its target; edit the target directly instead. The whole
+read/modify/publish transaction holds an exclusive lock on a `<target>.lock`
+file beside the resolved configuration target (following symbolic links, so a
+link and its target share one lock), which the native registry writers (`vault add`,
+`vault set-default`, `vault remove`) also take, so supported agent-vault writers
+cannot interleave; a writer that cannot acquire it within 10 seconds refuses
+with exit status 1 and an error message.
+An external editor that does not take this lock is only detected best-effort:
+if the file changed before publication, the command refuses rather than
+overwrites. It does not affect a running service or the `VAULT_PASSWORD_TTL`
+override.
+
 The service validates this policy before reading handoff or detaching and passes
 its snapshot to the resident. A Windows background re-exec validates its own
 snapshot before reading handoff. Changing the file affects a
@@ -475,7 +502,8 @@ this is not a generic deep-map merge. Cache-reference arrays have the separate
 strict schema below; null is not an empty allowlist or maintenance-owner choice. Unknown fields
 are retained in loaded JSON but do not affect this selector. There is no schema
 version field or automatic file rewrite on read. `save_global_config` is a
-separate explicit writer.
+separate explicit writer; `ensure_global_config_default` is the strict,
+missing-key-only atomic publisher.
 
 ### Declared cache targets
 

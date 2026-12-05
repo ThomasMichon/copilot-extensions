@@ -110,14 +110,25 @@ contained after canonicalization. Absolute executable targets are accepted only
 when the contract genuinely owns a binstub outside the payload; validate that the
 command exists and is runnable, and bind it to the attributed plugin source.
 
-### 3. Reconcile a desired set; never only add
+### 3. Reconcile a desired set; never only add—and cache with backoff
 
-Every sweep computes the valid desired set **now** and reconciles live state to
-it. If an entry disappears, becomes malformed, loses authorization, or points to
-a missing target, the consumer withdraws the state that entry created. A daemon
-must not keep a resolver forever merely because an earlier additive scan saw it;
-a Picker must not restore a contribution merely because an installed-but-disabled
-payload still exists.
+Every sweep reconciles live state to the valid desired set rather than
+additively retaining stale entries. If an entry disappears, becomes malformed,
+loses authorization, or points to a missing target, the consumer withdraws the
+state that entry created. A daemon must not keep a resolver forever merely
+because an earlier additive scan saw it; a Picker must not restore a
+contribution merely because an installed-but-disabled payload still exists.
+
+**Do not re-walk the filesystem, re-open every JSON file, or re-run
+`plugin_activation` from scratch on every poll tick.** Reconciling to the
+current desired set means serving a **TTL + mtime/env-fingerprint-cached
+snapshot** while watched directories, settings files, `repos.yaml`, and
+manifest files are unchanged (`_plugin_provider_discovery.py` in `agent-bridge`
+and `_registrar_plugin_cache.py` in `agent-dispatch` are the reference
+implementations), invalidating immediately when any watched mtime or env
+selector changes. When a provider or manifest fails or times out persistently,
+apply bounded backoff/cooldown instead of spinning CPU or flooding logs on
+every cycle.
 
 When withdrawal needs graceful drain, the consumer may delay the physical stop,
 but the stale contribution is no longer eligible for new work.

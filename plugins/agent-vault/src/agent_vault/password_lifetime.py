@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import sys
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .service import VaultService
@@ -32,6 +34,54 @@ def configured_password_ttl(default: int) -> int:
         except ValueError:
             raise ValueError("VAULT_PASSWORD_TTL must be an integer") from None
     return value
+
+
+def ensure_password_ttl_default(seconds: int) -> dict[str, object]:
+    """Publish a machine default without overriding an explicit native value."""
+    from .config import ensure_global_config_default
+
+    if type(seconds) is not int or seconds < 0:
+        raise ValueError("password_ttl_seconds must be a nonnegative integer")
+    result = ensure_global_config_default("password_ttl_seconds", seconds)
+    existing = result["value"]
+    if result["status"] == "preserved" and (type(existing) is not int or existing < 0):
+        raise ValueError("password_ttl_seconds must be a nonnegative integer")
+    return result
+
+
+def cmd_ensure_default(args: Any) -> int:
+    try:
+        result = ensure_password_ttl_default(args.seconds)
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"password_ttl_seconds {result['status']}: {result['value']} ({result['path']})")
+    return 0
+
+
+def register(sub: Any) -> None:
+    parser = sub.add_parser(
+        "password-policy", help="Manage native master-password lifetime policy",
+    )
+
+    def show_help(_args: Any) -> int:
+        parser.print_help()
+        return 1
+
+    parser.set_defaults(func=show_help)
+    policy_sub = parser.add_subparsers(dest="policy_command")
+    ensure = policy_sub.add_parser(
+        "ensure-default",
+        help="Set password_ttl_seconds in the selected native config only if absent",
+    )
+    ensure.add_argument(
+        "--seconds", type=int, required=True, help="Nonnegative lifetime; 0 is unbounded",
+    )
+    ensure.add_argument("--json", action="store_true", help="Print JSON")
+    ensure.set_defaults(func=cmd_ensure_default)
 
 
 def expire_passwords(service: VaultService) -> None:

@@ -17,7 +17,7 @@ from typing import Any
 
 PROTOCOL = "agent-pull-requests.repository-cache/v1"
 MAX_BYTES = 1_048_576
-COMMANDS = ("list", "query", "next-actions", "audit", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+COMMANDS = ("list", "query", "next-actions", "audit", "worklists", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -100,6 +100,7 @@ class LocalClient:
         self.deadline: float | None = None
         self.reviewer_actions = False
         self.audit = False
+        self.worklists = False
         self.streaming = False
 
     def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -156,6 +157,14 @@ class LocalClient:
             feature.get("protocol") == "agent-pull-requests.repository-audit/v1"
             and feature.get("effects") == "none" and feature.get("forge_reads") is False
         )
+        feature = selected.get("worklists")
+        self.worklists = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.repository-worklists/v1"
+            and feature.get("effects") == "none" and feature.get("forge_reads") is False
+            and feature.get("storage") == "repository_activity_version:1"
+            and feature.get("page_cursor") == "projection-sha256"
+            and feature.get("roles") == ["author", "reviewer"]
+        )
         feature = selected.get("stream")
         self.streaming = isinstance(feature, dict) and (
             feature.get("protocol") == "agent-pull-requests.repository-stream/v1"
@@ -176,6 +185,8 @@ class LocalClient:
             raise LocalClientError("selected local reviewer-action profile unsupported")
         if operation == "audit" and not self.audit:
             raise LocalClientError("selected local audit profile unsupported")
+        if operation == "worklists" and not self.worklists:
+            raise LocalClientError("selected local worklists profile unsupported")
         value = self._http("POST", operation, self._envelope(payload))
         result = value.get("result")
         if value.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
@@ -282,9 +293,11 @@ def add_commands(commands: Any) -> None:
             parser.add_argument("--number", type=int)
             parser.add_argument("--reviewer")
             parser.add_argument("--max-age-seconds", type=int, default=1800)
-        elif name in ("query", "next-actions"):
-            if name == "next-actions":
-                parser.add_argument("--reviewer", required=True)
+        elif name in ("query", "next-actions", "worklists"):
+            if name in ("next-actions", "worklists"):
+                parser.add_argument("--reviewer", required=name == "next-actions")
+                if name == "worklists":
+                    parser.add_argument("--role", choices=("author", "reviewer"), required=True)
                 parser.add_argument("--max-age-seconds", type=int, default=1800)
                 parser.add_argument("--cursor")
             else:
@@ -332,15 +345,19 @@ def run(args: argparse.Namespace) -> int:
                 print(json.dumps(frame, allow_nan=False), flush=True)
             return 0
         if args.command == "audit":
-            payload = {"max_age_seconds": args.max_age_seconds} if args.reviewer is not None else {}
+            payload = {"max_age_seconds": args.max_age_seconds}
             if args.number is not None:
                 payload["number"] = args.number
             if args.reviewer is not None:
                 payload["reviewer"] = args.reviewer
-        elif args.command in ("query", "next-actions"):
+        elif args.command in ("query", "next-actions", "worklists"):
             payload = {"after": args.after, "limit": args.limit}
-            if args.command == "next-actions":
-                payload.update(reviewer=args.reviewer, max_age_seconds=args.max_age_seconds)
+            if args.command in ("next-actions", "worklists"):
+                payload["max_age_seconds"] = args.max_age_seconds
+                if args.reviewer is not None:
+                    payload["reviewer"] = args.reviewer
+                if args.command == "worklists":
+                    payload["role"] = args.role
                 if args.cursor is not None:
                     payload["cursor"] = args.cursor
             elif args.number is not None:
