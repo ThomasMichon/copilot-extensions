@@ -20,9 +20,9 @@ resilient safety boundary through the exact-session dynamic-guidance pattern.
 | Entry point | When it applies | Result |
 |-------------|-----------------|--------|
 | `sessionStart` hook | Every session whose launch payload names a valid session and git repository | Writes the generic publication-safety kernel, operator tightening, host-qualified local remote hint, and additive target-repo contribution-guide paths to the exact session file; emits `{}`. The underlying policy computation is cached per repository (bounded TTL) so a session in an already-seen, unchanged repository skips re-spawning it. |
-| checked-in instruction projections | Every adopting repository | Preserve a static publication-safety fallback and a load-before-action pointer to the exact-session guidance file. |
+| plugin rules (`rules/*.mdc`) | Every session with the plugin enabled | Load a static publication-safety fallback and a load-before-action pointer to the exact-session guidance file with the plugin, without a hook or checked-in repository copy. |
 | `ai-attribution` skill | Preparing or auditing code, issues, pull requests, comments, releases, docs, or other published artifacts | Walks through audience and ownership classification, disclosure placement, public writing, sanitization, and live post-publication verification. |
-| `ai-attribution-setup` skill | Adopting or repairing the plugin in a repository | Idempotently reconciles the marked always-on fallback, configures host-qualified operator policy, and validates hook-less launch paths. |
+| `ai-attribution-setup` skill | Adopting or repairing the plugin in a repository | Confirms the plugin-rule fallback is loaded, configures host-qualified operator policy, and validates hook-less launch paths. |
 | optional signature profile / pure helper | Configuring header/footer wording for a surface, visibility and activity | Renders fresh layered JSON defaults/overrides in session guidance; optionally resolves/decorates a draft before approval, without publishing it. |
 | optional compact comment preparer | An admitted publisher supplies source data and retained comment/write GUIDs | Composes the current signature profile and one compact hidden marker before approval; no allocation, persistence or publication. See [comment preparation](docs/comment-preparation.md). |
 
@@ -61,9 +61,9 @@ inference is treated as proof, and uncertainty uses the third-party policy.
    copilot plugin install ai-attribution@copilot-extensions
    ```
 
-2. Invoke **`ai-attribution-setup`** in the adopting repository. It installs or
-   updates the stable marked fallback in the repository's always-on instructions
-   and configures host-qualified operator ownership policy.
+2. Invoke **`ai-attribution-setup`** in the adopting repository. It confirms
+   the plugin-rule fallback (`rules/publication-safety.mdc`) is loaded and
+   configures host-qualified operator ownership policy.
 3. Optionally add the target repo's additive
    `.github/ai-attribution.conf`, following
    [`examples/repository.ai-attribution.conf`](examples/repository.ai-attribution.conf).
@@ -89,7 +89,7 @@ optional pure decorator, see [docs/signature-profiles.md](docs/signature-profile
   remote identities can enter ambient context.
 - Host-qualified local git remote hints without network access.
 - A detailed publication and sanitization skill.
-- An explicit setup skill for the stable static fallback and operator policy.
+- An explicit setup skill for operator policy and validating the static plugin-rule fallback.
 - Equivalent dependency-free Bash and PowerShell writers and policy emitters.
 - A retained emitter seam for direct plugin-owned `additionalContext` after
   native host composition is proven at the supported version floor.
@@ -141,7 +141,7 @@ optional pure decorator, see [docs/signature-profiles.md](docs/signature-profile
 | `scripts/write-session-guidance.*` | Cross-platform hook wrappers for the exact-session writer. |
 | `scripts/write_session_guidance.py` | Validates session identity and atomically writes the session guidance file. |
 | `skills/ai-attribution/SKILL.md` | Source of truth for the detailed on-demand publication workflow. |
-| `skills/ai-attribution-setup/SKILL.md` | Idempotent fallback adoption and operator-policy setup workflow. |
+| `skills/ai-attribution-setup/SKILL.md` | Fallback validation and operator-policy setup workflow. |
 | `docs/configuration.md` | Config grammar, keys, precedence, authority boundary, ownership inference, and failure behavior. |
 | `examples/*.conf` | Generic operator and target-repository config examples. |
 | `tests/test_emit_policy.py` | Hook behavior, safety, exact-output, size, and parity tests. |

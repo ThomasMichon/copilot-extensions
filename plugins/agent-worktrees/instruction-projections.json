@@ -3,24 +3,6 @@
   "version": 1,
   "projections": [
     {
-      "id": "session-guidance",
-      "deliveryMode": "selector",
-      "template": "instructions/session-guidance.instructions.md",
-      "destination": ".github/instructions/agent-worktrees/session-guidance.instructions.md",
-      "customizationKind": "instructions",
-      "applyTo": "**",
-      "legacyMarkers": []
-    },
-    {
-      "id": "worktree-context-guide",
-      "deliveryMode": "selector",
-      "template": "instructions/worktree-context-guide.instructions.md",
-      "destination": ".github/instructions/agent-worktrees/worktree-context-guide.instructions.md",
-      "customizationKind": "instructions",
-      "applyTo": "**",
-      "legacyMarkers": []
-    },
-    {
       "id": "head-claim-fallback",
       "deliveryMode": "selector",
       "template": "instructions/head-claim-fallback.instructions.md",

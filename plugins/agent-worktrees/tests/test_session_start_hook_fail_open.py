@@ -54,91 +54,36 @@ def _hooks(event: str) -> list[dict[str, object]]:
     return hooks["hooks"][event]
 
 
-def test_session_guidance_projection_points_to_hook_written_file():
+def _rule(rule_id: str) -> str:
+    text = (_PLUGIN / "rules" / f"{rule_id}.mdc").read_text(encoding="utf-8")
+    match = re.match(r"---\n(.*?)\n---\n", text.replace("\r\n", "\n"), re.DOTALL)
+    assert match is not None, rule_id
+    assert "alwaysApply: true" in match.group(1).splitlines()
+    assert re.search(r"^description: '[^']+'$", match.group(1), re.MULTILINE)
+    assert "](" not in text
+    return text
+
+
+def test_session_guidance_rule_points_to_hook_written_file():
     projections = json.loads(
         (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
     )
-    assert projections == {
-        "schema": "copilot-extensions.instruction-projections",
-        "version": 1,
-        "projections": [
-            {
-                "id": "session-guidance",
-                "deliveryMode": "selector",
-                "template": "instructions/session-guidance.instructions.md",
-                "destination": (
-                    ".github/instructions/agent-worktrees/"
-                    "session-guidance.instructions.md"
-                ),
-                "customizationKind": "instructions",
-                "applyTo": "**",
-                "legacyMarkers": [],
-            },
-            {
-                "id": "worktree-context-guide",
-                "deliveryMode": "selector",
-                "template": "instructions/worktree-context-guide.instructions.md",
-                "destination": (
-                    ".github/instructions/agent-worktrees/"
-                    "worktree-context-guide.instructions.md"
-                ),
-                "customizationKind": "instructions",
-                "applyTo": "**",
-                "legacyMarkers": [],
-            },
-            {
-                "id": "head-claim-fallback",
-                "deliveryMode": "selector",
-                "template": "instructions/head-claim-fallback.instructions.md",
-                "destination": (
-                    ".github/instructions/agent-worktrees/"
-                    "head-claim-fallback.instructions.md"
-                ),
-                "customizationKind": "instructions",
-                "applyTo": "**",
-                "legacyMarkers": [],
-            },
-            {
-                "id": "cli-fallback",
-                "deliveryMode": "selector",
-                "template": "instructions/cli-fallback.instructions.md",
-                "destination": (
-                    ".github/instructions/agent-worktrees/"
-                    "cli-fallback.instructions.md"
-                ),
-                "customizationKind": "instructions",
-                "applyTo": "**",
-                "legacyMarkers": [],
-            },
-            {
-                "id": "ownership-boundary-fallback",
-                "deliveryMode": "selector",
-                "template": "instructions/ownership-boundary-fallback.instructions.md",
-                "destination": (
-                    ".github/instructions/agent-worktrees/"
-                    "ownership-boundary-fallback.instructions.md"
-                ),
-                "customizationKind": "instructions",
-                "applyTo": "**",
-                "legacyMarkers": [],
-            },
-        ],
-    }
-    template = (
-        _PLUGIN / "instructions" / "session-guidance.instructions.md"
-    ).read_text(encoding="utf-8")
-    assert "applyTo: \"**\"" in template
-    assert "already-disclosed session folder" in template
-    assert "~/.copilot/session-state" not in template
-    assert (
-        "instructions/agent-worktrees/session-guidance.instructions.md"
-        in template
-    )
-    assert "Its absence is not an error." in template
-    guide = (
+    declared = [entry["id"] for entry in projections["projections"]]
+    assert declared == [
+        "head-claim-fallback",
+        "cli-fallback",
+        "ownership-boundary-fallback",
+    ]
+    assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
+    assert not (
         _PLUGIN / "instructions" / "worktree-context-guide.instructions.md"
-    ).read_text(encoding="utf-8")
-    assert "applyTo: \"**\"" in guide
+    ).exists()
+    rule = _rule("session-guidance")
+    assert "already-disclosed session folder" in rule
+    assert "~/.copilot/session-state" not in rule
+    assert "instructions/agent-worktrees/session-guidance.instructions.md" in rule
+    assert "Its absence is not an error." in rule
+    guide = _rule("worktree-context-guide")
     assert "Related:" in guide
     assert "agent-worktrees related list" in guide
 

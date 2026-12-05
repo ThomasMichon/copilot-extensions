@@ -52,19 +52,18 @@ def test_source_adapters_resolve_without_enabling_maintainer() -> None:
     assert "Fix every failing test you encounter" not in procedure
 
 
-def test_projection_sources_are_bounded_and_resolve_to_their_owner() -> None:
-    destinations = set()
+def test_rule_sources_are_bounded_and_owned_by_their_plugin() -> None:
     for plugin in (BASE, MAINTAINER):
-        declaration = _json(plugin / "instruction-projections.json")
-        for projection in declaration["projections"]:
-            template = plugin / projection["template"]
-            assert template.is_file()
-            assert len(template.read_bytes()) <= 4096
-            destination = projection["destination"]
-            assert f"/{plugin.name}/" in destination
-            assert destination not in destinations
-            destinations.add(destination)
-    assert {p["id"] for p in _json(BASE / "instruction-projections.json")["projections"]} == {
+        assert not (plugin / "instruction-projections.json").exists()
+        rules = sorted((plugin / "rules").glob("*.mdc"))
+        assert rules
+        for rule in rules:
+            text = rule.read_text(encoding="utf-8")
+            assert "\nalwaysApply: true\n---\n" in text
+            body = text.split("\n---\n", 1)[1]
+            assert len(body.encode("utf-8")) <= 4096
+            assert f"[owner: {plugin.name}]" in body
+    assert {rule.stem for rule in (BASE / "rules").glob("*.mdc")} == {
         "consumer-boundary",
     }
 
@@ -92,4 +91,4 @@ def test_source_repair_extension_is_opt_in_and_keeps_the_consumer_gate() -> None
         "standing maintenance role still ends only on retirement or accepted transfer",
     ):
         assert term in extension
-    assert "infrastructure-repair" not in (BASE / "instructions/consumer-boundary.instructions.md").read_text()
+    assert "infrastructure-repair" not in (BASE / "rules/consumer-boundary.mdc").read_text()

@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 
-
-PLUGIN = Path(__file__).resolve().parents[1]
-TEMPLATE = PLUGIN / "instructions/charter-boundary.instructions.md"
+from rule_contract import normalized_rule_body, read_rule_body
 
 
-def test_charter_boundary_is_delivered_as_bounded_static_guidance() -> None:
-    declarations = json.loads((PLUGIN / "instruction-projections.json").read_text())
-    matches = [p for p in declarations["projections"] if p["id"] == "charter-boundary"]
-    assert len(matches) == 1
-    assert matches[0]["template"] == "instructions/charter-boundary.instructions.md"
-    assert matches[0]["applyTo"] == "**"
-    assert len(TEMPLATE.read_bytes()) <= 4096
-    assert len((PLUGIN / "instructions/useful-autonomy.instructions.md").read_bytes()) <= 4096
+def test_charter_boundary_is_delivered_as_bounded_always_applied_rule() -> None:
+    # Both ambient authority modules ship as always-on plugin rules whose
+    # bodies stay within the bounded ambient budget.
+    assert "[owner: agent-conduct-guidance]" in read_rule_body("charter-boundary")
+    assert "[owner: agent-conduct-guidance]" in read_rule_body("useful-autonomy")
 
 
 @pytest.mark.parametrize("clause", [
@@ -40,4 +32,4 @@ def test_charter_boundary_is_delivered_as_bounded_static_guidance() -> None:
     "harness-focused test failures remains bounded to that harness work",
 ])
 def test_product_failures_and_explicit_contributions_have_distinct_authority(clause: str) -> None:
-    assert clause in " ".join(TEMPLATE.read_text().split())
+    assert clause in normalized_rule_body("charter-boundary")

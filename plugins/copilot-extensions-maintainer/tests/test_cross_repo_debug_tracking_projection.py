@@ -1,8 +1,7 @@
-"""Contract test for the cross-repo-debug-tracking static instruction projection."""
+"""Contract test for the cross-repo-debug-tracking always-applied plugin rule."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -11,30 +10,26 @@ pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _DECLARATION = _PLUGIN / "instruction-projections.json"
-_TEMPLATE = _PLUGIN / "instructions" / "cross-repo-debug-tracking.instructions.md"
+_RULE = _PLUGIN / "rules" / "cross-repo-debug-tracking.mdc"
 
 
-def test_projection_declaration_shape() -> None:
-    declaration = json.loads(_DECLARATION.read_text(encoding="utf-8"))
-    assert declaration["schema"] == "copilot-extensions.instruction-projections"
-    by_id = {p["id"]: p for p in declaration["projections"] if isinstance(p, dict)}
-    assert "cross-repo-debug-tracking" in by_id
-    projection = by_id["cross-repo-debug-tracking"]
-    assert projection["template"] == (
-        "instructions/cross-repo-debug-tracking.instructions.md"
-    )
-    assert projection["destination"] == (
-        ".github/instructions/copilot-extensions-maintainer/"
-        "cross-repo-debug-tracking.instructions.md"
-    )
-    assert projection["applyTo"] == "**"
-    assert projection["legacyMarkers"] == []
+def _rule_body(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in text
+    assert "](" not in text
+    return text.split("\n---\n", 1)[1]
 
 
-def test_template_is_reviewable_static_fallback() -> None:
-    content = _TEMPLATE.read_text(encoding="utf-8")
-    assert content.startswith('---\napplyTo: "**"\n---\n')
-    assert "copilot-extensions-maintainer@" in content
+def test_rule_replaces_the_projection_declaration() -> None:
+    assert not _DECLARATION.exists()
+    assert not (_PLUGIN / "instructions" / "cross-repo-debug-tracking.instructions.md").exists()
+    assert _RULE.is_file()
+
+
+def test_rule_is_reviewable_static_fallback() -> None:
+    content = _rule_body(_RULE)
+    assert "[owner: copilot-extensions-maintainer]" in content
     assert "related resolve" in content
     assert "working-cross-repo" in content
     assert "cross-link" in content
@@ -50,7 +45,7 @@ def test_template_is_reviewable_static_fallback() -> None:
 
 
 def test_postmerge_guidance_waits_for_promotion_and_local_update() -> None:
-    content = " ".join(_TEMPLATE.read_text(encoding="utf-8").split())
+    content = " ".join(_rule_body(_RULE).split())
     assert "merge to `dev` does not make the change live" in content
     assert "promote it to `main`" in content
     assert "`<repo> update` installs that promoted release" in content
@@ -87,7 +82,7 @@ def test_contribution_rollout_preserves_authorization_and_running_state_proof() 
 
 
 def test_cross_linking_preserves_public_traceability_without_private_publication() -> None:
-    content = " ".join(_TEMPLATE.read_text(encoding="utf-8").split())
+    content = " ".join(_rule_body(_RULE).split())
     assert "cross-links in both directions only when both trackers and artifacts are public" in content
     assert "private downstream tracker may link to public upstream work" in content
     assert "public upstream artifacts must never receive private links, IDs or context" in content

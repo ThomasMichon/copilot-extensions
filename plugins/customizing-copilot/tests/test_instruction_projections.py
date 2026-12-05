@@ -2840,20 +2840,23 @@ def test_representative_plugins_ship_valid_canonical_declarations() -> None:
 
     specs, _unknown = projections._load_specs(REPO, sources, result)
 
+    # Their static guidance now ships as always-applied plugin rules, so no
+    # projection is declared any more.
     assert result.blocking == 0
-    assert {spec.source_id for spec in specs} == {
-        "publication-safety",
-        "session-guidance",
-        "completion-gate",
-    }
-    assert all(spec.apply_to == "**" for spec in specs)
-    assert all(spec.template_bytes < projections.MAX_TEMPLATE_BYTES for spec in specs)
-    assert all(
-        f"[owner: {spec.plugin_name}@{spec.plugin_version}]"
-        in spec.template_content.decode("utf-8")
-        for spec in specs
-        if spec.source_id != "session-guidance"
-    )
+    assert specs == []
+    for plugin, rule_ids in {
+        "ai-attribution": ("publication-safety", "session-guidance"),
+        "efforts": ("completion-gate",),
+    }.items():
+        plugin_root = REPO / "plugins" / plugin
+        assert not (plugin_root / "instruction-projections.json").exists()
+        for rule_id in rule_ids:
+            assert not (plugin_root / "instructions" / f"{rule_id}.instructions.md").exists()
+            text = (plugin_root / "rules" / f"{rule_id}.mdc").read_text(encoding="utf-8")
+            assert text.startswith("---")
+            assert "alwaysApply: true" in text.split("---", 2)[1]
+            if rule_id != "session-guidance":
+                assert f"[owner: {plugin}]" in text
 
 
 @pytest.mark.guard
@@ -2883,11 +2886,9 @@ def test_context_handoff_handoff_fallback_projection_is_valid() -> None:
     specs, _unknown = projections._load_specs(REPO, sources, result)
 
     assert result.blocking == 0
-    assert {spec.source_id for spec in specs} == {
-        "session-guidance",
-        "handoff-fallback",
-        "awareness",
-    }
+    # session-guidance and awareness ship as plugin rules (rules/*.mdc); only
+    # the hookless fallback stays a checked-in projection.
+    assert {spec.source_id for spec in specs} == {"handoff-fallback"}
     handoff_fallback = next(
         spec for spec in specs if spec.source_id == "handoff-fallback"
     )
@@ -2916,10 +2917,12 @@ def test_customizing_copilot_ships_the_repo_wide_local_cache_catchall() -> None:
     specs, _unknown = projections._load_specs(REPO, sources, result)
 
     assert result.blocking == 0
-    assert {spec.source_id for spec in specs} == {
-        "local-cache-catchall",
-        "session-guidance-writers",
-    }
+    # session-guidance-writers ships as a plugin rule; the catch-all is the
+    # projection mechanism's own checked-in pointer and stays a projection.
+    assert {spec.source_id for spec in specs} == {"local-cache-catchall"}
+    assert (
+        REPO / "plugins" / "customizing-copilot" / "rules" / "session-guidance-writers.mdc"
+    ).is_file()
     spec = next(s for s in specs if s.source_id == "local-cache-catchall")
     assert spec.apply_to == "**"
     assert spec.skip_local_cache is False

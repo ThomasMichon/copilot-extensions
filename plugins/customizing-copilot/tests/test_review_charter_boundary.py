@@ -149,7 +149,11 @@ def test_existing_consumer_checked_in_projection_retirement_rehearsal(
     lock["projections"] = retained
     lock_path.write_bytes(projections._canonical_json(lock, pretty=True))
     assert projections.sync_repository(workspace, [source(current)]).blocking == 0
-    assert {entry["sourceId"] for entry in json.loads(lock_path.read_text())["projections"]} == {"consumer-boundary"}
+    # consumer-boundary now ships as an always-applied plugin rule, so the
+    # current harness declares no projection for consumers to keep in sync.
+    assert {entry["sourceId"] for entry in json.loads(lock_path.read_text())["projections"]} == set()
+    assert (current / "rules/consumer-boundary.mdc").is_file()
+    assert not (workspace / ".github/instructions/copilot-extensions-harness/consumer-boundary.instructions.md").exists()
     for source_id in retired:
         assert not (workspace / f".github/instructions/copilot-extensions-harness/{source_id}.instructions.md").exists()
         assert not (workspace / f".github/copilot/context-fallbacks/copilot-extensions-harness/{source_id}.md").exists()

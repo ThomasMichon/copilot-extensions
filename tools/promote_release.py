@@ -207,7 +207,7 @@ def _sync_instruction_projections(
     scratch: Path, *, trusted_source: Path | None = None,
 ) -> list[str]:
     """Re-render any declarative instruction-projection files (e.g.
-    ``.github/instructions/efforts/completion-gate.instructions.md``) so
+    ``.github/instructions/agent-worktrees/cli-fallback.instructions.md``) so
     they reflect the version bumps ``consume_pending_changes`` just applied.
 
     These projections embed their source plugin's version verbatim in

@@ -180,7 +180,7 @@ the other.
 `agent-worktrees` is the reference example: its session-folder file carries
 only the current checkout's `Checkout:`/`State:`/`Related:` facts (resolved
 this session, by reading config and walking the related-repo registry); the
-static, checked-in `worktree-context-guide.instructions.md` explains what
+static `rules/worktree-context-guide.mdc` plugin rule explains what
 those fields mean, that `Related:` is a deliberately bounded/curated subset,
 and which `agent-worktrees` commands to run live for the complete picture.
 None of that explainer text is regenerated per session.
@@ -233,13 +233,13 @@ review mechanism is needed -- only a documented content convention.
 
 ## Exemplars
 
-- [`agent-worktrees`](../../plugins/agent-worktrees/) projects
-  `instructions/session-guidance.instructions.md` and writes the matching
+- [`agent-worktrees`](../../plugins/agent-worktrees/) ships the plugin rule
+  `rules/session-guidance.mdc` and writes the matching
   session-scoped file from its payload-local `sessionStart` hook client. The
   session-folder file combines the attributable command catalog with the
   current worktree/topology facts (`Checkout:`/`State:`/`Related:`); the
-  static, checked-in `instructions/worktree-context-guide.instructions.md`
-  (its own separate projection) carries the field-meaning explainer and the
+  static `rules/worktree-context-guide.mdc` plugin rule (loaded with the
+  plugin) carries the field-meaning explainer and the
   live commands to run for the complete picture -- see §2a above.
 - Runtime command plugins such as
   [`agent-bridge`](../../plugins/agent-bridge/),

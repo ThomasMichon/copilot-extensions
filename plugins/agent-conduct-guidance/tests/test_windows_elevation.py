@@ -13,6 +13,8 @@ import time
 
 import pytest
 
+from rule_contract import read_rule_body
+
 PLUGIN = Path(__file__).resolve().parents[1]
 SKILL = PLUGIN / "skills" / "requesting-windows-elevation"
 WORKER = SKILL / "scripts" / "elevation-worker.ps1"
@@ -39,15 +41,10 @@ def run_ps(*arguments: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_owned_projection_and_discoverable_skill():
-    declarations = json.loads((PLUGIN / "instruction-projections.json").read_text())
-    projection, = [row for row in declarations["projections"] if row["id"] == "elevation-fallback"]
-    assert projection["deliveryMode"] == "selector"
-    assert projection["template"] == "instructions/elevation-fallback.instructions.md"
-    assert projection["destination"].endswith("/agent-conduct-guidance/elevation-fallback.instructions.md")
-    content = (PLUGIN / projection["template"]).read_text(encoding="utf-8")
+def test_owned_rule_and_discoverable_skill():
+    content = read_rule_body("elevation-fallback")
     assert "requesting-windows-elevation" in content
-    assert "agent-conduct-guidance@" in content
+    assert "[owner: agent-conduct-guidance]" in content
     assert len(content.encode()) < 2048
     skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     assert "name: requesting-windows-elevation\n" in skill

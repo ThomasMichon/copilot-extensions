@@ -221,7 +221,7 @@ def test_powershell_composed_hooks_write_bounded_session_file(
     }))
 
 
-def test_hook_and_projection_contracts() -> None:
+def test_hook_and_rule_contracts() -> None:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
     assert not any(
@@ -230,13 +230,12 @@ def test_hook_and_projection_contracts() -> None:
         for entry in entries
     )
 
-    declaration = json.loads(
-        (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
-    )
-    assert declaration["projections"][0]["legacyMarkers"] == []
-    pointer = (
-        _PLUGIN / "instructions" / "session-guidance.instructions.md"
-    ).read_text(encoding="utf-8")
+    assert not (_PLUGIN / "instruction-projections.json").exists()
+    assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
+    pointer = (_PLUGIN / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
+    assert pointer.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in pointer
+    assert "](" not in pointer
     assert "already-disclosed session folder" in pointer
     assert "instructions/agent-mcp/session-guidance.instructions.md" in pointer
     assert "~/.copilot/session-state" not in pointer

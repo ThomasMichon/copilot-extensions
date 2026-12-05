@@ -16,7 +16,7 @@ POWERSHELL_PRODUCER = PLUGIN / "scripts" / "emit-policy.ps1"
 PLUGIN_MANIFEST = PLUGIN / "plugin.json"
 SETUP_SKILL = PLUGIN / "skills" / "efforts-setup" / "SKILL.md"
 PROJECTION_DECLARATION = PLUGIN / "instruction-projections.json"
-PROJECTION_TEMPLATE = PLUGIN / "instructions" / "completion-gate.instructions.md"
+COMPLETION_GATE_RULE = PLUGIN / "rules" / "completion-gate.mdc"
 PLANNING_SKILL = PLUGIN / "skills" / "planning-efforts" / "SKILL.md"
 PLANNING_REFERENCE = (
     PLUGIN / "skills" / "planning-efforts" / "references" / "efforts.md"
@@ -771,32 +771,27 @@ def test_powershell_parity_lane_is_explicit() -> None:
         pytest.skip("PowerShell unavailable; live producer parity unverified")
 
 
-def test_setup_contract_projects_fallback_and_defers_hook_registration() -> None:
-    version = json.loads(PLUGIN_MANIFEST.read_text(encoding="utf-8"))["version"]
+def test_setup_contract_ships_rule_fallback_and_defers_hook_registration() -> None:
     setup = SETUP_SKILL.read_text(encoding="utf-8")
     readme = README.read_text(encoding="utf-8")
     root_instructions = ROOT_INSTRUCTIONS.read_text(encoding="utf-8")
-    root_projection = ROOT_PROJECTION.read_text(encoding="utf-8")
-    template = PROJECTION_TEMPLATE.read_text(encoding="utf-8")
-    declaration = json.loads(PROJECTION_DECLARATION.read_text(encoding="utf-8"))
+    rule = COMPLETION_GATE_RULE.read_text(encoding="utf-8")
     manifest = json.loads(PLUGIN_MANIFEST.read_text(encoding="utf-8"))
-    assert f"[owner: efforts@{version}]" in template
+    assert rule.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in rule
+    assert "](" not in rule
+    assert "[owner: efforts]" in rule
     assert '{"version": 1, "enforcement": "required"}' in setup
-    assert "manage-instruction-projections.py" in setup
-    assert "instruction-projections.json" in setup
-    assert "hand-copying the template" in setup
-    assert declaration["schema"] == "copilot-extensions.instruction-projections"
-    assert declaration["version"] == 1
-    assert declaration["projections"][0]["legacyMarkers"] == [
-        "efforts:static-fallback"
-    ]
+    assert "rules/completion-gate.mdc" in setup
+    assert "manage-instruction-projections.py" not in setup
+    assert "hand-copying the rule" in setup
+    assert not PROJECTION_DECLARATION.exists()
     assert "issue #1234" in setup
     assert "efforts:static-fallback:start" not in root_instructions
     assert "efforts:static-fallback:end" not in root_instructions
-    # The checked-in projection is a locator; its reviewed fallback carries the body.
-    assert f'"pluginVersion":"{version}"' in root_projection
-    assert "copilot-extension-instruction-projection" in root_projection
-    assert f"[owner: efforts@{version}]" in ROOT_FALLBACK.read_text(encoding="utf-8")
+    # The plugin rule replaces this repository's checked-in consumer copies.
+    assert not ROOT_PROJECTION.exists()
+    assert not ROOT_FALLBACK.exists()
     assert "hooks" not in manifest
     assert "#1234" in readme
 

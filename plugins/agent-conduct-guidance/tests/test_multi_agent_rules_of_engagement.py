@@ -14,7 +14,7 @@ pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _SKILL_NAME = "using-multi-agent-rules-of-engagement"
-_TEMPLATE = _PLUGIN / "instructions" / "multi-agent-rules-of-engagement.instructions.md"
+_RULE_ID = "multi-agent-rules-of-engagement"
 _SKILL = _PLUGIN / "skills" / _SKILL_NAME / "SKILL.md"
 _SCRIPTS = (
     _PLUGIN.parent / "customizing-copilot" / "skills" / "reviewing-customizations" / "scripts"
@@ -23,6 +23,7 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 import instruction_projections as projections  # noqa: E402
 import scan_skills  # noqa: E402
+from rule_contract import normalized_rule_body, read_rule_body  # noqa: E402
 
 
 def _projection_source(payload):
@@ -36,28 +37,10 @@ def _projection_source(payload):
     )
 
 
-def test_normal_projection_loader_renders_owned_bounded_kernel(tmp_path):
-    result = projections.Result(operation="test")
-    specs, unknown = projections._load_specs(tmp_path, [_projection_source(_PLUGIN)], result)
-    assert not unknown
-    assert result.blocking == 0, result.findings
-    matches = [spec for spec in specs if spec.source_id == "multi-agent-rules-of-engagement"]
-    assert len(matches) == 1
-    spec = matches[0]
-    assert spec.apply_to == "**"
-    assert spec.destination == (
-        ".github/instructions/agent-conduct-guidance/"
-        "multi-agent-rules-of-engagement.instructions.md"
-    )
-    assert spec.template_bytes <= projections.MAX_TEMPLATE_BYTES
-    rendered = projections.render_projection(spec)
-    assert rendered.byte_count <= projections.MAX_PROJECTION_BYTES
-    assert rendered.marker["deliveryKind"] == "selector"
-    assert b"[owner: agent-conduct-guidance]" not in rendered.content
-    assert rendered.fallback_content is not None
-    content = rendered.fallback_content.decode("utf-8")
-    assert "[owner: agent-conduct-guidance]" in content
-    assert _SKILL_NAME in content
+def test_owned_bounded_kernel_ships_as_always_applied_rule():
+    body = read_rule_body(_RULE_ID)
+    assert "[owner: agent-conduct-guidance]" in body
+    assert _SKILL_NAME in body
 
 
 def test_skill_is_discoverable_from_payload_manifest():
@@ -80,7 +63,7 @@ def test_skill_is_discoverable_from_payload_manifest():
     assert len(content.splitlines()) < 500
 
 
-def test_fresh_adopter_keeps_verified_static_guidance_without_payload(tmp_path):
+def test_projection_sync_publishes_no_consumer_copy_of_the_rule(tmp_path):
     payload = tmp_path / "payload"
     shutil.copytree(
         _PLUGIN, payload,
@@ -90,30 +73,13 @@ def test_fresh_adopter_keeps_verified_static_guidance_without_payload(tmp_path):
     adopter.mkdir()
     published = projections.sync_repository(adopter, [_projection_source(payload)])
     assert published.blocking == 0, published.findings
-    destination = (
-        adopter / ".github" / "instructions" / "agent-conduct-guidance"
-        / "multi-agent-rules-of-engagement.instructions.md"
-    )
-    before = destination.read_bytes()
-    fallback_relative = projections.delivery.fallback_destination(
-        destination.relative_to(adopter).as_posix()
-    )
-    fallback = adopter / fallback_relative
-    fallback_before = fallback.read_bytes()
-    assert b"copilot-guidance-body-end:v1" not in before
-    assert projections.delivery.complete_body(
-        fallback_before, projections.delivery.parse_marker(fallback_before),
-    )
-    assert b"without asking again solely because they came from a peer" in fallback_before
-    shutil.rmtree(payload)
-    offline = projections.scan_repository(adopter)
-    assert offline.blocking == 0, offline.findings
-    assert destination.read_bytes() == before
-    assert fallback.read_bytes() == fallback_before
-    selected = projections.resolve_instruction_source(
-        adopter, destination.relative_to(adopter).as_posix()
-    )
-    assert selected["selectedPath"] == fallback_relative
+    # The rule loads with the plugin itself; adopters receive no checked-in
+    # projection or reviewed fallback for it.
+    assert (payload / "rules" / f"{_RULE_ID}.mdc").is_file()
+    assert not (adopter / ".github" / "instructions" / "agent-conduct-guidance").exists()
+    assert not (
+        adopter / ".github" / "copilot" / "context-fallbacks" / "agent-conduct-guidance"
+    ).exists()
 
 
 def test_guidance_remains_static_and_has_no_runtime_activation():
@@ -122,12 +88,10 @@ def test_guidance_remains_static_and_has_no_runtime_activation():
     assert not any(manifest.get(key) for key in ("hooks", "mcpServers", "agents", "commands"))
     assert not (_PLUGIN / "hooks.json").exists()
     assert not (_PLUGIN / "extensions").exists()
-    for path in (_TEMPLATE, _SKILL):
-        content = path.read_text(encoding="utf-8")
+    for content in (read_rule_body(_RULE_ID), _SKILL.read_text(encoding="utf-8")):
         assert content.isascii()
         for forbidden in ("COPILOT_AGENT_SESSION_ID", "C:\\", "/home/", "session-state/"):
             assert forbidden not in content
-    assert _TEMPLATE.read_text(encoding="utf-8").startswith('---\napplyTo: "**"\n---\n')
 
 
 @pytest.mark.parametrize(
@@ -187,5 +151,5 @@ def test_skill_retains_explicit_policy_decision_examples(situation, required):
     ],
 )
 def test_ambient_kernel_keeps_authority_limits_between_skill_invocations(clause):
-    content = " ".join(_TEMPLATE.read_text(encoding="utf-8").split())
+    content = normalized_rule_body(_RULE_ID)
     assert clause in content
