@@ -165,7 +165,8 @@ async def test_owned_maintenance_leaves_no_inherited_session_deferred(
         _live_host(manager, "rebuilt", monkeypatch)
         _live_host(manager, "deleted-live", monkeypatch)
         _dead_host(manager, "deleted-dead")
-        _spy_terminations(monkeypatch)
+        cleanup = _spy_cleanup(monkeypatch, manager)
+        kept = {sid: manager._host_index.get(sid) for sid in ("deleted-live", "deleted-dead")}
         EventLog.from_db(db, "rebuilt").rebuild([("agent_message", {"text": "replayed"})])
         # The predecessor deleted these rows without removing their Host records.
         for sid in ("deleted-live", "deleted-dead"):
@@ -175,22 +176,23 @@ async def test_owned_maintenance_leaves_no_inherited_session_deferred(
         deferred = [s.session_id for s in manager.list_sessions() if s.maintenance_deferred]
         assert deferred == []
         assert manager.get_session("deleted-live") is None and manager.get_session("deleted-dead") is None
+        # Refresh never signals or edits the Host index; the records are left to the existing sweeps.
+        assert cleanup == [] and all(manager._host_index.get(sid) == record for sid, record in kept.items())
     finally:
         db.close()
 
 
-def _spy_terminations(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str | None]]:
-    """Record identity-bound signals instead of sending them (the fake Host is this test process)."""
-    signalled: list[tuple[int, str | None]] = []
+def _spy_cleanup(monkeypatch: pytest.MonkeyPatch, manager: SessionManager) -> list[object]:
+    """Record any Host signal or reap instead of sending it (the fake Host is this test process)."""
+    calls: list[object] = []
 
     def terminate(pid: int, birth: str | None, **_kwargs: object) -> dict[str, object]:
-        signalled.append((pid, birth))
+        calls.append((pid, birth))
         return {"killed": True, "identity_verified": True, "method": "test"}
 
     monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", terminate)
-    # Descendant reaping is covered with a real process tree in test_passive_orphan_host_reap.
-    monkeypatch.setattr(passive_maintenance, "_identity_bound_descendants", lambda _pid, _birth: [])
-    return signalled
+    monkeypatch.setattr(manager, "_reap_host_record", lambda *args, **_kwargs: calls.append(args))
+    return calls
 
 
 def _dead_host(manager: SessionManager, sid: str) -> None:
@@ -249,13 +251,15 @@ async def test_deleted_row_is_final_even_while_a_host_record_remains(
             _live_host(manager, sid, monkeypatch)
         else:
             _dead_host(manager, sid)
-        signalled = _spy_terminations(monkeypatch)
+        cleanup = _spy_cleanup(monkeypatch, manager)
+        record = manager._host_index.get(sid)
+        assert record is not None
         db.delete_session(sid)
         db.flush()
         await _own_maintenance(manager)
         assert manager.get_session(sid) is None and session.event_log.source_unavailable
         assert not session.event_log.source_refreshing
-        assert len(signalled) == (2 if host == "live" else 0)
+        assert cleanup == [] and manager._host_index.get(sid) == record
         if host == "dead":
             # No longer skipped as a deferred owner, the dead record goes to the normal prune.
             manager._prune_dead_hosts()

@@ -694,7 +694,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             with prepared.if_current(self._db) as current:
                 if current and prepared.row is None:
                     # The row is gone for good; only an in-flight Host probe could still bind it.
-                    # Any orphan Host is reaped by the caller after this transaction, off-loop.
+                    # Any Host record is left to the existing dead-Host prune and orphan reap.
                     cursor = prepared.target.cursor
                     if not pending._remote_recovery_probes and pending.event_log.retire_missing_source(cursor):
                         self._sessions.pop(session_id)

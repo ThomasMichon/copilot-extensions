@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-import contextlib
 import logging
 import os
 from pathlib import Path
 import sqlite3
-import sys
 import time
 from typing import TYPE_CHECKING, Any
 
 from single_instance_lease import AlreadyRunningError
 from single_instance_lease.supersession import pid_alive
-from zdd import diagnostics, process_exit, routing
+from zdd import process_exit, routing
 from zdd.claims import ClaimConflict, decide_acquire
 from zdd.diagnostics import process_start_time
 
@@ -123,7 +121,6 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
         if not session.awaiting_maintenance_refresh or session.metadata_in_use(include_readers=False):
             continue
         sid = session.session_id
-        orphan: HostRecord | None = None
         try:
             async with session._turn_start_lock, session._lifecycle_lock:
                 if session.event_log is None or manager.get_session(sid) is not session:
@@ -142,9 +139,7 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
                             and index.accept_prepared(sid, expected, prepared.host)):
                         # This task holds the turn and lifecycle locks; they do not mark local use.
                         manager._rehydrate(merge=True, session_id=sid, prepared=prepared, owns_refresh_locks=True)
-                        if prepared.row is None and manager.get_session(sid) is None:
-                            orphan = prepared.host
-                        elif not session.awaiting_maintenance_refresh:
+                        if prepared.row is not None and not session.awaiting_maintenance_refresh:
                             acquired.clear()
                             _stop_blocked_restart(manager, session)
                 finally:
@@ -153,106 +148,6 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
                         await settled_thread_call(worker_index.release, sid, manager._generation_id, expected=record)
         except (AlreadyRunningError, OSError, ValueError, sqlite3.Error):
             log.warning("Session %s refresh deferred", sid, exc_info=True)
-        if orphan is not None:
-            # Outside the DB transaction and session locks, and off the serving loop.
-            try:
-                if await settled_thread_call(reap_deleted_session_host, index.independent_cache(), manager._generation_id,
-                                             orphan):
-                    index.accept_prepared(sid, orphan, None)
-            except (AlreadyRunningError, OSError, ValueError):
-                log.warning("Orphan Session Host for deleted session %s left to the sweeps", sid, exc_info=True)
-
-
-class _KeepRecord(Exception):
-    pass
-
-
-def reap_deleted_session_host(index: HostIndex, generation: str, record: HostRecord | None) -> bool:
-    """Treat a deleted durable row as cold start does: a live local Host with no adoptable session is reaped.
-
-    Signals only through OS objects bound to the recorded birth identities, and drops the record only once
-    each original process was signalled or is proven gone. Missing identity evidence, remote and dead
-    records, and container or Codespace locks are left to the existing sweeps. Returns True if removed.
-    """
-    if record is None or record.boundary != "local" or live_other_owner(record, generation):
-        return False
-    births = [(pid, record.extra.get(f"{name}_process_start"))
-              for name, pid in (("child", record.child_pid), ("host", record.host_pid))]
-    if not all(isinstance(birth, str) and birth and pid > 0 for pid, birth in births):
-        log.warning("Orphan Session Host for deleted session %s has no identity evidence; not signalled",
-                    record.session_id)
-        return False
-    with contextlib.suppress(_KeepRecord), index.retiring_current(record) as admitted:
-        if not admitted:
-            return False
-        # POSIX tree-kill parity with the cold-start reap: MCP bridges and sub-agents must not orphan.
-        roots = {pid for pid, _ in births}
-        descendants: dict[tuple[int, str], None] = {}
-        for root, root_birth in births:
-            assert isinstance(root_birth, str)
-            descendants.update(dict.fromkeys(
-                d for d in _identity_bound_descendants(root, root_birth) if d[0] not in roots))
-        for descendant, descendant_birth in descendants:
-            diagnostics.terminate_pid_if_identity(descendant, descendant_birth)
-        for pid, birth in births:
-            assert isinstance(birth, str)
-            if not diagnostics.terminate_pid_if_identity(pid, birth).get("killed") \
-                    and not _original_exited(pid, birth):
-                log.warning("Orphan Session Host %s pid %s not signalled; record kept", record.session_id, pid)
-                raise _KeepRecord
-        log.info("Reaped orphan Session Host for deleted session %s", record.session_id)
-        with contextlib.suppress(Exception):
-            from . import bridge_lock
-            bridge_lock.remove_sync(record.session_id)
-        return True
-    return False
-
-
-def _proc_stat(pid: int) -> tuple[int, int] | None:
-    """``(ppid, start ticks)`` from one read of ``/proc/<pid>/stat``, or None."""
-    try:
-        data = Path(f"/proc/{pid}/stat").read_bytes()
-        rest = data[data.rfind(b")") + 2:].split()
-        return int(rest[1]), int(rest[19])
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def _identity_bound_descendants(pid: int, birth: str) -> list[tuple[int, str]]:
-    """Linux descendants of the verified process ``pid``, deepest first, each with its own birth identity.
-
-    Each descendant comes from a single stat read naming a parent already in the verified tree and a start
-    no earlier than that parent's, so a reused PID is never adopted; the root is re-verified afterwards.
-    Callers still signal each one only through an OS object bound to the returned birth.
-    """
-    root = _proc_stat(pid) if sys.platform.startswith("linux") else None
-    if root is None or str(root[1]) != birth:
-        return []
-    children: dict[int, list[tuple[int, int]]] = {}
-    with contextlib.suppress(OSError):
-        for entry in os.listdir("/proc"):
-            stat = _proc_stat(int(entry)) if entry.isdigit() else None
-            if stat is not None:
-                children.setdefault(stat[0], []).append((int(entry), stat[1]))
-    verified = {pid: root[1]}
-    order: list[tuple[int, str]] = []
-    queue = [pid]
-    while queue:
-        parent = queue.pop(0)
-        for child, start in children.get(parent, ()):
-            if child not in verified and start >= verified[parent]:
-                verified[child] = start
-                order.append((child, str(start)))
-                queue.append(child)
-    again = _proc_stat(pid)
-    return order[::-1] if again is not None and str(again[1]) == birth else []
-
-
-def _original_exited(pid: int, birth: str) -> bool:
-    try:
-        return process_exit.observe_original_exit(pid, birth)
-    except (OSError, ValueError, NotImplementedError):
-        return False
 
 
 class HistoryRefreshPending(DaemonDrainingError):
