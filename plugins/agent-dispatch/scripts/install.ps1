@@ -3637,10 +3637,19 @@ if (
 ):
     raise ValueError('Invalid supervisor launch description v1')
 if ensure:
+    import inspect
     from agent_dispatch.supervisor_lane_status import ensure as ensure_profile
     arguments = description['arguments']
     module = arguments.index('agent_dispatch')
-    ensure_profile(Path(sys.argv[1]), profile, arguments[module + 1:], generation=generation)
+    options = {'generation': generation}
+    if 'pending_on_timeout' in inspect.signature(ensure_profile).parameters:
+        options['pending_on_timeout'] = True
+    readiness = ensure_profile(Path(sys.argv[1]), profile, arguments[module + 1:], **options)
+    if readiness.get('status') == 'first-cycle-pending':
+        print(
+            'WARNING: The supervisor is running, but its first cycle is not complete yet.',
+            file=sys.stderr,
+        )
     raise SystemExit(0)
 spawn_daemon(
     [description['executable'], '-X', 'agent_dispatch_install_dir=' + sys.argv[1],

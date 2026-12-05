@@ -14,9 +14,12 @@ from pathlib import Path
 import re
 import sys
 import time
+from typing import Any, Callable, Iterator, cast
 
 from . import __version__
-from .supervisor_status_io import completed_cycle_ready, read_status, runtime_status_path
+from .supervisor_status_io import (
+    completed_cycle_ready, first_cycle_pending, read_status, runtime_status_path,
+)
 
 PROFILE_ENV = "AGENT_DISPATCH_SUPERVISOR_PROFILE"
 GENERATION_ENV = "AGENT_DISPATCH_SUPERVISOR_PROFILE_GENERATION"
@@ -25,10 +28,10 @@ CAPABILITY = "classic-completed-cycle-v1"
 
 def classic_arguments(environment: dict[str, str]) -> list[str]:
     """Keep the existing generated launcher's flags, defaults and extra tokens."""
-    def value(name, default=""):
+    def value(name: str, default: str = "") -> str:
         return environment.get("AGENT_DISPATCH_SUPERVISE_" + name) or default
 
-    def words(name):
+    def words(name: str) -> list[str]:
         return [word for word in re.split(r"[\s,]+", value(name)) if word]
 
     arguments = [
@@ -51,7 +54,8 @@ def classic_arguments(environment: dict[str, str]) -> list[str]:
 
 
 def profile_arguments(
-    environment: dict[str, str], *, master_default_interval="30", master_legacy=True,
+    environment: dict[str, str], *, master_default_interval: str = "30",
+    master_legacy: bool = True,
 ) -> list[str]:
     if environment.get("AGENT_DISPATCH_SUPERVISE_MODE", "").strip().lower() != "serve":
         return classic_arguments(environment)
@@ -97,7 +101,10 @@ class LaneSuperseded(KeyboardInterrupt):
 
 
 class LaneStatus:
-    def __init__(self, root: Path, profile: Path, arguments: list[str], guard, *, generation=None):
+    def __init__(
+        self, root: Path, profile: Path, arguments: list[str], guard: Any,
+        *, generation: str | None = None,
+    ) -> None:
         from .single_instance import SingleInstance, lock_path_for
         from .config import run_dir
 
@@ -110,12 +117,12 @@ class LaneStatus:
         self.identity = settings_identity(arguments)
         self.profile_generation = generation or hashlib.sha256(profile.read_bytes()).hexdigest()
         self.cycle = 0
-        self.started = None
-        self.completed_cycle = None
+        self.started: float | None = None
+        self.completed_cycle: dict[str, Any] | None = None
         self.registered = False
-        self.artifact_identity = None
+        self.artifact_identity: tuple[str, str] | None = None
 
-    def __enter__(self):
+    def __enter__(self) -> LaneStatus:
         from .source_start import _path_name
 
         require_selected_runtime(self.root)
@@ -128,7 +135,7 @@ class LaneStatus:
             raise LaneSuperseded()
         return self
 
-    def start(self):
+    def start(self) -> None:
         from .self_update import stale_target
 
         if (
@@ -140,10 +147,10 @@ class LaneStatus:
         self.started = time.time()
         self._write(None)
 
-    def complete(self):
+    def complete(self) -> None:
         self._write(time.time())
 
-    def _write(self, completed):
+    def _write(self, completed: float | None) -> None:
         from agent_procutil._daemon_instance_identity import birth_identity, path_identity
         from .companion import process_start_token
 
@@ -180,7 +187,7 @@ class LaneStatus:
             self.guard.add_artifact(self.path)
             self.registered = True
 
-    def __exit__(self, *_):
+    def __exit__(self, *_: object) -> None:
         from agent_procutil._daemon_instance_identity import delete_owned_file
         try:
             if self.artifact_identity is not None:
@@ -189,7 +196,7 @@ class LaneStatus:
             self.lock.release()
 
 
-def _status_records(root, pattern):
+def _status_records(root: Path, pattern: str) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Dead files do not consume live-profile bounds or authorize blind deletion."""
     from agent_procutil._daemon_instance_identity import delete_owned_file, identity_state
     from agent_procutil.daemon_instances import DaemonInstanceReceipt, inspect_instances
@@ -222,17 +229,24 @@ def _status_records(root, pattern):
                             for index in range(int(row.get("artifact_count", "0"))):
                                 recorded = Path(row.get(f"artifact_{index}_path", ""))
                                 if _path_name(recorded.absolute()) == _path_name(path.absolute()):
-                                    delete_owned_file(path, (
-                                        row.get(f"artifact_{index}_device"), row.get(f"artifact_{index}_inode"),
-                                    ))
-                                    reclaimed = True
+                                    device = row.get(f"artifact_{index}_device")
+                                    inode = row.get(f"artifact_{index}_inode")
+                                    if isinstance(device, str) and isinstance(inode, str):
+                                        delete_owned_file(path, (device, inode))
+                                        reclaimed = True
                     except (OSError, RuntimeError, TypeError, ValueError):
                         pass  # Proven dead, but deletion authority remains unconfirmed.
                     continue
         yield path, payload
 
 
-def serve_classic(supervisor, interval, profile, generation, on_cycle):
+def serve_classic(
+    supervisor: Any,
+    interval: float,
+    profile: Path,
+    generation: str | None,
+    on_cycle: Callable[[Any], None],
+) -> None:
     from agent_procutil.daemon_instances import admit_daemon_instance
     from .install_paths import install_dir
 
@@ -244,7 +258,7 @@ def serve_classic(supervisor, interval, profile, generation, on_cycle):
             with LaneStatus(
                 install_dir(), profile, list(sys.argv[1:]), guard, generation=generation,
             ) as status:
-                def completed(spawned):
+                def completed(spawned: Any) -> None:
                     status.complete()
                     on_cycle(spawned)
 
@@ -253,7 +267,7 @@ def serve_classic(supervisor, interval, profile, generation, on_cycle):
             pass
 
 
-def observation(root: Path, profile: Path, arguments: list[str]) -> dict | None:
+def observation(root: Path, profile: Path, arguments: list[str]) -> dict[str, Any] | None:
     from agent_procutil._daemon_instance_identity import identity_state, path_identity
     from agent_procutil.daemon_instances import inspect_instances
     from .companion import process_start_token
@@ -332,10 +346,15 @@ def observation(root: Path, profile: Path, arguments: list[str]) -> dict | None:
     ):
         return {"status": "incumbent", "pid": pid, "native_observed": True}
     ready = completed_cycle_ready(payload)
-    return {"status": "ready" if ready else "starting", "pid": pid, "native_observed": True}
+    return {
+        "status": "ready" if ready else "starting",
+        "pid": pid,
+        "native_observed": True,
+        "first_cycle_pending": not ready and first_cycle_pending(payload),
+    }
 
 
-def master_observation(root: Path, arguments: list[str]) -> dict | None:
+def master_observation(root: Path, arguments: list[str]) -> dict[str, Any] | None:
     from agent_procutil.daemon_instances import inspect_instances
     from agent_procutil._daemon_instance_identity import identity_state
     from .supervise_registration_cli import build_profile_parser
@@ -370,7 +389,8 @@ def master_observation(root: Path, arguments: list[str]) -> dict | None:
          and Path(row.get("runtime_root", "")).absolute() == root.absolute()),
         None,
     )
-    if native is None or identity_state(pid, native.get("birth")) != "matching":
+    native_birth = native.get("birth") if native is not None else None
+    if native is None or not isinstance(native_birth, str) or identity_state(pid, native_birth) != "matching":
         raise RuntimeError("master supervisor native custody is unavailable")
     details = payload.get("lane_readiness", {})
     if details.get("capability") != CAPABILITY:
@@ -378,7 +398,10 @@ def master_observation(root: Path, arguments: list[str]) -> dict | None:
         from .supervisor_source import effective_settings, read_prepared
 
         prepared = read_prepared(root, __version__, scope, pid=pid, authority=supervisor_authority_target(args))
-        if prepared is None or prepared.get("settings") != effective_settings(args):
+        if (
+            prepared is None
+            or prepared.get("settings") != cast(Callable[[Any], dict[str, Any]], effective_settings)(args)
+        ):
             raise RuntimeError("incumbent master completed-cycle support is unavailable")
     if (
         payload.get("runtime_version") != __version__
@@ -417,7 +440,15 @@ def require_observed_incumbents(root: Path) -> None:
         )
 
 
-def ensure(root: Path, profile: Path, arguments: list[str], *, timeout=60.0, generation=None):
+def ensure(
+    root: Path,
+    profile: Path,
+    arguments: list[str],
+    *,
+    timeout: float = 60.0,
+    generation: str | None = None,
+    pending_on_timeout: bool = False,
+) -> dict[str, object]:
     from .action_controls import action_decision
     from .procutil import resolve_own_runtime_python, spawn_dispatch_daemon
     from .single_instance import SingleInstance, lock_path_for
@@ -473,6 +504,14 @@ def ensure(root: Path, profile: Path, arguments: list[str], *, timeout=60.0, gen
             if child is not None and child.poll() is not None:
                 raise RuntimeError("classic supervisor exited before a completed cycle")
             if time.monotonic() >= deadline:
+                if (
+                    pending_on_timeout and result is not None
+                    and result.get("status") == "starting"
+                    and result.get("native_observed") is True
+                    and result.get("first_cycle_pending") is True
+                    and type(result.get("pid")) is int and result["pid"] > 0
+                ):
+                    return {"status": "first-cycle-pending", "pid": result["pid"]}
                 raise RuntimeError("classic completed-cycle readiness remains unconfirmed")
             time.sleep(0.1)
     finally:
