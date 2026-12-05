@@ -19,7 +19,7 @@ from .participant import Witness
 def _plain(path: Path, *, directory: bool = False) -> None:
     info = path.lstat()
     expected = stat.S_ISDIR if directory else stat.S_ISREG
-    if path.resolve() != path or not expected(info.st_mode):
+    if not expected(info.st_mode) or path.resolve() != path:
         raise FoundationInputError("foundation producer requires an ordinary unlinked path")
 
 
@@ -52,11 +52,17 @@ def prerequisite_environment(bootstrap: Path, *, path: str) -> dict[str, str]:
     """Read the native producer's owned prerequisites without acquisition or mutation."""
     _plain(bootstrap, directory=True)
     _plain(bootstrap / "python", directory=True)
+    cache = bootstrap / "cache"
+    try:
+        _plain(cache, directory=True)
+    except FileNotFoundError:
+        # uv may create this leaf lazily under the validated bootstrap.
+        pass
     uv = _uv(bootstrap)
     return {
         "PATH": os.pathsep.join(filter(None, (str(uv.parent), path))),
         "UV_PYTHON_INSTALL_DIR": str(bootstrap / "python"),
-        "UV_CACHE_DIR": str(bootstrap / "cache"),
+        "UV_CACHE_DIR": str(cache),
     }
 
 

@@ -886,7 +886,9 @@ def test_dispatch_worker_smoke_controls_cannot_replace_the_recipe(
     assert not (installation / "smoke.json").exists()
 
 
-@pytest.mark.parametrize("mode", ["absent", "valid", "malformed"])
+@pytest.mark.parametrize("mode", [
+    "absent", "valid", "malformed", "cache-directory", "cache-file", "cache-link", "cache-dangling",
+])
 def test_dispatch_completed_foundation_context_uses_owned_uv(
     area: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
@@ -910,9 +912,25 @@ def test_dispatch_completed_foundation_context_uses_owned_uv(
     uv.write_text("fixture executable; never run", encoding="utf-8")
     uv.chmod(0o700)
     (bootstrap / "uv-path").write_bytes(
-        os.fsencode(uv) + (b"\0" if mode == "valid" else b"")
+        os.fsencode(uv) + (b"" if mode == "malformed" else b"\0")
     )
-    if mode == "malformed":
+    cache = bootstrap / "cache"
+    if mode == "cache-directory":
+        cache.mkdir()
+    elif mode == "cache-file":
+        cache.write_text("not a cache directory", encoding="utf-8")
+    elif mode in {"cache-link", "cache-dangling"}:
+        destination = area / "unrelated-cache"
+        if mode == "cache-link":
+            destination.mkdir()
+        if os.name == "nt":
+            subprocess.run(
+                [os.environ["COMSPEC"], "/c", "mklink", "/J", str(cache), str(destination)],
+                capture_output=True, text=True, check=True, timeout=10, **no_window_kwargs(),
+            )
+        else:
+            cache.symlink_to(destination, target_is_directory=True)
+    if mode in {"malformed", "cache-file", "cache-link", "cache-dangling"}:
         with pytest.raises(provision.ProvisionError, match="prerequisites"):
             provision._dispatch_foundation_context(root)
     else:
