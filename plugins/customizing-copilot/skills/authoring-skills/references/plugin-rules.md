@@ -58,7 +58,8 @@ validator and consistent with other always-on text:
 - Write frontmatter in canonical single-line form: `description:` on one line,
   `alwaysApply: true`/`false` as a bare boolean, and `globs` as a quoted
   comma-separated string. Quote any `description` that contains `: ` or ` #`,
-  starts with a YAML indicator, or would read as a boolean, null or number. No
+  starts with a YAML indicator, or would read as a boolean, null or number;
+  prefer single quotes, and never use backslash escapes. No
   block scalars, anchors or multi-line values; the closing `---` stands alone.
 - Plugin standing policy uses `alwaysApply: true`. Always write `alwaysApply`
   explicitly; `alwaysApply: false` is allowed only as a deliberate opt-in whose
@@ -88,8 +89,14 @@ window for hosts below the rules-capable runtime floor.
 
 ## Validation
 
-`plugins/customizing-copilot/tests/test_shipped_plugin_rules.py` checks every
-shipped rule: canonical frontmatter with only the known keys, required
-`description`, explicit boolean `alwaysApply` (`false` only for a described
-opt-in), single-line `globs`, a non-empty body without Markdown links, and rule
-directories that stay inside their plugin and hold only `.mdc` files.
+`tools/check-plugin-rules.py` (an unconditional CI step; its contract tests are
+`plugins/customizing-copilot/tests/test_shipped_plugin_rules.py`) checks every
+shipped rule: canonical frontmatter with only the known keys, a string
+`description` from the safe quoting subset, explicit boolean `alwaysApply`
+(`false` only for a described opt-in), single-line string `globs`, a non-empty
+body without Markdown links, and rule directories that stay inside their plugin
+and hold only `.mdc` files.
+
+The `reviewing-customizations` troubleshooting-index guard counts an
+`alwaysApply: true` rule as ambient coverage, so a category's pointer may move
+from a projection into a rule.

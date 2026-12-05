@@ -219,6 +219,8 @@ jobs:
       run: python tools/check-hook-architecture.py
     - name: Skills
       run: python tools/check-skills.py
+    - name: Plugin rules
+      run: python tools/check-plugin-rules.py
     - name: Changed effort and vision structure
       if: github.event_name == 'pull_request'
       run: python tools/check-effort-vision-structure.py --base ${{ github.event.pull_request.base.sha }} --head ${{ github.event.pull_request.head.sha }}

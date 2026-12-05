@@ -10,7 +10,8 @@ This module validates that declaration and checks it against the plugin's own
 *static* instruction projections (never against a consumer repo's synced
 copies, never against skills): every declared category must have at least one
 of its ``markers`` strings actually present in the rendered body of one of the
-plugin's declared projection templates. A category that is claimed but not
+plugin's declared projection templates or always-on (``alwaysApply: true``)
+plugin rules (``rules/*.mdc``). A category that is claimed but not
 backed by any ambient pointer is exactly the failure mode
 ``efforts/2026/10/02 ambient-guidance-navigability`` calls a "dead end" --
 content that exists only behind a skill trigger an agent has no reason to
@@ -24,6 +25,7 @@ already-declared projection templates, never render, sync, or lock them.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -176,10 +178,61 @@ def _projection_template_bodies(plugin_root: Path) -> list[str]:
     return bodies
 
 
+_ALWAYS_APPLY_TRUE = re.compile(r"\A---\r?\n(?:.*\r?\n)*?alwaysApply:[ \t]*true[ \t]*\r?\n(?:.*\r?\n)*?---")
+
+
+def _rule_dirs(plugin_root: Path) -> list[Path]:
+    manifest = plugin_root / "plugin.json"
+    declared: object = None
+    if manifest.is_file():
+        try:
+            raw = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            raw = None
+        if isinstance(raw, dict):
+            declared = raw.get("rules")
+    if not declared:
+        return [plugin_root / "rules"]
+    if isinstance(declared, str):
+        entries = [declared]
+    elif isinstance(declared, dict):
+        entries = [value for value in declared.values() if isinstance(value, str)]
+    elif isinstance(declared, list):
+        entries = [value for value in declared if isinstance(value, str)]
+    else:
+        entries = []
+    return [plugin_root / entry for entry in entries]
+
+
+def _always_apply_rule_bodies(plugin_root: Path) -> list[str]:
+    """Read every always-on plugin rule (``rules/*.mdc`` with
+    ``alwaysApply: true``) the plugin ships. A disabled-by-default rule is
+    not ambient, so it never counts as coverage."""
+    bodies: list[str] = []
+    plugin_root_resolved = plugin_root.resolve()
+    for rule_dir in _rule_dirs(plugin_root):
+        try:
+            resolved_dir = rule_dir.resolve()
+        except OSError:
+            continue
+        if resolved_dir != plugin_root_resolved and plugin_root_resolved not in resolved_dir.parents:
+            continue
+        if not resolved_dir.is_dir():
+            continue
+        for rule in sorted(resolved_dir.glob("*.mdc")):
+            try:
+                text = rule.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if _ALWAYS_APPLY_TRUE.match(text):
+                bodies.append(text)
+    return bodies
+
+
 def uncovered_categories(plugin_root: Path) -> list[Category]:
     """Return every category a plugin's troubleshooting-index.json declares
     that has no marker present in any of that plugin's static projection
-    templates.
+    templates or always-on plugin rules.
 
     Returns an empty list if the plugin has no troubleshooting-index.json at
     all -- the registry is opt-in, not mandatory. Fails closed the moment a
@@ -190,7 +243,7 @@ def uncovered_categories(plugin_root: Path) -> list[Category]:
     if not declaration_path.is_file():
         return []
     categories = load_declaration(declaration_path)
-    bodies = _projection_template_bodies(plugin_root)
+    bodies = _projection_template_bodies(plugin_root) + _always_apply_rule_bodies(plugin_root)
     combined = "\n".join(bodies)
 
     uncovered: list[Category] = []

@@ -676,8 +676,8 @@ frontmatter skips the rule with only a warning.
   State that reason in the PR description.
 - Never ship the same policy in a rule and another channel; a migration removes
   the superseded projection, template, fallback or hook in the same change.
-- `plugins/customizing-copilot/tests/test_shipped_plugin_rules.py` validates
-  every shipped rule. Run it when adding or changing a rule.
+- `tools/check-plugin-rules.py` validates every shipped rule in CI; run it when
+  adding or changing a rule.
 
 The full specification is
 `plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`.
