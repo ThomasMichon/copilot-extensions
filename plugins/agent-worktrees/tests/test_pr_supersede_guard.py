@@ -418,6 +418,96 @@ def test_displayed_closure_text_needs_no_observations(command: str) -> None:
     ) is None
 
 
+@pytest.mark.parametrize(("tool", "command"), [
+    ("bash", "command gh pr close 204 --repo example/other"),
+    ("bash", "command -p gh pr close 204 --repo example/other"),
+    ("bash", "env -u EXAMPLE_LABEL EXAMPLE_MODE=test gh pr close 204 --repo example/other"),
+    ("bash", "EXAMPLE_MODE=test gh pr close 204 --repo example/other"),
+    ("bash", "if true; then gh pr close 204 --repo example/other; fi"),
+    ("bash", "(gh pr close 204 --repo example/other)"),
+    ("bash", "{ gh pr close 204 --repo example/other; }"),
+    ("bash", "env gh api repos/example/other/pulls/204 -f state=closed"),
+    ("bash", "if true; then gh api repos/example/other/pulls/204 -f state=closed; fi"),
+    ("bash", "(gh api repos/example/other/pulls/204 -f state=closed)"),
+    ("bash", "bash -c 'gh pr close 204 --repo example/other'"),
+    ("bash", "eval 'gh pr close 204 --repo example/other'"),
+    ("powershell", "$result = gh pr close 204 --repo example/other"),
+    ("powershell", "if($true){gh pr close 204 --repo example/other}"),
+])
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+def test_wrapped_closures_retain_their_target(tool: str, command: str, mode: str) -> None:
+    observed: list[tuple[str | None, int]] = []
+
+    def lookup(repo: str | None, number: int, cwd: str, deadline: float | None) -> dict[str, str]:
+        observed.append((repo, number))
+        return {"login": "alice", "state": "OPEN"}
+
+    event = _shell(command, tool)
+    assert guard.needs_observations(event)
+    result = guard.decide(
+        event, env={"PR_SUPERSEDE_GUARD_MODE": mode}, pr_lookup=lookup, current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] in {"ask", "deny"}
+    if mode == "deny":
+        assert result["permissionDecision"] == "deny"
+    assert ("example/other", 204) in observed
+    assert "#204 in example/other" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("command", [
+    "command gh pr close 204 --repo example/other",
+    "env gh api repos/example/other/pulls/204 -f state=closed",
+    "EXAMPLE_MODE=test gh pr close 204 --repo example/other",
+    "if true; then gh pr close 204 --repo example/other; fi",
+    "(gh api repos/example/other/pulls/204 -f state=closed)",
+])
+def test_compound_confirmation_includes_wrapped_closures(command: str) -> None:
+    result = guard.decide(
+        _shell("gh pr close 203 --repo example/project; " + command), env={},
+        pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] == "ask"
+    assert "#203 in example/project" in result["permissionDecisionReason"]
+    assert "#204 in example/other" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("command", [
+    "command -v gh pr close 204 --repo example/other",
+    "env echo 'gh pr close 204 --repo example/other'",
+    "if true; then echo 'gh api repos/example/other/pulls/204 -f state=closed'; fi",
+])
+def test_wrappers_do_not_turn_displayed_data_into_a_close(command: str) -> None:
+    assert not guard.needs_observations(_shell(command))
+
+
+@pytest.mark.parametrize("command", [
+    "if($true){gh pr close 203 --repo example/first} else{gh pr close 204 --repo example/second}",
+    "if($true){gh api repos/example/first/pulls/203 -f state=closed} else{gh api repos/example/second/pulls/204 -f state=closed}",
+])
+@pytest.mark.parametrize("protected", [203, 204])
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+def test_conditional_groups_keep_each_repository(
+    command: str, protected: int, mode: str,
+) -> None:
+    observed: list[tuple[str | None, int]] = []
+    expected_repo = "example/first" if protected == 203 else "example/second"
+
+    def lookup(repo: str | None, number: int, cwd: str, deadline: float | None) -> dict[str, str]:
+        observed.append((repo, number))
+        return {
+            "login": "alice" if (repo, number) == (expected_repo, protected) else "bot",
+            "state": "OPEN",
+        }
+
+    result = guard.decide(
+        _shell(command, "powershell"), env={"PR_SUPERSEDE_GUARD_MODE": mode},
+        pr_lookup=lookup, current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] == "deny"
+    assert (expected_repo, protected) in observed
+    assert f"#{protected} in {expected_repo}" in result["permissionDecisionReason"]
+
+
 @pytest.mark.parametrize("runtime", [True, False])
 def test_native_batch_preserves_each_confirmation_reason(
     monkeypatch: pytest.MonkeyPatch, runtime: bool,
