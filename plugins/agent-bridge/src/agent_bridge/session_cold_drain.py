@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from zdd import diagnostics, process_exit
 
 from . import cold_outages
-from .models import SessionStatus
+from .session_status import SessionStatus
 
 if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
@@ -136,6 +136,8 @@ async def _settle(manager: SessionManager, session: Session) -> None:
     now = time.time()
     manager.db.update_session_status(session.session_id, SessionStatus.STOPPED.value, now)
     outage = cold_outages.latest(manager.db, session.session_id)
+    if outage is None:
+        raise RuntimeError("cold outage ledger row disappeared before settlement")
     for index in json.loads(outage["interrupted_turns_json"]):
         manager.db.update_turn(
             session.session_id,
@@ -144,11 +146,12 @@ async def _settle(manager: SessionManager, session: Session) -> None:
             completed_at=now,
         )
     manager._host_index.remove(session.session_id)
-    from .session_host.osutil import reap_zombie
+    from agent_remote_driver.session_host.osutil import reap_zombie
 
     identities = json.loads(outage["execution_json"])
     await asyncio.to_thread(reap_zombie, identities["host"]["pid"])
-    if session.event_log is not None:
+    # A refreshing log is retired; the durable row above already records STOPPED.
+    if session.event_log is not None and session.event_log.source_refreshing is not True:
         session.event_log.append(
             "session_state_changed",
             {
@@ -186,7 +189,7 @@ async def retire_exited_child_host(
         )
         if result.get("exit_confirmed") is not True and not reference.wait(0):
             raise RuntimeError("partial owned host exit was not confirmed")
-    from .session_host.osutil import reap_zombie
+    from agent_remote_driver.session_host.osutil import reap_zombie
 
     await asyncio.to_thread(reap_zombie, host["pid"])
 
