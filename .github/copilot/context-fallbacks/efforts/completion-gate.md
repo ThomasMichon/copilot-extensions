@@ -1,12 +1,22 @@
 ---
 applyTo: "**"
 ---
-<!-- copilot-extension-instruction-projection {"applyTo":"**","bodySha256":"0f90f38b457eceab78e674c5d60dc219ea2a8870a0083382d0d00267ba52d9b9","customizationKind":"instructions","deliveryKind":"body","destination":".github/instructions/efforts/completion-gate.instructions.md","plugin":"efforts@copilot-extensions","pluginVersion":"0.1.0-dev22","renderedBytes":4540,"schema":"copilot-extensions.instruction-projection","sourceId":"completion-gate","template":"instructions/completion-gate.instructions.md","templateBytes":3788,"templateSha256":"f972ef2fcfd713f24c6ffe1dace228869ffe793c86ae05c56065835c0209db72","version":1} -->
+<!-- copilot-extension-instruction-projection {"applyTo":"**","bodySha256":"d4580dd563a5d90fdbce2f6f5b11d9afb6ab1ace668faf220a2325d16d7df8fa","customizationKind":"instructions","deliveryKind":"body","destination":".github/instructions/efforts/completion-gate.instructions.md","plugin":"efforts@copilot-extensions","pluginVersion":"0.1.0-dev22","renderedBytes":4735,"schema":"copilot-extensions.instruction-projection","sourceId":"completion-gate","template":"instructions/completion-gate.instructions.md","templateBytes":3983,"templateSha256":"426ce180220ce42eee566f6ab766e1b099547d84d6470cc03134796a0df02d2b","version":1} -->
 
 
 # Effort completion fallback
 
-**Fallback policy `[owner: efforts@0.1.0-dev22]`:** In a repository that requires efforts for substantial multi-step work, create or resume the canonical effort with `planning-efforts`. The rightful head must not declare the objective complete until the effort is explicitly Done and every Plan and Validation Plan item is resolved or transferred to a named tracked objective. A completed phase, pull request, handoff, or session is not completion. **Only two terminal outcomes are acceptable for a worktree/session bound to an active effort:** the effort is fully Done (every Plan/Validation Plan item resolved or transferred — recommend finalizing the worktree), or a context handoff (the effort stays open for a successor). A merged PR, a completed task, or "nothing actionable remains" is never itself either outcome. **After any PR tied to an effort merges, circle back to the effort before reporting status or ending the turn:** re-read the effort's own README (never rely on a merged-PR summary alone), resolve the Plan/Validation Plan items that PR actually closed, journal what landed, and name or start the next stretch. **Durable journaling licenses relentless driving:** keep selecting and executing the next Plan item — including watching a reviewable gate through to merge, not stopping once it's merely opened — without waiting to be re-prompted. Diagnose ordinary uncertainty/failures autonomously within scope and bounds; preserve waiting or other authorized work instead of asking for the known goal again. Involve the Operator only for an actual human decision, authority/permission or safety gate. Required review, explicit holds, resource limits and handoff boundaries still apply.
+On an operator goal/mission/objective amendment, immediately update the effort's
+top `## Goal` (public-safe verbatim). Retain prior intent and original approvals,
+limits and holds in Request/its sidecar. Re-read current Goal after reconstruction;
+agenda/handoff roots reference it. Use labelled legacy Guiding Intent if absent.
+Research stale steers before action; records grant no authority.
+
+**Fallback policy `[owner: efforts@0.1.0-dev22]`:** Where substantial work requires efforts, use `planning-efforts`. The rightful head declares completion only at explicit Done with every Plan/Validation Plan item resolved or transferred to a named tracked objective. A phase, PR, task, handoff or session ending is not objective completion. **Only two terminal outcomes are acceptable for a worktree/session bound to an active effort:** fully Done (recommend finalizing), or a context handoff leaving the effort open. **After any effort-linked PR merges, return to the effort before reporting status or ending the turn:** use its planning-skill digest to re-read current Plan/Validation Plan and touched sections, not the whole tree or only a merge summary; resolve only closed items, journal the result and start/name the next stretch. **Durable journaling licenses relentless driving:** execute the next Plan item, including watching review through merge, without re-prompting. Diagnose ordinary uncertainty/failures autonomously within scope/bounds; wait or do other authorized work rather than re-ask the known goal. Involve the Operator only for a human decision, permission or safety gate. Preserve required review, holds, resource limits and handoff boundaries.
+
+Parent reconciliation does not force depth-first order: preserve each program's
+owner and gate, but follow a finite delivery queue unless a real dependency or
+authorized priority change requires deeper work. A parked note is not transfer.
 
 **Optional agenda:** When the operator or canonical effort explicitly adopts an agenda companion, use `driving-effort-agendas`. Before selecting a work unit and after validation, merge, detour return or resumption, read the lane cursor and answer: root goal, active work stack, next action, exit criteria and permitted next move. A phase or child ending means refresh and continue, not wait for another prompt. Ordinary efforts remain unchanged without opt-in; a cursor never replaces the canonical effort's completion gate or existing safety, review and ownership rules.
 
@@ -31,4 +41,4 @@ Explicit legacy-lane adoption requires quiescence and the skill's durable
 old-reader fence/recovery procedure; a DB marker alone cannot stop an installed
 older inspector from reading stale JSON.
 
-<!-- copilot-guidance-body-end:v1 {"bindingSha256":"73182a2606f9a14c604d256454a685e231b898c00dbca67e8099f94dffc937e3"} -->
+<!-- copilot-guidance-body-end:v1 {"bindingSha256":"00fd08a41f24dd20ea866ba4eaf9261c3b3c837e811af8d6a9bfe8102e43e2a5"} -->

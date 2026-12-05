@@ -662,6 +662,26 @@ follow [hook architecture](docs/patterns/hook-architecture.md): hooks run
 native shell, read files that services publish and never wait on Python;
 `tools/check-hook-architecture.py` enforces the no-new-Python rule.
 
+### Static ambient guidance (plugin rules)
+
+Static, plugin-owned standing policy ships as a plugin rule:
+`plugins/<plugin>/rules/<topic>.mdc` with a single-line `description` and
+`alwaysApply: true`. Copilot CLI loads it with the plugin at session start, so
+it needs no hook, writer or consumer-repo copy. Rules without
+`alwaysApply: true` stay disabled until a user enables them, and invalid
+frontmatter skips the rule with only a warning.
+
+- Add an `instruction-projections.json` entry only when consuming repositories
+  need a checked-in copy, and a `sessionStart` writer only for computed facts.
+  State that reason in the PR description.
+- Never ship the same policy in a rule and another channel; a migration removes
+  the superseded projection, template, fallback or hook in the same change.
+- `plugins/customizing-copilot/tests/test_shipped_plugin_rules.py` validates
+  every shipped rule. Run it when adding or changing a rule.
+
+The full specification is
+`plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`.
+
 ### Documentation impact (required before opening a PR)
 
 Dependency changes also run `tools/run-python tools/check-dependency-age.py`: external
