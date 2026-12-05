@@ -2,47 +2,57 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 
 from .daemon_instances import DaemonInstanceReceipt, inspect_instances
 
-_CachedRecord = tuple[tuple[int, int, int], dict[str, str] | None]
+_Selection = Callable[[dict[str, str]], bool] | None
+_CachedRecord = tuple[tuple[int, int, int], _Selection, dict[str, str] | None]
 
 
 class InspectionCache:
     """Caller-owned memo of unchanged records; it never authorizes record effects.
 
-    Unselected records are remembered only by their file key, so a long-lived
-    observer re-reads only new or replaced registrations.
+    Unselected records are remembered only by their file key and selection
+    callback. Reuse a callback only while its selection semantics stay fixed.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int = 65_536) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be positive")
+        self._max_entries = max_entries
         self._lock = threading.Lock()
-        self._entries: dict[str, dict[str, _CachedRecord]] = {}
+        self._entries: OrderedDict[tuple[str, str], _CachedRecord] = OrderedDict()
 
-    def get(self, root: str, name: str) -> _CachedRecord | None:
+    def get(self, root: str, name: str, keep: _Selection) -> _CachedRecord | None:
         with self._lock:
-            return self._entries.get(root, {}).get(name)
+            key = (root, name)
+            entry = self._entries.get(key)
+            if entry is None or entry[1] is not keep:
+                return None
+            self._entries.move_to_end(key)
+            return entry
 
     def remember(self, root: str, name: str, entry: _CachedRecord) -> None:
         with self._lock:
-            self._entries.setdefault(root, {})[name] = entry
+            key = (root, name)
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+            if len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
     def retain(self, root: str, present: set[str]) -> None:
         with self._lock:
-            known = self._entries.get(root, {})
-            for name in [name for name in known if name not in present]:
-                del known[name]
+            for key in [key for key in self._entries if key[0] == root and key[1] not in present]:
+                del self._entries[key]
 
 
 def _inventory_keys(root: Path) -> list[tuple[str, tuple[int, int, int] | None]]:
-    if not os.access(root, os.R_OK | os.X_OK):
-        raise PermissionError(errno.EACCES, "daemon instance inventory unreadable", str(root))
     listed = []
     with os.scandir(root) as entries:
         for entry in entries:
@@ -66,6 +76,8 @@ def _inspect(
 
     root = Path(registry_root) if registry_root is not None else store.registry_root()
     if not store._inventory_exists(root):
+        if cache is not None:
+            cache.retain(str(root), set())
         return []
     store._root(root)
     listed = _inventory_keys(root)
@@ -73,10 +85,10 @@ def _inspect(
     results = []
     for name, key in listed:
         if cache is not None and key is not None:
-            hit = cache.get(cache_root, name)
+            hit = cache.get(cache_root, name, keep)
             if hit is not None and hit[0] == key:
-                if hit[1] is not None:
-                    results.append(dict(hit[1]))
+                if hit[2] is not None:
+                    results.append(dict(hit[2]))
                 continue
         path = root / name
         try:
@@ -88,7 +100,7 @@ def _inspect(
             continue
         kept = keep is None or keep(record)
         if cache is not None and key is not None:
-            cache.remember(cache_root, name, (key, dict(record) if kept else None))
+            cache.remember(cache_root, name, (key, keep, dict(record) if kept else None))
         if kept:
             results.append(record)
     if cache is not None:
@@ -128,8 +140,9 @@ def observe_instances(
 ) -> list[dict[str, str]]:
     """Read registrations and observe birth identity without signaling or cleanup.
 
-    ``keep`` selects valid records before identity observation; ``cache`` lets a
-    long-lived caller skip re-reading registrations whose files are unchanged.
+    ``keep`` selects valid records before identity observation; invalid records
+    remain visible. ``cache`` skips unchanged files when the same callback is
+    reused. Use a new callback if its selection semantics change.
     """
     from ._daemon_instance_identity import identity_state
 

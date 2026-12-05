@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from collections.abc import Callable
@@ -62,10 +63,19 @@ def _collect(
     observer = observer or observe_instances
     birth_reader = birth_reader or process_start_time
     root = os.environ.get(REGISTRY_ENV)
+    registry = Path(root) if root else None
     try:
-        records = observer(
-            Path(root) if root else None, service=None, keep=_candidate, cache=_REGISTRATIONS,
+        inspect.signature(observer).bind(
+            registry, service=None, keep=_candidate, cache=_REGISTRATIONS,
         )
+        supports_cache = True
+    except (TypeError, ValueError):
+        supports_cache = False
+    try:
+        if supports_cache:
+            records = observer(registry, service=None, keep=_candidate, cache=_REGISTRATIONS)
+        else:
+            records = observer(registry, service=None)
     except (OSError, ValueError, TypeError):
         return [], {"availability": "unavailable", "reason": "instance_observation_unavailable"}, []
     by_root: dict[Path, dict[int, str]] = {}

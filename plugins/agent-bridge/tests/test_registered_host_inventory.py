@@ -70,6 +70,35 @@ def test_unbound_host_has_original_instance_handle_without_native_identity_or_se
     assert calls == [{"service": None}]
 
 
+def test_injected_observer_keeps_its_original_call_contract(host: Any) -> None:
+    if inventory.__name__.startswith("agent_bridge."):
+        pytest.skip("Observer injection belongs to Core, not the compatibility wrapper")
+    record, _, _, _ = host
+
+    def observer(root: Path | None, *, service: str | None) -> list[dict[str, str]]:
+        assert service is None
+        return [record]
+
+    targets, source = inventory.registered_hosts(observer=observer)
+    assert source["availability"] == "available"
+    assert targets[0]["handle"] == "host-instance:original-instance"
+
+
+def test_observer_type_error_does_not_repeat_the_observation(host: Any) -> None:
+    if inventory.__name__.startswith("agent_bridge."):
+        pytest.skip("Observer injection belongs to Core, not the compatibility wrapper")
+    calls = []
+
+    def observer(root: Path | None, **kwargs: Any) -> list[dict[str, str]]:
+        calls.append(root)
+        raise TypeError("observer failure")
+
+    targets, source = inventory.registered_hosts(observer=observer)
+    assert targets == []
+    assert source["availability"] == "unavailable"
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("service", ["agent-driver-headed-backend", "receiver-owned-launch"])
 @pytest.mark.parametrize("has_locator", [False, True])
 def test_host_locator_retains_original_process_registration(

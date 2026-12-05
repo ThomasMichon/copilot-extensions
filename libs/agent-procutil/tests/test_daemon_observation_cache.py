@@ -89,3 +89,59 @@ def test_registration_removed_during_scan_is_skipped(
     monkeypatch.setattr(store, "_read", racing)
     rows = observe_instances(root, keep=lambda record: True, cache=InspectionCache())
     assert [row["instance_id"] for row in rows] == [kept.stem]
+
+
+@pytest.mark.parametrize("first_keeps", [False, True])
+def test_cache_does_not_reuse_another_selection_policy(
+    registry: tuple[Path, list[Path]], first_keeps: bool,
+) -> None:
+    root, reads = registry
+    record = _record(root, 1, "running")
+    cache = InspectionCache()
+    def keep(row: dict[str, str]) -> bool:
+        return True
+
+    def reject(row: dict[str, str]) -> bool:
+        return False
+
+    first, second = (keep, reject) if first_keeps else (reject, keep)
+
+    assert bool(observe_instances(root, keep=first, cache=cache)) is first_keeps
+    assert bool(observe_instances(root, keep=second, cache=cache)) is not first_keeps
+    assert reads == [record, record]
+
+
+@pytest.mark.parametrize("first_unfiltered", [False, True])
+def test_cache_does_not_reuse_filtered_results_for_unfiltered_reads(
+    registry: tuple[Path, list[Path]], first_unfiltered: bool,
+) -> None:
+    root, reads = registry
+    record = _record(root, 1, "running")
+    cache = InspectionCache()
+
+    def reject(row: dict[str, str]) -> bool:
+        return False
+
+    first, second = (None, reject) if first_unfiltered else (reject, None)
+    assert bool(observe_instances(root, keep=first, cache=cache)) is first_unfiltered
+    assert bool(observe_instances(root, keep=second, cache=cache)) is not first_unfiltered
+    assert reads == [record, record]
+
+
+def test_cache_bounds_entries_across_roots_and_can_recover_evicted_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roots = [store._root(tmp_path / str(i), create=True) for i in range(3)]
+    paths = [_record(root, i + 1, "running") for i, root in enumerate(roots)]
+    reads = []
+    original = store._read
+
+    def counted(path: Path) -> dict[str, str]:
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(store, "_read", counted)
+    cache = InspectionCache(max_entries=2)
+    for root in [*roots, roots[0]]:
+        assert len(observe_instances(root, cache=cache)) == 1
+    assert reads == [*paths, paths[0]]
