@@ -695,13 +695,14 @@ class ConnectionManager:
         share one local listener namespace. A requested listener that overlaps
         a reserved one, or repeats an earlier request, raises ``ValueError``.
 
-        On POSIX, a ``ProxyJump`` or ``ssh`` ``ProxyCommand`` route is rebuilt
-        so every hop disables multiplexing too; a route that cannot be forced
-        raises ``ValueError``. The final command line is then checked against
-        the configuration OpenSSH resolves for it (``ssh -G``): any forward the
-        caller did not request (from the profile, an ``Include`` or a
-        ``Match``), cleared forwards, multiplexing, a route other than the
-        forced one, or a launch that cannot be prepared or resolved raises
+        A ``ProxyJump`` or ``ssh`` ``ProxyCommand`` route is rebuilt so every
+        hop disables multiplexing too, on POSIX and Windows; an ``ssh`` route
+        that cannot be forced raises ``ValueError``. A ``ProxyCommand`` that
+        runs another program is kept verbatim. The final command line is then
+        checked against the configuration OpenSSH resolves for it
+        (``ssh -G``): any forward the caller did not request (from the
+        profile, an ``Include`` or a ``Match``), cleared forwards,
+        multiplexing, a route other than the prepared one, or a launch that cannot be prepared or resolved raises
         ``ValueError`` without echoing configuration values.
         ``ExitOnForwardFailure`` then ends the client when any of its forwards
         cannot be established, so it never runs without one.

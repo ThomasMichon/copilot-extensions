@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 import random
+import shlex
 import subprocess
 from typing import Any
 from unittest.mock import patch
@@ -281,32 +282,41 @@ async def test_unresolvable_configuration_fails_closed(
     assert caught.value.__cause__ is None and caught.value.__suppress_context__
 
 
-@pytest.mark.parametrize("error", [
+_FAILURES = [
     SSHProfileResolutionError("profile secret-value rejected"),
     OSError("secret-value"),
     subprocess.TimeoutExpired(["ssh", "secret-value"], 5),
+]
+
+
+@pytest.mark.parametrize(("stage", "error"), [
+    *(("resolve", error) for error in _FAILURES),
+    ("client", RuntimeError("Could not identify SSH client: secret-value")),
+    *(("client", error) for error in _FAILURES[1:]),
+    *(("probe", error) for error in _FAILURES),
 ])
-@pytest.mark.parametrize("stage", ["prepare_windows_launch", "resolve_jump_route"])
 @pytest.mark.asyncio
 async def test_windows_preparation_failures_raise_value_free_value_errors(
-    tmp_path: Path, error: Exception, stage: str,
+    tmp_path: Path, resolver: _Resolver, stage: str, error: Exception,
 ) -> None:
+    """Resolving the profile, identifying the client or probing a hop may fail."""
     manager = _manager(tmp_path)
+    resolver.values = {"proxycommand": "ssh -W %h:%p secret-value"}
+    if stage == "resolve":
+        resolver.error = error
 
-    async def prepared(
-        args: Sequence[str], config: SSHConfig, executable: str, **_kwargs: Any,
-    ) -> tuple[tuple[str, ...], SSHConfig]:
-        if stage == "prepare_windows_launch":
+    async def client_shell(_executable: str) -> str | None:
+        if stage == "client":
             raise error
-        return tuple(args), config
+        return "/bin/sh"
 
-    async def route(*_args: Any, **_kwargs: Any) -> None:
+    def probe(*_args: Any) -> tuple[tuple[str, str], ...]:
         raise error
 
     with (
         patch("ssh_manager.proxy._is_windows", return_value=True),
-        patch("ssh_manager.proxy.prepare_windows_launch", prepared),
-        patch("ssh_manager.proxy.resolve_jump_route", route),
+        patch("ssh_manager.proxy._resolve_shell", client_shell),
+        patch("ssh_manager.self_contained_launch._run_probe", probe),
         pytest.raises(ValueError, match="for peer$") as caught,
     ):
         await manager.direct_stdio_command("peer", "true")
@@ -350,33 +360,34 @@ async def test_effective_route_must_be_the_forced_one(
             "peer", (*_SELF_CONTAINED, ("proxycommand", forced), ("proxyusefdpass", "yes")),
             [], proxy=forced,
         )
+    # A non-ssh ProxyCommand is kept verbatim, but must still be the one planned.
+    opaque = "relay %h %p"
+    check_effective_launch(
+        "peer", (*_SELF_CONTAINED, ("proxycommand", opaque), ("proxyusefdpass", "yes")), [],
+        proxy=opaque, proxy_rewritten=False,
+    )
+    with pytest.raises(ValueError, match="independent proxy route"):
+        check_effective_launch(
+            "peer", (*_SELF_CONTAINED, ("proxycommand", "relay %h 22")), [],
+            proxy=opaque, proxy_rewritten=False,
+        )
 
 
 @pytest.mark.asyncio
-async def test_windows_resolved_profile_is_checked_after_preparation(
+async def test_windows_profile_forwards_are_checked(
     tmp_path: Path, resolver: _Resolver,
 ) -> None:
-    """Windows preparation can select a profile file whose forwards it then carries."""
-    manager = _manager(tmp_path)
+    """A Windows client is verified against the profile file it will read."""
     profile = str(tmp_path / "selected-profile")
-
-    async def prepared(
-        args: Sequence[str], config: SSHConfig, executable: str, **_kwargs: Any,
-    ) -> tuple[tuple[str, ...], SSHConfig]:
-        return (args[0], "-F", profile, *args[1:]), config
-
-    async def no_route(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
+    manager = _manager(tmp_path, config_file=profile)
     resolver.extra = (("remoteforward", "7001 [127.0.0.1]:7001"),)
     with (
         patch("ssh_manager.proxy._is_windows", return_value=True),
-        patch("ssh_manager.proxy.prepare_windows_launch", prepared),
-        patch("ssh_manager.proxy.resolve_jump_route", no_route),
         pytest.raises(ValueError, match="unrequested -R 7001"),
     ):
         await manager.direct_stdio_command("peer", "true")
-    assert resolver.calls[-1][0][1:3] == ["-F", profile]
+    argv = resolver.calls[-1][0]
+    assert argv[argv.index("-F") + 1] == profile
 
 
 @pytest.mark.parametrize(("forward", "listener"), [
@@ -463,21 +474,135 @@ async def test_direct_command_requires_connection(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_windows_brokered_route_fails_loud(tmp_path: Path) -> None:
+async def test_windows_programmatic_proxy_command_is_passed_to_openssh(
+    tmp_path: Path, resolver: _Resolver,
+) -> None:
+    """No in-process broker: OpenSSH runs the ProxyCommand the caller configured."""
     manager = _manager(tmp_path, proxy_command="relay %h %p")
-
-    async def prepared(
-        args: Sequence[str], config: SSHConfig, executable: str, **_kwargs: Any,
-    ) -> tuple[tuple[str, ...], SSHConfig]:
-        return tuple(args), config
-
-    async def no_route(*_args: Any, **_kwargs: Any) -> None:
-        return None
-
+    resolver.values = {"proxycommand": "relay %h %p"}
     with (
         patch("ssh_manager.proxy._is_windows", return_value=True),
-        patch("ssh_manager.proxy.prepare_windows_launch", prepared),
-        patch("ssh_manager.proxy.resolve_jump_route", no_route),
-        pytest.raises(RuntimeError, match="proxy broker"),
+        _client_shells({}),
+    ):
+        argv, _ = await manager.direct_stdio_command("peer", "true")
+    assert argv[1:3] == ["-o", "ProxyCommand=relay %h %p"]
+    assert argv.count("ProxyCommand=relay %h %p") == 1
+
+
+def _client_shells(shells: Mapping[str, str | None], calls: list[str] | None = None) -> Any:
+    async def client_shell(executable: str) -> str | None:
+        if calls is not None:
+            calls.append(executable)
+        return shells.get(executable)
+
+    return patch("ssh_manager.proxy._resolve_shell", client_shell)
+
+
+class _Hops:
+    """``ssh -G`` per destination: the peer, or the proxy hop a probe names.
+
+    A ``ProxyCommand`` on the command line replaces the profile's route, as
+    OpenSSH's first-obtained-value rule does for every forced option.
+    """
+
+    def __init__(self, **profiles: Mapping[str, str]) -> None:
+        self.profiles = profiles
+
+    def __call__(
+        self, argv: Sequence[str], *, env: Mapping[str, str] | None,
+        timeout: float | None, cwd: str | None = None,
+    ) -> tuple[tuple[str, str], ...]:
+        host = argv[-2] if argv[-1] == "true" else argv[-1]
+        values = dict(self.profiles.get(host, {}))
+        for flag, option in zip(argv, argv[1:]):
+            if flag == "-o" and option.startswith("ProxyCommand="):
+                values = {"proxycommand": option.removeprefix("ProxyCommand="), **{
+                    key: value for key, value in values.items()
+                    if key not in {"proxycommand", "proxyjump"}
+                }}
+                break
+        values.setdefault("proxyusefdpass", "no")
+        return _effective(argv, **values)
+
+    def probe(
+        self, argv: Sequence[str], env: Mapping[str, str] | None,
+    ) -> tuple[tuple[str, str], ...]:
+        assert argv[1] == "-c"
+        return self(shlex.split(argv[2]), env=env, timeout=None)
+
+
+def _routing(hops: _Hops) -> Any:
+    return (
+        patch("ssh_manager.self_contained_launch.resolve_effective_config", hops),
+        patch("ssh_manager.self_contained_launch._run_probe", hops.probe),
+    )
+
+
+@pytest.mark.parametrize(("profiles", "message"), [
+    ({"peer": {"proxyjump": "hop"}, "hop": {"controlpath": "/run/m.sock"}}, "multiplex"),
+    ({"peer": {"proxyjump": "hop"}, "hop": {"controlmaster": "auto"}}, "multiplex"),
+    (
+        {"peer": {"proxycommand": "ssh -W %h:%p hop"}, "hop": {"controlpath": "/run/m"}},
+        "multiplex",
+    ),
+    ({"peer": {"proxyjump": "loop"}, "loop": {"proxyjump": "loop"}}, "Over-budget"),
+])
+@pytest.mark.asyncio
+async def test_router_refuses_a_hop_that_is_not_independent(
+    tmp_path: Path, profiles: dict[str, dict[str, str]], message: str,
+) -> None:
+    manager = _manager(tmp_path)
+    resolve, probe = _routing(_Hops(**profiles))
+    with _posix(), resolve, probe, pytest.raises(ValueError, match=message) as caught:
+        await manager.direct_stdio_command("peer", "true")
+    assert "/run/m" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_router_identifies_each_windows_client_once(tmp_path: Path) -> None:
+    """A native client renders for CreateProcess; its hop's own route nests."""
+    manager = _manager(tmp_path)
+    hops = _Hops(
+        peer={"proxycommand": "ssh.exe -W %h:%p hop"},
+        hop={"proxyjump": "outer"},
+    )
+    calls: list[str] = []
+    resolve, probe = _routing(hops)
+    with (
+        patch("ssh_manager.proxy._is_windows", return_value=True),
+        _client_shells({}, calls), resolve, probe,
+    ):
+        argv, _ = await manager.direct_stdio_command("peer", "true")
+    assert calls == ["ssh", "ssh.exe"]
+    route = argv[argv.index("ProxyUseFdpass=no") - 2].removeprefix("ProxyCommand=")
+    forced = "-o ControlMaster=no -o ControlPath=none -o ControlPersist=no"
+    assert route.startswith(f'ssh.exe {forced} -o "ProxyCommand=ssh.exe {forced} -W [%%h]:%%p')
+    assert route.endswith(" -W %h:%p hop")
+
+
+@pytest.mark.asyncio
+async def test_router_refuses_a_nested_route_in_another_syntax(tmp_path: Path) -> None:
+    """A native hop cannot carry a route rendered for Git for Windows' sh."""
+    manager = _manager(tmp_path)
+    git = "C:/Git/usr/bin/ssh.exe"
+    hops = _Hops(peer={"proxycommand": f"{git} -W %h:%p hop"}, hop={"proxyjump": "outer"})
+    resolve, probe = _routing(hops)
+    with (
+        patch("ssh_manager.proxy._is_windows", return_value=True),
+        _client_shells({git: "C:/Git/usr/bin/sh.exe"}), resolve, probe,
+        pytest.raises(ValueError, match="wrapper"),
     ):
         await manager.direct_stdio_command("peer", "true")
+
+
+@pytest.mark.asyncio
+async def test_router_keeps_an_opaque_hop_route_verbatim(tmp_path: Path) -> None:
+    """A hop reached through another program needs no forcing of its own."""
+    manager = _manager(tmp_path)
+    hops = _Hops(peer={"proxyjump": "hop"}, hop={"proxycommand": "relay %h %p"})
+    resolve, probe = _routing(hops)
+    with _posix(), resolve, probe:
+        argv, _ = await manager.direct_stdio_command("peer", "true")
+    route = argv[argv.index("ProxyUseFdpass=no") - 2].removeprefix("ProxyCommand=")
+    assert route.startswith("ssh -o ControlMaster=no ") and route.endswith(" hop")
+    assert "relay" not in route

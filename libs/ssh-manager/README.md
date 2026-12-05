@@ -120,23 +120,36 @@ resolve is refused too. `ssh -G` evaluates `Match exec` commands, as the
 client itself would. Callers choose listeners that are free on the far side
 and tell the far side where they are.
 
-On POSIX, a route to the destination must be independent too, because a hop
-that rides another connection's ControlMaster ends when that master closes.
-Each `ProxyJump` hop, including nested jumps, is rebuilt as an explicit
+A route to the destination must be independent too, because a hop that rides
+another connection's ControlMaster ends when that master closes. Each
+`ProxyJump` hop, including nested jumps, is rebuilt as an explicit
 `ProxyCommand` chain whose every `ssh` disables multiplexing
 (`ControlMaster=no`, `ControlPath=none`, `ControlPersist=no`) and is checked
-with `ssh -G` the same way. A configured `ProxyCommand` is accepted only when
-it is a plain `ssh` invocation without shell syntax whose own hop has no route;
-the same options are forced into it. Any other route is refused with
-`ValueError`, and the destination's effective configuration must use exactly
-the prepared route. Preparation and verification failures (an unresolvable
-profile, an `ssh` that cannot run or does not answer in time) raise
-`ValueError` without echoing configuration values on every platform.
+with `ssh -G` the same way. A `ProxyCommand` whose program is `ssh` (quoted or
+not, `ssh.exe` included, with any options before its `-W`) keeps its shape:
+the same options are inserted right after the program, where OpenSSH's
+first-obtained-value rule makes them win, and the hop's own route is rebuilt
+in turn. A `sh -c`, `cmd /c` or PowerShell wrapper around a single plain
+`ssh ... -W` command is forced the same way. An `ssh` route that cannot be
+forced -- shell syntax around it, a non-literal destination, a launcher such as
+`env`, more than eight hops, or a cycle -- is refused with `ValueError`.
+
+A `ProxyCommand` that runs another program (for example a cloud tunnel client,
+a provider's stdio bridge or `nc`), including a shell wrapper that never names
+`ssh`, is kept verbatim: it cannot select one of this manager's control
+sockets. Such a program could still run `ssh` with multiplexing of its own;
+that stays its owner's responsibility. The destination's effective
+configuration must use exactly the prepared or kept route.
+
+Windows clients get the same policy, rendered in the syntax their
+`ProxyCommand` runs with: Win32-OpenSSH starts it directly, while Git for
+Windows' `ssh` runs it through `sh`. A programmatic `proxy_command` is passed
+to OpenSSH, because an externally owned client cannot reach the in-process
+proxy broker. Preparation and verification failures (an unresolvable profile,
+an `ssh` that cannot run or does not answer in time) raise `ValueError`
+without echoing configuration values on every platform.
 `ssh_manager.forward_ownership.forward_listener(spec)` returns the `(flag, port
-or socket)` a forward binds, or `None` for a form it cannot read. On Windows, a
-route that needs the in-process proxy broker (a `ProxyCommand` or `ProxyJump`)
-raises `RuntimeError` rather than silently dropping the proxy, because an
-externally owned client cannot reach a broker in this process.
+or socket)` a forward binds, or `None` for a form it cannot read.
 `ssh_manager.config_sources.resolve_effective_config(argv, env=..., timeout=...)`
 returns the `ssh -G` key/value pairs for an exact command line.
 

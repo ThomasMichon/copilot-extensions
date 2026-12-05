@@ -186,7 +186,9 @@ def _effective_listen(value: str) -> str | None:
     return _listen(fields[-1])
 
 
-def _check_route(host: str, raw: Mapping[str, str], proxy: str | None) -> None:
+def _check_route(
+    host: str, raw: Mapping[str, str], proxy: str | None, *, rewritten: bool,
+) -> None:
     jump = raw.get("proxyjump")
     command = raw.get("proxycommand")
     if jump is not None and jump.casefold() != "none":
@@ -197,7 +199,9 @@ def _check_route(host: str, raw: Mapping[str, str], proxy: str | None) -> None:
     if proxy is None:
         unexpected = command is not None and command.casefold() != "none"
     else:
-        unexpected = command != proxy or raw.get("proxyusefdpass", "no").casefold() != "no"
+        unexpected = command != proxy or (
+            rewritten and raw.get("proxyusefdpass", "no").casefold() != "no"
+        )
     if unexpected:
         raise ValueError(
             f"The effective SSH configuration for {host} does not use the "
@@ -211,6 +215,7 @@ def check_effective_launch(
     requested: Sequence[str],
     *,
     proxy: str | None = None,
+    proxy_rewritten: bool = True,
 ) -> None:
     """Refuse an effective configuration that is not a self-contained client.
 
@@ -218,8 +223,9 @@ def check_effective_launch(
     The client must not multiplex, must exit when a forward fails, must keep
     its forwards, must stay a foreground stdio session, must bind exactly the
     ``requested`` listeners -- no more, no fewer -- and must reach the far side
-    directly or through exactly ``proxy``, the independent route prepared for
-    it. Raises ``ValueError`` without echoing configuration values.
+    directly or through exactly ``proxy``: the independent route prepared for
+    it, or -- when ``proxy_rewritten`` is false -- a non-``ssh`` ProxyCommand
+    kept verbatim. Raises ``ValueError`` without echoing configuration values.
     """
     values: dict[str, str] = {}
     raw: dict[str, str] = {}
@@ -259,7 +265,7 @@ def check_effective_launch(
                 f"a self-contained client cannot use; it needs "
                 f"{' or '.join(sorted(allowed))}"
             )
-    _check_route(host, raw, proxy)
+    _check_route(host, raw, proxy, rewritten=proxy_rewritten)
     wanted: Counter[tuple[str, str]] = Counter()
     for fwd in requested:
         listener = forward_listener(fwd)

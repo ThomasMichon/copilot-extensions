@@ -456,26 +456,19 @@ async def unbrokered_ssh_launch(
 ) -> tuple[list[str], dict[str, str] | None]:
     """Argv and environment for an SSH client another process owns and spawns.
 
-    :func:`create_ssh_subprocess` may route a Windows ProxyCommand/ProxyJump
-    through a broker that lives in *this* process; a client spawned elsewhere
-    cannot use it, so such a route fails loud instead of silently degrading.
-    Every other launch mirrors :func:`create_ssh_subprocess`'s argv and env.
+    The argv and env mirror :func:`create_ssh_subprocess`, except that a
+    Windows ProxyCommand/ProxyJump is left to OpenSSH itself rather than to an
+    in-process broker that an externally owned client could not reach. A
+    programmatic Windows ``proxy_command`` the broker would have honoured is
+    passed to OpenSSH explicitly; the caller still verifies the whole route.
     """
     env = _redirected_environment(config, environment)
     argv = list(args)
-    if _is_windows():
-        prepared, config = await prepare_windows_launch(argv, config, argv[0], environment=env)
-        argv = list(prepared)
-        route = await resolve_jump_route(config, argv[0], environment=env)
-        proxy = getattr(config, "proxy_command", None) or _option(config, "proxycommand")
-        if route is not None or (proxy and proxy.casefold() != "none"):
-            raise RuntimeError(
-                f"SSH route to {config.host_alias} needs an in-process proxy broker; "
-                "an externally owned SSH client cannot carry it"
-            )
-        if (
-            config.effective_config or config.proxy_command is not None
-            or _option(config, "proxyjump") is not None
-        ):
-            argv = _broker_args(argv, "none")
+    proxy = config.proxy_command
+    explicit = {key.casefold() for key in config.extra_options}
+    if (
+        _is_windows() and proxy and proxy.casefold() != "none"
+        and not explicit & {"proxycommand", "proxyjump"}
+    ):
+        argv[1:1] = ["-o", f"ProxyCommand={proxy}"]
     return argv, dict(env) if env is not None else None

@@ -121,7 +121,7 @@ async def test_invalid_configuration_fails_closed(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_windows_resolved_profile_forwards_are_refused(tmp_path: Path) -> None:
-    """Windows preparation resolves the profile itself; its forwards are still caught."""
+    """A Windows client's profile forwards are caught the same way."""
     manager = _manager(tmp_path, "  RemoteForward 7001 127.0.0.1:7001\n")
     with (
         patch("ssh_manager.proxy._is_windows", return_value=True),
@@ -140,7 +140,7 @@ async def test_windows_resolved_profile_keeps_requested_forwards(tmp_path: Path)
             "peer", "copilot --acp", port_forwards=["-R 20417:127.0.0.1:9857"],
         )
     effective = _effective(argv)
-    assert "ProxyCommand=none" in argv
+    assert not any(arg.startswith("ProxyCommand=") for arg in argv)
     assert effective["clearallforwardings"] == ["no"]
     assert effective["controlmaster"] == ["false"]
     assert effective["remoteforward"] == ["20417 [127.0.0.1]:9857"]
@@ -183,36 +183,129 @@ async def test_jump_routes_are_forced_off_every_master(tmp_path: Path, hops: str
     assert "ProxyJump" not in route and "-J" not in route.split()
 
 
+_FORCED = "-o ControlMaster=no -o ControlPath=none -o ControlPersist=no"
+_JUMP = "Host jump\n  HostName 127.0.0.2\n" + _MASTER
+
+
 @pytest.mark.parametrize("command", [
     "ssh -F @CONFIG@ -W %h:%p jump",
     '"ssh" -F @CONFIG@ -l %r -W [%h]:%p jump',
     "/usr/bin/ssh -W %h:%p -o ServerAliveInterval=5 -F '@CONFIG@' jump",
+    # A quoted program with options ahead of a fixed -W target.
+    '"ssh" -F @CONFIG@ -o BatchMode=yes -o ForwardAgent=no -W 127.0.0.1:22622 jump',
+    "exec ssh -F @CONFIG@ -W %h:%p jump",
+    "sh -c 'ssh -F @CONFIG@ -W %h:%p jump'",
+    "ssh -F @CONFIG@ -W %h:%p jump 2>/dev/null",
 ])
 @pytest.mark.asyncio
 async def test_plain_ssh_proxy_commands_are_forced(tmp_path: Path, command: str) -> None:
+    manager = _manager(tmp_path, f"  User someone\n  ProxyCommand {command}\n" + _JUMP)
+    route = _route(await _command(manager))
+    assert _FORCED in route
+
+
+@pytest.mark.asyncio
+async def test_ssh_proxy_command_hop_routes_are_forced_in_turn(tmp_path: Path) -> None:
     manager = _manager(
         tmp_path,
-        f"  User someone\n  ProxyCommand {command}\nHost jump\n  HostName 127.0.0.2\n"
-        + _MASTER,
+        "  ProxyCommand ssh -F @CONFIG@ -J ignored -W %h:%p jump\n"
+        "Host jump\n  HostName 127.0.0.2\n  ProxyJump outer\n" + _MASTER
+        + "Host outer\n  HostName 127.0.0.4\n" + _MASTER,
     )
     route = _route(await _command(manager))
-    assert "-o ControlMaster=no -o ControlPath=none -o ControlPersist=no" in route
+    assert route.startswith(f"ssh {_FORCED} -o 'ProxyCommand=ssh {_FORCED} ")
+    assert "ProxyUseFdpass=no" in route and "-J" not in route.split()
+
+
+@pytest.mark.parametrize("command", [
+    # A provider's exec bridge, and other programs, cannot select a control socket.
+    '"/opt/bin/agent-containers" ssh-stdio "sandbox-1"',
+    "cloudflared access ssh --hostname %h",
+    "nc %h %p",
+    "sh -c 'nc %h %p'",
+])
+@pytest.mark.asyncio
+async def test_other_proxy_programs_are_kept_verbatim(tmp_path: Path, command: str) -> None:
+    manager = _manager(tmp_path, f"  ProxyCommand {command}\n")
+    argv = await _command(manager, ["-R 20417:127.0.0.1:9857"])
+    assert not any(arg.startswith("ProxyCommand=") for arg in argv)
+    assert _effective(argv)["proxycommand"] == [command]
 
 
 @pytest.mark.parametrize("profile", [
-    "  ProxyCommand nc %h %p\n",
-    "  ProxyCommand ssh -W %h:%p jump; true\n",
-    "  ProxyCommand ssh -W %h:%p $JUMP\n",
-    "  ProxyCommand exec ssh -W %h:%p jump\n",
-    # A ProxyCommand hop with a route of its own would need forcing in turn.
-    "  ProxyCommand ssh -F @CONFIG@ -W %h:%p jump\nHost jump\n  ProxyJump outer\n",
+    "  ProxyCommand ssh -W %h:%p gateway; true\n",
+    "  ProxyCommand ssh -W %h:%p $GATEWAY\n",
+    "  ProxyCommand sh -c 'ssh -W %h:%p gateway && true'\n",
+    "  ProxyCommand ssh gateway nc %h %p\n",
     # A route that cycles back on itself exhausts the jump budget.
     "  ProxyJump loop\nHost loop\n  ProxyJump loop\n",
+    "  ProxyCommand ssh -F @CONFIG@ -W %h:%p loop\n"
+    "Host loop\n  ProxyCommand ssh -F @CONFIG@ -W %h:%p loop\n",
+    "  ProxyJump " + ",".join(f"hop{index}" for index in range(9)) + "\n",
 ])
 @pytest.mark.asyncio
 async def test_routes_that_cannot_be_forced_are_refused(tmp_path: Path, profile: str) -> None:
     manager = _manager(tmp_path, profile)
     with pytest.raises(ValueError) as caught:
         await _command(manager)
-    for value in ("nc", "jump", "JUMP", "outer", "loop"):
+    for value in ("nc", "gateway", "GATEWAY", "loop", "hop0"):
         assert value not in str(caught.value).split()
+
+
+def _windows(shell: str | None, calls: list[str]) -> Any:
+    async def resolve_shell(executable: str) -> str | None:
+        calls.append(executable)
+        return shell
+
+    return patch("ssh_manager.proxy._resolve_shell", resolve_shell)
+
+
+@pytest.mark.parametrize(("shell", "hops", "forced"), [
+    # Win32-OpenSSH starts a ProxyCommand itself, so it is rendered for CreateProcess.
+    (None, "  ProxyJump jump\n" + _JUMP, f'ssh {_FORCED} -F @CONFIG@ -W [%h]:%p jump'),
+    (
+        None, "  ProxyCommand ssh -F @CONFIG@ -W %h:%p jump\n" + _JUMP,
+        f"ssh {_FORCED} -F @CONFIG@ -W %h:%p jump",
+    ),
+    (
+        None, '  ProxyCommand cmd /c "ssh -F @CONFIG@ -W %h:%p jump"\n' + _JUMP,
+        f'cmd /c "ssh {_FORCED} -F @CONFIG@ -W %h:%p jump"',
+    ),
+    # Git for Windows' ssh runs it through sh.
+    ("/bin/sh", "  ProxyJump jump\n" + _JUMP, f"ssh {_FORCED} -F @CONFIG@ -W '[%h]:%p' jump"),
+])
+@pytest.mark.asyncio
+async def test_windows_routes_are_forced_in_the_clients_syntax(
+    tmp_path: Path, shell: str | None, hops: str, forced: str,
+) -> None:
+    manager = _manager(tmp_path, hops)
+    calls: list[str] = []
+    with patch("ssh_manager.proxy._is_windows", return_value=True), _windows(shell, calls):
+        argv, _ = await manager.direct_stdio_command("peer", "copilot --acp")
+    assert _route(argv) == forced.replace("@CONFIG@", str(tmp_path / "ssh_config"))
+    assert calls == ["ssh"]
+
+
+@pytest.mark.asyncio
+async def test_windows_wrapped_hop_cannot_carry_a_route_of_its_own(tmp_path: Path) -> None:
+    manager = _manager(
+        tmp_path,
+        "  ProxyCommand cmd /c ssh -F @CONFIG@ -W %h:%p jump\n"
+        "Host jump\n  ProxyJump outer\n",
+    )
+    with (
+        patch("ssh_manager.proxy._is_windows", return_value=True),
+        _windows(None, []),
+        pytest.raises(ValueError, match="wrapper"),
+    ):
+        await manager.direct_stdio_command("peer", "copilot --acp")
+
+
+@pytest.mark.asyncio
+async def test_windows_keeps_other_proxy_programs_verbatim(tmp_path: Path) -> None:
+    command = '"C:\\Tools\\agent-containers.exe" ssh-stdio "sandbox-1"'
+    manager = _manager(tmp_path, f"  ProxyCommand {command}\n")
+    with patch("ssh_manager.proxy._is_windows", return_value=True), _windows(None, []):
+        argv, _ = await manager.direct_stdio_command("peer", "copilot --acp")
+    assert not any(arg.startswith("ProxyCommand=") for arg in argv)
+    assert _effective(argv)["proxycommand"] == [command]
