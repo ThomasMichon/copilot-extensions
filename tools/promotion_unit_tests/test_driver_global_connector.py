@@ -37,8 +37,12 @@ for _library, _package in (
     ("single-instance-lease", "single_instance_lease"),
     ("plugin-activation", "plugin_activation"),
 ):
-    if _package not in sys.modules:
-        _source = ROOT / "libs" / _library / "src" / _package
+    _source = ROOT / "libs" / _library / "src" / _package
+    _loaded = getattr(sys.modules.get(_package), "__file__", None)
+    # Reuse only this repository's copy; anything else is replaced, submodules included.
+    if not _loaded or Path(_loaded).resolve() != (_source / "__init__.py").resolve():
+        for _name in [name for name in sys.modules if name.split(".", 1)[0] == _package]:
+            del sys.modules[_name]
         _load_source(_package, _source / "__init__.py", package=_source)
 
 
@@ -51,6 +55,8 @@ def _replaced_host() -> Iterator[None]:
     original = {name: sys.modules.get(name) for name in names}
     for name in names:
         sys.modules[name] = ModuleType(name)
+    for name in names[:-1]:
+        sys.modules[name].__path__ = []  # type: ignore[attr-defined]
 
     def host_main(_arguments: list[str]) -> int:
         raise AssertionError("The replaced Core host must be patched by the original test")
