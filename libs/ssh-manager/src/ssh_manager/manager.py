@@ -15,7 +15,7 @@ import math
 import re
 import subprocess
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -23,6 +23,7 @@ from typing import Any, cast
 from .carrier import CarrierLease, CarrierUnavailable, PersistentCarrier
 from .carrier_protocol import _Process
 from .config_sources import ConfigSource, SSHConfig
+from .forward_ownership import owned_forward_args
 from .platform import (
     PlatformInfo,
     detect_platform,
@@ -677,33 +678,40 @@ class ConnectionManager:
         host: str,
         remote_cmd: str,
         *,
-        port_forwards: list[str] | None = None,
+        port_forwards: Sequence[str] = (),
     ) -> tuple[list[str], dict[str, str] | None]:
         """Argv and env for a self-contained stdio SSH client owned elsewhere.
 
         Unlike :meth:`open_stdio_channel`, nothing is spawned or tracked here:
-        the command never rides this manager's ControlMaster and carries its
-        own ``-R`` forwards (``port_forwards``, default: the connection's), so
-        a separate owner such as a session host keeps it alive across
-        :meth:`disconnect_all`. A duplicate remote forward only warns, because
-        the master may already hold the same listener.
+        the command never rides this manager's ControlMaster, so a separate
+        owner such as a session host keeps it alive across
+        :meth:`disconnect_all`. It owns exactly ``port_forwards`` -- never the
+        connection's own forwards, whose listeners the ControlMaster (or, in
+        direct mode, each exec) already binds. A requested listener that the
+        connection also binds raises ``ValueError``: the duplicate bind would
+        fail and the far side would ride the connection's listener only until
+        teardown. Forwards declared by the SSH profile itself raise too, because
+        the client reads the same profile. ``ExitOnForwardFailure=yes`` ends
+        the client when any of its forwards cannot be established, so it never
+        runs without one.
         """
         info = self._connections.get(host)
         if info is None:
             raise RuntimeError(
                 f"No connection to {host}. Call ensure_connected() first."
             )
+        forward_args = owned_forward_args(
+            host, info.config, info.port_forwards, port_forwards,
+        )
         args = self._base_ssh_args(info.config)
         # ssh keeps the first value for each option, so these precede any
         # profile-supplied extra options.
         args[1:1] = [
             "-o", "ControlMaster=no",
             "-o", "ControlPath=none",
-            "-o", "ExitOnForwardFailure=no",
+            "-o", "ExitOnForwardFailure=yes",
         ]
-        forwards = info.port_forwards if port_forwards is None else port_forwards
-        for fwd in forwards:
-            args.extend(fwd.split(None, 1))
+        args.extend(forward_args)
         args.append(info.config.ssh_target)
         args.append(remote_cmd)
         return await unbrokered_ssh_launch(args, info.config, info.env)
