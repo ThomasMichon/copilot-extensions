@@ -6,6 +6,7 @@
 # Installation driver lifecycle contract: bridge-command-v1
 # Installation driver lifecycle contract: mcp-recipes-v1
 # Installation driver lifecycle contract: budget-install-v1
+# Installation driver lifecycle contract: dispatch-first-use-v1
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Payload,
@@ -57,6 +58,7 @@ switch -CaseSensitive ($plugin) {
     'agent-bridge' { $prefix = 'AGENT_BRIDGE' }
     'agent-mcp' { $prefix = 'AGENT_MCP' }
     'budget-guidance' { $prefix = 'BUDGET_GUIDANCE' }
+    'agent-dispatch' { $prefix = 'AGENT_DISPATCH' }
     default { throw 'Owning payload does not declare the fixed first-use provision recipe.' }
 }
 if ($InstallerAction -ceq 'stamp-provision' -and $plugin -cne 'agent-ssh') {
@@ -81,7 +83,8 @@ if ($plugin -ceq 'agent-logger') {
         }
     }
 }
-if ($plugin -ceq 'agent-bridge') {
+if ($plugin -cin @('agent-bridge', 'agent-dispatch')) {
+    $label = if ($plugin -ceq 'agent-bridge') { 'Bridge' } else { 'Dispatch' }
     foreach ($helper in @(
         'installer-engine.ps1', 'installer-engine.sh',
         'installer_engine.py', 'installer_engine_process.py', 'runtime_launcher.py',
@@ -89,13 +92,45 @@ if ($plugin -ceq 'agent-bridge') {
         'installer_dependency_policy.py', 'installer_dependency_config.py', 'installer_dependency_arguments.py',
         'installation-context\installation_context.py',
         'installation-context\installation-context.ps1', 'installation-context\installation-context.sh',
-        'install.ps1', 'install.sh', 'repair-scheduled-task.ps1',
+        'install.ps1', 'install.sh',
         'versioned_runtime_native.ps1', 'versioned_runtime.py',
         'versioned_runtime_construction.py', 'versioned_runtime_source.py',
         'versioned_runtime_publication.py', 'versioned_runtime_leases.py'
     )) {
         if (-not [IO.File]::Exists((Join-Path $Payload "scripts\$helper"))) {
-            throw 'Bridge first use requires its complete materialized installation helpers.'
+            throw "$label first use requires its complete materialized installation helpers."
+        }
+    }
+    $ownHelpers = if ($plugin -ceq 'agent-bridge') { @('repair-scheduled-task.ps1') } else {
+        @('installer_provider_roots.py', 'versioned_runtime_identity.py',
+          'installation-context\cold-first-use.ps1',
+          'bootstrap-uv.ps1', 'bootstrap-uv.sh', 'installer-instance-python-version.txt',
+          'installer_driver.py', 'installer-instance-reconcile.ps1', 'installer-instance-reconcile.sh',
+          'installer_instance_reconcile.py', 'installer_engine_health.py', 'installer_retained_content.py',
+          'installer_source_build.py', 'installer_source_wheel_cache.py',
+          'versioned_runtime_cache.py', 'daemon_instance_runtime.pyz',
+          'source-runtime.ps1', 'source-runtime.sh', 'supervisor-lifecycle.ps1', 'base-python.ps1',
+          'runtime-gate.ps1', 'runtime-gate.sh', 'resolve-runtime.ps1', 'resolve-runtime.sh')
+    }
+    foreach ($helper in $ownHelpers) {
+        if (-not [IO.File]::Exists((Join-Path $Payload "scripts\$helper"))) {
+            throw "$label first use requires its complete materialized installation helpers."
+        }
+    }
+    if ($plugin -ceq 'agent-dispatch') {
+        if (-not [IO.File]::Exists((Join-Path $Payload 'src\agent_dispatch\windows-scheduling.ps1')) -or
+            ((Test-Path -LiteralPath (Join-Path $RuntimeRoot 'action-controls.json')) -and
+             -not [IO.File]::Exists((Join-Path $Payload 'scripts\action_controls.py')))) {
+            throw 'Dispatch first use requires its complete materialized installation helpers.'
+        }
+        if (Test-Path Env:AGENT_DISPATCH_INSTALLATION_CONFIG) {
+            throw 'Dispatch first use requires its default installation policy.'
+        }
+        foreach ($control in @('COPILOT_PLUGIN_INSTALL_SMOKE', 'COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP',
+            'COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD')) {
+            if (Test-Path ("Env:" + $control)) {
+                throw 'Dispatch first use does not support installer smoke controls.'
+            }
         }
     }
 }
@@ -124,8 +159,14 @@ if ($plugin -ceq 'agent-mcp') {
         }
     }
 }
-if ($plugin -cin @('agent-ssh', 'agent-codespaces', 'agent-logger', 'agent-bridge', 'agent-mcp')) {
-    $label = @{ 'agent-ssh' = 'SSH'; 'agent-codespaces' = 'CodeSpaces'; 'agent-logger' = 'Logger'; 'agent-bridge' = 'Bridge'; 'agent-mcp' = 'MCP' }[$plugin]
+if ($plugin -ceq 'agent-dispatch' -and (
+    $invocation.installerLifecycle -isnot [bool] -or -not $invocation.installerLifecycle -or
+    $invocation.windowsCatalogShim -isnot [string] -or $invocation.windowsCatalogShim -cne 'cmd'
+)) {
+    throw 'Dispatch first use requires its native lifecycle and CMD catalog declaration.'
+}
+if ($plugin -cin @('agent-ssh', 'agent-codespaces', 'agent-logger', 'agent-bridge', 'agent-mcp', 'agent-dispatch')) {
+    $label = @{ 'agent-ssh' = 'SSH'; 'agent-codespaces' = 'CodeSpaces'; 'agent-logger' = 'Logger'; 'agent-bridge' = 'Bridge'; 'agent-mcp' = 'MCP'; 'agent-dispatch' = 'Dispatch' }[$plugin]
     $sshDeclaration = @{
         legacyRuntimeRoot = '.' + $plugin
         payloadRootEnv = $prefix + '_PAYLOAD_ROOT'
@@ -146,7 +187,7 @@ if ($plugin -cin @('agent-ssh', 'agent-codespaces', 'agent-logger', 'agent-bridg
         throw "$label first use requires its declared native runtime gate."
     }
 }
-if ($plugin -cin @('agent-codespaces', 'agent-logger', 'agent-bridge', 'agent-mcp') -and (
+if ($plugin -cin @('agent-codespaces', 'agent-logger', 'agent-bridge', 'agent-mcp', 'agent-dispatch') -and (
     (Test-Path ("Env:" + $prefix + '_INSTALLATION_ID')) -or
     $RuntimeRoot -ine (Join-Path $env:USERPROFILE ('.' + $plugin)) -or
     -not (
@@ -276,7 +317,22 @@ $modeRunner = Join-Path $Payload 'scripts\installation-context\installation-cont
 $previousPayload = $env:COPILOT_PLUGIN_ROOT
 try {
     $env:COPILOT_PLUGIN_ROOT = $Payload
-    if ($plugin -ceq 'agent-mcp') {
+    $cold = $null
+    if ($plugin -ceq 'agent-dispatch') {
+        $coldHelper = Join-Path $Payload 'scripts\installation-context\cold-first-use.ps1'
+        if (-not [IO.File]::Exists($coldHelper)) {
+            throw 'Dispatch first use requires its complete materialized installation helpers.'
+        }
+        $document = @(& $coldHelper -PayloadRoot $Payload -PluginId $plugin `
+            -LegacyRoot $RuntimeRoot -ProjectRoot $Project)
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { throw 'Owning installation refused first-use publication.' }
+        $cold = ($document -join "`n") | ConvertFrom-Json
+    }
+    if ($null -ne $cold -and $cold.supported) {
+        $admission = $cold.admission
+        $provenance = $cold.provenance
+    } elseif ($plugin -ceq 'agent-mcp') {
         $worker = Join-Path $PSScriptRoot 'mcp-admission.py'
         if (-not [IO.File]::Exists($worker)) { throw 'Packaged MCP admission support is unavailable.' }
         $packet = @{
@@ -370,6 +426,38 @@ if ((Get-Item -LiteralPath $selector).Length -gt 128) { throw 'Malformed foundat
 $selected = [IO.File]::ReadAllText($selector).Trim()
 if ($selected -cne ('foundation-' + $progress.source_hash)) {
     throw 'Selected foundation differs from its completed construction.'
+}
+function Set-DispatchFoundationEnvironment {
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][object]$Progress)
+    $bootstrap = Join-Path $Root ('bootstrap\' + $progress.operation_id)
+    $prerequisitePath = Join-Path $bootstrap 'prerequisites.json'
+    $null = [CopilotExtensions.NativeFoundationState]::CheckPath($prerequisitePath, $false, $false)
+    if ((Get-Item -LiteralPath $prerequisitePath).Length -gt 4096) {
+        throw 'Oversized foundation prerequisite result.'
+    }
+    $prerequisites = [IO.File]::ReadAllText($prerequisitePath) | ConvertFrom-Json
+    $fields = @($prerequisites.PSObject.Properties.Name | Sort-Object)
+    if (($fields -join ',') -cne 'operation_id,python,schema,source_hash,uv,version' -or
+        $prerequisites.schema -cne 'copilot-extensions.foundation-prerequisites' -or
+        $prerequisites.version -ne 1 -or
+        $prerequisites.operation_id -cne $progress.operation_id -or
+        $prerequisites.source_hash -cne $progress.source_hash -or
+        $prerequisites.python -cne (Join-Path $bootstrap 'venv\Scripts\python.exe') -or
+        $prerequisites.uv -isnot [string] -or
+        -not [IO.Path]::IsPathRooted($prerequisites.uv) -or
+        -not [IO.File]::Exists($prerequisites.uv)) {
+        throw 'Foundation prerequisites are unavailable or differ from the completed operation.'
+    }
+    $env:PATH = [IO.Path]::GetDirectoryName($prerequisites.uv) + ';' + $env:PATH
+    $ownedPython = Join-Path $bootstrap 'python'
+    if ([IO.Directory]::Exists($ownedPython)) {
+        $null = [CopilotExtensions.NativeFoundationState]::CheckPath($ownedPython, $true, $false)
+        $env:UV_PYTHON_INSTALL_DIR = $ownedPython
+        $env:UV_CACHE_DIR = Join-Path $bootstrap 'cache'
+    }
+}
+if ($plugin -ceq 'agent-dispatch') {
+    Set-DispatchFoundationEnvironment -Root $Root -Progress $progress
 }
 $slot = Join-Path $target ('versions\' + $selected)
 $python = Join-Path $slot 'Scripts\python.exe'

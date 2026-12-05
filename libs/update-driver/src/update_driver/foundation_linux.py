@@ -48,6 +48,18 @@ def _uv(bootstrap: Path) -> Path:
     return result
 
 
+def prerequisite_environment(bootstrap: Path, *, path: str) -> dict[str, str]:
+    """Read the native producer's owned prerequisites without acquisition or mutation."""
+    _plain(bootstrap, directory=True)
+    _plain(bootstrap / "python", directory=True)
+    uv = _uv(bootstrap)
+    return {
+        "PATH": os.pathsep.join(filter(None, (str(uv.parent), path))),
+        "UV_PYTHON_INSTALL_DIR": str(bootstrap / "python"),
+        "UV_CACHE_DIR": str(bootstrap / "cache"),
+    }
+
+
 def _run(argv: list[str], log: Path, timeout: int) -> int:
     from agent_procutil.owned_process import run_caller_owned
 
@@ -126,6 +138,8 @@ def produce(
             spec = importlib.util.spec_from_file_location(
                 "_foundation_source_engine", source / "scripts" / "installer_engine.py",
             )
+            if spec is None or spec.loader is None:
+                raise FoundationInputError("foundation installer source is unavailable")
             engine = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = engine
             sys.path.insert(0, str(source / "scripts"))

@@ -286,6 +286,7 @@ copy	libs/single-instance-lease/tests/test_reaper.py	libs/single-instance-lease/
 copy	libs/single-instance-lease/tests/test_supersession.py	libs/single-instance-lease/tests/test_supersession.py
 copy	libs/update-driver/LICENSE	libs/update-driver/LICENSE
 copy	libs/update-driver/README.md	libs/update-driver/README.md
+copy	libs/update-driver/docs/dispatch-recipes.md	libs/update-driver/docs/dispatch-recipes.md
 copy	libs/update-driver/pyproject.toml	libs/update-driver/pyproject.toml
 copy	libs/update-driver/scripts/daemon_instance_runtime.pyz	libs/update-driver/scripts/daemon_instance_runtime.pyz
 copy	libs/update-driver/scripts/daemon_instances.ps1	libs/update-driver/scripts/daemon_instances.ps1
@@ -382,6 +383,8 @@ copy	libs/update-driver/tests/fixture_native_lifetime.py	libs/update-driver/test
 copy	libs/update-driver/tests/fixture_native_participant.ps1	libs/update-driver/tests/fixture_native_participant.ps1
 copy	libs/update-driver/tests/fixture_runner.py	libs/update-driver/tests/fixture_runner.py
 copy	libs/update-driver/tests/fixtures/bridge-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/bridge-scheduled-tasks.psm1
+copy	libs/update-driver/tests/fixtures/dispatch-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/dispatch-scheduled-tasks.psm1
+copy	libs/update-driver/tests/fixtures/dispatch-systemctl.sh	libs/update-driver/tests/fixtures/dispatch-systemctl.sh
 copy	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1
 copy	libs/update-driver/tests/test_authority.py	libs/update-driver/tests/test_authority.py
 copy	libs/update-driver/tests/test_core.py	libs/update-driver/tests/test_core.py
@@ -396,6 +399,7 @@ copy	libs/update-driver/tests/test_first_use_budget.py	libs/update-driver/tests/
 copy	libs/update-driver/tests/test_first_use_codespaces.py	libs/update-driver/tests/test_first_use_codespaces.py
 copy	libs/update-driver/tests/test_first_use_codespaces_bootstrap.py	libs/update-driver/tests/test_first_use_codespaces_bootstrap.py
 copy	libs/update-driver/tests/test_first_use_codespaces_checkout.py	libs/update-driver/tests/test_first_use_codespaces_checkout.py
+copy	libs/update-driver/tests/test_first_use_dispatch.py	libs/update-driver/tests/test_first_use_dispatch.py
 copy	libs/update-driver/tests/test_first_use_foreground.py	libs/update-driver/tests/test_first_use_foreground.py
 copy	libs/update-driver/tests/test_first_use_genesis.py	libs/update-driver/tests/test_first_use_genesis.py
 copy	libs/update-driver/tests/test_first_use_logger.py	libs/update-driver/tests/test_first_use_logger.py
