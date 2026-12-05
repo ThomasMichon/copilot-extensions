@@ -540,9 +540,15 @@ def _plugin_sibling(candidate: Path, name: str = "agent-sibling", manifest: str 
 
 
 def _require(plugin: Path, *requirements: str) -> None:
+    """Add base requirements to a fixture application, checking the manifest parses to exactly that."""
     manifest = plugin / "pyproject.toml"
-    listed = ", ".join(f'"{item}"' for item in ["alpha-lib", *requirements])
-    manifest.write_text(manifest.read_text().replace('dependencies = ["alpha-lib"]', f"dependencies = [{listed}]"))
+    text = manifest.read_text()
+    assert tomllib.loads(text)["project"]["dependencies"] == ["alpha-lib"]
+    wanted = ["alpha-lib", *requirements]
+    listed = ", ".join(json.dumps(item) for item in wanted)
+    updated = text.replace('dependencies = ["alpha-lib"]', f"dependencies = [{listed}]")
+    assert tomllib.loads(updated)["project"]["dependencies"] == wanted
+    manifest.write_text(updated)
 
 
 def _emitted(candidate: Path, name: str = "agent-example") -> dict[str, Any]:
@@ -714,7 +720,9 @@ def test_a_sibling_name_that_two_projects_share_cannot_stand_in_for_either(candi
     _require(plugin, "agent-sibling")
     report = applications.materialize(candidate)
     assert sorted(line.split()[0] for line in report) == ["OK", "OMIT"], report
-    assert "outside its source closure: agent-sibling" in next(line for line in report if line.startswith("OMIT"))
+    assert "outside its source closure: agent-sibling (ambiguous: more than one project has this name)" in next(
+        line for line in report if line.startswith("OMIT")
+    )
     assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
 
 
@@ -727,7 +735,9 @@ def test_a_base_dependency_on_a_library_or_an_embedding_application_omits_only_t
     _require(plugin, "shared-lib")
     report = applications.materialize(candidate)
     assert sorted(line.split()[0] for line in report) == ["OK", "OMIT"], report
-    assert "outside its source closure: shared-lib" in next(line for line in report if line.startswith("OMIT"))
+    assert "outside its source closure: shared-lib (not an application)" in next(
+        line for line in report if line.startswith("OMIT")
+    )
 
     shutil.rmtree(candidate / "apps", ignore_errors=True)
     (plugin / "pyproject.toml").write_text(original)

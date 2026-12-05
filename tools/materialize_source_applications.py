@@ -437,6 +437,14 @@ def _application(root: Path, directory: Path | None) -> bool:
     )
 
 
+def _unclaimed(first_party: dict[str, Path | None], root: Path, name: str) -> str:
+    """A first-party project that cannot be carried, with the reason the source refuses it."""
+    directory = first_party.get(name)
+    if directory is None:
+        return f"{name} (ambiguous: more than one project has this name)"
+    return name if _application(root, directory) else f"{name} (not an application)"
+
+
 def _adopt(root: Path, directory: Path, closure: _Closure, name: str) -> None:
     """Carry a sibling application, flat beside the libraries it brings, inside the emitted tree."""
     from python_project_inventory import contained_path
@@ -603,7 +611,7 @@ def _close_manifest(
             if (directory := first_party.get(name)) and _application(root, directory)
         ]
         if not carried:
-            raise refuse(blocked)
+            raise refuse([_unclaimed(first_party, root, name) for name in blocked])
         name, directory = carried[0]
         try:
             _adopt(root, directory, closure, name)
@@ -801,7 +809,7 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
         ):
             raise ApplicationOmitted("carried sibling application input collides with a project input")
     generated = {
-        "install.py", "runtime_application_qualification.py", "pyproject.toml", "manifest.in",
+        "install.py", "runtime_application_qualification.py", "pyproject.toml", "MANIFEST.in",
         ".gitattributes", ".python-version", "runtime-source.json", _HELPER,
         *(f"bin/{filename}" for filename in setup_binstubs()), *launchers,
     }
