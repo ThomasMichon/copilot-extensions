@@ -19,12 +19,15 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_kwargs
+from zdd.cutover_lock import CutoverLockedError
 
+from . import automatic_update_ownership as _update_ownership
 from . import fleet_update as _fleet_update
 from . import fleet_update_state as _fleet_update_state
 from . import modules as _modules
@@ -39,8 +42,8 @@ from .authority import (
 )
 from .discover import current_platform
 from .manifest import RequirementPackage, resolve_for_machine
-from .surfaces import SurfaceResult, apply_surfaces, collect_contributions
-from .surfaces._common import merge_enforce
+from .surfaces import apply_surfaces, collect_contributions
+from .surfaces._common import SurfaceResult, merge_enforce
 
 
 @dataclass
@@ -161,12 +164,28 @@ def _runtime_detail(outcome: _resources.RunOutcome | None, error: Exception | No
     return (outcome.stderr or outcome.stdout).strip()[:200]
 
 
+def _runtime_repair_refusal(
+    name: str, home: Path, dry_run: bool, check_cmd: list[str],
+) -> _resources.ResourceResult | None:
+    selected = _update_ownership.read_update_ownership(home)
+    reason = selected.refusal(automatic=True)
+    if reason is None:
+        return None
+    refused = selected.state == "refused"
+    return _resources.ResourceResult(
+        "runtime-spot-check", name, False, dry_run, "error" if refused else "blocked",
+        detail=f"runtime readiness failed; automatic repair withheld: {reason}",
+        blocked_reason=None if refused else reason,
+        commands=[check_cmd],
+    )
+
+
 def runtime_spot_check_results(
     *,
     home: Path,
     plat: str,
     dry_run: bool,
-    runner=_runtime_command_runner,
+    runner: Callable[..., _resources.RunOutcome] = _runtime_command_runner,
 ) -> list[_resources.ResourceResult]:
     """Spot-check installed runtime plugins during maintenance-safe restores.
 
@@ -175,6 +194,8 @@ def runtime_spot_check_results(
     the manifest exposes no readiness contract) instead of importing the broader
     installation-cell planner here. The maintenance-safe restore path stays self-contained,
     while still deferring every repair to the owning plugin's existing install/init script.
+    Repairs recheck automatic ownership inside the shared update transaction;
+    refusal never suppresses the restore's independent resource maintenance.
     """
     payload_root = _runtime_payload_root(home)
     if not payload_root.is_dir():
@@ -234,6 +255,10 @@ def runtime_spot_check_results(
             )
             continue
         if dry_run:
+            refused = _runtime_repair_refusal(name, home, True, check_cmd)
+            if refused is not None:
+                results.append(refused)
+                continue
             detail = _runtime_detail(check, check_error)
             results.append(
                 _resources.ResourceResult(
@@ -250,7 +275,29 @@ def runtime_spot_check_results(
                 )
             )
             continue
-        repair = runner(repair_cmd, timeout=_resources.DEFAULT_TIMEOUT)
+        repair_started = False
+        try:
+            with _update_ownership.suite_update_transaction(home):
+                refused = _runtime_repair_refusal(name, home, False, check_cmd)
+                if refused is not None:
+                    results.append(refused)
+                    continue
+                repair_started = True
+                repair = runner(repair_cmd, timeout=_resources.DEFAULT_TIMEOUT)
+        except CutoverLockedError as exc:
+            reason = f"runtime repair deferred; update transaction is held: {exc}"
+            results.append(_resources.ResourceResult(
+                "runtime-spot-check", name, False, False, "none",
+                detail=reason, deferred_reason=reason, commands=[check_cmd],
+            ))
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            results.append(_resources.ResourceResult(
+                "runtime-spot-check", name, repair_started, False, "error",
+                detail=f"automatic runtime repair could not complete: {exc}",
+                commands=[check_cmd, *([repair_cmd] if repair_started else [])],
+            ))
+            continue
         if repair.returncode != 0:
             results.append(
                 _resources.ResourceResult(
@@ -480,7 +527,7 @@ def plan(
     resolved_resources, _ = _resources.resolve_resources(resolved, machine, plat)
     resource_list = []
     for res in resolved_resources:
-        entry = {
+        entry: dict[str, Any] = {
             "type": res.type,
             "id": res.id,
             "summary": res.summary(),

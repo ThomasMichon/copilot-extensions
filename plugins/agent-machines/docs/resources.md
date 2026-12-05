@@ -675,9 +675,15 @@ This evidence is a snapshot, not a lock or race-free handover certificate.
 The self sweep holds Manager's shared
 `automatic-updates/update-transaction/zdd-cutover.lock` across its suite phase,
 checking policy only after acquiring that lock. Enrollment and canonical updates
-therefore cannot race the standalone policy check. Repository sync and restore
-remain outside this transaction; contention defers only suite updating and
-reports the run as deferred after maintenance.
+therefore cannot race the standalone policy check. Repository sync and ordinary
+dependency/resource/module maintenance remain outside this transaction.
+Maintenance-safe restore still reads runtime readiness, but any automatic runtime
+repair reacquires this same transaction and rechecks policy absence before
+calling the installed owner's installer. Manager/external ownership, explicit
+disable or invalid policy cannot be bypassed through the restore path.
+Contention defers repair, and other maintenance still runs with explicit
+blocked/error/deferred runtime results. Dry-run repair plans never acquire or
+create the update transaction.
 The lock comes from the shared `agent-zdd` library, not a Manager runtime import.
 Legacy fleet registration takes the same transaction and rechecks consent before
 creating a trigger, so enrollment cannot race a stale standalone admission.
