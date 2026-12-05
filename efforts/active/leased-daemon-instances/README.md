@@ -454,8 +454,8 @@ coordinator, maintenance enrollment or rollout is proposed.
 
 ## Journal
 
-All original entries and qualification details are retained in dated sidecars,
-newest first:
+This index links the current inline proposal and the dated sidecars retaining
+original entries and qualification details, newest first:
 
 - [2026-12-05 - bounded cold foundation scope and receiving proposal](#native-cold-foundation-receiving-proposal)
   (proposal only; no source or native qualification credit).
