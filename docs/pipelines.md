@@ -661,6 +661,18 @@ Files a plugin project lists under `[tool.setuptools.data-files]` (for example
 `readiness-isolation.json`, which sits at the plugin root) are copied beside the
 emitted `pyproject.toml`; each entry must be a literal relative path to a regular
 file inside the source, and a glob, escape or missing file skips that application.
+An application's `apps/<name>` is locked as its own root project, so the lock
+must resolve without any sibling application. Requirements that name a
+first-party project outside the application's source closure (the integration
+extras such as `fleet` or `ssh-client`, and the matching development group
+entries) are therefore emptied in the emitted metadata; each extra and group
+stays defined, so self-references remain valid, and the note appears on the
+application's `OK` line. A *base* dependency on such a project cannot be
+trimmed, so that application is skipped with the exact dependency named until
+its first-party libraries are embedded or the sibling closure is copied
+(tracked by #15456). An application with nothing to trim keeps its project
+metadata byte-for-byte. Declared so far: Manager, `fleet-manager` and
+`agent-chat-service`.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,
