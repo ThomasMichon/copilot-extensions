@@ -1,0 +1,13 @@
+{
+  "comment": "Emit any declared application as a source project and stage Manager source with its qualification helper",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -27,13 +27,19 @@ from runtime_profile import ProfileError, _requirement
     (("plugins/other",), True, ("plugins/other",)),
 ], ids=["selected-output", "missing-output", "different-source"])
 def test_local_source_application_exports_follow_the_selected_producer(
-    monkeypatch: pytest.MonkeyPatch, selected: tuple[str, ...], present: bool,
+    tmp_path: Path, selected: tuple[str, ...], present: bool,
     retained: tuple[str, ...],
 ) -> None:
     from materialize_source_applications import retain_outputs
 
-    monkeypatch.setattr(Path, "is_dir", lambda _path: present)
-    assert retain_outputs(Path("candidate"), selected) == retained
+    (tmp_path / "worktree-manager").mkdir()
+    (tmp_path / "worktree-manager/application-source.json").write_text(
+        '{"schema": "copilot-extensions.application-source", "version": 1, "name": "worktree-manager"}',
+        encoding="utf-8",
+    )
+    if present:
+        (tmp_path / "apps/worktree-manager").mkdir(parents=True)
+    assert retain_outputs(tmp_path, selected) == retained
 
 
 def test_legacy_promotion_does_not_query_source_identity(
