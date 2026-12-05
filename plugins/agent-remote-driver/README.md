@@ -608,10 +608,12 @@ directory this process can create and write to.
   directory: that checkout's `.github/copilot` enablement overrides and its
   merged marketplace declarations must still select the same Driver root. The
   launch directory is resolved first, so a symlinked subdirectory still finds
-  its real checkout. When no settings declare the Driver's marketplace, the
+  its real checkout. A launch directory outside any Git checkout applies no
+  project settings. When no settings declare the Driver's marketplace, the
   resolver's verified installed root stands. It does not scan other registered
   projects. Disabled, ambiguous or uncertain settings, a checkout marketplace
-  override that moves or breaks the source, a missing launch directory,
+  override that moves or breaks the source, a relative original plugin root, a
+  missing launch directory,
   settings that change between its two reads and a changed selected generation
   refuse without starting the host. This check does not enable a plugin,
   install a generation or add global prerequisites to ordinary and

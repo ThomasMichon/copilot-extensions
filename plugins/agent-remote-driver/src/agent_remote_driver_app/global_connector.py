@@ -20,13 +20,14 @@ def _cli_home(value: Path | str | None) -> Path:
     return Path(value or Path.home() / ".copilot").expanduser().resolve()
 
 
-def _containing_checkout(directory: Path) -> Path:
+def _containing_checkout(directory: Path) -> Path | None:
     # Walk the target's parents: a symlinked subdirectory must not hide its checkout.
     directory = directory.resolve()
     for candidate in (directory, *directory.parents):
         if (candidate / ".git").exists():
             return candidate
-    return directory
+    # Outside a checkout no project settings apply.
+    return None
 
 
 def _require_effective_source(home: Path, checkout: Path, source: str, root: Path) -> None:
@@ -115,6 +116,8 @@ def require_selected_global(environment: Mapping[str, str]) -> None:
     supplied = selection.get("driverPluginRoot")
     if not isinstance(supplied, str) or not supplied:
         raise ValueError("Global Driver selection requires its original plugin root")
+    if not Path(supplied).is_absolute():
+        raise ValueError("Global Driver selection requires an absolute original plugin root")
     home = _cli_home(environment.get("COPILOT_HOME"))
     cwd = selection.get("cwd")
     launch_directory = Path(cwd) if isinstance(cwd, str) and cwd else Path(os.getcwd())
