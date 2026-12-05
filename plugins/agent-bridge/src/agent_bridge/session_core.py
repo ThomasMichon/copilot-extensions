@@ -663,6 +663,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
     def _rehydrate(
         self, *, read_only: bool = False, merge: bool = False, into: dict[str, Session] | None = None,
         session_id: str | None = None, prepared: InheritedRefresh | None = None,
+        first_seen: dict[str, tuple[str, float]] | None = None,
     ) -> None:
         """Reload session metadata from DB on startup.
 
@@ -678,6 +679,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         A merge is read-only and refreshes unowned metadata in place. Never
         replace a live successor's client, event stream, locks or turn state.
         A prepared history that would renumber consumed events retires the source.
+        ``first_seen`` keeps each row's original status across retried loads.
         """
         read_only = read_only or merge
         if prepared is not None:
@@ -703,15 +705,18 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         else:
             row = self._db.get_session(session_id)
             rows = [row] if row is not None else []
-        self._restore_rows(rows, merge=merge, read_only=read_only, into=into)
+        self._restore_rows(rows, merge=merge, read_only=read_only, into=into, first_seen=first_seen)
 
     def _restore_rows(self, rows: list[dict[str, Any]], *, merge: bool, read_only: bool,
-                      prepared: InheritedRefresh | None = None, into: dict[str, Session] | None = None) -> None:
+                      prepared: InheritedRefresh | None = None, into: dict[str, Session] | None = None,
+                      first_seen: dict[str, tuple[str, float]] | None = None) -> None:
         retained = self._db.gc_retained_relationship_session_ids() if prepared is None else set()
         now = time.time()
         for row in rows:
             sid = row["id"]
-            status = row["status"]
+            # A retried load restores each row as first seen, not as an earlier attempt left it.
+            seen = (row["status"], row["updated_at"])
+            status, updated_at = seen if first_seen is None else first_seen.setdefault(sid, seen)
             existing = self._sessions.get(sid) if merge else None
             if prepared is None and existing is not None and (
                     JUST_LOADED.get() or self._session_metadata_in_use(existing)):
@@ -754,7 +759,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             session.caller_id = row.get("caller_id")
             session.caller_session_id = row.get("caller_session_id")
             session.created_at = row["created_at"]
-            session.updated_at = row["updated_at"]
+            session.updated_at = updated_at
             session.acp_session_id = row.get("acp_session_id")
             # Startup already normalized the persisted row to STOPPED.
             if prepared is not None or not merge or existing is None or status != SessionStatus.STOPPED.value:

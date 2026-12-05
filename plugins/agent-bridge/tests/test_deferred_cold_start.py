@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -291,6 +292,70 @@ def test_retried_load_records_the_restart_boundary_exactly_once(
         {"stop_reason": "interrupted"}, {"status": "stopped", "trigger": "daemon_restart"},
     ]
     assert reattach_calls == [1]
+
+
+def test_retried_load_keeps_each_sessions_original_restart_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Attempt 1 normalizes one STARTING session to STOPPED, then fails on the
+    # other's history. The retry must still resume both surviving Hosts.
+    db = Database(tmp_path / "two.db")
+    for index, sid in enumerate(("s1", "s2")):
+        db.create_session(sid, "test", None, ".", "local", "starting", 100.0 + index,
+                          acp_session_id=f"acp-{sid}")
+    db.flush()
+    mgr = SessionManager(db, defer_rehydrate=True, session_host_state_dir=str(tmp_path))
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    monkeypatch.setattr(DeferredColdStart, "LOAD_RETRY_BASE_S", 0.0)
+    from_db = EventLog.from_db.__func__  # type: ignore[attr-defined]
+    histories: list[str] = []
+
+    def fail_second(cls: type[EventLog], db: Database, sid: str, /, **kwargs: Any) -> EventLog:
+        histories.append(sid)
+        if len(histories) == 2:
+            raise RuntimeError("boom")
+        return from_db(cls, db, sid, **kwargs)
+
+    monkeypatch.setattr(EventLog, "from_db", classmethod(fail_second))
+    records = [
+        SimpleNamespace(
+            session_id=sid, protocol_version=1, host_version="test", host_pid=123,
+            child_pid=456, created_at=time.time(), resume_on_reattach=False, boundary="local",
+        )
+        for sid in ("s1", "s2")
+    ]
+    resumed: dict[str, bool] = {}
+
+    async def attach(rec: Any, session: Any, **kwargs: Any) -> bool:
+        resumed[rec.session_id] = kwargs["send_resume"]
+        return True
+
+    monkeypatch.setattr(mgr, "_recover_remote_host_records", AsyncMock(return_value=0))
+    monkeypatch.setattr(mgr, "_prune_dead_hosts", lambda: None)
+    monkeypatch.setattr(mgr, "_live_host_records", lambda: records)
+    monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
+    monkeypatch.setattr(mgr, "_reattach_one", attach)
+    deferred = DeferredColdStart(mgr, Path("unused"), PORT)
+
+    async def attempts() -> tuple[list[bool], int]:
+        loaded = [await deferred.ensure_loaded(), await deferred.ensure_loaded()]
+        return loaded, await deferred.reattached()
+
+    try:
+        assert asyncio.run(attempts()) == ([False, True], 2)
+        assert len(histories) == 4  # one session restored before the failure
+        for index, sid in enumerate(("s1", "s2")):
+            session = mgr.get_session(sid)
+            assert session is not None and session.restart_status == "starting"
+            assert session.updated_at == 100.0 + index
+            row = db.get_session(sid)
+            assert row is not None and row["status"] == "stopped"
+            assert [e["data"] for e in db.get_events(sid)] == [
+                {"status": "stopped", "trigger": "daemon_restart"},
+            ]
+        assert resumed == {"s1": True, "s2": True}
+    finally:
+        db.close()
 
 
 def test_failed_load_backoff_saturates_after_many_failures(

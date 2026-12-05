@@ -115,6 +115,9 @@ class DeferredColdStart:
         self._rehydrated = False
         self._failures = 0
         self._retry_at = 0.0
+        # Each row's (status, updated_at) before any attempt normalized it, so
+        # a retry after a partial failure restores what one load would have.
+        self._first_seen: dict[str, tuple[str, float]] = {}
         self._task: asyncio.Task[bool] | None = None
         self._worker: asyncio.Future[dict[str, Session]] | None = None
         self._reattach: asyncio.Future[int] | None = None
@@ -189,7 +192,9 @@ class DeferredColdStart:
                 index = getattr(mgr, "_host_index", None)
                 if index is not None:
                     index.refresh()
-                self._worker = asyncio.ensure_future(asyncio.to_thread(_load, mgr))
+                self._worker = asyncio.ensure_future(
+                    asyncio.to_thread(_load, mgr, self._first_seen),
+                )
                 staged = await asyncio.shield(self._worker)
                 if self._stopping():
                     self.reason = "shutting down"
@@ -221,10 +226,10 @@ class DeferredColdStart:
         return True
 
 
-def _load(mgr: SessionManager) -> dict[str, Session]:
+def _load(mgr: SessionManager, first_seen: dict[str, tuple[str, float]]) -> dict[str, Session]:
     """The ordinary destructive rehydrate, restored into a private table."""
     staged: dict[str, Session] = {}
-    mgr._rehydrate(into=staged)
+    mgr._rehydrate(into=staged, first_seen=first_seen)
     return staged
 
 
