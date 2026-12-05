@@ -1,0 +1,9 @@
+{
+  "comment": "A restarted bridge now records a formerly active session's interrupted turn and restart event before marking it stopped, so a session load that fails part-way and is retried still emits each terminal event exactly once.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

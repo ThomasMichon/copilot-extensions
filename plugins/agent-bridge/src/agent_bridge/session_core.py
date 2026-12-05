@@ -793,28 +793,13 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                             dict(s) for s in servers if isinstance(s, dict)
                         ]
 
-            # Mark formerly-active sessions as stopped
-            interrupted_on_restart = False
-            if not read_only and status in (
+            # Formerly-active sessions are stopped by a restart.
+            restarting = not read_only and status in (
                 SessionStatus.RUNNING.value,
                 SessionStatus.IDLE.value,
                 SessionStatus.STARTING.value,
-            ):
-                session.status = SessionStatus.STOPPED
-                self._db.update_session_status(sid, SessionStatus.STOPPED.value, now)
-                log.info("Session %s (%s) marked STOPPED after restart", sid, session.name)
-
-                # Mark incomplete turns as interrupted
-                for turn in self._db.get_turns(sid):
-                    if turn.get("completed_at") is None:
-                        self._db.update_turn(
-                            sid, turn["turn_index"],
-                            stop_reason="interrupted",
-                            completed_at=now,
-                        )
-                        interrupted_on_restart = True
-            else:
-                session.status = SessionStatus(status)
+            )
+            session.status = SessionStatus.STOPPED if restarting else SessionStatus(status)
 
             # Restore event log from DB
             if prepared is None:
@@ -822,26 +807,25 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                     self._db, sid, acp_session_id=session.acp_session_id, worktree_id=target.worktree_id,
                 )
             assert session.event_log is not None
-            if not read_only and status in (
-                SessionStatus.RUNNING.value,
-                SessionStatus.IDLE.value,
-                SessionStatus.STARTING.value,
-            ):
-                # Persist the restart boundary the DB state already records.
-                # A formerly-running turn cannot remain open in telemetry/SSE
-                # after its process is gone.
-                if (
-                    interrupted_on_restart
-                    and session.event_log.telemetry_conversation_state
-                    in {None, "sending", "responding"}
-                ):
+            if restarting:
+                # Persist the restart boundary before the turn and status rows
+                # that record it: a load failing first leaves the row active, and
+                # its retry appends each terminal event once. A formerly-running
+                # turn cannot remain open in telemetry/SSE after its process is gone.
+                open_turns = [t["turn_index"] for t in self._db.get_turns(sid) if t.get("completed_at") is None]
+                if open_turns and session.event_log.telemetry_conversation_state in {None, "sending", "responding"}:
+                    session.event_log.append("turn_complete", {"stop_reason": "interrupted"})
+                last = session.event_log.get_events(session.event_log.latest_id - 1)
+                if not last or last[-1].data.get("trigger") != "daemon_restart":
                     session.event_log.append(
-                        "turn_complete", {"stop_reason": "interrupted"}
+                        "session_state_changed",
+                        {"status": SessionStatus.STOPPED.value, "trigger": "daemon_restart"},
                     )
-                session.event_log.append(
-                    "session_state_changed",
-                    {"status": SessionStatus.STOPPED.value, "trigger": "daemon_restart"},
-                )
+                self._db.flush(session_id=sid)
+                for turn_index in open_turns:
+                    self._db.update_turn(sid, turn_index, stop_reason="interrupted", completed_at=now)
+                self._db.update_session_status(sid, SessionStatus.STOPPED.value, now)
+                log.info("Session %s (%s) marked STOPPED after restart", sid, session.name)
             if prepared is None:
                 session.turn_count = len(self._db.get_turns(sid))
                 for ev in session.event_log.get_events(0):

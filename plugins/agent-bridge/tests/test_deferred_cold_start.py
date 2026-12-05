@@ -255,6 +255,44 @@ def test_failed_load_stays_unloaded_and_retries_after_backoff(
     _assert_cold_started(unloaded.db)
 
 
+@pytest.mark.parametrize("failing", ["history", "status"])
+def test_retried_load_records_the_restart_boundary_exactly_once(
+    unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+    failing: str,
+) -> None:
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    monkeypatch.setattr(DeferredColdStart, "LOAD_RETRY_BASE_S", 0.0)
+    failures = [RuntimeError("boom")]
+
+    def fail_once(original: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if failures:
+                raise failures.pop()
+            return original(*args, **kwargs)
+        return wrapper
+
+    if failing == "history":
+        from_db = EventLog.from_db.__func__  # type: ignore[attr-defined]
+        monkeypatch.setattr(EventLog, "from_db", classmethod(fail_once(from_db)))
+    else:
+        db = unloaded.db
+        monkeypatch.setattr(db, "update_session_status", fail_once(db.update_session_status))
+    deferred = DeferredColdStart(unloaded, Path("unused"), PORT)
+
+    async def attempts() -> list[bool]:
+        return [await deferred.ensure_loaded(), await deferred.ensure_loaded()]
+
+    assert asyncio.run(attempts()) == [False, True]
+    assert _snapshot(unloaded.db) == (
+        "stopped", "interrupted", ["user_message", "turn_complete", "session_state_changed"],
+    )
+    terminal = [event["data"] for event in unloaded.db.get_events("s1")[1:]]
+    assert terminal == [
+        {"stop_reason": "interrupted"}, {"status": "stopped", "trigger": "daemon_restart"},
+    ]
+    assert reattach_calls == [1]
+
+
 def test_failed_load_backoff_saturates_after_many_failures(
     unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
 ) -> None:
