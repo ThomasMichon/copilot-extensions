@@ -578,6 +578,8 @@ jobs:
         with:
           python-version-file: reviewed-helpers/.python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Provision hash-pinned metadata validator tooling for export validation
         run: |
           uv venv --python "$(command -v python)" "$RUNNER_TEMP/artifact-validator"
@@ -652,6 +654,8 @@ jobs:
         with:
           python-version-file: reviewed-helpers/.python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Provision hash-pinned metadata validator tooling from trusted sources
         run: |
           uv venv --python "$(command -v python)" "$RUNNER_TEMP/artifact-validator"
@@ -877,6 +881,8 @@ jobs:
           gh auth setup-git --hostname github.com
       - uses: astral-sh/setup-uv@v9.0.0
         if: steps.decide.outputs.proceed == 'true'
+        with:
+          version: "0.12.6"
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Provision hash-pinned metadata validator tooling without release authority
@@ -1549,6 +1555,8 @@ jobs:
         with:
           python-version-file: validated-dev/.python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Provision hash-pinned metadata validator tooling without release credentials
         run: |
           uv venv --python "$(command -v python)" "$RUNNER_TEMP/artifact-validator"
