@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 from typing import Any
 from typing import cast
 import uuid
@@ -29,7 +30,6 @@ _VERSION = re.compile(r"[0-9][A-Za-z0-9._+-]*")
 _BACKEND = "manager-application-footprints"
 _MODULE = "worktree_manager.application_footprints"
 _SOURCE_DECLARATION = "runtime-source.json"
-_SOURCE_SCHEMA = "copilot-extensions.runtime-source"
 
 
 @dataclass(frozen=True)
@@ -253,10 +253,13 @@ def plan_source(
     """Plan staging of the source-form apps/<app> directories a Main tree publishes."""
     tree = _ordinary(tree.absolute())
     apps_root = _ordinary(apps_root.absolute())
+    from .self_install import _runtime_installer
+
     directory = _ordinary(tree / "apps")
     names = sorted(entry.name for entry in os.scandir(directory))
     if not 0 < len(names) <= 64:
         raise ValueError("source application tree must contain between 1 and 64 applications")
+    source_identity = _runtime_installer().runtime_source
     applications: dict[str, Application] = {}
     retained_bytes = 0
     for name in names:
@@ -274,16 +277,24 @@ def plan_source(
             raise ValueError(
                 f"application declarations exceed the {_FOOTPRINT_DECLARATION_LIMIT}-byte footprint budget"
             )
-        record = json.loads(declaration, object_pairs_hook=_unique)
-        version = record.get("runtime_version") if isinstance(record, dict) else None
-        if (
-            not isinstance(version, str) or not _VERSION.fullmatch(version) or version.endswith(".")
-            or record.get("schema") != _SOURCE_SCHEMA
-            or type(record.get("version")) is not int or record["version"] != 1
-            or record.get("plugin") != name
-        ):
-            raise ValueError(f"invalid source application declaration: {name}")
         _verify_setup(source, locked=False)
+        # The slot name is the claimed runtime version, so the whole identity must agree
+        # with the app's own package version before anything is copied under it.
+        try:
+            project = tomllib.loads(_read(
+                source / "pyproject.toml", limit=_DECLARATION_LIMIT, label="application project",
+            ).decode("utf-8"))["project"]
+            package_version = project["version"]
+            if not isinstance(package_version, str):
+                raise TypeError("package version")
+            version = source_identity.parse_source_identity(
+                json.loads(declaration, object_pairs_hook=_unique),
+                package_version=package_version, plugin=name,
+            ).runtime_version
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid source application declaration: {name}: {error}") from error
+        if not _VERSION.fullmatch(version) or version.endswith("."):
+            raise ValueError(f"invalid source application declaration: {name}")
         applications[name] = Application(
             name, version, source, root, "", declaration, (), prepared=False,
         )
@@ -436,14 +447,22 @@ def install(
         descriptors = {}
         for application in applications:
             remaining()
-            _verify_copy(application.source, application)
+            incoming = _verify_copy(application.source, application)
             _ordinary(application.slot)
             application.slot.parent.mkdir(parents=True, exist_ok=True)
+
+            def verify_snapshot(
+                path: Path, app: Application = application,
+                expected: set[tuple[Path, bool]] = incoming,
+            ) -> None:
+                # A retained slot is reused without copying, so it must already hold every incoming input.
+                if not expected <= _verify_copy(path, app):
+                    raise ValueError(f"retained application snapshot is incomplete: {app.name}")
+
             with runtime.construction_lease(application.root, application.version, timeout=remaining()):
                 construction.publish_source_snapshot(
                     application.source, application.slot.parent, application.version,
-                    runtime=runtime, verify=lambda path, app=application: _verify_copy(path, app),
-                    on_progress=remaining,
+                    runtime=runtime, verify=verify_snapshot, on_progress=remaining,
                 )
                 _slot, descriptors[application.name] = retained.enter_context(runtime.retention_custody(
                     application.root, application.version,

@@ -170,7 +170,11 @@ One promotion publishes both footprints; neither replaces the other.
   `--stage`. It reads only `runtime-source.json`, the app's own setup files and
   the same derived-path, size and no-symlink checks that prepared footprints
   get; it never orders dependencies, because a source-form app carries its own
-  libraries. Staging is idempotent: a verified existing slot is reused.
+  libraries. Each declaration must be the canonical source identity for that app
+  (the same parser the runtime uses), and its package version must match the
+  app's own `pyproject.toml`. Staging is idempotent: an existing slot is reused
+  only when it still holds every file of the incoming app; an incomplete
+  retained slot is refused before its setup runs.
 - **Known gap.** The emitted source-form app stages today. Full setup also needs
   the retained Source/profile construction record (`application.json`, wheels
   and the profile lock) that prepared footprints carry. Until the source-form

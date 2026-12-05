@@ -73,16 +73,32 @@ def application_set(
     return source
 
 
+def runtime_version(package_version: str) -> str:
+    """The slot name a promoted app of this package version claims."""
+    from worktree_manager.self_install import _runtime_installer
+
+    return str(_runtime_installer().runtime_source.runtime_version(package_version, "a" * 40, "c" * 64))
+
+
+def source_identity(name: str, package_version: str) -> dict[str, object]:
+    return {
+        "schema": "copilot-extensions.runtime-source", "version": 1, "plugin": name,
+        "package_version": package_version, "source_commit": "a" * 40, "source_tree": "b" * 40,
+        "assembly_hash": "c" * 64, "runtime_version": runtime_version(package_version),
+    }
+
+
 def source_tree(root: Path, rows: list[tuple[str, str]]) -> Path:
     """A promoted tree's source-form apps/<app>: no application.json, uv.lock or wheels."""
     tree = root / "main"
     for name, version in rows:
         app = tree / "apps" / name
         (app / "bin").mkdir(parents=True)
-        (app / "runtime-source.json").write_text(json.dumps({
-            "schema": "copilot-extensions.runtime-source", "version": 1,
-            "plugin": name, "runtime_version": version,
-        }), encoding="utf-8")
+        (app / "src").mkdir()
+        (app / "src" / "example.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (app / "runtime-source.json").write_text(
+            json.dumps(source_identity(name, version)), encoding="utf-8",
+        )
         (app / "pyproject.toml").write_text(
             f'[project]\nname = "{name}"\nversion = "{version}"\n', encoding="utf-8",
         )
@@ -675,7 +691,7 @@ def test_real_cli_source_stage_gates_the_parent_and_child_reruns_the_request(
     import update_driver
     from agent_procutil.owned_process import run_installation_owned
 
-    tree = source_tree(tmp_path, [("example", "1.0")])
+    tree = source_tree(tmp_path, [("example", "1.0.0")])
     log = tmp_path / "setup-events"
     monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
     target = tmp_path / "installed"
@@ -698,13 +714,13 @@ def test_real_cli_source_stage_gates_the_parent_and_child_reruns_the_request(
 
 
 def test_source_plan_reads_each_published_app_and_never_orders_dependencies(tmp_path: Path) -> None:
-    tree = source_tree(tmp_path, [("beta", "2.0+source.abc"), ("alpha", "1.0")])
+    tree = source_tree(tmp_path, [("beta", "2.0.0+local"), ("alpha", "1.0.0")])
     target = tmp_path / "installed"
     planned = footprints.plan_source(tree, target)
     assert [(app.name, app.version, app.prepared) for app in planned] == [
-        ("alpha", "1.0", False), ("beta", "2.0+source.abc", False),
+        ("alpha", runtime_version("1.0.0"), False), ("beta", runtime_version("2.0.0+local"), False),
     ]
-    assert planned[1].slot == target / "beta" / "versions" / "2.0+source.abc"
+    assert planned[1].slot == target / "beta" / "versions" / runtime_version("2.0.0+local")
     assert [app.name for app in footprints.plan_source(tree, target, selected=("beta",))] == ["beta"]
     with pytest.raises(ValueError, match="absent"):
         footprints.plan_source(tree, target, selected=("gamma",))
@@ -712,21 +728,29 @@ def test_source_plan_reads_each_published_app_and_never_orders_dependencies(tmp_
 
 
 @pytest.mark.parametrize("fault", [
-    {"plugin": "other"}, {"schema": "other"}, {"version": 2}, {"runtime_version": "1.0."},
-    "setup", "state",
+    {"plugin": "other"}, {"schema": "other"}, {"version": 2}, {"runtime_version": "1.0.0."},
+    {"runtime_version": "1.0.0+source.other"}, {"package_version": "9.9.9"},
+    {"source_commit": "d" * 40}, {"assembly_hash": "d" * 64}, {"source_tree": "b"},
+    {"source_commit": None}, {"extra": True},
+    "setup", "state", "missing-field", "project-version",
 ])
 def test_source_plan_refuses_an_unqualified_app_before_copy(
     tmp_path: Path, fault: dict[str, object] | str,
 ) -> None:
-    tree = source_tree(tmp_path, [("example", "1.0")])
+    tree = source_tree(tmp_path, [("example", "1.0.0")])
     app = tree / "apps" / "example"
+    declaration = app / "runtime-source.json"
+    record = json.loads(declaration.read_text(encoding="utf-8"))
     if fault == "setup":
         (app / "bin" / "setup.sh").unlink()
     elif fault == "state":
         (app / ".venv").mkdir()
+    elif fault == "missing-field":
+        del record["assembly_hash"]
+        declaration.write_text(json.dumps(record), encoding="utf-8")
+    elif fault == "project-version":
+        (app / "pyproject.toml").write_text('[project]\nname = "example"\nversion = "1.0.1"\n', encoding="utf-8")
     else:
-        declaration = app / "runtime-source.json"
-        record = json.loads(declaration.read_text(encoding="utf-8"))
         assert isinstance(fault, dict)
         declaration.write_text(json.dumps({**record, **fault}), encoding="utf-8")
     target = tmp_path / "installed"
@@ -740,7 +764,7 @@ def test_source_install_requires_the_new_footprint_opt_in(
     tmp_path: Path, selector: str | None, capsys: pytest.CaptureFixture[str],
 ) -> None:
     opt_in(selector)
-    tree = source_tree(tmp_path, [("example", "1.0")])
+    tree = source_tree(tmp_path, [("example", "1.0.0")])
     target = tmp_path / "installed"
     assert footprints.main([str(tree), "--source", "--apps-root", str(target)]) == 1
     assert "footprint" in capsys.readouterr().err
@@ -752,7 +776,7 @@ def test_source_install_requires_the_new_footprint_opt_in(
 
 def test_source_install_is_stage_only(tmp_path: Path) -> None:
     opt_in("new")
-    tree = source_tree(tmp_path, [("example", "1.0")])
+    tree = source_tree(tmp_path, [("example", "1.0.0")])
     with pytest.raises(SystemExit) as refused:
         footprints.main([str(tree), "--source", "--apply", "--apps-root", str(tmp_path / "installed")])
     assert refused.value.code == 2
@@ -766,7 +790,7 @@ def test_source_apps_stage_through_their_own_frontdoor_without_a_root_variable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     opt_in("new")
-    tree = source_tree(tmp_path, [("alpha", "1.0"), ("beta", "2.0")])
+    tree = source_tree(tmp_path, [("alpha", "1.0.0"), ("beta", "2.0.0")])
     log = tmp_path / "setup-events"
     monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
     target = tmp_path / "installed"
@@ -774,7 +798,26 @@ def test_source_apps_stage_through_their_own_frontdoor_without_a_root_variable(
     for repeat in (1, 2):
         assert footprints.main(arguments) == 0
         assert log.read_text(encoding="utf-8").splitlines() == ["beta:stage"] * repeat
-    slot = target / "beta" / "versions" / "2.0"
+    slot = target / "beta" / "versions" / runtime_version("2.0.0")
     assert (slot / "runtime-source.json").is_file() and (slot / "bin" / "setup.ps1").is_file()
     assert not (target / "alpha").exists()
     assert not (slot / "uv.lock").exists()
+
+
+def test_source_restaging_refuses_a_retained_slot_missing_an_incoming_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opt_in("new")
+    tree = source_tree(tmp_path, [("example", "1.0.0")])
+    log = tmp_path / "setup-events"
+    monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
+    target = tmp_path / "installed"
+    planned = footprints.plan_source(tree, target)
+    footprints.install(planned, stage=True, deadline=time.monotonic() + 60)
+    assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
+    retained = planned[0].slot / "src" / "example.py"
+    retained.unlink()
+    with pytest.raises(ValueError, match="incomplete"):
+        footprints.install(planned, stage=True, deadline=time.monotonic() + 60)
+    assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
+    assert not retained.exists()
