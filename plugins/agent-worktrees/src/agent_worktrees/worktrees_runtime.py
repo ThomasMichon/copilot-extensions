@@ -782,7 +782,7 @@ class WorktreesRuntime:
                 raise ProjectionUnavailable("current-roster observation changed before publication")
             if self._publication_writers or (project is not None and self._project_writers.get(project, 0)):
                 raise PublicationEpochChanged("current-roster observation changed before publication")
-            if len(epoch) == 3 and project is not None:
+            if project is not None:
                 current: tuple[str, int] | tuple[str, int, int] = (
                     self.store.generation, self._publication_epoch,
                     self._project_epochs.get(project, 0),

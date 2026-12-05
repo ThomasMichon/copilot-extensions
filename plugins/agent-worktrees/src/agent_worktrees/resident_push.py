@@ -181,7 +181,7 @@ class CachedProjectResolver:
                 or not isinstance(sess_proj, str) or not sess_proj
             ):
                 continue
-            sess_norm = sess_path.rstrip("/\\")
+            sess_norm = self._norm(sess_path)
             if not sess_norm:
                 continue
             exact[sess_norm] = sess_proj
