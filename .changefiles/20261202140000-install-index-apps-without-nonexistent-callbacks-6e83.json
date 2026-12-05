@@ -1,0 +1,17 @@
+{
+  "comment": "Install the Index applications without invoking a start callback their CLIs do not implement, declare the engine's console command, and accept application declarations up to the installer's document bound within an aggregate footprint budget.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

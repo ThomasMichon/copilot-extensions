@@ -7,6 +7,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, wait
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -110,6 +111,98 @@ def test_root_environment_conflict_refuses_before_copy(tmp_path: Path) -> None:
     record["root_environment"] = "PROVIDER_ROOT"
     declaration.write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ValueError, match="root-environment declarations conflict"):
+        footprints.plan(source, tmp_path / "installed")
+    assert not (tmp_path / "installed").exists()
+
+
+def _pad_declaration(source: Path, name: str, size: int) -> Path:
+    declaration = source / "apps" / name / "application.json"
+    record = json.loads(declaration.read_text(encoding="utf-8"))
+    record["construction"]["wheels"] = []
+    base = len(json.dumps(record).encode("utf-8"))
+    entry = "w" * 100
+    # Each entry adds its quoted string plus a ", " separator, except the first.
+    count = -(-(size - base + 2) // (len(entry) + 4)) if size > base else 0
+    record["construction"]["wheels"] = [entry] * count
+    declaration.write_bytes(json.dumps(record).encode("utf-8"))
+    assert declaration.stat().st_size >= size
+    return declaration
+
+
+def test_declaration_bound_accepts_large_wheel_bindings(tmp_path: Path) -> None:
+    source = application_set(tmp_path, [("example", "1.0", [])])
+    # A frozen engine declaration binding 52 wheels is about 100 KiB.
+    _pad_declaration(source, "example", 100 * 1024)
+    assert [app.name for app in footprints.plan(source, tmp_path / "installed")] == ["example"]
+    declaration = source / "apps" / "example" / "application.json"
+    declaration.write_bytes(b" " * (footprints._DECLARATION_LIMIT + 1))
+    with pytest.raises(
+        ValueError, match=f"application declaration exceeds its {footprints._DECLARATION_LIMIT}-byte bound",
+    ):
+        footprints.plan(source, tmp_path / "installed")
+    declaration.unlink()
+    declaration.mkdir()
+    with pytest.raises(ValueError, match="application declaration must be a regular file"):
+        footprints.plan(source, tmp_path / "installed")
+
+
+def test_footprint_record_keeps_its_own_bound(tmp_path: Path) -> None:
+    source = application_set(tmp_path, [("example", "1.0", [])])
+    (source / "footprint.json").write_bytes(b" " * (footprints._FOOTPRINT_LIMIT + 1))
+    with pytest.raises(
+        ValueError, match=f"application footprint exceeds its {footprints._FOOTPRINT_LIMIT}-byte bound",
+    ):
+        footprints.plan(source, tmp_path / "installed")
+
+
+def test_read_bound_holds_when_a_file_grows_after_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = tmp_path / "application.json"
+    record.write_bytes(b" " * 17)
+    real_stat = Path.stat
+
+    def stale_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        info = real_stat(self, follow_symlinks=follow_symlinks)
+        if self != record:
+            return info
+        fields = list(info)
+        fields[6] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", stale_stat)
+    with pytest.raises(
+        ValueError, match=r"application declaration exceeds its 16-byte bound \(more than 16 bytes read\)",
+    ):
+        footprints._read(record, limit=16, label="application declaration")
+
+
+def test_read_rejects_an_opened_handle_that_is_not_a_regular_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = tmp_path / "application.json"
+    record.write_bytes(b"{}")
+    real_fstat = os.fstat
+
+    def directory_fstat(fd: int) -> os.stat_result:
+        fields = list(real_fstat(fd))
+        fields[0] = stat.S_IFDIR | 0o755
+        return os.stat_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", directory_fstat)
+        with pytest.raises(ValueError, match="application declaration must be a regular file"):
+            footprints._read(record, limit=16, label="application declaration")
+
+
+def test_retained_declarations_share_one_footprint_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = application_set(tmp_path, [("first", "1.0", []), ("second", "1.0", [])])
+    size = _pad_declaration(source, "first", 4096).stat().st_size
+    _pad_declaration(source, "second", 4096)
+    monkeypatch.setattr(footprints, "_FOOTPRINT_DECLARATION_LIMIT", size + 1)
+    with pytest.raises(ValueError, match=r"footprint budget \(\d+ bytes retained through second\)"):
         footprints.plan(source, tmp_path / "installed")
     assert not (tmp_path / "installed").exists()
 

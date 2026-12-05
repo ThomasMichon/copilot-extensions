@@ -369,10 +369,10 @@ def test_same_source_update_repairs_in_a_distinct_slot_and_reuses_it(
         read = footprints._read
         unreadable = (app if damage == "incoming-unreadable" else old) / "application.json"
 
-        def guarded_read(path: Path) -> bytes:
+        def guarded_read(path: Path, **kwargs: Any) -> bytes:
             if path == unreadable:
                 raise PermissionError("fixture declaration read denied")
-            return read(path)
+            return read(path, **kwargs)
 
         monkeypatch.setattr(footprints, "_read", guarded_read)
     elif damage == "indirect":
