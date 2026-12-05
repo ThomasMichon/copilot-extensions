@@ -70,8 +70,10 @@ its whole working set rolled back.
   interpret an existing policy. Existing governance, an explicit context or
   another source form returns `supported: false`, leaving the full SDK and its
   interpreter prerequisites authoritative. Source declarations are read from
-  every ordinary user/project settings location, checked for duplicate keys
-  and conflicts, and bound to the SDK's portable source fingerprint. This
+  every ordinary user/project settings location, checked for duplicate and
+  case-conflicting keys in every object, and bound to the SDK's portable source
+  fingerprint. Nullable source strings use the Python SDK's empty default;
+  NUL-bearing source strings refuse before acquisition. This
   bounded entry delegates non-ASCII property names, over-deep documents and
   token-heavy settings to the full SDK; Unicode source-ref values are retained.
   Framework `__type` metadata also stays with the full SDK: the XML mapping

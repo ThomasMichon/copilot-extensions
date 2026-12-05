@@ -14,8 +14,9 @@ proves the ungoverned legacy default and resolves installed GitHub provenance
 without an interpreter, compilation or writes. Existing authority stays with
 the full SDK rather than a second policy parser. Dispatch uses that entry
 before acquisition; ordinary Python admission still revalidates the request
-before installer execution. Twenty-one direct SDK controls pass, including source
-parity, duplicate/conflicting declarations and untouched existing authority.
+before installer execution. Thirty direct SDK controls pass, including source
+parity for nullable strings, recursive case-conflict and NUL refusal,
+duplicate/conflicting declarations and untouched existing authority.
 The existing two exact-source comparison controls now enter the real native
 front without Python or UV. They and sixteen actual-prerequisite no-write
 controls pass. Fresh complete native qualification remains required.

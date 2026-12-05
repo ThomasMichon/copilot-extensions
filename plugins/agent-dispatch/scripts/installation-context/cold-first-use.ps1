@@ -114,6 +114,7 @@ function ConvertFrom-ColdJsonNode([Xml.XmlElement]$Node) {
         'object' {
             $result = New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
             $names = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+            $foldedNames = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
             foreach ($child in $Node.ChildNodes) {
                 $name = if ($child.NamespaceURI -ceq 'item') {
                     $child.GetAttribute('item')
@@ -121,6 +122,9 @@ function ConvertFrom-ColdJsonNode([Xml.XmlElement]$Node) {
                 if ($name -cmatch '[^\x20-\x7e]') { $script:ColdRequiresSdk = $true }
                 if (-not $names.Add($name)) {
                     throw 'Native cold admission refuses duplicate JSON keys.'
+                }
+                if ($name -cnotmatch '[^\x20-\x7e]' -and -not $foldedNames.Add($name)) {
+                    throw 'Native cold admission refuses case-conflicting JSON keys.'
                 }
                 $result.Add($name, (ConvertFrom-ColdJsonNode $child))
             }
@@ -180,8 +184,9 @@ function Test-ColdProperty($Object, [string]$Name) {
 }
 
 function Get-ColdString($Object, [string]$Name) {
-    if (-not (Test-ColdProperty $Object $Name)) { return '' }
+    if (-not (Test-ColdProperty $Object $Name) -or $null -eq $Object[$Name]) { return '' }
     if ($Object[$Name] -isnot [string]) { throw 'Native cold source fields must be strings.' }
+    if ($Object[$Name].IndexOf([char]0) -ge 0) { throw 'Native cold source fields may not contain NUL.' }
     return $Object[$Name]
 }
 
