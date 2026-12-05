@@ -70,6 +70,8 @@ LEGACY_ENTRYPOINT_FILES = (
     "legacy-entrypoint-probe.sh",
     "legacy-entrypoint-probe.ps1",
 )
+NATIVE_FIRST_USE_FILES = ("cold-first-use.ps1",)
+NATIVE_FIRST_USE_ADOPTERS = ("agent-dispatch",)
 ADOPTERS = (
     "agent-bridge",
     "agent-codespaces",
@@ -134,6 +136,14 @@ def vendor_pairs() -> list[tuple[Path, Path]]:
         )
         for plugin in LEGACY_ENTRYPOINT_ADOPTERS
         for name in LEGACY_ENTRYPOINT_FILES
+    ] + [
+        (
+            CANONICAL_DIR / name,
+            REPO / "plugins" / plugin / "scripts" / "installation-context" / name,
+        )
+        for plugin in ADOPTERS
+        if plugin in NATIVE_FIRST_USE_ADOPTERS
+        for name in NATIVE_FIRST_USE_FILES
     ] + [
         (
             CANONICAL_DIR / name,

@@ -934,7 +934,12 @@ def test_dispatch_native_admits_exact_recipe_before_source_comparison(
         if os.name == "nt" else
         ["--run-owner", "sha256:" + "0" * 64, "--installer-action", action]
     )
-    result = subprocess.run(command, env=dict(os.environ), cwd=project, stdin=subprocess.DEVNULL,
+    environment = (
+        cold_environment(installation, project, area, python_prerequisite=False)
+        if os.name == "nt" else dict(os.environ)
+    )
+    environment.pop("AGENT_VAULT_HOME", None)
+    result = subprocess.run(command, env=environment, cwd=project, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=60, **no_window_kwargs())
     assert result.returncode != 0
     assert "Owning source changed after native first-use admission" in result.stderr, result.stderr

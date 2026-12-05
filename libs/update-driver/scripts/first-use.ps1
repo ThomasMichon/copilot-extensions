@@ -103,6 +103,7 @@ if ($plugin -cin @('agent-bridge', 'agent-dispatch')) {
     }
     $ownHelpers = if ($plugin -ceq 'agent-bridge') { @('repair-scheduled-task.ps1') } else {
         @('installer_provider_roots.py', 'versioned_runtime_identity.py',
+          'installation-context\cold-first-use.ps1',
           'bootstrap-uv.ps1', 'bootstrap-uv.sh', 'installer-instance-python-version.txt',
           'installer_driver.py', 'installer-instance-reconcile.ps1', 'installer-instance-reconcile.sh',
           'installer_instance_reconcile.py', 'installer_engine_health.py', 'installer_retained_content.py',
@@ -316,7 +317,22 @@ $modeRunner = Join-Path $Payload 'scripts\installation-context\installation-cont
 $previousPayload = $env:COPILOT_PLUGIN_ROOT
 try {
     $env:COPILOT_PLUGIN_ROOT = $Payload
-    if ($plugin -ceq 'agent-mcp') {
+    $cold = $null
+    if ($plugin -ceq 'agent-dispatch') {
+        $coldHelper = Join-Path $Payload 'scripts\installation-context\cold-first-use.ps1'
+        if (-not [IO.File]::Exists($coldHelper)) {
+            throw 'Dispatch first use requires its complete materialized installation helpers.'
+        }
+        $document = @(& $coldHelper -PayloadRoot $Payload -PluginId $plugin `
+            -LegacyRoot $RuntimeRoot -ProjectRoot $Project)
+        $code = $LASTEXITCODE
+        if ($code -ne 0) { throw 'Owning installation refused first-use publication.' }
+        $cold = ($document -join "`n") | ConvertFrom-Json
+    }
+    if ($null -ne $cold -and $cold.supported) {
+        $admission = $cold.admission
+        $provenance = $cold.provenance
+    } elseif ($plugin -ceq 'agent-mcp') {
         $worker = Join-Path $PSScriptRoot 'mcp-admission.py'
         if (-not [IO.File]::Exists($worker)) { throw 'Packaged MCP admission support is unavailable.' }
         $packet = @{
