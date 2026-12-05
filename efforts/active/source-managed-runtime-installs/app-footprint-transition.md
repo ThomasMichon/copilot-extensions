@@ -71,6 +71,9 @@ than inferring a Vault/SSH dependency from the example.
 - Main carries wholly-copyable `apps/<app>` directories. Its existing
   Dev-to-Main vendoring/materialization flow copies embedded first-party library
   code into every consuming app's `src`; installation does not chase Dev pointers.
+  Embedding in `src` is the end state every app must reach before the default
+  flip. *Side-by-side publication* below scopes the interim representation that
+  the publication stage uses for apps that are not yet embedded.
 - A pinned Dev commit or WIP on Dev runs that same promotion flow locally,
   producing an install-footprint folder before orchestration. Freeze the exact
   WIP inputs first; installed code never follows a mutable worktree.
@@ -83,6 +86,87 @@ than inferring a Vault/SSH dependency from the example.
   wholesale into their version slots and uses their own setup frontdoors.
   Prebuilt wheels use one declared convention known to setup, not an arbitrary
   file whose presence silently overrides the project or dependency lock.
+
+### Side-by-side publication of the legacy and new footprints
+
+One promotion publishes both footprints; neither replaces the other.
+
+- **Old (unchanged, default).** `plugins/<x>`, the standalone component
+  directories and the root payloads promote exactly as today and keep serving
+  the legacy installers. Nothing under `apps/` is read by a legacy path, and no
+  legacy path reads `apps/`.
+- **New (additive, opt-in).** Each declared roster app also emits
+  `apps/<app>` from the promoted tree. The app name is the **prepared
+  application identity** that the prepared-footprint pipeline already derives
+  (`tools/local_install_profile.py`): the project name when it is one of the
+  project's console commands, otherwise its first command. Published
+  `apps/<app>` and a prepared footprint's `apps/<app>` (and so
+  `<home>/.copilot-extensions/apps/<app>`) therefore share one root, with no
+  identity migration. Examples: `worktree-manager`, `fleet-manager`,
+  `agent-pull-requests-service` (component key `pr-service`),
+  `agent-chat-service`, `agent-dispatch-service`, `agent-ssh-service` and
+  `agent-index-service`. A project with no console command has no application
+  identity yet: `index-engine` (`plugins/agent-index/server`) stays undeclared
+  until its entrypoint is settled by its own owner.
+- **Declaration.** A per-app `application-source.json` beside the source
+  project's `pyproject.toml` (`{"schema": "copilot-extensions.application-source",
+  "version": 1, "name": "<app>"}`) is the only switch. `name` must equal the
+  prepared application identity of the project in that directory, which
+  promotion discovers from the standalone component sources and the
+  `plugins/*` projects rather than from a hardcoded list. Promotion iterates the
+  declared apps in name order; an undeclared app emits nothing, so the roster
+  converts in reviewable batches and a bad declaration skips only its own app.
+  Manager's declaration is the first; its output is unchanged except for one
+  added file, the installer qualification module that source-form staging needs.
+- **Vendored libraries.** The emitter reads the already-materialized (Main-shaped)
+  project, so promotion's existing reference materialization has already placed
+  every first-party library the app uses inside the project, with no pointer that
+  resolves back to Dev and no second vendoring implementation. Manager keeps its
+  declared `first-party-core` group, which is embedded into
+  `apps/worktree-manager/src` (the required model above). Every other app keeps
+  its libraries as the contained transitive closure of its local path
+  `tool.uv.sources`: each library directory is copied unchanged under the same
+  relative path (plugin apps already carry vendored `libs/<lib>/` trees that
+  reference one another), and the app's `pyproject.toml` is emitted unchanged.
+  The closure is validated by the existing contained-source check, which refuses
+  links, escapes, editable entries, file URLs and workspace mappings, so a
+  relocated `apps/<app>` needs no sibling Dev tree.
+  **Scope of this stage.** This is the side-by-side publication step, not the
+  embedding step: the contained closure is an interim representation of the same
+  already-vendored code, and it does not amend the Required model. Embedding
+  every app's libraries in `src` is a named follow-up,
+  [#15456](https://github.com/ThomasMichon/copilot-extensions/issues/15456),
+  that must land (and be proven per app) before the default flip. Embedding
+  through the existing `first-party-core` group reads a per-project dependency
+  group, so declaring it for an app also changes that app's legacy standalone
+  build; the follow-up therefore derives the embedding at emission time or
+  validates the legacy build separately, and this stage leaves legacy output
+  untouched.
+- **Contents.** `apps/<app>` is the Python application project only: `src`
+  (with Manager's embedded libraries), the other apps' contained libraries,
+  `pyproject.toml`, `README`/`LICENSE`, `setup.py` and its build helper when the
+  source has them, declared packaged assets and the canonical `install.py` with
+  its qualification module. Skills, agents, hooks, instructions and other
+  plugin payload stay in the legacy `plugins/<x>`.
+- **Versions.** The project's package version is unchanged. Promotion binds each
+  emitted app to the promoted commit/tree through the existing `SourceIdentity`
+  and `runtime_version` owner (`runtime-source.json`), so different promoted
+  inputs, and different local-promotion WIP snapshots, get different versions
+  without a new version service or any edit to a tracked version field.
+- **Frontdoor.** Every app gets the generated `bin/setup.{cmd,ps1,sh}` and its
+  per-command slot launchers from `setup_binstubs`/`slot_binstubs`, and its own
+  declared Python.
+- **Selection (Stage 1).** The existing machine-level opt-in,
+  `~/.copilot-extensions/install-footprint` containing `new`, stays the only
+  selector. The legacy installers remain the default and are not removed.
+- **Known gap.** The emitted source-form app stages today. Full setup also needs
+  the retained Source/profile construction record (`application.json`, wheels
+  and the profile lock) that prepared footprints carry. Until the source-form
+  slot can construct its own wheels, Manager's Stage-1 consumer installs a
+  roster app through a prepared footprint produced from the same promoted
+  commit by the existing local promotion. The emitted `apps/<app>` is published
+  alongside it for staging and as the input of the later source-constructed
+  full setup.
 
 ### Manager orchestrates; app setup realizes a version
 
