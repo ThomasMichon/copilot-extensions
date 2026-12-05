@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+from agent_procutil import no_window_kwargs
 
 from agent_machines import fleet_update, fleet_update_tasks, self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_windows_arguments
@@ -23,6 +26,114 @@ from .test_scheduler_retirement import linux_units, use_windows, windows_payload
 def isolated_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+
+@pytest.mark.parametrize("tasks", [fleet_update_tasks, self_update_tasks], ids=["fleet", "self"])
+@pytest.mark.parametrize("case", [
+    "valid", "absent", "denied", "unrelated_not_found", "ambiguous", "foreign_path",
+    "empty_actions", "empty_triggers", "multiple_actions", "multiple_triggers",
+    "null_actions", "null_triggers",
+])
+def test_task_query_uses_named_lookup_and_preserves_malformed_definition_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tasks: ModuleType, case: str,
+) -> None:
+    host = shutil.which("pwsh")
+    if host is None:
+        pytest.skip("PowerShell is required for isolated task-query contracts")
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    payload = windows_payload(
+        tmp_path,
+        description=tasks.task_description("sweep"),
+        arguments=tasks.task_action_arguments("sweep", home=tmp_path),
+        working_directory=tasks.task_working_directory(tmp_path),
+    )
+    if case == "foreign_path":
+        payload["task_path"] = "\\Foreign\\"
+    prefix = f"""
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$fixture = ConvertFrom-Json {tasks._ps_literal(json.dumps(payload))}
+$scenario = '{case}'
+function Get-ScheduledTask {{
+  [CmdletBinding()]
+  param([string]$TaskName)
+  [Console]::Error.WriteLine('queried=' + $TaskName)
+  if ($scenario -in @('absent', 'denied', 'unrelated_not_found')) {{
+    $id = 'CmdletizationQuery_NotFound_TaskName'
+    $category = [System.Management.Automation.ErrorCategory]::ObjectNotFound
+    if ($scenario -eq 'denied') {{
+      $id = 'ControlledAccessDenied'
+      $category = [System.Management.Automation.ErrorCategory]::PermissionDenied
+    }} elseif ($scenario -eq 'unrelated_not_found') {{
+      $id = 'CmdletizationQuery_NotFound_TaskPath'
+    }}
+    $record = [System.Management.Automation.ErrorRecord]::new(
+      [Exception]::new('controlled task-query failure'), $id, $category, $TaskName)
+    $PSCmdlet.ThrowTerminatingError($record)
+  }}
+  $action = [pscustomobject]@{{
+    Execute = $fixture.execute
+    Arguments = $fixture.arguments
+    WorkingDirectory = $fixture.working_directory
+  }}
+  $trigger = [pscustomobject]@{{
+    DaysInterval = 1
+    Repetition = [pscustomobject]@{{ Interval = $null }}
+  }}
+  $trigger.PSObject.TypeNames.Insert(
+    0, 'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger')
+  $actions, $triggers = @($action), @($trigger)
+  if ($scenario -eq 'empty_actions') {{ $actions = @() }}
+  if ($scenario -eq 'empty_triggers') {{ $triggers = @() }}
+  if ($scenario -eq 'multiple_actions') {{ $actions = @($action, $action) }}
+  if ($scenario -eq 'multiple_triggers') {{ $triggers = @($trigger, $trigger) }}
+  if ($scenario -eq 'null_actions') {{ $actions = $null }}
+  if ($scenario -eq 'null_triggers') {{ $triggers = $null }}
+  $task = [pscustomobject]@{{
+    TaskName = {tasks._ps_literal(tasks.TIER_SPECS["sweep"].task_name)}
+    TaskPath = $fixture.task_path
+    Actions = $actions
+    Triggers = $triggers
+    Settings = [pscustomobject]@{{ Enabled = $true }}
+    Principal = [pscustomobject]@{{ RunLevel = 'Limited'; LogonType = 'Interactive' }}
+    State = 'Ready'
+    Description = $fixture.description
+  }}
+  if ($scenario -eq 'ambiguous') {{ return @($task, $task) }}
+  return $task
+}}
+"""
+    observed: list[subprocess.CompletedProcess[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        result = subprocess.run(
+            [*argv[:-1], prefix + argv[-1]], capture_output=True, text=True,
+            timeout=min(kwargs["timeout"], 10), **no_window_kwargs(),
+        )
+        observed.append(result)
+        return fleet_update.CommandResult(argv, result.returncode, result.stdout, result.stderr)
+
+    if case in {"denied", "unrelated_not_found", "ambiguous"}:
+        with pytest.raises(RuntimeError, match="controlled task-query failure|multiple same-name"):
+            tasks.query_scheduled_task(
+                "sweep", runner=runner, resolve_binary=lambda name: host, home=tmp_path,
+            )
+    else:
+        snapshot = tasks.query_scheduled_task(
+            "sweep", runner=runner, resolve_binary=lambda name: host, home=tmp_path,
+        )
+        assert snapshot.present is (case != "absent")
+        assert snapshot.matching is (case == "valid")
+        if case.startswith(("empty_", "null_", "multiple_")):
+            count = 2 if case.startswith("multiple_") else 0
+            assert getattr(snapshot, "action_count" if case.endswith("actions") else "trigger_count") == count
+            with pytest.raises(RetirementRefused, match="exact owned"):
+                tasks.require_windows_retirement(
+                    "fleet" if tasks is fleet_update_tasks else "self",
+                    tasks, snapshot, "sweep", home=tmp_path,
+                )
+    assert len(observed) == 1
+    assert observed[0].stderr.startswith(f"queried={tasks.TIER_SPECS['sweep'].task_name}\n")
 
 
 def windows_registration_runner(

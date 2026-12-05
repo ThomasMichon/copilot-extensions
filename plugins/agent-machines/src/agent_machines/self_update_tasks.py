@@ -234,17 +234,35 @@ def query_scheduled_task(
 if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{
   throw 'ScheduledTasks cmdlets are unavailable'
 }}
-$matches = @(Get-ScheduledTask -ErrorAction Stop | Where-Object {{
-  $_.TaskName -eq {_ps_literal(task_name)}
-}})
+try {{
+  $matches = @(Get-ScheduledTask -TaskName {_ps_literal(task_name)} -ErrorAction Stop)
+}} catch {{
+  if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound -or
+      $_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_TaskName,Get-ScheduledTask') {{
+    throw
+  }}
+  $matches = @()
+}}
 if ($matches.Count -gt 1) {{ throw 'multiple same-name tasks; ownership is ambiguous' }}
 if ($matches.Count -eq 0) {{
   [ordered]@{{ present = $false }} | ConvertTo-Json -Compress
   exit 0
 }}
 $task = $matches[0]
-$action = @($task.Actions)[0]
-$trigger = @($task.Triggers)[0]
+$actions = @($task.Actions | Where-Object {{ $null -ne $_ }})
+$triggers = @($task.Triggers | Where-Object {{ $null -ne $_ }})
+if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
+  [ordered]@{{
+    present = $true
+    task_path = [string]$task.TaskPath
+    state = [string]$task.State
+    action_count = $actions.Count
+    trigger_count = $triggers.Count
+  }} | ConvertTo-Json -Compress
+  exit 0
+}}
+$action = $actions[0]
+$trigger = $triggers[0]
 $enabled = $null
 try {{
   $enabled = [bool]$task.Settings.Enabled
@@ -263,8 +281,8 @@ if ($trigger.PSObject.TypeNames -contains {_ps_literal(daily_trigger_type)}) {{
 [ordered]@{{
   present = $true
   task_path = [string]$task.TaskPath
-  action_count = @($task.Actions).Count
-  trigger_count = @($task.Triggers).Count
+  action_count = $actions.Count
+  trigger_count = $triggers.Count
   run_level = [string]$task.Principal.RunLevel
   enabled = $enabled
   state = [string]$task.State
