@@ -88,6 +88,7 @@ class InventoryClientMixin:
         all_projects: bool = False, hosts: list[str] | None = None, local_only: bool = False,
         active: bool = False,
         fleet: bool = False, excluded_hosts: list[str] | None = None,
+        archived: bool = False,
     ) -> dict[str, Any]:
         if fleet and project is None:
             all_projects = True
@@ -95,7 +96,7 @@ class InventoryClientMixin:
             self, project=project, machine=machine, namespace=namespace, status=status,
             live=live, all_projects=all_projects, hosts=hosts, local_only=local_only,
             active=active,
-            fleet=fleet, excluded_hosts=excluded_hosts,
+            fleet=fleet, excluded_hosts=excluded_hosts, archived=archived,
         )
 
     def _list_bridges(
@@ -106,6 +107,7 @@ class InventoryClientMixin:
         include_retained_managed: bool = False,
         active: bool = False,
         fleet: bool = False, excluded_hosts: list[str] | None = None,
+        archived: bool = False,
     ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
         from .client import BridgeClientError
@@ -116,6 +118,8 @@ class InventoryClientMixin:
             raise ValueError("select a project or explicitly select all projects")
         if fleet and (hosts or local_only) or excluded_hosts and not fleet:
             raise ValueError("fleet cannot select explicit hosts or local_only; exclusions require fleet")
+        if archived and (fleet or hosts):
+            raise ValueError("archived lookup is a local coordinator read; it cannot select hosts or fleet")
         params = {
             key: value for key, value in {
                 "project": project, "machine": machine, "namespace": namespace, "status": status,
@@ -126,9 +130,16 @@ class InventoryClientMixin:
                 "hosts": ",".join(hosts) if hosts else None,
                 "local_only": "true" if local_only else None,
                 "include_retained_managed": "true" if include_retained_managed else None,
+                "archived": "true" if archived else None,
             }.items() if value is not None
         }
-        capabilities = {"bridge_inventory": max(identity_version, 3 if include_retained_managed else 1)}
+        capabilities = {
+            "bridge_inventory": max(
+                identity_version, 3 if include_retained_managed or archived else 1,
+            ),
+        }
+        if archived:
+            capabilities["bridge_archive"] = 1
         if active:
             capabilities["bridge_activity"] = 1
         if fleet:
@@ -152,8 +163,13 @@ class InventoryClientMixin:
                 _on_request=mark_attempt,
             ))
             version = report.get("identity_version")
-            if include_retained_managed and (type(version) is not int or version < 3):
+            if (include_retained_managed or archived) and (type(version) is not int or version < 3):
                 raise ValueError("retained managed inventory is unconfirmed")
+            if archived and (
+                type(report.get("archive_version")) is not int or report["archive_version"] != 1
+                or any(type(row.get("archived")) is not bool for row in report["bridges"])
+            ):
+                raise ValueError("archived conversation lookup is unconfirmed")
             if active and (
                 type(report.get("activity_version")) is not int
                 or report["activity_version"] != 1

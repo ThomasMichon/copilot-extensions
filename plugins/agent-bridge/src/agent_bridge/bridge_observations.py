@@ -2,7 +2,29 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
+
+
+class ArchiveEvidence(dict[str, Any]):
+    """Keep an owner deadline in memory without adding it to the wire contract."""
+
+    def __init__(self, value: dict[str, Any], valid_until: float | None) -> None:
+        super().__init__(value)
+        self.valid_until = valid_until
+        self.update(self.snapshot())
+
+    def snapshot(self) -> dict[str, Any]:
+        value = dict(self)
+        if self.valid_until is not None and time.monotonic() >= self.valid_until:
+            if "availability" in value:
+                value.update(
+                    availability="unavailable",
+                    reason=value.get("reason") or "owner_read_incomplete",
+                )
+            else:
+                value.update(completeness="incomplete", freshness="stale")
+        return value
 
 
 def local_machine(resolver: Any) -> str | None:
