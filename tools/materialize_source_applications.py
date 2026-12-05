@@ -77,11 +77,12 @@ def retain_outputs(root: Path, selected: tuple[str, ...]) -> tuple[str, ...]:
 
 def _setting(data: dict[str, Any], *path: str) -> dict[str, Any]:
     """A nested project table, empty when absent; any other value is a declaration error."""
-    current: Any = data
+    current = data
     for key in path:
-        current = current.get(key, {})
-        if not isinstance(current, dict):
+        nested = current.get(key, {})
+        if not isinstance(nested, dict):
             raise ValueError("application source setting " + ".".join(path) + " must be a table")
+        current = nested
     return current
 
 
