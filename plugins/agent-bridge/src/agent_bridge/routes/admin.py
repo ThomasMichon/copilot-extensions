@@ -136,15 +136,14 @@ async def reattach_hosts(request: Request) -> dict[str, Any] | Response:
 
     A passive cutover instance skips the startup reattach task entirely
     (ATTACHing would disconnect the still-active old generation -- see
-    ``app.py``'s own ``_reattach_session_hosts_bg``), so it never even
-    attempts this scan until now. The cutover CLI calls this endpoint on the
-    newly-active daemon once the old generation is *confirmed* exited, so
-    this is the *first* reattach/claim pass for it, run once claims are no
-    longer contended (Phase 3's "the next generation earns the handoff,
+    ``app.py``'s own ``_reattach_session_hosts_bg``). The cutover CLI calls
+    this endpoint on the newly-active daemon once the old generation is
+    *confirmed* exited (Phase 3's "the next generation earns the handoff,
     never assumes it"). Returns the number of sessions (re)attached.
 
-    A passive instance that has not loaded sessions yet runs its deferred
-    cold start here (rehydrate, then this same reattach) once it owns them.
+    A passive instance that has not loaded sessions yet triggers or joins its
+    deferred cold start here (rehydrate, then the ordinary reattach) once it
+    owns them; its heartbeat may already have started that single-flight load.
     Once shutdown has begun this generation's Host claims are being released,
     so no reattach may claim another one.
     """

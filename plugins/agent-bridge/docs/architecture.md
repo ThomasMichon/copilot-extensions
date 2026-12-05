@@ -525,6 +525,10 @@ GET    /health                           # Service health (no auth); includes ag
 GET    /health?probe=liveness            # Constant liveness body for the serving watchdog; no slot, carrier or writer observation
 ```
 
+A passive-started instance also reports `sessions_loaded` and, while unloaded,
+`sessions_load_reason` in the full `/health` body; readiness never depends on
+them. See [Ownership-gated session load](#5-ownership-gated-session-load-passive-instance).
+
 ### Admin / Deployment
 
 ```
@@ -532,7 +536,7 @@ POST   /api/v1/drain                     # Open the drain gate; wait for busy se
 POST   /api/v1/undrain                   # Release the drain gate (cutover rollback)
 POST   /api/v1/shutdown                  # Clean daemon shutdown (releases this generation's session-host claims, then retires its own routing-table entry)
 POST   /api/v1/relay/adopt               # Bind/adopt the provider-configured credential relay on this daemon
-POST   /api/v1/session-hosts/reattach    # Retry the session-host claim + reattach scan on demand (post-cutover, once the old generation is confirmed exited)
+POST   /api/v1/session-hosts/reattach    # Run the session-host claim + reattach scan on demand; on a passive instance, trigger or join its ownership-gated session load (503 sessions_loading until owned)
 POST   /api/v1/gc                        # Prune aged terminal/disconnected sessions
 ```
 
@@ -788,6 +792,7 @@ not the transport Bridge uses internally or a replacement for durable TCP ACKs.
 
 - **Idle / stopped sessions survive transparently.** Session metadata, turns,
   events, and host connection data are persisted to SQLite/host state. On startup
+  (for a passive cutover instance, once it owns session maintenance)
   the daemon reattaches to compatible surviving Session Hosts; otherwise it can
   lazily resume from persisted Copilot state. An explicit `stop` marks the
   session dormant so startup/heartbeat recovery leaves it alone until an
@@ -956,8 +961,11 @@ post-cutover Host reattachment is withheld without native predecessor-exit proof
    [Session-host generation handoff](#4-session-host-generation-handoff-claimreleaserecover)
    below);
 6. best-effort: adopt the credential relay (ephemeral) on the new daemon, and
-   retry the session-host claim scan (`POST /api/v1/session-hosts/reattach`)
-   now that the old generation is confirmed gone. The optional scan request has
+   request its session-host claim scan (`POST /api/v1/session-hosts/reattach`)
+   now that the old generation is confirmed gone. On the new daemon this
+   triggers or joins the same ownership-gated session load its heartbeat runs
+   (see [Ownership-gated session load](#5-ownership-gated-session-load-passive-instance)),
+   so the load happens even when this request fails. The optional scan request has
    a five-second client timeout and no automatic retry; an unknown later server
    completion does not block or replay the central cutover.
 
@@ -1042,14 +1050,16 @@ over it:
   across a restart. A newly-spawned host is registered with this
   generation's ownership already stamped -- it never looks "unclaimed" to
   another generation while this one is actively driving it.
-- **A passive cutover instance never reattaches at all.** Reattaching means
-  ATTACHing to the Session Host's socket, and the host's own connection
-  handler unconditionally displaces whatever front already holds it -- so a
-  still-passive daemon reattaching would disconnect the truly active old
-  generation before any cutover gate ever ran. The startup reattach scan
-  (`reattach_session_hosts()`) therefore only runs for a normally-starting
-  (non-passive) daemon; a passive instance's own claim/reattach work is
-  deferred entirely to the post-cutover retry below.
+- **A passive cutover instance never reattaches while it is passive.**
+  Reattaching means ATTACHing to the Session Host's socket, and the host's own
+  connection handler unconditionally displaces whatever front already holds
+  it -- so a still-passive daemon reattaching would disconnect the truly
+  active old generation before any cutover gate ever ran. The startup
+  reattach scan (`reattach_session_hosts()`) therefore runs at startup only
+  for a normally-starting (non-passive) daemon; a passive instance runs the
+  same claim/reattach scan as part of its
+  [ownership-gated session load](#5-ownership-gated-session-load-passive-instance),
+  once the routing table names it active and the old generation has exited.
 - **Claim** -- `reattach_session_hosts()` calls `HostIndex.claim(session_id,
   generation=...)` for every live record before adopting it: a record still
   claimed by a *live* other generation is left alone (not stolen); one whose
@@ -1059,11 +1069,14 @@ over it:
   generation holds (`HostIndex.release_all`), only once a server handle to
   actually shut down exists, before triggering the clean exit -- the
   outgoing generation's own initiative, never blocking on the new
-  generation.
-- **Retry** -- `agent-bridge deploy` calls the newly-active daemon's
+  generation. It first cancels and waits for any in-flight passive session
+  load, so a load's reattach cannot claim a Host after the release.
+- **Trigger** -- whichever comes first runs the newly-active daemon's
+  claim+reattach scan, through one shared single-flight load: its heartbeat
+  observing ownership, or `agent-bridge deploy` calling
   `POST /api/v1/session-hosts/reattach` once the old generation is
-  *confirmed* exited, running the claim+reattach scan for the first time on
-  this (now-active) generation.
+  *confirmed* exited. The endpoint waits for that load and returns the
+  number of sessions reattached.
 - `HostIndex`'s own mutating methods (`register`/`claim`/`release_all`/...)
   hold a short-lived cross-process file lock and **reload the latest
   on-disk state before applying a change** -- the old and new generations
@@ -1097,6 +1110,63 @@ per tick instead of a full filesystem observation (720 per hour).
 The delayed Windows helper runs the module in its already-admitted process,
 preserving its native PID and instance custody; Windows CRT `exec` would create
 a different PID carrying stale admission metadata. POSIX retains `exec`.
+
+### 5. Ownership-gated session load (passive instance)
+
+A passive cutover instance loads no session state at startup. The ordinary
+cold-start load marks sessions left running as stopped, interrupts their open
+turns and appends restart events, so it must never run against sessions the
+still-serving predecessor owns. The passive instance therefore starts
+**unloaded** and loads exactly once, after it owns session maintenance
+(`deferred_cold_start.py`):
+
+- **Ownership** -- the routing table's `active` endpoint is this process (pid,
+  port and process start time all match), and there is either no `previous`
+  entry or the previous endpoint's original process has exited
+  (`zdd.process_exit.observe_original_exit`). Any routing read failure counts
+  as not owned. The bridge never loads while the predecessor is alive and
+  never force-loads.
+- **Triggers** -- the heartbeat loop checks ownership every second while the
+  instance is unloaded, and the deploy's `POST /api/v1/session-hosts/reattach`
+  call (step 6 above) runs the same check. Both share one single-flight load.
+- **Load** -- the cold start a non-passive start runs: rehydrate and startup GC
+  in a worker thread (so `/health` and the refusals below keep answering),
+  publish the session table on the event loop, then the ordinary Session Host
+  claim + reattach and cold recovery. A failed attempt leaves the instance
+  unloaded and retries after a back-off (2 s, doubling to 30 s). A retry
+  restores each session from the status it had before the first attempt, so
+  the result matches a single successful load. Shutdown (`POST
+  /api/v1/shutdown` and lifespan teardown) cancels an in-flight load and waits
+  for its worker before releasing Host claims; a reattach request during
+  shutdown gets a 503.
+- **Refusals while unloaded** -- session-scoped HTTP and SSE requests get HTTP
+  503 with the drain error detail, `"code": "sessions_loading"` and
+  `Retry-After: 1`. A WebSocket handshake gets the same 503 as a denial
+  response, or close code 1013 with a `sessions_loading:` reason when the
+  server cannot send denial responses. Authentication runs first: a missing or
+  invalid token still gets the ordinary terminal 401/403 (WebSocket: close
+  1008), never the retryable refusal. Health, docs/UI, agents, machines,
+  execution context, status, drain/undrain, shutdown, relay adoption, Session
+  Host reattach and `GET /api/v1/worktrees` stay available; the worktree
+  listing marks bridge sessions unavailable (`sessions_not_loaded`) and the
+  response `incomplete`.
+- **Health** -- readiness does not depend on sessions, so the cutover health
+  gate and routing flip proceed while unloaded. A passive-started instance
+  adds `sessions_loaded` to `/health` and, while unloaded,
+  `sessions_load_reason` (for example `predecessor still running`).
+  Non-passive health is unchanged. If ownership is not reached within 300 s,
+  the reason says so and the bridge logs one warning; it keeps waiting.
+- **Clients** -- `BridgeClient` retries a `sessions_loading` 503 for up to
+  300 s, honouring `Retry-After` and following the active routing endpoint; an
+  ordinary drain 503 keeps the 30 s restart grace. SSE follow/feed reconnects
+  through the gap. `acp-connect` retries the WebSocket attach on a
+  `sessions_loading` refusal within the same window (back-off 0.5 s to 2 s);
+  each connect plus handshake is bounded at 30 s, and a 503 counts as loading
+  only when its body completes within 64 KiB and 5 s. Any other refusal stays
+  terminal.
+
+Non-passive and `independent_source` starts load and reattach at startup as
+before.
 
 ### Installer wiring (both platforms)
 
