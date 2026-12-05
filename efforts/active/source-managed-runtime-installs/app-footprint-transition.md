@@ -71,6 +71,9 @@ than inferring a Vault/SSH dependency from the example.
 - Main carries wholly-copyable `apps/<app>` directories. Its existing
   Dev-to-Main vendoring/materialization flow copies embedded first-party library
   code into every consuming app's `src`; installation does not chase Dev pointers.
+  Embedding in `src` is the end state every app must reach before the default
+  flip. *Side-by-side publication* below scopes the interim representation that
+  the publication stage uses for apps that are not yet embedded.
 - A pinned Dev commit or WIP on Dev runs that same promotion flow locally,
   producing an install-footprint folder before orchestration. Freeze the exact
   WIP inputs first; installed code never follows a mutable worktree.
@@ -127,8 +130,18 @@ One promotion publishes both footprints; neither replaces the other.
   reference one another), and the app's `pyproject.toml` is emitted unchanged.
   The closure is validated by the existing contained-source check, which refuses
   links, escapes, editable entries, file URLs and workspace mappings, so a
-  relocated `apps/<app>` needs no sibling Dev tree. Flattening a plugin app's
-  libraries into `src` is a later refinement, not a Stage 1 requirement.
+  relocated `apps/<app>` needs no sibling Dev tree.
+  **Scope of this stage.** This is the side-by-side publication step, not the
+  embedding step: the contained closure is an interim representation of the same
+  already-vendored code, and it does not amend the Required model. Embedding
+  every app's libraries in `src` is a named follow-up,
+  [#15456](https://github.com/ThomasMichon/copilot-extensions/issues/15456),
+  that must land (and be proven per app) before the default flip. Embedding
+  through the existing `first-party-core` group reads a per-project dependency
+  group, so declaring it for an app also changes that app's legacy standalone
+  build; the follow-up therefore derives the embedding at emission time or
+  validates the legacy build separately, and this stage leaves legacy output
+  untouched.
 - **Contents.** `apps/<app>` is the Python application project only: `src`
   (with Manager's embedded libraries), the other apps' contained libraries,
   `pyproject.toml`, `README`/`LICENSE`, `setup.py` and its build helper when the
