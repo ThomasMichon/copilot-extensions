@@ -193,6 +193,28 @@ def test_unnormalized_cli_home_is_read_as_one_directory(
     global_connector.require_selected_global(environment)
 
 
+def test_launch_directory_outside_a_checkout_ignores_its_settings(tmp_path: Path) -> None:
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    outside = tmp_path / "outside"
+    _write(outside / ".github" / "copilot" / "settings.json", {
+        "enabledPlugins": {"agent-remote-driver@selected": False},
+    })
+    environment = _environment(home, root)
+    selection = json.loads(environment["COPILOT_DRIVER_NATIVE_CONNECTOR"])
+    selection["cwd"] = str(outside)
+    environment["COPILOT_DRIVER_NATIVE_CONNECTOR"] = json.dumps(selection)
+    global_connector.require_selected_global(environment)
+
+
+def test_relative_original_plugin_root_refuses(tmp_path: Path) -> None:
+    home = tmp_path / "cli-state"
+    _global(home)
+    environment = _environment(home, Path("marketplace") / "first")
+    with pytest.raises(ValueError, match="absolute original plugin root"):
+        global_connector.require_selected_global(environment)
+
+
 def test_missing_launch_directory_refuses(tmp_path: Path) -> None:
     home = tmp_path / "cli-state"
     root = _global(home)
