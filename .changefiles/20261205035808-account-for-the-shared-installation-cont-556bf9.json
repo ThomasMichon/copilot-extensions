@@ -1,0 +1,9 @@
+{
+  "comment": "Account for the shared installation-context cold-admission source update; the optional cold entry remains Dispatch-only.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}
