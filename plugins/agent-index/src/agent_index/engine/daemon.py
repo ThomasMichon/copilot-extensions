@@ -25,9 +25,11 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_instance
 
 import os
 import importlib.util
+import ipaddress
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TYPE_CHECKING, cast
 
@@ -222,13 +224,15 @@ def _read_pid(home: Path | None = None) -> int | None:
         return None
 
 
-def _pid_owner_home(home: Path) -> Path:
+def _pid_owner_home(home: Path, observed: Mapping[str, Any] | None = None) -> Path:
     """The root whose ``engine.pid`` names the running engine.
 
     A legacy engine started before the Manager engine was selected keeps its
     PID in the legacy root. While the Manager root records no live engine, the
-    legacy root is adopted only when the configured endpoint reports that
-    same PID, so a reused PID or another port's engine is never adopted.
+    legacy root is adopted only when a loopback endpoint identifies that local
+    legacy engine (see :func:`_serves_legacy_engine`), so a reused PID, another
+    port's engine or a remote engine is never adopted. ``observed`` reuses a
+    ``/health`` result the caller already fetched.
     """
     pid = _read_pid(home)
     if pid is not None and _pid_alive(pid):
@@ -237,15 +241,50 @@ def _pid_owner_home(home: Path) -> Path:
         return home
     legacy = _legacy_engine_home()
     legacy_pid = _read_pid(legacy)
-    if legacy_pid is not None and _pid_alive(legacy_pid) and _endpoint_serves_pid(legacy_pid):
-        return legacy
-    return home
+    if legacy_pid is None or not _pid_alive(legacy_pid):
+        return home
+    return legacy if _serves_legacy_engine(legacy_pid, legacy, observed) else home
 
 
-def _endpoint_serves_pid(pid: int) -> bool:
-    """True if the configured engine endpoint reports it is served by ``pid``."""
+def _is_loopback(host: str) -> bool:
+    name = host.strip().strip("[]").lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return any(
+        candidate.is_relative_to(base)
+        for candidate in (Path(os.path.abspath(path)), path.resolve())
+        for base in (Path(os.path.abspath(root)), root.resolve())
+    )
+
+
+def _serves_legacy_engine(
+    pid: int, legacy: Path, observed: Mapping[str, Any] | None = None
+) -> bool:
+    """True if the configured endpoint is this host's legacy engine ``pid``.
+
+    A non-loopback endpoint (e.g. ``host.docker.internal``) may report a PID
+    from another host or PID namespace, so it never identifies a local
+    process. A loopback endpoint must report both ``pid`` and an interpreter
+    inside the legacy engine root.
+    """
     host, port = engine_endpoint()
-    return health(host, port).get("pid") == pid
+    if not _is_loopback(host):
+        return False
+    report = health(host, port) if observed is None else observed
+    executable = report.get("python_executable")
+    return (
+        report.get("pid") == pid
+        and isinstance(executable, str)
+        and bool(executable)
+        and _is_within(Path(executable), legacy)
+    )
 
 
 def _pid_alive(pid: int) -> bool:
@@ -430,7 +469,7 @@ def stop(home: Path | None = None) -> str:
     if pid is None or not _pid_alive(pid):
         _pid_file(home).unlink(missing_ok=True)
         return "not running"
-    if home != requested and not _endpoint_serves_pid(pid):
+    if home != requested and not _serves_legacy_engine(pid, home):
         return "not running"
     if os.name == "nt":
         subprocess.run(  # noqa: S603
@@ -450,8 +489,8 @@ def status(home: Path | None = None) -> dict[str, Any]:
     """Report the daemon's health, bound endpoint, pid, and durable venv presence."""
     home = home or engine_home()
     host, port = engine_endpoint()
-    pid = _read_pid(_pid_owner_home(home))
     observed = health(host, port)
+    pid = _read_pid(_pid_owner_home(home, observed))
     try:
         python = engine_venv_python(home)
     except FileNotFoundError:

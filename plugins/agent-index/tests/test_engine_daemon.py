@@ -211,7 +211,12 @@ def _manager_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     _stage_engine_resolver(bootstrap)
     monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
     monkeypatch.delenv("AGENT_INDEX_ENGINE_HOME", raising=False)
+    monkeypatch.delenv("AGENT_INDEX_ENGINE_HOST", raising=False)
     return apps
+
+
+def _legacy_health(legacy: Path, pid: int) -> dict[str, object]:
+    return {"status": "ok", "pid": pid, "python_executable": str(legacy / "venv/bin/python")}
 
 
 def _manager_engine_slot(root: Path, version: str) -> Path:
@@ -279,21 +284,31 @@ def test_stop_and_status_find_live_legacy_engine_after_manager_selection(
     daemon._write_pid(4242, legacy)
     live = {4242}
     monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid in live)
-    monkeypatch.setattr(
-        daemon, "health", lambda host, port: {"status": "ok", "pid": 4242} if live else {}
-    )
+    probes: list[object] = []
+
+    def observe(host: str, port: int) -> dict[str, object]:
+        probes.append(host)
+        return _legacy_health(legacy, 4242) if live else {}
+
+    monkeypatch.setattr(daemon, "health", observe)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: live.clear())
     monkeypatch.setattr(os, "kill", lambda _pid, _sig: live.clear())
     assert daemon.engine_home() == root
     report = daemon.status()
     assert report["engine_home"] == str(root)
     assert (report["pid"], report["pid_alive"]) == (4242, True)
+    assert len(probes) == 1
     assert daemon.stop() == "stopped (pid 4242)"
     assert not live and not daemon._pid_file(legacy).exists()
     assert daemon.stop() == "not running"
 
 
-@pytest.mark.parametrize("served", [{"status": "ok", "pid": 9999}, {"status": "unreachable"}])
+@pytest.mark.parametrize("served", [
+    {"status": "ok", "pid": 9999, "python_executable": "LEGACY"},
+    {"status": "unreachable"},
+    {"status": "ok", "pid": 4242},
+    {"status": "ok", "pid": 4242, "python_executable": "/elsewhere/venv/bin/python"},
+])
 def test_legacy_pid_not_serving_endpoint_is_never_adopted(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, served: dict[str, object],
 ) -> None:
@@ -303,6 +318,8 @@ def test_legacy_pid_not_serving_endpoint_is_never_adopted(
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     legacy = tmp_path / "home/.agent-index/engine"
     daemon._write_pid(4242, legacy)
+    if served.get("python_executable") == "LEGACY":
+        served = _legacy_health(legacy, 9999)
     killed: list[object] = []
     monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
     monkeypatch.setattr(daemon, "health", lambda host, port: served)
@@ -322,12 +339,32 @@ def test_stop_revalidates_legacy_endpoint_before_terminating(
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     legacy = tmp_path / "home/.agent-index/engine"
     daemon._write_pid(4242, legacy)
-    answers = iter([{"pid": 4242}, {"pid": 9999}])
+    answers = iter([_legacy_health(legacy, 4242), _legacy_health(legacy, 9999)])
     killed: list[object] = []
     monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
     monkeypatch.setattr(daemon, "health", lambda host, port: next(answers))
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: killed.append(a))
     monkeypatch.setattr(os, "kill", lambda *a: killed.append(a))
+    assert daemon.stop() == "not running"
+    assert not killed and daemon._pid_file(legacy).exists()
+
+
+def test_remote_endpoint_pid_collision_never_adopts_legacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    apps = _manager_apps(tmp_path, monkeypatch)
+    _manager_engine_slot(apps / daemon.ENGINE_APPLICATION, "0.1.0")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", "host.docker.internal")
+    legacy = tmp_path / "home/.agent-index/engine"
+    daemon._write_pid(4242, legacy)
+    killed: list[object] = []
+    monkeypatch.setattr(daemon, "_pid_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(daemon, "health", lambda host, port: _legacy_health(legacy, 4242))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: killed.append(a))
+    monkeypatch.setattr(os, "kill", lambda *a: killed.append(a))
+    assert daemon.status()["pid"] is None
     assert daemon.stop() == "not running"
     assert not killed and daemon._pid_file(legacy).exists()
 
