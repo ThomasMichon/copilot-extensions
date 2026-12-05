@@ -151,6 +151,33 @@ def test_same_source_checkout_selection_is_accepted(
     global_connector.require_selected_global(_environment(home, root))
 
 
+@pytest.mark.parametrize("change", ["disabled", "competing"])
+def test_settings_change_between_reads_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    import plugin_activation
+
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    environment = _environment(home, root)
+    original = plugin_activation.current_declarations
+
+    def changed(**arguments: object) -> object:
+        settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+        selected = settings["extraKnownMarketplaces"]["selected"]
+        if change == "disabled":
+            settings["enabledPlugins"] = {"agent-remote-driver@selected": False}
+        else:
+            settings["enabledPlugins"]["agent-remote-driver@another"] = True
+            settings["extraKnownMarketplaces"]["another"] = selected
+        _write(home / "settings.json", settings)
+        return original(**arguments)
+
+    monkeypatch.setattr(plugin_activation, "current_declarations", changed)
+    with pytest.raises(ValueError, match="changed between settings reads"):
+        global_connector.require_selected_global(environment)
+
+
 def test_missing_launch_directory_refuses(tmp_path: Path) -> None:
     home = tmp_path / "cli-state"
     root = _global(home)

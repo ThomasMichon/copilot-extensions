@@ -36,6 +36,13 @@ def _require_effective_source(home: Path, checkout: Path, source: str, root: Pat
     )
     if declared.authority is ScanAuthority.INDETERMINATE:
         raise ValueError("Global Driver activation has uncertain merged declarations")
+    # The settings are read again here; a change since the first read must not pass.
+    enabled = {
+        item for item in declared.settings.enabled_sources()
+        if item.split("@", 1)[0] == "agent-remote-driver"
+    }
+    if enabled != {source}:
+        raise ValueError("Global Driver activation changed between settings reads")
     _, marketplace = source.split("@", 1)
     if marketplace not in declared.settings.marketplaces:
         # No declaration anywhere: the resolver's verified installed root stands.

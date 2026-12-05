@@ -611,7 +611,8 @@ directory this process can create and write to.
   resolver's verified installed root stands. It
   does not scan other registered projects. Disabled, ambiguous or uncertain
   settings, a checkout marketplace override that moves or breaks the source, a
-  missing launch directory and a changed selected generation refuse without
+  missing launch directory, settings that change between its two reads and a
+  changed selected generation refuse without
   starting the host. This check does not enable a plugin, install a generation
   or add global prerequisites to ordinary and
   `driver-native-v1` launches. The standalone pre-uv receiver does not gain
