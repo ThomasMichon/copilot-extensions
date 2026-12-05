@@ -664,7 +664,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
     def _rehydrate(
         self, *, read_only: bool = False, merge: bool = False,
         session_id: str | None = None, prepared: InheritedRefresh | None = None, owns_refresh_locks: bool = False,
-    ) -> None:
+        finish_refresh: bool = True,
+    ) -> bool:
         """Reload session metadata from DB on startup.
 
         Running processes are gone after a restart, so any session that
@@ -678,6 +679,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
         A merge is read-only and refreshes unowned metadata in place, never a live successor's client,
         event stream, locks or turn state. A prepared history renumbering consumed events retires the source.
+        Return whether a prepared refresh installed; ``finish_refresh=False`` leaves it pending for the caller.
         """
         read_only = read_only or merge
         if prepared is not None:
@@ -690,7 +692,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                     or pending._retained_recovery_owner is not None
                     or pending.metadata_in_use(include_readers=False, owns_refresh_locks=owns_refresh_locks)
                     or prepared.target is None or not prepared.target.matches(pending)):
-                return
+                return False
+            installed = False
             with prepared.if_current(self._db) as current:
                 if current and prepared.row is None:
                     # The row is gone for good; only an in-flight Host probe could still bind it.
@@ -703,22 +706,26 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                     owned = cast("SessionManager", self)._holds_remote_ownership(pending)
                     if owned and not pending.event_log.attached(pending.subscriber_count):
                         # Retaining Host ownership: no reader holds a cursor this history could skip.
-                        self._restore_rows([row], merge=True, read_only=True, prepared=prepared)
+                        self._restore_rows([row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
+                        installed = True
                     elif pending.event_log.retire_missing_source(prepared.target.cursor, refreshing=owned) \
                             and not owned:
                         self._sessions.pop(session_id)
                 elif current and prepared.row is not None:
-                    self._restore_rows([prepared.row], merge=True, read_only=True, prepared=prepared)
-            return
+                    self._restore_rows([prepared.row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
+                    installed = True
+            return installed
         if session_id is None:
             rows = self._db.list_sessions()
         else:
             row = self._db.get_session(session_id)
             rows = [row] if row is not None else []
         self._restore_rows(rows, merge=merge, read_only=read_only)
+        return False
 
     def _restore_rows(
         self, rows: list[dict[str, Any]], *, merge: bool, read_only: bool, prepared: InheritedRefresh | None = None,
+        finish: bool = True,
     ) -> None:
         retained = self._db.gc_retained_relationship_session_ids() if prepared is None else set()
         now = time.time()
@@ -830,7 +837,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 session.turn_count = prepared.turns
                 session.progress = dict(prepared.progress or {})
                 session.last_output_at = prepared.last_output
-                session.finish_inherited_refresh()
+                if finish:
+                    session.finish_inherited_refresh()
 
             # Restore context usage from DB
             session.context_size = row.get("context_size")

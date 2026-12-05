@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import sqlite3
 import time
 
 import pytest
@@ -93,6 +94,94 @@ async def test_blocked_stop_gets_the_cold_start_boundary_once_maintenance_is_own
             await _own_maintenance(manager)
             assert not session.awaiting_maintenance_refresh and not session.maintenance_deferred
             assert session.status == SessionStatus.STOPPED and not session.background_recovery_enabled
+        row = db.get_session(sid)
+        assert row is not None and row["status"] == "stopped"
+        turn = db.get_turn(sid, 0)
+        assert turn is not None and turn["stop_reason"] == "interrupted" and turn["completed_at"]
+        db.flush()
+        kinds = [event["event_type"] for event in db.get_events(sid)]
+        assert kinds == ["agent_message", "turn_complete", "session_state_changed"]
+    finally:
+        db.close()
+
+
+def test_restart_stop_commits_the_status_and_turn_closure_together(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        sid = "stop-interrupted"
+        _create(db, sid, "running", tmp_path)
+        db.create_turn(sid, 0, "unfinished", time.time())
+        conn = db._get_conn()
+        conn.execute("CREATE TRIGGER refuse_turns BEFORE UPDATE ON turns BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        conn.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            db.stop_after_restart(sid, time.time())
+        row = db.get_session(sid)
+        assert row is not None and row["status"] == "running", "the status must roll back with the turn closure"
+        conn.execute("DROP TRIGGER refuse_turns")
+        conn.commit()
+        assert db.stop_after_restart(sid, time.time()) is True
+        row, turn = db.get_session(sid), db.get_turn(sid, 0)
+        assert row is not None and row["status"] == "stopped"
+        assert turn is not None and turn["stop_reason"] == "interrupted"
+        assert db.stop_after_restart(sid, time.time()) is False
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["turn-closure", "terminal-event"])
+async def test_a_failed_blocked_stop_settlement_is_finished_exactly_once_by_the_next_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        sid = "stop-interrupted"
+        _create(db, sid, "running", tmp_path, "stop-token")
+        db.create_turn(sid, 0, "unfinished", time.time())
+        EventLog(db=db, session_id=sid).append("agent_message", {"text": "working"})
+        db.flush()
+        manager = _passive(db)
+        session = manager.get_session(sid)
+        assert session is not None
+        failed: list[str] = []
+        if failure == "turn-closure":
+            update_turn = db.update_turn
+
+            def fail_turn_once(*args: object, **kwargs: object) -> None:
+                if not failed:
+                    failed.append(failure)
+                    raise sqlite3.OperationalError("injected turn-closure failure")
+                update_turn(*args, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(db, "update_turn", fail_turn_once)
+            # Before the writes were one transaction, the turn closure followed a committed status.
+            stop_after_restart = getattr(db, "stop_after_restart", None)
+
+            def fail_closure_once(session_id: str, now: float) -> bool:
+                if not failed:
+                    failed.append(failure)
+                    raise sqlite3.OperationalError("injected turn-closure failure")
+                assert stop_after_restart is not None
+                return bool(stop_after_restart(session_id, now))
+
+            monkeypatch.setattr(db, "stop_after_restart", fail_closure_once, raising=False)
+        else:
+            append = EventLog.append
+
+            def fail_terminal_once(log: EventLog, event_type: str, data: dict[str, object], **kw: object) -> object:
+                if event_type == "session_state_changed" and not failed:
+                    failed.append(failure)
+                    raise sqlite3.OperationalError("injected publication failure")
+                return append(log, event_type, data, **kw)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(EventLog, "append", fail_terminal_once)
+        await _own_maintenance(manager, passes=1)
+        assert failed == [failure]
+        assert session.awaiting_maintenance_refresh, "a failed settlement must leave the refresh pending"
+        await _own_maintenance(manager)
+        assert not session.awaiting_maintenance_refresh and session.status == SessionStatus.STOPPED
         row = db.get_session(sid)
         assert row is not None and row["status"] == "stopped"
         turn = db.get_turn(sid, 0)

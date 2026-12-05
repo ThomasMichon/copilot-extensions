@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import weakref
 from typing import TYPE_CHECKING, Any
 
 from single_instance_lease import AlreadyRunningError
@@ -141,10 +142,14 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
                             and session.awaiting_maintenance_refresh
                             and index.accept_prepared(sid, expected, prepared.host)):
                         # This task holds the turn and lifecycle locks; they do not mark local use.
-                        manager._rehydrate(merge=True, session_id=sid, prepared=prepared, owns_refresh_locks=True)
-                        if prepared.row is not None and not session.awaiting_maintenance_refresh:
+                        if manager._rehydrate(
+                            merge=True, session_id=sid, prepared=prepared, owns_refresh_locks=True,
+                            finish_refresh=False,
+                        ):
                             acquired.clear()
+                            # Settle before finishing, so a failure leaves the refresh pending for the next pass.
                             _stop_blocked_restart(manager, session)
+                            session.finish_inherited_refresh()
                 finally:
                     # Claims taken only for an abandoned preparation must not outlive it.
                     for record in acquired:
@@ -172,18 +177,29 @@ def refuse_while_refreshing(session: Session) -> None:
         raise HistoryRefreshPending(session.session_id)
 
 
+# Restart boundaries committed to the database whose events a failed pass has not yet published.
+_UNPUBLISHED_RESTART_STOPS: weakref.WeakKeyDictionary[Session, bool] = weakref.WeakKeyDictionary()
+
+
 def _stop_blocked_restart(manager: SessionManager, session: Session) -> None:
     """Apply a cold start's restart boundary to a session whose stop intent or custody blocked Host settlement.
 
     The previous frontend exited without completing that stop, so no process of
-    this generation runs the session; a cold start would mark it STOPPED.
+    this generation runs the session; a cold start would mark it STOPPED. A
+    retry after a failed publication finishes only the missing events.
     """
-    row = manager.db.get_session(session.session_id)
-    if (row is None or session.event_log is None or row["status"] not in restart_stop.ACTIVE
-            or (row["cold_recovery_stop_token"] is None and row["runtime_custody_json"] is None)):
+    if session.event_log is None:
         return
-    interrupted = restart_stop.stop_after_restart(manager.db, session, time.time())
+    interrupted = _UNPUBLISHED_RESTART_STOPS.get(session)
+    if interrupted is None:
+        row = manager.db.get_session(session.session_id)
+        if (row is None or row["status"] not in restart_stop.ACTIVE
+                or (row["cold_recovery_stop_token"] is None and row["runtime_custody_json"] is None)):
+            return
+        interrupted = restart_stop.stop_after_restart(manager.db, session, time.time())
+        _UNPUBLISHED_RESTART_STOPS[session] = interrupted
     restart_stop.publish_restart_stop(session.event_log, interrupted)
+    _UNPUBLISHED_RESTART_STOPS.pop(session, None)
 
 
 def awaiting_refresh(manager: SessionManager) -> bool:
