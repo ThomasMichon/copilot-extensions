@@ -120,7 +120,7 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
             model_name=code_model,
             dim=768,
             engine_host=engine_host,
-            engine_port=_int_env("AGENT_INDEX_ENGINE_PORT", 8421),
+            engine_port=_default_engine_port(),
             table_name="vectors_code",
             content_types=CODE_CONTENT_TYPES,
             batch_size=batch_size,
@@ -128,6 +128,14 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
             systemd_unit=os.environ.get("AGENT_INDEX_ENGINE_UNIT") or None,
         ),
     }
+
+
+def _default_engine_port() -> int:
+    """Resolve the engine port without parsing a shadowed legacy value."""
+    current = os.environ.get("AGENT_INDEX_ENGINE_PORT", "")
+    if current.strip():
+        return _int_env("AGENT_INDEX_ENGINE_PORT", 8421)
+    return _int_env("AGENT_INDEX_PORT", 8421)
 
 
 def _default_device() -> str:
@@ -354,12 +362,7 @@ class IndexConfig:
 
     # Engine subprocess defaults.
     host: str = os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
-    port: int = field(
-        default_factory=lambda: _int_env(
-            "AGENT_INDEX_ENGINE_PORT",
-            _int_env("AGENT_INDEX_PORT", 8421),
-        )
-    )
+    port: int = field(default_factory=_default_engine_port)
 
     # Optional backup target for fast recovery snapshots.
     backup_dir: Path = field(

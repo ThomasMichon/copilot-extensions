@@ -4,7 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from agent_index.index_config import IndexConfig, _default_data_dir, _default_stream_batch_size
+from agent_index.index_config import (
+    IndexConfig, _default_data_dir, _default_stream_batch_size,
+)
 
 
 def test_data_dir_explicit_override_wins(
@@ -150,3 +152,22 @@ def test_engine_port_environment_wins_over_legacy_service_port(
 
     assert config.port == 19421
     assert profile.engine_port == 19421
+
+
+@pytest.mark.parametrize(
+    ("engine_port", "legacy_port", "expected"),
+    [("  ", "19422", 19422), (None, "19422", 19422),
+     ("19421", "not-an-integer", 19421)],
+)
+def test_engine_profile_uses_legacy_port_when_current_port_is_unset_or_blank(
+    monkeypatch: pytest.MonkeyPatch, engine_port: str | None, legacy_port: str, expected: int,
+) -> None:
+    if engine_port is None:
+        monkeypatch.delenv("AGENT_INDEX_ENGINE_PORT", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", engine_port)
+    monkeypatch.setenv("AGENT_INDEX_PORT", legacy_port)
+
+    config = IndexConfig()
+    assert config.port == expected
+    assert config.model_profiles["code"].engine_port == expected
