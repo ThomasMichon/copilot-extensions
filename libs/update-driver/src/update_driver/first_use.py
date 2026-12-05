@@ -137,6 +137,7 @@ MCP_HELPERS = (
 )
 DISPATCH_HELPERS = (
     "installer-engine.ps1", "installer-engine.sh",
+    "installation-context/cold-first-use.ps1",
     "installer_provider_roots.py", "versioned_runtime_identity.py",
     "bootstrap-uv.ps1", "bootstrap-uv.sh", "installer-instance-python-version.txt",
     "installer_driver.py",

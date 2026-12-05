@@ -62,6 +62,24 @@ its whole working set rolled back.
   Decoded NUL stays distinguishable on awk implementations that drop NUL string
   bytes: hex queries preserve its `00`, while ordinary scalar/path queries and
   object keys refuse it instead of aliasing another name.
+- `cold-first-use.ps1` is the opt-in, read-only Windows PowerShell entry for
+  installed GitHub-source payloads at their default legacy root. Dispatch's
+  fixed first-use recipe consumes it before foundation acquisition. It proves
+  the standalone default by requiring absent installation-mode, cell,
+  maintenance, legacy-ownership and runtime-deployment entries; it does not
+  interpret an existing policy. Existing governance, an explicit context or
+  another source form returns `supported: false`, leaving the full SDK and its
+  interpreter prerequisites authoritative. Source declarations are read from
+  every ordinary user/project settings location, checked for duplicate keys
+  and conflicts, and bound to the SDK's portable source fingerprint. This
+  bounded entry delegates non-ASCII property names, over-deep documents and
+  token-heavy settings to the full SDK; Unicode source-ref values are retained.
+  Its syntax fence rejects the Framework reader's trailing-document,
+  trailing-comma and non-JSON-number extensions. Stock
+  .NET JSON reading and hashing require neither Python, UV, compilation nor
+  acquisition. The entry creates no state or process and does not authorize
+  publication: the ordinary Python SDK revalidates the accepted request before
+  installer execution. Only Dispatch currently vendors this optional entry.
 - `installation-context.ps1` is a thin PowerShell 5.1+/pwsh adapter to the
   same stdlib-only Python SDK. Setup can pass its prepared interpreter through
   `COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON`, an absolute executable path inherited

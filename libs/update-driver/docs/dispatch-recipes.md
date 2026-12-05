@@ -1,16 +1,24 @@
 # Dispatch recipe qualification
 
-## Current qualification hold
+## Current qualification boundary
 
 [Run 46867720965](https://github.com/ThomasMichon/copilot-extensions/actions/runs/46867720965)
 at `8b6c31ad780318e359b442132436af8842298a51` completed with 16 selected
 successes and eight failures; 81 unrelated jobs were skipped. It is not native
-acceptance. The current PowerShell SDK requires a prepared admission interpreter
-before the first-use front can acquire its foundation. That conflicts with this
-portfolio's original no-prepared-interpreter Windows cold boundary. Adopting a
-setup-owned admission prerequisite or supplying an SDK-owned Python-free
-admission route requires an explicit intent/design reconciliation; neither is
-silently substituted here.
+acceptance. Its Windows SDK admission failed before foundation acquisition
+because it required a prepared interpreter.
+
+The original no-prepared-interpreter contract is retained. The SDK now supplies
+an optional [cold first-use entry](../../installation-context/README.md) that
+proves the ungoverned legacy default and resolves installed GitHub provenance
+without an interpreter, compilation or writes. Existing authority stays with
+the full SDK rather than a second policy parser. Dispatch uses that entry
+before acquisition; ordinary Python admission still revalidates the request
+before installer execution. Sixteen direct SDK controls pass, including source
+parity, duplicate/conflicting declarations and untouched existing authority.
+The existing two exact-source comparison controls now enter the real native
+front without Python or UV. They and sixteen actual-prerequisite no-write
+controls pass. Fresh complete native qualification remains required.
 
 The independent POSIX prerequisite handoff and current WMI-control selection
 were corrected afterward. Their focused checks are not a replacement for a
