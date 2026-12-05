@@ -1,0 +1,9 @@
+{
+  "comment": "Recognize a coordinator launched through the leased test-lifecycle bootstrap wrapper.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

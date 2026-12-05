@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -57,6 +60,63 @@ def test_rejects_commands_that_only_mention_the_coordinator(cmdline: str) -> Non
 ])
 def test_accepts_exact_coordinator_launches(cmdline: str) -> None:
     assert is_coordinator_cmdline(cmdline)
+
+
+def _leased(*command: str, root: Path) -> list[str]:
+    from agent_procutil._daemon_instance_child import leased_python_command
+
+    return leased_python_command(list(command), bootstrap_root=root)[0]
+
+
+def test_leased_bootstrap_text_is_pinned_to_procutil() -> None:
+    from agent_procutil._daemon_instance_child import _BOOTSTRAP
+
+    from agent_dispatch.reap import _LEASED_BOOTSTRAP
+
+    assert _LEASED_BOOTSTRAP == _BOOTSTRAP
+
+
+@pytest.mark.parametrize("render", [
+    subprocess.list2cmdline,  # the quoted Windows command line
+    " ".join,  # a process listing that joins an argument vector unquoted
+])
+def test_recognizes_the_coordinator_behind_a_leased_bootstrap(
+    tmp_path: Path, render: Callable[[list[str]], str],
+) -> None:
+    root = tmp_path / "site-packages"
+    (root / "agent_procutil").mkdir(parents=True)
+    (root / "agent_procutil" / "_daemon_instance_child.py").write_text("")
+    argv = _leased(
+        sys.executable, "-X", f"{_MARKER}{tmp_path / 'apps'}",
+        "-m", "agent_dispatch", "serve", "--port", "7", root=root,
+    )
+    assert "-c" in argv
+    cmdline = render(argv)
+    assert is_coordinator_cmdline(cmdline)
+    assert coordinator_install_dir(cmdline) == str(tmp_path / "apps")
+    unrelated = render(_leased(sys.executable, "-m", "agent_dispatch", "supervise", "serve", root=root))
+    assert not is_coordinator_cmdline(unrelated)
+    other = render(_leased(sys.executable, "-m", "unrelated", "agent_dispatch", "serve", root=root))
+    assert not is_coordinator_cmdline(other)
+
+
+def test_only_the_exact_leased_bootstrap_is_accepted() -> None:
+    from agent_dispatch.reap import _LEASED_BOOTSTRAP
+
+    boot = f'"{_LEASED_BOOTSTRAP}"'
+    root = r"C:\py\Lib\site-packages"
+    launch = "-m agent_dispatch serve"
+    assert is_coordinator_cmdline(f"python.exe -c {boot} {root} {launch}")
+    for cmdline in (
+        f'python.exe -c "{_LEASED_BOOTSTRAP}; pass" {root} {launch}',
+        f"python.exe -c {boot} relative/root {launch}",
+        f"python.exe -c {boot}",
+        f"python.exe -cX {boot} {root} {launch}",
+        f"python.exe -c {boot} {root} -c {boot} {root} {launch}",
+        f"python.exe -c {boot} {root} -c pass agent_dispatch serve",
+        f"python.exe -c {boot} {root} -m agent_dispatch supervise serve",
+    ):
+        assert not is_coordinator_cmdline(cmdline), cmdline
 
 
 def test_install_marker_is_read_only_from_interpreter_options() -> None:

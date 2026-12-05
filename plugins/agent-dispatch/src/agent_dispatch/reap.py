@@ -27,8 +27,10 @@ Design:
   matched -- never the supervisor (``agent_dispatch supervise serve``), the
   scheduler (``agent_dispatch schedule serve``), a worker, or the ``_cutover``
   helper itself. Interpreter options are parsed: ``-m`` must name exactly
-  ``agent_dispatch``, ``-c`` never matches, and the first argument after the
-  module or ``agent-dispatch`` program must be exactly ``serve``.
+  ``agent_dispatch``, ``-c`` never matches (except the exact leased-process
+  bootstrap that a test-lifecycle lease wraps around a launch), and the first
+  argument after the module or ``agent-dispatch`` program must be exactly
+  ``serve``.
 - **One install home.** Only coordinators of the caller's install home are
   candidates (the ``-X agent_dispatch_install_dir`` marker, else an absolute
   program inside that home), so a cutover in one Manager-owned home never
@@ -42,7 +44,9 @@ Design:
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
+import posixpath
 import shlex
 import signal
 import subprocess
@@ -61,6 +65,13 @@ _ENUM_TIMEOUT_S = 15.0
 _COORD_NAMES = ("agent_dispatch", "agent-dispatch")
 # Windows launches add ``-X agent_dispatch_install_dir=<root>`` (procutil).
 _INSTALL_MARKER = "agent_dispatch_install_dir"
+# The exact inline program agent_procutil wraps around a launch whose daemon
+# instance is leased (a test lifecycle); pinned to procutil by a unit test.
+_LEASED_BOOTSTRAP = (
+    "import sys;sys.path.insert(0,sys.argv.pop(1));"
+    "from agent_procutil._daemon_instance_child import main;"
+    "sys.path.pop(0);main()"
+)
 
 # SIGTERM is cooperative on POSIX: a stuck or uninterruptible-IO process can
 # ignore it forever, leaving :func:`terminate_pid`'s caller believing it
@@ -127,6 +138,23 @@ def _install_marker(option: str) -> str | None:
     return value if sep and key == _INSTALL_MARKER else None
 
 
+def _leased_launch_rest(toks: list[str], start: int) -> list[str] | None:
+    """The launch arguments after a leased bootstrap beginning at ``start``.
+
+    ``-c <bootstrap> <absolute procutil root> <original arguments>`` is how a
+    leased launch is wrapped. The bootstrap must be the exact procutil program
+    (a single quoted token, or the same program split on whitespace by a
+    process listing) followed by an absolute root; anything else is ``None``.
+    """
+    for pieces in ([_LEASED_BOOTSTRAP], _LEASED_BOOTSTRAP.split()):
+        end = start + len(pieces)
+        if toks[start:end] != pieces or end >= len(toks):
+            continue
+        if ntpath.isabs(toks[end]) or posixpath.isabs(toks[end]):
+            return toks[end + 1:]
+    return None
+
+
 def _parse_coordinator(cmdline: str) -> _CoordinatorLaunch | None:
     """Parse an exact ``agent_dispatch serve`` launch, else ``None``.
 
@@ -135,18 +163,24 @@ def _parse_coordinator(cmdline: str) -> _CoordinatorLaunch | None:
     - ``<binstub agent_dispatch|agent-dispatch> serve ...``;
     - ``<python> [interpreter options] -m agent_dispatch serve ...``;
     - ``<python> [interpreter options] <script agent-dispatch> serve ...``
-      (a POSIX shebang binstub as shown by ``ps``).
+      (a POSIX shebang binstub as shown by ``ps``);
+    - any python shape above behind one exact leased-process bootstrap,
+      ``<python> [interpreter options] -c <bootstrap> <root> ...``, which
+      agent_procutil adds when the daemon instance carries a test lease.
 
     The subcommand must be the first argument after the program. Interpreter
     options are walked exactly: ``-X``/``-W``/``--check-hash-based-pycs``
-    consume their value, ``-c`` (inline code) and any other module reject, and
-    the first non-option token ends interpreter options. The
-    ``-X agent_dispatch_install_dir=<root>`` marker is captured only from
-    interpreter options, so program arguments can never spoof a home.
+    consume their value, ``-c`` (inline code other than that bootstrap) and any
+    other module reject, and the first non-option token ends interpreter
+    options. The ``-X agent_dispatch_install_dir=<root>`` marker is captured
+    only from interpreter options, so program arguments can never spoof a home.
     """
     if not cmdline:
         return None
-    toks = _split_cmdline(cmdline)
+    return _parse_tokens(_split_cmdline(cmdline), leased=False)
+
+
+def _parse_tokens(toks: list[str], *, leased: bool) -> _CoordinatorLaunch | None:
     if not toks:
         return None
     program = toks[0]
@@ -172,7 +206,10 @@ def _parse_coordinator(cmdline: str) -> _CoordinatorLaunch | None:
         while j < len(tok):
             flag = tok[j]
             if flag == "c":
-                return None
+                rest = None if leased or tok != "-c" else _leased_launch_rest(toks, i + 1)
+                if rest is None:
+                    return None
+                return _parse_tokens([*toks[:i], *rest], leased=True)
             if flag in ("m", "X", "W"):
                 attached = tok[j + 1:]
                 if attached:
