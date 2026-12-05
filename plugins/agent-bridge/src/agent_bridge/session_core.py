@@ -706,14 +706,14 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                     owned = cast("SessionManager", self)._holds_remote_ownership(pending)
                     if owned and not pending.event_log.attached(pending.subscriber_count):
                         # Retaining Host ownership: no reader holds a cursor this history could skip.
-                        self._restore_rows([row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
-                        installed = True
+                        installed = self._restore_rows(
+                            [row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
                     elif pending.event_log.retire_missing_source(prepared.target.cursor, refreshing=owned) \
                             and not owned:
                         self._sessions.pop(session_id)
                 elif current and prepared.row is not None:
-                    self._restore_rows([prepared.row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
-                    installed = True
+                    installed = self._restore_rows(
+                        [prepared.row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
             return installed
         if session_id is None:
             rows = self._db.list_sessions()
@@ -726,7 +726,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
     def _restore_rows(
         self, rows: list[dict[str, Any]], *, merge: bool, read_only: bool, prepared: InheritedRefresh | None = None,
         finish: bool = True,
-    ) -> None:
+    ) -> bool:
+        """Restore ``rows``; for a prepared refresh, return whether its history installed."""
         retained = self._db.gc_retained_relationship_session_ids() if prepared is None else set()
         now = time.time()
         for row in rows:
@@ -767,7 +768,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             if prepared is not None:
                 assert session.event_log is not None and prepared.history is not None and prepared.target is not None
                 if not session.event_log.refresh_subscribed_history(prepared.history, expected=prepared.target.cursor):
-                    return
+                    # A local append since capture (or a busy log) moved the cursor; a later pass retries fresh.
+                    return False
             session.name = row["name"]
             session.target = target
             session.agent_name = row.get("agent_name")
@@ -851,12 +853,13 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         log.info("Rehydrated %d sessions from DB", len(self._sessions))
 
         if read_only:
-            return
+            return prepared is not None
 
         try:
             self.gc(reason="startup")
         except Exception:
             log.warning("Startup GC failed", exc_info=True)
+        return False
 
     def gc(self, *, now: float | None = None, reason: str = "manual") -> dict[str, Any]:
         """Garbage-collect terminal/disconnected sessions and compact the DB.

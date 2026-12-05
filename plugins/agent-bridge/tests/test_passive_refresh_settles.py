@@ -194,6 +194,64 @@ async def test_a_failed_blocked_stop_settlement_is_finished_exactly_once_by_the_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["stop-token", None])
+async def test_a_local_append_during_preparation_leaves_the_refresh_pending_for_a_fresh_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str | None,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        sid = "stop-interrupted"
+        _create(db, sid, "running", tmp_path, blocker)
+        db.create_turn(sid, 0, "unfinished", time.time())
+        EventLog(db=db, session_id=sid).append("agent_message", {"text": "working"})
+        db.flush()
+        manager = _passive(db)
+        session = manager.get_session(sid)
+        assert session is not None and session.event_log is not None
+        # A blocked stop admits without claiming; an unblocked session claims the exited predecessor's Host.
+        _live_host(manager, sid, monkeypatch)
+        stale_log = session.event_log
+        prepare = passive_maintenance._prepare
+        raced: list[int] = []
+
+        def prepare_then_race(*args: object) -> object:
+            if not raced:
+                # A queue edit (e.g. remove_pending_prompt) lands after the cursor was captured.
+                raced.append(stale_log.append("prompt_removed", {"queue_id": 1}).id)
+            return prepare(*args)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(passive_maintenance, "_prepare", prepare_then_race)
+        released: list[str] = []
+        release = HostIndex.release
+
+        def spy_release(index: HostIndex, session_id: str, generation: str, **kw: object) -> bool:
+            released.append(session_id)
+            return release(index, session_id, generation, **kw)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(HostIndex, "release", spy_release)
+        await _own_maintenance(manager, passes=1)
+        assert raced, "the race must have been injected"
+        assert session.awaiting_maintenance_refresh, "an uninstalled history must leave the refresh pending"
+        assert released == ([] if blocker else [sid]), "claims of the abandoned preparation must be released"
+        row, turn = db.get_session(sid), db.get_turn(sid, 0)
+        assert row is not None and row["status"] == "running" and turn is not None and not turn["completed_at"]
+        assert [e.event for e in stale_log.get_events(0)] == ["agent_message", "prompt_removed"]
+        await _own_maintenance(manager)
+        assert not session.awaiting_maintenance_refresh
+        db.flush()
+        kinds = [event["event_type"] for event in db.get_events(sid)]
+        if blocker:
+            assert session.status == SessionStatus.STOPPED
+            assert kinds == ["agent_message", "prompt_removed", "turn_complete", "session_state_changed"]
+        else:
+            assert session.status == SessionStatus.RUNNING and manager._host_index.get(sid) is not None
+            assert kinds == ["agent_message", "prompt_removed"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reader", [False, True])
 async def test_rebuilt_history_under_a_live_host_is_installed_once_no_reader_holds_a_cursor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: bool,
