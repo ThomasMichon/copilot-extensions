@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import json
+from collections.abc import Callable
 from pathlib import Path
-import tomllib
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import tomllib
 
-from agent_vault import launch, service, service_generation as generation
+from agent_vault import launch, service
+from agent_vault import service_generation as generation
 
 
 def test_application_start_callback_budget_covers_generation_wait(
