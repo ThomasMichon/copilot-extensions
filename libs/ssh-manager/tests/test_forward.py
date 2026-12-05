@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+from typing import Any
 
 import pytest
 
@@ -25,15 +26,29 @@ class TestBuildForwardArgs:
         joined = " ".join(args)
         assert "ExitOnForwardFailure=yes" in joined
 
-    def test_drops_control_master_options(self) -> None:
+    @pytest.mark.parametrize("via", ["config", "caller"])
+    def test_forward_is_never_multiplexed(self, via: str) -> None:
+        options = {
+            "ControlMaster": "auto",
+            "ControlPath": "~/.ssh/cm-%r@%h:%p",
+            "ControlPersist": "yes",
+            "StrictHostKeyChecking": "no",
+        }
         cfg = SSHConfig(
             host_alias="cs.foo",
-            extra_options={"ControlMaster": "auto", "StrictHostKeyChecking": "no"},
+            extra_options=options if via == "config" else {},
         )
-        args = build_forward_ssh_args(cfg, 1, 2)
-        joined = " ".join(args)
-        assert "ControlMaster" not in joined
-        assert "StrictHostKeyChecking=no" in joined
+        args = build_forward_ssh_args(
+            cfg, 1, 2, extra_options=options if via == "caller" else None,
+        )
+        control = [
+            value for flag, value in zip(args, args[1:], strict=False)
+            if flag == "-o" and value.lower().startswith("control")
+        ]
+        # Explicit and first, so neither ssh_config nor an option map can
+        # make the forward a master or a client of a shared socket.
+        assert control == ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"]
+        assert "StrictHostKeyChecking=no" in args
 
     def test_custom_remote_host_and_extra_opts(self) -> None:
         cfg = SSHConfig(host_alias="box")
@@ -118,10 +133,10 @@ class _FakeProc:
 
 @pytest.mark.asyncio
 class TestLocalForwardLifecycle:
-    async def test_establish_success(self, monkeypatch) -> None:
+    async def test_establish_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         proc = _FakeProc(returncode=None)
 
-        async def fake_spawn(*a, **k):
+        async def fake_spawn(*a: Any, **k: Any) -> Any:
             return proc, None
 
         monkeypatch.setattr("ssh_manager.proxy.spawn_in_kill_on_close_job",
@@ -134,19 +149,19 @@ class TestLocalForwardLifecycle:
         assert port == 49999
         assert fwd.is_alive
 
-    async def test_establish_retries_then_succeeds(self, monkeypatch) -> None:
+    async def test_establish_retries_then_succeeds(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # First spawned proc "dies" (returncode set) so establish retries.
         procs = [_FakeProc(returncode=1), _FakeProc(returncode=None)]
         calls = {"n": 0}
 
-        async def fake_spawn(*a, **k):
+        async def fake_spawn(*a: Any, **k: Any) -> Any:
             p = procs[calls["n"]]
             calls["n"] += 1
             return p, None
 
         accepts = {"n": 0}
 
-        async def fake_accept(port):
+        async def fake_accept(port: Any) -> Any:
             # Only the second (live) proc's port accepts.
             accepts["n"] += 1
             return calls["n"] == 2
@@ -163,11 +178,11 @@ class TestLocalForwardLifecycle:
         assert port > 0
         assert calls["n"] == 2  # retried once
 
-    async def test_establish_raises_when_never_ready(self, monkeypatch) -> None:
-        async def fake_spawn(*a, **k):
+    async def test_establish_raises_when_never_ready(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def fake_spawn(*a: Any, **k: Any) -> Any:
             return _FakeProc(returncode=None), None
 
-        async def never(port):
+        async def never(port: Any) -> Any:
             return False
 
         monkeypatch.setattr("ssh_manager.proxy.spawn_in_kill_on_close_job",
@@ -181,8 +196,8 @@ class TestLocalForwardLifecycle:
         with pytest.raises(ConnectionError):
             await fwd.establish()
 
-    async def test_refresh_reuses_port(self, monkeypatch) -> None:
-        async def fake_spawn(*a, **k):
+    async def test_refresh_reuses_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def fake_spawn(*a: Any, **k: Any) -> Any:
             return _FakeProc(returncode=None), None
 
         monkeypatch.setattr("ssh_manager.proxy.spawn_in_kill_on_close_job",
@@ -195,8 +210,8 @@ class TestLocalForwardLifecycle:
         p2 = await fwd.refresh()
         assert p1 == p2
 
-    async def test_cancel_idempotent(self, monkeypatch) -> None:
-        async def fake_spawn(*a, **k):
+    async def test_cancel_idempotent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def fake_spawn(*a: Any, **k: Any) -> Any:
             return _FakeProc(returncode=None), None
 
         monkeypatch.setattr("ssh_manager.proxy.spawn_in_kill_on_close_job",
