@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -279,6 +280,74 @@ def test_shutdown_cancels_in_flight_deferred_reattach_before_releasing_claims(
         assert _wait(lambda: client.get("/health").json()["sessions_loaded"] is True)
         assert events == ["reattach"]  # loaded and serving; the reattach is in flight
     assert events == ["reattach", "reattach-cancelled", "release"]
+
+
+def test_deferred_load_keeps_the_event_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+) -> None:
+    original = SessionManager._rehydrate
+    loading, release = threading.Event(), threading.Event()
+
+    def slow_rehydrate(self: SessionManager, *args: Any, **kwargs: Any) -> None:
+        loading.set()
+        release.wait(10)  # stands in for a large history or startup VACUUM
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SessionManager, "_rehydrate", slow_rehydrate)
+    _seed(tmp_path / "test.db")
+    _write_routing(_runtime_root(), _endpoint(os.getpid(), PORT))
+    app = _app(tmp_path, passive=True)
+    with _client(app) as client:
+        assert loading.wait(10)
+        started = time.monotonic()
+        health = client.get("/health").json()
+        refused = client.get("/api/v1/sessions/s1")
+        elapsed = time.monotonic() - started
+        release.set()
+        assert elapsed < 2.0
+        assert health["sessions_loaded"] is False
+        assert refused.status_code == 503 and refused.json()["code"] == "sessions_loading"
+        assert _wait(lambda: client.get("/health").json()["sessions_loaded"] is True)
+        _assert_cold_started(app.state.db)
+        assert client.get("/api/v1/sessions/s1").status_code == 200
+        assert reattach_calls == [1]
+
+
+def test_close_waits_for_the_load_thread(
+    unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+) -> None:
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    original = unloaded._rehydrate
+    loading, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def slow_rehydrate(*args: Any, **kwargs: Any) -> None:
+        loading.set()
+        release.wait(10)
+        original(*args, **kwargs)
+        finished.set()
+
+    monkeypatch.setattr(unloaded, "_rehydrate", slow_rehydrate)
+    deferred = DeferredColdStart(unloaded, Path("unused"), PORT)
+
+    async def scenario() -> tuple[bool, bool, bool]:
+        loader = asyncio.ensure_future(deferred.ensure_loaded())
+        assert await asyncio.to_thread(loading.wait, 10)
+        bystander = asyncio.ensure_future(deferred.ensure_loaded())
+        await asyncio.sleep(0)
+        bystander.cancel()
+        await asyncio.wait([bystander])
+        assert bystander.cancelled() and not loader.done()  # a caller's own cancel propagates
+        closer = asyncio.ensure_future(deferred.close())
+        await asyncio.sleep(0.2)
+        waiting = not closer.done()
+        release.set()
+        await closer
+        return waiting, finished.is_set(), await loader
+
+    waiting, done, loaded = asyncio.run(scenario())
+    assert waiting and done  # close() outwaited the load thread
+    assert loaded is False  # the caller sees "not loaded", not a cancellation
+    assert not deferred.loaded and unloaded.list_sessions() == [] and reattach_calls == []
 
 
 def test_deferred_load_never_starts_while_shutting_down(

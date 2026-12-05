@@ -6,6 +6,14 @@ the predecessor still serves. Instead the passive frontend starts unloaded,
 refuses session requests with the retryable drain error, and runs the
 ordinary cold start once the routing table names it active and any previous
 frontend has exited.
+
+The load reads and normalizes the database in a worker thread so ``/health``
+and the retryable refusals keep answering. It restores into a private table
+(the database is thread-safe; fresh ``Session`` and ``EventLog`` objects bind
+to no loop), and the event loop then publishes that table and binds consumer
+telemetry. The Host index refresh and the Session-Host reattach stay on the
+loop. Session maintenance is gated on ``settled``, so nothing else touches the
+session table while the worker runs.
 """
 
 from __future__ import annotations
@@ -30,7 +38,7 @@ from .sessions_loading import RETRY_AFTER_S, SESSIONS_LOADING_CODE, SESSIONS_LOA
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from .session_manager import SessionManager
+    from .session_manager import Session, SessionManager
 
 log = logging.getLogger("agent-bridge")
 
@@ -101,6 +109,7 @@ class DeferredColdStart:
         self._warned = False
         self._rehydrated = False
         self._task: asyncio.Task[bool] | None = None
+        self._worker: asyncio.Future[dict[str, Session]] | None = None
         self._reattach: asyncio.Future[int] | None = None
 
     @property
@@ -116,13 +125,18 @@ class DeferredColdStart:
             return False
         if self._task is None or self._task.done():
             self._task = asyncio.ensure_future(self._attempt())
-        return await asyncio.shield(self._task)
+        task = self._task
+        # ``wait`` neither cancels the load when this caller is cancelled nor
+        # raises when close() cancelled the load.
+        await asyncio.wait([task])
+        return False if task.cancelled() else task.result()
 
     async def close(self) -> None:
         """Cancel and await an in-flight load and its Session-Host reattach.
 
         Shutdown calls this before detaching sessions and releasing host
-        claims, so the reattach cannot claim a Host after the release.
+        claims, so the reattach cannot claim a Host after the release. A load
+        thread cannot be cancelled, so this also waits for it to finish.
         Idempotent; a no-op when nothing was started.
         """
         self._closed = True
@@ -131,6 +145,11 @@ class DeferredColdStart:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        worker = self._worker
+        if worker is not None:
+            await asyncio.wait([worker])
+            if not worker.cancelled():
+                worker.exception()  # a load failure was already reported
 
     def _stopping(self) -> bool:
         return self._closed or self._shutting_down()
@@ -161,8 +180,13 @@ class DeferredColdStart:
                 index = getattr(mgr, "_host_index", None)
                 if index is not None:
                     index.refresh()
-                mgr._rehydrate()
-                for session in mgr.list_sessions():
+                self._worker = asyncio.ensure_future(asyncio.to_thread(_load, mgr))
+                staged = await asyncio.shield(self._worker)
+                if self._stopping():
+                    self.reason = "shutting down"
+                    return False
+                mgr._sessions.update(staged)
+                for session in staged.values():
                     consumer_telemetry.bind(mgr, session)
             except Exception as exc:  # stay unloaded and retry
                 mgr._sessions.clear()
@@ -182,6 +206,13 @@ class DeferredColdStart:
         self.reason = None
         log.info("Passive frontend owns session maintenance; sessions loaded")
         return True
+
+
+def _load(mgr: SessionManager) -> dict[str, Session]:
+    """The ordinary destructive rehydrate, restored into a private table."""
+    staged: dict[str, Session] = {}
+    mgr._rehydrate(into=staged)
+    return staged
 
 
 def _log_reattach(task: asyncio.Future[int]) -> None:

@@ -661,7 +661,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
     _session_metadata_in_use = staticmethod(Session.metadata_in_use)
 
     def _rehydrate(
-        self, *, read_only: bool = False, merge: bool = False,
+        self, *, read_only: bool = False, merge: bool = False, into: dict[str, Session] | None = None,
         session_id: str | None = None, prepared: InheritedRefresh | None = None,
     ) -> None:
         """Reload session metadata from DB on startup.
@@ -703,11 +703,10 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         else:
             row = self._db.get_session(session_id)
             rows = [row] if row is not None else []
-        self._restore_rows(rows, merge=merge, read_only=read_only)
+        self._restore_rows(rows, merge=merge, read_only=read_only, into=into)
 
-    def _restore_rows(
-        self, rows: list[dict[str, Any]], *, merge: bool, read_only: bool, prepared: InheritedRefresh | None = None,
-    ) -> None:
+    def _restore_rows(self, rows: list[dict[str, Any]], *, merge: bool, read_only: bool,
+                      prepared: InheritedRefresh | None = None, into: dict[str, Session] | None = None) -> None:
         retained = self._db.gc_retained_relationship_session_ids() if prepared is None else set()
         now = time.time()
         for row in rows:
@@ -859,19 +858,20 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             session.usage_model = row.get("usage_model")
             session.last_usage_at = row.get("last_usage_at")
 
-            self._sessions[sid] = session
+            (self._sessions if into is None else into)[sid] = session  # a deferred load publishes later
 
-        log.info("Rehydrated %d sessions from DB", len(self._sessions))
+        log.info("Rehydrated %d sessions from DB", len(self._sessions if into is None else into))
 
         if read_only:
             return
 
         try:
-            self.gc(reason="startup")
+            self.gc(reason="startup", sessions=into)
         except Exception:
             log.warning("Startup GC failed", exc_info=True)
 
-    def gc(self, *, now: float | None = None, reason: str = "manual") -> dict[str, Any]:
+    def gc(self, *, now: float | None = None, reason: str = "manual",
+           sessions: dict[str, Session] | None = None) -> dict[str, Any]:
         """Garbage-collect terminal/disconnected sessions and compact the DB.
 
         Prunes the bridge's relay metadata (session row + turns + events +
@@ -919,7 +919,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         for sid in eligible:
             # Safety: never prune a session whose client is still running,
             # even if its persisted status looks terminal.
-            sess = self._sessions.get(sid)
+            sess = (self._sessions if sessions is None else sessions).get(sid)
             if sess is not None and sess.client and sess.client.is_running:
                 continue
             try:
@@ -927,7 +927,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             except Exception:
                 log.warning("GC: failed to prune session %s", sid, exc_info=True)
                 continue
-            self._sessions.pop(sid, None)
+            (self._sessions if sessions is None else sessions).pop(sid, None)
             pruned.append(sid)
 
         result["pruned"] = pruned
