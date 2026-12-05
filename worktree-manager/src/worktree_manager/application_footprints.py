@@ -18,12 +18,16 @@ import stat
 import subprocess
 import sys
 import time
-import tomllib
 from typing import Any
 from typing import cast
 import uuid
 
 import agent_procutil
+
+try:  # tomllib is stdlib on 3.11+; tomli backports it for 3.10.
+    tomllib = importlib.import_module("tomllib")
+except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
+    tomllib = importlib.import_module("tomli")
 
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _VERSION = re.compile(r"[0-9][A-Za-z0-9._+-]*")
