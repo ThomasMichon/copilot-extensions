@@ -667,20 +667,19 @@ def test_invalid_outer_deadline_does_not_start_contributors(
     assert writer._run_contributor(tmp_path, "emit-command-catalog", b"{}", cwd=tmp_path) == ""
 
 
-def test_hook_and_projection_contracts() -> None:
+def test_hook_and_rule_contracts() -> None:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
     assert entries == []
     assert "write-session-guidance" not in json.dumps(entries)
     assert (_PLUGIN / "scripts" / "write_session_guidance.py").is_file()
 
-    declaration = json.loads(
-        (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
-    )
-    assert declaration["projections"][0]["legacyMarkers"] == []
-    pointer = (
-        _PLUGIN / "instructions" / "session-guidance.instructions.md"
-    ).read_text(encoding="utf-8")
+    assert not (_PLUGIN / "instruction-projections.json").exists()
+    assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
+    pointer = (_PLUGIN / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
+    assert pointer.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in pointer
+    assert "](" not in pointer
     assert "already-disclosed session folder" in pointer
     assert "instructions/agent-ssh/session-guidance.instructions.md" in pointer
     assert "~/.copilot/session-state" not in pointer

@@ -125,7 +125,7 @@ def test_wrapper_writes_exact_session_file(tmp_path: Path) -> None:
     assert _target(home).is_file()
 
 
-def test_hook_and_projection_contracts() -> None:
+def test_hook_and_rule_contracts() -> None:
     hooks = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
     assert entries == []
@@ -136,13 +136,12 @@ def test_hook_and_projection_contracts() -> None:
     )
     assert declaration["contributors"] == []
     assert declaration["sessionStart"]["context"] == "none"
-    projection = json.loads(
-        (PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
-    )
-    assert projection["projections"][0]["legacyMarkers"] == []
-    pointer = (PLUGIN / "instructions" / "session-guidance.instructions.md").read_text(
-        encoding="utf-8"
-    )
+    assert not (PLUGIN / "instruction-projections.json").exists()
+    assert not (PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
+    pointer = (PLUGIN / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
+    assert pointer.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in pointer
+    assert "](" not in pointer
     assert "already-disclosed session folder" in pointer
     assert "instructions/agent-vault/session-guidance.instructions.md" in pointer
     assert ".local/bin/agent-vault" in pointer

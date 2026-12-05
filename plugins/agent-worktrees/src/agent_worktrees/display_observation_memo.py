@@ -54,7 +54,7 @@ from . import git_classification_memo as _refs
 from . import git_ops, push_timeout, sessions_messages
 from .git_state_types import WorktreeState, WorktreeStateInfo, _GitProbeOptions
 
-MAX_ENTRIES = 256
+MAX_ENTRIES = 4096
 #: Activity newer than this keeps an idle record ``HOT``.
 RECENT_SECONDS = 900.0
 #: Activity newer than this (but not recent) makes a record ``WARM``.
@@ -121,6 +121,7 @@ class _Entry:
     value: Any
     stored_at: float
     verified_at: float
+    provisional_max_age: float | None = None
 
 
 _SCOPE: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar(
@@ -130,29 +131,82 @@ _lock = threading.Lock()
 _entries: collections.OrderedDict[tuple[Any, ...], _Entry] = collections.OrderedDict()
 
 
+def _active_claimed_ids(records: Iterable[Any], active_ids: set[str]) -> set[str]:
+    """Return same-project, same-machine worktree IDs owned by unsettled claims of active records."""
+    if not active_ids:
+        return set()
+    from . import tracking
+
+    claimed: set[str] = set()
+    for record in records:
+        if record.worktree_id not in active_ids:
+            continue
+        record_repo = getattr(record, "repo", None)
+        record_machine = getattr(record, "execution_machine", None)
+        for claim in getattr(record, "resources", ()) or ():
+            if getattr(claim, "kind", None) != "worktree" or not getattr(claim, "is_unsettled", False):
+                continue
+            parsed = tracking.parse_claim_ref(getattr(claim, "ref", ""))
+            if parsed is None or not parsed.worktree_id:
+                continue
+            if parsed.project and record_repo and parsed.project != record_repo:
+                continue
+            if parsed.machine and record_machine and parsed.machine != record_machine:
+                continue
+            claimed.add(parsed.worktree_id)
+    return claimed
+
+
 def tiers(
     records: Iterable[_Record],
     session_ctx: Any,
     mux_map: Mapping[str, Any] | None,
     *,
     now: datetime | None = None,
+    bridge_live_wts: Iterable[str] = (),
+    bare_orphan_wts: Iterable[str] = (),
+    claimed_worktree_ids: Iterable[str] = (),
+    unobserved_mux_ids: Iterable[str] = (),
 ) -> dict[str, Tier]:
     """Assign each record the reuse tier its current demand warrants.
+
+    Active worktrees (live mux, live session/pid-lock, live ACP/bridge, or
+    unobservable session path) plus worktrees owned as unsettled ``worktree``
+    claims of active worktrees are ``HOT``. Worktrees whose mux observation
+    was individually unavailable also stay ``HOT``. Everything else cools to
+    ``WARM`` or ``DORMANT`` so cold worktrees do not continuously re-run Git
+    probes.
 
     ``mux_map`` is ``None`` when attachment could not be observed; every
     record is then ``HOT``.
     """
     current = now or datetime.now(timezone.utc)
-    result: dict[str, Tier] = {}
-    for record in records:
+    record_list = list(records)
+    bridge_live = set(bridge_live_wts)
+    bare_orphans = set(bare_orphan_wts)
+    unobserved_mux = set(unobserved_mux_ids)
+    active_ids: set[str] = set()
+    for record in record_list:
         path = (record.worktree_path or "").rstrip("/\\")
         mux = None if mux_map is None else mux_map.get(record.worktree_id)
         if (
             mux_map is None
             or session_ctx.active_sessions.get(path)
             or path in session_ctx.unavailable_paths
+            or record.worktree_id in bridge_live
+            or record.worktree_id in bare_orphans
             or (mux is not None and mux.exists and mux.clients != 0)
         ):
+            active_ids.add(record.worktree_id)
+    hot_ids = (
+        active_ids | unobserved_mux | set(claimed_worktree_ids)
+        | _active_claimed_ids(record_list, active_ids)
+    )
+
+    result: dict[str, Tier] = {}
+    for record in record_list:
+        path = (record.worktree_path or "").rstrip("/\\")
+        if record.worktree_id in hot_ids:
             result[record.worktree_id] = HOT
             continue
         if record.status in _DORMANT_STATUSES:
@@ -223,7 +277,9 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
         active = _is_active(worktree_path, active_paths)
         upstream = f"{remote}/{default_branch}"
         memo_key = ("classify", worktree_path, branch, remote, default_branch, active)
-        if not fresh:
+        if fresh:
+            _refs.clear_cherry_backoff(worktree_path)
+        else:
             hit = _lookup(
                 memo_key, selected, lambda: _classify_stamp(path, active, upstream),
                 dirty_count=None if active else (
@@ -237,11 +293,15 @@ def classifier(worktree_id: str, *, fetch: bool) -> Callable[..., WorktreeStateI
         with _refs.reuse_verdict() as verdict:
             info = compute()
         if (
-            verdict.reusable and before is not None and info.state in _STORABLE
+            (verdict.reusable or verdict.provisional_ttl is not None)
+            and before is not None and info.state in _STORABLE
             and before.short is not _UNMODELLED and info.current_branch == before.short
             and _classify_stamp(path, active, upstream) == before
         ):
-            _store(memo_key, before, dataclasses.replace(info))
+            _store(
+                memo_key, before, dataclasses.replace(info),
+                provisional_max_age=None if verdict.reusable else verdict.provisional_ttl,
+            )
         return info
 
     return classify
@@ -301,7 +361,10 @@ def _lookup(
         entry = _entries.get(memo_key)
         if entry is None:
             return None
-        if now - entry.stored_at >= (tier.max_age if max_age is None else max_age):
+        effective_max = tier.max_age if max_age is None else max_age
+        if entry.provisional_max_age is not None:
+            effective_max = min(effective_max, entry.provisional_max_age)
+        if now - entry.stored_at >= effective_max:
             del _entries[memo_key]
             return None
     current = stamp()
@@ -322,10 +385,13 @@ def _lookup(
     return entry.value
 
 
-def _store(memo_key: tuple[Any, ...], stamp: _Stamp, value: Any) -> None:
+def _store(
+    memo_key: tuple[Any, ...], stamp: _Stamp, value: Any,
+    *, provisional_max_age: float | None = None,
+) -> None:
     now = _clock()
     with _lock:
-        _entries[memo_key] = _Entry(stamp, value, now, now)
+        _entries[memo_key] = _Entry(stamp, value, now, now, provisional_max_age=provisional_max_age)
         _entries.move_to_end(memo_key)
         while len(_entries) > MAX_ENTRIES:
             _entries.popitem(last=False)

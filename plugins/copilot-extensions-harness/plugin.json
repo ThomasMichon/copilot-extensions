@@ -1,7 +1,7 @@
 {
   "name": "copilot-extensions-harness",
   "description": "Consumer awareness and diagnosis for copilot-extensions. Identifies installed artifact ownership, prohibits package-code monkey-patching, and limits authorized local repair to the selected installer's canonical result. Dependency failures do not authorize source contributions or upstream publication.",
-  "version": "0.1.37-dev1",
+  "version": "0.1.38-dev1",
   "runtimeScope": "none",
   "author": {
     "name": "Thomas Michon"

@@ -1,4 +1,4 @@
-"""Actual projection and skill discovery omit arbitrary delegation policy."""
+"""Ambient rules and skill discovery omit arbitrary delegation policy."""
 
 from pathlib import Path
 import sys
@@ -9,9 +9,10 @@ SCRIPTS = PLUGIN.parent / "customizing-copilot/skills/reviewing-customizations/s
 sys.path.insert(0, str(SCRIPTS))
 import instruction_projections as projections  # noqa: E402
 import scan_skills  # noqa: E402
+from rule_contract import read_rule_body  # noqa: E402
 
 
-def test_projection_consumer_keeps_scoped_modules_without_delegation_policy(tmp_path: Path) -> None:
+def test_ambient_rules_keep_scoped_modules_without_delegation_policy(tmp_path: Path) -> None:
     source = SimpleNamespace(
         origin="copilot-extensions/agent-conduct-guidance",
         payload_root=PLUGIN, skills_root=PLUGIN / "skills",
@@ -20,16 +21,18 @@ def test_projection_consumer_keeps_scoped_modules_without_delegation_policy(tmp_
     result = projections.Result(operation="test")
     specs, unknown = projections._load_specs(tmp_path, [source], result)
     assert not unknown and result.blocking == 0, result.findings
-    assert {spec.source_id for spec in specs} == {
+    # Every ambient module now ships as an always-applied plugin rule.
+    assert specs == []
+    rule_ids = {path.stem for path in (PLUGIN / "rules").glob("*.mdc")}
+    assert rule_ids == {
         "charter-boundary", "useful-autonomy", "question-framing", "maintenance-standby", "elevation-fallback",
         "multi-agent-rules-of-engagement", "process-hygiene-fallback",
         "scratch-space-fallback", "secret-masking-fallback", "blocker-review-fallback",
     }
-    for spec in specs:
-        rendered = projections.render_projection(spec)
-        assert rendered.fallback_content is not None
-        assert b"delegating-work" not in rendered.fallback_content
-        assert b"resolve-model-routing" not in rendered.fallback_content
+    for rule_id in rule_ids:
+        body = read_rule_body(rule_id)
+        assert "delegating-work" not in body
+        assert "resolve-model-routing" not in body
 
 
 def test_assignment_discovery_is_explicit_not_generic_research_or_model_choice() -> None:

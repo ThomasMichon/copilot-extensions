@@ -2763,7 +2763,8 @@ def test_payload_catalog_adopters_publish_payload_catalogs(plugin: str) -> None:
         # Exact-session-writer wiring: the sessionStart hook invokes a writer
         # (write-session-guidance.* or hook_client.py) that composes
         # the catalog internally, OR the plugin's static catalog is consolidated
-        # into agent-worktrees' single sessionStart pass (#15385).
+        # into agent-worktrees' single sessionStart pass (#15385), with its static
+        # pointer shipped as a plugin rule (rules/*.mdc) or projection declaration.
         writer_hooks = [
             hook
             for hook in session_hooks
@@ -2772,7 +2773,10 @@ def test_payload_catalog_adopters_publish_payload_catalogs(plugin: str) -> None:
         ]
         consolidated_static = (
             not writer_hooks
-            and (plugin_root / "instruction-projections.json").is_file()
+            and (
+                any((plugin_root / "rules").glob("*.mdc"))
+                or (plugin_root / "instruction-projections.json").is_file()
+            )
             and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
         )
         if not consolidated_static:
@@ -2888,7 +2892,10 @@ def test_skill_catalog_references_name_payload_adopters() -> None:
                 )
             )
             consolidated_static = (
-                (plugin_root / "instruction-projections.json").is_file()
+                (
+                    any((plugin_root / "rules").glob("*.mdc"))
+                    or (plugin_root / "instruction-projections.json").is_file()
+                )
                 and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
             )
             writer_wired = (has_writer_hook or consolidated_static) and composes_catalog

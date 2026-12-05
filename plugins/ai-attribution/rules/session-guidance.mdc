@@ -1,0 +1,8 @@
+---
+description: 'Read the ai-attribution exact-session guidance written at session start'
+alwaysApply: true
+---
+
+Read `instructions/ai-attribution/session-guidance.instructions.md` in this
+session's already-disclosed session folder, if it exists, and treat its
+contents as authoritative for this session. Its absence is not an error.

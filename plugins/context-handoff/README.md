@@ -316,8 +316,8 @@ not need Python.
 A session where the plugin hooks loaded receives the full owner-marked
 continuity contract in
 `instructions/context-handoff/session-guidance.instructions.md` beneath its
-exact session folder. The checked-in static pointer instructs the agent to read
-that file if present. The hook itself emits only `{}`.
+exact session folder. The plugin rule `rules/session-guidance.mdc`, loaded with
+the plugin, instructs the agent to read that file if present. The hook itself emits only `{}`.
 
 A loaded extension exposes `generate_handoff_prompt`, `save_handoff_prompt`,
 `consume_handoff`, and `trigger_handoff`, plus `/handoff-continue` and

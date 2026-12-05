@@ -41,6 +41,8 @@ jobs:
       - name: Pin uv to .python-version
         uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Current roster, cold bootstrap and native API/CLI recovery
         run: >-
           python tools/run-plugin-tests.py agent-worktrees
@@ -70,6 +72,8 @@ jobs:
       - name: Pin uv to .python-version
         uses: ./.github/actions/pin-uv-python
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Current roster, cold bootstrap and native API/CLI recovery
         run: >-
           python tools/run-plugin-tests.py agent-worktrees

@@ -96,15 +96,15 @@ information does not select models or delegation strategies.
 
 ## Other files, reload and exclusions
 
-The plugin's authored instruction templates, skill markdown,
-`instruction-projections.json`, `plugin.json` and emitted session guidance are
+The plugin's authored rules (`rules/*.mdc`), skill markdown, `plugin.json` and
+emitted session guidance are
 versioned payload configuration, not operator preference layers. The
 per-machine maintenance notice `~/.copilot-extensions/maintenance.json` is
 owned operational state; its version/status/owner/start/summary fields never
 become routing preferences or new authority.
 
 The resolver reads configuration on each invocation; an emitted guidance body
-or current session projection is a launch-time snapshot, not a hot reload.
+or loaded plugin rule is a launch-time snapshot, not a hot reload.
 Changing routing does not install a runtime, start a service, fetch credentials,
 publish evidence or mutate a trust folder. Keep private evidence references,
 operator model histories, credentials and machine-identifying state out of

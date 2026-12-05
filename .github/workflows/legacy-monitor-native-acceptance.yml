@@ -48,6 +48,8 @@ jobs:
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Qualify native Bash parameter boundaries and protected-anchor routing
         env:
           AGENT_WORKTREES_REQUIRE_NATIVE_BASH: "1"

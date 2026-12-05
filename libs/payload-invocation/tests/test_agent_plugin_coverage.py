@@ -133,11 +133,16 @@ def test_runtime_agent_plugins_bootstrap_and_write_their_command_glossary() -> N
             )
         # Plugins whose static command catalog is consolidated into agent-worktrees'
         # single sessionStart pass retire their own per-plugin write-session-guidance hook
-        # and ship a declarative instruction-projections.json instead (#15385).
+        # and ship their static guidance declaratively instead (#15385): either as
+        # always-applied plugin rules (rules/*.mdc) or, for checked-in fallbacks,
+        # an instruction-projections.json declaration.
         consolidated_static = (
             name != "agent-worktrees"
             and not command_hooks
-            and (plugin / "instruction-projections.json").is_file()
+            and (
+                any((plugin / "rules").glob("*.mdc"))
+                or (plugin / "instruction-projections.json").is_file()
+            )
             and (REPO / "plugins" / "agent-worktrees" / "scripts" / "session_catalog_consolidator.py").is_file()
         )
         if consolidated_static:

@@ -23,6 +23,7 @@ from .worktrees_runtime import CONTRACT_VERSION, request_selection
 
 READ_TIMEOUT = 1.0
 RECOVERY_WAIT = 0.5
+WAIT_TIMEOUT = 60.0
 
 
 class ResidentRecoveryPending(ProjectionUnavailable):
@@ -228,27 +229,40 @@ def saved_result(request: dict[str, Any], reason: str, *, db_path: Path | None =
 
 
 def _wait_current(request: dict[str, Any], *, recover: bool) -> dict[str, Any]:
-    """Wait for usable resident data; the invoking process owns overall lifetime."""
+    """Wait for usable resident data up to :data:`WAIT_TIMEOUT` seconds."""
     request_selection(request)
+    deadline = time.monotonic() + WAIT_TIMEOUT
     next_recovery = 0.0
     delay = 0.05
+    last_reason: str | None = None
     while True:
         try:
             result = _resident(request)
-        except (_ResidentRetryable, TimeoutError):
-            pass
-        except ConnectionError:
+        except (_ResidentRetryable, TimeoutError) as exc:
+            last_reason = str(exc) or type(exc).__name__
+        except ConnectionError as exc:
             from . import status_monitor_runtime as monitor
 
+            last_reason = str(exc) or type(exc).__name__
             now = time.monotonic()
             if recover and now >= next_recovery and monitor._status_monitor_enabled():
                 # The existing owner checks live identity and coalesces startup.
                 next_recovery = now + 5.0
                 monitor._ensure_status_monitor()
         else:
-            if result.get("availability") is None:
+            availability = result.get("availability")
+            if availability is None:
                 return result
-        time.sleep(delay)
+            if isinstance(availability, dict) and isinstance(availability.get("reason"), str):
+                last_reason = availability["reason"]
+            else:
+                last_reason = "current roster is stale"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProjectionUnavailable(
+                f"timed out waiting for current roster: {last_reason or 'resident unavailable'}"
+            )
+        time.sleep(min(delay, remaining))
         delay = min(delay * 2, 1.0)
 
 

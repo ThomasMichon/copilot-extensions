@@ -70,8 +70,8 @@ Do not recreate an agent, combine charters or rewrite historical records for
 this naming change. Until the new payload is available, retain the existing
 owner rather than attempting an unsupported invocation.
 
-A static [progress instruction](instructions/progress.instructions.md) gives
-every agent in a consuming repository the worker-side kernel: name the unmet
+A static [progress rule](rules/progress.mdc), loaded with the plugin, gives
+every agent the worker-side kernel: name the unmet
 acceptance criterion, prefer a discriminating experiment over a rerun, save the
 parent return before a detour, and deliver once the actual gates pass.
 
@@ -256,8 +256,7 @@ references where available, and a private writable report home.
 | `skills/maintain-agent-infrastructure/SKILL.md` | Worktree-owned infrastructure maintenance runbook |
 | `skills/maintain-agent-infrastructure/assets/CHARTER.md` | Bounded authority, target scope, rollout/recovery and continuity template |
 | `skills/maintain-agent-infrastructure/references/rollout-and-recovery.md` | Release/install evidence, dependency checks, host-ready handback and the maintenance-window protocol |
-| `instructions/progress.instructions.md` | Static worker-side progress guidance |
-| `instruction-projections.json` | Managed instruction delivery declaration |
+| `rules/progress.mdc` | Always-applied worker-side progress rule, loaded with the plugin |
 | `tests/` | Guidance regressions and offline topology behavior/CLI tests, not live fleet qualification |
 
 ## Troubleshooting, contributing & issues

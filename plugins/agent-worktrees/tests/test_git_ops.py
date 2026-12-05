@@ -529,6 +529,152 @@ class TestPushTimeout:
         assert "timed out after 180s" in result.stderr
 
 
+@pytest.mark.parametrize("cherry_behavior,upstream_matches,expected_state", [
+    ("landed", False, WorktreeState.COMPLETED),
+    ("timeout", True, WorktreeState.COMPLETED),
+    ("timeout", False, WorktreeState.WIP),
+])
+def test_classify_bounds_git_cherry_when_far_behind_and_preserves_landed_or_tree_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    cherry_behavior: str, upstream_matches: bool, expected_state: WorktreeState,
+) -> None:
+    from agent_worktrees import git_ops as go
+
+    (tmp_path / ".git").mkdir()
+    calls: list[tuple[str, float | None]] = []
+    base = "1" * 40
+    blob = "2" * 40
+    other = "3" * 40
+
+    def fake_git(*args: str, **kwargs: typing.Any) -> _GitResult:
+        cmd = args[1] if args and args[0] == "--no-pager" else (args[0] if args else "")
+        calls.append((cmd, kwargs.get("timeout")))
+        if cmd == "rev-parse":
+            return _GitResult(0, "worktree/stale\n", "")
+        if cmd == "status":
+            return _GitResult(0, "", "")
+        if cmd == "rev-list":
+            return _GitResult(0, f"2\t{go._CHERRY_MAX_BEHIND + 50}\n", "")
+        if cmd == "merge-base":
+            return _GitResult(0, f"{base}\n", "")
+        if cmd == "log":
+            return _GitResult(0, "Old feature\n", "")
+        if cmd == "cherry":
+            if cherry_behavior == "timeout":
+                raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=go._FAR_BEHIND_CHERRY_TIMEOUT)
+            return _GitResult(0, f"- {blob}\n", "")
+        if cmd == "diff":
+            return _GitResult(0, f":100644 100644 {base} {blob} M\0a.txt\0", "")
+        if cmd == "ls-tree":
+            target = blob if upstream_matches else other
+            return _GitResult(0, f"100644 blob {target}\ta.txt\0", "")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    monkeypatch.setattr(go, "_windows_observation", lambda: False)
+    info = go.classify_worktree(
+        str(tmp_path), "worktree/stale", fetch=False, remote="origin", default_branch="dev",
+    )
+    assert info.state == expected_state
+    cherry_calls = [timeout for cmd, timeout in calls if cmd == "cherry"]
+    assert cherry_calls == [go._FAR_BEHIND_CHERRY_TIMEOUT]
+    if cherry_behavior == "timeout":
+        assert any(cmd == "diff" for cmd, _ in calls) and any(cmd == "ls-tree" for cmd, _ in calls)
+
+
+def test_windows_far_behind_cherry_keeps_cleanup_deadline_and_caps_command_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+    from agent_worktrees import git_ops as go
+
+    (tmp_path / ".git").mkdir()
+    observed_cherry: list[tuple[float | None, float | None]] = []
+    base = "1" * 40
+    blob = "2" * 40
+    deadline = _time.monotonic() + 12.0
+
+    def fake_git(*args: str, **kwargs: typing.Any) -> _GitResult:
+        cmd = args[1] if args and args[0] == "--no-pager" else (args[0] if args else "")
+        if cmd == "rev-parse":
+            return _GitResult(0, "worktree/stale\n", "")
+        if cmd == "status":
+            return _GitResult(0, "", "")
+        if cmd == "rev-list":
+            return _GitResult(0, f"1\t{go._CHERRY_MAX_BEHIND + 100}\n", "")
+        if cmd == "merge-base":
+            return _GitResult(0, f"{base}\n", "")
+        if cmd == "log":
+            return _GitResult(0, "Landed patch\n", "")
+        if cmd == "cherry":
+            observed_cherry.append((kwargs.get("timeout"), kwargs.get("observation_deadline")))
+            return _GitResult(0, f"- {blob}\n", "")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    monkeypatch.setattr(go, "_windows_observation", lambda: True)
+    info = go.classify_worktree(
+        str(tmp_path), "worktree/stale", fetch=False, remote="origin",
+        default_branch="dev", observation_deadline=deadline,
+    )
+    assert info.state == WorktreeState.COMPLETED
+    assert len(observed_cherry) == 1
+    assert observed_cherry[0][0] == go._FAR_BEHIND_CHERRY_TIMEOUT
+    assert observed_cherry[0][1] == deadline
+
+
+def test_timed_out_far_behind_cherry_is_not_memoized_so_next_call_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import git_classification_memo, git_ops as go
+
+    (tmp_path / ".git").mkdir()
+    base, blob, other = "1" * 40, "2" * 40, "3" * 40
+    cherry_attempts = 0
+    memo_key = ("fixture-key", str(tmp_path))
+
+    def fake_git(*args: str, **kwargs: typing.Any) -> _GitResult:
+        nonlocal cherry_attempts
+        cmd = args[1] if args and args[0] == "--no-pager" else (args[0] if args else "")
+        if cmd == "rev-parse":
+            return _GitResult(0, "worktree/stale\n", "")
+        if cmd == "status":
+            return _GitResult(0, "", "")
+        if cmd == "rev-list":
+            return _GitResult(0, f"1\t{go._CHERRY_MAX_BEHIND + 50}\n", "")
+        if cmd == "merge-base":
+            return _GitResult(0, f"{base}\n", "")
+        if cmd == "log":
+            return _GitResult(0, "Landed patch\n", "")
+        if cmd == "cherry":
+            cherry_attempts += 1
+            if cherry_attempts == 1:
+                raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=go._FAR_BEHIND_CHERRY_TIMEOUT)
+            return _GitResult(0, f"- {blob}\n", "")
+        if cmd == "diff":
+            return _GitResult(0, f":100644 100644 {base} {blob} M\0a.txt\0", "")
+        if cmd == "ls-tree":
+            return _GitResult(0, f"100644 blob {other}\ta.txt\0", "")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    git_classification_memo.clear()
+    monkeypatch.setattr(git_classification_memo, "key", lambda *a, **k: memo_key)
+    monkeypatch.setattr(go, "git", fake_git)
+    monkeypatch.setattr(go, "_windows_observation", lambda: False)
+    try:
+        first = go.classify_worktree(
+            str(tmp_path), "worktree/stale", fetch=False, remote="origin", default_branch="dev",
+        )
+        second = go.classify_worktree(
+            str(tmp_path), "worktree/stale", fetch=False, remote="origin", default_branch="dev",
+        )
+        assert first.state == WorktreeState.WIP
+        assert second.state == WorktreeState.COMPLETED
+        assert cherry_attempts == 2
+    finally:
+        git_classification_memo.clear()
+
+
 class TestPushTimeoutTreeKill:
     """Real-subprocess regression test (Copilot review finding on PR #4600):
     prove push_timeout.run_bounded() kills a stalled command's ENTIRE process

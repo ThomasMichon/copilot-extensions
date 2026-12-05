@@ -624,13 +624,12 @@ class TestPhase3StaticCatalogSingleHookE2E(unittest.TestCase):
                 json.dumps(session_start),
                 f"{plugin} must not wire per-plugin write-session-guidance in sessionStart",
             )
-            self.assertTrue(
-                (pdir / "instruction-projections.json").is_file(),
-                f"{plugin} must ship a declarative instruction-projections.json",
+            self.assertFalse(
+                (pdir / "instructions" / "session-guidance.instructions.md").exists(),
+                f"{plugin} session-guidance pointer must ship as a plugin rule, not a projection",
             )
-            pointer = (pdir / "instructions" / "session-guidance.instructions.md").read_text(
-                encoding="utf-8"
-            )
+            pointer = (pdir / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
+            self.assertIn("alwaysApply: true", pointer)
             self.assertIn(f".local/bin/{plugin}", pointer)
 
     def test_single_hook_consolidator_materializes_launchers_and_catalogs_e2e(self) -> None:

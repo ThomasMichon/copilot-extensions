@@ -16,11 +16,14 @@ has a separate version-1 response and package-data support declaration bound to
 the selected immutable runtime. It is optional and is not part of registration,
 preference catalog reads or the resident worktree feed.
 
-Ordinary CLI JSON lists wait for a usable current resident publication before
-emitting a response. Cold owner startup, temporary publication contention and
-short transport timeouts remain internal wait states; the caller owns the
-overall process timeout and cancellation. The existing protocol, authentication
-and finite per-operation transport bounds are unchanged. Non-bootstrap
+Ordinary CLI JSON lists wait up to 60 seconds (`WAIT_TIMEOUT`) for a usable
+current resident publication before emitting a response. Cold owner startup,
+temporary publication contention and short transport timeouts remain internal
+wait states up to that limit; if the limit elapses without a current
+publication, the CLI exits 1 with a terminal JSON error naming the last
+observed reason instead of polling indefinitely (callers may still enforce a
+shorter timeout or cancel earlier). The existing protocol, authentication and
+finite per-operation transport bounds are unchanged. Non-bootstrap
 `--stream --follow` callers likewise wait before their first atomic publication;
 after that publication their existing disconnect/timeout contract applies.
 Explicit saved-preview bootstrap and bounded internal read APIs remain separate
