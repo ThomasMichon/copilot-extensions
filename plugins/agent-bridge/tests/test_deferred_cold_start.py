@@ -221,14 +221,17 @@ def test_ownership_never_reached_never_loads(
     assert _snapshot(unloaded.db) == before and reattach_calls == []
 
 
-def test_failed_load_stays_unloaded_and_retries(
+def test_failed_load_stays_unloaded_and_retries_after_backoff(
     unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
 ) -> None:
     monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    monkeypatch.setattr(DeferredColdStart, "LOAD_RETRY_BASE_S", 0.5)
     original = unloaded._rehydrate
     failures = [RuntimeError("boom")]
+    loads: list[int] = []
 
     def flaky_rehydrate(*args: Any, **kwargs: Any) -> None:
+        loads.append(1)
         original(*args, **kwargs)
         if failures:
             raise failures.pop()
@@ -236,13 +239,16 @@ def test_failed_load_stays_unloaded_and_retries(
     monkeypatch.setattr(unloaded, "_rehydrate", flaky_rehydrate)
     deferred = DeferredColdStart(unloaded, Path("unused"), PORT)
 
-    async def first_then_second() -> tuple[bool, bool, str | None, int]:
+    async def scenario() -> tuple[bool, bool, bool, str | None, int]:
         first = await deferred.ensure_loaded()
         reason, count = deferred.reason, len(unloaded.list_sessions())
-        return first, await deferred.ensure_loaded(), reason, count
+        backed_off = await deferred.ensure_loaded()  # within the backoff: no new load
+        await asyncio.sleep(0.6)
+        return first, backed_off, await deferred.ensure_loaded(), reason, count
 
-    first, second, reason, count = asyncio.run(first_then_second())
-    assert (first, reason, count) == (False, "load failed: boom", 0)
+    first, backed_off, second, reason, count = asyncio.run(scenario())
+    assert (first, backed_off, reason, count) == (False, False, "load failed: boom", 0)
+    assert len(loads) == 2
     assert second is True and deferred.loaded and deferred.settled
     assert [s.session_id for s in unloaded.list_sessions()] == ["s1"]
     assert reattach_calls == [1]

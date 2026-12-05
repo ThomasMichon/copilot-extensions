@@ -93,6 +93,10 @@ class DeferredColdStart:
     # Warn once a client's sessions_loading retry window would have expired.
     OWNERSHIP_WARN_S = SESSIONS_LOADING_WINDOW_S
     REATTACH_WAIT_S = 10.0
+    # A failing load backs off (2 s doubling to 30 s) instead of rerunning
+    # the full rehydrate on every unloaded heartbeat tick.
+    LOAD_RETRY_BASE_S = 2.0
+    LOAD_RETRY_MAX_S = 30.0
 
     def __init__(
         self, manager: SessionManager, root: Path, port: int | None,
@@ -108,6 +112,8 @@ class DeferredColdStart:
         self._started = time.monotonic()
         self._warned = False
         self._rehydrated = False
+        self._failures = 0
+        self._retry_at = 0.0
         self._task: asyncio.Task[bool] | None = None
         self._worker: asyncio.Future[dict[str, Session]] | None = None
         self._reattach: asyncio.Future[int] | None = None
@@ -176,6 +182,8 @@ class DeferredColdStart:
             return False
         mgr = self._manager
         if not self._rehydrated:
+            if time.monotonic() < self._retry_at:
+                return False  # backing off; ``reason`` keeps the failure
             try:
                 index = getattr(mgr, "_host_index", None)
                 if index is not None:
@@ -190,6 +198,9 @@ class DeferredColdStart:
                     consumer_telemetry.bind(mgr, session)
             except Exception as exc:  # stay unloaded and retry
                 mgr._sessions.clear()
+                self._failures += 1
+                delay = self.LOAD_RETRY_BASE_S * 2 ** (self._failures - 1)
+                self._retry_at = time.monotonic() + min(delay, self.LOAD_RETRY_MAX_S)
                 self.reason = f"load failed: {exc}"
                 log.warning("Deferred session load failed; will retry", exc_info=True)
                 return False

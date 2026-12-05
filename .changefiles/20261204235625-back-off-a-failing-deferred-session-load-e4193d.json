@@ -1,0 +1,9 @@
+{
+  "comment": "Back off a failing deferred session load (2 s doubling to 30 s) instead of rerunning the full rehydrate on every unloaded heartbeat tick.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
