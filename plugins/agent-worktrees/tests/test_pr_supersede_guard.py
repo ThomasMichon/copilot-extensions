@@ -438,6 +438,17 @@ def test_displayed_closure_text_needs_no_observations(command: str) -> None:
     ("bash", "gh api repos/example/other/pulls/204 -X PATCH --input - <<< '{\"state\":\"closed\"}'"),
     ("bash", "gh api repos/example/other/pulls/204 -X PATCH --input - <<<'{\"state\":\"closed\"}'"),
     ("bash", "eval 'gh pr close 204 --repo example/other'"),
+    ("bash", "2>/dev/null gh pr close 204 --repo example/other"),
+    ("bash", "gh pr close 204 --comment '>' --repo example/other"),
+    ("bash", "gh pr close 204 --repo example/other</dev/null"),
+    ("bash", "gh pr close 204 --repo example/other 2>&1 >/dev/null"),
+    ("bash", "/usr/bin/gh pr close 204 --repo example/other"),
+    ("bash", "/usr/bin/env /usr/bin/gh pr close 204 --repo example/other"),
+    ("bash", "/usr/bin/gh api repos/example/other/pulls/204 -f state=closed"),
+    ("bash", "2>/dev/null gh api repos/example/other/pulls/204 -f state=closed"),
+    ("bash", "gh api repos/example/other/pulls/204 -f state=closed </dev/null"),
+    ("powershell", "C:\\tools\\gh.exe pr close 204 --repo example/other"),
+    ("powershell", "gh pr close 204 --repo example/other 2>$null"),
     ("powershell", "$result = gh pr close 204 --repo example/other"),
     ("powershell", "if($true){gh pr close 204 --repo example/other}"),
 ])
@@ -469,6 +480,9 @@ def test_wrapped_closures_retain_their_target(tool: str, command: str, mode: str
     "(gh api repos/example/other/pulls/204 -f state=closed)",
     "bash -lc 'gh pr close 204 --repo example/other'",
     "gh pr close 204 --repo example/other>/dev/null",
+    "2>/dev/null gh pr close 204 --repo example/other",
+    "/usr/bin/gh pr close 204 --repo example/other",
+    "/usr/bin/gh api repos/example/other/pulls/204 -f state=closed",
 ])
 def test_compound_confirmation_includes_wrapped_closures(command: str) -> None:
     result = guard.decide(
