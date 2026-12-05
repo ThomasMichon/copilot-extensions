@@ -159,6 +159,34 @@ def test_fresh_daemon_retains_only_selected_gh_directory(
     assert inherited["PATH"] == os.pathsep.join(("portable", "unrelated-stale-bin"))
 
 
+def test_app_slot_resident_keeps_its_admitting_profile(tmp_path: Path) -> None:
+    from agent_worktrees.daemon_launch_context import build
+
+    keys = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA")
+    selected = {key: str(tmp_path / "selected-profile" / key) for key in keys}
+    other = {key: str(tmp_path / "os-profile" / key) for key in keys}
+    inherited = {**selected, "PATH": str(tmp_path / "empty-bin")}
+    probes: list[object | None] = []
+
+    def fresh(*, overrides: Mapping[str, str]) -> dict[str, str]:
+        return {**other, **overrides}
+
+    def launch(*, slot: object | None, refresh: bool = True) -> dict[str, str]:
+        def probe() -> object | None:
+            probes.append(slot)
+            return slot
+
+        return build(inherited, refresh=refresh, fresh=fresh, git=lambda **kw: str(tmp_path / "git"),
+                     auth_excluded=(), scoped=(), paths=(), app_slot=probe)
+
+    kept, refreshed = launch(slot=tmp_path / "slot"), launch(slot=None)
+    assert {key: kept[key] for key in keys} == selected
+    assert {key: refreshed[key] for key in keys} == other
+    probes.clear()
+    launch(slot=tmp_path / "slot", refresh=False)
+    assert probes == []
+
+
 def test_contained_daemon_never_replaces_sandbox_roots(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
