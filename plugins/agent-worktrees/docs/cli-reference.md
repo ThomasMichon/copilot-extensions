@@ -1486,14 +1486,17 @@ Permission errors, timeouts, missing executables and other probe failures remain
 unavailable evidence; they are never treated as proof that sessions are gone.
 
 Responses include complete generation/revision/count provenance. Ordinary
-JSON and one-shot stream listings wait for a usable resident publication.
-An absent resident reaches the existing startup owner; temporary producer
-contention, stale availability and bounded transport timeouts do not emit
-cached success or an intermediate cleanup error. There is no implicit overall
-CLI wait deadline: the invoking caller owns cancellation and any overall
-timeout. Recovery attempts are throttled, and live owners are never restarted
-merely because a read is slow. Authentication, malformed replies, invalid
-requests and unsupported contracts remain explicit failures.
+JSON and one-shot stream listings wait up to 60 seconds (`WAIT_TIMEOUT`) for a
+usable resident publication. An absent resident reaches the existing startup
+owner; temporary producer contention, stale availability and bounded transport
+timeouts do not emit cached success or an intermediate cleanup error. If no
+usable current publication becomes available within 60 seconds, the command
+exits with status 1 and emits a terminal JSON error naming the last observed
+reason instead of polling indefinitely; callers may still apply a shorter
+overall timeout or cancel earlier. Recovery attempts are throttled, and live
+owners are never restarted merely because a read is slow. Authentication,
+malformed replies, invalid requests and unsupported contracts remain explicit
+failures.
 The internal bounded/advisory reader and explicitly selected saved-preview
 bootstrap retain their separate contracts; saved rows are never labeled current.
 `list --json --passive` selects that bounded reader for unattended and

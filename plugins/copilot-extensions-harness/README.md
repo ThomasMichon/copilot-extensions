@@ -51,8 +51,8 @@ Read `docs/installation-footprint.md` for the canonical repair boundary.
 
 ## What's in this plugin
 
-`skills/` contains diagnosis and release checks. `instructions/` and
-`instruction-projections.json` declare the static consumer boundary.
+`skills/` contains diagnosis and release checks. `rules/consumer-boundary.mdc`
+is the always-applied consumer-boundary plugin rule, loaded with the plugin.
 `references/external-service-outages.md` covers evidence for outage claims.
 `.agent-worktrees/related.yaml` supplies lowest-precedence source provenance.
 Skill files are the authoritative procedures.

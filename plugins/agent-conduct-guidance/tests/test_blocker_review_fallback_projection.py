@@ -1,54 +1,28 @@
-"""Contract test for the blocker-review-fallback static instruction projection."""
+"""Contract test for the blocker-review-fallback always-applied plugin rule."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
+from rule_contract import FORBIDDEN_LIVE_STATE, read_rule_body
+
 pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
-_DECLARATION = _PLUGIN / "instruction-projections.json"
-_TEMPLATE = _PLUGIN / "instructions" / "blocker-review-fallback.instructions.md"
 _SKILL = _PLUGIN / "skills" / "reviewing-blockers-skeptically" / "SKILL.md"
 
 
-def test_projection_declaration_shape() -> None:
-    declaration = json.loads(_DECLARATION.read_text(encoding="utf-8"))
-    assert declaration["schema"] == "copilot-extensions.instruction-projections"
-    projections = [
-        p for p in declaration["projections"] if p["id"] == "blocker-review-fallback"
-    ]
-    assert len(projections) == 1
-    projection = projections[0]
-    assert projection["template"] == (
-        "instructions/blocker-review-fallback.instructions.md"
-    )
-    assert projection["destination"] == (
-        ".github/instructions/agent-conduct-guidance/"
-        "blocker-review-fallback.instructions.md"
-    )
-    assert projection["applyTo"] == "**"
-    assert projection["legacyMarkers"] == []
-
-
-def test_template_is_reviewable_static_fallback() -> None:
-    content = _TEMPLATE.read_bytes()
-    assert content.startswith(b'---\napplyTo: "**"\n---\n')
-    assert b"reviewing-blockers-skeptically" in content
-    assert b"agent-conduct-guidance@" in content
+def test_ships_as_always_applied_plugin_rule() -> None:
+    body = read_rule_body("blocker-review-fallback")
+    assert "reviewing-blockers-skeptically" in body
+    assert "[owner: agent-conduct-guidance]" in body
     # The skeptical pass must never erode a real hard stop.
-    assert b"hard stops" in content
-    # No live/session/host state -- checked-in instructions never interpolate.
-    for forbidden in (
-        b"COPILOT_AGENT_SESSION_ID",
-        b"session-state",
-        b"C:\\",
-        b"/home/",
-    ):
-        assert forbidden not in content
+    assert "hard stops" in body
+    # No live/session/host state -- shipped rules never interpolate.
+    for forbidden in FORBIDDEN_LIVE_STATE:
+        assert forbidden not in body
 
 
 def test_skill_keeps_hard_stops_and_negative_scope() -> None:

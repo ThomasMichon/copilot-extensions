@@ -4,50 +4,28 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
-_TEMPLATE = _PLUGIN / "instructions/question-framing.instructions.md"
 _SKILL = _PLUGIN / "skills/using-standing-authority/SKILL.md"
 _DECISION = _SKILL.parent / "references/decision-preparation.md"
-_SCRIPTS = _PLUGIN.parent / "customizing-copilot/skills/reviewing-customizations/scripts"
-if str(_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS))
-import instruction_projections as projections  # noqa: E402
+_TESTS = Path(__file__).resolve().parent
+if str(_TESTS) not in sys.path:
+    sys.path.insert(0, str(_TESTS))
+from rule_contract import normalized_rule_body, read_rule_body  # noqa: E402
 
 
 def _normalized(path: Path) -> str:
     return " ".join(path.read_text(encoding="utf-8").split())
 
 
-def test_question_framing_module_renders_a_bounded_owned_projection(tmp_path):
-    source = SimpleNamespace(
-        origin="copilot-extensions/agent-conduct-guidance",
-        payload_root=_PLUGIN, skills_root=_PLUGIN / "skills",
-        controlled=False, source="", version="",
-    )
-    result = projections.Result(operation="test")
-    specs, unknown = projections._load_specs(tmp_path, [source], result)
-    assert not unknown and result.blocking == 0, result.findings
-    matches = [spec for spec in specs if spec.source_id == "question-framing"]
-    assert len(matches) == 1
-    spec = matches[0]
-    assert spec.apply_to == "**"
-    assert spec.destination == (
-        ".github/instructions/agent-conduct-guidance/question-framing.instructions.md"
-    )
-    assert spec.template_bytes <= projections.MAX_TEMPLATE_BYTES
-    rendered = projections.render_projection(spec)
-    assert rendered.byte_count <= projections.MAX_PROJECTION_BYTES
-    assert rendered.marker["deliveryKind"] == "selector"
-    assert rendered.fallback_content is not None
-    fallback = rendered.fallback_content.decode()
-    assert "[owner: agent-conduct-guidance]" in fallback
-    assert "using-standing-authority" in fallback
+def test_question_framing_ships_as_a_bounded_owned_rule() -> None:
+    body = read_rule_body("question-framing")
+    assert "[owner: agent-conduct-guidance]" in body
+    assert "using-standing-authority" in body
 
 
 @pytest.mark.parametrize("clause", [
@@ -71,11 +49,11 @@ def test_question_framing_module_renders_a_bounded_owned_projection(tmp_path):
     "Use a count only to protect a named scarce resource",
     "State the current state plainly in the question",
 ])
-def test_kernel_frames_options_at_decision_scope(clause):
-    assert clause in _normalized(_TEMPLATE)
+def test_kernel_frames_options_at_decision_scope(clause: str) -> None:
+    assert clause in normalized_rule_body("question-framing")
 
 
-def test_skill_check_and_packet_keep_the_broad_option_and_binding_narrowing():
+def test_skill_check_and_packet_keep_the_broad_option_and_binding_narrowing() -> None:
     skill = _normalized(_SKILL)
     for clause in (
         "The same framing applies to every question about how to proceed",

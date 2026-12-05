@@ -1,5 +1,5 @@
-"""Contract test for the validate-and-promote-triage static instruction
-projection and its troubleshooting-index coverage."""
+"""Contract test for the validate-and-promote-triage always-applied plugin
+rule and its troubleshooting-index coverage."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _DECLARATION = _PLUGIN / "instruction-projections.json"
-_TEMPLATE = _PLUGIN / "instructions" / "validate-and-promote-triage.instructions.md"
+_RULE = _PLUGIN / "rules" / "validate-and-promote-triage.mdc"
 _TROUBLESHOOTING_INDEX = _PLUGIN / "troubleshooting-index.json"
 
 _SCRIPTS = (
@@ -28,27 +28,26 @@ if str(_SCRIPTS) not in sys.path:
 import troubleshooting_index as tix  # noqa: E402
 
 
-def test_projection_declaration_shape() -> None:
-    declaration = json.loads(_DECLARATION.read_text(encoding="utf-8"))
-    by_id = {p["id"]: p for p in declaration["projections"] if isinstance(p, dict)}
-    assert "validate-and-promote-triage" in by_id
-    projection = by_id["validate-and-promote-triage"]
-    assert projection["template"] == "instructions/validate-and-promote-triage.instructions.md"
-    assert projection["destination"] == (
-        ".github/instructions/copilot-extensions-maintainer/"
-        "validate-and-promote-triage.instructions.md"
-    )
-    assert projection["applyTo"] == "**"
-    assert projection["legacyMarkers"] == []
+def _rule_body(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in text
+    assert "](" not in text
+    return text.split("\n---\n", 1)[1]
 
 
-def test_template_is_reviewable_static_fallback() -> None:
-    content = _TEMPLATE.read_text(encoding="utf-8")
-    assert content.startswith('---\napplyTo: "**"\n---\n')
+def test_rule_replaces_the_projection_declaration() -> None:
+    assert not _DECLARATION.exists()
+    assert not (_PLUGIN / "instructions" / "validate-and-promote-triage.instructions.md").exists()
+    assert _RULE.is_file()
+
+
+def test_rule_is_reviewable_static_fallback() -> None:
+    content = _rule_body(_RULE)
     assert "validate-and-promote" in content
     assert "contributing-to-copilot-extensions" in content
     for path in (
-        _TEMPLATE,
+        _RULE,
         _PLUGIN / "skills/diagnosing-validate-and-promote-failures/SKILL.md",
     ):
         scoped = " ".join(path.read_text(encoding="utf-8").split())
@@ -73,6 +72,6 @@ def test_troubleshooting_index_declares_category() -> None:
     assert "validate-and-promote-failure" in by_id
 
 
-def test_troubleshooting_category_is_covered_by_the_static_projection() -> None:
+def test_troubleshooting_category_is_covered_by_the_static_rule() -> None:
     uncovered = {c.id for c in tix.uncovered_categories(_PLUGIN)}
     assert "validate-and-promote-failure" not in uncovered

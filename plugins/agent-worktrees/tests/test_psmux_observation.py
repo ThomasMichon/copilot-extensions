@@ -644,6 +644,29 @@ def test_finite_cli_retains_strict_argument_refusal(arguments: list[str]) -> Non
     assert error.value.code == 2
 
 
+def test_mixed_mux_status_raises_for_authoritative_reclaim_while_display_preserves_observed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import psmux_observation as adapter
+    from agent_worktrees.mux_list_result import MuxObservationUnavailable as PresenceUnavailable
+    from agent_worktrees.sessions import MuxInfo
+
+    partial = {
+        "cold": MuxInfo(exists=False, clients=0),
+        "broken": MuxInfo(observed=False),
+    }
+    monkeypatch.setattr(adapter, "display_status", lambda *a, **k: dict(partial))
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    with pytest.raises(PresenceUnavailable):
+        adapter.session_status(["cold", "broken"], strict=False)
+    # Reclaim must see mux_status_many fail (None per worktree -> unknown) rather
+    # than treating an unobserved session as absent/eligible for reclaim.
+    assert reclaim._mux_reachability(["cold", "broken"]) == {"cold": None, "broken": None}
+    display = sessions.mux_status_for_display(["cold", "broken"])
+    assert display["cold"].observed is True and display["cold"].exists is False
+    assert display["broken"].observed is False
+
+
 @pytest.mark.parametrize("unknown", [False, True])
 def test_strict_status_keeps_confirmed_absence_without_repeating_inventory(
     monkeypatch: pytest.MonkeyPatch, unknown: bool,

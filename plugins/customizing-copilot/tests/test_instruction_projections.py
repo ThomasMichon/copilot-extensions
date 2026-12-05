@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -20,12 +21,13 @@ _SCRIPTS = (
 )
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
-import instruction_projections as projections  # noqa: E402
+import instruction_projections as projections  # type: ignore[import-not-found]  # noqa: E402  # path-injected script module
 
 _SCANNER_PATH = _SCRIPTS / "scan-customizations.py"
 _scanner_spec = importlib.util.spec_from_file_location(
     "scan_customizations_projection_tests", _SCANNER_PATH
 )
+assert _scanner_spec is not None and _scanner_spec.loader is not None
 scanner = importlib.util.module_from_spec(_scanner_spec)
 sys.modules[_scanner_spec.name] = scanner
 _scanner_spec.loader.exec_module(scanner)
@@ -33,6 +35,7 @@ _MANAGER_PATH = _SCRIPTS / "manage-instruction-projections.py"
 _manager_spec = importlib.util.spec_from_file_location(
     "manage_instruction_projections_tests", _MANAGER_PATH
 )
+assert _manager_spec is not None and _manager_spec.loader is not None
 manager = importlib.util.module_from_spec(_manager_spec)
 sys.modules[_manager_spec.name] = manager
 _manager_spec.loader.exec_module(manager)
@@ -59,7 +62,7 @@ def _write_plugin(
     name: str,
     *,
     version: str = "1.0.0",
-    entries: list[dict] | None = None,
+    entries: list[dict[str, Any]] | None = None,
     body: str = "Keep this static fallback useful.\n",
 ) -> tuple[Path, SimpleNamespace]:
     plugin = root / marketplace / name
@@ -99,12 +102,13 @@ def _write_plugin(
     return plugin, _source(plugin, marketplace, name)
 
 
-def _lock(repo: Path) -> dict:
-    return json.loads(
+def _lock(repo: Path) -> dict[str, Any]:
+    lock: dict[str, Any] = json.loads(
         (repo / ".github" / "copilot" / "context-projections.json").read_text(
             encoding="utf-8"
         )
     )
+    return lock
 
 
 def _projection(repo: Path, name: str = "policy") -> Path:
@@ -264,9 +268,10 @@ def test_local_sibling_destination_naming() -> None:
 
 
 def managed_cache_destination(destination: str, marketplace: str = "market") -> str:
-    return projections.delivery.managed_destination(
+    managed: str = projections.delivery.managed_destination(
         destination, f"{Path(destination).parts[2]}@{marketplace}",
     )
+    return managed
 
 
 def test_render_local_cache_writes_sibling_without_touching_checked_in_or_lock(
@@ -359,7 +364,7 @@ def test_render_local_cache_write_incapable_destination_leaves_checked_in_floor(
     real_replace = projections.os.replace
     replace_calls: list[Path] = []
 
-    def _replace_write_incapable(src: object, dst: object) -> None:
+    def _replace_write_incapable(src: str | Path, dst: str | Path) -> None:
         if Path(dst) == local_path:
             replace_calls.append(Path(dst))
             raise OSError(13, "Permission denied: simulated write-incapable target")
@@ -830,7 +835,7 @@ def test_render_local_cache_write_failure_on_one_source_never_blocks_another(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    entries = [
+    entries: list[dict[str, Any]] = [
         {
             "id": source_id,
             "template": "instructions/fallback.instructions.md",
@@ -1213,7 +1218,7 @@ def test_render_local_cache_treats_inconclusive_git_check_as_tracked(
     _init_git_repo(repo)
     _plugin, source = _write_plugin(tmp_path, "market", "policy")
 
-    def broken_run(*args, **kwargs):
+    def broken_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         if "rev-parse" in args[0]:
             return subprocess.CompletedProcess(args[0], 0, stdout=b"true\n", stderr=b"")
         raise subprocess.TimeoutExpired(cmd="git", timeout=5)
@@ -1364,7 +1369,7 @@ def test_orphan_scan_treats_inconclusive_git_check_as_not_excludable(
     # Left untracked -- an inconclusive check must never be treated as
     # "confirmed untracked" merely because it also happens to be true here.
 
-    def broken_run(*args, **kwargs):
+    def broken_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         if "rev-parse" in args[0]:
             return subprocess.CompletedProcess(args[0], 0, stdout=b"true\n", stderr=b"")
         raise subprocess.TimeoutExpired(cmd="git", timeout=5)
@@ -1405,7 +1410,7 @@ def test_orphan_scan_distinguishes_a_failed_probe_from_a_confirmed_non_repo(
     local_path.write_bytes(_projection(repo).read_bytes())
     _git_commit_all(repo, "accidentally commit a local cache file")
 
-    def broken_rev_parse(*args, **kwargs):
+    def broken_rev_parse(*args: Any, **kwargs: Any) -> None:
         raise subprocess.TimeoutExpired(cmd="git", timeout=5)
 
     monkeypatch.setattr(projections.subprocess, "run", broken_rev_parse)
@@ -1426,7 +1431,7 @@ def test_resolve_git_tracked_paths_treats_missing_git_binary_as_not_applicable(
     case) rather than inconclusive -- it can never itself be a transient
     failure *of* an existing repository."""
 
-    def missing_git(*args, **kwargs):
+    def missing_git(*args: Any, **kwargs: Any) -> None:
         raise FileNotFoundError("git")
 
     monkeypatch.setattr(projections.subprocess, "run", missing_git)
@@ -1729,7 +1734,7 @@ def test_sync_refuses_symlinked_repository_root(tmp_path: Path) -> None:
 
 def test_cli_preserves_symlinked_repository_root_for_refusal(
     tmp_path: Path,
-    capsys,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     real_repo = tmp_path / "real-repo"
     real_repo.mkdir()
@@ -1897,7 +1902,7 @@ def test_declarations_reject_casefolded_destination_collisions(
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    entries = [
+    entries: list[dict[str, Any]] = [
         {
             "id": source_id,
             "template": "instructions/fallback.instructions.md",
@@ -1930,12 +1935,12 @@ def test_declarations_reject_casefolded_destination_collisions(
 @pytest.mark.parametrize("failure_call", [2, 3])
 def test_sync_rolls_back_projection_transaction_failures(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
     failure_call: int,
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    entries = [
+    entries: list[dict[str, Any]] = [
         {
             "id": source_id,
             "template": "instructions/fallback.instructions.md",
@@ -1987,7 +1992,7 @@ def test_sync_rolls_back_projection_transaction_failures(
 
 def test_sync_preserves_edit_made_after_validation(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2004,7 +2009,7 @@ def test_sync_preserves_edit_made_after_validation(
     original_transaction = projections._transactional_write
     local_edit = b"concurrent local edit\n"
 
-    def edit_before_commit(changes, **kwargs) -> None:
+    def edit_before_commit(changes: Any, **kwargs: Any) -> None:
         destination.write_bytes(local_edit)
         original_transaction(changes, **kwargs)
 
@@ -2024,11 +2029,11 @@ def test_sync_preserves_edit_made_after_validation(
 
 def test_rollback_does_not_overwrite_a_concurrent_edit(
     tmp_path: Path,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    entries = [
+    entries: list[dict[str, Any]] = [
         {
             "id": source_id,
             "template": "instructions/fallback.instructions.md",
@@ -2245,7 +2250,7 @@ def test_repository_config_can_lower_the_aggregate_budget(tmp_path: Path) -> Non
 
 
 def test_over_budget_plugin_update_and_adoption_reproject_immediately(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2341,7 +2346,7 @@ def test_over_budget_plugin_update_and_adoption_reproject_immediately(
     ],
 )
 def test_malformed_or_out_of_range_config_is_blocking_and_uses_default(
-    tmp_path: Path, payload: dict
+    tmp_path: Path, payload: dict[str, Any]
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2544,7 +2549,7 @@ def test_repository_projection_discovery_excludes_user_only_plugins(
 
 def test_cli_sync_reads_committed_settings_without_folder_trust(
     tmp_path: Path,
-    capsys,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2575,7 +2580,7 @@ def test_cli_sync_reads_committed_settings_without_folder_trust(
 
 def test_integrated_scanner_reads_projection_settings_without_folder_trust(
     tmp_path: Path,
-    capsys,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2629,7 +2634,7 @@ def test_integrated_scanner_reads_projection_settings_without_folder_trust(
 
 def test_cli_sync_blocks_malformed_committed_settings(
     tmp_path: Path,
-    capsys,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -2645,7 +2650,7 @@ def test_cli_sync_blocks_malformed_committed_settings(
 
 
 def test_manager_forwards_agent_worktrees_path_to_discover_enabled_sources(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """`manage-instruction-projections.py`'s `--agent-worktrees-path` must
     reach `discover_enabled_sources()` -- a second, independent CLI boundary
@@ -2667,14 +2672,14 @@ def test_manager_forwards_agent_worktrees_path_to_discover_enabled_sources(
         encoding="utf-8",
     )
 
-    commands = []
+    commands: list[list[str]] = []
 
-    def fake_which(name):
+    def fake_which(name: str) -> str | None:
         if name == "agent-worktrees":
             return str(tmp_path / "wrong-cell" / "agent-worktrees")
         return None
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         commands.append(argv)
         return subprocess.CompletedProcess(
             argv, 0, stdout=f"{other_repo}\n", stderr="",
@@ -2840,20 +2845,23 @@ def test_representative_plugins_ship_valid_canonical_declarations() -> None:
 
     specs, _unknown = projections._load_specs(REPO, sources, result)
 
+    # Their static guidance now ships as always-applied plugin rules, so no
+    # projection is declared any more.
     assert result.blocking == 0
-    assert {spec.source_id for spec in specs} == {
-        "publication-safety",
-        "session-guidance",
-        "completion-gate",
-    }
-    assert all(spec.apply_to == "**" for spec in specs)
-    assert all(spec.template_bytes < projections.MAX_TEMPLATE_BYTES for spec in specs)
-    assert all(
-        f"[owner: {spec.plugin_name}@{spec.plugin_version}]"
-        in spec.template_content.decode("utf-8")
-        for spec in specs
-        if spec.source_id != "session-guidance"
-    )
+    assert specs == []
+    for plugin, rule_ids in {
+        "ai-attribution": ("publication-safety", "session-guidance"),
+        "efforts": ("completion-gate",),
+    }.items():
+        plugin_root = REPO / "plugins" / plugin
+        assert not (plugin_root / "instruction-projections.json").exists()
+        for rule_id in rule_ids:
+            assert not (plugin_root / "instructions" / f"{rule_id}.instructions.md").exists()
+            text = (plugin_root / "rules" / f"{rule_id}.mdc").read_text(encoding="utf-8")
+            assert text.startswith("---")
+            assert "alwaysApply: true" in text.split("---", 2)[1]
+            if rule_id != "session-guidance":
+                assert f"[owner: {plugin}]" in text
 
 
 @pytest.mark.guard
@@ -2883,11 +2891,9 @@ def test_context_handoff_handoff_fallback_projection_is_valid() -> None:
     specs, _unknown = projections._load_specs(REPO, sources, result)
 
     assert result.blocking == 0
-    assert {spec.source_id for spec in specs} == {
-        "session-guidance",
-        "handoff-fallback",
-        "awareness",
-    }
+    # session-guidance and awareness ship as plugin rules (rules/*.mdc); only
+    # the hookless fallback stays a checked-in projection.
+    assert {spec.source_id for spec in specs} == {"handoff-fallback"}
     handoff_fallback = next(
         spec for spec in specs if spec.source_id == "handoff-fallback"
     )
@@ -2916,10 +2922,12 @@ def test_customizing_copilot_ships_the_repo_wide_local_cache_catchall() -> None:
     specs, _unknown = projections._load_specs(REPO, sources, result)
 
     assert result.blocking == 0
-    assert {spec.source_id for spec in specs} == {
-        "local-cache-catchall",
-        "session-guidance-writers",
-    }
+    # session-guidance-writers ships as a plugin rule; the catch-all is the
+    # projection mechanism's own checked-in pointer and stays a projection.
+    assert {spec.source_id for spec in specs} == {"local-cache-catchall"}
+    assert (
+        REPO / "plugins" / "customizing-copilot" / "rules" / "session-guidance-writers.mdc"
+    ).is_file()
     spec = next(s for s in specs if s.source_id == "local-cache-catchall")
     assert spec.apply_to == "**"
     assert spec.skip_local_cache is False

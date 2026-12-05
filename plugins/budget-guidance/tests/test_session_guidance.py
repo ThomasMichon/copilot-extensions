@@ -283,20 +283,22 @@ def test_cue_preserves_warning_and_no_optimistic_freshness(tmp_path: Path, monke
 
 
 @pytest.mark.guard
-def test_projection_and_hook_declarations_are_output_free_and_owner_scoped() -> None:
-    declarations = json.loads((PLUGIN / "instruction-projections.json").read_text())
-    assert {p["id"] for p in declarations["projections"]} == {
-        "session-guidance", "posture-boundary",
-    }
-    for declaration in declarations["projections"]:
-        assert (PLUGIN / declaration["template"]).is_file()
-        assert declaration["destination"].startswith(".github/instructions/budget-guidance/")
+def test_rule_and_hook_declarations_are_output_free_and_owner_scoped() -> None:
+    assert not (PLUGIN / "instruction-projections.json").exists()
+    assert not (PLUGIN / "instructions").exists()
+    rules = {path.stem: path.read_text(encoding="utf-8") for path in (PLUGIN / "rules").glob("*.mdc")}
+    assert set(rules) == {"session-guidance", "posture-boundary"}
+    for body in rules.values():
+        assert body.startswith("---\ndescription: '")
+        assert "\nalwaysApply: true\n---\n" in body
+        assert "](" not in body
     hooks = json.loads((PLUGIN / "hooks.json").read_text())
     assert hooks["hooks"]["sessionStart"] == []
     assert (PLUGIN / "scripts" / "write_session_guidance.py").is_file()
     assert json.loads((PLUGIN / "session-context.json").read_text())["sessionStart"]["context"] == "none"
-    pointer = (PLUGIN / "instructions/session-guidance.instructions.md").read_text()
+    pointer = " ".join(rules["session-guidance"].split())
     assert "as authoritative for this session" in pointer
+    assert "instructions/budget-guidance/session-guidance.instructions.md" in pointer
 
 
 @pytest.mark.parametrize("platform", ["python", "posix", "powershell", "powershell.exe"])

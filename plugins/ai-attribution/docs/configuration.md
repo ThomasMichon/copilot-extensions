@@ -144,17 +144,16 @@ carve-out.
 ## Static fallback for launchers without plugin hooks
 
 Some launch paths do not execute plugin hooks. The canonical minimal fallback is
-`../instructions/publication-safety.instructions.md`, declared by
-`../instruction-projections.json`. The `ai-attribution-setup` skill routes
-adopters through the projection sync and scan commands owned by
-`customizing-copilot:reviewing-customizations`; setup guidance must not carry a
-second prose copy.
+the always-applied plugin rule `../rules/publication-safety.mdc`, which Copilot
+CLI loads with the plugin without a hook or a checked-in repository copy. The
+`ai-attribution-setup` skill validates that the rule is loaded; setup guidance
+must not carry a second prose copy.
 
 Do not remove or shrink a fuller pre-existing static publication policy until
-the projected fallback is installed and every known hook-less launch path for
-the adopting repository has been validated. The scanner reports old
-`ai-attribution:static-fallback` regions as legacy and never removes them.
-Once both preconditions hold, remove only redundant prose manually and preserve
+the plugin rule is confirmed loaded and every known hook-less launch path for
+the adopting repository has been validated. Old
+`ai-attribution:static-fallback` regions are legacy and are never removed
+automatically. Once both preconditions hold, remove only redundant prose manually and preserve
 stricter repository-owned invariants.
 
 ## Failure behavior
