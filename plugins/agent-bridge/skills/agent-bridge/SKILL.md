@@ -288,6 +288,11 @@ spans projects. Keep required exclusions with `--exclude-host NAME`: excluded,
 unreachable and unsupported venue sources remain explicit, never zero.
 `active: null` is unknown, and an extension PID alone is not activity proof.
 The new flags refuse unsupported peers rather than using legacy liveness.
+Dormant anchors and removed-worktree history stay out of `list`; use
+`list --archived --json` (local coordinator only, requires `bridge_archive: 1`)
+to read finalized and archived owner records and their session metadata explicitly. Rows
+carry `archived: true|false`; unknown liveness remains `live: null` and is not
+classified as archived. Failed owner reads remain incomplete source evidence.
 Both preserve source failures and never ensure the daemon, hydrate metadata or
 start/resume a conversation. Use `--all-projects` deliberately for cross-project
 lookup, and repeat `--host HOST` for selected remote Bridge hosts. Multiple

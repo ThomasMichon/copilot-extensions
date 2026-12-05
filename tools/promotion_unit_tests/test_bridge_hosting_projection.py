@@ -38,7 +38,8 @@ def test_retained_native_hosting_uses_current_execution_evidence(
 ) -> None:
     root = "_retained_hosting_inventory"
     package(monkeypatch, root)
-    load(monkeypatch, root + ".bridge_native_activity", BRIDGE + "bridge_native_activity.py")
+    for name in ("bridge_native_activity", "bridge_observations"):
+        load(monkeypatch, root + "." + name, BRIDGE + name + ".py")
     helper = load(monkeypatch, root + ".bridge_inventory", BRIDGE + "bridge_inventory.py")
     warm_mux = scenario in ("bare-native", "cached-hint", "conflicting-live-id")
     workspace: dict[str, Any] = {
@@ -111,7 +112,8 @@ def test_native_activity_uses_current_workspace_process_binding(
 ) -> None:
     root = "_native_activity_inventory"
     package(monkeypatch, root)
-    load(monkeypatch, root + ".bridge_native_activity", BRIDGE + "bridge_native_activity.py")
+    for name in ("bridge_native_activity", "bridge_observations"):
+        load(monkeypatch, root + "." + name, BRIDGE + name + ".py")
     helper = load(monkeypatch, root + ".bridge_inventory", BRIDGE + "bridge_inventory.py")
     workspace = {
         "kind": "worktree", "handle": "workspace", "project": "example",

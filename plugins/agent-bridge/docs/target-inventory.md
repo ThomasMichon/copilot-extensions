@@ -229,6 +229,37 @@ do not require database serialization. Each check reads current owner inputs
 instead of caching a projection by refresh generation. Case-equivalent local
 machine names join before projection without changing stored owner records.
 
+### Archived conversation lookup
+
+Dormant anchor history and managed history whose worktree the current owner no
+longer reports stay out of the default roster. Request them explicitly:
+
+```text
+agent-bridge --project example --json list --archived
+```
+
+`--archived` requires the executing daemon's `bridge_archive: 1` and
+`bridge_inventory: 3` capabilities; older peers refuse with 426 rather than
+returning the default roster. The response declares `archive_version: 1`, and
+every row adds `archived: true|false`. Current conversations remain in the same
+response with `archived: false`; a live anchor is never archived. The coordinator
+reads the passive worktree roster and indexed native session IDs from the
+existing worktree owner's exact records for finalized or archived worktrees.
+It does not scan transcripts or
+start the Worktrees service. Owner reads share a bounded deadline and concurrency
+limit; stale, unindexed or timed-out evidence leaves the source incomplete.
+The owner's observation window is not renewed by record reads or projection.
+Versioned machine metadata selects its execution machine, not its physical host;
+malformed explicit metadata retains history with an unknown machine and liveness.
+Joined history preserves the retained managed record's identity, hosting mode,
+transport, title and terminal state.
+`archived: true` requires confirmed
+negative liveness; unknown liveness remains `live: null` and `archived: false`.
+Failed owner reads make the source incomplete, not an empty result. Archived rows
+keep their retained identities. Listing them does not resume, restore or clean
+up any conversation. Archive lookup is a local coordinator read: it cannot
+combine with `--host` or `--fleet`. The default response shape is unchanged.
+
 Select remote Bridge hosts explicitly with repeatable `--host`:
 
 ```text

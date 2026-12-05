@@ -480,6 +480,227 @@ def test_anchor_owner_history_is_not_a_dormant_worktree_bridge() -> None:
     assert project_bridges([item], sources(), project="demo")["bridges"] == []
 
 
+def _removed_worktree_history() -> dict[str, Any]:
+    return {
+        "kind": "managed",
+        "handle": "control-gone",
+        "session": {
+            "session_id": "control-gone", "acp_session_id": "native-gone",
+            "worktree_id": "finalized-workspace", "project": "demo", "machine": "host-a",
+            "target_dir": "/work/host-a/finalized-workspace", "status": "ended",
+            "mode": "acp", "read_only": False,
+        },
+        "worktree_observation": {"completeness": "complete", "freshness": "fresh"},
+    }
+
+
+def test_default_roster_keeps_archive_shape_unchanged() -> None:
+    item = workspace(live=False)
+    item["worktree"]["kind"] = "anchor"
+    report = project_bridges([item, _removed_worktree_history()], sources(), project="demo")
+    assert report["bridges"] == []
+    assert "archive_version" not in report
+    (row,) = project_bridges([workspace()], sources(), project="demo")["bridges"]
+    assert "archived" not in row
+
+
+def test_explicit_archive_lookup_returns_dormant_anchor_and_removed_worktree_history() -> None:
+    anchor = workspace("anchor-a", live=False)
+    anchor["worktree"]["kind"] = "anchor"
+    report = project_bridges(
+        [anchor, workspace("current-b"), _removed_worktree_history()], sources(),
+        project="demo", include_retained_managed=True, include_archived=True,
+    )
+    assert report["archive_version"] == 1
+    rows = {row["handle"]: row for row in report["bridges"]}
+    assert set(rows) == {"anchor-a", "current-b", "finalized-workspace"}
+    assert rows["anchor-a"]["archived"] is True
+    assert rows["anchor-a"]["location_kind"] == "anchor"
+    assert rows["anchor-a"]["status"] == "dormant"
+    assert rows["finalized-workspace"]["archived"] is True
+    assert rows["finalized-workspace"]["session_id"] == "native-gone"
+    assert rows["finalized-workspace"]["control"] == "unavailable"
+    assert rows["current-b"]["archived"] is False
+
+
+def test_live_anchor_is_never_reported_as_archived() -> None:
+    anchor = workspace("anchor-a", live=True)
+    anchor["worktree"]["kind"] = "anchor"
+    (row,) = project_bridges(
+        [anchor], sources(), project="demo", include_retained_managed=True, include_archived=True,
+    )["bridges"]
+    assert row["archived"] is False
+    assert row["status"] == "running"
+
+
+def test_unknown_anchor_liveness_is_not_archive_confirmation() -> None:
+    anchor = workspace("anchor-a", live=None)
+    anchor["worktree"]["kind"] = "anchor"
+    assert project_bridges([anchor], sources(), project="demo")["bridges"] == []
+    (row,) = project_bridges(
+        [anchor], sources(), project="demo", include_retained_managed=True, include_archived=True,
+    )["bridges"]
+    assert row["archived"] is False
+    assert row["live"] is None
+    assert row["status"] == "retained"
+    assert row["control_reason"] == "liveness_unknown"
+
+
+@pytest.mark.parametrize("status", ["stopped", "failed"])
+def test_retained_terminal_history_is_classified_without_changing_default_roster(
+    status: str,
+) -> None:
+    item = workspace(live=None)
+    history = {
+        "kind": "managed",
+        "handle": f"control-{status}",
+        "session": {
+            "session_id": f"control-{status}",
+            "acp_session_id": f"native-{status}",
+            "worktree_id": item["worktree"]["id"],
+            "project": "demo",
+            "machine": "host-a",
+            "target_dir": item["worktree"]["path"],
+            "status": status,
+            "session_live": False,
+        },
+    }
+    ordinary = project_bridges([item, history], sources(), project="demo")
+    (ordinary_row,) = ordinary["bridges"]
+    assert ordinary_row["status"] == "dormant"
+    assert "archived" not in ordinary_row
+
+    (archive_row,) = project_bridges(
+        [item, history], sources(), project="demo",
+        include_retained_managed=True, include_archived=True,
+    )["bridges"]
+    assert archive_row["archived"] is True
+    assert archive_row["status"] == "dormant"
+
+
+@pytest.mark.parametrize(("status", "mode"), [("stopped", "cli"), ("ended", "acp")])
+@pytest.mark.parametrize("owner_current", [True, False])
+def test_archive_history_preserves_joined_managed_metadata(
+    status: str, mode: str, owner_current: bool,
+) -> None:
+    observation = {
+        "completeness": "complete" if owner_current else "incomplete",
+        "freshness": "fresh" if owner_current else "stale",
+    }
+    history: dict[str, Any] = {
+        "kind": "managed", "handle": "native-retained", "sources": ["worktree_history"],
+        "worktree_observation": observation,
+        "archive_worktree": {
+            "id": "removed", "path": "/work/removed", "machine": "host-a",
+            "archive_record": True, "session_lock_live": False,
+            "last_session_id": "native-retained",
+        },
+        "session": {
+            "durable_session_id": "native-retained", "worktree_id": "removed",
+            "project": "demo", "machine": "host-a", "target_dir": "/work/removed",
+            "status": "retained", "session_live": None, "read_only": True,
+        },
+    }
+    managed = {
+        "kind": "managed", "handle": "managed-retained", "sources": ["managed"],
+        "session": {
+            **history["session"], "session_id": "managed-retained",
+            "acp_session_id": "native-retained", "status": status, "mode": mode,
+            "read_only": status == "ended", "target_type": "ssh", "target_host": "ssh-route",
+            "name": "Retained conversation",
+        },
+    }
+    report = project_bridges(
+        [history, managed],
+        {
+            "managed": {"availability": "available"},
+            "archived_history": {"availability": "available" if owner_current else "unavailable"},
+        },
+        include_archived=True,
+    )
+    (row,) = report["bridges"]
+    assert row["session_id"] == "native-retained"
+    assert row["retained_managed_session_id"] == "managed-retained"
+    assert row["hosting"] == mode
+    assert row["transport"] == "ssh" and row["transport_host"] == "ssh-route"
+    assert row["title"] == "Retained conversation"
+    assert row["live"] is False and row["archived"] is True
+    assert row["control"] == "unavailable"
+    assert report["complete"] is owner_current
+
+
+def test_archive_lookup_keeps_native_history_without_worktree_id() -> None:
+    history = {
+        "kind": "managed",
+        "handle": "native-ended",
+        "session": {
+            "session_id": None,
+            "acp_session_id": "native-ended",
+            "durable_session_id": "native-ended",
+            "project": "demo",
+            "status": "ended",
+            "session_live": False,
+            "read_only": True,
+        },
+    }
+    (row,) = project_bridges(
+        [history], sources(), project="demo", include_archived=True,
+    )["bridges"]
+    assert row["session_id"] == "native-ended"
+    assert row["worktree_id"] is None
+    assert row["archived"] is True
+
+
+@pytest.mark.parametrize("advertised,report_version,expected", [
+    (True, 1, 200), (False, 1, 426), (True, None, 502),
+])
+def test_archive_client_negotiates_capability_and_confirms_response(
+    monkeypatch: pytest.MonkeyPatch, advertised: bool, report_version: int | None, expected: int,
+) -> None:
+    from agent_bridge.client import BridgeClient, BridgeClientError
+    from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
+
+    anchor = workspace("anchor-a", live=False)
+    anchor["worktree"]["kind"] = "anchor"
+    reads: list[dict[str, Any]] = []
+
+    def request(method: str, path: str, **options: Any) -> Any:
+        if path == "/health":
+            return {"protocol_version": HTTP_PROTOCOL_VERSION, "capabilities": {
+                "bridge_inventory": 3, **({"bridge_archive": 1} if advertised else {}),
+            }}
+        params = options.get("params") or {}
+        reads.append(params)
+        report = project_bridges(
+            [anchor], sources(), project=params.get("project"),
+            include_retained_managed=True, include_archived=params.get("archived") == "true",
+        )
+        if report_version is None:
+            report.pop("archive_version", None)
+        return report
+
+    client = BridgeClient("http://fixture.invalid", "fixture")
+    monkeypatch.setattr(client, "_request", request)
+    if expected == 200:
+        (row,) = client.list_bridges(project="demo", archived=True)["bridges"]
+        assert row["archived"] is True
+        assert reads == [{"project": "demo", "archived": "true"}]
+        return
+    with pytest.raises(BridgeClientError) as error:
+        client.list_bridges(project="demo", archived=True)
+    assert error.value.status == expected
+    assert len(reads) == (0 if expected == 426 else 1)
+
+
+@pytest.mark.parametrize("scope", [{"fleet": True}, {"hosts": ["host-b"]}])
+def test_archive_lookup_refuses_remote_scope_before_contact(scope: dict[str, Any]) -> None:
+    from agent_bridge.client import BridgeClient
+
+    client = BridgeClient("http://fixture.invalid", "fixture")
+    with pytest.raises(ValueError, match="archived lookup"):
+        client.list_bridges(project="demo", archived=True, **scope)
+
+
 def test_conflicting_native_observations_do_not_claim_one_controllable_head() -> None:
     item = workspace()
     first, second = registration(item), registration(item)
