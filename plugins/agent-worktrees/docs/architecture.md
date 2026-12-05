@@ -3707,6 +3707,14 @@ contract tests also exercise each real guard's read decision, not just hashes.
 A hot active pre-tool stop can return natively; invalid/unsupported flag state
 keeps the normal guard path and its diagnostic.
 
+For single `bash`, `powershell` and `pwsh` events outside installation cells,
+the command entry prepares native membership only when the event qualifies for
+the source-bound read proof. Other commands still reach the selected resident,
+which performs its own current membership and policy checks; skipping the
+unused client-side proof does not authorize an invocation. Eligible native reads,
+write tools, batches and every installation-context event retain their complete
+prepared-membership checks. No published fact is cached across callbacks.
+
 Prepared Windows membership also permits a single `powershell` or `pwsh` event
 whose original argument carrier yields exactly one of the no-argument literals
 from `hook_pre_relevance.py`'s canonical `SHELL_READ_HEADS`. The same tuple builds

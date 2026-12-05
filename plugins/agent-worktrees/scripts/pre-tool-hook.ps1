@@ -495,13 +495,24 @@ try {
     . $admission
     $preparedMembership = $false
     $membershipFacts = $null
-    $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)
     $stop = Get-NativePreToolStop
     if ($stop -eq $true) { exit 0 }
     $script:preToolBoundary = 'event JSON'
     $payload = ConvertFrom-PreToolJson $raw
     if ($payload -isnot [Collections.IDictionary]) { throw 'Expected an event object' }
-    if ($stop -eq $false -and $preparedMembership -and (Test-NativePreToolRead $payload $preparedMembership)) { exit 0 }
+    $name = $payload.toolName
+    if (-not $name) { $name = $payload.tool_name }
+    $singleShell = -not $env:COPILOT_EXTENSIONS_CONTEXT -and
+        -not $payload.ContainsKey('toolCalls') -and $name -is [string] -and
+        $name -cin @('bash', 'powershell', 'pwsh')
+    # This is only a candidate proof: an exemption still requires current membership.
+    $nativeRead = $singleShell -and $stop -eq $false -and
+        (Test-NativePreToolRead $payload $true)
+    if (-not $singleShell -or $nativeRead) {
+        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)
+    }
+    if ($stop -eq $false -and $preparedMembership -and
+        ($nativeRead -or (Test-NativePreToolRead $payload $preparedMembership))) { exit 0 }
     if ($stop -eq $false -and $preparedMembership -and (Test-NativePreToolWrite $payload $membershipFacts)) { exit 0 }
     $script:preToolBoundary = 'selected native policy resident'
     . ([IO.Path]::Combine($PSScriptRoot, 'post-tool-hook.ps1'))
