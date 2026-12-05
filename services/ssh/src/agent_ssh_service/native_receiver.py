@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import locale
+import logging
 import os
 from pathlib import PurePosixPath
 import shlex
@@ -17,6 +18,7 @@ from single_instance_lease import SingleInstance
 from .config import Document, ServiceConfig, absolute, canonical, check, decode
 
 CAPABILITY = "gateway-native-receiver-v1"
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -147,14 +149,52 @@ def _frozen_transport(
     ), public
 
 
+async def _retire_probe(
+    process: asyncio.subprocess.Process, tasks: list[asyncio.Task[Any]], job: Any = None,
+) -> None:
+    from ssh_manager.process import run_process_cleanup, terminate_ssh_process_tree
+    from ssh_manager.profile_probe import _job_retirement
+
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def drain(stream: asyncio.StreamReader | None) -> None:
+        if stream is not None:
+            try:
+                while await stream.read(65536):
+                    pass
+            except ConnectionResetError:
+                return
+
+    drained = asyncio.gather(drain(process.stdout), drain(process.stderr), process.wait())
+    retired = False
+    reported = False
+    while True:
+        try:
+            if not retired:
+                if job is not None:
+                    await asyncio.to_thread(_job_retirement(), job, 2.0)
+                else:
+                    await terminate_ssh_process_tree(process, grace=0)
+                retired = True
+            await run_process_cleanup(process)
+            await drained
+            return
+        except (OSError, ValueError, RuntimeError, TimeoutError, asyncio.TimeoutError):
+            if not reported:
+                log.warning("Native probe cleanup unconfirmed; retaining the original owner")
+                reported = True
+            await asyncio.sleep(.1)
+
+
 async def _transport_probe(arguments: list[str], cwd: str) -> bytes:
     from agent_procutil import spawn_in_kill_on_close_job
     from agent_ssh import gateway_sshd
     from agent_ssh.gateway_receiver import _settle
     from ssh_manager.process import (
-        redirected_ssh_env, ssh_subprocess_kwargs, terminate_ssh_process_tree,
+        redirected_ssh_env, ssh_subprocess_kwargs,
     )
-    from ssh_manager.proxy import _track_owner_job
 
     spawning = asyncio.create_task(spawn_in_kill_on_close_job(
         *arguments, require_job=True, cwd=cwd,
@@ -163,6 +203,7 @@ async def _transport_probe(arguments: list[str], cwd: str) -> bytes:
         stderr=asyncio.subprocess.PIPE, **ssh_subprocess_kwargs(),
     ))
     process = None
+    job = None
     tasks: list[asyncio.Task[Any]] = []
 
     async def bounded(stream: asyncio.StreamReader) -> bytes:
@@ -180,10 +221,8 @@ async def _transport_probe(arguments: list[str], cwd: str) -> bytes:
         except asyncio.CancelledError:
             spawned, job = await _settle(spawning)
             process = spawned
-            _track_owner_job(process, job)
             raise
         process = spawned
-        _track_owner_job(process, job)
         assert process.stdout is not None and process.stderr is not None
         tasks = [asyncio.create_task(bounded(process.stdout)),
                  asyncio.create_task(bounded(process.stderr)),
@@ -193,11 +232,7 @@ async def _transport_probe(arguments: list[str], cwd: str) -> bytes:
         return bytes(output)
     finally:
         if process is not None:
-            await _settle(asyncio.create_task(terminate_ssh_process_tree(process, grace=0)))
-            await _settle(asyncio.create_task(process.wait()))
-        for task in tasks:
-            task.cancel()
-        await _settle(asyncio.ensure_future(asyncio.gather(*tasks, return_exceptions=True)))
+            await _settle(asyncio.create_task(_retire_probe(process, tasks, job)))
 
 
 async def _resolve_transport(config: NativeReceiverConfig, ingress: Document) -> Any:
@@ -264,18 +299,25 @@ class PublicObserver:
     async def _call(self, command: tuple[str, ...]) -> bytes:
         from agent_ssh.gateway_native import MAX_BYTES
         from ssh_manager.forward import build_remote_exec_args
-        from ssh_manager.process import terminate_ssh_process_tree
+        from ssh_manager.process import take_process_job
         from ssh_manager.proxy import create_ssh_subprocess, ssh_process_env
         from agent_ssh.gateway_receiver import _settle
 
         arguments = build_remote_exec_args(
             self.transport, shlex.join([*self.command, *command]),
         )
-        process = await create_ssh_subprocess(
-            *arguments, config=self.transport, env=ssh_process_env(self.transport),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
+        async def spawn() -> tuple[asyncio.subprocess.Process, Any]:
+            process = await create_ssh_subprocess(
+                *arguments, config=self.transport, env=ssh_process_env(self.transport),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            return process, take_process_job(process)
+
+        spawning = asyncio.create_task(spawn())
+        process = None
+        job = None
+        tasks: list[asyncio.Task[Any]] = []
 
         async def bounded(stream: asyncio.StreamReader) -> bytes:
             result = bytearray()
@@ -286,21 +328,30 @@ class PublicObserver:
                 result.extend(part)
                 check(len(result) <= MAX_BYTES, "native-public-output-limit")
 
-        assert process.stdout is not None and process.stderr is not None
-        output = asyncio.create_task(bounded(process.stdout))
-        errors = asyncio.create_task(bounded(process.stderr))
-        waiting = asyncio.create_task(process.wait())
         try:
+            try:
+                spawned, owned_job = await asyncio.shield(spawning)
+            except asyncio.CancelledError:
+                spawning.cancel()
+                try:
+                    spawned, owned_job = await _settle(spawning)
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    process, job = spawned, owned_job
+                raise
+            process, job = spawned, owned_job
+            assert process.stdout is not None and process.stderr is not None
+            output = asyncio.create_task(bounded(process.stdout))
+            errors = asyncio.create_task(bounded(process.stderr))
+            waiting = asyncio.create_task(process.wait())
+            tasks = [output, errors, waiting]
             stdout, _, code = await asyncio.wait_for(asyncio.gather(output, errors, waiting), 20)
             check(code == 0, "native-public-command-unavailable")
             return bytes(stdout)
         finally:
-            await _settle(asyncio.create_task(terminate_ssh_process_tree(process)))
-            for task in (output, errors, waiting):
-                task.cancel()
-            await _settle(asyncio.ensure_future(asyncio.gather(
-                output, errors, waiting, return_exceptions=True,
-            )))
+            if process is not None:
+                await _settle(asyncio.create_task(_retire_probe(process, tasks, job)))
 
     async def __call__(self) -> Any:
         from agent_ssh.gateway_native import NativeGateway

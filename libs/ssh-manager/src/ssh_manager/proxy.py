@@ -218,9 +218,12 @@ class _ProxyBroker:
                 raise RuntimeError("Invalid SSH proxy connection capability")
             self._used = True
             process, child_job = await self._spawn_child()
+            if child_job is None:
+                from .process import take_process_job
+
+                child_job = take_process_job(process)
             if child_job is not None:
                 self._child_jobs.add(child_job)
-                _track_owner_job(process, child_job)
             if process.stdin is None or process.stdout is None or process.stderr is None:
                 raise RuntimeError("SSH proxy did not receive its redirected streams")
             inbound = asyncio.create_task(_pump(reader, process.stdin))
@@ -262,8 +265,22 @@ class _ProxyBroker:
                 self._cleanup_connection(process, tasks, writer, child_job)
             )
             self._cleanups.add(cleanup)
-            cleanup.add_done_callback(self._cleanups.discard)
+            cleanup.add_done_callback(self._cleanup_done)
             await asyncio.shield(cleanup)
+
+    def _cleanup_done(self, task: asyncio.Task[Any]) -> None:
+        if not task.cancelled() and task.exception() is None:
+            self._cleanups.discard(task)
+
+    async def _retire_child(
+        self, process: asyncio.subprocess.Process, job: JobHandle | None,
+    ) -> None:
+        if job is not None:
+            from .profile_probe import _job_retirement
+
+            await asyncio.to_thread(_job_retirement(), job, 2.0)
+        else:
+            await terminate_ssh_process_tree(process)
 
     async def _cleanup_connection(
         self, process: asyncio.subprocess.Process | None,
@@ -272,16 +289,44 @@ class _ProxyBroker:
         child_job: JobHandle | None,
     ) -> None:
         writer_cleanup = asyncio.create_task(_close_writer(writer))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        settled = process is None
         try:
             if process is not None:
-                await terminate_ssh_process_tree(process)
+                async def drain(stream: asyncio.StreamReader | None) -> None:
+                    if stream is not None:
+                        try:
+                            while await stream.read(65536):
+                                pass
+                        except ConnectionResetError:
+                            return
+
+                drained = asyncio.gather(
+                    drain(getattr(process, "stdout", None)),
+                    drain(getattr(process, "stderr", None)),
+                )
+                retired = False
+                reported = False
+                while True:
+                    try:
+                        if not retired:
+                            await self._retire_child(process, child_job)
+                            retired = True
+                        await run_process_cleanup(process)
+                        await process.wait()
+                        await drained
+                        settled = True
+                        break
+                    except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError):
+                        if not reported:
+                            log.warning("SSH proxy cleanup unconfirmed; retaining the original owner")
+                            reported = True
+                        await asyncio.sleep(.1)
         finally:
-            if child_job is not None:
+            if settled and child_job is not None:
                 self._child_jobs.discard(child_job)
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
             await writer_cleanup
 
     async def _close(self) -> None:
@@ -298,7 +343,10 @@ class _ProxyBroker:
             await self._server.wait_closed()
 
     async def close(self) -> None:
-        if self._close_task is None:
+        if self._close_task is None or (
+            self._close_task.done()
+            and (self._close_task.cancelled() or self._close_task.exception() is not None)
+        ):
             self._close_task = asyncio.create_task(self._close())
         await asyncio.shield(self._close_task)
 

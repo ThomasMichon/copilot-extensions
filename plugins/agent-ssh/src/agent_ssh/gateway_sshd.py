@@ -63,7 +63,8 @@ class Preparation:
         require_foreground_support()
         self.check()
         if self.process is not None or self.job is not None:
-            raise RuntimeError("Native ingress probe cleanup is still pending")
+            self.close()
+            self.check()
         self.process, self.job = spawn_sync_in_kill_on_close_job(
             arguments, require_job=True, allow_breakaway=False,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

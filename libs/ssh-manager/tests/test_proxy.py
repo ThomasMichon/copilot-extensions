@@ -20,7 +20,7 @@ from agent_procutil import no_window_kwargs, windowless_python
 from ssh_manager import SSHConfig
 from ssh_manager import proxy, proxy_jump
 from ssh_manager.process import (
-    _OWNER_JOBS, register_process_cleanup, run_process_cleanup, terminate_ssh_process_tree,
+    _OWNER_JOBS, register_process_cleanup, run_process_cleanup,
 )
 from ssh_manager.proxy_jump import expand_proxy_tokens
 
@@ -364,6 +364,68 @@ async def test_process_cleanup_is_shared_between_concurrent_owners() -> None:
 
 
 @pytest.mark.asyncio
+async def test_registered_cleanup_can_return_its_existing_completion_future() -> None:
+    completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    process: Any = SimpleNamespace()
+    close = Mock(return_value=completion)
+    register_process_cleanup(process, close)
+    operation = asyncio.create_task(run_process_cleanup(process))
+    await asyncio.sleep(0)
+    assert not operation.done()
+    completion.set_result(None)
+    await operation
+    close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [OSError("cleanup refused"), TimeoutError("cleanup deadline")])
+async def test_failed_process_cleanup_keeps_the_original_callback_for_retry(
+    failure: Exception,
+) -> None:
+    from ssh_manager import process as owner
+
+    process: Any = SimpleNamespace()
+    close = AsyncMock(side_effect=[failure, None])
+    register_process_cleanup(process, close)
+    with pytest.raises(type(failure)):
+        await run_process_cleanup(process)
+    assert owner._CLEANUPS[id(process)].close is close
+    await run_process_cleanup(process)
+    assert close.await_count == 2
+    assert id(process) not in owner._CLEANUPS
+
+
+def test_explicit_job_transfer_disables_ambient_close() -> None:
+    from ssh_manager import process as owner
+
+    process: Any = SimpleNamespace()
+    job = Mock()
+    owner._OWNER_JOBS[id(process)] = job
+    try:
+        assert owner.take_process_job(process) is job
+        assert not owner.close_process_job(process)
+        job.close.assert_not_called()
+        job.close()
+    finally:
+        owner._OWNER_JOBS.pop(id(process), None)
+
+
+@pytest.mark.asyncio
+async def test_failed_broker_close_retries_the_original_server() -> None:
+    broker = proxy._ProxyBroker(["unused"], None)
+    server = SimpleNamespace(
+        close=Mock(), wait_closed=AsyncMock(side_effect=[OSError("close refused"), None]),
+    )
+    expected = cast(asyncio.Server, server)
+    broker._server = expected
+    with pytest.raises(OSError, match="close refused"):
+        await broker.close()
+    assert broker._server is expected
+    await broker.close()
+    assert server.wait_closed.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_proxy_preserves_binary_stream_and_reaps_on_close(monkeypatch: pytest.MonkeyPatch) -> None:
     spawn = asyncio.create_subprocess_exec
     processes: list[Any] = []
@@ -486,7 +548,10 @@ async def test_proxy_cleanup_overlaps_stalled_writer_with_slow_retirement(monkey
     )
     broker = proxy._ProxyBroker(["unused"], None)
     cleanup = asyncio.create_task(
-        broker._cleanup_connection(cast(asyncio.subprocess.Process, SimpleNamespace()), [], writer, None)
+        broker._cleanup_connection(
+            cast(asyncio.subprocess.Process, SimpleNamespace(wait=AsyncMock(return_value=0))),
+            [], writer, None,
+        )
     )
     try:
         await asyncio.wait_for(retiring.wait(), timeout=1)
@@ -501,6 +566,8 @@ async def test_proxy_cleanup_overlaps_stalled_writer_with_slow_retirement(monkey
 
 @pytest.mark.asyncio
 async def test_proxy_binds_spawned_child_to_kill_on_close_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ssh_manager.profile_probe._job_retirement",
+                        lambda: lambda job, timeout: job.close())
     class FakeJobHandle:
         def __init__(self, process: Any) -> None:
             self.closed = 0
@@ -547,14 +614,14 @@ async def test_proxy_binds_spawned_child_to_kill_on_close_job(monkeypatch: pytes
 async def test_broker_close_waits_for_already_started_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
-    terminate = terminate_ssh_process_tree
+    retire = proxy._ProxyBroker._retire_child
 
-    async def delayed_terminate(process: Any) -> Any:
+    async def delayed_retire(broker: Any, process: Any, job: Any) -> None:
         entered.set()
         await release.wait()
-        await terminate(process)
+        await retire(broker, process, job)
 
-    monkeypatch.setattr(proxy, "terminate_ssh_process_tree", delayed_terminate)
+    monkeypatch.setattr(proxy._ProxyBroker, "_retire_child", delayed_retire)
     monkeypatch.setattr(proxy, "_DRAIN_TIMEOUT", 0.01)
     script = "import time; print('ready',flush=True); time.sleep(60)"
     broker = proxy._ProxyBroker([sys.executable, "-u", "-c", script], None)
@@ -576,6 +643,71 @@ async def test_broker_close_waits_for_already_started_cleanup(monkeypatch: pytes
         assert not broker._cleanups
     finally:
         release.set()
+        writer.close()
+        await broker.close()
+        if closing is not None:
+            await closing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backpressured", [False, True])
+async def test_proxy_child_retirement_refusal_keeps_connection_cleanup_owned(
+    monkeypatch: pytest.MonkeyPatch, backpressured: bool,
+) -> None:
+    retrying, finish = asyncio.Event(), asyncio.Event()
+    retire = proxy._ProxyBroker._retire_child
+    attempts: list[Any] = []
+
+    async def retirement(broker: Any, process: Any, job: Any) -> None:
+        attempts.append(process)
+        if len(attempts) == 1:
+            raise OSError("child retirement refused")
+        retrying.set()
+        await finish.wait()
+        await retire(broker, process, job)
+
+    monkeypatch.setattr(proxy._ProxyBroker, "_retire_child", retirement)
+    script = "import sys,time;sys.stdout.buffer.write(b'ready\\n');sys.stdout.buffer.flush();"
+    if backpressured:
+        script += (
+            "sys.stdout.buffer.write(b'x'*(8*1024*1024));sys.stdout.buffer.flush();"
+            "sys.stderr.buffer.write(b'x'*(8*1024*1024));sys.stderr.buffer.flush();"
+        )
+    script += "time.sleep(60)"
+    broker = proxy._ProxyBroker([windowless_python(), "-u", "-c", script], None)
+    spawn = broker._spawn_child
+    children: list[asyncio.subprocess.Process] = []
+
+    async def spawn_child() -> tuple[asyncio.subprocess.Process, Any]:
+        process, job = await spawn()
+        children.append(process)
+        return process, job
+
+    monkeypatch.setattr(broker, "_spawn_child", spawn_child)
+    port = await broker.start()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    closing = None
+    try:
+        writer.write(broker.capability.encode("ascii"))
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), 5) == b"ready\n"
+        if backpressured:
+            async def paused() -> None:
+                while not getattr(children[0].stdout, "_paused", False):
+                    await asyncio.sleep(.001)
+
+            await asyncio.wait_for(paused(), 5)
+        closing = asyncio.create_task(broker.close())
+        await asyncio.wait_for(retrying.wait(), 5)
+        assert not closing.done()
+        assert len(broker._cleanups) == 1
+        assert attempts[0] is attempts[1]
+        finish.set()
+        await asyncio.wait_for(closing, 5)
+        assert attempts[0].returncode is not None
+        assert not broker._cleanups and not broker._child_jobs
+    finally:
+        finish.set()
         writer.close()
         await broker.close()
         if closing is not None:

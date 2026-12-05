@@ -246,6 +246,9 @@ Set the existing `AGENT_SSH_SERVICE_CONFIG` selection before the standard
 application install/start callback. The callback converges through the
 existing `__source-start` owner. The native role holds the OS singleton lease
 for its complete listener/reverse lifetime. An exact healthy owner is reused.
+The start callback holds a separate, crash-releasing lifecycle operation lease
+across discovery, retirement and activation. Concurrent callbacks wait within
+the existing start allowance and recheck for a reusable owner under that lease.
 An addressed predecessor is stopped through authenticated native control only
 after the new local bindings and read-only public access pass preflight;
 cleanup and native exit precede the replacement listener. Failed preflight
@@ -283,6 +286,11 @@ is joined before listener retirement; cancellation does not abandon its write.
 Windows launch preparation also joins its configuration, hop and client-version
 probes before either observation or reverse-forward startup can return the
 receiver's lease.
+Activation and public-command probes also retain their original process, Job,
+pipe readers and proxy cleanup after a retirement refusal. The same owner
+retries cleanup before another observation or lease release. Transient cleanup
+failure during membership refresh is retried before the next validation probe,
+so membership can catch up without restarting the receiver.
 This source integration does not itself prepare
 a synchronized handoff, install a provider, register logon activation, admit
 a machine or prove the complete one-command fresh-machine flow.

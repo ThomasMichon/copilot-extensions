@@ -170,6 +170,59 @@ def test_failed_membership_refresh_retains_listener_and_catches_up_later(
     asyncio.run(exercise())
 
 
+def test_refresh_retries_retained_probe_cleanup_before_membership_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = fixture(tmp_path, monkeypatch)
+    cleanup_allowed = threading.Event()
+    retired = threading.Event()
+    processes: list[Mock] = []
+    job = Mock()
+
+    def retire(_: float) -> None:
+        if not cleanup_allowed.is_set():
+            raise OSError("probe retirement unconfirmed")
+        retired.set()
+
+    job.terminate_and_wait.side_effect = retire
+
+    def spawn(*args: Any, **kwargs: Any) -> tuple[Any, Any]:
+        if processes:
+            assert retired.is_set(), "new probe started before original retirement"
+        process = Mock(returncode=0)
+        process.communicate.return_value = (b"ready", b"")
+        processes.append(process)
+        return process, job if len(processes) == 1 else Mock()
+
+    def apply(*args: Any, **kwargs: Any) -> None:
+        preparation = kwargs["preparation"]
+        preparation.run(["selected-probe"])
+
+    selected.apply.side_effect = apply
+    monkeypatch.setattr(gateway_sshd, "require_foreground_support", lambda: None)
+    monkeypatch.setattr(gateway_sshd, "spawn_sync_in_kill_on_close_job", spawn)
+
+    async def exercise() -> None:
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await reached(lambda: bool(processes) and not selected.owner.membership_current)
+            assert len(processes) == 1
+            assert selected.owner._preparation.process is processes[0]
+            assert selected.owner._preparation.job is job
+            selected.listener.close.assert_not_called()
+            cleanup_allowed.set()
+            await reached(lambda: len(processes) >= 2 and selected.owner.membership_current)
+            assert retired.is_set()
+            assert selected.events.count("listener-start") == 1
+        finally:
+            cleanup_allowed.set()
+            stop.set()
+            await running
+
+    asyncio.run(exercise())
+
+
 def test_unattributed_listener_never_opens_reverse_and_is_retired(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

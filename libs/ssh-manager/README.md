@@ -25,6 +25,11 @@ forced kill. Registered proxy cleanup runs alongside root retirement and is
 joined before cancellation returns. Proxy writers drain concurrently with
 child retirement, so their two-second allowance does not extend that budget.
 Children without a confirmed exit remain registered to their connection.
+An explicit retiring caller takes the root Job from ambient cleanup, retains
+it after native retirement refusal, pins its members and joins their actual
+exit. Default ambient Job closure is unchanged. A failed cleanup callback or broker close
+does not become a successful cached result; the same callback/server is retried.
+Unconfirmed retirement is not a successful budgeted cleanup.
 
 ## Features
 

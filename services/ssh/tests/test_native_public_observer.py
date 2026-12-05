@@ -1,7 +1,8 @@
 """Bounded process transport and cancellation cleanup, without child actors."""
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from ssh_manager.config_sources import SSHConfig
@@ -40,8 +41,9 @@ def test_public_command_bounds_and_cleanup_are_kept_on_every_result(
         child = SimpleNamespace(stdout=stdout, stderr=stderr, wait=wait)
         return child
 
-    async def terminate(actual: SimpleNamespace) -> None:
+    async def terminate(actual: SimpleNamespace, *, grace: float) -> None:
         assert actual is child
+        assert grace == 0
         events.append(("cleanup",))
         release.set()
 
@@ -65,3 +67,36 @@ def test_public_command_bounds_and_cleanup_are_kept_on_every_result(
     asyncio.run(exercise())
     assert events[0][0] == "spawn" and events[-1] == ("cleanup",)
     assert events[0][1][-1] == "'/fixed gateway/owner' export-directory"
+
+
+@pytest.mark.parametrize("legacy_timeout", [False, True])
+def test_probe_retirement_retries_original_cleanup_across_timeout_families(
+    monkeypatch: pytest.MonkeyPatch, legacy_timeout: bool,
+) -> None:
+    from agent_ssh_service.native_receiver import _retire_probe
+    from ssh_manager import process
+
+    class LegacyTimeoutError(Exception):
+        pass
+
+    if legacy_timeout:
+        monkeypatch.setattr(asyncio, "TimeoutError", LegacyTimeoutError)
+    failure = LegacyTimeoutError() if legacy_timeout else TimeoutError()
+
+    async def exercise() -> None:
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        stdout.feed_eof()
+        stderr.feed_eof()
+        child = cast(asyncio.subprocess.Process, SimpleNamespace(
+            stdout=stdout, stderr=stderr, wait=AsyncMock(return_value=0),
+        ))
+        cleanup = AsyncMock(side_effect=[failure, None])
+        process.register_process_cleanup(child, cleanup)
+        terminate = AsyncMock()
+        monkeypatch.setattr(process, "terminate_ssh_process_tree", terminate)
+        await _retire_probe(child, [])
+        assert cleanup.await_count == 2
+        terminate.assert_awaited_once_with(child, grace=0)
+        assert id(child) not in process._CLEANUPS
+
+    asyncio.run(exercise())

@@ -214,6 +214,9 @@ not enroll, install outbound profiles, register startup or select a credential,
 provider or executable from synchronized data. Native operations already in
 progress are joined before cleanup. Unconfirmed cleanup retains the instance
 and prevents reentry; the same owner can retry `close()` after reconciliation.
+During membership refresh, a retained preparation process/Job is reconciled
+before the next probe starts. A transient cleanup refusal therefore leaves the
+last valid keys in place without permanently disabling later catch-up.
 The [SSH service's optional native receiving role](../../../services/ssh/README.md#optional-native-inbound-receiver)
 now embeds this composition beneath its existing installed application lifetime,
 native control and singleton lease. Local readiness remains distinct from an

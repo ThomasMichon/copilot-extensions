@@ -9,6 +9,7 @@ from typing import Any
 from agent_procutil import spawn_daemon
 from agent_procutil.daemon_instances import DaemonInstanceSpec
 from fleet_manager.private_state import private_directory
+from single_instance_lease import OperationLock, OperationLockedError
 
 from .config import Document, ServiceConfig, check
 from .local_control import LocalControl, config_identity, records, request
@@ -45,13 +46,35 @@ def _matching(binding: Any, config: ServiceConfig) -> list[Document]:
 
 def start(binding: Any, policy_path: Path, config: ServiceConfig) -> Document:
     """Reuse an attested exact owner; cold-replace the addressed native role."""
-    from .source_start import ensure_selected, load_provider
-
-    ensure_selected(binding)
     from .native_receiver import NativeReceiverConfig
 
     native = isinstance(config, NativeReceiverConfig)
     deadline = time.monotonic() + (300 if native else 60)
+    if not native:
+        return _start(binding, policy_path, config, deadline)
+    data = Path(config.to_dict()["data_dir"]).resolve()
+    private_directory(data)
+    operation = OperationLock(data / ".native-lifecycle.lock")
+    while True:
+        try:
+            operation.acquire()
+            break
+        except OperationLockedError:
+            check(time.monotonic() < deadline, "local-start-deadline")
+            time.sleep(.05)
+    try:
+        return _start(binding, policy_path, config, deadline)
+    finally:
+        operation.release()
+
+
+def _start(
+    binding: Any, policy_path: Path, config: ServiceConfig, deadline: float,
+) -> Document:
+    from .source_start import ensure_selected, load_provider
+    from .native_receiver import NativeReceiverConfig
+
+    ensure_selected(binding)
 
     def call(record: Document, operation: str) -> Document:
         return request(config, record, operation, timeout=deadline - time.monotonic())

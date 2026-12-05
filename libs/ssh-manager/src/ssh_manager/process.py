@@ -26,7 +26,7 @@ PROCESS_CLEANUP_TIMEOUT = _TASKKILL_TIMEOUT + TERMINATE_GRACE + _KILL_WAIT
 class _ProcessCleanup:
     process: asyncio.subprocess.Process
     close: Callable[[], Awaitable[None]]
-    task: asyncio.Task | None = None
+    task: asyncio.Future[None] | None = None
 
 
 _CLEANUPS: dict[int, _ProcessCleanup] = {}
@@ -40,6 +40,11 @@ def close_process_job(process: asyncio.subprocess.Process) -> bool:
         return False
     job.close()
     return True
+
+
+def take_process_job(process: asyncio.subprocess.Process) -> JobHandle | None:
+    """Transfer the original Job from ambient cleanup to an explicit retiring owner."""
+    return _OWNER_JOBS.pop(id(process), None)
 
 
 def redirected_ssh_env(
@@ -81,17 +86,23 @@ async def run_process_cleanup(
     entry = _CLEANUPS.get(id(process))
     if entry is None:
         return
-    if entry.task is None:
-        entry.task = asyncio.create_task(entry.close())
+    if entry.task is None or (
+        entry.task.done() and (entry.task.cancelled() or entry.task.exception() is not None)
+    ):
+        entry.task = asyncio.ensure_future(entry.close())
+    task = entry.task
     try:
         if timeout is None:
-            await asyncio.shield(entry.task)
+            await asyncio.shield(task)
         else:
-            await asyncio.wait_for(asyncio.shield(entry.task), timeout=timeout)
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
     except (TimeoutError, asyncio.TimeoutError):
-        pass
-    finally:
-        if entry.task.done() and _CLEANUPS.get(id(process)) is entry:
+        if timeout is None or (
+            task.done() and not task.cancelled() and task.exception() is not None
+        ):
+            raise
+    else:
+        if entry.task is task and _CLEANUPS.get(id(process)) is entry:
             del _CLEANUPS[id(process)]
 
 

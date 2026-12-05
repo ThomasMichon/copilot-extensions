@@ -4,9 +4,10 @@ import os
 import subprocess
 import shutil
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING, cast
 from unittest.mock import Mock
 
 import pytest
@@ -511,6 +512,119 @@ def test_stop_joins_blocked_transport_probe_before_releasing_lease(
 
     asyncio.run(exercise())
     assert events == ["lease-acquire", "lease-release"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Native Job retirement control")
+@pytest.mark.parametrize("stage", ["activation", "public", "public-cleanup"])
+@pytest.mark.parametrize("interruption", ["stop", "cancel"])
+def test_probe_retirement_refusal_retains_lease_and_retries_original_native_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, interruption: str,
+) -> None:
+    import agent_procutil
+    from ssh_manager import process as process_owner, profile_probe, proxy
+    from ssh_manager.config_sources import SSHConfig
+
+    selected = policy(tmp_path)
+    descriptor = {
+        "schema": 1, "backend": "openssh-reverse", "machine": "receiver",
+        "gateway_user": "owner", "host_key": key(7), "server_port": 22, "relay_port": 24001,
+        "peers": [{"machine": "receiver", "relay_port": 24001}],
+    }
+    ingress = {"version": 2, "machine": "receiver", "port": 24002, "native_gateway": descriptor}
+    monkeypatch.setattr(type(selected), "ingress", lambda _: ingress)
+    monkeypatch.setattr(native_receiver, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(native_receiver, "private_directory", lambda _: None)
+    leases: list[str] = []
+    monkeypatch.setattr(native_receiver, "SingleInstance", lambda *a, **k: SimpleNamespace(
+        acquire=lambda: leases.append("acquired"), release=lambda: leases.append("released"),
+    ))
+    original_spawn = agent_procutil.spawn_in_kill_on_close_job
+    original_retire = profile_probe._job_retirement()
+    refused, finish = threading.Event(), threading.Event()
+    jobs: list[Any] = []
+    callbacks: list[bool] = []
+    processes: list[asyncio.subprocess.Process] = []
+    script = "import time;time.sleep(60)"
+
+    def retire(job: Any, timeout: float) -> None:
+        jobs.append(job)
+        if stage != "public-cleanup":
+            if len(jobs) == 1:
+                refused.set()
+                raise OSError("native retirement refused")
+            assert finish.wait(5)
+        original_retire(job, timeout)
+
+    monkeypatch.setattr(profile_probe, "_job_retirement", lambda: retire)
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        stop = asyncio.Event()
+
+        async def spawn(*args: Any, **kwargs: Any) -> Any:
+            process, job = await original_spawn(
+                sys.executable, "-c", script, require_job=True,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, **agent_procutil.no_window_kwargs(),
+            )
+            processes.append(process)
+            started.set()
+            return process, job
+
+        async def transport(*args: Any) -> Any:
+            if stage == "activation":
+                await native_receiver._transport_probe(["selected-probe"], str(tmp_path))
+                pytest.fail("stopped activation returned a transport")
+            return SSHConfig(host_alias="selected-gateway")
+
+        async def public_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            process, job = await spawn()
+            if stage == "public-cleanup":
+                async def cleanup() -> None:
+                    callbacks.append(True)
+                    if len(callbacks) == 1:
+                        refused.set()
+                        raise OSError("proxy cleanup refused")
+                    assert await asyncio.to_thread(finish.wait, 5)
+
+                process_owner.register_process_cleanup(process, cleanup)
+            proxy._track_owner_job(process, job)
+            return cast(asyncio.subprocess.Process, process)
+
+        monkeypatch.setattr(agent_procutil, "spawn_in_kill_on_close_job", spawn)
+        monkeypatch.setattr(proxy, "create_ssh_subprocess", public_spawn)
+        monkeypatch.setattr(native_receiver, "_resolve_transport", transport)
+        running = asyncio.create_task(native_receiver.run(selected, stop=stop))
+        try:
+            await asyncio.wait_for(started.wait(), 10)
+            if interruption == "stop":
+                stop.set()
+            else:
+                running.cancel()
+            assert await asyncio.wait_for(asyncio.to_thread(refused.wait, 5), 6)
+            await asyncio.sleep(.15)
+            assert not running.done()
+            assert leases == ["acquired"]
+            assert len(processes) == 1
+            if stage == "public-cleanup":
+                assert len(jobs) == 1 and len(callbacks) == 2
+                assert id(processes[0]) in process_owner._CLEANUPS
+            else:
+                assert len(jobs) >= 2
+            assert all(job is jobs[0] for job in jobs)
+        finally:
+            finish.set()
+            stop.set()
+            if interruption == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(running, 10)
+            else:
+                await asyncio.wait_for(running, 10)
+        assert processes[0].returncode is not None
+        assert id(processes[0]) not in process_owner._CLEANUPS
+        assert leases == ["acquired", "released"]
+
+    asyncio.run(exercise())
 
 
 def test_public_observer_uses_only_read_commands_and_existing_adapter(

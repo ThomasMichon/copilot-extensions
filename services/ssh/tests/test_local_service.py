@@ -142,6 +142,71 @@ def test_unready_owner_is_preserved_and_failed_candidate_stays_attributable(
     assert caught.value.process is candidate
 
 
+def test_concurrent_native_replacement_reuses_the_serialized_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from single_instance_lease import OperationLock, OperationLockedError
+    from agent_ssh_service import native_receiver
+    if TYPE_CHECKING:
+        from services.ssh.tests.test_native_receiver import policy
+    else:
+        from test_native_receiver import policy
+
+    config = policy(tmp_path)
+    selected = binding(tmp_path / "runtime")
+    previous = owner_record(selected, config)
+    previous["slot"] = "previous"
+    incoming = owner_record(selected, config)
+    incoming["peer"]["pid"] = 456
+    stopping, release, contended = threading.Event(), threading.Event(), threading.Event()
+    events: list[str] = []
+    launched = False
+    acquire = OperationLock.acquire
+
+    def acquire_operation(lock: OperationLock) -> None:
+        try:
+            acquire(lock)
+        except OperationLockedError:
+            contended.set()
+            raise
+
+    def request(_: Any, record: Document, operation: str, **options: Any) -> Document:
+        events.append(operation)
+        if operation == "stop":
+            assert record is previous
+            stopping.set()
+            assert release.wait(5)
+        return {"prepared": True} if operation == "prepare" else {"ready": True}
+
+    def spawn(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        nonlocal launched
+        assert not launched
+        launched = True
+        events.append("spawn")
+        return SimpleNamespace(pid=456, poll=lambda: None)
+
+    monkeypatch.setattr(OperationLock, "acquire", acquire_operation)
+    monkeypatch.setattr(local_service, "records",
+                        lambda _: [incoming] if launched else [previous])
+    monkeypatch.setattr(local_service, "request", request)
+    monkeypatch.setattr(local_service, "spawn_daemon", spawn)
+    monkeypatch.setattr(native_receiver, "preflight", lambda _: events.append("preflight"))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(local_service.start, selected, tmp_path / "policy.json", config)
+        try:
+            assert stopping.wait(5)
+            second = workers.submit(local_service.start, selected, tmp_path / "policy.json", config)
+            assert contended.wait(5)
+            assert events == ["preflight", "stop"]
+            assert not second.done()
+        finally:
+            release.set()
+        assert first.result(timeout=5) == {"state": "ready", "reused": False}
+        assert second.result(timeout=5) == {"state": "ready", "reused": True}
+    assert events == ["preflight", "stop", "spawn", "prepare", "activate", "health"]
+
+
 def test_startup_retry_resumes_exact_owner_after_lost_preparation_reply(
     config: ServiceConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
