@@ -76,6 +76,21 @@ def _authority_path_parts(value: str) -> list[str]:
     return [part for part in (parsed.path or "").split("/") if part]
 
 
+def _ado_canonical(value: str) -> str:
+    """Rewrite a legacy ``https://<org>.visualstudio.com/...`` Azure DevOps URL
+    to its ``https://dev.azure.com/<org>/...`` form, so both names of the same
+    organization compare equal; any other value is returned unchanged."""
+    value = (value or "").strip()
+    parsed = urlparse(value if "://" in value else f"//{value}")
+    host = (parsed.hostname or "").lower()
+    if not host.endswith(".visualstudio.com") or parsed.port not in (None, 443):
+        return value
+    org = host[: -len(".visualstudio.com")]
+    if not org or "." in org:
+        return value
+    return f"{parsed.scheme or 'https'}://dev.azure.com/{org}{parsed.path or ''}"
+
+
 def _authority_matches(tracked_url: str, expected_endpoint: str) -> bool:
     """True iff ``tracked_url``'s authority is consistent with the
     configured provider's ``expected_endpoint`` -- the full origin (scheme,
@@ -95,7 +110,12 @@ def _authority_matches(tracked_url: str, expected_endpoint: str) -> bool:
     instances path-hosted on the same shared host -- would otherwise
     compare as the same authority, letting a stale tracked PR be re-queried
     against an unrelated org/instance and confirm the wrong merge.
+    Azure DevOps' legacy ``<org>.visualstudio.com`` host and
+    ``dev.azure.com/<org>`` name the same organization, so both sides are
+    compared in the ``dev.azure.com`` form.
     """
+    tracked_url = _ado_canonical(tracked_url)
+    expected_endpoint = _ado_canonical(expected_endpoint)
     tracked_origin = _authority_origin(tracked_url)
     expected_origin = _authority_origin(expected_endpoint)
     if tracked_origin is None or expected_origin is None:
