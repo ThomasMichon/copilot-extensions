@@ -98,6 +98,17 @@ def test_reconcile_holds_finished_resident_until_supervised_tree_settles(
     assert not receipt.record_path.exists() and not witness.exists()
 
 
+def test_reconcile_holds_finished_resident_with_incomplete_supervisor_identity(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_store
+    receipt, _ = _finished_resident(runtime, supervisor_pid="4322")
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    result = store.reconcile(root, 128, 5)[0]
+    assert (result.status, result.reason) == ("held", "supervisor-identity-incomplete")
+    assert receipt.record_path.exists()
+
+
 def test_explicit_resident_cleanup_is_not_restricted_to_collection(
     instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

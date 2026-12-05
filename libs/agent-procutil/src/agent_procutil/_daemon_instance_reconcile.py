@@ -116,7 +116,7 @@ def reconcile(
                     # A resident's own guard exit writes "finished"; only its
                     # control record is collectable, after observed exit.
                     finished_resident = (
-                        production and not finite_production
+                        production and candidate.get("lifecycle", "resident") == "resident"
                         and candidate.get("state") == "finished"
                     )
                     if not (finite_production or finished_resident) and (
@@ -143,7 +143,7 @@ def settle_resident(
     removed: list[str],
 ) -> tuple[Literal["settled", "held", "live"], str] | None:
     """Remove only a finished resident's control record after observed exit."""
-    if record["purpose"] != "production" or record.get("lifecycle") == "finite-worker":
+    if record["purpose"] != "production" or record.get("lifecycle", "resident") != "resident":
         return None
     if record["state"] != "finished":
         return "held", "resident-production"
@@ -157,7 +157,10 @@ def settle_resident(
     witness = path.with_suffix(".settled")
     supervisor_pid = record.get("supervisor_pid")
     if supervisor_pid:
-        supervisor_state = store.identity_state(int(supervisor_pid), record["supervisor_birth"])
+        supervisor_birth = record.get("supervisor_birth")
+        if not supervisor_birth:
+            return "held", "supervisor-identity-incomplete"
+        supervisor_state = store.identity_state(int(supervisor_pid), supervisor_birth)
         if supervisor_state == "matching":
             return "live", "resident-supervisor-running"
         if supervisor_state != "dead":
@@ -168,7 +171,7 @@ def settle_resident(
             except (OSError, ValueError):
                 return "held", "descendant-settlement-unconfirmed"
             if proof.get("tree_settled") != "1" or any(
-                proof.get(key) != record[key] for key in (
+                proof.get(key) != record.get(key) for key in (
                     "pid", "birth", "supervisor_pid", "supervisor_birth",
                 )
             ):

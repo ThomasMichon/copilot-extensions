@@ -372,7 +372,8 @@ reconcile_daemon_instances() (
             [[ -z "$runtime_root" || "${record[runtime_root]:-}" == "$runtime_root" ]] || continue
             if [[ "${record[purpose]:-}" == production ]]; then
                 [[ "${record[lifecycle]:-resident}" == finite-worker ||
-                    "${record[state]:-}" == finished ]] || continue
+                    ( "${record[lifecycle]:-resident}" == resident &&
+                        "${record[state]:-}" == finished ) ]] || continue
             fi
             local remaining
             if [[ "$binding_state" == unknown ]]; then
