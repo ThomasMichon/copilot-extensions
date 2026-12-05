@@ -131,6 +131,16 @@ One promotion publishes both footprints; neither replaces the other.
   The closure is validated by the existing contained-source check, which refuses
   links, escapes, editable entries, file URLs and workspace mappings, so a
   relocated `apps/<app>` needs no sibling Dev tree.
+  A service whose base dependencies name another application (the pr, dispatch,
+  ssh and index services require `agent-pull-requests`, `agent-dispatch`,
+  `agent-index` and `fleet-manager`) carries that application's source flat as
+  one more contained library at `libs/<project name>`, together with the
+  libraries it needs, deduplicated with the app's own copies and given the local
+  path sources it requires. Only base dependencies adopt a sibling: an extra the
+  app does not select is trimmed as before. The emitter refuses (skipping only
+  that app) a sibling that is not an application project, an ambiguous name, an
+  embedding application, a library that differs between the copies, and a base
+  dependency reached only through a copied library's extras.
   **Scope of this stage.** This is the side-by-side publication step, not the
   embedding step: the contained closure is an interim representation of the same
   already-vendored code, and it does not amend the Required model. Embedding
