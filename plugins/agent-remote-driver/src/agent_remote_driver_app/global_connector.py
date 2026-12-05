@@ -65,7 +65,7 @@ def _require_effective_source(home: Path, checkout: Path, source: str, root: Pat
 
 
 def selected_global_root(
-    home: Path | None = None, launch_directory: Path | None = None,
+    copilot_home: Path | None = None, launch_directory: Path | None = None,
 ) -> Path:
     """Resolve one unambiguous enabled global Driver in the selected CLI home.
 
@@ -76,7 +76,7 @@ def selected_global_root(
     from dropin_registry import EntryStatus, ScanAuthority
     from plugin_activation import resolve_active_plugins
 
-    home = _cli_home(home or os.environ.get("COPILOT_HOME"))
+    home = _cli_home(copilot_home or os.environ.get("COPILOT_HOME"))
     checkout = _containing_checkout(launch_directory) if launch_directory else None
     report = resolve_active_plugins(
         copilot_home=home, include_projects=False, plugin_names=("agent-remote-driver",),

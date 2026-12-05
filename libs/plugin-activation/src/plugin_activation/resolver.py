@@ -218,7 +218,8 @@ def resolve_active_plugins(
     """
     user_home = Path(home).expanduser() if home is not None else Path.home()
     copilot_home = (
-        Path(copilot_home).expanduser() if copilot_home is not None
+        # Absolute once, so later reads do not depend on the process directory.
+        Path(copilot_home).expanduser().absolute() if copilot_home is not None
         else user_home / ".copilot"
     )
     agent_worktrees_home = user_home / ".agent-worktrees"  # marketplace-isolation: allow registry

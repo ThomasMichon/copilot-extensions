@@ -31,19 +31,25 @@ def _load_source(name: str, path: Path, *, package: Path | None = None) -> Modul
     return module
 
 
-for _library, _package in (
+_LIBRARIES = (
     ("dropin-registry", "dropin_registry"),
     ("plugin-resolve", "plugin_resolve"),
     ("single-instance-lease", "single_instance_lease"),
     ("plugin-activation", "plugin_activation"),
-):
+)
+_OWNED = {package for _, package in _LIBRARIES} | {"agent_remote_driver_app"}
+
+
+def _owned_names() -> list[str]:
+    return [name for name in sys.modules if name.split(".", 1)[0] in _OWNED]
+
+
+# This file's modules are loaded from the repository, then removed again so other
+# tests see their own modules; the fixture below installs them only per test.
+_previous = {name: sys.modules.pop(name) for name in _owned_names()}
+for _library, _package in _LIBRARIES:
     _source = ROOT / "libs" / _library / "src" / _package
-    _loaded = getattr(sys.modules.get(_package), "__file__", None)
-    # Reuse only this repository's copy; anything else is replaced, submodules included.
-    if not _loaded or Path(_loaded).resolve() != (_source / "__init__.py").resolve():
-        for _name in [name for name in sys.modules if name.split(".", 1)[0] == _package]:
-            del sys.modules[_name]
-        _load_source(_package, _source / "__init__.py", package=_source)
+    _load_source(_package, _source / "__init__.py", package=_source)
 
 
 @contextmanager
@@ -56,7 +62,7 @@ def _replaced_host() -> Iterator[None]:
     for name in names:
         sys.modules[name] = ModuleType(name)
     for name in names[:-1]:
-        sys.modules[name].__path__ = []  # type: ignore[attr-defined]
+        sys.modules[name].__path__ = []
 
     def host_main(_arguments: list[str]) -> int:
         raise AssertionError("The replaced Core host must be patched by the original test")
@@ -93,11 +99,20 @@ _original = _load_source(
     "promotion_original_driver_global_connector",
     ROOT / "plugins/agent-remote-driver/tests/test_global_connector.py",
 )
-
+_OWN_MODULES = {name: sys.modules.pop(name) for name in _owned_names()}
+sys.modules.update(_previous)
 
 
 @pytest.fixture(autouse=True)
-def _synthetic_file_operations(monkeypatch: pytest.MonkeyPatch) -> None:
+def _own_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _owned_names():
+        monkeypatch.delitem(sys.modules, name)
+    for name, module in _OWN_MODULES.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_file_operations(monkeypatch: pytest.MonkeyPatch, _own_modules: None) -> None:
     state = sys.modules["plugin_activation"].state
     monkeypatch.setattr(state, "open_binary_shared", lambda path: path.open("rb"))
     monkeypatch.setattr(state, "_replace_state", os.replace)
