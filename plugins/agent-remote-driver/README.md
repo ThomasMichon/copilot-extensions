@@ -605,7 +605,10 @@ directory this process can create and write to.
   requires complete activation evidence and one clean globally enabled Driver
   source. It also applies the containing checkout of the selection's launch
   directory: that checkout's `.github/copilot` enablement overrides and its
-  merged marketplace declarations must still select the same Driver root. It
+  merged marketplace declarations must still select the same Driver root. The
+  launch directory is resolved first, so a symlinked subdirectory still finds
+  its real checkout. When no settings declare the Driver's marketplace, the
+  resolver's verified installed root stands. It
   does not scan other registered projects. Disabled, ambiguous or uncertain
   settings, a checkout marketplace override that moves or breaks the source, a
   missing launch directory and a changed selected generation refuse without

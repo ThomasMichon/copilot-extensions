@@ -16,6 +16,8 @@ def _same_directory(left: Path, right: Path) -> bool:
 
 
 def _containing_checkout(directory: Path) -> Path:
+    # Walk the target's parents: a symlinked subdirectory must not hide its checkout.
+    directory = directory.resolve()
     for candidate in (directory, *directory.parents):
         if (candidate / ".git").exists():
             return candidate
@@ -34,6 +36,10 @@ def _require_effective_source(home: Path, checkout: Path, source: str, root: Pat
     )
     if declared.authority is ScanAuthority.INDETERMINATE:
         raise ValueError("Global Driver activation has uncertain merged declarations")
+    _, marketplace = source.split("@", 1)
+    if marketplace not in declared.settings.marketplaces:
+        # No declaration anywhere: the resolver's verified installed root stands.
+        return
     scoped = replace(declared, settings=RepoPluginSettings(
         enabled={source: True}, marketplaces=declared.settings.marketplaces,
     ))
@@ -70,7 +76,9 @@ def selected_global_root(
         decision.status is not EntryStatus.ACTIVE or report.findings
         or decision.value is None or "global" not in decision.value.scopes
         or not set(decision.value.scopes) <= {"global", "project:current"}
-        or len(decision.value.roots) != 1
+        # A checkout scan does not inherit global marketplaces, so it may report a
+        # second root for the same source; the merged-source check below decides.
+        or (checkout is None and len(decision.value.roots) != 1)
     ):
         raise ValueError("Global Driver activation is not an authoritative active selection")
     root = decision.value.root_for_scope("global")
