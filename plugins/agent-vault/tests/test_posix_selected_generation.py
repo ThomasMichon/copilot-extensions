@@ -253,12 +253,14 @@ def test_posix_start_resolves_and_publishes_only_after_an_overlapping_update(tmp
 
 
 @pytest.mark.parametrize(
-    "mode,ready,selected,expected,staged",
-    [("ready", False, True, 1, False), ("ready", True, True, 0, False),
-     ("ready", True, False, 3, False), ("ready", True, True, 0, True)],
+    "mode,ready,selected,expected,staged,delayed",
+    [("ready", False, True, 1, False, False), ("ready", True, True, 0, False, False),
+     ("ready", True, False, 3, False, False), ("ready", True, True, 0, True, False),
+     ("ready", False, True, 0, False, True)],
 )
 def test_posix_generation_probe_uses_the_selected_isolated_runtime(
     tmp_path: Path, mode: str, ready: bool, selected: bool, expected: int, staged: bool,
+    delayed: bool,
 ) -> None:
     bash = shutil.which("bash")
     assert bash is not None
@@ -294,11 +296,21 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         encoding="utf-8",
     )
     (package / "service.py").write_text("def run_dir(): return 'fixture'\n", encoding="utf-8")
+    generation_source = (
+        "import time\n"
+        "now = [0.0]\n"
+        "time.monotonic = lambda: now[0]\n"
+        "time.sleep = lambda seconds: now.__setitem__(0, now[0] + 30.0)\n"
+        "def endpoint_health(endpoint): return {'accepting_work': now[0] >= 120.0}\n"
+        "def same_generation(status): return status is not None and status.get('accepting_work') is True\n"
+        if delayed else
+        f"def endpoint_health(endpoint): return {{'accepting_work':{ready!r}}}\n"
+        f"def same_generation(status): return {ready!r}\n"
+    )
     (package / "service_generation.py").write_text(
         "def read_endpoint(root): return root\n"
         f"def selected(): return {selected!r}\n"
-        f"def endpoint_health(endpoint): return {{'accepting_work':{ready!r}}}\n"
-        f"def same_generation(status): return {ready!r}\n",
+        + generation_source,
         encoding="utf-8",
     )
     suffix = (
@@ -308,7 +320,8 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         "SERVICE_SUFFIX=fixture; INSTALLATION_ID=fixture\n"
         f"COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT={shlex.quote(str(project))}\n"
         + _function("_vault_selected_generation")
-        + f"\n_vault_selected_generation {shlex.quote(str(python))} {mode} 0\n"
+        + f"\n_vault_selected_generation {shlex.quote(str(python))} {mode}"
+        + ("\n" if delayed else " 0\n")
     )
     script = tmp_path / "probe.sh"
     home = tmp_path / "home"
