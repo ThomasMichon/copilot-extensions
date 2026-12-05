@@ -1,5 +1,7 @@
 """Cold admission proves the ungoverned default without an admission Python."""
 
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path

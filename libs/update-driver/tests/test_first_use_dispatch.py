@@ -1,5 +1,7 @@
 """Dispatch's fixed legacy recipes, separately from ordinary publisher adoption."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Generator, Iterator
 from contextlib import nullcontext
 import base64
@@ -1161,7 +1163,9 @@ def dispatch_effect_adapter(payload: Path, env: dict[str, str], area: Path) -> P
         adapter.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(fixtures / "dispatch-scheduled-tasks.psm1", adapter / "ScheduledTasks.psm1")
     else:
-        adapter = Path(env["PATH"])
+        adapter = area / "native-tools"
+        adapter.mkdir(exist_ok=True)
+        env["PATH"] = os.pathsep.join(filter(None, (str(adapter), env.get("PATH"))))
         for name in ("seq", "xargs", "cc", "as", "ld"):
             executable = shutil.which(name)
             assert executable, f"native installer requires {name}"
@@ -1191,6 +1195,25 @@ def dispatch_effect_adapter(payload: Path, env: dict[str, str], area: Path) -> P
     )
     main.write_text(body.replace(seam, seam + synthetic, 1), encoding="utf-8")
     return adapter
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX synthetic registration tools")
+def test_dispatch_posix_effect_adapter_preserves_compound_caller_path(area: Path) -> None:
+    payload = area / "payload"
+    main = payload / "src/agent_dispatch/__main__.py"
+    main.parent.mkdir(parents=True)
+    main.write_text('if __name__ == "__main__":\n    pass\n', encoding="utf-8")
+    first, second = area / "caller-tools", area / "other-tools"
+    first.mkdir()
+    second.mkdir()
+    caller_path = os.pathsep.join((str(first), str(second)))
+    environment = {"PATH": caller_path}
+    adapter = dispatch_effect_adapter(payload, environment, area)
+    assert environment["PATH"].split(os.pathsep) == [str(adapter), str(first), str(second)]
+    for name in ("seq", "xargs", "cc", "as", "ld"):
+        assert (adapter / name).is_symlink()
+    assert (adapter / "systemctl").is_file()
+    assert not list(first.iterdir()) and not list(second.iterdir())
 
 
 def assert_dispatch_registration(installation: Path, adapter: Path) -> None:
