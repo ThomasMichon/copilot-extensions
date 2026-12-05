@@ -102,6 +102,10 @@ def test_restore_runtime_repairs_require_fresh_ownership_and_transaction(
         assert repairs == []
         assert not runtime.changed
         assert runtime.status == ("error" if case == "refused" else "deferred" if case == "held" else "blocked")
+        if case in {"manager", "external", "disabled", "refused", "handover"}:
+            assert "automatic runtime repair withheld by update ownership" in runtime.detail
+        if runtime.blocked_reason is not None:
+            assert "automatic runtime repair withheld by update ownership" in runtime.blocked_reason
 
 
 @pytest.mark.parametrize("disabled", [False, True])

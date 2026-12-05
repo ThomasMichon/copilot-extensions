@@ -63,7 +63,7 @@ class FleetUpdateResourceHandler(ResourceHandler):
             )
         if decision:
             decisions.append(decision)
-            assert info is not None
+        if info is not None:
             findings.append(info)
         return {
             "tier": ident[1],

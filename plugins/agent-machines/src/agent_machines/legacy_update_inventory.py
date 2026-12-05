@@ -198,7 +198,7 @@ def inventory_legacy_updates(
                 else None
             )
             preflag = trigger == "direct-manager-preflag" if trigger is not None else None
-            in_flight = in_flight or lock_pid is not None
+            in_flight = True if lock_pid is not None else in_flight
             retirement = kind == "fleet" and present
             detail = (
                 "legacy fleet trigger requires explicit retirement; no artifacts were changed"

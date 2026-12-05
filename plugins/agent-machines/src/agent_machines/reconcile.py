@@ -171,10 +171,11 @@ def _runtime_repair_refusal(
     reason = selected.refusal(automatic=True)
     if reason is None:
         return None
+    reason = f"automatic runtime repair withheld by update ownership: {reason}"
     refused = selected.state == "refused"
     return _resources.ResourceResult(
         "runtime-spot-check", name, False, dry_run, "error" if refused else "blocked",
-        detail=f"runtime readiness failed; automatic repair withheld: {reason}",
+        detail=f"runtime readiness failed; {reason}",
         blocked_reason=None if refused else reason,
         commands=[check_cmd],
     )
