@@ -1,9 +1,10 @@
 """Forward ownership for an SSH client that runs beside a ControlMaster.
 
 A self-contained client (see ``ConnectionManager.direct_stdio_command``) must
-own every listener it relies on: a listener the connection already binds would
-fail to bind again, and the client would ride the connection's listener only
-until the connection is torn down. Profiles, ``Include`` and ``Match`` blocks
+own every listener it relies on. Listeners named by the connection's configured
+forwards are reserved for ssh invocations the manager spawns (its ControlMaster,
+or each command in direct mode); a client sharing one would either fail to bind
+it or ride a listener that disappears with the manager's connection. Profiles, ``Include`` and ``Match`` blocks
 can add forwards or multiplexing that no partial reading of the configuration
 reveals, so the client's final command line is checked against the effective
 configuration OpenSSH itself resolves for it (``ssh -G``).
@@ -87,8 +88,8 @@ def owned_forward_args(
 ) -> list[str]:
     """Argv for ``requested`` forwards that a self-contained client owns alone.
 
-    Raises ``ValueError`` when a requested listener is one the connection
-    already binds or repeats an earlier request, or when a forward cannot be
+    Raises ``ValueError`` when a requested listener is reserved by the
+    connection's configured forwards or repeats an earlier request, or when a forward cannot be
     parsed. Port 0 asks the far side to allocate a fresh listener, so it
     never contends.
     """
@@ -104,8 +105,9 @@ def owned_forward_args(
         if listener[1] != "0":
             if listener in held:
                 raise ValueError(
-                    f"SSH forward {fwd!r} reuses a listener the connection to "
-                    f"{host} already binds; a self-contained client needs its own"
+                    f"SSH forward {fwd!r} reuses a listener reserved by the "
+                    f"connection to {host} or an earlier request; a self-contained "
+                    "client needs its own"
                 )
             held.add(listener)
         args.extend(fwd.split(None, 1))

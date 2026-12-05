@@ -689,12 +689,14 @@ class ConnectionManager:
         Unlike :meth:`open_stdio_channel`, nothing is spawned or tracked here:
         the command never rides this manager's ControlMaster, so a separate
         owner such as a session host keeps it alive across
-        :meth:`disconnect_all`. It owns exactly ``port_forwards`` -- never the
-        connection's own forwards, whose listeners the ControlMaster (or, in
-        direct mode, each exec) already binds. A requested listener that the
-        connection also binds raises ``ValueError``: the duplicate bind would
-        fail and the far side would ride the connection's listener only until
-        teardown. The final command line is then checked against the
+        :meth:`disconnect_all`. It owns exactly ``port_forwards`` and must not
+        reuse a listener reserved by the connection's configured forwards
+        (``info.port_forwards``): ssh invocations this manager spawns -- its
+        ControlMaster, or each command in direct mode -- may bind those at any
+        time, so a shared listener would fail to bind on one side or leave the
+        far side riding a listener this client does not own. A requested
+        listener that overlaps a reserved one, or repeats an earlier request,
+        raises ``ValueError``. The final command line is then checked against the
         configuration OpenSSH resolves for it (``ssh -G``): any forward the
         caller did not request (from the profile, an ``Include`` or a
         ``Match``), cleared forwards, multiplexing, or a configuration that

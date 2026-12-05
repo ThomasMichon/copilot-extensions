@@ -129,14 +129,14 @@ async def test_direct_command_refuses_a_listener_the_master_binds(
     tmp_path: Path, forward: str,
 ) -> None:
     manager = _manager(tmp_path)
-    with pytest.raises(ValueError, match="already binds"):
+    with pytest.raises(ValueError, match="reuses a listener reserved"):
         await manager.direct_stdio_command("peer", "true", port_forwards=[forward])
 
 
 @pytest.mark.asyncio
 async def test_direct_command_refuses_duplicate_and_unparsed_forwards(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
-    with pytest.raises(ValueError, match="already binds"):
+    with pytest.raises(ValueError, match="reuses a listener reserved"):
         await manager.direct_stdio_command(
             "peer", "true", port_forwards=["-R 20417:127.0.0.1:1", "-R 20417:127.0.0.1:2"],
         )

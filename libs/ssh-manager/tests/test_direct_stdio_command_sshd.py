@@ -118,20 +118,28 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         "  GlobalKnownHostsFile none\n  LogLevel ERROR\n",
         encoding="ascii",
     )
-    log = (tmp_path / "sshd.log").open("wb")
-    server = subprocess.Popen(
-        [sshd, "-D", "-e", "-f", str(tmp_path / "sshd_config")],
-        stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-    )
-    platform = PlatformInfo(
-        mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
-    )
-    manager = ConnectionManager(platform=platform)
-    master_target, master_port = await _serve(b"master\n")
-    own_target, own_port = await _serve(b"client\n")
-    master_listener, own_listener = _free_port(), _free_port()
-    clients: list[asyncio.subprocess.Process] = []
-    try:
+    async with contextlib.AsyncExitStack() as cleanup:
+        # Every resource registers its cleanup as soon as it exists, so a failed
+        # setup step still stops the server and closes the log.
+        log = cleanup.enter_context((tmp_path / "sshd.log").open("wb"))
+        server = subprocess.Popen(
+            [sshd, "-D", "-e", "-f", str(tmp_path / "sshd_config")],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        )
+        cleanup.callback(_stop_server, server)
+        platform = PlatformInfo(
+            mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
+        )
+        manager = ConnectionManager(platform=platform)
+        cleanup.push_async_callback(manager.disconnect_all)
+        master_target, master_port = await _serve(b"master\n")
+        cleanup.push_async_callback(_close_listener, master_target)
+        own_target, own_port = await _serve(b"client\n")
+        cleanup.push_async_callback(_close_listener, own_target)
+        master_listener, own_listener = _free_port(), _free_port()
+        clients: list[asyncio.subprocess.Process] = []
+        cleanup.push_async_callback(_reap_clients, clients)
+
         async def listening() -> bool:
             assert server.poll() is None, (tmp_path / "sshd.log").read_text()
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
@@ -144,7 +152,7 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         )
         await _until(lambda: _equal(_banner(master_listener), b"master\n"))
 
-        with pytest.raises(ValueError, match="already binds"):
+        with pytest.raises(ValueError, match="reuses a listener reserved"):
             await manager.direct_stdio_command(
                 "target", "cat", port_forwards=[f"-R {master_listener}:127.0.0.1:{own_port}"],
             )
@@ -187,18 +195,29 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         _, stderr = await asyncio.wait_for(refused.communicate(), timeout=15)
         assert refused.returncode != 0
         assert b"remote port forwarding failed" in stderr
-    finally:
-        for proc in clients:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-        await manager.disconnect_all()
-        for listener in (master_target, own_target):
-            listener.close()
-            await listener.wait_closed()
-        server.terminate()
+
+
+def _stop_server(server: subprocess.Popen[bytes]) -> None:
+    server.terminate()
+    try:
         server.wait(timeout=10)
-        log.close()
+    except subprocess.TimeoutExpired:
+        server.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            server.wait(timeout=10)
+
+
+async def _close_listener(listener: asyncio.Server) -> None:
+    listener.close()
+    await listener.wait_closed()
+
+
+async def _reap_clients(clients: list[asyncio.subprocess.Process]) -> None:
+    for proc in clients:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
 
 
 async def _equal(value: Awaitable[bytes], expected: bytes) -> bool:
