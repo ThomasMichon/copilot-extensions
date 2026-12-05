@@ -790,7 +790,10 @@ and the Round Ledger to the consolidated `sessionStart` architecture landed in
    `sessionStart` work executes in one consolidated `agent-worktrees` pass
    (declarative catalog projection via `session_catalog_consolidator.py` +
    concurrent dynamic guidance via `session_dynamic_guidance.py` within the
-   16 KiB budget, with input-keyed caching and failure backoff).
+   16 KiB budget, with input-keyed caching for successful outputs). Bounded
+   failure backoff for persistently failing dynamic guidance writers (which
+   `session_dynamic_guidance.py` does not yet retain across launches) remains
+   open convergence work under this effort and `#15438`.
 2. **Focus Phase 1–3 measurement and regression guards on the live startup
    surface:** (a) the single consolidated `agent-worktrees` `sessionStart` pass
    and its dynamic plugin runners, (b) plugin extension host initialization

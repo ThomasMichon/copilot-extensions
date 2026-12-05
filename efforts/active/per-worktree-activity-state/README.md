@@ -332,29 +332,22 @@ No manual service restart or stale-runtime process killing is authorized.
 
       The real fix needs a synchronization protocol **shared by the
       backfill and every legacy writer it races against**, not a lock
-      only the backfill takes: during the one-time backfill pass, acquire
-      every lock a legacy writer for that token could take -- `handoff_trace`'s
-      per-project/per-worktree lock first, then `_RecordLock` -- in a
-      fixed, documented order (to avoid introducing a new deadlock
-      between the backfill and a legacy writer that might acquire them in
-      the opposite order), perform the read-current-journal-state-and-write
-      as one atomic operation while holding both, then release in reverse
-      order. **This alone is still not sufficient for `activity.jsonl`'s
-      append** (`log_event()`, unlocked today): holding only the trace
-      lock and `_RecordLock` does not fence an in-flight `log_event()`
-      call that already began before the backfill started -- it can
-      append to the unlocked global file after the backfill's read, then
-      separately block on the trace lock, and append the mirrored trace
-      entry only *after* the backfill has already saved its now-stale
-      slot.       Closing this requires **option (b), an explicit producer fence/drain**
-      (already designed in `phase-1-producer-enrollment.md`): before taking its
-      snapshot, the backfill verifies complete producer-generation enrollment
-      and drains in-flight legacy writers (or checks a generation/sequence
-      fence), computes the backfilled slot state **lock-free**, and commits the
-      slot transition via a short atomic state update under `_RecordLock` / the
-      daemon write path. **Option (a) — adding a machine-global lock to
-      `activity.jsonl` and nesting three locks (`global-log lock -> trace lock
-      -> _RecordLock`) across journal I/O — is explicitly rejected** under
+      only the backfill takes, and **without holding shared-data locks
+      across multi-file journal replay**. Rather than acquiring
+      `handoff_trace`'s lock and `_RecordLock` around the journal read
+      (which would hold shared locks across slow I/O and still fail to
+      fence an already-in-flight unlocked `activity.jsonl` append),
+      use **option (b), an explicit producer fence/drain** (designed in
+      `phase-1-producer-enrollment.md`): before taking its snapshot,
+      the backfill verifies complete producer-generation enrollment and
+      drains in-flight legacy writers (or checks a generation/sequence
+      fence), replays/computes the backfilled slot state **lock-free**,
+      and commits the slot transition via a short atomic state update
+      under `_RecordLock` / the daemon write path (revalidating the
+      generation fence at commit). **Option (a) — adding a
+      machine-global lock to `activity.jsonl` and nesting three locks
+      (`global-log lock -> trace lock -> _RecordLock`) across journal
+      I/O — is explicitly rejected** under
       `visions/plugin-services/README.md` (`proportionate-cooperation-safeguards`,
       `#15438`): shared-data locks must guard short state transitions only and
       never wrap multi-file scans or slow I/O, which starves hot-path hooks and

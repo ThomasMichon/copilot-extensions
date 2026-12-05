@@ -459,11 +459,14 @@ accelerator work and for Phase 6 consolidation in
    across `git_ops.classify_worktree`, `mux_status_many`, or subprocess/I/O
    assembly; assemble bundles lock-free and keep SQLite write-through
    transactions brief.
-2. **Avoid redundant write-through churn and back off persistent failures:**
-   skip write-through SQLite updates when the assembled fact values are
-   unchanged, and apply bounded failure backoff for worktrees whose Git or mux
-   probes persistently time out (`confirmed: false`) rather than re-running
-   failing probes on every TTL tick.
+2. **Avoid redundant write-through churn while preserving metadata across
+   restarts, and back off persistent failures:** use metadata-aware write
+   suppression or bounded coalescing rather than skipping writes solely because
+   a fact's `value` is unchanged (since `confirmed`, `observed_at`, and demand
+   state can still change and must survive restarts, verified by a restart test
+   for unchanged values with changed metadata). Apply bounded failure backoff
+   for worktrees whose Git or mux probes persistently time out
+   (`confirmed: false`) rather than re-running failing probes on every TTL tick.
 
 ## Journal
 
