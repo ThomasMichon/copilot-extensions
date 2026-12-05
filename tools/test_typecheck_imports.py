@@ -63,16 +63,16 @@ def test_selected_source_package_wins_over_bundled_copy(
     assert released == [True]
 
 
-@pytest.mark.parametrize("invalid", [None, "plugin", "bundled"])
+@pytest.mark.parametrize("invalid", [None, "canonical", "bundled"])
 def test_standalone_admission_copy_keeps_its_own_checked_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], invalid: str | None,
 ) -> None:
     root = tmp_path / "source"
-    plugin = "plugins/agent-worktrees/scripts/install_source.py"
+    canonical = "libs/installer-engine/install_source.py"
     bundled = "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine/install_source.py"
-    paths = (plugin, bundled)
-    for label, relative in (("plugin", plugin), ("bundled", bundled)):
+    paths = (canonical, bundled)
+    for label, relative in (("canonical", canonical), ("bundled", bundled)):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         value = "'wrong'" if invalid == label else "1"
