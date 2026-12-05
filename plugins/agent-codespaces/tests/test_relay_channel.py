@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -11,7 +12,7 @@ from ssh_manager import SSHConfig, SupervisedRelayForward
 
 
 @pytest.fixture(autouse=True)
-def _plain_subprocess_spawn(monkeypatch) -> None:
+def _plain_subprocess_spawn(monkeypatch: pytest.MonkeyPatch) -> None:
     """These relay-channel tests fake asyncio subprocesses directly."""
     monkeypatch.setattr("agent_procutil._is_windows", lambda: False)
 
@@ -55,6 +56,26 @@ class _FakeProcess:
             self._waiter.set_result(returncode)
 
 
+def _as_process(proc: _FakeProcess) -> asyncio.subprocess.Process:
+    return cast("asyncio.subprocess.Process", proc)
+
+
+def _ssh_options(argv: list[str]) -> list[str]:
+    """Every ``-o`` value in ``argv``, each taken from its own ``-o`` pair.
+
+    A trailing ``-o`` with no value is a malformed command line, reported as
+    an assertion failure rather than escaping as ``StopIteration``.
+    """
+    options: list[str] = []
+    args = iter(argv)
+    for arg in args:
+        if arg == "-o":
+            value = next(args, None)
+            assert value is not None, f"dangling -o at the end of ssh argv: {argv!r}"
+            options.append(value)
+    return options
+
+
 def _config() -> SSHConfig:
     return SSHConfig(
         host_alias="cs-one",
@@ -71,7 +92,7 @@ def _config() -> SSHConfig:
     )
 
 
-async def _wait_for(predicate, *, timeout: float = 1.0) -> None:
+async def _wait_for(predicate: Any, *, timeout: float = 1.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         if predicate():
@@ -81,11 +102,11 @@ async def _wait_for(predicate, *, timeout: float = 1.0) -> None:
 
 
 @pytest.mark.asyncio
-async def test_argv_shape_reverse_only(monkeypatch) -> None:
-    calls: list[tuple[tuple[str, ...], dict]] = []
+async def test_argv_shape_reverse_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
     proc = _FakeProcess()
 
-    async def fake_create(*args, **kwargs):
+    async def fake_create(*args: Any, **kwargs: Any) -> Any:
         calls.append((args, kwargs))
         return proc
 
@@ -103,35 +124,42 @@ async def test_argv_shape_reverse_only(monkeypatch) -> None:
     assert "-R" in argv
     assert "51234:127.0.0.1:51234" in argv
     assert "-L" not in argv
+    options = _ssh_options(argv)
     # The channel carries only the relay, so a failed remote bind ends ssh and
     # the monitor re-establishes it (a quiet CodeSpace hides the warning).
-    assert "ExitOnForwardFailure=yes" in argv
-    assert "ServerAliveInterval=30" in argv
-    joined = " ".join(argv)
-    assert "ControlMaster" not in joined
-    assert "ControlPath" not in joined
-    assert "ControlPersist" not in joined
-    assert "UserKnownHostsFile=known_hosts" in argv
+    assert "ExitOnForwardFailure=yes" in options
+    assert "ServerAliveInterval=30" in options
+    assert "UserKnownHostsFile=known_hosts" in options
+    # Never multiplexed: exactly the forced control options, in order, and
+    # none of the config's ControlMaster/ControlPath/ControlPersist values.
+    control = [option for option in options if option.lower().startswith("control")]
+    assert control == ["ControlMaster=no", "ControlPath=none", "ControlPersist=no"]
     assert calls[0][1]["stdout"] is asyncio.subprocess.DEVNULL
     assert proc.communicated is True
+
+
+def test_ssh_options_reports_a_dangling_option_as_an_assertion() -> None:
+    assert _ssh_options(["ssh", "-o", "A=1", "-N", "-o", "B=2"]) == ["A=1", "B=2"]
+    with pytest.raises(AssertionError, match="dangling -o"):
+        _ssh_options(["ssh", "-o", "A=1", "-o"])
 
 
 @pytest.mark.asyncio
 async def test_stop_closes_transport_for_already_exited_process() -> None:
     proc = _FakeProcess(returncode=0)
 
-    await SupervisedRelayForward._kill(proc)
+    await SupervisedRelayForward._kill(_as_process(proc))
 
     assert proc.killed is False
     assert proc.communicated is True
 
 
 @pytest.mark.asyncio
-async def test_self_heals_when_process_exits(monkeypatch) -> None:
+async def test_self_heals_when_process_exits(monkeypatch: pytest.MonkeyPatch) -> None:
     procs = [_FakeProcess(), _FakeProcess()]
     calls: list[tuple[str, ...]] = []
 
-    async def fake_create(*args, **_kwargs):
+    async def fake_create(*args: Any, **_kwargs: Any) -> Any:
         calls.append(args)
         return procs[len(calls) - 1]
 
@@ -154,7 +182,7 @@ async def test_self_heals_when_process_exits(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_backoff_grows_caps_and_resets(monkeypatch) -> None:
+async def test_backoff_grows_caps_and_resets(monkeypatch: pytest.MonkeyPatch) -> None:
     relay = SupervisedRelayForward(
         _config(), 51234, backoff_base=0.5, backoff_max=1.0,
     )
@@ -172,7 +200,7 @@ async def test_backoff_grows_caps_and_resets(monkeypatch) -> None:
         outcome = outcomes.pop(0)
         if outcome is not None:
             raise outcome
-        relay._proc = _FakeProcess()
+        relay._proc = _as_process(_FakeProcess())
 
     async def sleep(delay: float) -> None:
         sleeps.append(delay)
@@ -187,12 +215,12 @@ async def test_backoff_grows_caps_and_resets(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_serving_probe_false_reestablishes(monkeypatch) -> None:
+async def test_serving_probe_false_reestablishes(monkeypatch: pytest.MonkeyPatch) -> None:
     procs = [_FakeProcess(), _FakeProcess()]
     calls: list[tuple[str, ...]] = []
     probe_results = [False, True, True]
 
-    async def fake_create(*args, **_kwargs):
+    async def fake_create(*args: Any, **_kwargs: Any) -> Any:
         calls.append(args)
         return procs[len(calls) - 1]
 
@@ -221,11 +249,11 @@ async def test_serving_probe_false_reestablishes(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_serving_probe_true_does_not_reestablish(monkeypatch) -> None:
+async def test_serving_probe_true_does_not_reestablish(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, ...]] = []
     probe_calls = 0
 
-    async def fake_create(*args, **_kwargs):
+    async def fake_create(*args: Any, **_kwargs: Any) -> Any:
         calls.append(args)
         return _FakeProcess()
 
@@ -255,10 +283,10 @@ async def test_serving_probe_true_does_not_reestablish(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stop_cancels_monitor_and_process_idempotently(monkeypatch) -> None:
+async def test_stop_cancels_monitor_and_process_idempotently(monkeypatch: pytest.MonkeyPatch) -> None:
     proc = _FakeProcess()
 
-    async def fake_create(*_args, **_kwargs):
+    async def fake_create(*_args: Any, **_kwargs: Any) -> Any:
         return proc
 
     monkeypatch.setattr(
@@ -279,10 +307,10 @@ async def test_stop_cancels_monitor_and_process_idempotently(monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_establish_failure_raises_with_stderr(monkeypatch) -> None:
+async def test_establish_failure_raises_with_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
     proc = _FakeProcess(returncode=255, stderr=b"remote bind denied")
 
-    async def fake_create(*_args, **_kwargs):
+    async def fake_create(*_args: Any, **_kwargs: Any) -> Any:
         return proc
 
     monkeypatch.setattr(
@@ -304,13 +332,13 @@ async def test_establish_failure_raises_with_stderr(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_quiet_early_exit_is_retried_then_succeeds(monkeypatch) -> None:
+async def test_a_quiet_early_exit_is_retried_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
     # Under LogLevel=quiet, ExitOnForwardFailure can end ssh with no marker at all.
     procs = [_FakeProcess(returncode=255), _FakeProcess()]
     calls: list[tuple[str, ...]] = []
     sleeps: list[float] = []
 
-    async def fake_create(*args, **_kwargs):
+    async def fake_create(*args: Any, **_kwargs: Any) -> Any:
         calls.append(args)
         return procs[len(calls) - 1]
 
@@ -332,14 +360,14 @@ async def test_a_quiet_early_exit_is_retried_then_succeeds(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_establish_retries_remote_forward_failure_then_succeeds(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warning = b"Warning: remote port forwarding failed for listen port 51234\n"
     procs = [_FakeProcess(stderr=warning), _FakeProcess()]
     calls: list[tuple[str, ...]] = []
     sleeps: list[float] = []
 
-    async def fake_create(*args, **_kwargs):
+    async def fake_create(*args: Any, **_kwargs: Any) -> Any:
         calls.append(args)
         return procs[len(calls) - 1]
 
@@ -366,14 +394,14 @@ async def test_establish_retries_remote_forward_failure_then_succeeds(
 
 @pytest.mark.asyncio
 async def test_establish_raises_after_bounded_remote_forward_failures(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     warning = b"remote port forwarding failed for listen port 51234\r\n"
     procs = [_FakeProcess(stderr=warning) for _ in range(4)]
     calls: list[tuple[str, ...]] = []
     sleeps: list[float] = []
 
-    async def fake_create(*args, **_kwargs):
+    async def fake_create(*args: Any, **_kwargs: Any) -> Any:
         calls.append(args)
         return procs[len(calls) - 1]
 
@@ -403,7 +431,7 @@ async def test_live_process_with_remote_forward_failure_is_not_ready(
     proc = _FakeProcess(stderr=b"Remote port forwarding failed for listen port 51234\n")
     relay = SupervisedRelayForward(_config(), 51234, ready_timeout=0.01)
 
-    settled = await relay._wait_settled(proc)
+    settled = await relay._wait_settled(_as_process(proc))
 
     assert settled.ready is False
     assert settled.remote_forward_failed is True
@@ -412,7 +440,7 @@ async def test_live_process_with_remote_forward_failure_is_not_ready(
 
 
 @pytest.mark.asyncio
-async def test_read_stderr_available_swallows_asyncio_timeout(monkeypatch) -> None:
+async def test_read_stderr_available_swallows_asyncio_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """A timed-out stderr poll must be swallowed, not raised (dotfiles #1549).
 
     On Python <=3.10 ``asyncio.wait_for`` raises ``asyncio.TimeoutError`` -- a
@@ -421,7 +449,7 @@ async def test_read_stderr_available_swallows_asyncio_timeout(monkeypatch) -> No
     let a routine "no stderr yet" poll escape and degraded relay establish to
     auth-light on 3.10 venues (the mesh runs 3.11 so it hid there).
     """
-    async def _raise_asyncio_timeout(coro=None, *_args, **_kwargs):
+    async def _raise_asyncio_timeout(coro: Any = None, *_args: Any, **_kwargs: Any) -> None:
         if coro is not None and hasattr(coro, "close"):
             coro.close()  # avoid 'coroutine never awaited' warning
         raise asyncio.TimeoutError
@@ -431,19 +459,19 @@ async def test_read_stderr_available_swallows_asyncio_timeout(monkeypatch) -> No
     )
     proc = _FakeProcess()
 
-    out = await SupervisedRelayForward._read_stderr_available(proc, timeout=0.01)
+    out = await SupervisedRelayForward._read_stderr_available(_as_process(proc), timeout=0.01)
 
     assert out == ""
 
 
 @pytest.mark.asyncio
-async def test_wait_settled_ready_when_stderr_poll_times_out(monkeypatch) -> None:
+async def test_wait_settled_ready_when_stderr_poll_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
     """``_wait_settled`` must settle ready when every stderr poll times out.
 
     Regression for dotfiles #1549: an uncaught ``asyncio.TimeoutError`` from the
     stderr poll used to escape ``establish`` and fail the reverse-forward.
     """
-    async def _raise_asyncio_timeout(coro=None, *_args, **_kwargs):
+    async def _raise_asyncio_timeout(coro: Any = None, *_args: Any, **_kwargs: Any) -> None:
         if coro is not None and hasattr(coro, "close"):
             coro.close()  # avoid 'coroutine never awaited' warning
         raise asyncio.TimeoutError
@@ -454,20 +482,20 @@ async def test_wait_settled_ready_when_stderr_poll_times_out(monkeypatch) -> Non
     proc = _FakeProcess()
     relay = SupervisedRelayForward(_config(), 51234, ready_timeout=0.01)
 
-    settled = await relay._wait_settled(proc)
+    settled = await relay._wait_settled(_as_process(proc))
 
     assert settled.ready is True
     assert settled.remote_forward_failed is False
 
 
 @pytest.mark.asyncio
-async def test_asymmetric_host_port_from_resolver(monkeypatch) -> None:
+async def test_asymmetric_host_port_from_resolver(monkeypatch: pytest.MonkeyPatch) -> None:
     """A host_port_resolver re-targets the -R host side while the CodeSpace
     listen port stays stable (dotfiles #855)."""
-    calls: list[tuple[tuple[str, ...], dict]] = []
+    calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
     proc = _FakeProcess()
 
-    async def fake_create(*args, **kwargs):
+    async def fake_create(*args: Any, **kwargs: Any) -> Any:
         calls.append((args, kwargs))
         return proc
 
@@ -488,13 +516,13 @@ async def test_asymmetric_host_port_from_resolver(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolver_falsy_falls_back_to_listen_port(monkeypatch) -> None:
+async def test_resolver_falsy_falls_back_to_listen_port(monkeypatch: pytest.MonkeyPatch) -> None:
     """A resolver that yields 0/None (relay not up yet) falls back to the
     symmetric listen port -- unchanged legacy behavior."""
-    calls: list[tuple[tuple[str, ...], dict]] = []
+    calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
     proc = _FakeProcess()
 
-    async def fake_create(*args, **kwargs):
+    async def fake_create(*args: Any, **kwargs: Any) -> Any:
         calls.append((args, kwargs))
         return proc
 
@@ -513,14 +541,14 @@ async def test_resolver_falsy_falls_back_to_listen_port(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_reestablishes_on_host_port_change(monkeypatch) -> None:
+async def test_reestablishes_on_host_port_change(monkeypatch: pytest.MonkeyPatch) -> None:
     """When the resolved host relay port changes (a daemon restart rebinds the
     relay), the monitor's restart path re-establishes the -R against the new
     host port while keeping the listen port stable (dotfiles #855)."""
     calls: list[tuple[str, ...]] = []
     live_port = {"v": 51234}
 
-    async def fake_create(*args, **_kwargs):
+    async def fake_create(*args: Any, **_kwargs: Any) -> Any:
         calls.append(args)
         return _FakeProcess()
 

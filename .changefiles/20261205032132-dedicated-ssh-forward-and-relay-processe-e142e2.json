@@ -1,0 +1,25 @@
+{
+  "comment": "Dedicated SSH forward and relay processes now always disable connection multiplexing, even when the user's SSH configuration enables it, so they never depend on or capture a shared control connection.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
