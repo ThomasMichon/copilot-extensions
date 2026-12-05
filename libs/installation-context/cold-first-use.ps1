@@ -90,6 +90,7 @@ function Get-ColdPath([string]$Path) {
         if ($parent -ceq $cursor) { break }
         $cursor = $parent
     }
+    if ($result.Length -eq [IO.Path]::GetPathRoot($result).Length) { return $result }
     return $result.TrimEnd('\')
 }
 
@@ -106,6 +107,9 @@ function Test-ColdEntry([string]$Path) {
 }
 
 function ConvertFrom-ColdJsonNode([Xml.XmlElement]$Node) {
+    # Framework promotes a leading __type key to an attribute, hiding it from
+    # ordinary duplicate-key inspection. The full SDK owns that document shape.
+    if ($Node.HasAttribute('__type')) { $script:ColdRequiresSdk = $true }
     switch -CaseSensitive ($Node.GetAttribute('type')) {
         'object' {
             $result = New-Object 'Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
@@ -154,7 +158,14 @@ function Read-ColdSettings([string]$Path) {
     try {
         $document = New-Object Xml.XmlDocument
         $document.XmlResolver = $null
-        $document.Load($reader)
+        try { $document.Load($reader) }
+        catch [Runtime.Serialization.SerializationException] {
+            $script:ColdRequiresSdk = $true
+            return $null
+        } catch [Xml.XmlException] {
+            $script:ColdRequiresSdk = $true
+            return $null
+        }
         return ,(ConvertFrom-ColdJsonNode $document.DocumentElement)
     } finally { $reader.Dispose() }
 }
