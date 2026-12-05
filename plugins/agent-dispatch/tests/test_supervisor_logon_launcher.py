@@ -155,7 +155,9 @@ def test_logon_launcher_supports_selected_runtime_readiness_versions(
     assert len(ensure_calls) == 1
     if pending_supported:
         assert ensure_calls[0][-1] is True
-        assert "first cycle is not complete yet" in capsys.readouterr().out
+        captured = capsys.readouterr()
+        assert "first cycle is not complete yet" in captured.err
+        assert captured.out == ""
     else:
         assert len(ensure_calls[0]) == 4
         assert capsys.readouterr().out == ""

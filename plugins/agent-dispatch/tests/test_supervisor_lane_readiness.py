@@ -299,6 +299,42 @@ def test_classic_source_start_reports_pending_first_cycle(
     assert "first cycle is not complete yet" in capsys.readouterr().err
 
 
+def test_classic_source_start_checks_pending_readiness_support_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import installation_policy, source_start, supervisor_lane_status
+
+    profiles = tuple(
+        (tmp_path / f"{name}.env", ["supervise"], "fixture-generation")
+        for name in ("first", "second")
+    )
+    plan = source_start.ClassicStartupPlan(tmp_path, profiles)
+    signature_calls: list[Any] = []
+    original_signature = source_start.inspect.signature
+    ensure_calls: list[dict[str, Any]] = []
+
+    def signature(value: Any) -> Any:
+        signature_calls.append(value)
+        return original_signature(value)
+
+    def ensure(*_args: Any, **kwargs: Any) -> dict[str, object]:
+        ensure_calls.append(kwargs)
+        return {"status": "ready"}
+
+    monkeypatch.setattr(source_start, "inspect", SimpleNamespace(signature=signature))
+    monkeypatch.setattr(
+        installation_policy, "windows_policy",
+        lambda *_args, **_kwargs: {"start_supervisor": True},
+    )
+    monkeypatch.setattr(supervisor_lane_status, "ensure", ensure)
+
+    assert source_start.ensure_supervisor(tmp_path, plan=plan) == {
+        "status": "ready", "profiles": 2,
+    }
+    assert len(signature_calls) == 1
+    assert [call.get("pending_on_timeout") for call in ensure_calls] == [True, True]
+
+
 def test_classic_source_start_keeps_legacy_readiness_call_strict(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

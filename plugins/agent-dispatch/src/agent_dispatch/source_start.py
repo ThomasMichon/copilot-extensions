@@ -458,6 +458,11 @@ def run_coordinator(
                 raise
             return {"exit_confirmed": False, "reason": type(error).__name__}
 
+    orchestrator_options: dict[str, Any] = {}
+    if manual_retirement:
+        orchestrator_options["retire_failed_predecessor"] = retire_predecessor
+    if not start_if_missing:
+        orchestrator_options["routing_lock_timeout"] = min(5.0, timeout)
     orchestrator = CutoverOrchestrator(
         routing_root, bind="::" if cfg.host == "[::]" else cfg.host,
         version=__version__, spawn_passive=spawn, health_check=probe,
@@ -466,9 +471,8 @@ def run_coordinator(
         self_retirement=True, activate_successor=activate,
         serving_health_check=lambda host, port: probe(host, port, active=True),
         service="agent-dispatch",
-        retire_failed_predecessor=retire_predecessor if manual_retirement else None,
         require_predecessor_retirement=manual_retirement,
-        routing_lock_timeout=min(5.0, timeout) if not start_if_missing else None,
+        **orchestrator_options,
     )
     return orchestrator.run(
         health_timeout=timeout, drain_timeout=timeout,
@@ -632,12 +636,13 @@ def ensure_supervisor(root: Path, *, plan: object = _UNPLANNED) -> dict[str, Any
 
         if not plan.root.samefile(root):
             raise ValueError("classic startup plan belongs to another installation")
+        supports_pending_on_timeout = "pending_on_timeout" in inspect.signature(ensure).parameters
         count = 0
         pending = False
         for profile, arguments, profile_generation in plan.profiles:
             name = None if profile == root / "supervisor.env" else profile.stem
             if windows_policy(root, supervisor_profile=name)["start_supervisor"]:
-                if "pending_on_timeout" in inspect.signature(ensure).parameters:
+                if supports_pending_on_timeout:
                     readiness = ensure(
                         root, profile, arguments, generation=profile_generation,
                         pending_on_timeout=True,

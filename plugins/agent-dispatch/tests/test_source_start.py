@@ -888,6 +888,7 @@ def test_reconcile_checks_same_generation_behavior(tmp_path, monkeypatch, behavi
     assert result["status"] == expected
 
 
+@pytest.mark.parametrize("start_if_missing", [False, True])
 @pytest.mark.parametrize(("status", "manual"), [
     ({"enabled": True, "armed": True}, False),
     ({"enabled": True, "armed": False}, True),
@@ -895,7 +896,7 @@ def test_reconcile_checks_same_generation_behavior(tmp_path, monkeypatch, behavi
     ({}, True),
 ])
 def test_reconcile_requires_explicit_retirement_when_predecessor_cannot_self_retire(
-    tmp_path, monkeypatch, status, manual,
+    tmp_path, monkeypatch, status, manual, start_if_missing,
 ):
     from agent_dispatch import client, source_start
     from agent_dispatch.config import Config
@@ -942,10 +943,12 @@ def test_reconcile_requires_explicit_retirement_when_predecessor_cannot_self_ret
     assert source_start.run_coordinator(
         cfg, tmp_path, token=None, spawn_passive=lambda _port: pytest.fail("fixture must not spawn"),
         pick_free_port=lambda: 43124, timeout=1.0, verify_selected=lambda: None,
-        start_if_missing=False, confirm_inactive=lambda _table: True,
+        start_if_missing=start_if_missing, confirm_inactive=lambda _table: True,
     )["ok"] is True
     assert bool(captured.get("retire_failed_predecessor")) is manual
     assert bool(captured.get("require_predecessor_retirement")) is manual
+    assert ("retire_failed_predecessor" in captured) is manual
+    assert ("routing_lock_timeout" in captured) is not start_if_missing
 
 
 @pytest.mark.parametrize("outcome", ["exited", "drain-refused", "successor-changed", "exit-unconfirmed"])
