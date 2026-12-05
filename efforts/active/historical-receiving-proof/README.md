@@ -17,7 +17,7 @@ source, copy or resource hold.
 - **Repo:** copilot-extensions
 - **Branch(es):** Independent reviewed documentary PRs
 - **Created:** 2026-12-04
-- **Status:** Draft
+- **Status:** Active
 - **Vision:** `visions/plugins/efforts/README.md`; explicit owned continuation, not paper completion
 - **Umbrella issue:** #15448
 - **Source objective:** #7556, Backlog Reconciliation
@@ -54,7 +54,7 @@ procedure certificate.
 
 ## Context
 
-The [source effort](../backlog-reconciliation/README.md) contains the complete
+The [source effort](../../2026/12/04%20backlog-reconciliation/README.md) contains the complete
 historical journals and reviewed frames. The
 [retained inventory and obligation map](retained-obligations.md) identifies
 this continuation's actual work and the parent's non-transferred checks.
@@ -86,7 +86,7 @@ The alternative was:
 
 > Keep the entire effort open pending admissible historical proof
 
-The [source request](../backlog-reconciliation/README.md#historical-proof-follow-up-acceptance---2026-12-04)
+The [source request](../../2026/12/04%20backlog-reconciliation/README.md#historical-proof-follow-up-acceptance---2026-12-04)
 preserves the same public-safe decision. This effort does not enlarge that
 authorization into implementation or a hold-release grant.
 
@@ -112,8 +112,8 @@ resource transfer or held-copy reconstruction is authorized.
 
 ### Phase 1 - Reviewed inventory and accepted ownership
 
-- [ ] Clear normal review for this plan and its exact retained-obligation map.
-- [ ] Verify actual merged receiving text, complete inventory and coordinator
+- [x] Clear normal review for this plan and its exact retained-obligation map.
+- [x] Verify actual merged receiving text, complete inventory and coordinator
   ownership; record the parent's precise accepted transfer without declaring
   this historical effort complete.
 
@@ -138,7 +138,7 @@ resource transfer or held-copy reconstruction is authorized.
 
 ## Validation Plan
 
-- [ ] The exact finite 36-identity inventory is preserved: 31 primary,
+- [x] The exact finite 36-identity inventory is preserved: 31 primary,
   secondary #2062, metadata-only #2155/#1584/#4585 and unread #4035.
 - [ ] Every claimed resolution maps the whole original acceptance to actual
   direct receiving or source proof and its own known limitations; the
@@ -158,10 +158,24 @@ resource transfer or held-copy reconstruction is authorized.
 ## Proposal
 
 This is the operator-accepted historical continuation, proposed for normal
-review before the parent counts its transfer. It is not a new backlog-wide
+review before the parent counts its transfer; that receiving plan is now
+reviewed and actually accepted below. It is not a new backlog-wide
 implementation campaign or an alternative authority for held evidence.
 
 ## Journal
+
+### 2026-12-04 - Reviewed receiving and ownership accepted
+
+Actual #15449 merged as `e5b58b18d4f53561fb0910ec664795b891cd7f36`
+after current-head approval 6199725530, all four required checks and zero
+review threads. All four actual merged blobs match the reviewed head;
+the whole current plan and whole inventory were read back, and #15448
+remains OPEN with the same coordinator's assignment. This settles Phase 1
+and exact inventory validation, not historical evidence fulfillment.
+The parent records seven historical clause portions here and resolves its
+remaining current checks at its dated final 639-open observation.
+Historical Plan/Validation gates and every source/copy/resource restriction
+remain open and in force.
 
 ### 2026-12-04 - Owned continuation proposed
 

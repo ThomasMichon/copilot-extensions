@@ -1,13 +1,13 @@
 # Retained historical obligations
 
 Canonical owner and gate: [Historical Receiving-Proof Reconciliation](README.md).
-Source contract: [Backlog Reconciliation](../backlog-reconciliation/README.md).
+Source contract: [Backlog Reconciliation](../../2026/12/04%20backlog-reconciliation/README.md).
 Tracker: #15448, continuing the historical-proof portion of #7556.
 
 ## Exact finite inventory
 
 The source
-[older-marker frame](../backlog-reconciliation/graph/closure-explanation-audit-20261202.json)
+[older-marker frame](../../2026/12/04%20backlog-reconciliation/graph/closure-explanation-audit-20261202.json)
 retains these **31 primary identities**, without new source admission:
 
 | Historical sources | Receiving condition retained |
@@ -37,8 +37,8 @@ missing authority.
 
 ## Wider historical proof
 
-The [227-identity complement](../backlog-reconciliation/graph/closed-period-complement-20261204.json)
-and [whole-read journal](../backlog-reconciliation/journal/2026/12.04-closed-period-complement.md)
+The [227-identity complement](../../2026/12/04%20backlog-reconciliation/graph/closed-period-complement-20261204.json)
+and [whole-read journal](../../2026/12/04%20backlog-reconciliation/journal/2026/12.04-closed-period-complement.md)
 retain ten supported existing historical explanations, 205 attributed
 owner/source contexts and twelve reused current-intake cases. The older-marker
 169/36 frame and earlier citation/namespace studies remain separate overlapping
@@ -91,6 +91,14 @@ current issue does not enter the historical continuation merely because its
 proof is inconvenient. Name any additional accepted transfer explicitly.
 
 ## Receiving acceptance and completion
+
+**Actual acceptance:** reviewed #15449 merged on December 4 at 18:14:28
+America/Los_Angeles. All four actual merged files matched the approved head;
+the whole plan and inventory were read back and live #15448 coordinator
+ownership was verified. The parent closeout records the accepted historical
+portions and its separately completed current checks. The conditions below
+describe the gate that was satisfied, not an outstanding request to accept
+the same inventory again.
 
 Acceptance requires all of the following: the actual plan merges through
 normal review, this entire inventory and its parent correspondence are read
