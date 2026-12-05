@@ -1,0 +1,9 @@
+{
+  "comment": "Private runtime continuity again accepts the bridge's real middleware stack, which now includes the inner sessions-loading gate, instead of refusing every authentication capture and restore.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

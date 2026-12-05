@@ -1,0 +1,9 @@
+{
+  "comment": "Load a passive cutover bridge's deferred sessions in a worker thread, so a large session history or startup compaction no longer blocks health checks and retryable refusals; shutdown waits for that load to finish.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

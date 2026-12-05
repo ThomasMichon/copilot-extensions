@@ -1,0 +1,9 @@
+{
+  "comment": "Make acp-connect reject a non-503 refusal immediately and read a 503 refusal body only within a size and time bound, so a stalled refusal body can no longer hang it.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "comment": "A passive bridge's deferred Session-Host reattach no longer rebuilds every session history on the event loop right after loading them, so health checks and loading refusals stay responsive.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

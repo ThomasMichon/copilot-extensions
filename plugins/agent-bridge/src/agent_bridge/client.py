@@ -26,6 +26,7 @@ from .client_worktree_restart import WorktreeRestartMixin
 from .client_worktrees import InventoryClientMixin
 from .client_status import StatusClientMixin
 from .remote_timeouts import REMOTE_CARRIER_STARTUP_TIMEOUT
+from .sessions_loading import LoadingRetry, error_detail
 if TYPE_CHECKING:
     from collections.abc import Callable
 DEFAULT_RESTART_GRACE = 30.0
@@ -391,6 +392,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         readiness_deadline: float | None = None
         drain_deadline: float | None = None
         drain_replacement_used = False
+        loading = LoadingRetry(self._connect_grace)
         backoff = 0.25
         while True:
             try:
@@ -404,15 +406,20 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 # ended even when this particular resource is unavailable.
                 self._mark_connected()
                 try:
-                    detail = json.loads(exc.read().decode()).get("detail", str(exc))
+                    detail, sessions_loading = error_detail(exc)
                 except ReadDeadlineExpired:
                     raise
                 except Exception:
                     remaining()
-                    detail = str(exc)
+                    detail, sessions_loading = str(exc), False
                 finally:
                     exc.close()
-                detail_text = str(detail).lower()
+                if allow_retry and exc.code == 503 and sessions_loading:
+                    _follow_active_endpoint()
+                    if (delay := loading.next_delay(exc.headers)) is not None:
+                        _time.sleep(delay)
+                        continue
+                detail_text = "" if sessions_loading else str(detail).lower()
                 if allow_retry and exc.code == 503 and any(
                     w in detail_text for w in ("initializing", "merging")
                 ):
@@ -576,9 +583,11 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         except urllib.error.HTTPError as exc:
             self._mark_connected()
             try:
-                detail = json.loads(exc.read().decode()).get("detail", str(exc))
+                detail, sessions_loading = error_detail(exc)
             except Exception:
-                detail = str(exc)
+                detail, sessions_loading = str(exc), False
+            if sessions_loading:  # reconnectable: the successor is loading sessions
+                raise BridgeConnectionError(f"agent-bridge at {self._base}: {detail}") from exc
             raise BridgeClientError(exc.code, detail) from exc
         except urllib.error.URLError as exc:
             raise BridgeConnectionError(

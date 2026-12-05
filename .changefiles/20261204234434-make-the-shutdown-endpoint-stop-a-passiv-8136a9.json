@@ -1,0 +1,9 @@
+{
+  "comment": "Make the shutdown endpoint stop a passive cutover bridge's deferred cold start before releasing its Session-Host claims, so an in-flight reattach cannot claim a Host after the release.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

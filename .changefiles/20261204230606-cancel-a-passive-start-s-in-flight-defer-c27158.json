@@ -1,0 +1,9 @@
+{
+  "comment": "Cancel a passive start's in-flight deferred Session-Host reattach at shutdown, before sessions are detached and host claims released",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

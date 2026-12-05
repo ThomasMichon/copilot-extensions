@@ -1,0 +1,9 @@
+{
+  "comment": "A Session-Host reattach request that arrives after shutdown has begun is refused with a 503 instead of claiming a Host whose claim was just released.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

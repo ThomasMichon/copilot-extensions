@@ -1,0 +1,9 @@
+{
+  "comment": "A retried deferred session load keeps each session's original restart status, so a Session Host that survived a cutover is still resumed when an earlier attempt failed part-way.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

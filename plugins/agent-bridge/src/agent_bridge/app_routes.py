@@ -11,6 +11,7 @@ from repository_policy import AgentHostingError
 from . import __version__, managed_exact_stop, potential_target_inventory, worktree_exact_resume, worktree_native_resume
 from .auth import BearerAuthMiddleware
 from .auth_custody import AuthCustody, AuthCustodyMiddleware
+from .deferred_cold_start import SessionsUnloadedGate
 from .live_representation import LiveEventStore
 from .live_inbox_runtime import LiveInboxRuntime
 from .live_questions import LiveQuestions
@@ -54,6 +55,8 @@ def configure_serving_app(
     app.state.mux_questions = MuxQuestions()
     from .status_runtime import StatusRuntime
     app.state.status_runtime = cast(Callable[[FastAPI], Any], StatusRuntime)(app)
+    # Innermost: authenticated session requests wait for a deferred cold start.
+    app.add_middleware(SessionsUnloadedGate)
     app.add_middleware(BearerAuthMiddleware, token=auth_token)
     app.add_middleware(AuthCustodyMiddleware, custody=app.state.auth_custody)
     for router in (

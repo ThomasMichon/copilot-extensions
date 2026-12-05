@@ -789,6 +789,11 @@ install.sh update     # Linux/WSL, from the plugin payload
 > flips the table after a health check and calls `/api/v1/relay/adopt` once the
 > old daemon releases the relay port. The port-keyed singleton lock lets the
 > active and passive daemons coexist on one config dir during the overlap.
+> A passive instance also loads no sessions until the routing table names it
+> active and the old daemon has exited; until then session requests get a
+> retryable 503 `sessions_loading` (`Retry-After: 1`), which `BridgeClient` and
+> `acp-connect` retry for up to 300 s, and its `/health` reports
+> `sessions_loaded: false` with a `sessions_load_reason`.
 
 
 
