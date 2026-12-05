@@ -280,6 +280,8 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
     outside the copied tree resolves from no index. Integration extras and groups that name one
     are emptied of that requirement, matching a prepared footprint that selects no extras; a base
     dependency on one, from the project or a library it copies, has no such fallback and refuses.
+    A requirement also reaches a sibling through the extras it selects on a copied library, so those
+    are followed through the copied libraries' own extras.
     """
     data = tomllib.loads(text)
     project = data["project"]
@@ -292,18 +294,41 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
             raise ValueError("application source requirements must be lists")
         return value
 
-    def outside(requirement: Any) -> str | None:
-        match = re.match(r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)", str(requirement))
-        name = _normalized(match.group(1)) if match else ""
-        return name if name in first_party and name not in closure else None
+    carried_projects: list[dict[str, Any]] = []
+    libraries: dict[str, dict[str, list[Any]]] = {}
+    for name, local in reached:
+        if (local / "pyproject.toml").is_file():
+            carried = tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")).get("project")
+            if isinstance(carried, dict):
+                carried_projects.append(carried)
+                libraries[_normalized(name)] = {
+                    _normalized(extra): requirements(items)
+                    for extra, items in _setting(carried, "optional-dependencies").items()
+                }
+
+    def outside(requirement: Any, followed: frozenset[tuple[str, str]] = frozenset()) -> list[str]:
+        """First-party projects outside the closure that a requirement reaches, through selected extras."""
+        match = re.match(
+            r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?", str(requirement),
+        )
+        if match is None:
+            return []
+        name = _normalized(match.group(1))
+        if name in first_party and name not in closure:
+            return [name]
+        found: set[str] = set()
+        for extra in (part.strip() for part in (match.group(2) or "").split(",")):
+            key = (name, _normalized(extra))
+            if extra and key not in followed:
+                for item in libraries.get(name, {}).get(key[1], []):
+                    found.update(outside(item, followed | {key}))
+        return sorted(found)
 
     # A copied library's own base dependencies are locked with the application's.
     base = list(requirements(project.get("dependencies", [])))
-    for _name, local in reached:
-        if (local / "pyproject.toml").is_file():
-            carried = tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")).get("project")
-            base += requirements(carried.get("dependencies", [])) if isinstance(carried, dict) else []
-    if blocked := sorted({name for item in base if (name := outside(item))}):
+    for library in carried_projects:
+        base += requirements(library.get("dependencies", []))
+    if blocked := sorted({name for item in base for name in outside(item)}):
         raise ValueError(
             "application source requires first-party projects outside its source closure: "
             + ", ".join(blocked),
@@ -316,7 +341,7 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
             items = requirements(items)
             kept[key] = [item for item in items if not outside(item)]
             omitted.extend(
-                f"{label}:{key}:{name}" for item in items if (name := outside(item))
+                f"{label}:{key}:{name}" for item in items for name in outside(item)
             )
         return kept
 

@@ -671,7 +671,12 @@ application's `OK` line. A *base* dependency on such a project (the
 application's own, or that of a library copied into it) cannot be
 trimmed, so that application is skipped with the exact dependency named until
 its first-party libraries are embedded or the sibling closure is copied
-(tracked by #15456). An application with nothing to trim keeps its project
+(tracked by #15456). Extras that a requirement selects on a copied library
+are followed through that library's own extras, so `lib[feature]` counts as a
+dependency on whatever `feature` requires; a base requirement reaching a
+sibling that way skips the application, while an integration extra reaching
+one is emptied of it like any other. An application with nothing to trim
+keeps its project
 metadata byte-for-byte. Declared so far: Manager, `fleet-manager` and
 `agent-chat-service`.
 For Manager, after the existing reference and
