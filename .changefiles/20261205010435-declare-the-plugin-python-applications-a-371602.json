@@ -56,6 +56,10 @@
     {
       "plugin": "budget-guidance",
       "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
     }
   ]
 }
