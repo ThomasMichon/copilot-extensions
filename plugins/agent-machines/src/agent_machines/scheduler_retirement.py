@@ -12,6 +12,7 @@ from typing import Any, Protocol, TypeVar
 
 from .automatic_update_ownership import read_update_ownership
 from .legacy_fleet_definitions import historical_linux_bodies, historical_windows_arguments
+from .windows_scheduler_query import windows_task_lookup_script, windows_trigger_definition_script
 
 _Snapshot = TypeVar("_Snapshot")
 
@@ -244,17 +245,17 @@ def windows_mutation_guard_script(
     machine: str | None = None,
 ) -> str:
     literal = tasks._ps_literal
-    task_name = tasks.TIER_SPECS[tier].task_name
+    spec = tasks.TIER_SPECS[tier]
+    lookup = windows_task_lookup_script(
+        spec.task_name, ambiguity_error="multiple same-name tasks; ownership is ambiguous",
+    )
     accepted = ", ".join(
         literal(value)
         for value in owned_windows_arguments(kind, tasks, tier, home=home, machine=machine)
     )
     return f"""
 $ErrorActionPreference = 'Stop'
-$matches = @(Get-ScheduledTask -ErrorAction Stop | Where-Object {{
-  $_.TaskName -eq {literal(task_name)}
-}})
-if ($matches.Count -gt 1) {{ throw 'multiple same-name tasks; ownership is ambiguous' }}
+{lookup}
 if ($matches.Count -gt 0) {{
 $task = $matches[0]
 if ([string]$task.State -notin @('Ready', 'Disabled')) {{
@@ -269,6 +270,12 @@ if (@($task.Actions).Count -ne 1 -or @($task.Triggers).Count -ne 1 -or
     [string]$task.Actions[0].Arguments -notin @({accepted}) -or
     [string]$task.Actions[0].WorkingDirectory -ne {literal(tasks.task_working_directory(home))}) {{
   throw 'same-name task definition changed; no scheduler mutation'
+}}
+$trigger = @($task.Triggers)[0]
+{windows_trigger_definition_script()}
+if ($triggerKind -ne {literal(spec.schedule_kind)} -or
+    $triggerValue -ne {int(spec.schedule_value)}) {{
+  throw 'same-name task trigger definition changed; no scheduler mutation'
 }}
 }}
 """.strip()

@@ -1406,7 +1406,8 @@ def test_register_scheduled_task_hourly_uses_native_repetition_parameters() -> N
         resolve_binary=lambda name: f"/usr/bin/{name}",
         home=Path("/home/operator"),
     )
-    script = captured["argv"][-1]
+    guard, boundary, script = captured["argv"][-1].partition("$action = New-ScheduledTaskAction")
+    assert boundary and guard
     assert "-RepetitionInterval (New-TimeSpan -Hours 1)" in script
     assert "-RepetitionDuration (New-TimeSpan -Days 3650)" in script
     assert "$trigger.Repetition.Interval" not in script

@@ -14,11 +14,13 @@ from agent_procutil import no_window_kwargs
 
 from agent_machines import fleet_update, fleet_update_tasks, self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_windows_arguments
-from agent_machines.scheduler_retirement import RetirementBusy, RetirementRefused
+from agent_machines.scheduler_retirement import (
+    RetirementBusy, RetirementRefused, require_windows_retirement,
+)
 from agent_machines.self_update_state import TIER_SPECS
 
 from ._manager_compatibility_helpers import default_policy
-from ._scheduler_safety_helpers import fixture_unit_properties
+from ._scheduler_safety_helpers import fixture_unit_properties, powershell_task_provider
 from .test_scheduler_retirement import linux_units, use_windows, windows_payload
 
 
@@ -41,68 +43,7 @@ def test_task_query_uses_named_lookup_and_preserves_malformed_definition_evidenc
     if host is None:
         pytest.skip("PowerShell is required for isolated task-query contracts")
     monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
-    payload = windows_payload(
-        tmp_path,
-        description=tasks.task_description("sweep"),
-        arguments=tasks.task_action_arguments("sweep", home=tmp_path),
-        working_directory=tasks.task_working_directory(tmp_path),
-    )
-    if case == "foreign_path":
-        payload["task_path"] = "\\Foreign\\"
-    prefix = f"""
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-$fixture = ConvertFrom-Json {tasks._ps_literal(json.dumps(payload))}
-$scenario = '{case}'
-function Get-ScheduledTask {{
-  [CmdletBinding()]
-  param([string]$TaskName)
-  [Console]::Error.WriteLine('queried=' + $TaskName)
-  if ($scenario -in @('absent', 'denied', 'unrelated_not_found')) {{
-    $id = 'CmdletizationQuery_NotFound_TaskName'
-    $category = [System.Management.Automation.ErrorCategory]::ObjectNotFound
-    if ($scenario -eq 'denied') {{
-      $id = 'ControlledAccessDenied'
-      $category = [System.Management.Automation.ErrorCategory]::PermissionDenied
-    }} elseif ($scenario -eq 'unrelated_not_found') {{
-      $id = 'CmdletizationQuery_NotFound_TaskPath'
-    }}
-    $record = [System.Management.Automation.ErrorRecord]::new(
-      [Exception]::new('controlled task-query failure'), $id, $category, $TaskName)
-    $PSCmdlet.ThrowTerminatingError($record)
-  }}
-  $action = [pscustomobject]@{{
-    Execute = $fixture.execute
-    Arguments = $fixture.arguments
-    WorkingDirectory = $fixture.working_directory
-  }}
-  $trigger = [pscustomobject]@{{
-    DaysInterval = 1
-    Repetition = [pscustomobject]@{{ Interval = $null }}
-  }}
-  $trigger.PSObject.TypeNames.Insert(
-    0, 'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger')
-  $actions, $triggers = @($action), @($trigger)
-  if ($scenario -eq 'empty_actions') {{ $actions = @() }}
-  if ($scenario -eq 'empty_triggers') {{ $triggers = @() }}
-  if ($scenario -eq 'multiple_actions') {{ $actions = @($action, $action) }}
-  if ($scenario -eq 'multiple_triggers') {{ $triggers = @($trigger, $trigger) }}
-  if ($scenario -eq 'null_actions') {{ $actions = $null }}
-  if ($scenario -eq 'null_triggers') {{ $triggers = $null }}
-  $task = [pscustomobject]@{{
-    TaskName = {tasks._ps_literal(tasks.TIER_SPECS["sweep"].task_name)}
-    TaskPath = $fixture.task_path
-    Actions = $actions
-    Triggers = $triggers
-    Settings = [pscustomobject]@{{ Enabled = $true }}
-    Principal = [pscustomobject]@{{ RunLevel = 'Limited'; LogonType = 'Interactive' }}
-    State = 'Ready'
-    Description = $fixture.description
-  }}
-  if ($scenario -eq 'ambiguous') {{ return @($task, $task) }}
-  return $task
-}}
-"""
+    prefix = powershell_task_provider(tasks, tmp_path, case=case)
     observed: list[subprocess.CompletedProcess[str]] = []
 
     def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
@@ -128,12 +69,121 @@ function Get-ScheduledTask {{
             count = 2 if case.startswith("multiple_") else 0
             assert getattr(snapshot, "action_count" if case.endswith("actions") else "trigger_count") == count
             with pytest.raises(RetirementRefused, match="exact owned"):
-                tasks.require_windows_retirement(
+                require_windows_retirement(
                     "fleet" if tasks is fleet_update_tasks else "self",
                     tasks, snapshot, "sweep", home=tmp_path,
                 )
     assert len(observed) == 1
     assert observed[0].stderr.startswith(f"queried={tasks.TIER_SPECS['sweep'].task_name}\n")
+
+
+@pytest.mark.parametrize("tier,trigger_type,interval,matching", [
+    ("watchdog", "time", "PT1H", True),
+    ("watchdog", "time", "PT60M", True),
+    ("watchdog", "time", "PT5M", False),
+    ("watchdog", "time", "PT2H", False),
+    ("watchdog", "time", "invalid", False),
+    ("watchdog", "event", "PT1H", False),
+    ("watchdog", "daily", "PT1H", False),
+    ("sweep", "daily", "PT1H", False),
+    ("sweep", "event", "PT1H", False),
+])
+def test_task_query_retains_actual_trigger_type_and_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str,
+    trigger_type: str, interval: str, matching: bool,
+) -> None:
+    host = shutil.which("pwsh")
+    if host is None:
+        pytest.skip("PowerShell is required for isolated task-query contracts")
+    tasks = self_update_tasks
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    prefix = powershell_task_provider(
+        tasks, tmp_path, tier=tier, trigger_type=trigger_type, repetition_interval=interval,
+    )
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        result = subprocess.run(
+            [*argv[:-1], prefix + argv[-1]], capture_output=True, text=True,
+            timeout=min(kwargs["timeout"], 10), **no_window_kwargs(),
+        )
+        return fleet_update.CommandResult(argv, result.returncode, result.stdout, result.stderr)
+
+    snapshot = tasks.query_scheduled_task(
+        tier, runner=runner, resolve_binary=lambda name: host, home=tmp_path,
+    )
+    assert snapshot.present
+    assert snapshot.matching is matching
+    if not matching:
+        with pytest.raises(RetirementRefused, match="exact owned"):
+            require_windows_retirement("self", tasks, snapshot, tier, home=tmp_path)
+
+
+@pytest.mark.parametrize("tasks,tier", [
+    (fleet_update_tasks, "sweep"),
+    (self_update_tasks, "sweep"),
+    (self_update_tasks, "watchdog"),
+], ids=["fleet-daily", "self-daily", "self-hourly"])
+@pytest.mark.parametrize("operation", ["register", "unregister"])
+@pytest.mark.parametrize("change", ["unchanged", "value_changed", "type_changed"])
+def test_scheduler_mutation_rechecks_trigger_after_initial_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tasks: ModuleType,
+    tier: str, operation: str, change: str,
+) -> None:
+    host = shutil.which("pwsh")
+    if host is None:
+        pytest.skip("PowerShell is required for isolated task-query contracts")
+    monkeypatch.setattr(tasks, "sys", SimpleNamespace(platform="win32"))
+    hourly = tier == "watchdog"
+    observed: list[subprocess.CompletedProcess[str]] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> fleet_update.CommandResult:
+        phase = len(observed)
+        assert phase < 2
+        trigger_type, days = ("time" if hourly else "daily"), 1
+        interval = "PT1H" if hourly else None
+        if phase and change == "value_changed":
+            if hourly:
+                interval = "PT2H"
+            else:
+                days = 2
+        elif phase and change == "type_changed":
+            trigger_type, interval = ("event" if hourly else "time"), "PT1H"
+        prefix = powershell_task_provider(
+            tasks, tmp_path, tier=tier, trigger_type=trigger_type,
+            days_interval=days, repetition_interval=interval,
+        )
+        script = argv[-1]
+        if phase and operation == "register":
+            # Retain the emitted guard, replacing only the platform-specific write boundary.
+            guard, separator, _ = script.partition("$action = New-ScheduledTaskAction")
+            assert separator
+            script = guard + "\n[Console]::WriteLine('synthetic-mutation')"
+        elif phase:
+            prefix += """
+function Unregister-ScheduledTask {
+  [CmdletBinding()]
+  param([string]$TaskName, [string]$TaskPath, [switch]$Confirm)
+  [Console]::WriteLine('synthetic-mutation')
+}
+"""
+        result = subprocess.run(
+            [*argv[:-1], prefix + script], capture_output=True, text=True,
+            timeout=min(kwargs["timeout"], 10), **no_window_kwargs(),
+        )
+        observed.append(result)
+        return fleet_update.CommandResult(argv, result.returncode, result.stdout, result.stderr)
+
+    method = tasks.register_scheduled_task if operation == "register" else tasks.unregister_scheduled_task
+    result = method(tier, runner=runner, resolve_binary=lambda name: host, home=tmp_path)
+    assert len(observed) == 2
+    assert (result.returncode == 0) is (change == "unchanged")
+    assert ("synthetic-mutation" in result.stdout) is (change == "unchanged")
+    if change != "unchanged":
+        assert "trigger definition changed" in result.output
+    assert all(
+        item.stderr.startswith(f"queried={tasks.TIER_SPECS[tier].task_name}\n")
+        for item in observed
+    )
 
 
 def windows_registration_runner(

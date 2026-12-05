@@ -7,10 +7,7 @@ def _ps_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
-    daily_trigger_type = (
-        "Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger"
-    )
+def windows_task_lookup_script(task_name: str, *, ambiguity_error: str) -> str:
     return f"""
 if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{
   throw 'ScheduledTasks cmdlets are unavailable'
@@ -25,6 +22,37 @@ try {{
   $matches = @()
 }}
 if ($matches.Count -gt 1) {{ throw {_ps_literal(ambiguity_error)} }}
+""".strip()
+
+
+def windows_trigger_definition_script() -> str:
+    return """
+$triggerKind = $null
+$triggerValue = $null
+if (($trigger.PSObject.TypeNames -contains
+     'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger') -and
+    -not $trigger.Repetition.Interval) {
+  $triggerKind = 'daily'
+  $triggerValue = [int]$trigger.DaysInterval
+} elseif ($trigger.PSObject.TypeNames -contains
+          'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskTimeTrigger') {
+  try {
+    $interval = [System.Xml.XmlConvert]::ToTimeSpan([string]$trigger.Repetition.Interval)
+    if ($interval -eq [TimeSpan]::FromHours(1)) {
+      $triggerKind = 'hourly'
+      $triggerValue = 1
+    }
+  } catch {
+    $triggerKind = $null
+    $triggerValue = $null
+  }
+}
+""".strip()
+
+
+def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
+    return f"""
+{windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
 if ($matches.Count -eq 0) {{
   [ordered]@{{ present = $false }} | ConvertTo-Json -Compress
   exit 0
@@ -50,15 +78,7 @@ try {{
 }} catch {{
   $enabled = [string]$task.State -ne 'Disabled'
 }}
-$triggerKind = $null
-$triggerValue = $null
-if ($trigger.PSObject.TypeNames -contains {_ps_literal(daily_trigger_type)}) {{
-  $triggerKind = 'daily'
-  $triggerValue = [int]$trigger.DaysInterval
-}} elseif ($trigger.Repetition.Interval) {{
-  $triggerKind = 'hourly'
-  $triggerValue = 1
-}}
+{windows_trigger_definition_script()}
 [ordered]@{{
   present = $true
   task_path = [string]$task.TaskPath
