@@ -1,0 +1,9 @@
+{
+  "comment": "A bridge that starts normally keeps its previous health response; only a passive cutover start reports whether its sessions have loaded.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

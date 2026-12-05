@@ -218,7 +218,7 @@ def test_non_passive_start_is_unchanged(tmp_path: Path, reattach_calls: list[int
         _assert_cold_started(app.state.db)
         assert client.get("/api/v1/sessions/s1").status_code == 200
         health = client.get("/health").json()
-        assert health.get("sessions_loaded", True) is True and "sessions_load_reason" not in health
+        assert "sessions_loaded" not in health and "sessions_load_reason" not in health
         assert _wait(lambda: reattach_calls == [1])
 
 
