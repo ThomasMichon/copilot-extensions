@@ -2,23 +2,31 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from agent_index.index_config import IndexConfig, _default_data_dir, _default_stream_batch_size
 
 
-def test_data_dir_explicit_override_wins(monkeypatch, tmp_path) -> None:
+def test_data_dir_explicit_override_wins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("AGENT_INDEX_DATA_DIR", str(tmp_path / "explicit"))
     monkeypatch.setenv("AGENT_INDEX_HOME", str(tmp_path / "home"))
     assert _default_data_dir() == tmp_path / "explicit"
 
 
-def test_data_dir_state_dir_override_wins_over_home(monkeypatch, tmp_path) -> None:
+def test_data_dir_state_dir_override_wins_over_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.delenv("AGENT_INDEX_DATA_DIR", raising=False)
     monkeypatch.setenv("AGENT_INDEX_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("AGENT_INDEX_HOME", str(tmp_path / "home"))
     assert _default_data_dir() == tmp_path / "state"
 
 
-def test_data_dir_falls_back_to_agent_index_home(monkeypatch, tmp_path) -> None:
+def test_data_dir_falls_back_to_agent_index_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Regression test for a real production bug: ``IndexConfig.data_dir``'s
     default used to skip ``AGENT_INDEX_HOME`` entirely and go straight to the
     hardcoded ``~/.agent-index/data``, unlike every OTHER "where does
@@ -35,28 +43,30 @@ def test_data_dir_falls_back_to_agent_index_home(monkeypatch, tmp_path) -> None:
     assert _default_data_dir() == tmp_path / "home" / "data"
 
 
-def test_config_data_dir_follows_agent_index_home(monkeypatch, tmp_path) -> None:
+def test_config_data_dir_follows_agent_index_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.delenv("AGENT_INDEX_DATA_DIR", raising=False)
     monkeypatch.delenv("AGENT_INDEX_STATE_DIR", raising=False)
     monkeypatch.setenv("AGENT_INDEX_HOME", str(tmp_path / "home"))
     assert IndexConfig().data_dir == tmp_path / "home" / "data"
 
 
-def test_data_dir_hardcoded_default_when_nothing_set(monkeypatch) -> None:
+def test_data_dir_hardcoded_default_when_nothing_set(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_INDEX_DATA_DIR", raising=False)
     monkeypatch.delenv("AGENT_INDEX_STATE_DIR", raising=False)
     monkeypatch.delenv("AGENT_INDEX_HOME", raising=False)
     assert _default_data_dir() == Path("~/.agent-index/data").expanduser()
 
 
-def test_stream_batch_size_gpu_default(monkeypatch) -> None:
+def test_stream_batch_size_gpu_default(monkeypatch: pytest.MonkeyPatch) -> None:
     # #115: GPU hosts keep the high-throughput 500 batch.
     monkeypatch.delenv("AGENT_INDEX_STREAM_BATCH_SIZE", raising=False)
     monkeypatch.setenv("AGENT_INDEX_DEVICE", "cuda")
     assert _default_stream_batch_size() == 500
 
 
-def test_stream_batch_size_cpu_default(monkeypatch) -> None:
+def test_stream_batch_size_cpu_default(monkeypatch: pytest.MonkeyPatch) -> None:
     # #115: only the less-capable CPU path is downgraded to a small batch so a
     # /embed/batch completes within the read timeout instead of emptying the index.
     monkeypatch.delenv("AGENT_INDEX_STREAM_BATCH_SIZE", raising=False)
@@ -64,13 +74,15 @@ def test_stream_batch_size_cpu_default(monkeypatch) -> None:
     assert _default_stream_batch_size() == 64
 
 
-def test_stream_batch_size_explicit_override_wins(monkeypatch) -> None:
+def test_stream_batch_size_explicit_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGENT_INDEX_STREAM_BATCH_SIZE", "128")
     monkeypatch.setenv("AGENT_INDEX_DEVICE", "cpu")
     assert _default_stream_batch_size() == 128
 
 
-def test_stream_batch_size_unset_env_follows_recorded_cpu_device(monkeypatch) -> None:
+def test_stream_batch_size_unset_env_follows_recorded_cpu_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Regression (#1452): with AGENT_INDEX_DEVICE unset, the batch size must
     # follow the RESOLVED device (env -> recorded machine_device() -> cuda), not
     # a bare "cuda" env default. A CPU host whose device env is unset previously
@@ -82,7 +94,9 @@ def test_stream_batch_size_unset_env_follows_recorded_cpu_device(monkeypatch) ->
     assert _default_stream_batch_size() == 64
 
 
-def test_stream_batch_size_unset_env_follows_recorded_cuda_device(monkeypatch) -> None:
+def test_stream_batch_size_unset_env_follows_recorded_cuda_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # The mirror of the regression: a GPU host with the env unset keeps 500.
     monkeypatch.delenv("AGENT_INDEX_STREAM_BATCH_SIZE", raising=False)
     monkeypatch.delenv("AGENT_INDEX_DEVICE", raising=False)
@@ -90,7 +104,7 @@ def test_stream_batch_size_unset_env_follows_recorded_cuda_device(monkeypatch) -
     assert _default_stream_batch_size() == 500
 
 
-def test_config_stream_batch_size_is_device_aware(monkeypatch) -> None:
+def test_config_stream_batch_size_is_device_aware(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_INDEX_STREAM_BATCH_SIZE", raising=False)
     monkeypatch.setenv("AGENT_INDEX_DEVICE", "cpu")
     assert IndexConfig().stream_batch_size == 64
@@ -98,7 +112,9 @@ def test_config_stream_batch_size_is_device_aware(monkeypatch) -> None:
     assert IndexConfig().stream_batch_size == 500
 
 
-def test_empty_integer_environment_values_use_defaults(monkeypatch) -> None:
+def test_empty_integer_environment_values_use_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     for name in (
         "AGENT_INDEX_BATCH_SIZE",
         "AGENT_INDEX_CLUSTER_MIN_SIZE",
@@ -123,7 +139,9 @@ def test_empty_integer_environment_values_use_defaults(monkeypatch) -> None:
     assert profile.max_seq_length == 1024
 
 
-def test_engine_port_environment_wins_over_legacy_service_port(monkeypatch) -> None:
+def test_engine_port_environment_wins_over_legacy_service_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "19421")
     monkeypatch.setenv("AGENT_INDEX_PORT", "8420")
 
