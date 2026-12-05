@@ -72,7 +72,7 @@ def expand_proxy_tokens(value: str, config: SSHConfig) -> str:
     def expand(match: re.Match[str]) -> str:
         token = match.group(1)
         if token not in tokens:
-            raise ValueError(f"Unsupported SSH proxy token %{token or ''}")
+            raise ValueError("Unsupported SSH proxy token")
         return tokens[token]
 
     return re.sub(r"%(.)|%$", expand, value)

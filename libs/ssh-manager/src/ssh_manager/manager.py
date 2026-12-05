@@ -23,11 +23,7 @@ from typing import Any, cast
 from .carrier import CarrierLease, CarrierUnavailable, PersistentCarrier
 from .carrier_protocol import _Process
 from .config_sources import ConfigSource, SSHConfig
-from .forward_ownership import (
-    SELF_CONTAINED_OPTIONS,
-    owned_forward_args,
-    verify_self_contained_launch,
-)
+from .forward_ownership import SELF_CONTAINED_OPTIONS, owned_forward_args
 from .platform import (
     PlatformInfo,
     detect_platform,
@@ -35,7 +31,8 @@ from .platform import (
     socket_path_for_host,
 )
 from .process import PROCESS_CLEANUP_TIMEOUT, TERMINATE_GRACE, terminate_ssh_process_tree
-from .proxy import create_ssh_subprocess, unbrokered_ssh_launch
+from .proxy import create_ssh_subprocess
+from .self_contained_launch import self_contained_launch
 
 log = logging.getLogger("ssh-manager")
 
@@ -694,15 +691,20 @@ class ConnectionManager:
         (``info.port_forwards``): ssh invocations this manager spawns -- its
         ControlMaster, or each command in direct mode -- may bind those at any
         time, so a shared listener would fail to bind on one side or leave the
-        far side riding a listener this client does not own. A requested
-        listener that overlaps a reserved one, or repeats an earlier request,
-        raises ``ValueError``. The final command line is then checked against the
-        configuration OpenSSH resolves for it (``ssh -G``): any forward the
+        far side riding a listener this client does not own. ``-L`` and ``-D``
+        share one local listener namespace. A requested listener that overlaps
+        a reserved one, or repeats an earlier request, raises ``ValueError``.
+
+        On POSIX, a ``ProxyJump`` or ``ssh`` ``ProxyCommand`` route is rebuilt
+        so every hop disables multiplexing too; a route that cannot be forced
+        raises ``ValueError``. The final command line is then checked against
+        the configuration OpenSSH resolves for it (``ssh -G``): any forward the
         caller did not request (from the profile, an ``Include`` or a
-        ``Match``), cleared forwards, multiplexing, or a configuration that
-        cannot be resolved raises ``ValueError`` too. ``ExitOnForwardFailure``
-        then ends the client when any of its forwards cannot be established,
-        so it never runs without one.
+        ``Match``), cleared forwards, multiplexing, a route other than the
+        forced one, or a launch that cannot be prepared or resolved raises
+        ``ValueError`` without echoing configuration values.
+        ``ExitOnForwardFailure`` then ends the client when any of its forwards
+        cannot be established, so it never runs without one.
         """
         info = self._connections.get(host)
         if info is None:
@@ -715,9 +717,9 @@ class ConnectionManager:
         args.extend(forward_args)
         args.append(info.config.ssh_target)
         args.append(remote_cmd)
-        argv, env = await unbrokered_ssh_launch(args, info.config, info.env)
-        await verify_self_contained_launch(host, argv, env, port_forwards)
-        return argv, env
+        return await self_contained_launch(
+            host, args, info.config, info.env, port_forwards,
+        )
 
     async def close_stdio_channel(
         self,

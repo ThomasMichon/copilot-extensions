@@ -98,10 +98,13 @@ environment for a stdio SSH client that another owner (for example a Session
 Host) spawns and keeps. Nothing is spawned or tracked by the manager: the
 client disables the ControlMaster (`ControlMaster=no`, `ControlPath=none`), so
 it survives `disconnect_all`, and owns exactly the `port_forwards` it is given,
-never the connection's own. A forward whose listener the connection already
-binds (same flag and port or socket, whatever the bind address) raises
-`ValueError`, because the duplicate bind would fail and leave the client
-riding the manager's listener only until `disconnect_all`. The client also
+never the connection's own. A forward whose listener the connection or an
+earlier requested forward already binds raises `ValueError`, because the
+duplicate bind would fail and leave the client riding the manager's listener
+only until `disconnect_all`. Listeners are compared by namespace, whatever the
+bind address: `-L` and `-D` share the local namespace, `-R` uses the remote
+one. Forward specifications are tokenized losslessly; an incomplete or
+ambiguous one (for example `-D 1:`) is refused rather than guessed. The client also
 forces `ExitOnForwardFailure=yes` and `ClearAllForwardings=no` ahead of every
 profile option, so it ends when a forward cannot be established and a profile
 cannot clear the requested forwards.
@@ -116,6 +119,19 @@ exits, and stays a foreground stdio session. A configuration OpenSSH cannot
 resolve is refused too. `ssh -G` evaluates `Match exec` commands, as the
 client itself would. Callers choose listeners that are free on the far side
 and tell the far side where they are.
+
+On POSIX, a route to the destination must be independent too, because a hop
+that rides another connection's ControlMaster ends when that master closes.
+Each `ProxyJump` hop, including nested jumps, is rebuilt as an explicit
+`ProxyCommand` chain whose every `ssh` disables multiplexing
+(`ControlMaster=no`, `ControlPath=none`, `ControlPersist=no`) and is checked
+with `ssh -G` the same way. A configured `ProxyCommand` is accepted only when
+it is a plain `ssh` invocation without shell syntax whose own hop has no route;
+the same options are forced into it. Any other route is refused with
+`ValueError`, and the destination's effective configuration must use exactly
+the prepared route. Preparation and verification failures (an unresolvable
+profile, an `ssh` that cannot run or does not answer in time) raise
+`ValueError` without echoing configuration values on every platform.
 `ssh_manager.forward_ownership.forward_listener(spec)` returns the `(flag, port
 or socket)` a forward binds, or `None` for a form it cannot read. On Windows, a
 route that needs the in-process proxy broker (a `ProxyCommand` or `ProxyJump`)

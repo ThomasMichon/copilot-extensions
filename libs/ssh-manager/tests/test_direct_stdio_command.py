@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 import random
+import subprocess
 from typing import Any
 from unittest.mock import patch
 
@@ -65,7 +66,7 @@ def _posix() -> Any:
 @pytest.fixture(autouse=True)
 def resolver() -> Iterator[_Resolver]:
     fake = _Resolver()
-    with patch("ssh_manager.forward_ownership.resolve_effective_config", fake):
+    with patch("ssh_manager.self_contained_launch.resolve_effective_config", fake):
         yield fake
 
 
@@ -133,15 +134,43 @@ async def test_direct_command_refuses_a_listener_the_master_binds(
         await manager.direct_stdio_command("peer", "true", port_forwards=[forward])
 
 
+@pytest.mark.parametrize("forwards", [
+    ["-R 20417:127.0.0.1:1", "-R 20417:127.0.0.1:2"],
+    ["-R 20417:127.0.0.1:1", "-R *:20417:127.0.0.1:2"],
+    # -L and -D bind listeners in the same local namespace.
+    ["-L 7000:127.0.0.1:1", "-D 7000"],
+    ["-D localhost:7000", "-L [::1]:7000:127.0.0.1:1"],
+    ["-L /run/a.sock:127.0.0.1:1", "-D /run/a.sock"],
+])
 @pytest.mark.asyncio
-async def test_direct_command_refuses_duplicate_and_unparsed_forwards(tmp_path: Path) -> None:
+async def test_direct_command_refuses_duplicate_listeners(
+    tmp_path: Path, forwards: list[str],
+) -> None:
     manager = _manager(tmp_path)
     with pytest.raises(ValueError, match="reuses a listener reserved"):
-        await manager.direct_stdio_command(
-            "peer", "true", port_forwards=["-R 20417:127.0.0.1:1", "-R 20417:127.0.0.1:2"],
-        )
-    with pytest.raises(ValueError, match="Unsupported"):
-        await manager.direct_stdio_command("peer", "true", port_forwards=["-X 1:h:2"])
+        await manager.direct_stdio_command("peer", "true", port_forwards=forwards)
+
+
+@pytest.mark.parametrize("forward", ["-X 1:h:2", "-D 1:", "-L 8080:h:", "-R \\:1:h:2"])
+@pytest.mark.asyncio
+async def test_direct_command_refuses_unparsed_forwards(tmp_path: Path, forward: str) -> None:
+    manager = _manager(tmp_path)
+    with pytest.raises(ValueError, match="^Unsupported SSH forward specification$"):
+        await manager.direct_stdio_command("peer", "true", port_forwards=[forward])
+
+
+def test_local_and_dynamic_forwards_share_reserved_listeners() -> None:
+    with pytest.raises(ValueError, match="-L/-D forward reuses a listener reserved"):
+        owned_forward_args("peer", ["-D 7000"], ["-L 7000:127.0.0.1:1"])
+    with pytest.raises(ValueError, match="-L/-D forward reuses a listener reserved"):
+        owned_forward_args("peer", ["-L 0.0.0.0:7000:127.0.0.1:1"], ["-D [::1]:7000"])
+    # A far-side listener does not contend with a local one on the same port.
+    assert owned_forward_args("peer", ["-R 7000:127.0.0.1:1"], ["-L 7000:127.0.0.1:1"]) == [
+        "-L", "7000:127.0.0.1:1",
+    ]
+    assert owned_forward_args("peer", ["-D 0"], ["-L 0:127.0.0.1:1", "-D 0"]) == [
+        "-L", "0:127.0.0.1:1", "-D", "0",
+    ]
 
 
 @pytest.mark.asyncio
@@ -228,14 +257,99 @@ def test_effective_check_matches_listeners_as_a_multiset() -> None:
         check_effective_launch("peer", (*effective, ("remoteforward", "")), requested)
 
 
+def test_socket_echo_discount_never_hides_a_forward() -> None:
+    to_socket = ("localforward", "8080 /run/x.sock")
+    # Without the dynamic echo the local forward still counts exactly once.
+    check_effective_launch("peer", (*_SELF_CONTAINED, to_socket), ["-L 8080:/run/x.sock"])
+    with pytest.raises(ValueError, match="unrequested"):
+        check_effective_launch("peer", (*_SELF_CONTAINED, to_socket), [])
+    # A genuine dynamic forward beside the echo is still reported.
+    doubled = (*_SELF_CONTAINED, ("dynamicforward", "8080"), ("dynamicforward", "8080"), to_socket)
+    with pytest.raises(ValueError, match="unrequested"):
+        check_effective_launch("peer", doubled, ["-L 8080:/run/x.sock"])
+
+
 @pytest.mark.asyncio
 async def test_unresolvable_configuration_fails_closed(
     tmp_path: Path, resolver: _Resolver,
 ) -> None:
     manager = _manager(tmp_path)
     resolver.error = SSHProfileResolutionError("Bad configuration option: nope")
-    with _posix(), pytest.raises(ValueError, match="Cannot verify.*nope"):
+    with _posix(), pytest.raises(ValueError, match="Cannot verify") as caught:
         await manager.direct_stdio_command("peer", "true")
+    assert "nope" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize("error", [
+    SSHProfileResolutionError("profile secret-value rejected"),
+    OSError("secret-value"),
+    subprocess.TimeoutExpired(["ssh", "secret-value"], 5),
+])
+@pytest.mark.parametrize("stage", ["prepare_windows_launch", "resolve_jump_route"])
+@pytest.mark.asyncio
+async def test_windows_preparation_failures_raise_value_free_value_errors(
+    tmp_path: Path, error: Exception, stage: str,
+) -> None:
+    manager = _manager(tmp_path)
+
+    async def prepared(
+        args: Sequence[str], config: SSHConfig, executable: str, **_kwargs: Any,
+    ) -> tuple[tuple[str, ...], SSHConfig]:
+        if stage == "prepare_windows_launch":
+            raise error
+        return tuple(args), config
+
+    async def route(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+
+    with (
+        patch("ssh_manager.proxy._is_windows", return_value=True),
+        patch("ssh_manager.proxy.prepare_windows_launch", prepared),
+        patch("ssh_manager.proxy.resolve_jump_route", route),
+        pytest.raises(ValueError, match="for peer$") as caught,
+    ):
+        await manager.direct_stdio_command("peer", "true")
+    assert "secret-value" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize("error", [OSError("secret-value"), subprocess.TimeoutExpired("x", 1)])
+@pytest.mark.asyncio
+async def test_posix_verification_failures_raise_value_free_value_errors(
+    tmp_path: Path, resolver: _Resolver, error: Exception,
+) -> None:
+    manager = _manager(tmp_path)
+    resolver.error = error
+    with _posix(), pytest.raises(ValueError, match="for peer$") as caught:
+        await manager.direct_stdio_command("peer", "true")
+    assert "secret-value" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_effective_route_must_be_the_forced_one(
+    tmp_path: Path, resolver: _Resolver,
+) -> None:
+    """A route the client did not force is never accepted on trust."""
+    manager = _manager(tmp_path)
+    resolver.values = {"proxyjump": "none", "proxycommand": "none"}
+    with _posix():
+        argv, _ = await manager.direct_stdio_command("peer", "true")
+    assert not any(arg.startswith("ProxyCommand=") for arg in argv)
+    with pytest.raises(ValueError, match="ProxyJump"):
+        check_effective_launch("peer", (*_SELF_CONTAINED, ("proxyjump", "hop")), [])
+    with pytest.raises(ValueError, match="independent proxy route"):
+        check_effective_launch("peer", (*_SELF_CONTAINED, ("proxycommand", "nc h 22")), [])
+    forced = "ssh -o ControlMaster=no -W '[%h]:%p' hop"
+    check_effective_launch(
+        "peer", (*_SELF_CONTAINED, ("proxycommand", forced), ("proxyusefdpass", "no")), [],
+        proxy=forced,
+    )
+    with pytest.raises(ValueError, match="independent proxy route"):
+        check_effective_launch(
+            "peer", (*_SELF_CONTAINED, ("proxycommand", forced), ("proxyusefdpass", "yes")),
+            [], proxy=forced,
+        )
 
 
 @pytest.mark.asyncio
@@ -266,25 +380,45 @@ async def test_windows_resolved_profile_is_checked_after_preparation(
 
 
 @pytest.mark.parametrize(("forward", "listener"), [
-    ("-R 9857:127.0.0.1:9857", ("-R", "9857")),
-    ("-R 127.0.0.1:9857:localhost:22", ("-R", "9857")),
-    ("-R [::1]:9857:[::1]:22", ("-R", "9857")),
-    ("-R 9857", ("-R", "9857")),
-    ("-R /run/remote.sock:/run/local.sock", ("-R", "/run/remote.sock")),
-    ("-L 8080:127.0.0.1:80", ("-L", "8080")),
-    ("-L /run/local.sock:127.0.0.1:80", ("-L", "/run/local.sock")),
-    ("-D 1080", ("-D", "1080")),
-    ("-D 127.0.0.1:1080", ("-D", "1080")),
+    ("-R 9857:127.0.0.1:9857", ("remote", "9857")),
+    ("-R 127.0.0.1:9857:localhost:22", ("remote", "9857")),
+    ("-R [::1]:9857:[::1]:22", ("remote", "9857")),
+    ("-R *:09857:h:22", ("remote", "9857")),
+    ("-R 9857", ("remote", "9857")),
+    ("-R :9857", ("remote", "9857")),
+    ("-R /run/remote.sock:/run/local.sock", ("remote", "/run/remote.sock")),
+    ("-R [::1]:9857:/run/local.sock", ("remote", "9857")),
+    ("-L 8080:127.0.0.1:80", ("local", "8080")),
+    ("-L :8080:127.0.0.1:80", ("local", "8080")),
+    ("-L 8080:/run/far.sock", ("local", "8080")),
+    ("-L /run/local.sock:127.0.0.1:80", ("local", "/run/local.sock")),
+    ("-L 8080:[fe80::1]:80", ("local", "8080")),
+    ("-D 1080", ("local", "1080")),
+    ("-D 127.0.0.1:1080", ("local", "1080")),
+    ("-D :1080", ("local", "1080")),
+    ("-D [::]:1080", ("local", "1080")),
     ("-R", None),
     ("-R :", None),
     ("-L :", None),
     ("-D :", None),
+    ("-D 1:", None),
+    ("-D 1:2:3", None),
     ("-R ::", None),
     ("-L :::", None),
     ("-R host:port:h:1", None),
     ("-R 1:2:3:4:5", None),
+    ("-L 8080:h:", None),
+    ("-L 8080::80", None),
+    ("-L 8080:h:80:", None),
+    ("-L 65536:h:80", None),
+    ("-L h:/run/a.sock:/run/b.sock", None),
+    ("-L /run/a.sock:8080:h:80", None),
     ("-L [::1]", None),
-    ("-R [::1]:9857:/run/local.sock", ("-R", "9857")),
+    ("-L [::1:8080:h:80", None),
+    ("-L [::1]x:8080:h:80", None),
+    ("-L a]:8080:h:80", None),
+    ("-L 80\\80:h:80", None),
+    ("-L 8080:h:80 extra", None),
     ("-X 1:h:2", None),
 ])
 def test_forward_listener(forward: str, listener: tuple[str, str] | None) -> None:
@@ -294,26 +428,31 @@ def test_forward_listener(forward: str, listener: tuple[str, str] | None) -> Non
 def test_forward_parsing_never_raises_unexpectedly() -> None:
     """Arbitrary specs parse to a listener or are refused with ``ValueError``."""
     rng = random.Random(20261205)
-    alphabet = ":[]/0123456789a "
-    specs = ["", ":", "::", "[", "]", "[]", "[:]", "/", ":/", "/:", "1:", ":1"]
-    specs += ["".join(rng.choice(alphabet) for _ in range(rng.randrange(12))) for _ in range(3000)]
+    alphabet = ":[]/0123456789a *\\"
+    specs = ["", ":", "::", "[", "]", "[]", "[:]", "/", ":/", "/:", "1:", ":1", "[]:1", "[1]"]
+    specs += ["".join(rng.choice(alphabet) for _ in range(rng.randrange(14))) for _ in range(4000)]
+    namespaces = {"-L": "local", "-D": "local", "-R": "remote"}
     for flag in ("-L", "-R", "-D", "-X", ""):
         for spec in specs:
             forward = f"{flag} {spec}"
             listener = forward_listener(forward)
             if listener is not None:
-                assert listener[0] == flag
-                assert listener[1].isdigit() or listener[1].startswith("/")
+                assert listener[0] == namespaces[flag]
+                assert listener[1].isdigit() or "/" in listener[1]
             try:
                 args = owned_forward_args("peer", [], [forward])
             except ValueError:
                 assert listener is None
             else:
                 assert listener is not None and args[0] == flag
-    for spec in specs:
-        # Every effective forward is unrequested here, parsed or not.
-        with pytest.raises(ValueError):
-            check_effective_launch("peer", (*_SELF_CONTAINED, ("remoteforward", spec)), [])
+            with pytest.raises(ValueError):
+                # Requested but never bound: missing, or refused as unsupported.
+                check_effective_launch("peer", _SELF_CONTAINED, [forward])
+    for key in ("remoteforward", "localforward", "dynamicforward"):
+        for spec in specs:
+            # Every effective forward is unrequested here, parsed or not.
+            with pytest.raises(ValueError):
+                check_effective_launch("peer", (*_SELF_CONTAINED, (key, spec)), [])
 
 
 @pytest.mark.asyncio

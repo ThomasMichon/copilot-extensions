@@ -88,11 +88,20 @@ def _tools() -> tuple[str, str, str]:
     return sshd, keygen, ssh
 
 
-@pytest.mark.asyncio
-async def test_direct_client_keeps_its_forward_after_manager_teardown(
-    tmp_path: Path,
-) -> None:
-    sshd, keygen, ssh = _tools()
+def _profile(tmp_path: Path, alias: str, port: int, extra: str = "") -> str:
+    return (
+        f"Host {alias}\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n"
+        f"  IdentityFile {tmp_path / 'client'}\n  IdentitiesOnly yes\n"
+        "  IdentityAgent none\n  StrictHostKeyChecking no\n"
+        f"  UserKnownHostsFile {tmp_path / 'known_hosts'}\n"
+        f"  GlobalKnownHostsFile none\n  LogLevel ERROR\n{extra}"
+    )
+
+
+async def _start_server(
+    tmp_path: Path, sshd: str, keygen: str, cleanup: contextlib.AsyncExitStack,
+) -> int:
+    """An unprivileged sshd on loopback; returns its port once it listens."""
     if len(str(tmp_path)) > _SOCKET_ROOM:
         pytest.skip("The temporary directory is too long for a ControlPath socket")
     for name in ("host", "client"):
@@ -110,23 +119,34 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         "AllowTcpForwarding yes\nGatewayPorts no\nPermitTTY no\n",
         encoding="ascii",
     )
-    (tmp_path / "ssh_config").write_text(
-        f"Host target\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n"
-        f"  IdentityFile {tmp_path / 'client'}\n  IdentitiesOnly yes\n"
-        "  IdentityAgent none\n  StrictHostKeyChecking no\n"
-        f"  UserKnownHostsFile {tmp_path / 'known_hosts'}\n"
-        "  GlobalKnownHostsFile none\n  LogLevel ERROR\n",
-        encoding="ascii",
+    # Every resource registers its cleanup as soon as it exists, so a failed
+    # setup step still stops the server and closes the log.
+    log = cleanup.enter_context((tmp_path / "sshd.log").open("wb"))
+    server = subprocess.Popen(
+        [sshd, "-D", "-e", "-f", str(tmp_path / "sshd_config")],
+        stdin=subprocess.DEVNULL, stdout=log, stderr=log,
     )
+    cleanup.callback(_stop_server, server)
+
+    async def listening() -> bool:
+        assert server.poll() is None, (tmp_path / "sshd.log").read_text()
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            return True
+
+    await _until(listening)
+    return port
+
+
+@pytest.mark.asyncio
+async def test_direct_client_keeps_its_forward_after_manager_teardown(
+    tmp_path: Path,
+) -> None:
+    sshd, keygen, _ = _tools()
     async with contextlib.AsyncExitStack() as cleanup:
-        # Every resource registers its cleanup as soon as it exists, so a failed
-        # setup step still stops the server and closes the log.
-        log = cleanup.enter_context((tmp_path / "sshd.log").open("wb"))
-        server = subprocess.Popen(
-            [sshd, "-D", "-e", "-f", str(tmp_path / "sshd_config")],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        port = await _start_server(tmp_path, sshd, keygen, cleanup)
+        (tmp_path / "ssh_config").write_text(
+            _profile(tmp_path, "target", port), encoding="ascii",
         )
-        cleanup.callback(_stop_server, server)
         platform = PlatformInfo(
             mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
         )
@@ -139,13 +159,6 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         master_listener, own_listener = _free_port(), _free_port()
         clients: list[asyncio.subprocess.Process] = []
         cleanup.push_async_callback(_reap_clients, clients)
-
-        async def listening() -> bool:
-            assert server.poll() is None, (tmp_path / "sshd.log").read_text()
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                return True
-
-        await _until(listening)
         source = _Source(SSHConfig(host_alias="target", config_file=str(tmp_path / "ssh_config")))
         await manager.ensure_connected(
             "target", source, port_forwards=[f"-R {master_listener}:127.0.0.1:{master_port}"],
@@ -195,6 +208,78 @@ async def test_direct_client_keeps_its_forward_after_manager_teardown(
         _, stderr = await asyncio.wait_for(refused.communicate(), timeout=15)
         assert refused.returncode != 0
         assert b"remote port forwarding failed" in stderr
+
+
+@pytest.mark.asyncio
+async def test_routed_client_survives_its_jump_hosts_master(tmp_path: Path) -> None:
+    """A ProxyJump hop never rides a ControlMaster that can close under it."""
+    sshd, keygen, ssh = _tools()
+    async with contextlib.AsyncExitStack() as cleanup:
+        port = await _start_server(tmp_path, sshd, keygen, cleanup)
+        config = tmp_path / "ssh_config"
+        master_socket = tmp_path / "j.sock"
+        config.write_text(
+            _profile(
+                tmp_path, "jump", port,
+                f"  ControlMaster auto\n  ControlPath {master_socket}\n  ControlPersist yes\n",
+            )
+            + _profile(tmp_path, "routed", port, "  ProxyJump jump\n"),
+            encoding="ascii",
+        )
+        # A foreground master, owned by the test, holding the jump host's socket.
+        master = subprocess.Popen(
+            [ssh, "-F", str(config), "-M", "-N", "-o", "ControlPersist=no", "jump"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        cleanup.callback(_stop_server, master)
+
+        async def master_ready() -> bool:
+            assert master.poll() is None
+            return master_socket.exists()
+
+        await _until(master_ready)
+        clients: list[asyncio.subprocess.Process] = []
+        cleanup.push_async_callback(_reap_clients, clients)
+
+        async def started(
+            *argv: str, env: dict[str, str] | None = None,
+        ) -> asyncio.subprocess.Process:
+            client = await asyncio.create_subprocess_exec(
+                *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, env=env,
+            )
+            clients.append(client)
+            await _echo(client, b"ready\n")
+            return client
+
+        platform = PlatformInfo(
+            mode=MultiplexMode.CONTROL_MASTER, socket_dir=tmp_path / "s", max_socket_path=108,
+        )
+        manager = ConnectionManager(platform=platform)
+        cleanup.push_async_callback(manager.disconnect_all)
+        await manager.ensure_connected(
+            "routed", _Source(SSHConfig(host_alias="routed", config_file=str(config))),
+        )
+        argv, env = await manager.direct_stdio_command("routed", "cat")
+        independent = await started(*argv, env=env)
+        # Control: the profile's own route multiplexes over the jump master.
+        riding = await started(ssh, "-F", str(config), "-T", "-o", "BatchMode=yes", "routed", "cat")
+
+        subprocess.run(
+            [ssh, "-F", str(config), "-O", "exit", "jump"],
+            check=False, capture_output=True, timeout=10,
+        )
+        master.wait(timeout=10)
+        await asyncio.wait_for(riding.wait(), timeout=15)
+        assert independent.returncode is None
+        await _echo(independent, b"still here\n")
+
+
+async def _echo(client: asyncio.subprocess.Process, line: bytes) -> None:
+    assert client.stdin is not None and client.stdout is not None
+    client.stdin.write(line)
+    await client.stdin.drain()
+    assert await asyncio.wait_for(client.stdout.readline(), timeout=15) == line
 
 
 def _stop_server(server: subprocess.Popen[bytes]) -> None:
