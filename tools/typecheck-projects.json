@@ -648,6 +648,7 @@
         "plugins/agent-vault",
         "plugins/agent-vault/scripts",
         "libs/agent-procutil/src",
+        "libs/update-driver/src",
         "libs/single-instance-lease/src",
         "libs/zdd/src"
       ],

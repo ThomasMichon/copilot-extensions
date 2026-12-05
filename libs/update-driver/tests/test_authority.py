@@ -22,7 +22,7 @@ from update_driver import (
     enqueue,
     status,
 )
-from update_driver._invocation import spec_document
+from update_driver.core import _spec_document as spec_document
 from authority_fixtures import (
     commit_legacy_submission as _commit_legacy_submission,
     interrupt_first_authority_switch as _interrupt_first_authority_switch,

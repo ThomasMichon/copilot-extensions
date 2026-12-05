@@ -198,7 +198,7 @@ class WinAPI:
 
     def _check(self, value: object, action: str) -> None:
         if not value:
-            raise NativeBlocked("win32-inspection-failed", f"{action}: WinError {getattr(ct, "get_last_error")()}")
+            raise NativeBlocked("win32-inspection-failed", f"{action}: WinError {getattr(ct, 'get_last_error')()}")
 
     def _close_inspection(self, handle: int | ct.c_void_p, action: str) -> None:
         try:

@@ -53,7 +53,7 @@ class WinEventHooks:
             # OUTOFCONTEXT is zero. Do not skip this process or this thread.
             handle = self.user.SetWinEventHook(first, last, None, self.callback, 0, 0, 0)
             if not handle:
-                raise NativeBlocked("event-hook-failed", f"SetWinEventHook: WinError {getattr(ct, "get_last_error")()}")
+                raise NativeBlocked("event-hook-failed", f"SetWinEventHook: WinError {getattr(ct, 'get_last_error')()}")
             self.handles.append(handle)
         self.count = len(self.handles)
 
@@ -80,7 +80,7 @@ class WinEventHooks:
             try:
                 if not self.user.UnhookWinEvent(handle):
                     raise NativeBlocked(
-                        "event-unhook-failed", f"UnhookWinEvent: WinError {getattr(ct, "get_last_error")()}",
+                        "event-unhook-failed", f"UnhookWinEvent: WinError {getattr(ct, 'get_last_error')()}",
                     )
                 self.handles.remove(handle)
             except BaseException as exc:

@@ -772,7 +772,7 @@ def inspect_processes(payload: Path, root: Path, shell: str, profile: Profile, *
         raise UninstallRefused("Runtime removal requires native Windows, Linux /proc or Darwin process inspection")
     if not any(row["pid"] == os.getpid() for row in rows):
         raise UninstallRefused("Process inventory did not include its inspector")
-    return cast(list[dict[str, Any]], rows)
+    return rows
 
 
 def refuse_consumers(payload: Path, plugin: str, root: Path, shell: str, profile: Profile, *,

@@ -41,7 +41,7 @@ from tools.typecheck_new_code import select_new_code  # noqa: E402
 from tools.typecheck_programs import (  # noqa: E402
     Program, ProgramError, _import_suffix as _import_suffix, _run as _run,
     InstallerOverlay, check_independent_project, check_ordinary_program,
-    git_environment as git_environment,
+    git_environment as git_environment, project_import_paths,
 )
 from installer_dependency_policy import DependencyPolicyError, run_uv_install  # noqa: E402
 from single_instance_lease import AlreadyRunningError  # noqa: E402
@@ -668,20 +668,9 @@ def _check_program(
     try:
         if not python.is_file() or not marker.is_file() or marker.read_text(encoding="utf-8").strip() != digest:
             raise TypecheckError(f"{project.name}: run python tools/typecheck.py {project.name} --prepare")
-        base = root / program_root if program_root else root
-        imports = {str(base), str(base / "libs" / "installer-engine")}
-        imports.update(
-            str(root.joinpath(*file.split("/")[:file.split("/").index("src") + 1]))
-            for file in all_paths if "src" in file.split("/")
-        )
-        selected_imports = {
-            str(root.joinpath(*file.split("/")[:file.split("/").index("src") + 1]))
-            for file in all_paths if project.owns(file) and "src" in file.split("/")
-        }
-        # A bundled consumer copy must not shadow the selected project's package.
         ordered_imports = (
             [] if program_root
-            else sorted(selected_imports) + sorted(imports - selected_imports)
+            else project_import_paths(root, all_paths, project.owns)
         )
         if project.import_roots:
             import_inputs = _import_inputs(root, project.import_roots, all_paths)
