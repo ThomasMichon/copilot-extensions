@@ -8,7 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Protocol, TypedDict
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from .daemon_instances import DaemonInstanceReceipt, InstanceCleanupResult
 
@@ -36,6 +36,9 @@ class _Store(Protocol):
         self, path: Path, *, guard: _CustodyLock, nonblocking: bool,
     ) -> AbstractContextManager[None]: ...
     def _read(self, path: Path) -> dict[str, str]: ...
+    def _plain(self, path: Path) -> os.stat_result: ...
+    def identity_state(self, pid: int, birth: str) -> str: ...
+    def _remaining(self, deadline: float | None) -> float | None: ...
     def _expire(self, record: dict[str, str], now: float) -> bool: ...
     def cleanup(
         self, receipt: DaemonInstanceReceipt, *, stop_timeout: float, terminate: bool,
@@ -134,3 +137,48 @@ def reconcile(
             if visited is not None and visited != cursor:
                 store._write_cursor(registry, visited, runtime_root)
     return results
+
+def settle_resident(
+    store: _Store, path: Path, record: dict[str, str], deadline: float | None,
+    removed: list[str],
+) -> tuple[Literal["settled", "held", "live"], str] | None:
+    """Remove only a finished resident's control record after observed exit."""
+    if record["purpose"] != "production" or record.get("lifecycle") == "finite-worker":
+        return None
+    if record["state"] != "finished":
+        return "held", "resident-production"
+    if record.get("spawn_failure"):
+        return "held", "spawn-failure-held"
+    state = store.identity_state(int(record["pid"]), record["birth"])
+    if state == "matching":
+        return "live", "resident-finished-running"
+    if state != "dead":
+        return "held", "process-" + state
+    witness = path.with_suffix(".settled")
+    supervisor_pid = record.get("supervisor_pid")
+    if supervisor_pid:
+        supervisor_state = store.identity_state(int(supervisor_pid), record["supervisor_birth"])
+        if supervisor_state == "matching":
+            return "live", "resident-supervisor-running"
+        if supervisor_state != "dead":
+            return "held", "supervisor-" + supervisor_state
+        if record.get("tree_settled") != "1":
+            try:
+                proof = store._read(witness)
+            except (OSError, ValueError):
+                return "held", "descendant-settlement-unconfirmed"
+            if proof.get("tree_settled") != "1" or any(
+                proof.get(key) != record[key] for key in (
+                    "pid", "birth", "supervisor_pid", "supervisor_birth",
+                )
+            ):
+                return "held", "descendant-settlement-unconfirmed"
+        if witness.exists():
+            store._remaining(deadline)
+            store._plain(witness)
+            witness.unlink()
+            removed.append(str(witness))
+    store._remaining(deadline)
+    path.unlink()
+    store._remaining(deadline)
+    return "settled", "resident-finished-exit-observed"

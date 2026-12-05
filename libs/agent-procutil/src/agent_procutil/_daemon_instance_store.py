@@ -27,6 +27,7 @@ from ._daemon_instance_owner import assert_path_owner, mkdir_private, open_priva
 from ._daemon_instance_identity import (
     birth_identity, delete_owned_file, identity_state, path_identity, retire_self, stop_identity,
 )
+from ._daemon_instance_reconcile import reconcile as collect, settle_resident
 from ._daemon_instance_records import (
     ProcessIdentity, admit_for_process, bind_for_process, finish_for_process, reserve_for_process,
 )
@@ -836,12 +837,10 @@ def cleanup(
                 return result("held", "launch-outcome-unknown")
             if record.get("protected", "0") != "0":
                 return result("held", "protected-work")
-            if (
-                _collection and record["purpose"] == "production"
-                and record.get("lifecycle") != "finite-worker"
+            if _collection and (
+                settled := settle_resident(sys.modules[__name__], path, record, deadline, removed)
             ):
-                status, reason = _settle_finished_resident(path, record, deadline, removed)
-                return result(status, reason)
+                return result(*settled)
             if record.get("lifecycle") == "finite-worker" and record["purpose"] == "production":
                 if record.get("spawn_failure"):
                     return result("held", "spawn-failure-held")
@@ -957,49 +956,6 @@ def cleanup(
         return result("held", type(error).__name__)
 
 
-def _settle_finished_resident(
-    path: Path, record: dict[str, str], deadline: float | None, removed: list[str],
-) -> tuple[Literal["settled", "held", "live"], str]:
-    """Remove only a finished resident's control record after observed exit."""
-    if record["state"] != "finished":
-        return "held", "resident-production"
-    if record.get("spawn_failure"):
-        return "held", "spawn-failure-held"
-    state = identity_state(int(record["pid"]), record["birth"])
-    if state == "matching":
-        return "live", "resident-finished-running"
-    if state != "dead":
-        return "held", "process-" + state
-    witness = path.with_suffix(".settled")
-    supervisor_pid = record.get("supervisor_pid")
-    if supervisor_pid:
-        supervisor_state = identity_state(int(supervisor_pid), record["supervisor_birth"])
-        if supervisor_state == "matching":
-            return "live", "resident-supervisor-running"
-        if supervisor_state != "dead":
-            return "held", "supervisor-" + supervisor_state
-        if record.get("tree_settled") != "1":
-            try:
-                proof = _read(witness)
-            except (OSError, ValueError):
-                return "held", "descendant-settlement-unconfirmed"
-            if proof.get("tree_settled") != "1" or any(
-                proof.get(key) != record[key] for key in (
-                    "pid", "birth", "supervisor_pid", "supervisor_birth",
-                )
-            ):
-                return "held", "descendant-settlement-unconfirmed"
-        if witness.exists():
-            _remaining(deadline)
-            _plain(witness)
-            witness.unlink()
-            removed.append(str(witness))
-    _remaining(deadline)
-    path.unlink()
-    _remaining(deadline)
-    return "settled", "resident-finished-exit-observed"
-
-
 def _runtime_scope_key(runtime_root: str | os.PathLike[str]) -> bytes:
     path = Path(runtime_root)
     if sys.platform == "win32":
@@ -1038,8 +994,6 @@ def reconcile(
     _caller_pid: int | None = None, terminate: bool = False,
     runtime_root: str | os.PathLike[str] | None = None,
 ) -> list[InstanceCleanupResult]:
-    from ._daemon_instance_reconcile import reconcile as collect
-
     return collect(
         sys.modules[__name__], root, limit, max_seconds,
         _caller_pid=_caller_pid, terminate=terminate, runtime_root=runtime_root,
