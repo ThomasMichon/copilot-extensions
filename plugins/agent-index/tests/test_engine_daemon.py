@@ -419,9 +419,12 @@ def test_missing_manager_and_legacy_engine_keeps_provisioning_error(
 
 
 def test_engine_endpoint_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", "10.1.2.3")
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", " 10.1.2.3 ")
     monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "9001")
     assert daemon.engine_endpoint() == ("10.1.2.3", 9001)
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", " \t ")
+    monkeypatch.setenv("AGENT_INDEX_HOST", " 10.1.2.4 ")
+    assert daemon.engine_endpoint() == ("10.1.2.4", 9001)
 
 
 def test_engine_command_targets_durable_venv(tmp_path: Path) -> None:

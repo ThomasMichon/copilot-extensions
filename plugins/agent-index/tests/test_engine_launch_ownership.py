@@ -267,16 +267,18 @@ def test_embedded_cli_run_never_requests_a_detached_broker(
     class ReplacedProcess(Exception):
         pass
 
+    expected_engine_port = "19421"
+
     def replace(executable: str, argv: list[str], env: dict[str, str]) -> NoReturn:
         assert executable == str(engine_python)
-        assert env["AGENT_INDEX_ENGINE_PORT"] == "19421"
-        assert env["AGENT_INDEX_PORT"] == "19421"
+        assert env["AGENT_INDEX_ENGINE_PORT"] == expected_engine_port
+        assert env["AGENT_INDEX_PORT"] == expected_engine_port
         calls.append(list(argv))
         raise ReplacedProcess
 
     monkeypatch.setenv("AGENT_INDEX_ENGINE_HOME", str(tmp_path / "engine"))
     monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", "127.0.0.7")
-    monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "19421")
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", expected_engine_port)
     monkeypatch.setattr(daemon, "engine_venv_python", lambda _home: engine_python)
     monkeypatch.setattr(daemon, "resolve_runtime_python", lambda python, **kwargs: str(python))
     monkeypatch.setattr(daemon, "windowless_python", lambda python: python)

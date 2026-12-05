@@ -186,12 +186,16 @@ def test_config_engine_host_keeps_legacy_setting_as_fallback(
     else:
         monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", engine_host)
     monkeypatch.setenv("AGENT_INDEX_HOST", "127.0.0.7")
-    assert IndexConfig().host == "127.0.0.7"
+    config = IndexConfig()
+    assert config.host == "127.0.0.7"
+    assert config.model_profiles["code"].engine_host == "127.0.0.7"
 
 
 def test_config_engine_host_prefers_engine_specific_setting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AGENT_INDEX_HOST", "127.0.0.7")
-    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", "127.0.0.8")
-    assert IndexConfig().host == "127.0.0.8"
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", " 127.0.0.8 ")
+    config = IndexConfig()
+    assert config.host == "127.0.0.8"
+    assert config.model_profiles["code"].engine_host == "127.0.0.8"
