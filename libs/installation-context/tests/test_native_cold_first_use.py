@@ -167,3 +167,72 @@ def test_native_cold_source_refusal_precedes_writes(
     assert expected[reason] in result.stderr, result.stderr
     assert not legacy.exists()
     assert not (legacy.parent / ".copilot-extensions").exists()
+
+
+@pytest.mark.parametrize("metadata,duplicate", [
+    ('"__type":"first"', False),
+    ('"__type":null', False),
+    ('"__type":"first","__type":"second"', True),
+    ('"__type":"first","__ty\\u0070e":"second"', True),
+])
+def test_native_cold_type_metadata_stays_with_full_sdk(
+    cold_layout: tuple[Path, Path, Path, dict[str, str]], metadata: str, duplicate: bool,
+) -> None:
+    payload, legacy, project, environment = cold_layout
+    settings = Path(environment["COPILOT_HOME"]) / "settings.json"
+    original = settings.read_text(encoding="utf-8")
+    settings.write_text("{" + metadata + "," + original[1:], encoding="utf-8")
+    result = run_cold(cold_layout)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == {"supported": False}
+    sdk = _load_module(native_environment=True)
+    if duplicate:
+        with pytest.raises(sdk.InstallationContextError, match=r"[Dd]uplicate.*__type"):
+            sdk.read_json(settings)
+    else:
+        resolved = sdk.resolve_context(
+            payload_root=payload, plugin_id="agent-dispatch", project_root=project,
+            copilot_home=environment["COPILOT_HOME"], environment=environment,
+        )
+        assert resolved["source"]["canonical"] == "github:example/fixture-market"
+    assert not legacy.exists()
+    assert not (legacy.parent / ".copilot-extensions").exists()
+
+
+def test_native_cold_path_normalization_preserves_drive_roots(tmp_path: Path) -> None:
+    harness = tmp_path / "paths.ps1"
+    harness.write_text(
+        r"""
+param([string]$Source, [string]$Root)
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'SDK source did not parse.' }
+$function = $ast.Find({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-ColdPath'
+}, $true)
+if ($null -eq $function) { throw 'SDK path normalizer is unavailable.' }
+. ([scriptblock]::Create($function.Extent.Text))
+$drive = [IO.Path]::GetPathRoot($Root)
+@{
+    drive = Get-ColdPath $drive
+    dotted = Get-ColdPath (Join-Path $drive '.')
+    directory = Get-ColdPath ($Root + '\')
+} | ConvertTo-Json -Compress
+""",
+        encoding="utf-8",
+    )
+    host = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run(
+        [str(host), "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(harness),
+         "-Source", str(SCRIPT), "-Root", str(tmp_path)],
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    paths = json.loads(result.stdout)
+    assert paths["drive"] == tmp_path.anchor
+    assert paths["dotted"] == tmp_path.anchor
+    assert paths["directory"] == str(tmp_path)

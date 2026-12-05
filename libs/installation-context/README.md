@@ -74,6 +74,8 @@ its whole working set rolled back.
   and conflicts, and bound to the SDK's portable source fingerprint. This
   bounded entry delegates non-ASCII property names, over-deep documents and
   token-heavy settings to the full SDK; Unicode source-ref values are retained.
+  Framework `__type` metadata also stays with the full SDK: the XML mapping
+  otherwise hides its leading key from duplicate-property inspection.
   Its syntax fence rejects the Framework reader's trailing-document,
   trailing-comma and non-JSON-number extensions. Stock
   .NET JSON reading and hashing require neither Python, UV, compilation nor
