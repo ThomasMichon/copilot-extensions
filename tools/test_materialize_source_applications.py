@@ -377,7 +377,7 @@ def test_second_application_emits_beside_manager_with_its_nested_libraries(
     ))
     assert (emitted / ".python-version").read_text() == ">=3.11\n"
     assert _tree(plugin) == before
-    assert sorted(line.split("(", 1)[1].split(";")[0].rstrip(")") for line in report) == [
+    assert sorted(line.rpartition(" (")[2].split(";")[0].rstrip(")") for line in report) == [
         "application source", "embedded application source",
     ]
 
