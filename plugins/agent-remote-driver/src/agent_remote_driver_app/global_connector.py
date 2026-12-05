@@ -15,21 +15,30 @@ def _same_directory(left: Path, right: Path) -> bool:
         return False
 
 
-def selected_global_root(home: Path | None = None) -> Path:
-    """Resolve one unambiguous enabled global Driver in the selected CLI home."""
+def selected_global_root(
+    home: Path | None = None, launch_directory: Path | None = None,
+) -> Path:
+    """Resolve one unambiguous enabled global Driver in the selected CLI home.
+
+    A launch directory also applies that checkout's own settings overrides,
+    without scanning other registered projects.
+    """
     from dropin_registry import EntryStatus, ScanAuthority
     from plugin_activation import resolve_active_plugins
 
     home = home or Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
     report = resolve_active_plugins(
         copilot_home=home, include_projects=False, plugin_names=("agent-remote-driver",),
+        project_root=launch_directory,
     )
     if report.authority is not ScanAuthority.COMPLETE or len(report.decisions) != 1:
         raise ValueError("Global Driver activation is absent, uncertain or ambiguous")
     decision = next(iter(report.decisions.values()))
     if (
         decision.status is not EntryStatus.ACTIVE or report.findings
-        or decision.value is None or decision.value.scopes != ("global",)
+        or decision.value is None or "global" not in decision.value.scopes
+        or not set(decision.value.scopes) <= {"global", "project:current"}
+        or len(decision.value.roots) != 1
     ):
         raise ValueError("Global Driver activation is not an authoritative active selection")
     root = decision.value.root_for_scope("global")
@@ -53,5 +62,9 @@ def require_selected_global(environment: Mapping[str, str]) -> None:
     if not isinstance(supplied, str) or not supplied:
         raise ValueError("Global Driver selection requires its original plugin root")
     home = Path(environment.get("COPILOT_HOME") or Path.home() / ".copilot")
-    if not _same_directory(Path(supplied), selected_global_root(home)):
+    cwd = selection.get("cwd")
+    launch_directory = Path(cwd) if isinstance(cwd, str) and cwd else Path(os.getcwd())
+    if not launch_directory.is_absolute() or not launch_directory.is_dir():
+        raise ValueError("Global Driver activation requires an existing launch directory")
+    if not _same_directory(Path(supplied), selected_global_root(home, launch_directory)):
         raise ValueError("Global Driver activation differs from the original selected generation")
