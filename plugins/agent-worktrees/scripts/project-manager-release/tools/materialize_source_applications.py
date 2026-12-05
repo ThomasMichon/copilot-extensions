@@ -1,13 +1,14 @@
 """Emit self-contained application source projects after canonical materialization."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
-from collections.abc import Callable
-from typing import Any, cast
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple, cast
 
 import materialize_installer_engine as assets
 from promotion_complete_source import _path as source_path
@@ -86,11 +87,96 @@ def _setting(data: dict[str, Any], *path: str) -> dict[str, Any]:
     return current
 
 
-def _table(text: str, name: str, entries: dict[str, Any]) -> str:
-    pattern = re.compile(
-        r"^\[" + re.escape(name) + r"\][^\n]*\n.*?(?=^\[|\Z)", re.MULTILINE | re.DOTALL,
-    )
+class _Entry(NamedTuple):
+    """One logical entry of a TOML document: a table header or a key/value pair with its value."""
 
+    start: int
+    end: int
+    parsed: dict[str, Any]
+    header: tuple[str, ...] | None
+    array: bool
+
+
+def _header_path(parsed: Any) -> tuple[str, ...]:
+    """The key path a table header names, read from its parsed single-entry document."""
+    path: list[str] = []
+    while True:
+        if isinstance(parsed, list):
+            parsed = parsed[0]
+        if not isinstance(parsed, dict) or not parsed:
+            return tuple(path)
+        key, parsed = next(iter(parsed.items()))
+        path.append(key)
+
+
+def _entries(text: str) -> list[_Entry]:
+    """The logical entries of ``text``, each the shortest run of lines that is valid TOML alone.
+
+    The TOML parser, not a scanner here, decides where a string, array, inline table or comment
+    ends, and the keys of an entry or header are the parsed ones, so quoting, whitespace and
+    dotted spelling cannot differ from what the document means.
+    """
+    offsets = [0]
+    for line in text.split("\n"):
+        offsets.append(offsets[-1] + len(line) + 1)
+    count = len(offsets) - 1 - (1 if text.endswith("\n") or not text else 0)
+    entries: list[_Entry] = []
+    first = 0
+    while first < count:
+        for last in range(first + 1, count + 1):
+            start, end = offsets[first], min(offsets[last], len(text))
+            try:
+                parsed = tomllib.loads(text[start:end])
+            except tomllib.TOMLDecodeError:
+                continue
+            opener = text[start:end].lstrip(" \t")
+            header = _header_path(parsed) if opener.startswith("[") else None
+            entries.append(_Entry(start, end, parsed, header, opener.startswith("[[")))
+            first = last
+            break
+        else:
+            raise ValueError("application project manifest has an entry that is not valid TOML")
+    return entries
+
+
+def _prune(value: Any) -> Any:
+    """``value`` without empty tables, which a header may or may not leave behind."""
+    if isinstance(value, dict):
+        return {key: _prune(item) for key, item in value.items() if _prune(item) != {}}
+    return [_prune(item) for item in value] if isinstance(value, list) else value
+
+
+def _discard(parsed: dict[str, Any], key: tuple[str, ...]) -> dict[str, Any] | None:
+    """What remains of one parsed entry without its value at ``key``, or None if it has none."""
+    node: Any = parsed
+    for part in key:
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    remaining = copy.deepcopy(parsed)
+    holder = remaining
+    for part in key[:-1]:
+        holder = holder[part]
+    del holder[key[-1]]
+    return cast(dict[str, Any], _prune(remaining))
+
+
+def _replaced(data: dict[str, Any], path: tuple[str, ...], entries: dict[str, Any]) -> dict[str, Any]:
+    """``data`` with the table at ``path`` set to ``entries``, or absent when that is empty."""
+    result = copy.deepcopy(data)
+    node = result
+    for part in path[:-1]:
+        node = node.setdefault(part, {})
+        if not isinstance(node, dict):
+            raise ValueError("application project table has a non-table parent: " + ".".join(path))
+    if entries:
+        node[path[-1]] = entries
+    else:
+        node.pop(path[-1], None)
+    return result
+
+
+def _table(text: str, name: str, entries: dict[str, Any]) -> str:
     def value(item: Any) -> str:
         if isinstance(item, dict):
             return "{ " + ", ".join(
@@ -107,18 +193,53 @@ def _table(text: str, name: str, entries: dict[str, Any]) -> str:
         + "".join(json.dumps(key) + " = " + value(item) + "\n" for key, item in entries.items())
         + "\n"
     ) if entries else ""
-    result, count = pattern.subn(lambda _match: replacement, text)
-    if count > 1:
-        raise ValueError("ambiguous application project table")
-    return result if count else text.rstrip() + "\n\n" + replacement
+    path = tuple(name.split("."))
+    expected = _replaced(tomllib.loads(text), path, entries)
+    owner: tuple[str, ...] = ()
+    owner_array = dropping = placed = False
+    cuts: list[list[Any]] = []
+    for entry in _entries(text):
+        if entry.header is not None:
+            owner, owner_array = entry.header, entry.array
+            dropping = entry.header[:len(path)] == path
+            if dropping:
+                # The table's own header is rewritten in place; any subtable header is subsumed by it.
+                here = entry.header == path and not entry.array
+                cuts.append([entry.start, entry.end, replacement if here else ""])
+                placed = placed or here
+        elif dropping:
+            cuts[-1][1] = entry.end
+        elif entry.parsed and not owner_array and owner == path[:len(owner)] and len(owner) < len(path):
+            # An inline or dotted definition of the table inside one of its parents.
+            rest = _discard(entry.parsed, path[len(owner):])
+            if rest:
+                raise ValueError("application project table shares an entry with other settings: " + name)
+            if rest is not None:
+                cuts.append([entry.start, entry.end, ""])
+    result = text
+    for start, end, new in reversed(cuts):
+        result = result[:start] + new + result[end:]
+    if not placed:
+        result = result.rstrip() + "\n\n" + replacement
+    try:
+        rewritten = tomllib.loads(result)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError("application project table could not be rewritten: " + name) from error
+    if _prune(rewritten) != _prune(expected):
+        raise ValueError("application project table could not be rewritten: " + name)
+    return result
+
+
+def _embedded(source: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
+    from standalone_build import embedded_projects as select_embedded
+
+    return cast(Callable[[Path], dict[str, tuple[Path, dict[str, Any]]]], select_embedded)(source)
 
 
 def _project_manifest(source: Path) -> str:
-    from standalone_build import embedded_projects as select_embedded
-
     text = (source / "pyproject.toml").read_text(encoding="utf-8")
     data = tomllib.loads(text)
-    embedded = cast(Callable[[Path], dict[str, tuple[Path, dict[str, Any]]]], select_embedded)(source)
+    embedded = _embedded(source)
     if not embedded:
         return text
     groups = dict(data.get("dependency-groups", {}))
@@ -142,29 +263,157 @@ def _project_manifest(source: Path) -> str:
     return text
 
 
-def _local_members(source: Path, mappings: dict[str, Any]) -> dict[str, Path]:
-    """Files of every local path-source tree the emitted project reaches, nested where they are."""
+def _path_sources(source: Path, mappings: dict[str, Any]) -> Iterator[tuple[str, Path]]:
+    """Each local path-source tree the project reaches, transitively, with its dependency name."""
     from python_project_inventory import contained_path
     from uv_editable_ref import read_uv_sources
 
-    members: dict[str, Path] = {}
     pending = [(source, mappings)]
     seen: set[Path] = set()
     while pending:
         current, sources = pending.pop()
-        for mapping in sources.values():
+        for name, mapping in sources.items():
             for entry in mapping if isinstance(mapping, list) else [mapping]:
                 if isinstance(entry, dict) and "path" in entry:
                     local = contained_path(current / entry["path"], source)
                     if local in seen:
                         continue
                     seen.add(local)
-                    for path in local.rglob("*") if local.is_dir() else [local]:
-                        if path.is_file():
-                            members[path.relative_to(source).as_posix()] = path
+                    yield name, local
                     if local.is_dir():
                         pending.append((local, read_uv_sources(local)))
+
+
+def _local_members(source: Path, mappings: dict[str, Any]) -> dict[str, Path]:
+    """Files of every local path-source tree the emitted project reaches, nested where they are."""
+    members: dict[str, Path] = {}
+    for _name, local in _path_sources(source, mappings):
+        for path in local.rglob("*") if local.is_dir() else [local]:
+            if path.is_file():
+                members[path.relative_to(source).as_posix()] = path
     return members
+
+
+def _normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _first_party(root: Path) -> set[str]:
+    """Names of the repository's own Python projects, which no package index can supply."""
+    from standalone_python_artifacts import COMPONENTS
+
+    directories = {root / location for location in COMPONENTS.values()}
+    for parent in ("plugins", "libs"):
+        if (root / parent).is_dir():
+            directories |= {entry for entry in (root / parent).iterdir() if entry.is_dir()}
+    names: set[str] = set()
+    for directory in directories:
+        try:
+            project = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8")).get("project")
+        except (OSError, ValueError):
+            continue
+        name = project.get("name") if isinstance(project, dict) else None
+        if isinstance(name, str):
+            names.add(_normalized(name))
+    return names
+
+
+def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]]:
+    """Keep first-party requirements inside the project's own source closure.
+
+    A source-form install locks every extra and dependency group, and a sibling application
+    outside the copied tree resolves from no index. Integration extras and groups that name one
+    are emptied of that requirement, matching a prepared footprint that selects no extras; a base
+    dependency on one, from the project or a library it copies, has no such fallback and refuses.
+    A requirement also reaches a sibling through the extras it selects on a copied library, so those
+    are followed through the copied libraries' own extras, and through the application's own extras
+    when a base dependency selects them, since those extras are then part of the mandatory closure.
+    """
+    data = tomllib.loads(text)
+    project = data["project"]
+    first_party = _first_party(root)
+    reached = list(_path_sources(source, _setting(data, "tool", "uv", "sources")))
+    closure = {_normalized(str(project.get("name", "")))} | {_normalized(name) for name, _local in reached}
+
+    def requirements(value: Any) -> list[Any]:
+        if not isinstance(value, list):
+            raise ValueError("application source requirements must be lists")
+        return value
+
+    root_name = _normalized(str(project.get("name", "")))
+    carried_projects: list[dict[str, Any]] = []
+    libraries: dict[str, dict[str, list[Any]]] = {
+        root_name: {
+            _normalized(extra): requirements(items)
+            for extra, items in _setting(project, "optional-dependencies").items()
+        },
+    }
+    for name, local in reached:
+        if (local / "pyproject.toml").is_file():
+            carried = tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")).get("project")
+            if isinstance(carried, dict):
+                carried_projects.append(carried)
+                # A marker-specific source carries several copies; a copy's extras may differ.
+                for extra, items in _setting(carried, "optional-dependencies").items():
+                    libraries.setdefault(_normalized(name), {}).setdefault(
+                        _normalized(extra), [],
+                    ).extend(requirements(items))
+
+    def outside(
+        requirement: Any, mandatory: bool, followed: frozenset[tuple[str, str]] = frozenset(),
+    ) -> list[str]:
+        """First-party projects outside the closure that a requirement reaches, through selected extras.
+
+        The application's own extras are trimmed, so a selection of one reaches a sibling only
+        from a base dependency, where it is part of the mandatory closure and trimming cannot help.
+        """
+        match = re.match(
+            r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?", str(requirement),
+        )
+        if match is None:
+            return []
+        name = _normalized(match.group(1))
+        if name in first_party and name not in closure:
+            return [name]
+        if name == root_name and not mandatory:
+            return []
+        found: set[str] = set()
+        for extra in (part.strip() for part in (match.group(2) or "").split(",")):
+            key = (name, _normalized(extra))
+            if extra and key not in followed:
+                for item in libraries.get(name, {}).get(key[1], []):
+                    found.update(outside(item, mandatory, followed | {key}))
+        return sorted(found)
+
+    # A copied library's own base dependencies are locked with the application's.
+    base = list(requirements(project.get("dependencies", [])))
+    for library in carried_projects:
+        base += requirements(library.get("dependencies", []))
+    if blocked := sorted({name for item in base for name in outside(item, True)}):
+        raise ValueError(
+            "application source requires first-party projects outside its source closure: "
+            + ", ".join(blocked),
+        )
+    omitted: list[str] = []
+
+    def keep(table: dict[str, Any], label: str) -> dict[str, Any]:
+        kept = {}
+        for key, items in table.items():
+            items = requirements(items)
+            kept[key] = [item for item in items if not outside(item, False)]
+            omitted.extend(
+                f"{label}:{key}:{name}" for item in items for name in outside(item, False)
+            )
+        return kept
+
+    extras = keep(_setting(project, "optional-dependencies"), "extra")
+    groups = keep(_setting(data, "dependency-groups"), "group")
+    if extras != project.get("optional-dependencies", {}):
+        text = _table(text, "project.optional-dependencies", extras)
+    if groups != data.get("dependency-groups", {}):
+        text = _table(text, "dependency-groups", groups)
+    tomllib.loads(text)
+    return text, omitted
 
 
 def _data_files(source: Path, project: dict[str, Any]) -> dict[str, Path]:
@@ -233,9 +482,12 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
         raise ValueError("application source package is missing")
     resources = _resources(source, root)
     manifest = _project_manifest(source)
-    metadata = tomllib.loads(manifest).get("project")
-    if not isinstance(metadata, dict):
+    if not isinstance(tomllib.loads(manifest).get("project"), dict):
         raise ValueError("application source requires a [project] table")
+    omitted: list[str] = []
+    if not _embedded(source):
+        manifest, omitted = _close_manifest(manifest, source, root)
+    metadata = tomllib.loads(manifest)["project"]
     commands = metadata.get("scripts")
     python = metadata.get("requires-python")
     if (
@@ -332,7 +584,8 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
             path.chmod(0o700)
     if problems := materialized_local_source_problems(destination):
         raise ValueError("; ".join(problems))
-    return f"OK   {destination} <- {source} (embedded application source)"
+    note = f"; omitted outside its source closure: {', '.join(omitted)}" if omitted else ""
+    return f"OK   {destination} <- {source} (embedded application source{note})"
 
 
 def materialize(root: Path) -> list[str]:

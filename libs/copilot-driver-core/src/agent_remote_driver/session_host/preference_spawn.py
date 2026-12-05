@@ -43,6 +43,10 @@ async def spawn_attested(
             except asyncio.TimeoutError:
                 child.kill()
                 await child.wait()
+        if child is not None:
+            from .child_io import finish_stderr_capture
+
+            await finish_stderr_capture(child)
         raise
     finally:
         writer.close()
