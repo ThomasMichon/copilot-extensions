@@ -7,7 +7,7 @@ import importlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -79,7 +79,7 @@ def test_injected_observer_keeps_its_original_call_contract(host: Any) -> None:
         assert service is None
         return [record]
 
-    targets, source = inventory.registered_hosts(observer=observer)
+    targets, source = cast(Any, inventory).registered_hosts(observer=observer)
     assert source["availability"] == "available"
     assert targets[0]["handle"] == "host-instance:original-instance"
 
@@ -93,7 +93,7 @@ def test_observer_type_error_does_not_repeat_the_observation(host: Any) -> None:
         calls.append(root)
         raise TypeError("observer failure")
 
-    targets, source = inventory.registered_hosts(observer=observer)
+    targets, source = cast(Any, inventory).registered_hosts(observer=observer)
     assert targets == []
     assert source["availability"] == "unavailable"
     assert len(calls) == 1
