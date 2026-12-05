@@ -195,9 +195,9 @@ def main() -> int:
         try:
             failures.extend(layout_errors(plugin_root))
             rules.extend(_plugin_rules(plugin_root))
-        except json.JSONDecodeError as error:
+        except json.JSONDecodeError as decode_error:
             manifest = (plugin_root / "plugin.json").relative_to(REPO).as_posix()
-            failures.append(f"{manifest}: invalid JSON: {error}")
+            failures.append(f"{manifest}: invalid JSON: {decode_error}")
     for rule in rules:
         for error in rule_errors(rule.read_text(encoding="utf-8")):
             failures.append(f"{rule.relative_to(REPO).as_posix()}: {error}")
