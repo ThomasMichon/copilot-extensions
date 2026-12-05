@@ -667,7 +667,8 @@ first-party project outside the application's source closure (the integration
 extras such as `fleet` or `ssh-client`, and the matching development group
 entries) are therefore emptied in the emitted metadata; each extra and group
 stays defined, so self-references remain valid, and the note appears on the
-application's `OK` line. A *base* dependency on such a project cannot be
+application's `OK` line. A *base* dependency on such a project (the
+application's own, or that of a library copied into it) cannot be
 trimmed, so that application is skipped with the exact dependency named until
 its first-party libraries are embedded or the sibling closure is copied
 (tracked by #15456). An application with nothing to trim keeps its project
