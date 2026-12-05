@@ -10,6 +10,7 @@ from zdd.private_protocol import PrivateIPCError, Refusal
 
 from .auth import BearerAuthMiddleware
 from .auth_custody import AuthCustody, AuthCustodyMiddleware
+from .deferred_cold_start import SessionsUnloadedGate
 from .resolver_runtime import _encode
 
 
@@ -38,19 +39,24 @@ def _state(app: FastAPI) -> dict[str, object]:
 
 
 def verify_auth_consumers(app: FastAPI, custody: AuthCustody, token: str) -> None:
-    """Require the actual constructed HTTP stack and WebSocket/UI state token."""
+    """Require the actual constructed HTTP stack and WebSocket/UI state token.
+
+    The declared stack is custody, bearer auth, then the arg-free unloaded
+    sessions gate, which never authenticates and only refuses after auth.
+    """
     if (
         type(custody) is not AuthCustody or type(token) is not str or not token or "\0" in token
         or getattr(app.state, "auth_custody", None) is not custody
         or getattr(app.state, "auth_token", None) != token
-        or len(app.user_middleware) != 2
+        or len(app.user_middleware) != 3
     ):
         raise PrivateIPCError(Refusal.AUTHORITY)
-    outer, auth = app.user_middleware
+    outer, auth, gate = app.user_middleware
     if (
         outer.cls is not AuthCustodyMiddleware or outer.args
         or outer.kwargs != {"custody": custody}
         or auth.cls is not BearerAuthMiddleware or auth.args or auth.kwargs != {"token": token}
+        or gate.cls is not SessionsUnloadedGate or gate.args or gate.kwargs
     ):
         raise PrivateIPCError(Refusal.AUTHORITY)
     current = app.middleware_stack

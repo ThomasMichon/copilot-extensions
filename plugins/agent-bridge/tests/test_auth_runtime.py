@@ -18,6 +18,7 @@ from agent_bridge.auth_custody import AuthCustody, AuthCustodyMiddleware
 from agent_bridge.auth_runtime import capture_authentication, restore_authentication
 from agent_bridge.effective_runtime import ServingRuntimeCapture
 from agent_bridge.db import Database
+from agent_bridge.deferred_cold_start import SessionsUnloadedGate
 from agent_bridge.live_runtime import capture_live_events, restore_live_events
 from agent_bridge.models import ServiceConfig
 from agent_bridge.result_tokens import _event_ref, _position_token, _span_ref
@@ -41,6 +42,10 @@ def headers():
     value = scheme + "synthetic-auth-value"
     assert value[7:] == "synthetic-auth-value" and "*" not in value
     return {"Authorization": value}
+
+def declared(app, kind):
+    return next(item for item in app.user_middleware if item.cls is kind)
+
 
 def layer(app, kind):
     current = app.middleware_stack
@@ -74,7 +79,7 @@ def test_code_roundtrip_preserves_absence_expiry_and_detachment(state):
 
 @pytest.mark.parametrize("mutation", [
     "unbuilt", "state-token", "middleware-token", "declaration", "custody",
-    "stack", "active",
+    "stack", "active", "gate-declaration", "gate-missing",
 ])
 def test_actual_http_state_or_ownership_disagreement_refuses(mutation):
     app = serving()
@@ -85,7 +90,11 @@ def test_actual_http_state_or_ownership_disagreement_refuses(mutation):
     elif mutation == "middleware-token":
         layer(app, BearerAuthMiddleware)._token = "different"
     elif mutation == "declaration":
-        app.user_middleware[-1].kwargs["token"] = "different"
+        declared(app, BearerAuthMiddleware).kwargs["token"] = "different"
+    elif mutation == "gate-declaration":
+        declared(app, SessionsUnloadedGate).kwargs["extra"] = True
+    elif mutation == "gate-missing":
+        app.user_middleware.remove(declared(app, SessionsUnloadedGate))
     elif mutation == "custody":
         app.state.auth_custody = AuthCustody()
     elif mutation == "stack":
