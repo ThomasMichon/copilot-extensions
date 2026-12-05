@@ -107,8 +107,8 @@ def _help_protocol(text: str) -> str:
         if len(re.findall(rf"(?m)^  {re.escape(name)}[ \t]+\S", text)) != 1:
             raise ManagerCapabilityRefused(f"ambiguous Manager global --help entry: {name}")
     updates = re.findall(r"(?m)^  update[ \t]+(\S.*)$", text)
-    single_update = len(updates) == 1 and not updates[0].startswith(
-        ("--request-status", "--recovery-status", "--recover-for-repair")
+    single_update = len(updates) == 1 and bool(
+        re.search(r"(?m)^  update[ \t]{2,}[A-Za-z].*$", text)
     )
     durable_prefixes = (
         "[--wait|--detach|--supervised-debug]  ",
@@ -175,9 +175,9 @@ def _execute(
 ) -> ManagerUpdateResult:
     _require_standalone(home)
     require_same_selection(selection, home)
-    command = [*selection.invocation, "update", "--auto"]
+    command = [*selection.invocation, "update"]
     if mode == "guarded":
-        command.extend(["--automatic-trigger", LEGACY_FLEET_TRIGGER])
+        command.extend(["--auto", "--automatic-trigger", LEGACY_FLEET_TRIGGER])
     outcome = runner(command, timeout=3600)
     status = (
         "ok" if outcome.returncode == 0 else

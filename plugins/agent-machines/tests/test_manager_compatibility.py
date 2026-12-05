@@ -39,9 +39,9 @@ def test_manager_compatibility_negotiates_exact_update_command(
     installation = installed_manager(tmp_path, monkeypatch, retained=guarded)
     runner = ManagerProtocol(installation, guarded)
     result = compatibility.run_compatible_manager_update(runner=runner, home=installation.home)
-    expected = [*installation.invocation, "update", "--auto"]
+    expected = [*installation.invocation, "update"]
     if guarded:
-        expected.extend(["--automatic-trigger", "legacy-agent-machines"])
+        expected.extend(["--auto", "--automatic-trigger", "legacy-agent-machines"])
     assert result.status == "ok", result.detail
     assert result.mode == ("guarded" if guarded else "legacy")
     assert result.returncode == 0
@@ -99,6 +99,14 @@ def test_manager_compatibility_rejects_a_selector_for_the_other_layout(
         (("--help",), 0, "", ""),
         (("--help",), 1, LEGACY_HELP, "probe failed"),
         (("--help",), 0, LEGACY_HELP.replace("  update ", "  omitted "), ""),
+        (("--help",), 0, LEGACY_HELP.replace(
+            "  update                 update the Manager and harness",
+            "  update --recover-after-restart [--json]  settle interrupted work",
+        ), ""),
+        (("--help",), 0, LEGACY_HELP.replace(
+            "  update                 update the Manager and harness",
+            "  update --unknown ID [--json]  unknown operation",
+        ), ""),
         (("--help",), 0, LEGACY_HELP + "\nautomatic-updates capability unknown\n", ""),
         (("--help",), 0, GUARDED_HELP + "  automatic-updates      duplicate\n", ""),
         (("automatic-updates", "ownership", "--json"), 0, "not JSON", ""),
