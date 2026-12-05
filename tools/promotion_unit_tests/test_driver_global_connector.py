@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import importlib.util
+import json
 import os
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -118,7 +120,38 @@ def _synthetic_file_operations(monkeypatch: pytest.MonkeyPatch, _own_modules: No
     monkeypatch.setattr(state, "_replace_state", os.replace)
 
 
+# Real directory symlinks need a privilege Windows packets may lack, and a skipped
+# unit is refused; the plugin suite keeps the real-symlink check.
+_SYNTHETIC = {"test_symlinked_launch_subdirectory_applies_checkout_override"}
+
 for _name, _function in vars(_original).items():
-    if _name.startswith("test_"):
+    if _name.startswith("test_") and _name not in _SYNTHETIC:
         assert _name not in globals(), f"duplicate original global connector test: {_name}"
         globals()[_name] = _function
+
+
+def test_symlinked_launch_subdirectory_applies_checkout_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "cli-state"
+    root = _original._global(home)
+    target = _original._launch(home) / "src"
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    original_resolve = Path.resolve
+
+    def resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
+        return target if path == alias else original_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    environment = _original._environment(home, root)
+    selection = json.loads(environment["COPILOT_DRIVER_NATIVE_CONNECTOR"])
+    selection["cwd"] = str(alias)
+    environment["COPILOT_DRIVER_NATIVE_CONNECTOR"] = json.dumps(selection)
+    connector = _original.global_connector
+    connector.require_selected_global(environment)
+    _original._write(target.parent / ".github" / "copilot" / "settings.local.json", {
+        "enabledPlugins": {"agent-remote-driver@selected": False},
+    })
+    with pytest.raises(ValueError, match="Global Driver activation"):
+        connector.require_selected_global(environment)

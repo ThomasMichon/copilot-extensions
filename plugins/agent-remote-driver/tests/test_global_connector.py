@@ -152,7 +152,7 @@ def test_same_source_checkout_selection_is_accepted(
     global_connector.require_selected_global(_environment(home, root))
 
 
-@pytest.mark.parametrize("change", ["disabled", "competing"])
+@pytest.mark.parametrize("change", ["disabled", "competing", "disabled-checkout-enabled"])
 def test_settings_change_between_reads_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -161,12 +161,20 @@ def test_settings_change_between_reads_refuses(
     home = tmp_path / "cli-state"
     root = _global(home)
     environment = _environment(home, root)
+    if change == "disabled-checkout-enabled":
+        # The checkout's own enablement of the same source must not mask global loss.
+        installed = home / "installed-plugins" / "selected" / "agent-remote-driver"
+        _write(installed / "plugin.json", {"name": "agent-remote-driver"})
+        _write(_launch(home) / ".github" / "copilot" / "settings.json", {
+            "enabledPlugins": {"agent-remote-driver@selected": True},
+        })
+        global_connector.require_selected_global(environment)
     original = plugin_activation.current_declarations
 
     def changed(**arguments: Any) -> Any:
         settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
         selected = settings["extraKnownMarketplaces"]["selected"]
-        if change == "disabled":
+        if change.startswith("disabled"):
             settings["enabledPlugins"] = {"agent-remote-driver@selected": False}
         else:
             settings["enabledPlugins"]["agent-remote-driver@another"] = True

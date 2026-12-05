@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +23,8 @@ class PluginDeclarations:
     marketplace_bases: dict[str, Path]
     authority: ScanAuthority
     findings: tuple[Finding, ...]
+    # The user layer alone: a checkout override must not hide its disablement.
+    user_enabled: dict[str, bool] = field(default_factory=dict)
 
 
 def current_declarations(
@@ -39,8 +41,9 @@ def current_declarations(
     bases: dict[str, Path] = {}
     findings: list[Finding] = []
     authorities = []
+    user = _user_settings(user_root, plugin_names=plugin_names)
     for base, loaded in (
-        (user_root, _user_settings(user_root, plugin_names=plugin_names)),
+        (user_root, user),
         (project_root, _read_settings(project_root, SETTINGS_RELS, plugin_names=plugin_names)),
     ):
         enabled.update(loaded.settings.enabled)
@@ -53,6 +56,7 @@ def current_declarations(
         marketplace_bases=bases,
         authority=_combine_authority(*authorities),
         findings=tuple(findings),
+        user_enabled=dict(user.settings.enabled),
     )
 
 

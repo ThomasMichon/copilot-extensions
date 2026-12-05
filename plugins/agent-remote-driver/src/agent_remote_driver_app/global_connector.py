@@ -47,7 +47,13 @@ def _require_effective_source(home: Path, checkout: Path, source: str, root: Pat
         item for item in declared.settings.enabled_sources()
         if item.split("@", 1)[0] == "agent-remote-driver"
     }
-    if enabled != {source}:
+    # The session extension loads from user-global activation; checkout enablement
+    # of the same source cannot substitute for it.
+    user_enabled = {
+        item for item, value in declared.user_enabled.items()
+        if value is True and item.split("@", 1)[0] == "agent-remote-driver"
+    }
+    if enabled != {source} or user_enabled != {source}:
         raise ValueError("Global Driver activation changed between settings reads")
     _, marketplace = source.split("@", 1)
     if marketplace not in declared.settings.marketplaces:
