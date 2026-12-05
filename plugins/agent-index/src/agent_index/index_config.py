@@ -52,7 +52,7 @@ class ModelProfile:
     # AGENT_INDEX_ENGINE_HOST=host.docker.internal when the service runs in a
     # container and the embedding engine stays on the host.
     engine_host: str = field(
-        default_factory=lambda: os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
+        default_factory=lambda: _default_engine_host()
     )
     table_name: str = "vectors_code"
     query_prefix: str = ""
@@ -112,7 +112,7 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
         "AGENT_INDEX_MODEL", "jinaai/jina-embeddings-v2-base-code"
     )
     batch_size = _int_env("AGENT_INDEX_BATCH_SIZE", 16)
-    engine_host = os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
+    engine_host = _default_engine_host()
 
     return {
         "code": ModelProfile(
@@ -152,8 +152,8 @@ def _default_engine_host() -> str:
     """Keep the former AGENT_INDEX_HOST setting as a legacy fallback."""
     current = os.environ.get("AGENT_INDEX_ENGINE_HOST", "")
     if current.strip():
-        return current
-    return os.environ.get("AGENT_INDEX_HOST", "127.0.0.1")
+        return current.strip()
+    return os.environ.get("AGENT_INDEX_HOST", "").strip() or "127.0.0.1"
 
 
 def _default_device() -> str:

@@ -1943,9 +1943,9 @@ function Test-EnginePort {
     # Match _default_engine_port() and docs/configuration.md across launchers.
     $eh = '127.0.0.1'; $ep = 8421
     if (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_ENGINE_HOST)) {
-        $eh = $env:AGENT_INDEX_ENGINE_HOST
+        $eh = $env:AGENT_INDEX_ENGINE_HOST.Trim()
     } elseif (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_HOST)) {
-        $eh = $env:AGENT_INDEX_HOST
+        $eh = $env:AGENT_INDEX_HOST.Trim()
     }
     $currentPort = $env:AGENT_INDEX_ENGINE_PORT
     $legacyPort = $env:AGENT_INDEX_PORT
