@@ -194,8 +194,10 @@ class _SessionResumeMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        from .passive_maintenance import refuse_while_refreshing
         from .retained_session_recovery import require_resume
 
+        refuse_while_refreshing(session)  # before the startup-progress observer writes
         require_resume(self, session)
         if recovery_operation is not None:
             recovery_operation.require_current()
@@ -280,9 +282,9 @@ class _SessionResumeMixin:
                 if cold_pending and session.target.project and not session.target.worktree_id:
                     raise ValueError("cold native recovery has no retained project workspace")
             from .acquisition_gates import assert_resume_allowed
-            from .passive_maintenance import refuse_attach_while_refreshing
+            from .passive_maintenance import refuse_while_refreshing
             assert_resume_allowed(self._db, session)
-            refuse_attach_while_refreshing(session)
+            refuse_while_refreshing(session)
             if relay_agent(session.target) is not None or CONTEXT_KEY in (session.target.venue or {}):
                 allow_recreate = False
             worktree_id = session.target.worktree_id
@@ -852,8 +854,10 @@ class _SessionResumeMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        from .passive_maintenance import refuse_while_refreshing
         from .retained_metadata_lineage import EPOCH_KEY
 
+        refuse_while_refreshing(session)
         if (session.target.venue or {}).get(EPOCH_KEY) == session.session_id:
             raise ValueError("Adopted metadata cannot reconstruct its missing predecessor event stream")
         from .acquisition_launch_owner import require_unassociated_session

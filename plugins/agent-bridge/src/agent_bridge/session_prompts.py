@@ -25,6 +25,11 @@ from .session_stop import SESSION_NOT_RUNNING, SESSION_STOPPED
 from .transport import SpawnTarget
 
 
+def refuse_while_refreshing(session: Session) -> None:
+    from .passive_maintenance import refuse_while_refreshing as refuse  # passive_maintenance imports the manager
+    refuse(session)
+
+
 class _TurnCustody(TypedDict, total=False):
     runtime_admission: RuntimeAdmission
     native_consumer: NativeTurnConsumer
@@ -125,6 +130,7 @@ class _SessionPromptMixin:
             raise KeyError(f"Session {session_id} not found")
         from .managed_stop_state import prompt_fenced
 
+        refuse_while_refreshing(session)
         if prompt_fenced(self, session_id):
             raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
         assert_prompt_allowed(self._db, session_id, delivery_id)
@@ -323,6 +329,7 @@ class _SessionPromptMixin:
         async with session._turn_start_lock:
             if self._sessions.get(session_id) is not session:
                 raise KeyError(f"Session {session_id} not found")
+            refuse_while_refreshing(session)
             if no_resume and session.status == SessionStatus.STOPPED:
                 raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
             result, kick_session = await self._submit_or_queue_prompt_locked(
@@ -351,6 +358,7 @@ class _SessionPromptMixin:
         session_id = session.session_id
         from .managed_stop_state import prompt_fenced
 
+        refuse_while_refreshing(session)  # before admission writes the queue or the stale log
         if prompt_fenced(self, session_id):
             raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
 
@@ -562,6 +570,7 @@ class _SessionPromptMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        refuse_while_refreshing(session)
         removed = self._db.remove_pending_prompt(session_id, queue_id)
         if removed and session.event_log:
             session.event_log.append("prompt_removed", {"queue_id": queue_id})
@@ -574,6 +583,7 @@ class _SessionPromptMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        refuse_while_refreshing(session)
         return self._clear_pending_queue(session, reason="cleared")
 
     async def _run_prompt(

@@ -292,7 +292,7 @@ async def test_retained_host_refresh_refuses_attachment_and_tells_readers_to_rep
         assert log.source_unavailable and log.source_refreshing
         # Attaching a client now would keep the refresh from ever installing.
         with pytest.raises(HistoryRefreshPending, match="merging"):
-            passive_maintenance.refuse_attach_while_refreshing(session)
+            passive_maintenance.refuse_while_refreshing(session)
         req = Mock()
         req.app.state.session_manager = manager
         with pytest.raises(HTTPException) as busy:
@@ -305,7 +305,7 @@ async def test_retained_host_refresh_refuses_attachment_and_tells_readers_to_rep
         await _own_maintenance(manager)
         assert not log.source_unavailable and not log.source_refreshing
         assert not session.awaiting_maintenance_refresh
-        passive_maintenance.refuse_attach_while_refreshing(session)
+        passive_maintenance.refuse_while_refreshing(session)
     finally:
         db.close()
 

@@ -252,6 +252,12 @@ class EventLog:
                 loop.call_soon_threadsafe(waiter.set)
         return True
 
+    def _refuse_retired(self) -> None:
+        """A history awaiting its inherited replacement must not grow: the install would reject the gap."""
+        if self.source_refreshing:
+            from .passive_maintenance import HistoryRefreshPending
+            raise HistoryRefreshPending(self._session_id)
+
     def append(
         self, event_type: str, data: dict[str, Any], *, timestamp: float | None = None,
     ) -> SseEvent:
@@ -264,6 +270,7 @@ class EventLog:
         ts = time.time() if timestamp is None else timestamp
 
         with self._lock:
+            self._refuse_retired()
             event_id = self._next_id
             self._next_id += 1
             evt = SseEvent(id=event_id, event=event_type, data=data, timestamp=ts)
@@ -374,6 +381,7 @@ class EventLog:
         disconnect. Returns the number of events written.
         """
         with self._lock:
+            self._refuse_retired()
             prior_head_id = self._events[-1].id if self._events else 0
             prior_origin_timestamp = (
                 self._events[0].timestamp if self._events else None

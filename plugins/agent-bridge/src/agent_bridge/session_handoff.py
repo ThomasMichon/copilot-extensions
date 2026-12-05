@@ -322,6 +322,9 @@ class _SessionHandoffMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        from .passive_maintenance import refuse_while_refreshing
+
+        refuse_while_refreshing(session)
         retained = handoff_state(self._db, session_id)
         inputs = {
             "reason": reason, "seed": seed, "seed_text": seed_text, "handoff_token": handoff_token,

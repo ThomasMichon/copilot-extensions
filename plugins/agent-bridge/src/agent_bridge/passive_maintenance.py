@@ -151,17 +151,21 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
 
 
 class HistoryRefreshPending(DaemonDrainingError):
-    """Retryable: attaching waits for the session's inherited history to install."""
+    """Retryable: work on the session waits for its inherited history to install."""
 
-    def __init__(self, session_id: str) -> None:
-        self.what = "attachment"
+    def __init__(self, session_id: str | None) -> None:
+        self.what = "request"
         Exception.__init__(self, f"session {session_id} history is merging from the previous bridge; retry shortly")
 
 
-def refuse_attach_while_refreshing(session: Session) -> None:
-    """A retained Host's history is retired until readers detach and its replacement installs."""
+def refuse_while_refreshing(session: Session) -> None:
+    """A retained Host's history is retired until readers detach and its replacement installs.
+
+    Attaching would keep it attached; any write would number past the
+    replacement's IDs, so the install would reject the gap indefinitely.
+    """
     log_ = session.event_log
-    if session.awaiting_maintenance_refresh and log_ is not None and log_.source_refreshing:
+    if log_ is not None and log_.source_refreshing is True:
         raise HistoryRefreshPending(session.session_id)
 
 

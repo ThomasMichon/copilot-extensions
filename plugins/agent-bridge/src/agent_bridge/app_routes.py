@@ -17,11 +17,19 @@ from .live_questions import LiveQuestions
 from .live_delivery_state import LiveDeliveryState
 from .mux_questions import MuxQuestions
 from .models import ServiceConfig
+from .passive_maintenance import HistoryRefreshPending
 from .routes import (
     acquisitions, acp_ws, admin, agents, dispatch_tasks, execution_context, health, live_delivery_state,
     live_inbox, live_questions, live_sessions,
     mux_questions, owner_membership, remote, session_observations, sessions, status, ui, worktrees,
 )
+
+
+def answer_history_refreshing(app: FastAPI) -> None:
+    """Routes without their own drain mapping still refuse a merging history retryably."""
+    @app.exception_handler(HistoryRefreshPending)
+    async def history_refreshing(_request: Request, exc: HistoryRefreshPending) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 def configure_serving_app(
@@ -42,6 +50,7 @@ def configure_serving_app(
             status_code=409, content={"detail": {"code": exc.code, "message": str(exc)}},
         )
 
+    answer_history_refreshing(app)
     # Websocket transport bypasses the HTTP auth middleware.
     app.state.auth_token = auth_token
     app.state.auth_custody = auth_custody if auth_custody is not None else AuthCustody()
