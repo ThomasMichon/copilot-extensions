@@ -1,0 +1,9 @@
+{
+  "comment": "A deferred session load that keeps failing keeps its 30-second backoff instead of overflowing after 1,024 failures.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

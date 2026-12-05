@@ -255,6 +255,25 @@ def test_failed_load_stays_unloaded_and_retries_after_backoff(
     _assert_cold_started(unloaded.db)
 
 
+def test_failed_load_backoff_saturates_after_many_failures(
+    unloaded: SessionManager, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+) -> None:
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+
+    def failing_rehydrate(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(unloaded, "_rehydrate", failing_rehydrate)
+    deferred = DeferredColdStart(unloaded, Path("unused"), PORT)
+    deferred._failures = 1024  # the next failure's 2.0 * 2 ** 1024 overflows a float
+
+    started = time.monotonic()
+    assert asyncio.run(deferred.ensure_loaded()) is False
+    assert deferred.reason == "load failed: boom" and deferred._failures == 1025
+    assert started < deferred._retry_at <= time.monotonic() + DeferredColdStart.LOAD_RETRY_MAX_S
+    assert not deferred.loaded and reattach_calls == []
+
+
 def test_shutdown_cancels_in_flight_deferred_reattach_before_releasing_claims(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

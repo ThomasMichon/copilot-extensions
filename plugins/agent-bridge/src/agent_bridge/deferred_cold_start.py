@@ -199,7 +199,8 @@ class DeferredColdStart:
             except Exception as exc:  # stay unloaded and retry
                 mgr._sessions.clear()
                 self._failures += 1
-                delay = self.LOAD_RETRY_BASE_S * 2 ** (self._failures - 1)
+                # Saturate the exponent; 2.0 * 2 ** 1024 overflows a float.
+                delay = self.LOAD_RETRY_BASE_S * 2 ** min(self._failures - 1, 32)
                 self._retry_at = time.monotonic() + min(delay, self.LOAD_RETRY_MAX_S)
                 self.reason = f"load failed: {exc}"
                 log.warning("Deferred session load failed; will retry", exc_info=True)
