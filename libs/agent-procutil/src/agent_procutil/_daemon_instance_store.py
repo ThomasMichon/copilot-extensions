@@ -805,7 +805,7 @@ def inspect(root: str | os.PathLike[str] | None = None) -> list[dict[str, str]]:
 def cleanup(
     receipt: DaemonInstanceReceipt, *, terminate: bool = True, stop_timeout: float = 5,
     _caller_pid: int | None = None, deadline: float | None = None,
-    runtime_root: str | os.PathLike[str] | None = None,
+    runtime_root: str | os.PathLike[str] | None = None, _collection: bool = False,
 ) -> InstanceCleanupResult:
     options: _DeadlineOptions = {"deadline": deadline} if deadline is not None else {}
     removed: list[str] = []
@@ -836,6 +836,12 @@ def cleanup(
                 return result("held", "launch-outcome-unknown")
             if record.get("protected", "0") != "0":
                 return result("held", "protected-work")
+            if (
+                _collection and record["purpose"] == "production"
+                and record.get("lifecycle") != "finite-worker"
+            ):
+                status, reason = _settle_finished_resident(path, record, deadline, removed)
+                return result(status, reason)
             if record.get("lifecycle") == "finite-worker" and record["purpose"] == "production":
                 if record.get("spawn_failure"):
                     return result("held", "spawn-failure-held")
@@ -949,6 +955,49 @@ def cleanup(
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         _log.warning("daemon instance cleanup failed: %s", receipt.instance_id, exc_info=True)
         return result("held", type(error).__name__)
+
+
+def _settle_finished_resident(
+    path: Path, record: dict[str, str], deadline: float | None, removed: list[str],
+) -> tuple[Literal["settled", "held", "live"], str]:
+    """Remove only a finished resident's control record after observed exit."""
+    if record["state"] != "finished":
+        return "held", "resident-production"
+    if record.get("spawn_failure"):
+        return "held", "spawn-failure-held"
+    state = identity_state(int(record["pid"]), record["birth"])
+    if state == "matching":
+        return "live", "resident-finished-running"
+    if state != "dead":
+        return "held", "process-" + state
+    witness = path.with_suffix(".settled")
+    supervisor_pid = record.get("supervisor_pid")
+    if supervisor_pid:
+        supervisor_state = identity_state(int(supervisor_pid), record["supervisor_birth"])
+        if supervisor_state == "matching":
+            return "live", "resident-supervisor-running"
+        if supervisor_state != "dead":
+            return "held", "supervisor-" + supervisor_state
+        if record.get("tree_settled") != "1":
+            try:
+                proof = _read(witness)
+            except (OSError, ValueError):
+                return "held", "descendant-settlement-unconfirmed"
+            if proof.get("tree_settled") != "1" or any(
+                proof.get(key) != record[key] for key in (
+                    "pid", "birth", "supervisor_pid", "supervisor_birth",
+                )
+            ):
+                return "held", "descendant-settlement-unconfirmed"
+        if witness.exists():
+            _remaining(deadline)
+            _plain(witness)
+            witness.unlink()
+            removed.append(str(witness))
+    _remaining(deadline)
+    path.unlink()
+    _remaining(deadline)
+    return "settled", "resident-finished-exit-observed"
 
 
 def _runtime_scope_key(runtime_root: str | os.PathLike[str]) -> bytes:

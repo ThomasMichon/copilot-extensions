@@ -40,6 +40,7 @@ class _Store(Protocol):
     def cleanup(
         self, receipt: DaemonInstanceReceipt, *, stop_timeout: float, terminate: bool,
         runtime_root: str | os.PathLike[str] | None, _caller_pid: int | None = None,
+        _collection: bool = False,
     ) -> InstanceCleanupResult: ...
 
 
@@ -48,6 +49,7 @@ class _CleanupOptions(TypedDict, total=False):
     terminate: bool
     runtime_root: str | os.PathLike[str] | None
     _caller_pid: int
+    _collection: bool
 
 
 def reconcile(
@@ -104,13 +106,18 @@ def reconcile(
                         store._runtime_scope_key(candidate["runtime_root"]) != scope_key
                     ):
                         continue
+                    production = candidate["purpose"] == "production"
                     finite_production = (
-                        candidate["purpose"] == "production"
-                        and candidate.get("lifecycle") == "finite-worker"
+                        production and candidate.get("lifecycle") == "finite-worker"
                     )
-                    if not finite_production and (
-                        candidate["purpose"] == "production"
-                        or not store._expire(candidate, store._wall_clock())
+                    # A resident's own guard exit writes "finished"; only its
+                    # control record is collectable, after observed exit.
+                    finished_resident = (
+                        production and not finite_production
+                        and candidate.get("state") == "finished"
+                    )
+                    if not (finite_production or finished_resident) and (
+                        production or not store._expire(candidate, store._wall_clock())
                     ):
                         continue
                 except (OSError, ValueError, KeyError):
@@ -118,7 +125,7 @@ def reconcile(
                     continue
                 options: _CleanupOptions = {
                     "stop_timeout": min(5, remaining), "terminate": terminate,
-                    "runtime_root": runtime_root,
+                    "runtime_root": runtime_root, "_collection": True,
                 }
                 if _caller_pid is not None:
                     options["_caller_pid"] = _caller_pid
