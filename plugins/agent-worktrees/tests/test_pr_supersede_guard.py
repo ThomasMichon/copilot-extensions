@@ -315,6 +315,8 @@ def test_compound_confirmation_resolves_current_login_once() -> None:
     'gh pr close 203 --repo example/project --comment "$(gh pr close 204 --repo example/other)"',
     'gh pr close 203 --repo example/project --comment "`gh pr close 204 --repo example/other`"',
     'gh pr close 203 --repo example/project --comment "$(gh api repos/example/other/pulls/204 -X PATCH -f state=closed)"',
+    'gh pr close 203 --comment "$(gh pr close 204 --repo example/other)" --repo example/project',
+    'gh pr close 203 --comment $(gh pr close 204 --repo example/other) --repo example/project',
 ])
 @pytest.mark.parametrize("protected", [203, 204])
 def test_command_substitution_cannot_hide_a_protected_closure(command: str, protected: int) -> None:
@@ -326,6 +328,32 @@ def test_command_substitution_cannot_hide_a_protected_closure(command: str, prot
     )
     assert result and result["permissionDecision"] == "deny"
     assert "Other closure targets could not be checked" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr close 203 --comment 'Replaced (approved)' --repo example/other",
+    'gh pr close 203 --comment "Replaced (approved); --repo example/ambient" --repo example/other',
+    "gh api repos/example/other/pulls/203 -X PATCH -f body='Replaced (approved)' -f state=closed",
+    'gh api repos/example/other/pulls/203 -X PATCH -f body="Replaced (approved); ready" -f state=closed',
+    'gh pr close 203 --comment "$(gh pr close 204 --repo example/ambient)" --repo example/other',
+    'gh pr close 203 --comment $(gh pr close 204 --repo example/ambient) --repo example/other',
+])
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+def test_quoted_arguments_preserve_closure_target(command: str, mode: str) -> None:
+    observed: list[tuple[str | None, int]] = []
+
+    def lookup(repo: str | None, number: int, cwd: str, deadline: float | None) -> dict[str, str]:
+        observed.append((repo, number))
+        return {"login": "alice" if repo == "example/other" else "bot", "state": "OPEN"}
+
+    result = guard.decide(
+        _shell(command), env={"PR_SUPERSEDE_GUARD_MODE": mode},
+        pr_lookup=lookup, current_login=_whoami("bot"),
+    )
+    expected = "deny" if "$(" in command else mode
+    assert result and result["permissionDecision"] == expected
+    assert ("example/other", 203) in observed
+    assert "#203 in example/other" in result["permissionDecisionReason"]
 
 
 @pytest.mark.parametrize("runtime", [True, False])
