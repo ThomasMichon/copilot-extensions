@@ -19,7 +19,7 @@ from machine_transport import detect_platform
 from .worktrees_current_rows import materialize, selection_row
 from .mux_list_result import MuxObservationUnavailable
 from .worktrees_projection_index import ProjectionError, ProjectionUnavailable, SelectionIndex
-from .worktrees_runtime import WorktreesRuntime, _PublicationEpochChanged
+from .worktrees_runtime import PublicationEpochChanged, WorktreesRuntime
 
 _T = TypeVar("_T")
 _EPOCH_CONFLICT_RETRIES = 2
@@ -130,7 +130,7 @@ def publish_active_project(
             try:
                 count = run_once()
                 break
-            except _PublicationEpochChanged:
+            except PublicationEpochChanged:
                 if attempt >= retries:
                     raise
                 if publication_recheck is not None:
@@ -302,11 +302,7 @@ def _publish_active_project(
     unobserved_mux_ids: set[str] = set()
     try:
         mux_ids = [rec.worktree_id for rec in records]
-        raw_mux_map = (
-            sessions.mux_status_for_display(mux_ids)
-            if getattr(sessions.mux_status_many, "__module__", "") == "agent_worktrees.sessions"
-            else sessions.mux_status_many(mux_ids)
-        )
+        raw_mux_map = sessions.mux_status_for_display(mux_ids)
         if records and not any(getattr(info, "observed", True) for info in raw_mux_map.values()):
             mux_map = {}
             mux_observed = False

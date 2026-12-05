@@ -43,7 +43,7 @@ class _RefreshScope:
     verified: bool = False
 
 
-class _PublicationEpochChanged(ProjectionUnavailable):
+class PublicationEpochChanged(ProjectionUnavailable):
     """Same-generation publication conflicted with an intervening state change."""
 
 
@@ -781,7 +781,7 @@ class WorktreesRuntime:
             if not self._admitting or epoch[0] != self.store.generation:
                 raise ProjectionUnavailable("current-roster observation changed before publication")
             if self._publication_writers or (project is not None and self._project_writers.get(project, 0)):
-                raise _PublicationEpochChanged("current-roster observation changed before publication")
+                raise PublicationEpochChanged("current-roster observation changed before publication")
             if len(epoch) == 3 and project is not None:
                 current: tuple[str, int] | tuple[str, int, int] = (
                     self.store.generation, self._publication_epoch,
@@ -790,11 +790,11 @@ class WorktreesRuntime:
             else:
                 current = (self.store.generation, self._publication_epoch)
             if epoch != current:
-                raise _PublicationEpochChanged("current-roster observation changed before publication")
+                raise PublicationEpochChanged("current-roster observation changed before publication")
             if dependency_epochs:
                 for dep, dep_epoch in dependency_epochs.items():
                     if self._project_writers.get(dep, 0) or self._project_epochs.get(dep, 0) != dep_epoch:
-                        raise _PublicationEpochChanged("current-roster observation changed before publication")
+                        raise PublicationEpochChanged("current-roster observation changed before publication")
             yield
 
     def _set_claim_dependencies_locked(self, project: str, claim_dependencies: Iterable[str]) -> None:

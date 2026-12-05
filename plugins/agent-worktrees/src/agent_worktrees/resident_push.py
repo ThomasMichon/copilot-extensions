@@ -16,6 +16,7 @@ reachable, or a bare unit test) -- always best-effort, never raises.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from collections.abc import Callable, Iterable
@@ -158,14 +159,37 @@ class CachedProjectResolver:
         self._retry_backoff = float(retry_backoff)
         self._lock = threading.Lock()
         self._prefixes: tuple[tuple[str, str], ...] = ()
+        self._session_exact: dict[str, str] = {}
+        self._session_prefixes: tuple[tuple[str, str], ...] = ()
         self._loaded = False
         self._last_refresh = 0.0
         self._last_stat: tuple[tuple[int, int] | None, tuple[int, int] | None] | None = None
         self._retry_after = 0.0
+        self.refresh_sessions()
 
     @staticmethod
     def _norm(path: str) -> str:
         return os.path.normcase(os.path.abspath(path)).rstrip("/\\")
+
+    def refresh_sessions(self) -> None:
+        """Snapshot live ``session_projects`` on the sweep thread for lock-safe reads."""
+        exact: dict[str, str] = {}
+        pairs: list[tuple[str, str]] = []
+        for sess_path, sess_proj in list(self._session_projects.items()):
+            if (
+                not isinstance(sess_path, str) or not sess_path
+                or not isinstance(sess_proj, str) or not sess_proj
+            ):
+                continue
+            sess_norm = sess_path.rstrip("/\\")
+            if not sess_norm:
+                continue
+            exact[sess_norm] = sess_proj
+            pairs.append((sess_norm, sess_proj))
+        pairs.sort(key=lambda item: len(item[0]), reverse=True)
+        with self._lock:
+            self._session_exact = exact
+            self._session_prefixes = tuple(pairs)
 
     @staticmethod
     def _file_sig(path: Any) -> tuple[int, int] | None:
@@ -179,6 +203,7 @@ class CachedProjectResolver:
         import time
         from . import config as cfg, installer, repos
 
+        self.refresh_sessions()
         now = time.monotonic()
         if now < self._retry_after:
             return
@@ -241,7 +266,7 @@ class CachedProjectResolver:
         if cache_obj is not None:
             try:
                 lock = getattr(cache_obj, "_lock", None)
-                with lock if lock is not None else threading.Lock():
+                with lock if lock is not None else contextlib.nullcontext():
                     entry_projects = list(getattr(cache_obj, "_entry_projects", {}).items())
                     project_scopes = [
                         (proj, list(scopes))
@@ -272,18 +297,19 @@ class CachedProjectResolver:
         if not path:
             return None
         norm = self._norm(path)
-        project = self._session_projects.get(norm)
+        with self._lock:
+            session_exact = self._session_exact
+            session_prefixes = self._session_prefixes
+            prefixes = self._prefixes
+        project = session_exact.get(norm)
         if project:
             return project
-        with self._lock:
-            prefixes = self._prefixes
         best_len = -1
         matches: set[str] = set()
         sep = os.sep
-        for sess_path, sess_proj in list(self._session_projects.items()):
-            if not sess_path or not sess_proj:
-                continue
-            sess_norm = sess_path.rstrip("/\\")
+        for sess_norm, sess_proj in session_prefixes:
+            if best_len >= 0 and len(sess_norm) < best_len:
+                break
             if norm == sess_norm or norm.startswith(sess_norm + sep):
                 if len(sess_norm) > best_len:
                     best_len = len(sess_norm)

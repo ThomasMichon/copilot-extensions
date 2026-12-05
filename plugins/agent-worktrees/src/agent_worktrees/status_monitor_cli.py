@@ -220,12 +220,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             "_register_session_for_monitor", status_monitor_runtime._register_session_for_monitor
         )(sess, path)
 
-    reconciler = session_catalog.ResidentSessionReconciler(
-        register_monitor_session=_register_unmanaged_monitor_session
-    )
-    pane_reconciler = pane_reaper.ResidentPaneReconciler(
-        activate_project=activate_project_for_path
-    )
+    reconciler = session_catalog.ResidentSessionReconciler(register_monitor_session=_register_unmanaged_monitor_session)
+    pane_reconciler = pane_reaper.ResidentPaneReconciler(activate_project=activate_project_for_path)
     try:
         cache_ttl = float(os.environ.get("AGENT_WORKTREES_STATUS_CACHE_SECONDS", "60"))
     except ValueError:
@@ -234,11 +230,9 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     config_cache_sessions: dict[str, cfg.ConfigCacheSession] = {}
 
     def _config_cache_for_project(project: str) -> cfg.ConfigCacheSession:
-        session = config_cache_sessions.get(project)
-        if session is None:
-            session = cfg.ConfigCacheSession(ttl=config_cache_ttl)
-            config_cache_sessions[project] = session
-        return session
+        if project not in config_cache_sessions:
+            config_cache_sessions[project] = cfg.ConfigCacheSession(ttl=config_cache_ttl)
+        return config_cache_sessions[project]
 
     segment_cache = status_segment_cache_type(cache_ttl)
     presentation_progress = PresentationProgress(interval) if mux == "psmux" else None
@@ -903,6 +897,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                     ),
                     roster_failure=worktrees_runtime.producer_failed,
                 )
+                fast_project_resolver.refresh_sessions()
                 wait_for_lifecycle_priority(lifecycle_priority)
                 with state_lock:
                     try:

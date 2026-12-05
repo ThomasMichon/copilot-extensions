@@ -1301,6 +1301,13 @@ def test_cached_project_resolver_caches_by_stat_and_ttl(
     assert resolver(str(shared_anchor / "file.py")) is None
     assert resolver(str(tmp_path / "unrelated" / "file.py")) is None
 
+    # Hot-path lookups read an immutable session snapshot until refresh_sessions().
+    later_wt = tmp_path / "later-root" / "wt3"
+    sess_projects[resident_push.CachedProjectResolver._norm(str(later_wt))] = "laterproj"
+    assert resolver(str(later_wt / "file.py")) is None
+    resolver.refresh_sessions()
+    assert resolver(str(later_wt / "file.py")) == "laterproj"
+
     # Failed refresh after stat change retains prior snapshot and backs off.
     fail_reads = True
     reg.write_text("projects: {changed: true}\n", encoding="utf-8")
