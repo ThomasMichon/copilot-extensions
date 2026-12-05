@@ -179,18 +179,48 @@ def _api_closes(tokens: list[str]) -> bool:
     return isinstance(state, str) and state.lower() == "closed"
 
 
+_COMMAND_NAMES = {
+    "gh", "bash", "sh", "powershell", "pwsh", "cmd",
+    "command", "env", "exec", "builtin", "nohup", "sudo", "doas", "time",
+}
+
+
+def _literals(tool: str) -> str:
+    if tool.lower() in {"powershell", "pwsh"}:
+        return r"""'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
+    if tool.lower() == "cmd":
+        return r'"[^"]*"|\^.'
+    return r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+
+
+def _without_redirections(segment: str, tool: str) -> str:
+    """Remove unquoted redirections, keeping only here-string operands."""
+    literals = _literals(tool)
+    pattern = re.compile(
+        rf"(?P<literal>{literals})"
+        r"|(?P<op>(?:(?<!\S)\d+|&|\*)?(?:<<<|<<-?|>>|>|<))(?P<dup>&(?:\d+|-))?"
+        rf"(?P<gap>\s*)(?P<arg>{literals}|[^\s'\"<>|&;(){{}}]+)?"
+    )
+
+    def replace(match: re.Match[str]) -> str:
+        if match["literal"] is not None:
+            return match[0]
+        if match["dup"] or match["op"].endswith("<<<"):
+            return " " + match["gap"] + (match["arg"] or "")
+        return " "
+
+    return pattern.sub(replace, segment)
+
+
+def _command_name(token: str) -> str:
+    name = re.split(r"[\\/]", token)[-1].lower().removesuffix(".exe")
+    return name if name in _COMMAND_NAMES else token
+
+
 def _executable_tokens(segment: str, tool: str) -> list[str]:
-    raw = git_tokens(segment, tool, split_redirects=True)
-    tokens: list[str] = []
-    index = 0
-    while index < len(raw):
-        if raw[index] in {">", ">>"}:
-            index += 2
-            continue
-        tokens.append(raw[index])
-        index += 1
+    tokens = git_tokens(_without_redirections(segment, tool), tool)
     while tokens:
-        tokens[0] = tokens[0].lstrip("({")
+        tokens[0] = _command_name(tokens[0].lstrip("({"))
         if not tokens[0] or tokens[0] in {"then", "else", "do", "if", "elif", "while", "until", "!"}:
             tokens.pop(0)
             continue
@@ -220,13 +250,7 @@ def _command_groups(segment: str, tool: str) -> list[str]:
     tokens = _executable_tokens(segment, tool)
     if tokens and tokens[0].lower() in {"echo", "printf", "write-output", "write-host"}:
         return [segment]
-    if tool.lower() in {"powershell", "pwsh"}:
-        literals = r"""'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
-    elif tool.lower() == "cmd":
-        literals = r'"[^"]*"|\^.'
-    else:
-        literals = r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
-    pattern = literals + r"|[$@]\{[^{}]*\}|[{}()]"
+    pattern = _literals(tool) + r"|[$@]\{[^{}]*\}|[{}()]"
     groups: list[str] = []
     start = 0
     for match in re.finditer(pattern, segment):
