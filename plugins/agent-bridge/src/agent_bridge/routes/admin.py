@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import ValidationError
 
 from ..drain_contract import DRAIN_CONTRACT_VERSION, DrainRequest
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api/v1", tags=["admin"])
 
 
 @router.post("/gc")
-async def run_gc(request: Request):
+async def run_gc(request: Request) -> dict[str, Any]:
     """Run a garbage-collection sweep: prune aged terminal/disconnected
     sessions and compact the DB. Returns the GC summary."""
     mgr: SessionManager = request.app.state.session_manager
@@ -27,7 +27,7 @@ async def run_gc(request: Request):
 
 
 @router.post("/drain")
-async def drain(request: Request):
+async def drain(request: Request) -> dict[str, Any]:
     """Negotiate preservation before graceful or explicitly destructive drain.
 
     Missing contracts are legacy/unnegotiated, never destructive. A valid
@@ -64,7 +64,7 @@ async def drain(request: Request):
 
 
 @router.post("/undrain")
-async def undrain(request: Request):
+async def undrain(request: Request) -> dict[str, Any]:
     """Release the drain gate -- the daemon resumes accepting new work.
 
     Used to roll back a cutover that was aborted before the old daemon exited,
@@ -75,7 +75,7 @@ async def undrain(request: Request):
 
 
 @router.post("/relay/adopt")
-async def relay_adopt(request: Request):
+async def relay_adopt(request: Request) -> dict[str, Any]:
     """Bind the shared credential relay (9857) in this process.
 
     The post-cutover step: a passive instance started with the relay disabled
@@ -88,7 +88,7 @@ async def relay_adopt(request: Request):
 
 
 @router.post("/shutdown")
-async def shutdown(request: Request):
+async def shutdown(request: Request) -> dict[str, Any]:
     """Request a graceful shutdown of this daemon.
 
     Used by the cutover orchestrator to retire the *old* daemon once the route
@@ -110,6 +110,13 @@ async def shutdown(request: Request):
         return {"shutting_down": False, "reason": "no server handle",
                 "released_claims": []}
 
+    # Stop a passive frontend's deferred cold start first, so its in-flight
+    # Session-Host reattach cannot claim a Host after the release below.
+    request.app.state.shutting_down = True
+    deferred = getattr(request.app.state, "deferred_cold_start", None)
+    if deferred is not None:
+        await deferred.close()
+
     mgr: SessionManager = request.app.state.session_manager
     released: list[str] = []
     try:
@@ -123,19 +130,33 @@ async def shutdown(request: Request):
     return {"shutting_down": True, "released_claims": released}
 
 
-@router.post("/session-hosts/reattach")
-async def reattach_hosts(request: Request):
+@router.post("/session-hosts/reattach", response_model=None)
+async def reattach_hosts(request: Request) -> dict[str, Any] | Response:
     """Re-run the Session Host reattach + claim scan on demand.
 
     A passive cutover instance skips the startup reattach task entirely
     (ATTACHing would disconnect the still-active old generation -- see
-    ``app.py``'s own ``_reattach_session_hosts_bg``), so it never even
-    attempts this scan until now. The cutover CLI calls this endpoint on the
-    newly-active daemon once the old generation is *confirmed* exited, so
-    this is the *first* reattach/claim pass for it, run once claims are no
-    longer contended (Phase 3's "the next generation earns the handoff,
+    ``app.py``'s own ``_reattach_session_hosts_bg``). The cutover CLI calls
+    this endpoint on the newly-active daemon once the old generation is
+    *confirmed* exited (Phase 3's "the next generation earns the handoff,
     never assumes it"). Returns the number of sessions (re)attached.
+
+    A passive instance that has not loaded sessions yet triggers or joins its
+    deferred cold start here (rehydrate, then the ordinary reattach) once it
+    owns them; its heartbeat may already have started that single-flight load.
+    Once shutdown has begun this generation's Host claims are being released,
+    so no reattach may claim another one.
     """
+    server = getattr(request.app.state, "uvicorn_server", None)
+    if getattr(request.app.state, "shutting_down", False) or getattr(server, "should_exit", False):
+        raise HTTPException(503, detail="daemon is shutting down; session-host reattach refused")
+    deferred = getattr(request.app.state, "deferred_cold_start", None)
+    if deferred is not None and not deferred.settled:
+        if not await deferred.ensure_loaded():
+            from ..deferred_cold_start import sessions_loading_response
+
+            return sessions_loading_response("session-host reattach")
+        return {"reattached": await deferred.reattached()}
     mgr: SessionManager = request.app.state.session_manager
     reattached = await mgr.reattach_session_hosts()
     return {"reattached": reattached}
