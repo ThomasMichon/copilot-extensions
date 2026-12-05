@@ -626,6 +626,31 @@ def test_extras_and_groups_defined_inline_or_dotted_are_trimmed_in_place(
     assert emitted["dependency-groups"] == {"dev": ["pytest"]}
 
 
+@pytest.mark.parametrize("line", ["[Examples]", "[project.optional-dependencies]", "[[tool.uv.index]]"])
+@pytest.mark.parametrize("style", ["inline", "dotted"])
+def test_a_bracket_line_inside_a_multiline_string_is_not_a_table_header(
+    candidate: Path, style: str, line: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    extras = {
+        "inline": 'optional-dependencies = { fleet = ["agent-sibling", "requests"] }\n',
+        "dotted": 'optional-dependencies.fleet = ["agent-sibling", "requests"]\n',
+    }[style]
+    manifest.write_text(manifest.read_text().replace(
+        'requires-python = ">=3.11"\n',
+        'requires-python = ">=3.11"\n'
+        f'description = """Summary.\n{line}\nmore\n"""\n'
+        'keywords = [\n  "a",\n]\n' + extras,
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(entry.split()[0] for entry in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {"fleet": ["requests"]}
+    assert emitted["project"]["description"] == f"Summary.\n{line}\nmore\n"
+
+
 @pytest.mark.parametrize(
     ("literal", "kept"),
     [('"""requests ; extra == "x""""', 'requests ; extra == "x"'), ('"""requests"""""', 'requests""')],

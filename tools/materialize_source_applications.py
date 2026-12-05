@@ -86,11 +86,27 @@ def _setting(data: dict[str, Any], *path: str) -> dict[str, Any]:
     return current
 
 
-def _table(text: str, name: str, entries: dict[str, Any]) -> str:
-    pattern = re.compile(
-        r"^\[" + re.escape(name) + r"\][^\n]*\n.*?(?=^\[|\Z)", re.MULTILINE | re.DOTALL,
-    )
+def _headers(text: str) -> list[tuple[int, int]]:
+    """Spans of the table header lines, found outside strings and multi-line values.
 
+    A line inside a multi-line string or array that merely starts with a bracket is part of
+    that value, so it neither opens nor ends a table.
+    """
+    return [(start, end) for start, end in _entries(text) if text[start:end].lstrip(" \t").startswith("[")]
+
+
+def _sections(text: str, name: str) -> list[tuple[int, int, int]]:
+    """The header start, body start and end of each ``[name]`` table, ending at the next header."""
+    headers = _headers(text)
+    opener = "[" + name + "]"
+    return [
+        (start, end, headers[index + 1][0] if index + 1 < len(headers) else len(text))
+        for index, (start, end) in enumerate(headers)
+        if text[start:end].lstrip(" \t").startswith(opener)
+    ]
+
+
+def _table(text: str, name: str, entries: dict[str, Any]) -> str:
     def value(item: Any) -> str:
         if isinstance(item, dict):
             return "{ " + ", ".join(
@@ -108,10 +124,13 @@ def _table(text: str, name: str, entries: dict[str, Any]) -> str:
         + "\n"
     ) if entries else ""
     parts = name.split(".")
-    result, count = pattern.subn(lambda _match: replacement, text)
-    if count > 1:
+    regions = _sections(text, name)
+    if len(regions) > 1:
         raise ValueError("ambiguous application project table")
-    if not count:
+    if regions:
+        (begin, _body, finish), = regions
+        result = text[:begin] + replacement + text[finish:]
+    else:
         # No table header: the table may instead be an inline or dotted entry of its parent.
         for split in range(len(parts)):
             text = _without_entries(text, ".".join(parts[:split]), tuple(parts[split:]))
@@ -164,14 +183,14 @@ def _entries(body: str) -> list[tuple[int, int]]:
 
 def _without_entries(text: str, header: str, key: tuple[str, ...]) -> str:
     """Drop inline and dotted definitions of ``key`` from the body of ``[header]`` (root if empty)."""
-    begin = 0
     if header:
-        opener = re.search(r"^\[" + re.escape(header) + r"\][^\n]*(?:\n|\Z)", text, re.MULTILINE)
-        if opener is None:
+        sections = _sections(text, header)
+        if not sections:
             return text
-        begin = opener.end()
-    following = re.compile(r"^\[", re.MULTILINE).search(text, begin)
-    finish = following.start() if following else len(text)
+        _opener, begin, finish = sections[0]
+    else:
+        headers = _headers(text)
+        begin, finish = 0, headers[0][0] if headers else len(text)
     body = text[begin:finish]
     segments = (r"(?:" + re.escape(part) + "|\"" + re.escape(part) + "\"|'" + re.escape(part) + "')" for part in key)
     entry = re.compile(r"[ \t]*" + r"[ \t]*\.[ \t]*".join(segments) + r"[ \t]*[=.]")
