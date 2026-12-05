@@ -159,6 +159,38 @@ not an environment identity, complete recovery descriptor, whole-scope settlemen
 receipt or permission to restore execution. Windows restart/recovery support is
 not enabled by this observation.
 
+### Child launch options
+
+The Session Host starts its child with its own environment plus the launch
+overlay and normally discards the child's stderr. A launcher that hosts a
+transport command (an `ssh` client or a provider command) may set two optional
+variables in the launch environment. The Host consumes both and removes them
+before the child starts:
+
+- `AGENT_REMOTE_DRIVER_CHILD_ENV_UNSET`: a JSON list of variable names the
+  child must not inherit, applied after the overlay (case-insensitive on
+  Windows). An empty or malformed value refuses the launch.
+- `AGENT_REMOTE_DRIVER_CHILD_STDERR_LOG`: a file path that receives the newest
+  64 KiB of the child's stderr. An empty value refuses the launch. A
+  dedicated writer thread, never the Host's event loop, owns the file. It
+  always creates a new file exclusively, with private permissions (`0600` on
+  POSIX, a private DACL on Windows) and without following a link. A regular
+  file already at the path is unlinked first; unlinking removes only the
+  name, never another file's content. Anything else (a symlink, a Windows
+  junction or other reparse point, a FIFO, device or directory) refuses the
+  log, so nothing is ever opened or truncated through the path. Updates that
+  arrive during a slow write coalesce into the newest snapshot. The Host
+  keeps draining stderr even when the file cannot be created or written, so
+  the child never stalls on a full pipe. Host teardown waits a bounded time
+  (5 seconds for the drain, then 5 for the writer) for the final snapshot,
+  and an exit hook bounds the same flush when teardown is skipped; a Host
+  killed outright keeps the last completed snapshot. Readers of the log
+  refuse a path that is not the same plain file after opening it.
+
+Launches that set neither variable behave as before. An older Host does not
+know these names: it passes them through to the child and still discards
+stderr.
+
 ### Read-only Host inspection
 
 The executing Host's `--support-json` declares
