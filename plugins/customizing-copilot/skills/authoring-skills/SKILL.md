@@ -471,8 +471,10 @@ supported runtime floor does not reliably preserve every plugin-owned
 `sessionStart` `additionalContext` value, so do not assemble critical ambient
 guidance through several direct output hooks.
 
-Use a checked-in static instruction pointer plus an output-free `sessionStart`
-writer for dynamic guidance. The writer validates `sessionId`, writes beneath
+Use a static plugin-rule pointer (`rules/<topic>.mdc`, `alwaysApply: true`) plus
+an output-free `sessionStart` writer for dynamic guidance. Use a checked-in
+instruction projection for the pointer only when consumers need a repository
+copy. The writer validates `sessionId`, writes beneath
 that exact session's `instructions/<plugin>/` directory, and emits only `{}`.
 Declare the hook as `sideEffects: restart-safe-idempotent`, `context: none` so
 the customization scanner can prove that a stack of independent writers and
@@ -545,9 +547,9 @@ Discipline (context is a **shared, intentionally budgeted** resource):
   static.** A writer's content is rarely all dynamic. Field meanings, why a
   summary is bounded/curated rather than exhaustive, and which live commands to
   run for the complete picture are **not** computed this session -- they're
-  identical every time. Put that prose in a second, ordinary static projection
-  (its own `instructions/<topic>.instructions.md` + `instruction-projections.json`
-  entry, checked in and reviewed like any other static fail-safe); let the
+  identical every time. Put that prose in a second, ordinary static plugin rule
+  (its own `rules/<topic>.mdc` with `alwaysApply: true`, checked in and reviewed
+  like any other static fail-safe); let the
   exact-session file carry only the values that had to be resolved this session
   (paths, bindings, a live command's `argv`, a config-derived summary). Both
   files load independently and automatically -- neither depends on the other's
@@ -581,8 +583,8 @@ Discipline (context is a **shared, intentionally budgeted** resource):
   duplicate text or collateral edits.
 - **Prefer exact-session files over direct startup output** when the guidance is
   dynamic (machine/account/state-derived), conditional, or repo-scoped; keep
-  static projections for the load-before-action pointer or genuinely identical
-  fallback text.
+  static plugin rules for the load-before-action pointer or genuinely identical
+  fallback text, and projections only where consumers need a checked-in copy.
 
 This section is the portable normative summary for installed skills. The suite
 design rationale remains in the copilot-extensions repository's

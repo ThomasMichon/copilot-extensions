@@ -28,26 +28,26 @@
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_charter_split.py",
       "sha256": [
-        "ab2392028e881bd010c819a05e2eaa382d0199e635c1339deade9f8226cc7a40",
-        "bb7e1eee322ae3e7714adc6e774e63baea74db634d26cb2dc7082d631f984ad9"
+        "5fc0c23154c35d4120eeba2f605f41506b8abb2647fcef445e971d7425236cc9",
+        "b5bc139ab4aeecf5cf824e5d8957d105ac6855278627e490b17e415786af5b85"
       ],
-      "structure": "5dec714e03a9fc84128ef28116d32e3834bd3a899aac6116024c779e84503f23"
+      "structure": "669daaf9368ca1503f8eaeb14d0510676e4d3342757c622e73495a484f8435af"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_contribution_boundary_hook.py",
       "sha256": [
-        "b13ffa980acc876a907868074e04e33133439362a9a4236cb6e2ab78ebb0dcc5",
-        "3d5eb702a18ced67a06c5060ef3873d448ff5e99d48d090f48b3112aa137b6b7"
+        "c0dac28f6e7c0b88ef72146f6f5cb0341e289ba4313f829c467ab9cedef618f4",
+        "e7e7a05938bf2333c8d1eac40790d281429c740afb4d5538079ccfa095f80d6f"
       ],
-      "structure": "826364c3d25cd803e7412cfaae07935b5bf3f246de5a6051d909ad64c7d3aaad"
+      "structure": "0d3f462f03af4bbf4141fa59bad6e48aa8b7198aa54c65c956ef0e53d1a2a77a"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_contribution_boundary_projection.py",
       "sha256": [
-        "b4a16c98234baa8d939709b26c1e6cdb26718852a5f384eb1805de89fdbc6105",
-        "feaba0cc1602af80166c3d2fcb43969b132385cd1a53b6575e1f1470f8e01abc"
+        "2212a2b489fa98369fb99eb5f80e08433767608989d072a765350bdda53c1024",
+        "09be04a81a9b07de717bbc804570b4497ec2f0c5ef8a3c388b14babbe0bd6dbf"
       ],
-      "structure": "e01798ec0e9ff09778d22c191082d0c44d5470de4b70abb35301ce0252e1d8ea"
+      "structure": "55e7d2e3106b7142b30fef6da13f96f1ca6f6592036f87baca29503f85a7afb2"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_copilot_mention_guard.py",
@@ -60,10 +60,10 @@
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_cross_repo_debug_tracking_projection.py",
       "sha256": [
-        "4865b51b6abe5ccd05a0fb213b99ac922dd43960f8c9745c02bc1b6290046ed9",
-        "b6580c8952e97090274ea4c8850775d8d0519427dc6dd395c020131fe28c10cc"
+        "277cad4fedfed4d296bdcb3460b4d3d1677392606ff4f803a4401ece6d02ce21",
+        "419e9671981c214ee25765962f91a606468c081334041f4feca7be80ffe38ad2"
       ],
-      "structure": "02489fd9b13c310e1baec4f76842912447b1f178fdc7ccbf648921fee821a50f"
+      "structure": "f40d924293693bea4c79d353a3673a2507fc5a310e2c7aff6bb0a4d5167d681e"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_maintainer_completion_evidence.py",
@@ -124,10 +124,10 @@
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_session_context_declarations.py",
       "sha256": [
-        "dd48f7e8ea6e08c06befc0858720d6b11907ed491cfb413e5a74cf1f933cfdf5",
-        "68249461b5c5cec8761194740b11038f31bed609bbbed37e8a0bff789e82a900"
+        "34d8a25b7dbda7e6653b2d1820d19ba23f87c36ed7668303e15d60d9becb7fdb",
+        "5b5dd647f45f6fefba42bff725ea940486c0892f7216ec8d419dcd2df1fd9031"
       ],
-      "structure": "621716c48cfebf7346ecc03820df7c83020f40b97514fdb7d5283e9a9b21dad8"
+      "structure": "ba5c85fe837602b3a1b16a12fe7190057b5a5851975c2239839aa1de7f0de1cd"
     },
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_test_runner_containment.py",
@@ -140,10 +140,10 @@
     {
       "path": "plugins/copilot-extensions-maintainer/tests/test_validate_and_promote_projection.py",
       "sha256": [
-        "1eeacf698a9d4aa271b0dfcf7b0e365e1178bec2bc4d21b5fba7db94b557d188",
-        "73bf961c8c07fa5743795a7b740ac52ef9c3ec85651ac2b24fdc004e34013280"
+        "2444eec50bde3dcb90d423c322cd736223f5e3a9fdba05ce59887d64951d8ae7",
+        "e2fe2733b6ae8aaa827325970808cdc76de05c0cf7113bbadcaea54afed754e6"
       ],
-      "structure": "0b60c92529e2133114843eec3f64a23e2c4edc589b39487771461fef08ca6252"
+      "structure": "a68cede5dc4abb511779ce42707fcbfad9ca566989695ccba09d94bf94840705"
     }
   ],
   "assets": [

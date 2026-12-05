@@ -76,6 +76,9 @@ id). Copy the whole line as the successor's first prompt; don't paraphrase it.
 ## If the extension failed to load, on EITHER end
 
 Read `.github/instructions/context-handoff/handoff-fallback.instructions.md`
-(projected into the consuming repository): preparing or consuming a brief without the
+(projected into the consuming repository). Before that projection has been
+synced, read the same guidance from the plugin payload at
+`$CH_ROOT/instructions/handoff-fallback.instructions.md` (`$CH_ROOT` as
+resolved above). It covers preparing or consuming a brief without the
 extension, resolving the plugin's path without any tool, and writing the brief
 to a file by hand as a last resort.

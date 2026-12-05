@@ -66,13 +66,13 @@ which side does the unreliable work: composition across independent hooks is
 where delivery is observed to fail; a single agent-initiated file read,
 directed by an always-loaded static instruction, is observed to succeed.
 
-### 1. Static half: a checked-in pointer projection
+### 1. Static half: a plugin-rule pointer
 
 Plugins whose only session-start output is a static command catalog (for
 example `agent-bridge`, `agent-containers`, `agent-logger`, `agent-machines`,
 `agent-mcp`, `agent-pull-requests`, and `agent-vault`) do **not** register
 their own per-plugin `write-session-guidance` `sessionStart` hook. Instead,
-they ship a static `instruction-projection` referencing
+they ship a static `rules/session-guidance.mdc` plugin rule referencing
 `instructions/<plugin>/session-guidance.instructions.md` and the consolidated
 session launcher directory `.local/bin/<cmd>` (with `PATH` fallback). A single
 `agent-worktrees` `sessionStart` pass (`session_catalog_consolidator.py`)
@@ -80,15 +80,19 @@ materializes both `.local/bin/` launchers and the static command-catalog files
 in process with zero extra shell or Python spawns.
 
 Every plugin that needs to deliver genuinely dynamic per-session guidance ships an
-ordinary static fail-safe projection through the existing declarative
-projection mechanism (`instruction-projections.json` +
-`customizing-copilot:reviewing-customizations` sync/scan). The projected
-file's entire body is a minimal, literal,
+ordinary static fail-safe pointer as a plugin rule, `rules/<topic>.mdc` with
+`alwaysApply: true`, which the host loads whenever the plugin is enabled (see
+`plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`).
+Reserve a declarative instruction projection (`instruction-projections.json` +
+`customizing-copilot:reviewing-customizations` sync/scan) for guidance a
+consumer must keep as a checked-in copy, such as recovery text that has to load
+when the plugin itself fails. The rule's entire body is a minimal, literal,
 non-interpolated pointer:
 
 ```markdown
 ---
-applyTo: "**"
+description: Points the agent at this plugin's session-scoped guidance file.
+alwaysApply: true
 ---
 
 Read `instructions/<plugin>/<topic>.instructions.md` in this session's
@@ -170,10 +174,9 @@ The rule: the session-folder file carries **only** the values that had to be
 computed this session -- resolved paths, current bindings, a live command's
 `argv`, a config-derived summary. Everything else -- what a field means, why
 it's bounded/curated rather than exhaustive, and which live commands to run
-for the complete picture -- is a second, ordinary static projection (its own
-`instructions/<topic>.instructions.md` template plus an
-`instruction-projections.json` entry), checked in and reviewed like any other
-static fail-safe. Both files load independently and automatically; there is no
+for the complete picture -- is a second, ordinary static plugin rule (its own
+`rules/<topic>.mdc` with `alwaysApply: true`), checked in and reviewed like any
+other static fail-safe. Both files load independently and automatically; there is no
 ordering dependency between them, and either can be absent without breaking
 the other.
 
@@ -209,7 +212,7 @@ first, not a delivery-mechanism failure.
 
 ### 4. Current and future dynamic convergence
 
-The current reliable delivery path is the checked-in static pointer plus the
+The current reliable delivery path is the static plugin-rule pointer plus the
 exact-session guidance file above. A competing delivery channel, custom
 rendezvous, or spill authority is not part of this pattern and must not be
 recreated beside the host (bounded input-keyed disk caching of stable
@@ -219,8 +222,8 @@ delivery channel). Native host-composed `additionalContext` is the only future
 dynamic convergence path: it may become preferred after upstream behavior is
 proven at the supported version floor, but no current guidance may depend on
 its arrival. Until then, every plugin delivering guidance a harness depends on
-must implement the static-pointer plus session-folder-file pattern and emit no
-model context from its writer hook.
+must implement the plugin-rule pointer plus session-folder-file pattern and
+emit no model context from its writer hook.
 
 ## Rationale
 
@@ -260,7 +263,7 @@ review mechanism is needed -- only a documented content convention.
 - Static-only plugins such as
   [`agent-conduct-guidance`](../../plugins/agent-conduct-guidance/) and
   [`copilot-extensions-harness`](../../plugins/copilot-extensions-harness/)
-  project reviewed fallback policy without a dynamic writer.
+  ship static policy as `rules/*.mdc` plugin rules without a dynamic writer.
 
 ## See Also
 
