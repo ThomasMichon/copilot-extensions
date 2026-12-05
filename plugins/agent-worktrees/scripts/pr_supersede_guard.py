@@ -56,13 +56,20 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypedDict, cast
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from anchor_shell_parser import (
+    git_tokens, normalize_post_command, shell_command_substitutions, shell_segments,
+)
 
 
 class CloseAttempt(TypedDict):
@@ -96,10 +103,6 @@ _GH_API_PULL = re.compile(
     r"(?P<number>\d+)\b",
     re.IGNORECASE,
 )
-_STATE_CLOSED = re.compile(
-    r"""(?:-f\s+["']?state=closed["']?|["']state["']\s*:\s*["']closed["'])""",
-    re.IGNORECASE,
-)
 
 
 def _truthy_off(v: str | None) -> bool:
@@ -131,62 +134,52 @@ def _pick(args: dict[str, Any], keys: Sequence[str]) -> str | None:
     return None
 
 
-def _command_rest(command: str, start: int) -> str:
-    """Keep quoted arguments, masking substitutions classified independently."""
-    result: list[str] = []
-    quote = ""
-    substitutions: list[tuple[str, str]] = []
-    index = start
-    while index < len(command):
-        char = command[index]
-        if char == "\\" and quote != "'" and index + 1 < len(command):
-            result.append(" " if substitutions else command[index:index + 2])
+def _command_repo(tokens: list[str]) -> str | None:
+    repo = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            break
+        if token in {"--comment", "-c"}:
             index += 2
             continue
-        if substitutions and not quote and char == substitutions[-1][1]:
-            quote, _ = substitutions.pop()
-            result.append(" ")
+        if token == "--repo" and index + 1 < len(tokens):
             index += 1
-            continue
-        if char == "`" and quote != "'":
-            substitutions.append((quote, "`"))
-            quote = ""
-        elif command.startswith("$(", index) and quote != "'":
-            substitutions.append((quote, ")"))
-            quote = ""
-            index += 1
-        elif quote:
-            if char == quote:
-                quote = ""
-        elif char in "\"'":
-            quote = char
-        elif char == "(" and substitutions:
-            substitutions.append(("", ")"))
-        elif not substitutions and char in ";|&\n\r()":
-            break
-        result.append(" " if substitutions else char)
-        index += 1
-    return "".join(result)
-
-
-def _command_repo(rest: str) -> str | None:
-    try:
-        tokens = shlex.split(rest)
-    except ValueError:
-        return None
-    for index, token in enumerate(tokens):
-        if token.lower() == "--repo" and index + 1 < len(tokens):
-            repo = tokens[index + 1]
-        elif token.lower().startswith("--repo="):
+            repo = tokens[index]
+        elif token.startswith("--repo="):
             repo = token.partition("=")[2]
-        else:
-            continue
-        if re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
-            return repo
-    return None
+        index += 1
+    return repo if repo and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) else None
 
 
-def _find_close_attempts(cmd: str) -> list[CloseAttempt]:
+def _api_closes(tokens: list[str]) -> bool:
+    state = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        field = None
+        if token in {"-f", "-F", "--field", "--raw-field"} and index + 1 < len(tokens):
+            index += 1
+            field = tokens[index]
+        elif token.startswith(("--field=", "--raw-field=")):
+            field = token.partition("=")[2]
+        if field is not None:
+            if field.startswith("state="):
+                state = field.partition("=")[2]
+        elif token.startswith("{"):
+            try:
+                body = json.loads(token)
+            except ValueError:
+                pass
+            else:
+                if isinstance(body, dict) and isinstance(body.get("state"), str):
+                    state = body["state"]
+        index += 1
+    return isinstance(state, str) and state.lower() == "closed"
+
+
+def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttempt], bool]:
     """Every ``gh pr close``/API-equivalent invocation found in ``cmd``.
 
     Each result carries ``number`` and an optional ``repo`` (``None`` when the
@@ -194,19 +187,30 @@ def _find_close_attempts(cmd: str) -> list[CloseAttempt]:
     checkout -- the caller resolves that case via ``gh repo view``).
     """
     attempts: list[CloseAttempt] = []
-    for m in _GH_PR_CLOSE.finditer(cmd):
-        attempts.append({
-            "number": int(m.group("number")),
-            "repo": _command_repo(_command_rest(cmd, m.end())),
-        })
-    for m in _GH_API_PULL.finditer(cmd):
-        if not _STATE_CLOSED.search(_command_rest(cmd, m.end())):
-            continue
-        attempts.append({
-            "number": int(m.group("number")),
-            "repo": m.group("repo"),
-        })
-    return attempts
+    pending = [cmd]
+    has_substitutions = False
+    scan_budget = [max(1024, len(cmd) * 8)]
+    while pending:
+        for segment in shell_segments(pending.pop(), tool):
+            spans: list[tuple[int, int]] = []
+            children = shell_command_substitutions(segment, tool, scan_budget=scan_budget, spans=spans)
+            has_substitutions |= bool(children)
+            pending.extend(children)
+            for start, end in reversed(spans):
+                segment = segment[:start] + "__substitution__" + segment[end:]
+            effective, _ = normalize_post_command(
+                segment, tool, normalize=lambda value: value, scan_budget=scan_budget,
+            )
+            tokens = git_tokens(effective, tool) if effective is not None else []
+            pr = _GH_PR_CLOSE.fullmatch(" ".join(tokens[:4]))
+            if pr:
+                attempts.append({
+                    "number": int(pr["number"]), "repo": _command_repo(tokens[4:]),
+                })
+            api = _GH_API_PULL.fullmatch(" ".join(tokens[:3]))
+            if api and _api_closes(tokens[3:]):
+                attempts.append({"number": int(api["number"]), "repo": api["repo"]})
+    return attempts, has_substitutions
 
 
 def needs_observations(payload: dict[str, Any]) -> bool:
@@ -218,7 +222,7 @@ def needs_observations(payload: dict[str, Any]) -> bool:
         return False
     args = _as_args(payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input"))
     command = _pick(args, CMD_ARG_KEYS)
-    return bool(command and "close" in command.lower() and _find_close_attempts(command))
+    return bool(command and "close" in command.lower() and _find_close_attempts(command, tool)[0])
 
 
 def owned_cleanup_failure(error: BaseException) -> bool:
@@ -364,14 +368,15 @@ def decide(
         return None
 
     commands = [
-        (command, str(event.get("cwd") or ""))
+        (
+            command, str(event.get("cwd") or ""),
+            str(event.get("toolName") or event.get("tool_name") or ""),
+        )
         for event in (events if events is not None else [payload])
         if (command := _event_command(event)) and "close" in command.lower()
     ]
-    attempts = [
-        (attempt, cwd) for command, cwd in commands
-        for attempt in _find_close_attempts(command)
-    ]
+    classified = [(_find_close_attempts(command, tool), cwd) for command, cwd, tool in commands]
+    attempts = [(attempt, cwd) for (found, _), cwd in classified for attempt in found]
     if not attempts:
         return None
 
@@ -383,7 +388,7 @@ def decide(
     )
 
     reasons: list[str] = []
-    incomplete = any("$(" in command or "`" in command for command, _ in commands)
+    incomplete = any(substitutions for (_, substitutions), _ in classified)
     logins: dict[str, str | None] = {}
     for attempt, cwd in attempts:
         if deadline is not None and time.monotonic() >= deadline:

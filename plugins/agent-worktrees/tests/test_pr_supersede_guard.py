@@ -26,8 +26,8 @@ guard = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(guard)
 
 
-def _shell(cmd: str) -> dict[str, Any]:
-    return {"toolName": "bash", "cwd": "C:/repo", "toolArgs": {"command": cmd}}
+def _shell(cmd: str, tool: str = "bash") -> dict[str, Any]:
+    return {"toolName": tool, "cwd": "C:/repo", "toolArgs": {"command": cmd}}
 
 
 def _lookup(
@@ -337,6 +337,8 @@ def test_command_substitution_cannot_hide_a_protected_closure(command: str, prot
     'gh api repos/example/other/pulls/203 -X PATCH -f body="Replaced (approved); ready" -f state=closed',
     'gh pr close 203 --comment "$(gh pr close 204 --repo example/ambient)" --repo example/other',
     'gh pr close 203 --comment $(gh pr close 204 --repo example/ambient) --repo example/other',
+    'gh pr close 203 --comment "--repo=example/ambient" --repo example/other',
+    'gh pr close 203 -c "--repo=example/ambient" --repo example/other',
 ])
 @pytest.mark.parametrize("mode", ["ask", "deny"])
 def test_quoted_arguments_preserve_closure_target(command: str, mode: str) -> None:
@@ -354,6 +356,66 @@ def test_quoted_arguments_preserve_closure_target(command: str, mode: str) -> No
     assert result and result["permissionDecision"] == expected
     assert ("example/other", 203) in observed
     assert "#203 in example/other" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("tool", ["powershell", "pwsh"])
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+def test_powershell_comment_escapes_do_not_hide_repository(tool: str, mode: str) -> None:
+    result = guard.decide(
+        _shell('gh pr close 203 --comment "Superseded`nby replacement" --repo example/other', tool),
+        env={"PR_SUPERSEDE_GUARD_MODE": mode},
+        pr_lookup=lambda repo, number, cwd, deadline: {
+            "login": "alice" if repo == "example/other" else "bot", "state": "OPEN",
+        }, current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] == mode
+    assert "#203 in example/other" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("tool", ["bash", "powershell"])
+@pytest.mark.parametrize("command", [
+    "gh pr close 203 --repo example/other --comment 'Equivalent to gh pr close 204'",
+    "gh api repos/example/other/pulls/203 -X PATCH -f body='Equivalent to gh api repos/example/ambient/pulls/204 -f state=closed' -f state=closed",
+    "gh pr close 203 --comment 'Replaced by `#204`' --repo example/other",
+    "gh pr close 203 --comment 'Replaced by $(gh pr close 204)' --repo example/other",
+])
+def test_quoted_data_is_not_an_executable_closure(command: str, tool: str) -> None:
+    observed: list[int] = []
+
+    def lookup(repo: str | None, number: int, cwd: str, deadline: float | None) -> dict[str, str] | None:
+        observed.append(number)
+        return {"login": "alice", "state": "OPEN"} if number == 203 else None
+
+    result = guard.decide(
+        _shell(command, tool), env={}, pr_lookup=lookup, current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] == "ask"
+    assert observed == [203]
+
+
+@pytest.mark.parametrize(("tool", "comment"), [
+    ("bash", r'"\$(literal) and \`literal\`"'),
+    ("powershell", '"`$(literal) and ``literal``"'),
+])
+def test_escaped_substitution_markers_remain_literal(tool: str, comment: str) -> None:
+    result = guard.decide(
+        _shell(f"gh pr close 203 --comment {comment} --repo example/other", tool),
+        env={}, pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] == "ask"
+
+
+@pytest.mark.parametrize("command", [
+    "echo gh pr close 203 --repo example/other",
+    "echo 'gh pr close 203 --repo example/other'",
+    'echo "gh api repos/example/other/pulls/203 -f state=closed"',
+])
+def test_displayed_closure_text_needs_no_observations(command: str) -> None:
+    event = _shell(command)
+    assert not guard.needs_observations(event)
+    assert guard.decide(
+        event, env={}, pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+    ) is None
 
 
 @pytest.mark.parametrize("runtime", [True, False])
