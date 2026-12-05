@@ -75,6 +75,16 @@ def retain_outputs(root: Path, selected: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted({*selected, *outputs})) if outputs else selected
 
 
+def _setting(data: dict[str, Any], *path: str) -> dict[str, Any]:
+    """A nested project table, empty when absent; any other value is a declaration error."""
+    current: Any = data
+    for key in path:
+        current = current.get(key, {})
+        if not isinstance(current, dict):
+            raise ValueError("application source setting " + ".".join(path) + " must be a table")
+    return current
+
+
 def _table(text: str, name: str, entries: dict[str, Any]) -> str:
     pattern = re.compile(
         r"^\[" + re.escape(name) + r"\][^\n]*\n.*?(?=^\[|\Z)", re.MULTILINE | re.DOTALL,
@@ -113,13 +123,13 @@ def _project_manifest(source: Path) -> str:
     groups = dict(data.get("dependency-groups", {}))
     groups.pop("first-party-core", None)
     text = _table(text, "dependency-groups", groups)
-    mappings = dict(data.get("tool", {}).get("uv", {}).get("sources", {}))
+    mappings = dict(_setting(data, "tool", "uv", "sources"))
     for name in embedded:
         mappings.pop(name)
     text = _table(text, "tool.uv.sources", mappings)
-    package_data = dict(data.get("tool", {}).get("setuptools", {}).get("package-data", {}))
+    package_data = dict(_setting(data, "tool", "setuptools", "package-data"))
     for directory, metadata in embedded.values():
-        for package, patterns in metadata.get("tool", {}).get("setuptools", {}).get("package-data", {}).items():
+        for package, patterns in _setting(metadata, "tool", "setuptools", "package-data").items():
             package_data[package] = sorted(set(package_data.get(package, ())) | set(patterns))
         roots = sorted(path for path in (directory / "src").iterdir() if (path / "__init__.py").is_file())
         if not roots:
@@ -158,9 +168,9 @@ def _local_members(source: Path, mappings: dict[str, Any]) -> dict[str, Path]:
 
 def _data_files(source: Path, project: dict[str, Any]) -> dict[str, Path]:
     """The literal project files the build installs as data, which live beside the manifest."""
-    declared = project.get("tool", {}).get("setuptools", {}).get("data-files", {})
+    declared = _setting(project, "tool", "setuptools", "data-files")
     members: dict[str, Path] = {}
-    for names in declared.values() if isinstance(declared, dict) else ():
+    for names in declared.values():
         for name in names if isinstance(names, list) else [None]:
             if not isinstance(name, str) or not name:
                 raise ValueError("application source data file must be a regular file inside the project")
@@ -256,9 +266,7 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
     })
     from python_project_inventory import contained_path
 
-    members.update(_local_members(
-        source, tomllib.loads(manifest).get("tool", {}).get("uv", {}).get("sources", {}),
-    ))
+    members.update(_local_members(source, _setting(tomllib.loads(manifest), "tool", "uv", "sources")))
     for entry, path in _data_files(source, tomllib.loads(manifest)).items():
         if members.setdefault(entry, path) != path:
             raise ValueError("application source data file collides with a project input")
@@ -271,6 +279,13 @@ def _emit(root: Path, source: Path, declaration: Path) -> str:
         package, _separator, remainder = resource.partition("/_runtime_assets/")
         if remainder and "/" not in package:
             members[remainder] = path
+    generated = {
+        "install.py", "runtime_application_qualification.py", "pyproject.toml", "manifest.in",
+        ".gitattributes", ".python-version", "runtime-source.json", _HELPER,
+        *(f"bin/{filename}" for filename in setup_binstubs()), *launchers,
+    }
+    if any(entry.casefold() in {name.casefold() for name in generated} for entry in members):
+        raise ValueError("application source input collides with a generated file")
     builds = "setup.py" in members
     if builds:
         members[_HELPER] = root / "libs/versioned-runtime/standalone_build.py"

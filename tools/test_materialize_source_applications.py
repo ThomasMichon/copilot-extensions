@@ -381,7 +381,10 @@ def test_second_application_emits_beside_manager_with_its_nested_libraries(
 
 @pytest.mark.parametrize(
     "fault",
-    ["name", "extra-key", "package", "escaping-library", "missing-data-file", "escaping-data-file", "no-project"],
+    [
+        "name", "extra-key", "package", "escaping-library", "missing-data-file", "escaping-data-file",
+        "no-project", "setuptools-not-a-table", "generated-data-file",
+    ],
 )
 def test_a_bad_application_is_skipped_without_blocking_the_others(
     candidate: Path, fault: str,
@@ -389,6 +392,16 @@ def test_a_bad_application_is_skipped_without_blocking_the_others(
     plugin = _add_plugin_application(candidate)
     if fault == "no-project":
         _write(plugin, "pyproject.toml", '[tool.setuptools.packages.find]\nwhere = ["src"]\n')
+    elif fault == "setuptools-not-a-table":
+        _write(plugin, "pyproject.toml", (
+            '[project]\nname = "agent-example"\nversion = "0.4.0"\nrequires-python = ">=3.11"\n'
+            '[project.scripts]\nagent-example = "agent_example.cli:main"\n'
+            '[tool]\nsetuptools = "unsupported"\n'
+        ))
+    elif fault == "generated-data-file":
+        _write(plugin, "install.py", "# a project file the emitted application must not replace\n")
+        manifest = plugin / "pyproject.toml"
+        manifest.write_text(manifest.read_text().replace('["ready.json"]', '["install.py"]'))
     if fault == "missing-data-file":
         (plugin / "ready.json").unlink()
     elif fault == "escaping-data-file":
