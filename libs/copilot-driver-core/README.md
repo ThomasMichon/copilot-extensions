@@ -169,11 +169,17 @@ before the child starts:
 
 - `AGENT_REMOTE_DRIVER_CHILD_ENV_UNSET`: a JSON list of variable names the
   child must not inherit, applied after the overlay (case-insensitive on
-  Windows). A malformed value refuses the launch.
+  Windows). An empty or malformed value refuses the launch.
 - `AGENT_REMOTE_DRIVER_CHILD_STDERR_LOG`: a file path that receives the newest
-  64 KiB of the child's stderr. The file is created private (0600, no-follow)
-  and truncated at launch. The Host keeps draining stderr even when the file
-  cannot be written, so the child never stalls on a full pipe.
+  64 KiB of the child's stderr. An empty value refuses the launch. A
+  dedicated writer thread, never the Host's event loop, opens the path
+  without blocking and without following a symlink, refuses anything but a
+  regular file (a FIFO, device or directory), tightens an existing file to
+  0600 on POSIX (new files are created 0600), and truncates it. Updates that
+  arrive during a slow write coalesce into the newest snapshot. The Host keeps
+  draining stderr even when the file cannot be opened or written, so the
+  child never stalls on a full pipe; on Windows the file keeps the ACL it
+  inherits.
 
 Launches that set neither variable behave as before. An older Host does not
 know these names: it passes them through to the child and still discards
