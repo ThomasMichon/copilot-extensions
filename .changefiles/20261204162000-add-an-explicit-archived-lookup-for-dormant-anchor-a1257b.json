@@ -1,0 +1,9 @@
+{
+  "comment": "Add an explicit, capability-negotiated archived lookup (`list --archived`) for dormant anchor and removed-worktree conversation history; the default roster is unchanged.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

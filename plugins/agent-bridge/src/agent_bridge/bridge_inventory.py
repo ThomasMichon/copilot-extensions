@@ -136,10 +136,38 @@ def _matches(first: dict[str, Any], second: dict[str, Any]) -> bool:
     return bool(a[1] and b[1] and a[3] and b[3] and (ntpath.isabs(a[3]) or posixpath.isabs(a[3])))
 
 
-def _matches_group(item: dict[str, Any], group: list[dict[str, Any]]) -> bool:
-    if any(_scope_conflicts(item, other) for other in group) or not any(
-        _matches(item, other) for other in group
-    ):
+def _sessionless_workspace(item: dict[str, Any]) -> bool:
+    return item.get("kind") == "worktree" and not workspace_native_identities(item["worktree"])
+
+
+def _matches_group(
+    item: dict[str, Any], group: list[dict[str, Any]], *, sole_history: bool = False,
+) -> bool:
+    if any(_scope_conflicts(item, other) for other in group):
+        return False
+    if _archive_history(item) or any(_archive_history(other) for other in group):
+        native = _native(item)
+        if not native or any(
+            (other_native := _native(other)) and other_native != native
+            for other in group
+        ):
+            return False
+        workspace = _identity(item)[2]
+        return any(
+            _native(other) == native
+            or (
+                other.get("kind") == "worktree"
+                and native in workspace_native_identities(other["worktree"])
+            )
+            # The owner's only retained conversation covers a workspace whose
+            # cached row has no head; distinct conversations never merge here.
+            or (
+                sole_history and _archive_history(item) and bool(workspace)
+                and _sessionless_workspace(other) and _identity(other)[2] == workspace
+            )
+            for other in group
+        )
+    if not any(_matches(item, other) for other in group):
         return False
     workspace, native = _identity(item)[2], _native(item)
     if native and any(
@@ -155,6 +183,11 @@ def _matches_group(item: dict[str, Any], group: list[dict[str, Any]]) -> bool:
     )
 
 
+def _archive_history(item: dict[str, Any]) -> bool:
+    sources = item.get("sources")
+    return isinstance(sources, list) and "worktree_history" in sources
+
+
 def _source_complete(value: object) -> bool:
     if not isinstance(value, dict):
         return False
@@ -165,10 +198,19 @@ def _source_complete(value: object) -> bool:
 
 def _project(
     group: list[dict[str, Any]], *, owner_current: bool, include_retained_managed: bool = False,
+    include_archived: bool = False,
 ) -> dict[str, Any] | None:
     workspace = next((item for item in group if item.get("kind") == "worktree"), None)
-    metadata = workspace["worktree"] if workspace else {}
-    owner_natives = observed_native_sessions(metadata, owner_current=owner_current)
+    history = next((item for item in group if _archive_history(item)), None)
+    history_native = _native(history) if history else None
+    metadata = workspace["worktree"] if workspace else (history.get("archive_worktree") or {} if history else {})
+    if history and history.get("archive_worktree", {}).get("archive_record") is True:
+        metadata = {**metadata, "archive_record": True}
+    observed_natives = owner_natives = observed_native_sessions(
+        metadata, owner_current=owner_current,
+    )
+    if history_native and owner_natives is not None:
+        owner_natives = {history_native} if history_native in owner_natives else set()
     candidates = [item for item in group if item.get("kind") != "worktree"]
     live = [
         item
@@ -217,11 +259,14 @@ def _project(
     historical = {value for item in managed_items if (value := _native(item))}
     ambiguous = len(identities) > 1 or (not identities and not owner_head and len(historical) > 1)
     native = (
-        next(iter(identities))
+        history_native if history_native
+        else next(iter(identities))
         if len(identities) == 1
         else (owner_head or (next(iter(historical)) if len(historical) == 1 else None))
     )
     matching = [item for item in managed_items if _native(item) == native] if native else []
+    recorded = [item for item in matching if not _archive_history(item)]
+    matching = recorded or matching
     current: dict[str, Any] = next(
         (item["session"] for item in matching if item in active_managed), {}
     )
@@ -246,6 +291,10 @@ def _project(
         and not live
         and not any(_identity(item)[2] and _native(item) for item in managed_items)
         and not retained_input
+        and not (
+            include_archived
+            and any(_native(item) for item in managed_items)
+        )
     ):
         return None
     project, machine, worktree_id, directory = _identity(workspace or group[0])
@@ -281,10 +330,19 @@ def _project(
         and (session.get("status") in _TERMINAL or session.get("session_live") is False)
     )
     is_live = True if positive else False if negative else None
-    if not workspace and worktree_id and owner_current and is_live is not True and not retained_input:
-        return None
     anchor = not worktree_id or metadata.get("kind") in {"anchor", "bare"}
-    if anchor and is_live is not True and not retained_input:
+    removed_worktree = not workspace and bool(worktree_id) and owner_current
+    archived = is_live is False and (
+        anchor
+        or retained_input
+        or removed_worktree
+        or (include_archived and metadata.get("archive_record") is True)
+        or (include_archived and not workspace and bool(native))
+    )
+    if (
+        not include_archived and not retained_input
+        and is_live is not True and (anchor or removed_worktree)
+    ):
         return None
     status = "running" if is_live else "dormant" if is_live is False else "retained"
     mode_session = current or next(
@@ -301,10 +359,15 @@ def _project(
     venue = registration.get("venue")
     venue = venue if isinstance(venue, dict) else {}
     namespace = name.split(":", 1)[0] if ":" in name else _text(venue.get("kind")) or "local"
-    handle = worktree_id or _text(group[0].get("handle"))
+    handle = (
+        history_native if history_native and not workspace and len(group) == 1
+        else worktree_id or _text(group[0].get("handle"))
+    )
     controlled = not ambiguous and bool(registration or current)
+    # Liveness is per conversation; the activity reason needs the full owner
+    # observation so a replaced conversation is not reported as exited.
     active, activity_reason = native_activity(
-        native, owner_natives=owner_natives, managed=managed, hosts=hosts, ambiguous=ambiguous,
+        native, owner_natives=observed_natives, managed=managed, hosts=hosts, ambiguous=ambiguous,
     )
     return {
         "handle": handle,
@@ -330,6 +393,7 @@ def _project(
         "namespace": namespace,
         "directory": directory,
         "location_kind": "worktree" if not anchor else "anchor" if directory else "unknown",
+        **({"archived": archived} if include_archived else {}),
         "session_count": max(count, 1 if candidates or process_live or owner_head else 0),
         "status": status,
         "live": is_live,
@@ -393,8 +457,11 @@ def project_bridges(
     live: bool = False,
     active: bool = False,
     include_retained_managed: bool = False,
+    include_archived: bool = False,
 ) -> dict[str, Any]:
     """Keep assignment, liveness and control separate without hydrating metadata."""
+    from .bridge_observations import ArchiveEvidence
+
     groups: list[list[dict[str, Any]]] = []
     workspaces: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     by_workspace: dict[str, list[list[dict[str, Any]]]] = {}
@@ -432,9 +499,18 @@ def project_bridges(
                 groups.append(group)
                 workspaces[key] = group
                 index(item, group)
+    history_natives: dict[str, set[str]] = {}
+    history_items: dict[str, list[dict[str, Any]]] = {}
+    for item in targets:
+        if _archive_history(item) and (covered := _identity(item)[2]) and (native := _native(item)):
+            history_natives.setdefault(covered, set()).add(native)
+            history_items.setdefault(covered, []).append(item)
     for item in sorted(
         (item for item in targets if item.get("kind") != "worktree"),
-        key=lambda item: _native(item) is None,
+        key=lambda item: (
+            _native(item) is None,
+            include_archived and not _archive_history(item),
+        ),
     ):
         candidates = {
             id(group): group
@@ -444,7 +520,11 @@ def project_bridges(
                 *by_path.get(path_key(item) or ("", ""), []),
             ]
         }
-        matches = [group for group in candidates.values() if _matches_group(item, group)]
+        sole_history = len(history_natives.get(_identity(item)[2] or "", ())) == 1
+        matches = [
+            group for group in candidates.values()
+            if _matches_group(item, group, sole_history=sole_history)
+        ]
         if len(matches) == 1:
             group = matches[0]
             group.append(item)
@@ -468,13 +548,26 @@ def project_bridges(
                 {},
             )
         )
+        if isinstance(evidence, ArchiveEvidence):
+            evidence = evidence.snapshot()
         owner_current = evidence.get("observation_valid") is True or (
             evidence.get("freshness") == "fresh" and evidence.get("completeness") == "complete"
         )
         row = _project(
             group, owner_current=owner_current, include_retained_managed=include_retained_managed,
+            include_archived=include_archived,
         )
         if row is None:
+            continue
+        # Distinct archived conversations already represent this headless
+        # workspace; its sessionless row would only shadow their selectors.
+        if (
+            len(group) == 1 and _sessionless_workspace(group[0]) and row["live"] is not True
+            and any(
+                not _scope_conflicts(group[0], other)
+                for other in history_items.get(_identity(group[0])[2] or "", ())
+            )
+        ):
             continue
         if any(
             value is not None and row[key] != value
@@ -492,10 +585,15 @@ def project_bridges(
         if active and row["active"] is not True:
             continue
         bridges.append(row)
+    sources = {
+        name: value.snapshot() if isinstance(value, ArchiveEvidence) else value
+        for name, value in sources.items()
+    }
     return {
         "version": 1,
         "identity_version": 3 if include_retained_managed else 2,
         "activity_version": 1,
+        **({"archive_version": 1} if include_archived else {}),
         "activity_complete": activity_complete,
         "bridges": bridges,
         "sources": sources,
@@ -507,16 +605,20 @@ def project_bridges(
 
 
 async def inventory(request: Any, *, local_only: bool = False, **scope: Any) -> dict[str, Any]:
-    """Reuse cached discovery and retained managed metadata, never native history."""
+    """Project cached discovery and optional owner-backed native history."""
     from . import target_inventory
     from .bridge_observations import local_machine, normalize_targets
     from .routes.sessions import _session_info
 
-    catalog = await target_inventory.inventory(
-        request,
-        refresh=False,
-        **({"local_only": True} if local_only else {}),
-    )
+    if scope.get("include_archived") is True:
+        catalog = await target_inventory.inventory(
+            request, refresh=False, local_only=local_only, include_archived=True,
+            archive_project=scope.get("project"),
+        )
+    elif local_only:
+        catalog = await target_inventory.inventory(request, refresh=False, local_only=True)
+    else:
+        catalog = await target_inventory.inventory(request, refresh=False)
     targets = list(catalog["targets"])
     known = {item["handle"] for item in targets if item.get("kind") == "managed"}
     manager = request.app.state.session_manager

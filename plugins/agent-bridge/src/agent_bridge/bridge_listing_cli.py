@@ -41,6 +41,8 @@ def command(args: argparse.Namespace) -> None:
         scope["fleet"] = True
     if getattr(args, "excluded_hosts", None):
         scope["excluded_hosts"] = args.excluded_hosts
+    if getattr(args, "archived", False):
+        scope["archived"] = True
     result = core._get_client(ensure=False).list_bridges(**scope)
     worktree_id = getattr(args, "worktree_id", None)
     if worktree_id:
@@ -61,7 +63,7 @@ def command(args: argparse.Namespace) -> None:
         print(
             f"{handle}/{row['handle']} [{row['status']}] "
             f"{row.get('hosting', 'unknown')}/{row.get('transport', 'unknown')} "
-            f"control={row['control']} {activity}".rstrip()
+            f"control={row['control']}{' archived' if row.get('archived') else ''} {activity}".rstrip()
         )
     if not result["complete"]:
         print(
@@ -142,6 +144,10 @@ def register(sub: argparse._SubParsersAction[Any]) -> None:
     parser.add_argument(
         "--fleet", action="store_true",
         help="Read declared machine and venue sources; defaults to all projects",
+    )
+    parser.add_argument(
+        "--archived", action="store_true",
+        help="Read archived worktree history from owners (local coordinator only)",
     )
     parser.add_argument(
         "--exclude-host", dest="excluded_hosts", action="append",
