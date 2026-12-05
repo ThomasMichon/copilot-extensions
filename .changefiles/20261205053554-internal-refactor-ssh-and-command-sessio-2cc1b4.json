@@ -1,0 +1,9 @@
+{
+  "comment": "Internal refactor: SSH and command session launches now prepare their argv/env/cwd separately from starting the process, and the privileged source-context binding is callable on its own after ACP initialize. Sessions still run as bridge-owned processes; no behaviour change.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

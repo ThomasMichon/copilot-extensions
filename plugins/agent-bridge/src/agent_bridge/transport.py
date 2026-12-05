@@ -885,33 +885,22 @@ def _effective_auth_hooks(hooks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-async def spawn_ssh(
+async def prepare_ssh_launch(
     target: SpawnTarget,
     *,
     tracker: ConnectTracker | None = None,
     connect_timeout: float | None = None,
     session_id: str = "",
-) -> AgentProcess:
-    """Spawn a Copilot ACP agent on a remote machine via SSH.
+) -> tuple[Any, str, list[str]]:
+    """Prepare a remote Copilot ACP launch over SSH without opening its channel.
 
-    Uses ssh-manager's ConnectionManager for ControlMaster multiplexing.
-    The manager maintains a persistent master connection per host, and
-    subsequent ACP sessions multiplex over it (on Unix). On Windows,
-    falls back to direct SSH (no multiplexing).
-
-    Auth hooks from the machine topology are applied automatically:
-    - Port forwards (-R) are passed to the master connection
-    - Environment variables are injected into the remote command
-    - Local service liveness is checked before connecting
-
-    SSH hardening (BatchMode, -T, ConnectTimeout, ServerAliveInterval)
-    is handled by ssh-manager's base args.
-
-    When ``connect_timeout`` is set, the SSH connect (stage SSH_TO_TARGET) is
-    retried with backoff until the deadline -- patience for a booting
-    codespace / wake-on-LAN / ProxyJump host. Without it, a single attempt is
-    made (fast fail), preserving legacy behavior. ``tracker`` records
-    per-stage checkpoints.
+    Returns ``(manager, remote_cmd, port_forwards)``: the connected ssh-manager
+    ConnectionManager, the remote launch command and the live auth-hook ``-R``
+    forwards. Auth hooks are applied (forwards to the master connection, env
+    into the remote command, local liveness checked first); ssh-manager's base
+    args carry the SSH hardening. With ``connect_timeout`` the SSH connect
+    (stage SSH_TO_TARGET) retries with backoff until the deadline; without it,
+    one fast attempt is made. ``tracker`` records per-stage checkpoints.
     """
     from .hosting_policy import require_target_hosting
 
@@ -1014,24 +1003,12 @@ async def spawn_ssh(
             backoff = min(backoff * 1.5, 15.0)
 
     # Bind the worktree identity for remote sessions (parity with the local
-    # spawn path). Resolve the remote worktree up-front so worktree_id + cwd
-    # persist onto the session target -- otherwise SSH sessions store a null
-    # worktree_id and never link back to their worktree, which breaks the
-    # bridge's session<->worktree linkage (managed/live state, duplicate NF
-    # cards). ``resolve --new`` creates the worktree; _build_remote_cmd then
-    # takes its resume branch (--worktree-id) so the binstub launches into the
-    # just-created worktree (no second worktree).
-    #
-    # A resolve failure, or a resolve that returns an incomplete plan (missing
-    # either ``worktree_id`` or ``work_dir``), fails the whole connect attempt
-    # (see below) instead of degrading to a direct launch in an unmanaged,
-    # non-worktree directory -- a degraded launch there just fails a second
-    # time with an unrelated-looking error (an immediate "Connection closed",
-    # or an ACP handshake timeout), hiding the real stage-6 cause. The plan's
-    # ``worktree_id``/``work_dir`` are authoritative over any pre-populated
-    # ``target.cwd`` (e.g. a static ``cwd:`` carried from agent config): a
-    # stale or unrelated configured cwd must never silently substitute for the
-    # just-resolved worktree checkout.
+    # spawn path): resolve up-front so worktree_id + cwd persist onto the
+    # session target and link it to its worktree. ``resolve --new`` creates the
+    # worktree; _build_remote_cmd then takes its resume branch (--worktree-id).
+    # A failed or incomplete resolve fails the connect instead of degrading to
+    # an unmanaged directory (which only fails later with a misleading error).
+    # The plan's ``worktree_id``/``work_dir`` override any configured cwd.
     plan_environment = {}
     if (
         target.project
@@ -1126,8 +1103,21 @@ async def spawn_ssh(
                 manager, launch_target,
                 _guarded_windows_script(launch_target, session_id),
             )
-    log.info("Spawning SSH agent on %s: %s", target.host, remote_cmd)
+    log.info("Prepared SSH agent launch on %s: %s", target.host, remote_cmd)
+    return manager, remote_cmd, port_forwards
 
+
+async def spawn_ssh(
+    target: SpawnTarget,
+    *,
+    tracker: ConnectTracker | None = None,
+    connect_timeout: float | None = None,
+    session_id: str = "",
+) -> AgentProcess:
+    """Run :func:`prepare_ssh_launch`'s command over the manager's stdio channel."""
+    manager, remote_cmd, _ = await prepare_ssh_launch(
+        target, tracker=tracker, connect_timeout=connect_timeout, session_id=session_id,
+    )
     proc = await manager.open_stdio_channel(target.host, remote_cmd)
     return AgentProcess(proc, target)
 
@@ -1191,14 +1181,12 @@ def _declares_driver_exec_policy(target: SpawnTarget) -> bool:
     return True
 
 
-async def spawn_raw(
-    target: SpawnTarget,
-    *,
-    tracker: ConnectTracker | None = None,
-    session_id: str = "",
-) -> AgentProcess:
-    """Spawn an ACP agent via a raw command (provider agents that handle
-    their own transport, e.g. agent-codespaces wraps SSH + copilot launch)."""
+async def prepare_command_launch(target: SpawnTarget) -> tuple[list[str], dict[str, str]]:
+    """Resolve a command target's ``(argv, env)`` without spawning it.
+
+    Command targets are provider agents that own their transport (e.g.
+    agent-codespaces wraps SSH + copilot launch) or elevated launches.
+    """
     from .hosting_policy import require_target_hosting
 
     await require_target_hosting(target)
@@ -1252,8 +1240,18 @@ async def spawn_raw(
 
         env[_CONTAINERS_POLICY_CONTEXT_ENV] = await asyncio.to_thread(selected_context)
     args = _wrap_batch_for_windows(spawn_command, env)
-    log.info("Spawning command agent: %s", " ".join(args))
+    log.info("Prepared command agent launch: %s", " ".join(args))
+    return args, env
 
+
+async def spawn_raw(
+    target: SpawnTarget,
+    *,
+    tracker: ConnectTracker | None = None,
+    session_id: str = "",
+) -> AgentProcess:
+    """Spawn :func:`prepare_command_launch`'s command as a directly owned child."""
+    args, env = await prepare_command_launch(target)
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE,
