@@ -181,7 +181,7 @@ def _api_closes(tokens: list[str]) -> bool:
 
 _COMMAND_NAMES = {
     "gh", "bash", "sh", "powershell", "pwsh", "cmd",
-    "command", "env", "exec", "builtin", "nohup", "sudo", "doas", "time",
+    "command", "env", "exec", "builtin", "nohup", "sudo", "doas", "time", "timeout",
 }
 
 
@@ -228,7 +228,7 @@ def _executable_tokens(segment: str, tool: str) -> list[str]:
             tokens.pop(0)
             continue
         wrapper = tokens[0].lower()
-        if wrapper not in {"command", "env", "exec", "builtin", "nohup", "sudo", "doas", "time"}:
+        if wrapper not in {"command", "env", "exec", "builtin", "nohup", "sudo", "doas", "time", "timeout"}:
             break
         tokens.pop(0)
         while tokens and tokens[0].startswith("-"):
@@ -240,8 +240,12 @@ def _executable_tokens(segment: str, tool: str) -> list[str]:
             if wrapper == "env" and option in {"-S", "--split-string"} and tokens:
                 tokens = git_tokens(tokens.pop(0), tool) + tokens
                 break
-            if option in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "--user", "-g", "--group"} and tokens:
+            if wrapper == "timeout" and option in {"-s", "--signal", "-k", "--kill-after"} and tokens:
                 tokens.pop(0)
+            elif option in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "--user", "-g", "--group"} and tokens:
+                tokens.pop(0)
+        if wrapper == "timeout" and tokens:
+            tokens.pop(0)
     return tokens
 
 
@@ -281,6 +285,11 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
     scan_budget = [max(1024, len(cmd) * 8)]
     while pending:
         command, shell = pending.pop()
+        # Descriptor duplications contain "&"; mask them before command splitting.
+        command = re.sub(
+            rf"({_literals(shell)})|(?:(?<!\S)\d+)?[<>]&(?:\d+|-)",
+            lambda match: match[1] if match[1] is not None else " ", command,
+        )
         for segment in shell_segments(command, shell):
             spans: list[tuple[int, int]] = []
             children = shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
