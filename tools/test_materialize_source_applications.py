@@ -71,7 +71,10 @@ def candidate(tmp_path: Path) -> Path:
         target = root / "libs/versioned-runtime" / path.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
-    for name in ("runtime_application_binstubs.py", "runtime_application_install.py"):
+    for name in (
+        "runtime_application_binstubs.py", "runtime_application_install.py",
+        "runtime_application_qualification.py",
+    ):
         path = root / "libs/installer-engine" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "libs/installer-engine" / name, path)
@@ -308,6 +311,136 @@ def test_source_application_does_not_replace_an_existing_output(candidate: Path)
     _write(candidate, "apps/worktree-manager/keep.txt", "keep\n")
     assert any(line.startswith("SKIP") for line in applications.materialize(candidate))
     assert (candidate / "apps/worktree-manager/keep.txt").read_text() == "keep\n"
+
+
+def _add_plugin_application(candidate: Path, name: str = "agent-example") -> Path:
+    """A plugin application whose local libraries reference one another."""
+    plugin = candidate / "plugins" / name
+    package = name.replace("-", "_")
+    _write(plugin, "pyproject.toml", (
+        f'[project]\nname = "{name}"\nversion = "0.4.0"\nrequires-python = ">=3.11"\n'
+        f'dependencies = ["alpha-lib"]\n[project.scripts]\n{name} = "{package}.cli:main"\n'
+        f'{name}-tool = "{package}.cli:main"\n'
+        '[tool.uv.sources]\nalpha-lib = {path = "libs/alpha"}\n'
+        '[tool.setuptools.packages.find]\nwhere = ["src"]\n'
+        f'[tool.setuptools.data-files]\n"share/{name}" = ["ready.json"]\n'
+    ))
+    _write(plugin, "ready.json", '{"ready": true}\n')
+    _write(plugin, f"src/{package}/__init__.py", "")
+    _write(plugin, f"src/{package}/cli.py", "def main():\n    return 0\n")
+    _write(plugin, "libs/alpha/pyproject.toml", (
+        '[project]\nname = "alpha-lib"\nversion = "1.0"\ndependencies = ["beta-lib"]\n'
+        '[tool.uv.sources]\nbeta-lib = {path = "../beta"}\n'
+    ))
+    _write(plugin, "libs/alpha/src/alpha_lib/__init__.py", "VALUE = 'alpha'\n")
+    _write(plugin, "libs/beta/pyproject.toml", '[project]\nname = "beta-lib"\nversion = "1.0"\n')
+    _write(plugin, "libs/beta/src/beta_lib/__init__.py", "VALUE = 'beta'\n")
+    _write(plugin, "application-source.json", json.dumps({
+        "schema": "copilot-extensions.application-source", "version": 1, "name": name,
+    }))
+    return plugin
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
+def test_second_application_emits_beside_manager_with_its_nested_libraries(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    before = _tree(plugin)
+    report = applications.materialize(candidate)
+    assert len(report) == 2 and all(line.startswith("OK") for line in report), report
+    emitted = candidate / "apps/agent-example"
+    assert (emitted / "pyproject.toml").read_bytes() == before["pyproject.toml"]
+    assert (emitted / "ready.json").read_bytes() == before["ready.json"]
+    for library in ("alpha", "beta"):
+        relative = f"libs/{library}/src/{library}_lib/__init__.py"
+        assert (emitted / relative).read_bytes() == before[relative]
+        assert (emitted / f"libs/{library}/pyproject.toml").read_bytes() == before[
+            f"libs/{library}/pyproject.toml"
+        ]
+    assert (emitted / "MANIFEST.in").read_text() == "recursive-include src *\n"
+    assert not (emitted / "setup.py").exists() and not (emitted / "_standalone_runtime_build.py").exists()
+    for name in ("install.py", "runtime_application_qualification.py"):
+        assert (emitted / name).read_bytes() == (
+            candidate / "libs/installer-engine" / (
+                "runtime_application_install.py" if name == "install.py" else name
+            )
+        ).read_bytes()
+    assert all((emitted / name).is_file() for name in (
+        "agent-example.ps1", "agent-example-tool.ps1", "install.ps1", "bin/setup.ps1",
+    ))
+    assert (emitted / ".python-version").read_text() == ">=3.11\n"
+    assert _tree(plugin) == before
+
+
+@pytest.mark.parametrize(
+    "fault", ["name", "extra-key", "package", "escaping-library", "missing-data-file", "escaping-data-file"],
+)
+def test_a_bad_application_is_skipped_without_blocking_the_others(
+    candidate: Path, fault: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    if fault == "missing-data-file":
+        (plugin / "ready.json").unlink()
+    elif fault == "escaping-data-file":
+        _write(candidate, "ready.json", "{}\n")
+        manifest = plugin / "pyproject.toml"
+        manifest.write_text(manifest.read_text().replace('["ready.json"]', '["../../ready.json"]'))
+    if fault == "name":
+        _write(plugin, "application-source.json", json.dumps({
+            "schema": "copilot-extensions.application-source", "version": 1,
+            "name": "agent-example-tool",
+        }))
+    elif fault == "extra-key":
+        _write(plugin, "application-source.json", json.dumps({
+            "schema": "copilot-extensions.application-source", "version": 1,
+            "name": "agent-example", "extra": True,
+        }))
+    elif fault == "package":
+        (plugin / "src/agent_example/__init__.py").unlink()
+    elif fault == "escaping-library":
+        _write(candidate, "outside/pyproject.toml", '[project]\nname = "outside"\nversion = "1"\n')
+        _write(plugin, "libs/beta/pyproject.toml", (
+            '[project]\nname = "beta-lib"\nversion = "1.0"\n'
+            '[tool.uv.sources]\noutside = {path = "../../../../outside"}\n'
+        ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert (candidate / "apps/worktree-manager/pyproject.toml").is_file()
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
+def test_every_declared_application_is_bound_and_exported(candidate: Path) -> None:
+    import versioned_runtime_source as owner
+
+    _add_plugin_application(candidate)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    bound = applications.bind_source(candidate, source_commit="a" * 40, source_tree="b" * 40)
+    assert len(bound) == 2 and all(line.startswith("OK") for line in bound), bound
+    identity = owner.read_source_identity(candidate / "apps/agent-example", "0.4.0", plugin="agent-example")
+    assert identity is not None and identity.source_commit == "a" * 40
+    assert applications.promotion_outputs(candidate) == ("apps/agent-example", "apps/worktree-manager")
+    assert applications.retain_outputs(candidate, ("plugins/agent-example",)) == (
+        "apps/agent-example", "plugins/agent-example",
+    )
+    assert applications.retain_outputs(candidate, ("plugins/agent-bridge",)) == ("plugins/agent-bridge",)
+
+
+def test_declaring_another_application_does_not_change_the_manager_output(
+    candidate: Path, tmp_path: Path,
+) -> None:
+    alone = tmp_path / "alone"
+    shutil.copytree(candidate, alone)
+    assert all(line.startswith("OK") for line in applications.materialize(alone))
+    _add_plugin_application(candidate)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    assert _tree(candidate / "apps/worktree-manager") == _tree(alone / "apps/worktree-manager")
 
 
 @pytest.mark.parametrize("name", ["con", "nul", "com1", "lpt0"])

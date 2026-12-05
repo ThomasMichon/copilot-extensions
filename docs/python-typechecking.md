@@ -83,10 +83,12 @@ declared roots; these imports do not merge the two sets of analysis targets.
 An `--all` probe reports absent pending scopes without trying to check them;
 explicit scope checks and admitted empty scopes still refuse qualification.
 
-The promotion-produced `apps/worktree-manager` source tree has its own pending
-consumer owner, separate from the canonical Manager source and embedded
-libraries. Its build helper, package code and runtime resources remain in the
-physical inventory; other undeclared application trees still refuse. This is
+The promotion-produced `apps/<name>` source trees, beginning with
+`apps/worktree-manager`, have their own pending consumer owner, separate from
+the canonical sources and embedded libraries. Each declared application needs
+its own pending entry. Its build helper, package code and runtime resources
+remain in the physical inventory; other undeclared application trees still
+refuse. This is
 ownership accounting, not strict admission or an exclusion from `--new-code`:
 changed physical application files retain the whole-file strict ratchet.
 
