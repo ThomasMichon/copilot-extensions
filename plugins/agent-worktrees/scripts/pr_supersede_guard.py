@@ -179,6 +179,67 @@ def _api_closes(tokens: list[str]) -> bool:
     return isinstance(state, str) and state.lower() == "closed"
 
 
+def _executable_tokens(segment: str, tool: str) -> list[str]:
+    tokens = git_tokens(segment, tool)
+    while tokens:
+        tokens[0] = tokens[0].lstrip("({")
+        if not tokens[0] or tokens[0] in {"then", "else", "do", "if", "elif", "while", "until", "!"}:
+            tokens.pop(0)
+            continue
+        if re.match(r"^[A-Za-z_]\w*=", tokens[0]):
+            tokens.pop(0)
+            continue
+        wrapper = tokens[0].lower()
+        if wrapper not in {"command", "env", "exec", "builtin", "nohup", "sudo", "doas", "time"}:
+            break
+        tokens.pop(0)
+        while tokens and tokens[0].startswith("-"):
+            option = tokens.pop(0)
+            if wrapper == "command" and option in {"-v", "-V"}:
+                return []
+            if option == "--":
+                break
+            if wrapper == "env" and option in {"-S", "--split-string"} and tokens:
+                tokens = git_tokens(tokens.pop(0), tool) + tokens
+                break
+            if option in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "--user", "-g", "--group"} and tokens:
+                tokens.pop(0)
+    if tokens:
+        tokens[-1] = tokens[-1].rstrip(")}")
+        if not tokens[-1]:
+            tokens.pop()
+    return tokens
+
+
+def _command_groups(segment: str, tool: str) -> list[str]:
+    """Split group boundaries after executable substitutions have been masked."""
+    tokens = _executable_tokens(segment, tool)
+    if tokens and tokens[0].lower() in {"echo", "printf", "write-output", "write-host"}:
+        return [segment]
+    if tool.lower() in {"powershell", "pwsh"}:
+        literals = r"""'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
+    elif tool.lower() == "cmd":
+        literals = r'"[^"]*"|\^.'
+    else:
+        literals = r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+    pattern = literals + r"|[$@]\{[^{}]*\}|[{}()]"
+    groups: list[str] = []
+    start = 0
+    for match in re.finditer(pattern, segment):
+        if match[0] in {"{", "}", "(", ")"}:
+            groups.append(segment[start:match.start()])
+            start = match.end()
+    groups.append(segment[start:])
+    return groups
+
+
+def _literal_invocation(segment: str, shell: str, scan_budget: list[int]) -> list[str]:
+    effective, _ = normalize_post_command(
+        segment, shell, normalize=lambda value: value, scan_budget=scan_budget,
+    )
+    return _executable_tokens(effective, shell) if effective is not None else []
+
+
 def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttempt], bool]:
     """Every ``gh pr close``/API-equivalent invocation found in ``cmd``.
 
@@ -187,29 +248,37 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
     checkout -- the caller resolves that case via ``gh repo view``).
     """
     attempts: list[CloseAttempt] = []
-    pending = [cmd]
+    pending = [(cmd, tool)]
     has_substitutions = False
     scan_budget = [max(1024, len(cmd) * 8)]
     while pending:
-        for segment in shell_segments(pending.pop(), tool):
+        command, shell = pending.pop()
+        for segment in shell_segments(command, shell):
             spans: list[tuple[int, int]] = []
-            children = shell_command_substitutions(segment, tool, scan_budget=scan_budget, spans=spans)
+            children = shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
             has_substitutions |= bool(children)
-            pending.extend(children)
+            pending.extend((child, shell) for child in children)
             for start, end in reversed(spans):
                 segment = segment[:start] + "__substitution__" + segment[end:]
-            effective, _ = normalize_post_command(
-                segment, tool, normalize=lambda value: value, scan_budget=scan_budget,
-            )
-            tokens = git_tokens(effective, tool) if effective is not None else []
-            pr = _GH_PR_CLOSE.fullmatch(" ".join(tokens[:4]))
-            if pr:
-                attempts.append({
-                    "number": int(pr["number"]), "repo": _command_repo(tokens[4:]),
-                })
-            api = _GH_API_PULL.fullmatch(" ".join(tokens[:3]))
-            if api and _api_closes(tokens[3:]):
-                attempts.append({"number": int(api["number"]), "repo": api["repo"]})
+            for group in _command_groups(segment, shell):
+                tokens = _literal_invocation(group, shell, scan_budget)
+                if tokens and tokens[0].lower() in {"bash", "sh", "powershell", "pwsh", "cmd", "eval", "invoke-expression", "iex"}:
+                    executable = tokens[0].lower()
+                    if executable in {"eval", "invoke-expression", "iex"}:
+                        pending.append((" ".join(tokens[1:]), shell))
+                    else:
+                        for index, token in enumerate(tokens[1:], 1):
+                            if token.lower() in {"-c", "--command", "-command", "/c"} and index + 1 < len(tokens):
+                                pending.append((tokens[index + 1], executable))
+                                break
+                pr = _GH_PR_CLOSE.fullmatch(" ".join(tokens[:4]))
+                if pr:
+                    attempts.append({
+                        "number": int(pr["number"]), "repo": _command_repo(tokens[4:]),
+                    })
+                api = _GH_API_PULL.fullmatch(" ".join(tokens[:3]))
+                if api and _api_closes(tokens[3:]):
+                    attempts.append({"number": int(api["number"]), "repo": api["repo"]})
     return attempts, has_substitutions
 
 
