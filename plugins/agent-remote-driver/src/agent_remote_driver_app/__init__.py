@@ -1,5 +1,6 @@
 """Ordinary application front door for the independent Driver core."""
 
+import os
 import sys
 
 from agent_remote_driver.session_host.launcher import main as host_main
@@ -25,8 +26,10 @@ def main(argv: list[str] | None = None) -> int:
         start(binding, deadline=deadline)
         return 0
     from .service_lifecycle import retain_host_runtime
+    from .global_connector import require_selected_global
 
     with retain_host_runtime():
+        require_selected_global(os.environ)
         return host_main(arguments)
 
 __all__ = ["main"]

@@ -170,6 +170,13 @@ Callers needing only machine-global scope can pass
 `resolve_active_plugins(include_projects=False)`: this preserves global
 identity verification but skips registered-project discovery and Git checks.
 The default still aggregates all scopes.
+`home` selects the user home for `.agent-worktrees` and defaults CLI state to
+that home's `.copilot` directory. Pass `copilot_home=Path(cli_home)` when the
+native CLI uses a different state directory, such as a selected `COPILOT_HOME`.
+Relative global marketplace paths and installed payloads use that directory;
+project registry discovery still uses the user home. The resolver does not
+read `COPILOT_HOME` from the process environment. Callers must pass their
+selected CLI home explicitly.
 For a current-checkout operation, pass `project_root=Path(repo)` instead:
 only that explicit checkout and global settings are inspected, not registered
 projects. Its identity-verified roots are labelled `project:current`; repository-
@@ -188,6 +195,9 @@ effective enablement, marketplace definitions and their relative-path bases,
 scan authority and findings. An indeterminate read is not permission to use a
 partial user fallback. This is declaration evidence only, not installed
 inventory, source verification, execution trust or mutation authority.
+Optional `copilot_home` selects separate CLI state instead of
+`<home>/.copilot`, and optional `plugin_names` narrows enablement reads to
+those plugins.
 `declared_payload_roots(declarations, home=Path(user_home))` resolves that
 effective stack through the existing root validators, using each marketplace's
 recorded base. Authored directory sources never fall back to an old installed
