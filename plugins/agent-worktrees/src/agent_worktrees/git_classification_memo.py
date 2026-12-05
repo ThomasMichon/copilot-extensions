@@ -46,10 +46,12 @@ from typing import Any
 from .git_repository_environment import _REPOSITORY_CONTEXT_ENV
 from .git_state_types import WorktreeState, WorktreeStateInfo
 
-#: Bounded LRU size; one entry per (worktree, branch, upstream, dirty) shape.
-MAX_ENTRIES = 256
+#: Bounded LRU size; sized above multi-project rosters so sweeps do not thrash.
+MAX_ENTRIES = 4096
 #: Upper bound on reuse, for ambient inputs the key cannot stat.
 MAX_AGE_SECONDS = 600.0
+#: Backoff window after a capped ``git cherry`` timeout inside display sweeps.
+CHERRY_BACKOFF_SECONDS = 300.0
 
 Key = tuple[Any, ...]
 
@@ -71,6 +73,7 @@ _CONFIG_ENV = frozenset({
 
 _lock = threading.Lock()
 _entries: collections.OrderedDict[Key, tuple[float, WorktreeStateInfo]] = collections.OrderedDict()
+_cherry_backoff: collections.OrderedDict[Key, float] = collections.OrderedDict()
 
 
 @dataclasses.dataclass
@@ -78,6 +81,7 @@ class Verdict:
     """Whether every probe behind a classification produced reusable output."""
 
     reusable: bool = True
+    provisional_ttl: float | None = None
 
 
 _VERDICT: contextvars.ContextVar[Verdict | None] = contextvars.ContextVar(
@@ -128,14 +132,26 @@ def lookup(memo_key: Key | None, **current: Any) -> WorktreeStateInfo | None:
     return dataclasses.replace(entry[1], **current)
 
 
-def store(memo_key: Key | None, info: WorktreeStateInfo, *, reusable: bool = True) -> None:
+def store(
+    memo_key: Key | None, info: WorktreeStateInfo, *,
+    reusable: bool = True, provisional_ttl: float | None = None,
+) -> None:
     """Memoize a settled result whose inputs did not move while it was computed.
 
     A result whose probes were not all :func:`reusable` is never stored, and
-    marks the enclosing :func:`reuse_verdict` too.
+    marks the enclosing :func:`reuse_verdict` too (or marks a bounded
+    display-only provisional TTL when supplied).
     """
     if not reusable:
-        refuse()
+        verdict = _VERDICT.get()
+        if provisional_ttl is not None and verdict is not None and verdict.reusable:
+            verdict.reusable = False
+            verdict.provisional_ttl = (
+                provisional_ttl if verdict.provisional_ttl is None
+                else min(verdict.provisional_ttl, provisional_ttl)
+            )
+        else:
+            refuse()
         return
     if memo_key is None or info.state not in _MEMOIZABLE:
         return
@@ -183,9 +199,47 @@ def refuse() -> None:
         verdict.reusable = False
 
 
+def note_cherry_timeout(memo_key: Key | None) -> None:
+    """Record a capped ``git cherry`` timeout so display sweeps back off on unchanged inputs."""
+    if memo_key is None:
+        return
+    with _lock:
+        _cherry_backoff[memo_key] = time.monotonic()
+        _cherry_backoff.move_to_end(memo_key)
+        while len(_cherry_backoff) > MAX_ENTRIES:
+            _cherry_backoff.popitem(last=False)
+
+
+def cherry_backed_off(memo_key: Key | None) -> bool:
+    """Whether ``memo_key`` recently timed out a capped ``git cherry`` probe."""
+    if memo_key is None:
+        return False
+    now = time.monotonic()
+    with _lock:
+        recorded = _cherry_backoff.get(memo_key)
+        if recorded is None:
+            return False
+        if now - recorded >= CHERRY_BACKOFF_SECONDS:
+            del _cherry_backoff[memo_key]
+            return False
+        _cherry_backoff.move_to_end(memo_key)
+        return True
+
+
+def clear_cherry_backoff(worktree_path: str | None = None) -> None:
+    """Forget cherry timeout backoff globally or for one explicitly refreshed checkout."""
+    with _lock:
+        if worktree_path is None:
+            _cherry_backoff.clear()
+            return
+        for key_entry in [entry for entry in _cherry_backoff if entry and entry[0] == worktree_path]:
+            _cherry_backoff.pop(key_entry, None)
+
+
 def clear() -> None:
     with _lock:
         _entries.clear()
+        _cherry_backoff.clear()
 
 
 def _inherited_config() -> tuple[tuple[str, str], ...] | None:

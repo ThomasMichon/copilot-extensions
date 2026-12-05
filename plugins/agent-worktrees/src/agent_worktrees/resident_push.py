@@ -137,3 +137,130 @@ def project_resolver(
     return lambda path: changed_path_project(
         path, session_projects=session_projects, segment_cache=segment_cache,
     )
+
+
+class CachedProjectResolver:
+    """Lock-safe in-memory project prefix resolver refreshed outside hot locks.
+
+    Never reads registries or calls ``realpath`` on the hot path; unresolved
+    paths return ``None`` so callers fall back to global invalidation.
+    Refresh caches the prefix snapshot behind a TTL plus registry stat
+    invalidation, with backoff on failed reads.
+    """
+
+    def __init__(
+        self, session_projects: dict[str, str], segment_cache: Any,
+        *, ttl: float = 60.0, retry_backoff: float = 15.0,
+    ) -> None:
+        self._session_projects = session_projects
+        self._segment_cache = segment_cache
+        self._ttl = float(ttl)
+        self._retry_backoff = float(retry_backoff)
+        self._lock = threading.Lock()
+        self._prefixes: tuple[tuple[str, str], ...] = ()
+        self._loaded = False
+        self._last_refresh = 0.0
+        self._last_stat: tuple[tuple[int, int] | None, tuple[int, int] | None] | None = None
+        self._retry_after = 0.0
+
+    @staticmethod
+    def _norm(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path)).rstrip("/\\")
+
+    @staticmethod
+    def _file_sig(path: Any) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return None
+
+    def refresh(self) -> None:
+        import time
+        from . import config as cfg, installer, repos
+
+        now = time.monotonic()
+        if now < self._retry_after:
+            return
+        try:
+            stat_sig = (
+                self._file_sig(installer.projects_yaml_path()),
+                self._file_sig(repos._repos_yaml_path()),
+            )
+        except Exception:
+            self._retry_after = now + self._retry_backoff
+            return
+        if self._loaded and stat_sig == self._last_stat and (now - self._last_refresh) < self._ttl:
+            return
+        try:
+            projects_data = installer.read_projects_registry(strict=True)
+            projects = projects_data.get("projects", {}) if isinstance(projects_data, dict) else None
+            repo_registry = repos.read_registry(strict=True)
+            selected_platform = cfg.detect_platform()
+        except Exception:
+            self._retry_after = now + self._retry_backoff
+            return
+        if not isinstance(projects, dict):
+            self._retry_after = now + self._retry_backoff
+            return
+        pairs: list[tuple[str, str]] = []
+        seen_names: set[str] = set()
+        for name, entry in projects.items():
+            if not isinstance(name, str) or not name or not isinstance(entry, dict):
+                continue
+            seen_names.add(name)
+            anchor = entry.get("anchor")
+            if (not isinstance(anchor, str) or not anchor) and name in repo_registry.repos:
+                anchor = repo_registry.repos[name].local_path(selected_platform)
+            roots: list[str] = []
+            if isinstance(anchor, str) and anchor:
+                roots.extend((anchor, entry.get("worktree_root") or cfg.derive_worktree_root(anchor)))
+            try:
+                roots.append(str(cfg.tracking_dir(name)))
+            except Exception:
+                pass
+            for root in roots:
+                if isinstance(root, str) and root:
+                    for candidate in {os.path.abspath(root), os.path.realpath(root)}:
+                        norm = os.path.normcase(candidate).rstrip("/\\")
+                        if norm:
+                            pairs.append((norm, name))
+        for name, repo_entry in repo_registry.repos.items():
+            if not isinstance(name, str) or not name or name in seen_names:
+                continue
+            anchor = repo_entry.local_path(selected_platform)
+            if not isinstance(anchor, str) or not anchor:
+                continue
+            for root in (anchor, cfg.derive_worktree_root(anchor)):
+                if isinstance(root, str) and root:
+                    for candidate in {os.path.abspath(root), os.path.realpath(root)}:
+                        norm = os.path.normcase(candidate).rstrip("/\\")
+                        if norm:
+                            pairs.append((norm, name))
+        pairs.sort(key=lambda item: len(item[0]), reverse=True)
+        with self._lock:
+            self._prefixes = tuple(pairs)
+        self._loaded = True
+        self._last_stat = stat_sig
+        self._last_refresh = now
+        self._retry_after = 0.0
+
+    def __call__(self, path: str) -> str | None:
+        if not path:
+            return None
+        norm = self._norm(path)
+        project = self._session_projects.get(norm)
+        if project:
+            return project
+        with self._lock:
+            prefixes = self._prefixes
+        best_len = -1
+        matches: set[str] = set()
+        sep = os.sep
+        for prefix, name in prefixes:
+            if best_len >= 0 and len(prefix) < best_len:
+                break
+            if norm == prefix or norm.startswith(prefix + sep):
+                best_len = len(prefix)
+                matches.add(name)
+        return next(iter(matches)) if len(matches) == 1 else None

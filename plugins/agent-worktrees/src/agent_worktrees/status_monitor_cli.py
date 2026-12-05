@@ -252,6 +252,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
     published: dict[tuple[str, str], str] = {}
     incarnations: dict[str, str] = {}
     session_projects: dict[str, str] = {}
+    fast_project_resolver = resident_push.CachedProjectResolver(session_projects, segment_cache)
+    worktrees_runtime.set_project_resolver(fast_project_resolver, config_cache_for_project=_config_cache_for_project)
     state_lock = threading.RLock()
     lifecycle_priority = threading.Event()
     lifecycle_count_lock = threading.Lock()
@@ -323,7 +325,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 core._status_monitor_recheck(governance, "pre-mutation:hook-response")
                 targets = hook_policy.native_batch_targets(payload, include_shell=kind == "mixedToolBatchMutation") if kind in {"nativeToolBatchMutation", "mixedToolBatchMutation"} else hook_policy.mutation_targets(payload) if kind in {"postToolUse", "nativeToolMutation", "shellToolMutation"} else None
                 if kind in ROSTER_MUTATIONS and targets != []:
-                    worktrees_runtime.invalidate_publication()
+                    worktrees_runtime.invalidate_targets(targets, fallback_cwd=core._hook_payload_cwd(payload))
                 result = core._resident_hook_decision(
                     kind,
                     payload,
@@ -845,8 +847,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 core._status_monitor_recheck(governance, "iteration-boundary")
                 core._status_monitor_recheck(governance, "pre-mutation:lock-renewal")
                 _publish_lock()
-
                 sweep_mux_pane_args()
+                fast_project_resolver.refresh()
                 with state_lock:
                     allocation_linker.discover()
                 allocation_linker.tick()
@@ -854,7 +856,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                 external_projects = scheduled_roster_projects(
                     monitor_roots.live_picker_projects(), core.list_cache.recent_demand_projects(),
                     worktrees_runtime.demand_projects(), managed_mux_runtime.cache,
-                )
+                ) | worktrees_runtime.active_claimed_projects()
                 registered_content: dict[str, str | None] = {}
                 served = run_monitor_sweep(
                     core._monitor_sweep,
@@ -874,8 +876,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         "contract_version": 1, "project": project, "passive": True,
                     }),
                     interval=interval,
-                    picker_projects=external_projects | worktrees_runtime.take_changed_projects(
-                        resident_push.project_resolver(session_projects, segment_cache)),
+                    picker_projects=external_projects | worktrees_runtime.take_changed_projects(fast_project_resolver),
                     catalog_observer=reconciler.observe_mux,
                     pane_observer=pane_reconciler.observe,
                     segment_cache=segment_cache,
@@ -896,7 +897,7 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
                         content_recheck=lambda: core._status_monitor_recheck(
                             governance, "pre-mutation:render-status",
                         ),
-                        publication_lock=state_lock,
+                        publication_lock=state_lock, retry_epoch_conflicts=2,
                         publication_recheck=lambda: recheck_publication(governance, lifecycle_priority),
                         **({"cleanup_owner": segment_cache} if core.git_ops._windows_observation() else {}),
                     ),

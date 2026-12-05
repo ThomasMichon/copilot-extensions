@@ -43,6 +43,10 @@ class _RefreshScope:
     verified: bool = False
 
 
+class _PublicationEpochChanged(ProjectionUnavailable):
+    """Same-generation publication conflicted with an intervening state change."""
+
+
 CONTRACT_VERSION = 1
 READ_ACTION = "worktrees-read"
 CAPABILITY = "worktrees-current-v1"
@@ -185,9 +189,17 @@ class WorktreesRuntime:
         self._refreshed: dict[str, float] = {}
         self._freshness_bound = float(freshness_bound)
         self._changed_paths: set[str] = set()
+        self._changed_projects: set[str] = set()
         self._changed_all = False
         self._publication_epoch = 0
         self._publication_writers = 0
+        self._project_epochs: dict[str, int] = {}
+        self._project_writers: dict[str, int] = {}
+        self._project_resolver: Callable[[str], str | None] | None = None
+        self._config_cache_for_project: Callable[[str], Any] | None = None
+        self._active_claimed: dict[str, set[tuple[str, str]]] = {}
+        self._dependent_projects: dict[str, set[str]] = {}
+        self._project_dependencies: dict[str, set[str]] = {}
         self._refresh_scope: ContextVar[_RefreshScope | None] = ContextVar(
             "roster_refresh_scope", default=None,
         )
@@ -260,6 +272,10 @@ class WorktreesRuntime:
                 # A (re)elected resident proves freshness only by its own publishes.
                 self._refreshed.clear()
                 self._changed_pending.clear()
+                self._changed_projects.clear()
+                self._active_claimed.clear()
+                self._dependent_projects.clear()
+                self._project_dependencies.clear()
                 self.refreshes.clear()
             self.feed.activate()
             self.agendas.activate()
@@ -276,6 +292,10 @@ class WorktreesRuntime:
             self._publication_epoch += 1
             self._reason = reason
             self._changed_pending.clear()
+            self._changed_projects.clear()
+            self._active_claimed.clear()
+            self._dependent_projects.clear()
+            self._project_dependencies.clear()
             self.refreshes.clear()
         self.feed.close(reason)
         self.native_observations.close_admission()
@@ -324,16 +344,118 @@ class WorktreesRuntime:
     def observation_status(self) -> _Document:
         return self.observations.status()
 
-    def native_compute(self, kind: str, payload: _Document) -> _Document:
+    def set_project_resolver(
+        self,
+        resolver: Callable[[str], str | None] | None,
+        *,
+        config_cache_for_project: Callable[[str], Any] | None = None,
+    ) -> None:
         with self._lock:
-            self._publication_epoch += 1
-            self._publication_writers += 1
+            self._project_resolver = resolver
+            if config_cache_for_project is not None:
+                self._config_cache_for_project = config_cache_for_project
+
+    def active_claimed_worktrees(self, project: str) -> set[str]:
+        with self._lock:
+            return {
+                wid
+                for pairs in self._active_claimed.values()
+                for target_project, wid in pairs
+                if target_project == project
+            }
+
+    def active_claimed_projects(self) -> set[str]:
+        """Projects with nonempty active claim sets plus their claim targets."""
+        with self._lock:
+            projects: set[str] = set()
+            for source_project, pairs in self._active_claimed.items():
+                if not pairs:
+                    continue
+                projects.add(source_project)
+                for target_project, _wid in pairs:
+                    if target_project:
+                        projects.add(target_project)
+            return projects
+
+    def _affected_projects_locked(self, project: str) -> set[str]:
+        affected = {project}
+        stack = [project]
+        while stack:
+            current = stack.pop()
+            for parent in self._dependent_projects.get(current, ()):
+                if parent not in affected:
+                    affected.add(parent)
+                    stack.append(parent)
+        return affected
+
+    def _native_write_project(self, payload: _Document) -> str | None:
+        verb = payload.get("verb") if isinstance(payload, dict) else None
+        if not isinstance(verb, str) or not verb:
+            return None
+        if not (
+            verb.startswith(("status_disposition_", "follow_up_", "effort_", "session_", "launch_"))
+        ):
+            return None
+        args = payload.get("args")
+        if not isinstance(args, dict):
+            return None
+        for key in ("project", "repo"):
+            candidate = args.get(key)
+            if isinstance(candidate, str) and candidate and cfg._PROJECT_NAME_RE.fullmatch(candidate):
+                return candidate
+        resolver = self._project_resolver
+        if resolver is not None:
+            for key in ("yaml_path", "worktree_path", "path"):
+                raw = args.get(key)
+                if isinstance(raw, str) and raw:
+                    try:
+                        resolved = resolver(raw)
+                        if isinstance(resolved, str) and resolved:
+                            return resolved
+                    except Exception:
+                        pass
+        yaml_path = args.get("yaml_path")
+        if isinstance(yaml_path, str) and yaml_path:
+            # Tracking files live at <projects_root>/<project>/worktrees/<id>.yaml.
+            parts = Path(yaml_path).parts
+            if len(parts) >= 3 and parts[-2] == "worktrees":
+                candidate = parts[-3]
+                if cfg._PROJECT_NAME_RE.fullmatch(candidate):
+                    try:
+                        expected_dir = (cfg.project_dir(candidate) / "worktrees").resolve()
+                        if Path(yaml_path).parent.resolve() == expected_dir:
+                            return candidate
+                    except Exception:
+                        pass
+        return None
+
+    def native_compute(self, kind: str, payload: _Document) -> _Document:
+        project = self._native_write_project(payload)
+        affected: set[str] | None = None
+        with self._lock:
+            if project is not None:
+                affected = self._affected_projects_locked(project)
+                for name in affected:
+                    self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+                    self._project_writers[name] = self._project_writers.get(name, 0) + 1
+            else:
+                self._publication_epoch += 1
+                self._publication_writers += 1
         try:
             return self.native_observations.compute(kind, payload)
         finally:
             with self._lock:
-                self._publication_epoch += 1
-                self._publication_writers -= 1
+                if affected is not None:
+                    for name in affected:
+                        self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+                        remaining = self._project_writers.get(name, 1) - 1
+                        if remaining <= 0:
+                            self._project_writers.pop(name, None)
+                        else:
+                            self._project_writers[name] = remaining
+                else:
+                    self._publication_epoch += 1
+                    self._publication_writers -= 1
 
     def observation_counts(self, server: ControlServer) -> dict[str, int]:
         from .owner_observation_transport import FEED_ACTION, HISTORY_ACTION, READ_ACTION
@@ -485,9 +607,13 @@ class WorktreesRuntime:
             )
         except ProjectionError as exc:
             return self._failure("invalid-request", str(exc))
+        from . import config_cache
+
+        with config_cache.project_scope(self._config_cache_for_project, project):
+            reporting = worktrees_reporting.current(project)
         result = {
             "ok": True, "contract_version": payload["contract_version"], **result,
-            "reporting_context": worktrees_reporting.current(project),
+            "reporting_context": reporting,
         }
         if refresh_receipt is not None:
             from .worktrees_refresh import receipt_matches
@@ -561,13 +687,53 @@ class WorktreesRuntime:
         starts collecting the facts it will :meth:`publish`."""
         return self._now()
 
-    def publication_epoch(self) -> tuple[str, int]:
+    def publication_epoch(
+        self, project: str | None = None,
+    ) -> tuple[str, int] | tuple[str, int, int]:
         with self._lock:
-            return self.store.generation, self._publication_epoch
+            if project is None:
+                return self.store.generation, self._publication_epoch
+            return self.store.generation, self._publication_epoch, self._project_epochs.get(project, 0)
 
-    def invalidate_publication(self) -> None:
+    def snapshot_project_epochs(self) -> dict[str, int]:
+        """Snapshot every project's current epoch before reading cross-project descendants."""
         with self._lock:
-            self._publication_epoch += 1
+            return dict(self._project_epochs)
+
+    def invalidate_publication(self, project: str | None = None) -> None:
+        with self._lock:
+            if isinstance(project, str) and project:
+                for name in self._affected_projects_locked(project):
+                    self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+            else:
+                self._publication_epoch += 1
+
+    def invalidate_targets(
+        self, targets: Iterable[str] | None, *, fallback_cwd: str | None = None,
+    ) -> None:
+        """Invalidate every project touched by a hook mutation, or globally when unknown."""
+        if targets is None:
+            self.invalidate_publication()
+            return
+        paths = [str(p) for p in targets if p]
+        if fallback_cwd:
+            paths.append(str(fallback_cwd))
+        resolver = self._project_resolver
+        if not paths or resolver is None:
+            self.invalidate_publication()
+            return
+        projects: set[str] = set()
+        for path in paths:
+            try:
+                resolved = resolver(path)
+            except Exception:
+                resolved = None
+            if not isinstance(resolved, str) or not resolved:
+                self.invalidate_publication()
+                return
+            projects.add(resolved)
+        for project in projects:
+            self.invalidate_publication(project=project)
 
     @contextmanager
     def refreshing_record(
@@ -607,14 +773,45 @@ class WorktreesRuntime:
                     self._publication_epoch += 1
 
     @contextmanager
-    def publication_current(self, epoch: tuple[str, int]) -> Iterator[None]:
+    def publication_current(
+        self, epoch: tuple[str, int] | tuple[str, int, int], *, project: str | None = None,
+        dependency_epochs: dict[str, int] | None = None,
+    ) -> Iterator[None]:
         with self._lock:
-            if (
-                not self._admitting or self._publication_writers
-                or epoch != (self.store.generation, self._publication_epoch)
-            ):
+            if not self._admitting or epoch[0] != self.store.generation:
                 raise ProjectionUnavailable("current-roster observation changed before publication")
+            if self._publication_writers or (project is not None and self._project_writers.get(project, 0)):
+                raise _PublicationEpochChanged("current-roster observation changed before publication")
+            if len(epoch) == 3 and project is not None:
+                current: tuple[str, int] | tuple[str, int, int] = (
+                    self.store.generation, self._publication_epoch,
+                    self._project_epochs.get(project, 0),
+                )
+            else:
+                current = (self.store.generation, self._publication_epoch)
+            if epoch != current:
+                raise _PublicationEpochChanged("current-roster observation changed before publication")
+            if dependency_epochs:
+                for dep, dep_epoch in dependency_epochs.items():
+                    if self._project_writers.get(dep, 0) or self._project_epochs.get(dep, 0) != dep_epoch:
+                        raise _PublicationEpochChanged("current-roster observation changed before publication")
             yield
+
+    def _set_claim_dependencies_locked(self, project: str, claim_dependencies: Iterable[str]) -> None:
+        new_deps = {dep for dep in claim_dependencies if dep and dep != project}
+        old_deps = self._project_dependencies.get(project, set())
+        for removed in old_deps - new_deps:
+            parents = self._dependent_projects.get(removed)
+            if parents is not None:
+                parents.discard(project)
+                if not parents:
+                    self._dependent_projects.pop(removed, None)
+        for added in new_deps - old_deps:
+            self._dependent_projects.setdefault(added, set()).add(project)
+        if new_deps:
+            self._project_dependencies[project] = new_deps
+        else:
+            self._project_dependencies.pop(project, None)
 
     def publish(
         self, project: str, rows: Iterable[_Document], *, observed_at: float,
@@ -622,7 +819,10 @@ class WorktreesRuntime:
         collected_from: float | None = None,
         refresh_requests: Iterable[tuple[str, _Document]] = (),
         publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
-        expected_epoch: tuple[str, int] | None = None,
+        expected_epoch: tuple[str, int] | tuple[str, int, int] | None = None,
+        active_claimed: Iterable[tuple[str, str]] | None = None,
+        claim_dependencies: Iterable[str] | None = None,
+        dependency_epochs: dict[str, int] | None = None,
     ) -> None:
         project = _identity(project, name="project")
         started = self._now()
@@ -634,8 +834,10 @@ class WorktreesRuntime:
             started = min(started, collected_from)
         with self._lock:
             store = self.store
-            epoch = expected_epoch if expected_epoch is not None else (
-                store.generation, self._publication_epoch,
+            epoch: tuple[str, int] | tuple[str, int, int] = (
+                expected_epoch if expected_epoch is not None else (
+                    store.generation, self._publication_epoch, self._project_epochs.get(project, 0),
+                )
             )
         prepared = store.prepare(
             project, (worktrees_reporting.publication_row(row) for row in rows),
@@ -648,10 +850,16 @@ class WorktreesRuntime:
                 with publication_guard() if publication_guard is not None else nullcontext():
                     publication.enter_context(self._activation_lock)
                     publication.enter_context(self.observations.publication(project))
-                    with self.publication_current(epoch):
+                    with self.publication_current(
+                        epoch, project=project, dependency_epochs=dependency_epochs,
+                    ):
                         if self.store is not store:
                             raise ProjectionUnavailable("current-roster publisher changed")
                         store.publish_prepared(prepared, authority_check=self._elected)
+                        if claim_dependencies is not None:
+                            self._set_claim_dependencies_locked(project, claim_dependencies)
+                        if active_claimed is not None:
+                            self._active_claimed[project] = set(active_claimed)
                 self.native_observations.accepted(project)
                 self.observations.accepted(project)
                 if self.hook_facts is not None:
@@ -687,10 +895,19 @@ class WorktreesRuntime:
         republish the affected project. ``None`` (or overflow) means "every
         project this resident publishes".
         """
+        key = None if path is None else str(path)
+        resolver = self._project_resolver
+        resolved_project: str | None = None
+        if key is not None and resolver is not None:
+            try:
+                candidate = resolver(key)
+                if isinstance(candidate, str) and candidate:
+                    resolved_project = candidate
+            except Exception:
+                resolved_project = None
         with self._lock:
             if not self._admitting:
                 return
-            key = None if path is None else str(path)
             scope = self._refresh_scope.get()
             if (
                 scope is not None and key == scope.path
@@ -699,6 +916,11 @@ class WorktreesRuntime:
             ):
                 scope.own_save = False
                 scope.changed = True
+            elif resolved_project is not None:
+                affected = self._affected_projects_locked(resolved_project)
+                for name in affected:
+                    self._project_epochs[name] = self._project_epochs.get(name, 0) + 1
+                self._changed_projects.update(affected - {resolved_project})
             else:
                 self._publication_epoch += 1
             # Only a new distinct path past capacity overflows; duplicates are no-ops.
@@ -724,11 +946,14 @@ class WorktreesRuntime:
         """
         with self._lock:
             paths, everything = self._changed_paths, self._changed_all
+            queued_parents = set(self._changed_projects)
             self._changed_paths, self._changed_all = set(), False
+            self._changed_projects.clear()
             published = set(self._refreshed)
         projects: set[str] = set()
-        if paths or everything:
+        if paths or everything or queued_parents:
             published |= self.store.published_projects()
+            projects |= queued_parents & published
             unresolved = everything
             for path in () if everything else paths:
                 try:
