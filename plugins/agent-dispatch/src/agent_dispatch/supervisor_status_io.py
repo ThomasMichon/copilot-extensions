@@ -7,9 +7,10 @@ import math
 import os
 import time
 from pathlib import Path
+from typing import Any, cast
 
 
-def write_runtime_status(scope: str, summary) -> None:
+def write_runtime_status(scope: str, summary: Any) -> None:
     from . import __version__
 
     path = runtime_status_path(scope)
@@ -27,7 +28,7 @@ def write_runtime_status(scope: str, summary) -> None:
         "dead": getattr(summary, "dead", []),
     }
     for key in ("owner", "lane_readiness"):
-        if key in (previous or {}):
+        if previous is not None and key in previous:
             payload[key] = previous[key]
     payload["completed_cycle"] = {
         "cycle_id": payload["cycle_id"], "started_at": payload["cycle_started_at"],
@@ -39,32 +40,58 @@ def write_runtime_status(scope: str, summary) -> None:
     os.replace(temporary, path)
 
 
-def completed_cycle_ready(payload: dict) -> bool:
-    cycle = payload.get("completed_cycle")
+def completed_cycle_ready(payload: dict[str, Any]) -> bool:
+    cycle_value = payload.get("completed_cycle")
     if "completed_cycle" not in payload:
-        cycle = {
+        cycle_data: dict[str, Any] = {
             "cycle_id": payload.get("cycle_id"), "started_at": payload.get("cycle_started_at"),
             "completed_at": payload.get("updated_at"),
         }
-    elif (
-        not isinstance(cycle, dict) or cycle.get("generation") != payload.get("generation")
-        or cycle.get("runtime_version") != payload.get("runtime_version")
-    ):
+    elif not isinstance(cycle_value, dict):
         return False
-    if "completed_cycle" in payload and (
-        type(payload.get("cycle_id")) is not int or type(cycle.get("cycle_id")) is not int
-        or payload["cycle_id"] < cycle["cycle_id"]
-        or (payload.get("updated_at") is not None and (
-            type(payload["updated_at"]) not in (int, float) or not math.isfinite(payload["updated_at"])
-        ))
-    ):
-        return False
-    started, completed = cycle.get("started_at"), cycle.get("completed_at")
+    else:
+        cycle_data = cast(dict[str, Any], cycle_value)
+        if (
+            cycle_data.get("generation") != payload.get("generation")
+            or cycle_data.get("runtime_version") != payload.get("runtime_version")
+        ):
+            return False
+    if "completed_cycle" in payload:
+        current_cycle_id = payload.get("cycle_id")
+        completed_cycle_id = cycle_data.get("cycle_id")
+        updated_at = payload.get("updated_at")
+        if (
+            type(current_cycle_id) is not int or type(completed_cycle_id) is not int
+            or current_cycle_id < completed_cycle_id
+            or (
+                updated_at is not None and (
+                    not isinstance(updated_at, (int, float)) or isinstance(updated_at, bool)
+                    or not math.isfinite(updated_at)
+                )
+            )
+        ):
+            return False
+    started, completed = cycle_data.get("started_at"), cycle_data.get("completed_at")
     return (
-        type(cycle.get("cycle_id")) is int and cycle["cycle_id"] > 0
-        and type(started) in (int, float) and type(completed) in (int, float)
+        type(cycle_data.get("cycle_id")) is int and cycle_data["cycle_id"] > 0
+        and isinstance(started, (int, float)) and not isinstance(started, bool)
+        and isinstance(completed, (int, float)) and not isinstance(completed, bool)
         and math.isfinite(started) and math.isfinite(completed)
         and started <= completed <= time.time()
+    )
+
+
+def first_cycle_pending(payload: dict[str, Any]) -> bool:
+    if "completed_cycle" in payload:
+        return False
+    cycle_id = payload.get("cycle_id")
+    started = payload.get("cycle_started_at")
+    return (
+        type(cycle_id) is int and cycle_id > 0
+        and isinstance(started, (int, float)) and not isinstance(started, bool)
+        and math.isfinite(started)
+        and started <= time.time()
+        and payload.get("updated_at") is None
     )
 
 
@@ -75,7 +102,7 @@ def runtime_status_path(scope: str, *, directory: Path | None = None) -> Path:
     return lock_path_for(run_dir() if directory is None else directory, scope).with_suffix(".status.json")
 
 
-def read_status(path: Path) -> tuple[dict | None, str | None]:
+def read_status(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -86,10 +113,12 @@ def read_status(path: Path) -> tuple[dict | None, str | None]:
         return None, "status-json-invalid"
     if not isinstance(payload, dict):
         return None, "status-object-required"
-    return payload, None
+    return cast(dict[str, Any], payload), None
 
 
-def write_progress(path: Path, progress: dict, *, pid: int, start_token: str | None) -> None:
+def write_progress(
+    path: Path, progress: dict[str, Any], *, pid: int, start_token: str | None,
+) -> None:
     payload, error = read_status(path)
     if error is not None or payload is None:
         raise RuntimeError("supervisor progress snapshot is unavailable")
