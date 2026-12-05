@@ -55,7 +55,7 @@ async def list_bridges(
     namespace: str | None = None, status: str | None = None, live: bool = False,
     hosts: str | None = None, local_only: bool = False, include_retained_managed: bool = False,
     active: bool = False,
-    fleet: bool = False, excluded_hosts: str | None = None,
+    fleet: bool = False, excluded_hosts: str | None = None, archived: bool = False,
 ) -> dict[str, Any]:
     from .bridge_inventory import inventory
     from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
@@ -66,10 +66,12 @@ async def list_bridges(
         scope["active"] = True
     if fleet and (hosts is not None or local_only) or excluded_hosts is not None and not fleet:
         raise HTTPException(400, detail="fleet conflicts with explicit hosts/local_only; exclusions require fleet")
-    if include_retained_managed:
+    if include_retained_managed or archived:
         if hosts is not None or fleet:
             raise HTTPException(400, detail="retained managed expansion is a local coordinator lookup")
         scope["include_retained_managed"] = True
+    if archived:
+        scope["include_archived"] = True
     if fleet:
         try:
             return await declared_fleet_inventory(
