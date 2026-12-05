@@ -158,13 +158,16 @@ def plugin_roots(plugins_dir: Path = PLUGINS_DIR) -> list[Path]:
     return sorted(path.parent for path in plugins_dir.glob("*/plugin.json"))
 
 
-def shipped_rules(plugins_dir: Path = PLUGINS_DIR) -> list[Path]:
+def _plugin_rules(plugin_root: Path) -> list[Path]:
     rules: list[Path] = []
-    for plugin_root in plugin_roots(plugins_dir):
-        for rule_dir in declared_rule_dirs(plugin_root):
-            if rule_dir.is_dir():
-                rules.extend(sorted(rule_dir.glob("*.mdc")))
+    for rule_dir in declared_rule_dirs(plugin_root):
+        if rule_dir.is_dir():
+            rules.extend(sorted(rule_dir.glob("*.mdc")))
     return rules
+
+
+def shipped_rules(plugins_dir: Path = PLUGINS_DIR) -> list[Path]:
+    return [rule for plugin_root in plugin_roots(plugins_dir) for rule in _plugin_rules(plugin_root)]
 
 
 def layout_errors(plugin_root: Path) -> list[str]:
@@ -187,9 +190,14 @@ def layout_errors(plugin_root: Path) -> list[str]:
 
 def main() -> int:
     failures: list[str] = []
+    rules: list[Path] = []
     for plugin_root in plugin_roots():
-        failures.extend(layout_errors(plugin_root))
-    rules = shipped_rules()
+        try:
+            failures.extend(layout_errors(plugin_root))
+            rules.extend(_plugin_rules(plugin_root))
+        except json.JSONDecodeError as error:
+            manifest = (plugin_root / "plugin.json").relative_to(REPO).as_posix()
+            failures.append(f"{manifest}: invalid JSON: {error}")
     for rule in rules:
         for error in rule_errors(rule.read_text(encoding="utf-8")):
             failures.append(f"{rule.relative_to(REPO).as_posix()}: {error}")

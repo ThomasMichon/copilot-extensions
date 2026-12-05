@@ -2725,13 +2725,13 @@ packets = json.load(sys.stdin)
 class Collected:
     def pytest_collection_finish(self, session):
         self.results = [item.nodeid for item in session.items]
-output = io.StringIO()
 cache = {}
 def collect(name, expression=""):
     key = (name, expression)
     if key in cache:
         return cache[key]
     collected = Collected()
+    output = io.StringIO()
     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         status = pytest.main([
         "--collect-only", "-q", "--color=no", "-p", "no:cacheprovider", "-o", "addopts=",
