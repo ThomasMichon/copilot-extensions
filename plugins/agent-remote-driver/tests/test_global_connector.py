@@ -73,8 +73,13 @@ def test_application_checks_activation_before_forwarding_to_the_host(
     for key, value in _environment(home, root).items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(service_lifecycle, "retain_host_runtime", nullcontext)
-    observed = []
-    monkeypatch.setattr(application, "host_main", lambda args: observed.append(args) or 0)
+    observed: list[list[str]] = []
+
+    def host_main(args: list[str]) -> int:
+        observed.append(args)
+        return 0
+
+    monkeypatch.setattr(application, "host_main", host_main)
     arguments = ["--mode", "headed", "--", "copilot", "--session-id", "original"]
     assert application.main(arguments) == 0
     assert observed == [arguments]
