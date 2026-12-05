@@ -137,6 +137,7 @@ copy	libs/agent-procutil/tests/test_daemon_instances.py	libs/agent-procutil/test
 copy	libs/agent-procutil/tests/test_daemon_instances_linux.py	libs/agent-procutil/tests/test_daemon_instances_linux.py
 copy	libs/agent-procutil/tests/test_daemon_instances_native.py	libs/agent-procutil/tests/test_daemon_instances_native.py
 copy	libs/agent-procutil/tests/test_daemon_lifecycle_deadline.py	libs/agent-procutil/tests/test_daemon_lifecycle_deadline.py
+copy	libs/agent-procutil/tests/test_daemon_observation_cache.py	libs/agent-procutil/tests/test_daemon_observation_cache.py
 copy	libs/agent-procutil/tests/test_daemon_python_selection.py	libs/agent-procutil/tests/test_daemon_python_selection.py
 copy	libs/agent-procutil/tests/test_daemon_reconcile_cursor.py	libs/agent-procutil/tests/test_daemon_reconcile_cursor.py
 copy	libs/agent-procutil/tests/test_daemon_record_io.py	libs/agent-procutil/tests/test_daemon_record_io.py

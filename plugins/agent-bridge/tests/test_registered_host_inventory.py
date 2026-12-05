@@ -7,7 +7,7 @@ import importlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -44,9 +44,13 @@ def host(
     calls = []
 
     def inspect(root: Path | None, **kwargs: Any) -> list[dict[str, str]]:
-        calls.append(kwargs)
+        calls.append({"service": kwargs.get("service")})
+        assert kwargs.get("cache") is not None
         selected = kwargs.get("service")
-        return [record] if selected is None or record["service"] == selected else []
+        keep = kwargs.get("keep")
+        assert callable(keep)
+        selected_record = selected is None or record["service"] == selected
+        return [record] if selected_record and keep(record) else []
 
     monkeypatch.setattr(inventory, "observe_instances", inspect)
     monkeypatch.setattr(inventory, "process_start_time", lambda pid: "original-birth")
@@ -64,6 +68,35 @@ def test_unbound_host_has_original_instance_handle_without_native_identity_or_se
     assert registration["controller"] == "original_owner"
     assert "must-not-export" not in json.dumps(targets)
     assert calls == [{"service": None}]
+
+
+def test_injected_observer_keeps_its_original_call_contract(host: Any) -> None:
+    if inventory.__name__.startswith("agent_bridge."):
+        pytest.skip("Observer injection belongs to Core, not the compatibility wrapper")
+    record, _, _, _ = host
+
+    def observer(root: Path | None, *, service: str | None) -> list[dict[str, str]]:
+        assert service is None
+        return [record]
+
+    targets, source = cast(Any, inventory).registered_hosts(observer=observer)
+    assert source["availability"] == "available"
+    assert targets[0]["handle"] == "host-instance:original-instance"
+
+
+def test_observer_type_error_does_not_repeat_the_observation(host: Any) -> None:
+    if inventory.__name__.startswith("agent_bridge."):
+        pytest.skip("Observer injection belongs to Core, not the compatibility wrapper")
+    calls = []
+
+    def observer(root: Path | None, **kwargs: Any) -> list[dict[str, str]]:
+        calls.append(root)
+        raise TypeError("observer failure")
+
+    targets, source = cast(Any, inventory).registered_hosts(observer=observer)
+    assert targets == []
+    assert source["availability"] == "unavailable"
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("service", ["agent-driver-headed-backend", "receiver-owned-launch"])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from collections.abc import Callable
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil.daemon_instances import REGISTRY_ENV
-from agent_procutil.daemon_observation import observe_instances
+from agent_procutil.daemon_observation import InspectionCache, observe_instances
 
 from agent_remote_driver.session_host.osutil import process_start_time
 
@@ -18,6 +19,16 @@ _SERVICE = "agent-bridge-session-host"
 _HEADED_SERVICE = "agent-driver-headed-backend"
 _MAX_STATE_BYTES = 64 * 1024
 _LOCATOR = "observation_session_host_state_path"
+# Finished registrations are retained indefinitely; remember unchanged ones by
+# file key so a long-lived observer reads only new or replaced records.
+_REGISTRATIONS = InspectionCache()
+
+
+def _candidate(record: dict[str, str]) -> bool:
+    return (
+        (record.get("service") in {_SERVICE, _HEADED_SERVICE} or _LOCATOR in record)
+        and record.get("purpose") == "production" and record.get("state") != "finished"
+    )
 
 
 @dataclass(frozen=True)
@@ -52,8 +63,19 @@ def _collect(
     observer = observer or observe_instances
     birth_reader = birth_reader or process_start_time
     root = os.environ.get(REGISTRY_ENV)
+    registry = Path(root) if root else None
     try:
-        records = observer(Path(root) if root else None, service=None)
+        inspect.signature(observer).bind(
+            registry, service=None, keep=_candidate, cache=_REGISTRATIONS,
+        )
+        supports_cache = True
+    except (TypeError, ValueError):
+        supports_cache = False
+    try:
+        if supports_cache:
+            records = observer(registry, service=None, keep=_candidate, cache=_REGISTRATIONS)
+        else:
+            records = observer(registry, service=None)
     except (OSError, ValueError, TypeError):
         return [], {"availability": "unavailable", "reason": "instance_observation_unavailable"}, []
     by_root: dict[Path, dict[int, str]] = {}
