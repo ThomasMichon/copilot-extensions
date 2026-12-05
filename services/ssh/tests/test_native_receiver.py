@@ -1,5 +1,6 @@
 """Native role composition without a live Gateway, listener or host registration."""
 import asyncio
+import json
 import os
 import subprocess
 import shutil
@@ -8,7 +9,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, TYPE_CHECKING, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -623,6 +624,125 @@ def test_probe_retirement_refusal_retains_lease_and_retries_original_native_owne
         assert processes[0].returncode is not None
         assert id(processes[0]) not in process_owner._CLEANUPS
         assert leases == ["acquired", "released"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process working-directory limit")
+@pytest.mark.parametrize("stage", ["activation", "preflight"])
+def test_long_data_directory_uses_a_valid_probe_cwd_without_changing_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    from agent_ssh import gateway_profile
+    from ssh_manager.config_sources import SSHProfileSource
+
+    resolve = SSHProfileSource.get_ssh_config
+    selected, ingress, options, matches = transport_fixture(tmp_path, monkeypatch)
+    data = tmp_path.joinpath(*("data-" + "x" * 75 for _ in range(3)))
+    data.mkdir(parents=True)
+    assert len(str(data)) >= 260
+    value = selected.to_dict()
+    value["data_dir"] = str(data)
+    selected = native_receiver.NativeReceiverConfig.from_dict(value)
+    if stage == "activation":
+        output = asyncio.run(native_receiver._transport_probe(
+            [sys.executable, "-c", "import os;print(os.getcwd())"], str(data),
+        ))
+        assert len(str(Path(output.decode().strip()))) < 260
+    else:
+        if shutil.which("ssh") is None:
+            pytest.skip("OpenSSH is unavailable")
+        lines = ["Host gateway-a"]
+        for name, entry in options:
+            encoded = (
+                gateway_profile._quote(Path(entry))
+                if name in ("identityfile", "userknownhostsfile") else entry
+            )
+            lines.append("  " + name + " " + encoded)
+        (tmp_path / "ssh_config").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        monkeypatch.setattr(SSHProfileSource, "get_ssh_config", resolve)
+        assert native_receiver._transport(selected, ingress).host_alias == "gateway-a"
+        matches.assert_called_once()
+    assert selected.to_dict()["data_dir"] == str(data)
+
+
+@pytest.mark.parametrize("stage", ["activation", "public"])
+def test_first_cancellation_during_successful_probe_cleanup_stops_the_sequence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    import agent_procutil
+    from agent_ssh import gateway_sshd
+    from ssh_manager import proxy
+
+    selected, ingress, options, _ = transport_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(gateway_sshd, "_executable", lambda _: None)
+    descriptor = {
+        "schema": 1, "backend": "openssh-reverse", "machine": "receiver",
+        "gateway_user": "owner", "host_key": key(7), "server_port": 22, "relay_port": 24001,
+        "peers": [{"machine": "receiver", "relay_port": 24001}],
+    }
+
+    async def exercise() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        launches: list[str] = []
+        retired: list[bool] = []
+
+        def process(output: bytes) -> asyncio.subprocess.Process:
+            stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+            stdout.feed_data(output)
+            stdout.feed_eof()
+            stderr.feed_eof()
+            return cast(asyncio.subprocess.Process, SimpleNamespace(
+                stdout=stdout, stderr=stderr, returncode=0, wait=AsyncMock(return_value=0),
+            ))
+
+        async def spawn(*args: str, **kwargs: Any) -> Any:
+            launches.append(args[1])
+            output = (
+                "\n".join(name + " " + entry for name, entry in options).encode()
+                if args[1] == "-G" else key(1).encode()
+            )
+            return process(output), None
+
+        async def public_spawn(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+            command = args[-1]
+            launches.append(command)
+            if "export-client" in command:
+                document: dict[str, Any] = descriptor
+            elif "export-directory" in command:
+                document = {"peers": [{
+                    "machine": "receiver", "user": "owner",
+                    "public_key": key(1), "host_key": key(2),
+                }]}
+            else:
+                document = {"installed": True, "enabled": True, "enrollment_enabled": True}
+            return process(json.dumps(document).encode())
+
+        async def retire(*args: Any) -> None:
+            entered.set()
+            await release.wait()
+            retired.append(True)
+
+        monkeypatch.setattr(agent_procutil, "spawn_in_kill_on_close_job", spawn)
+        monkeypatch.setattr(proxy, "create_ssh_subprocess", public_spawn)
+        monkeypatch.setattr(native_receiver, "_retire_probe", retire)
+        operation = asyncio.create_task(
+            native_receiver._resolve_transport(selected, ingress)
+            if stage == "activation" else native_receiver.PublicObserver(
+                native_receiver._transport(selected, ingress), ["/fixed/owner"], descriptor,
+            )()
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            operation.cancel()
+            await asyncio.sleep(0)
+            assert not operation.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(operation, 2)
+        assert launches and len(launches) == 1
+        assert retired == [True]
 
     asyncio.run(exercise())
 

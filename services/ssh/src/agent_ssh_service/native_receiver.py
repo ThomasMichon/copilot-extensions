@@ -77,13 +77,14 @@ class NativeReceiverConfig(ServiceConfig):
 def _transport(config: NativeReceiverConfig, ingress: Document) -> Any:
     from agent_ssh import gateway_authorization, gateway_sshd
     from ssh_manager.config_sources import SSHProfileSource
+    from .local_service import _launch_cwd
 
     selected = config.to_dict()["transport"]
     profile = absolute(selected["ssh_config"])
     gateway_authorization._private(profile, directory=False)
     source = SSHProfileSource(
         selected["host_alias"], config_file=str(profile), resolve_timeout=10,
-        resolve_cwd=config.to_dict()["data_dir"],
+        resolve_cwd=str(_launch_cwd(absolute(config.to_dict()["data_dir"]))),
     ).get_ssh_config()
     transport, public = _frozen_transport(config, ingress, source)
     gateway_sshd._host_key({
@@ -192,12 +193,14 @@ async def _transport_probe(arguments: list[str], cwd: str) -> bytes:
     from agent_procutil import spawn_in_kill_on_close_job
     from agent_ssh import gateway_sshd
     from agent_ssh.gateway_receiver import _settle
+    from ssh_manager.profile_probe import _settle as _settle_probe
+    from .local_service import _launch_cwd
     from ssh_manager.process import (
         redirected_ssh_env, ssh_subprocess_kwargs,
     )
 
     spawning = asyncio.create_task(spawn_in_kill_on_close_job(
-        *arguments, require_job=True, cwd=cwd,
+        *arguments, require_job=True, cwd=str(_launch_cwd(absolute(cwd))),
         env=redirected_ssh_env(gateway_sshd._process_environment(), windows=os.name == "nt"),
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, **ssh_subprocess_kwargs(),
@@ -232,7 +235,10 @@ async def _transport_probe(arguments: list[str], cwd: str) -> bytes:
         return bytes(output)
     finally:
         if process is not None:
-            await _settle(asyncio.create_task(_retire_probe(process, tasks, job)))
+            await _settle_probe(
+                asyncio.create_task(_retire_probe(process, tasks, job)),
+                preserve_cancellation=True,
+            )
 
 
 async def _resolve_transport(config: NativeReceiverConfig, ingress: Document) -> Any:
@@ -302,6 +308,7 @@ class PublicObserver:
         from ssh_manager.process import take_process_job
         from ssh_manager.proxy import create_ssh_subprocess, ssh_process_env
         from agent_ssh.gateway_receiver import _settle
+        from ssh_manager.profile_probe import _settle as _settle_probe
 
         arguments = build_remote_exec_args(
             self.transport, shlex.join([*self.command, *command]),
@@ -351,7 +358,10 @@ class PublicObserver:
             return bytes(stdout)
         finally:
             if process is not None:
-                await _settle(asyncio.create_task(_retire_probe(process, tasks, job)))
+                await _settle_probe(
+                    asyncio.create_task(_retire_probe(process, tasks, job)),
+                    preserve_cancellation=True,
+                )
 
     async def __call__(self) -> Any:
         from agent_ssh.gateway_native import NativeGateway

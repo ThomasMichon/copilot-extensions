@@ -291,6 +291,10 @@ pipe readers and proxy cleanup after a retirement refusal. The same owner
 retries cleanup before another observation or lease release. Transient cleanup
 failure during membership refresh is retried before the next validation probe,
 so membership can catch up without restarting the receiver.
+Cancellation first received during successful cleanup is restored after that
+cleanup joins, before another key probe or public read can start. Windows
+activation and replacement-preflight probes use the existing short working
+directory fallback for long data paths; the configured state directory is unchanged.
 This source integration does not itself prepare
 a synchronized handoff, install a provider, register logon activation, admit
 a machine or prove the complete one-command fresh-machine flow.
