@@ -131,11 +131,15 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
 
 
 def _default_engine_port() -> int:
-    """Resolve the engine port without parsing a shadowed legacy value."""
+    """Resolve the engine port; ignore malformed values only in the legacy fallback."""
     current = os.environ.get("AGENT_INDEX_ENGINE_PORT", "")
     if current.strip():
         return _int_env("AGENT_INDEX_ENGINE_PORT", 8421)
-    return _int_env("AGENT_INDEX_PORT", 8421)
+    legacy = os.environ.get("AGENT_INDEX_PORT", "")
+    try:
+        return int(legacy) if legacy.strip() else 8421
+    except ValueError:
+        return 8421
 
 
 def _default_device() -> str:

@@ -170,12 +170,15 @@ def _pid_file(home: Path | None = None) -> Path:
 def engine_endpoint() -> tuple[str, int]:
     """(host, port) the engine daemon binds/serves on."""
     host = os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
-    port_value = (
-        os.environ.get("AGENT_INDEX_ENGINE_PORT", "").strip()
-        or os.environ.get("AGENT_INDEX_PORT", "").strip()
-        or "8421"
-    )
-    port = int(port_value)
+    current_port = os.environ.get("AGENT_INDEX_ENGINE_PORT", "").strip()
+    if current_port:
+        port = int(current_port)
+    else:
+        legacy_port = os.environ.get("AGENT_INDEX_PORT", "").strip()
+        try:
+            port = int(legacy_port) if legacy_port else 8421
+        except ValueError:
+            port = 8421
     return host, port
 
 

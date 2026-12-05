@@ -31,12 +31,16 @@ if [[ "$mode" == engine ]]; then
     legacy_port="${AGENT_INDEX_PORT:-}"
     if [[ -z "${engine_port//[[:space:]]/}" ]]; then
         if [[ -n "${legacy_port//[[:space:]]/}" ]]; then
-            AGENT_INDEX_ENGINE_PORT="$legacy_port"
+            if [[ "$legacy_port" =~ ^[[:space:]]*[+-]?[0-9]+[[:space:]]*$ ]]; then
+                AGENT_INDEX_ENGINE_PORT="$legacy_port"
+            else
+                AGENT_INDEX_ENGINE_PORT=8421
+            fi
         else
             AGENT_INDEX_ENGINE_PORT=8421
         fi
     fi
-    export AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
+    export AGENT_INDEX_ENGINE_PORT AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
 fi
 AGENT_RT_PY=""
 if [[ "$mode" == engine && ! -e "$root/current-version" &&
