@@ -439,6 +439,55 @@ def test_global_local_plugin_is_active(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_explicit_copilot_home_selects_its_settings_and_installed_payload(
+    tmp_path: Path, enabled: bool,
+) -> None:
+    user = tmp_path / "user"
+    selected_home = tmp_path / "cli-state"
+    selected = selected_home / "installed-plugins" / "local" / "demo"
+    _write_json(selected / "plugin.json", {"name": "demo"})
+    _write_json(selected_home / "settings.json", {"enabledPlugins": {"demo@local": enabled}})
+    _installed(user, "local", "demo")
+    _write_json(user / ".copilot" / "settings.json", {"enabledPlugins": {"demo@local": True}})
+
+    report = resolve_active_plugins(
+        home=user, copilot_home=selected_home, include_projects=False,
+    )
+    assert report.authority is ScanAuthority.COMPLETE
+    assert set(report.active) == ({"demo@local"} if enabled else set())
+    if enabled:
+        assert report.active["demo@local"].root_for_scope("global") == selected.resolve()
+    assert resolve_active_plugins(
+        home=user, include_projects=False,
+    ).active["demo@local"].root != selected.resolve()
+
+
+def test_explicit_copilot_home_resolves_relative_marketplace_without_moving_user_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = tmp_path / "user"
+    selected_home = tmp_path / "cli-state"
+    plugin = _plugin(selected_home, "local", "demo")
+    _write_json(selected_home / "settings.json", {
+        "enabledPlugins": {"demo@local": True},
+        "extraKnownMarketplaces": {
+            "local": {"source": {"source": "directory", "path": "./.ai"}},
+        },
+    })
+    visited = []
+
+    def projects(root: Path) -> tuple[list[tuple[str, Path]], list[Any], ScanAuthority]:
+        visited.append(root)
+        return [], [], ScanAuthority.COMPLETE
+
+    monkeypatch.setattr(resolver, "_verified_project_roots", projects)
+    report = resolve_active_plugins(home=user, copilot_home=selected_home)
+    assert visited == [user / ".agent-worktrees"]
+    assert report.authority is ScanAuthority.COMPLETE
+    assert report.active["demo@local"].root_for_scope("global") == plugin
+
+
 def test_global_only_resolution_does_not_visit_project_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

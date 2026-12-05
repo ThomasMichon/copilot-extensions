@@ -600,6 +600,14 @@ directory this process can create and write to.
   and competing-sender checks remain mandatory. A failed join or lost binding
   never falls back or reconnects. Ordinary receiving does not select this
   optional contract automatically.
+  The ordinary Driver application also rechecks an explicit global selection
+  against the native CLI's actual `COPILOT_HOME` before host dispatch. It
+  requires complete activation evidence and one clean globally enabled Driver
+  source. Disabled, ambiguous or uncertain settings and a changed selected
+  generation refuse without starting the host. This check does not enable a
+  plugin, install a generation or add global prerequisites to ordinary and
+  `driver-native-v1` launches. The standalone pre-uv receiver does not gain
+  this application-side check.
 - [`extensions/agent-remote-driver/driver-server.mjs`](extensions/agent-remote-driver/driver-server.mjs) --
   the dependency-free HTTP server (health/events/send/steer/abort, with a
   bounded `MAX_SSE_CLIENTS`), decoupled from the SDK so it is directly
