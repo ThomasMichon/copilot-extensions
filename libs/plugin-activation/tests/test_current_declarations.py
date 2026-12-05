@@ -48,3 +48,18 @@ def test_missing_declarations_are_read_only_absence(tmp_path: Path) -> None:
     assert result.authority is ScanAuthority.ABSENT
     assert result.settings.enabled == {}
     assert list(tmp_path.iterdir()) == []
+
+
+def test_selected_cli_home_and_plugin_names_narrow_declarations(tmp_path: Path) -> None:
+    home, state, repo = tmp_path / "home", tmp_path / "cli-state", tmp_path / "repo"
+    write(home / ".copilot" / "settings.json", {"enabledPlugins": {"ignored@remote": True}})
+    write(state / "settings.json", {
+        "enabledPlugins": {"sample@remote": True, "other@remote": True},
+        "extraKnownMarketplaces": {"remote": {"source": {"source": "github", "repo": "a/b"}}},
+    })
+    result = current_declarations(
+        home=home, project_root=repo, copilot_home=state, plugin_names=("sample",),
+    )
+    assert result.authority is ScanAuthority.COMPLETE
+    assert result.settings.enabled == {"sample@remote": True}
+    assert result.marketplace_bases == {"remote": state}
