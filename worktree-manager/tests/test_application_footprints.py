@@ -119,9 +119,11 @@ def source_tree(root: Path, rows: list[tuple[str, str]]) -> Path:
 
 def opt_in(value: str | None) -> None:
     selector = Path.home() / ".copilot-extensions" / "install-footprint"
-    if value is not None:
-        selector.parent.mkdir(parents=True, exist_ok=True)
-        selector.write_text(value, encoding="utf-8")
+    if value is None:
+        selector.unlink(missing_ok=True)
+        return
+    selector.parent.mkdir(parents=True, exist_ok=True)
+    selector.write_text(value, encoding="utf-8")
 
 
 def test_plan_selects_dependency_closure_without_touching_installation(tmp_path: Path) -> None:
@@ -215,7 +217,7 @@ def test_read_bound_holds_when_a_file_grows_after_stat(
 
     def stale_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
         info = real_stat(self, follow_symlinks=follow_symlinks)
-        if self != record:
+        if self != record or not follow_symlinks:
             return info
         fields = list(info)
         fields[6] = 0
@@ -732,7 +734,7 @@ def test_source_plan_reads_each_published_app_and_never_orders_dependencies(tmp_
     {"runtime_version": "1.0.0+source.other"}, {"package_version": "9.9.9"},
     {"source_commit": "d" * 40}, {"assembly_hash": "d" * 64}, {"source_tree": "b"},
     {"source_commit": None}, {"extra": True},
-    "setup", "state", "missing-field", "project-version",
+    "setup", "state", "missing-field", "project-version", "stray-file",
 ])
 def test_source_plan_refuses_an_unqualified_app_before_copy(
     tmp_path: Path, fault: dict[str, object] | str,
@@ -748,6 +750,8 @@ def test_source_plan_refuses_an_unqualified_app_before_copy(
     elif fault == "missing-field":
         del record["assembly_hash"]
         declaration.write_text(json.dumps(record), encoding="utf-8")
+    elif fault == "stray-file":
+        (tree / "apps" / "README.md").write_text("not an application\n", encoding="utf-8")
     elif fault == "project-version":
         (app / "pyproject.toml").write_text('[project]\nname = "example"\nversion = "1.0.1"\n', encoding="utf-8")
     else:

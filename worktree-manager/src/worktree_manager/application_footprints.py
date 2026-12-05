@@ -248,7 +248,7 @@ def _require_opt_in() -> None:
             "source-form application installation is opt-in: write 'new' to "
             f"{path} (the legacy installation remains the default)"
         )
-    raise ValueError("invalid install footprint selector")
+    raise ValueError(f"invalid install footprint selector {path}: expected 'new' or 'legacy'")
 
 
 def plan_source(
@@ -260,7 +260,13 @@ def plan_source(
     from .self_install import _runtime_installer
 
     directory = _ordinary(tree / "apps")
-    names = sorted(entry.name for entry in os.scandir(directory))
+    names: list[str] = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                raise ValueError(f"source application entry must be a directory: {entry.name}")
+            names.append(entry.name)
+    names.sort()
     if not 0 < len(names) <= 64:
         raise ValueError("source application tree must contain between 1 and 64 applications")
     source_identity = _runtime_installer().runtime_source
