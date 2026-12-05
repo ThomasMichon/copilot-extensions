@@ -474,6 +474,389 @@ def test_declaring_another_application_does_not_change_the_manager_output(
     assert _tree(candidate / "apps/worktree-manager") == _tree(alone / "apps/worktree-manager")
 
 
+def _add_sibling_application(candidate: Path) -> None:
+    """A first-party project the emitted application cannot carry, and one it does carry."""
+    _write(candidate, "plugins/agent-sibling/pyproject.toml", '[project]\nname = "agent-sibling"\nversion = "1"\n')
+    _write(candidate, "libs/alpha-lib/pyproject.toml", '[project]\nname = "alpha-lib"\nversion = "1"\n')
+
+
+def test_integration_extras_naming_a_sibling_application_are_emptied_not_removed(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text() + (
+        '[project.optional-dependencies]\n'
+        'fleet = ["Agent_Sibling[x]>=1; sys_platform == \'win32\'", "requests"]\n'
+        'only = ["agent-sibling"]\n'
+        'both = ["agent-example[fleet]", "agent-sibling", "alpha-lib"]\n'
+        '[dependency-groups]\ndev = ["agent-sibling", "pytest", {include-group = "extra"}]\n'
+        'extra = ["agent-sibling"]\n'
+    ))
+    before = manifest.read_bytes()
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {
+        "fleet": ["requests"], "only": [], "both": ["agent-example[fleet]", "alpha-lib"],
+    }
+    assert emitted["dependency-groups"] == {
+        "dev": ["pytest", {"include-group": "extra"}], "extra": [],
+    }
+    assert emitted["project"]["dependencies"] == ["alpha-lib"]
+    line = next(item for item in report if "agent-example" in item)
+    assert "extra:fleet:agent-sibling" in line and "group:dev:agent-sibling" in line
+    assert manifest.read_bytes() == before
+
+
+def _plugin_sibling(candidate: Path, name: str = "agent-sibling", manifest: str = "") -> Path:
+    """A plugin application with its own package, which another application may depend on."""
+    plugin = candidate / "plugins" / name
+    _write(plugin, "pyproject.toml", f'[project]\nname = "{name}"\nversion = "1"\n{manifest}')
+    _write(plugin, f"src/{name.replace('-', '_')}/__init__.py", f"NAME = '{name}'\n")
+    return plugin
+
+
+def _require(plugin: Path, *requirements: str) -> None:
+    manifest = plugin / "pyproject.toml"
+    listed = ", ".join(f'"{item}"' for item in ["alpha-lib", *requirements])
+    manifest.write_text(manifest.read_text().replace('dependencies = ["alpha-lib"]', f"dependencies = [{listed}]"))
+
+
+def _emitted(candidate: Path, name: str = "agent-example") -> dict[str, Any]:
+    return tomllib.loads((candidate / "apps" / name / "pyproject.toml").read_text())
+
+
+def test_a_base_dependency_on_a_sibling_application_carries_it_flat_inside_the_emitted_tree(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    sibling = _plugin_sibling(candidate)
+    _require(plugin, "agent_sibling>=1")
+    before, original = _tree(sibling), _tree(plugin)
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert (emitted / "libs/agent-sibling/pyproject.toml").read_bytes() == before["pyproject.toml"]
+    assert (emitted / "libs/agent-sibling/src/agent_sibling/__init__.py").read_bytes() == before[
+        "src/agent_sibling/__init__.py"
+    ]
+    assert (emitted / "libs/agent-sibling/MANIFEST.in").read_text() == "recursive-include src *\n"
+    assert _emitted(candidate)["tool"]["uv"]["sources"] == {
+        "alpha-lib": {"path": "libs/alpha"}, "agent-sibling": {"path": "libs/agent-sibling"},
+    }
+    assert "carried sibling applications: agent-sibling" in next(line for line in report if "agent-example" in line)
+    assert _tree(sibling) == before and _tree(plugin) == original
+
+
+def test_a_carried_application_gets_the_sources_for_the_first_party_projects_it_requires(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    sibling = _plugin_sibling(candidate, manifest=(
+        'dependencies = ["gamma-lib", "alpha-lib", "beta-lib"]\n'
+        '[tool.uv.sources]\ngamma-lib = {path = "libs/gamma"}\nbeta-lib = {path = "libs/beta"}\n'
+    ))
+    _write(sibling, "libs/gamma/pyproject.toml", '[project]\nname = "gamma-lib"\nversion = "1.0"\n')
+    _write(sibling, "libs/gamma/src/gamma_lib/__init__.py", "VALUE = 'gamma'\n")
+    for name in ("pyproject.toml", "src/beta_lib/__init__.py"):
+        _write(sibling, f"libs/beta/{name}", (plugin / f"libs/beta/{name}").read_text())
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert tomllib.loads((emitted / "libs/agent-sibling/pyproject.toml").read_text())["tool"]["uv"]["sources"] == {
+        "gamma-lib": {"path": "../gamma"}, "beta-lib": {"path": "../beta"}, "alpha-lib": {"path": "../alpha"},
+    }
+    assert (emitted / "libs/gamma/src/gamma_lib/__init__.py").is_file()
+    assert not (emitted / "libs/agent-sibling/libs").exists()
+    assert sorted(path.name for path in (emitted / "libs").iterdir()) == [
+        "agent-sibling", "alpha", "beta", "gamma",
+    ]
+    assert (emitted / "libs/beta/src/beta_lib/__init__.py").read_text() == "VALUE = 'beta'\n"
+    assert all(
+        sorted(path.name for path in (emitted / "libs" / name).iterdir()) == expected
+        for name, expected in (("alpha", ["pyproject.toml", "src"]), ("gamma", ["pyproject.toml", "src"]))
+    )
+
+
+def test_a_carried_application_with_a_build_script_brings_the_build_helper(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    sibling = _plugin_sibling(candidate)
+    shutil.copyfile(ROOT / "worktree-manager/setup.py", sibling / "setup.py")
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    carried = candidate / "apps/agent-example/libs/agent-sibling"
+    assert (carried / "setup.py").is_file()
+    assert (carried / "_standalone_runtime_build.py").read_bytes() == (
+        candidate / "libs/versioned-runtime/standalone_build.py"
+    ).read_bytes()
+    assert (carried / "MANIFEST.in").read_text() == (
+        "include _standalone_runtime_build.py\nrecursive-include src *\n"
+    )
+
+
+def test_an_extra_a_carried_application_selects_carries_the_sibling_it_needs(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate, manifest=(
+        '[project.optional-dependencies]\nmore = ["agent-other", "requests"]\nunused = ["agent-unused"]\n'
+    ))
+    _plugin_sibling(candidate, "agent-other")
+    _plugin_sibling(candidate, "agent-unused")
+    _require(plugin, "agent-sibling[more]")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert sorted(path.name for path in (emitted / "libs").iterdir()) == [
+        "agent-other", "agent-sibling", "alpha", "beta",
+    ]
+    assert _emitted(candidate)["tool"]["uv"]["sources"] == {
+        "alpha-lib": {"path": "libs/alpha"}, "agent-sibling": {"path": "libs/agent-sibling"},
+    }
+    carried = tomllib.loads((emitted / "libs/agent-sibling/pyproject.toml").read_text())
+    assert carried["tool"]["uv"]["sources"] == {"agent-other": {"path": "../agent-other"}}
+    assert "agent-unused" in carried["project"]["optional-dependencies"]["unused"]
+    assert "carried sibling applications: agent-other, agent-sibling" in next(
+        line for line in report if "agent-example" in line
+    )
+
+
+def test_a_carried_application_follows_its_own_base_dependencies_to_other_applications(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate, manifest='dependencies = ["agent-other"]\n')
+    _plugin_sibling(candidate, "agent-other")
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    assert sorted(path.name for path in (candidate / "apps/agent-example/libs").iterdir()) == [
+        "agent-other", "agent-sibling", "alpha", "beta",
+    ]
+
+
+def test_carried_applications_that_share_a_library_keep_one_copy_and_refuse_divergent_ones(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    manifest = (
+        'dependencies = ["beta-lib"]\n[tool.uv.sources]\nbeta-lib = {path = "libs/beta"}\n'
+    )
+    siblings = [_plugin_sibling(candidate, name, manifest) for name in ("agent-sibling", "agent-other")]
+    for sibling in siblings:
+        for name in ("pyproject.toml", "src/beta_lib/__init__.py"):
+            _write(sibling, f"libs/beta/{name}", (plugin / f"libs/beta/{name}").read_text())
+    _require(plugin, "agent-sibling", "agent-other")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert sorted(path.name for path in (emitted / "libs").iterdir()) == [
+        "agent-other", "agent-sibling", "alpha", "beta",
+    ]
+    for name in ("agent-sibling", "agent-other"):
+        assert tomllib.loads((emitted / "libs" / name / "pyproject.toml").read_text())["tool"]["uv"][
+            "sources"
+        ] == {"beta-lib": {"path": "../beta"}}
+
+    shutil.rmtree(candidate / "apps")
+    _write(siblings[1], "libs/beta/src/beta_lib/__init__.py", "VALUE = 'diverged'\n")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "the copies of beta-lib differ" in next(line for line in report if line.startswith("SKIP"))
+
+
+def test_a_sibling_name_that_two_projects_share_cannot_stand_in_for_either(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate)
+    _plugin_sibling(candidate, "agent-twin", '')
+    twin = candidate / "plugins/agent-twin/pyproject.toml"
+    twin.write_text(twin.read_text().replace("agent-twin", "agent-sibling"))
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "outside its source closure: agent-sibling" in next(line for line in report if line.startswith("SKIP"))
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
+def test_a_base_dependency_on_a_library_or_an_embedding_application_skips_only_that_application(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    original = (plugin / "pyproject.toml").read_text()
+    _write(candidate, "libs/shared-lib/pyproject.toml", '[project]\nname = "shared-lib"\nversion = "1"\n')
+    _require(plugin, "shared-lib")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "outside its source closure: shared-lib" in next(line for line in report if line.startswith("SKIP"))
+
+    shutil.rmtree(candidate / "apps", ignore_errors=True)
+    (plugin / "pyproject.toml").write_text(original)
+    _require(plugin, "copilot-extensions-worktree-manager")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "copilot-extensions-worktree-manager (it embeds its own libraries)" in next(
+        line for line in report if line.startswith("SKIP")
+    )
+
+
+def test_a_copied_library_depending_on_a_sibling_application_skips_only_that_application(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    _write(plugin, "libs/beta/pyproject.toml", (
+        '[project]\nname = "beta-lib"\nversion = "1.0"\ndependencies = ["Agent_Sibling>=1"]\n'
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "outside its source closure: agent-sibling" in next(
+        line for line in report if line.startswith("SKIP")
+    )
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
+@pytest.mark.parametrize("selected", ["alpha-lib[feature]", "Alpha_Lib[ other , feature ]"])
+def test_a_base_dependency_selecting_a_library_extra_that_needs_a_sibling_skips_only_that_application(
+    candidate: Path, selected: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    alpha = plugin / "libs/alpha/pyproject.toml"
+    alpha.write_text(alpha.read_text() + (
+        '[project.optional-dependencies]\n'
+        'feature = ["beta-lib[deep]", "alpha-lib[other]"]\nother = ["alpha-lib[feature]", "requests"]\n'
+    ))
+    beta = plugin / "libs/beta/pyproject.toml"
+    beta.write_text(beta.read_text() + '[project.optional-dependencies]\ndeep = ["Agent_Sibling>=1"]\n')
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace(
+        'dependencies = ["alpha-lib"]', f'dependencies = ["{selected}"]',
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "outside its source closure: agent-sibling" in next(
+        line for line in report if line.startswith("SKIP")
+    )
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
+def test_a_library_extra_that_needs_a_sibling_blocks_only_where_it_is_selected(
+    candidate: Path,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    alpha = plugin / "libs/alpha/pyproject.toml"
+    alpha.write_text(alpha.read_text() + '[project.optional-dependencies]\nfeature = ["agent-sibling"]\n')
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text() + (
+        '[project.optional-dependencies]\nfleet = ["alpha-lib[feature]", "requests"]\n'
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {"fleet": ["requests"]}
+    assert "extra:fleet:agent-sibling" in next(line for line in report if "agent-example" in line)
+
+
+@pytest.mark.parametrize("table", ["optional-dependencies", "dependency-groups"])
+def test_a_malformed_requirement_table_skips_only_that_application(
+    candidate: Path, table: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    prefix = "[project.optional-dependencies]" if table == "optional-dependencies" else "[dependency-groups]"
+    manifest.write_text(manifest.read_text() + f'{prefix}\nfleet = "agent-sibling"\n')
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "requirements must be lists" in next(line for line in report if line.startswith("SKIP"))
+
+
+@pytest.mark.parametrize("style", ["inline", "dotted", "multiline-inline"])
+def test_extras_and_groups_defined_inline_or_dotted_are_trimmed_in_place(
+    candidate: Path, style: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    extras = {
+        "inline": 'optional-dependencies = { fleet = ["agent-sibling", "requests"], only = ["agent-sibling"] }\n',
+        "dotted": (
+            'optional-dependencies.fleet = ["agent-sibling", "requests"]\n'
+            'optional-dependencies.only = ["agent-sibling"]\n'
+        ),
+        "multiline-inline": (
+            'optional-dependencies = { fleet = [\n    "agent-sibling",  # a [bracket] "quote"\n'
+            '    "requests",\n  ], only = ["agent-sibling"] }\n'
+        ),
+    }[style]
+    text = manifest.read_text().replace('requires-python = ">=3.11"\n', 'requires-python = ">=3.11"\n' + extras)
+    manifest.write_text('dependency-groups = { dev = ["agent-sibling", "pytest"] }\n' + text)
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {"fleet": ["requests"], "only": []}
+    assert emitted["dependency-groups"] == {"dev": ["pytest"]}
+
+
+@pytest.mark.parametrize("line", ["[Examples]", "[project.optional-dependencies]", "[[tool.uv.index]]"])
+@pytest.mark.parametrize("style", ["inline", "dotted"])
+def test_a_bracket_line_inside_a_multiline_string_is_not_a_table_header(
+    candidate: Path, style: str, line: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    extras = {
+        "inline": 'optional-dependencies = { fleet = ["agent-sibling", "requests"] }\n',
+        "dotted": 'optional-dependencies.fleet = ["agent-sibling", "requests"]\n',
+    }[style]
+    manifest.write_text(manifest.read_text().replace(
+        'requires-python = ">=3.11"\n',
+        'requires-python = ">=3.11"\n'
+        f'description = """Summary.\n{line}\nmore\n"""\n'
+        'keywords = [\n  "a",\n]\n' + extras,
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(entry.split()[0] for entry in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {"fleet": ["requests"]}
+    assert emitted["project"]["description"] == f"Summary.\n{line}\nmore\n"
+
+
+@pytest.mark.parametrize(
+    ("literal", "kept"),
+    [('"""requests ; extra == "x""""', 'requests ; extra == "x"'), ('"""requests"""""', 'requests""')],
+)
+def test_a_multiline_string_closing_after_content_quotes_does_not_swallow_adjacent_fields(
+    candidate: Path, literal: str, kept: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace(
+        'requires-python = ">=3.11"\n',
+        'requires-python = ">=3.11"\n'
+        f'optional-dependencies.fleet = ["agent-sibling", {literal}]\n'
+        'optional-dependencies.only = ["agent-sibling"]\n',
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {"fleet": [kept], "only": []}
+    assert emitted["project"]["dependencies"] == ["alpha-lib"]
+    assert "agent-example" in emitted["project"]["scripts"]
+
+
+def test_an_unrelated_malformed_project_manifest_does_not_stop_emission(candidate: Path) -> None:
+    _add_plugin_application(candidate)
+    _write(candidate, "plugins/agent-broken/pyproject.toml", 'project = "not a table"\n')
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    assert (candidate / "apps/agent-example/pyproject.toml").is_file()
+
+
 @pytest.mark.parametrize("name", ["con", "nul", "com1", "lpt0"])
 def test_source_commands_refuse_device_names_before_output(
     candidate: Path, monkeypatch: pytest.MonkeyPatch, name: str,
