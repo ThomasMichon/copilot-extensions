@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh the packaged Vault invocation contract for the native password lifetime ensure-default command.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

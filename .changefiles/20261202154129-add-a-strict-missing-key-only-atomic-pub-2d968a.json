@@ -1,0 +1,9 @@
+{
+  "comment": "Add a strict, missing-key-only atomic publisher for the native master-password lifetime default (agent-vault password-policy ensure-default), advertised as native-password-lifetime-ensure-default-v1; native registry writers share its config lock and refuse contention with a normal CLI error.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}

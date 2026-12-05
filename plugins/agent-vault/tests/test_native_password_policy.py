@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import time
 from argparse import Namespace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -249,3 +251,237 @@ def test_native_policy_on_restart_preserves_deadline_or_leaves_vault_locked(
         clock[0] = 1120.0
         successor._check_password_ttl()
         assert not successor.cli.has_password(kpdb)
+
+
+@pytest.mark.parametrize("initial", [None, "{}", '{"other": {"kept": true}}'])
+def test_ensure_default_publishes_only_missing_field(
+    native_policy: Path, initial: str | None,
+) -> None:
+    from agent_vault.cli import _main
+
+    if initial is not None:
+        native_policy.write_text(initial, encoding="utf-8")
+    before = json.loads(initial) if initial else {}
+    assert _main(["password-policy", "ensure-default", "--seconds", "28800", "--json"]) == 0
+    published = json.loads(native_policy.read_text(encoding="utf-8"))
+    assert published == {**before, "password_ttl_seconds": 28800}
+    assert not [p for p in native_policy.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+@pytest.mark.parametrize("explicit", [0, 7200])
+def test_ensure_default_preserves_explicit_value(native_policy: Path, explicit: int) -> None:
+    from agent_vault.password_lifetime import ensure_password_ttl_default
+
+    document = json.dumps({"password_ttl_seconds": explicit, "x": 1})
+    native_policy.write_text(document, encoding="utf-8")
+    result = ensure_password_ttl_default(28800)
+    assert result["status"] == "preserved" and result["value"] == explicit
+    assert native_policy.read_text(encoding="utf-8") == document
+
+
+@pytest.mark.parametrize("document", ["{", "[]", '{"password_ttl_seconds": false}'])
+def test_ensure_default_refuses_malformed_present_file(native_policy: Path, document: str) -> None:
+    from agent_vault.cli import _main
+
+    native_policy.write_text(document, encoding="utf-8")
+    assert _main(["password-policy", "ensure-default", "--seconds", "28800"]) == 1
+    assert native_policy.read_text(encoding="utf-8") == document
+
+
+def test_ensure_default_refuses_concurrent_change(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault.password_lifetime import ensure_password_ttl_default
+
+    native_policy.write_text("{}", encoding="utf-8")
+    real_dumps = json.dumps
+
+    def racing_dumps(obj: object, **kwargs: Any) -> str:
+        native_policy.write_text('{"password_ttl_seconds": 60}', encoding="utf-8")
+        return real_dumps(obj, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", racing_dumps)
+    with pytest.raises(RuntimeError, match="changed during publication"):
+        ensure_password_ttl_default(28800)
+    assert json.loads(native_policy.read_text(encoding="utf-8")) == {"password_ttl_seconds": 60}
+
+
+def test_native_writers_serialize_on_config_lock(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault.password_lifetime import ensure_password_ttl_default
+
+    native_policy.write_text('{"keep": 1}', encoding="utf-8")
+    monkeypatch.setattr(config, "NATIVE_CONFIG_LOCK_TIMEOUT", 0.2)
+    with config.native_config_lock():
+        with pytest.raises(RuntimeError, match="writer is active"):
+            ensure_password_ttl_default(28800)
+        with pytest.raises(RuntimeError, match="writer is active"):
+            config.add_vault("other", "other.kdbx")
+    assert json.loads(native_policy.read_text(encoding="utf-8")) == {"keep": 1}
+    assert ensure_password_ttl_default(28800)["status"] == "published"
+    assert json.loads(native_policy.read_text(encoding="utf-8")) == {
+        "keep": 1, "password_ttl_seconds": 28800,
+    }
+
+
+def test_ensure_default_refuses_symlinked_selection(native_policy: Path) -> None:
+    from agent_vault.password_lifetime import ensure_password_ttl_default
+
+    target = native_policy.with_name("managed.json")
+    target.write_text('{"keep": 1}', encoding="utf-8")
+    native_policy.unlink(missing_ok=True)
+    try:
+        native_policy.symlink_to(target)
+    except OSError:
+        pytest.skip("symbolic links unavailable")
+    with pytest.raises(RuntimeError, match="symbolic link"):
+        ensure_password_ttl_default(28800)
+    assert native_policy.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"keep": 1}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["vault", "add", "other", "--kpdb", "other.kdbx"],
+        ["vault", "set-default", "keep"],
+        ["vault", "remove", "keep"],
+    ],
+)
+def test_registry_commands_refuse_lock_contention_cleanly(
+    native_policy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    from agent_vault import cli
+
+    original = '{"vaults": {"keep": {"kpdb": "keep.kdbx"}}}'
+    native_policy.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(config, "NATIVE_CONFIG_LOCK_TIMEOUT", 0.2)
+    with config.native_config_lock():
+        assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert "another native configuration writer is active" in captured.err
+    assert "Traceback" not in captured.err
+    assert native_policy.read_text(encoding="utf-8") == original
+
+
+def test_ensure_default_capability_matches_parser_support(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_vault import cli
+    from agent_vault.invocation import invocation_contract
+
+    capabilities = invocation_contract()["capabilities"]
+    assert "native-password-lifetime-ensure-default-v1" in capabilities
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["password-policy", "ensure-default", "--help"])
+    assert exited.value.code == 0
+    assert "--seconds" in capsys.readouterr().out
+
+
+def test_symlinked_and_direct_selections_share_one_lock(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault.password_lifetime import ensure_password_ttl_default
+
+    target = native_policy.with_name("managed.json")
+    target.write_text('{"keep": 1}', encoding="utf-8")
+    native_policy.unlink(missing_ok=True)
+    try:
+        native_policy.symlink_to(target)
+    except OSError:
+        pytest.skip("symbolic links unavailable")
+    monkeypatch.setattr(config, "NATIVE_CONFIG_LOCK_TIMEOUT", 0.2)
+    with config.native_config_lock():
+        monkeypatch.setenv(config.CONFIG_ENV, str(target))
+        with pytest.raises(config.NativeConfigLockBusy):
+            ensure_password_ttl_default(28800)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"keep": 1}
+    assert ensure_password_ttl_default(28800)["status"] == "published"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_ensure_default_preserves_existing_file_mode(native_policy: Path) -> None:
+    from agent_vault.password_lifetime import ensure_password_ttl_default
+
+    native_policy.write_text('{"keep": 1}', encoding="utf-8")
+    native_policy.chmod(0o640)
+    assert ensure_password_ttl_default(28800)["status"] == "published"
+    assert native_policy.stat().st_mode & 0o777 == 0o640
+
+
+def test_publication_refuses_when_ownership_cannot_be_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text("{}", encoding="utf-8")
+    actual = replacement.stat()
+    source = SimpleNamespace(stat=lambda: SimpleNamespace(
+        st_uid=actual.st_uid + 1, st_gid=actual.st_gid, st_mode=0o100640,
+    ))
+
+    def refuse(*_args: object) -> None:
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(os, "chown", refuse, raising=False)
+    with pytest.raises(RuntimeError, match="cannot preserve ownership"):
+        config._preserve_access(source, replacement)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["vault", "add", "other", "--kpdb", "other.kdbx"],
+        ["vault", "set-default", "keep"],
+        ["vault", "remove", "keep"],
+    ],
+)
+def test_registry_commands_refuse_lock_setup_failure_cleanly(
+    native_policy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    from agent_vault import cli
+
+    original = '{"vaults": {"keep": {"kpdb": "keep.kdbx"}}}'
+    native_policy.write_text(original, encoding="utf-8")
+
+    @contextmanager
+    def unavailable() -> Iterator[None]:
+        raise PermissionError("lock file cannot be created")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(config, "native_config_lock", unavailable)
+    assert cli.main(argv) == 1
+    captured = capsys.readouterr()
+    assert "lock file cannot be created" in captured.err
+    assert "Traceback" not in captured.err
+    assert native_policy.read_text(encoding="utf-8") == original
+
+
+def test_non_contention_lock_failure_propagates_without_retry(
+    native_policy: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    attempts: list[int] = []
+
+    def unsupported(_fd: int, *, release: bool = False) -> None:
+        attempts.append(_fd)
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(config, "_try_lock", unsupported)
+    with pytest.raises(OSError, match="No locks available") as raised:
+        with config.native_config_lock():
+            pytest.fail("lock acquired")
+    assert not isinstance(raised.value, config.NativeConfigLockBusy)
+    assert len(attempts) == 1
