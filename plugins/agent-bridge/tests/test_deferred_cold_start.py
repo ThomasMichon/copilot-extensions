@@ -343,6 +343,17 @@ def test_shutdown_endpoint_cancels_deferred_reattach_before_releasing_claims(
         assert response.status_code == 200 and response.json()["shutting_down"] is True
         assert events == ["reattach", "reattach-cancelled", "release"]
 
+        async def late_reattach(self: SessionManager, *args: Any, **kwargs: Any) -> int:
+            events.append("late-reattach")
+            return 1
+
+        # The cancelled deferred reattach leaves the loader settled; a later
+        # request must still be refused rather than claim a released Host.
+        monkeypatch.setattr(SessionManager, "reattach_session_hosts", late_reattach)
+        refused = client.post("/api/v1/session-hosts/reattach")
+        assert refused.status_code == 503 and "shutting down" in refused.json()["detail"]
+        assert events == ["reattach", "reattach-cancelled", "release"]
+
 
 def test_deferred_load_keeps_the_event_loop_responsive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],

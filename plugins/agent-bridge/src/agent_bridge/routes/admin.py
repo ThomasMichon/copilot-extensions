@@ -145,7 +145,12 @@ async def reattach_hosts(request: Request) -> dict[str, Any] | Response:
 
     A passive instance that has not loaded sessions yet runs its deferred
     cold start here (rehydrate, then this same reattach) once it owns them.
+    Once shutdown has begun this generation's Host claims are being released,
+    so no reattach may claim another one.
     """
+    server = getattr(request.app.state, "uvicorn_server", None)
+    if getattr(request.app.state, "shutting_down", False) or getattr(server, "should_exit", False):
+        raise HTTPException(503, detail="daemon is shutting down; session-host reattach refused")
     deferred = getattr(request.app.state, "deferred_cold_start", None)
     if deferred is not None and not deferred.settled:
         if not await deferred.ensure_loaded():
