@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+import os
+import signal
 import subprocess
 import sys
 import threading
@@ -129,3 +131,57 @@ async def test_blocked_orphan_cleanup_runs_off_the_serving_loop_outside_the_tran
     finally:
         release.set()
         db.close()
+
+
+def _children(pid: int) -> list[int]:
+    found = []
+    for entry in Path("/proc").iterdir():
+        try:
+            stat = (entry / "stat").read_bytes()
+        except (OSError, ValueError):
+            continue
+        if entry.name.isdigit() and int(stat[stat.rfind(b")") + 2:].split()[1]) == pid:
+            found.append(int(entry.name))
+    return found
+
+
+def _gone(pid: int) -> bool:
+    for _ in range(500):
+        try:
+            state = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return True
+        if state[state.rfind(b")") + 2:].split()[0] == b"Z":
+            return True
+        time.sleep(0.01)
+    return False
+
+
+@pytest.mark.asyncio
+async def test_orphan_reap_also_signals_the_childs_descendants_by_identity(tmp_path: Path) -> None:
+    """MCP bridges and sub-agents under the copilot child are reaped with it, not orphaned to init."""
+    child = subprocess.Popen(["sh", "-c", "sleep 600 & wait"])
+    grandchild = 0
+    try:
+        for _ in range(500):
+            found = _children(child.pid)
+            if found:
+                grandchild = found[0]
+                break
+            time.sleep(0.01)
+        birth = diagnostics.process_start_time(child.pid)
+        assert grandchild and birth is not None
+        db, manager, sid = _orphaned(
+            tmp_path, child.pid, {"host_process_start": birth, "child_process_start": birth})
+        try:
+            await refresh_inherited_sessions(manager, lambda: True)
+            assert _exited(child)
+            assert _gone(grandchild)
+            assert HostIndex(tmp_path / "hosts" / "index.json").get(sid) is None
+        finally:
+            db.close()
+    finally:
+        child.kill()
+        child.wait()
+        if grandchild and not _gone(grandchild):
+            os.kill(grandchild, signal.SIGTERM)

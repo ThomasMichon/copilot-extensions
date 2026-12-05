@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -184,6 +185,15 @@ def reap_deleted_session_host(index: HostIndex, generation: str, record: HostRec
     with contextlib.suppress(_KeepRecord), index.retiring_current(record) as admitted:
         if not admitted:
             return False
+        # POSIX tree-kill parity with the cold-start reap: MCP bridges and sub-agents must not orphan.
+        roots = {pid for pid, _ in births}
+        descendants: dict[tuple[int, str], None] = {}
+        for root, root_birth in births:
+            assert isinstance(root_birth, str)
+            descendants.update(dict.fromkeys(
+                d for d in _identity_bound_descendants(root, root_birth) if d[0] not in roots))
+        for descendant, descendant_birth in descendants:
+            diagnostics.terminate_pid_if_identity(descendant, descendant_birth)
         for pid, birth in births:
             assert isinstance(birth, str)
             if not diagnostics.terminate_pid_if_identity(pid, birth).get("killed") \
@@ -196,6 +206,46 @@ def reap_deleted_session_host(index: HostIndex, generation: str, record: HostRec
             bridge_lock.remove_sync(record.session_id)
         return True
     return False
+
+
+def _proc_stat(pid: int) -> tuple[int, int] | None:
+    """``(ppid, start ticks)`` from one read of ``/proc/<pid>/stat``, or None."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_bytes()
+        rest = data[data.rfind(b")") + 2:].split()
+        return int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _identity_bound_descendants(pid: int, birth: str) -> list[tuple[int, str]]:
+    """Linux descendants of the verified process ``pid``, deepest first, each with its own birth identity.
+
+    Each descendant comes from a single stat read naming a parent already in the verified tree and a start
+    no earlier than that parent's, so a reused PID is never adopted; the root is re-verified afterwards.
+    Callers still signal each one only through an OS object bound to the returned birth.
+    """
+    root = _proc_stat(pid) if sys.platform.startswith("linux") else None
+    if root is None or str(root[1]) != birth:
+        return []
+    children: dict[int, list[tuple[int, int]]] = {}
+    with contextlib.suppress(OSError):
+        for entry in os.listdir("/proc"):
+            stat = _proc_stat(int(entry)) if entry.isdigit() else None
+            if stat is not None:
+                children.setdefault(stat[0], []).append((int(entry), stat[1]))
+    verified = {pid: root[1]}
+    order: list[tuple[int, str]] = []
+    queue = [pid]
+    while queue:
+        parent = queue.pop(0)
+        for child, start in children.get(parent, ()):
+            if child not in verified and start >= verified[parent]:
+                verified[child] = start
+                order.append((child, str(start)))
+                queue.append(child)
+    again = _proc_stat(pid)
+    return order[::-1] if again is not None and str(again[1]) == birth else []
 
 
 def _original_exited(pid: int, birth: str) -> bool:

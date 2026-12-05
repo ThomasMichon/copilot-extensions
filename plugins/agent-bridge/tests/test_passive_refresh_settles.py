@@ -188,6 +188,8 @@ def _spy_terminations(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str | 
         return {"killed": True, "identity_verified": True, "method": "test"}
 
     monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", terminate)
+    # Descendant reaping is covered with a real process tree in test_passive_orphan_host_reap.
+    monkeypatch.setattr(passive_maintenance, "_identity_bound_descendants", lambda _pid, _birth: [])
     return signalled
 
 
