@@ -250,6 +250,8 @@ def _project(
         else (owner_head or (next(iter(historical)) if len(historical) == 1 else None))
     )
     matching = [item for item in managed_items if _native(item) == native] if native else []
+    recorded = [item for item in matching if not _archive_history(item)]
+    matching = recorded or matching
     current: dict[str, Any] = next(
         (item["session"] for item in matching if item in active_managed), {}
     )

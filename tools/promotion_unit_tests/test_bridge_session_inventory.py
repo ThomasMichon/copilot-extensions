@@ -92,7 +92,8 @@ def test_native_workspace_assignment_supplies_scope_without_guessing_an_executio
 ) -> None:
     root = "_native_workspace_inventory"
     package(monkeypatch, root)
-    load(monkeypatch, root + ".bridge_native_activity", BRIDGE + "bridge_native_activity.py")
+    for name in ("bridge_native_activity", "bridge_observations"):
+        load(monkeypatch, root + "." + name, BRIDGE + name + ".py")
     helper = load(monkeypatch, root + ".bridge_inventory", BRIDGE + "bridge_inventory.py")
     workspace = {
         "kind": "worktree", "handle": "workspace", "project": "example",

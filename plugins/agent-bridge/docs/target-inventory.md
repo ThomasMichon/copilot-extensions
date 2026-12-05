@@ -251,6 +251,8 @@ limit; stale, unindexed or timed-out evidence leaves the source incomplete.
 The owner's observation window is not renewed by record reads or projection.
 Versioned machine metadata selects its execution machine, not its physical host;
 malformed explicit metadata retains history with an unknown machine and liveness.
+Joined history preserves the retained managed record's identity, hosting mode,
+transport, title and terminal state.
 `archived: true` requires confirmed
 negative liveness; unknown liveness remains `live: null` and `archived: false`.
 Failed owner reads make the source incomplete, not an empty result. Archived rows

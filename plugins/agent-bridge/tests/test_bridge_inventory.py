@@ -578,6 +578,57 @@ def test_retained_terminal_history_is_classified_without_changing_default_roster
     assert archive_row["status"] == "dormant"
 
 
+@pytest.mark.parametrize(("status", "mode"), [("stopped", "cli"), ("ended", "acp")])
+@pytest.mark.parametrize("owner_current", [True, False])
+def test_archive_history_preserves_joined_managed_metadata(
+    status: str, mode: str, owner_current: bool,
+) -> None:
+    observation = {
+        "completeness": "complete" if owner_current else "incomplete",
+        "freshness": "fresh" if owner_current else "stale",
+    }
+    history: dict[str, Any] = {
+        "kind": "managed", "handle": "native-retained", "sources": ["worktree_history"],
+        "worktree_observation": observation,
+        "archive_worktree": {
+            "id": "removed", "path": "/work/removed", "machine": "host-a",
+            "archive_record": True, "session_lock_live": False,
+            "last_session_id": "native-retained",
+        },
+        "session": {
+            "durable_session_id": "native-retained", "worktree_id": "removed",
+            "project": "demo", "machine": "host-a", "target_dir": "/work/removed",
+            "status": "retained", "session_live": None, "read_only": True,
+        },
+    }
+    managed = {
+        "kind": "managed", "handle": "managed-retained", "sources": ["managed"],
+        "session": {
+            **history["session"], "session_id": "managed-retained",
+            "acp_session_id": "native-retained", "status": status, "mode": mode,
+            "read_only": status == "ended", "target_type": "ssh", "target_host": "ssh-route",
+            "name": "Retained conversation",
+        },
+    }
+    report = project_bridges(
+        [history, managed],
+        {
+            "managed": {"availability": "available"},
+            "archived_history": {"availability": "available" if owner_current else "unavailable"},
+        },
+        include_archived=True,
+    )
+    (row,) = report["bridges"]
+    assert row["session_id"] == "native-retained"
+    assert row["retained_managed_session_id"] == "managed-retained"
+    assert row["hosting"] == mode
+    assert row["transport"] == "ssh" and row["transport_host"] == "ssh-route"
+    assert row["title"] == "Retained conversation"
+    assert row["live"] is False and row["archived"] is True
+    assert row["control"] == "unavailable"
+    assert report["complete"] is owner_current
+
+
 def test_archive_lookup_keeps_native_history_without_worktree_id() -> None:
     history = {
         "kind": "managed",
