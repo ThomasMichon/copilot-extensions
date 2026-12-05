@@ -351,6 +351,7 @@ copy	libs/update-driver/src/update_driver/_explicit.py	libs/update-driver/src/up
 copy	libs/update-driver/src/update_driver/_invocation.py	libs/update-driver/src/update_driver/_invocation.py
 copy	libs/update-driver/src/update_driver/_runner.py	libs/update-driver/src/update_driver/_runner.py
 copy	libs/update-driver/src/update_driver/_self_wait.py	libs/update-driver/src/update_driver/_self_wait.py
+copy	libs/update-driver/src/update_driver/_sqlite.py	libs/update-driver/src/update_driver/_sqlite.py
 copy	libs/update-driver/src/update_driver/authority.py	libs/update-driver/src/update_driver/authority.py
 copy	libs/update-driver/src/update_driver/boot.py	libs/update-driver/src/update_driver/boot.py
 copy	libs/update-driver/src/update_driver/core.py	libs/update-driver/src/update_driver/core.py
@@ -370,6 +371,7 @@ copy	libs/update-driver/src/update_driver/participant.py	libs/update-driver/src/
 copy	libs/update-driver/src/update_driver/pending_updates.py	libs/update-driver/src/update_driver/pending_updates.py
 copy	libs/update-driver/src/update_driver/recovery.py	libs/update-driver/src/update_driver/recovery.py
 copy	libs/update-driver/src/update_driver/windows_broker.py	libs/update-driver/src/update_driver/windows_broker.py
+copy	libs/update-driver/tests/authority_fixtures.py	libs/update-driver/tests/authority_fixtures.py
 copy	libs/update-driver/tests/conftest.py	libs/update-driver/tests/conftest.py
 copy	libs/update-driver/tests/fixture_first_use_foreground.py	libs/update-driver/tests/fixture_first_use_foreground.py
 copy	libs/update-driver/tests/fixture_foundation_builder.py	libs/update-driver/tests/fixture_foundation_builder.py
@@ -441,6 +443,7 @@ copy	libs/update-driver/tests/test_settled_failure_process.py	libs/update-driver
 copy	libs/update-driver/tests/test_settlement.py	libs/update-driver/tests/test_settlement.py
 copy	libs/update-driver/tests/test_source_import_mapping.py	libs/update-driver/tests/test_source_import_mapping.py
 copy	libs/update-driver/tests/test_source_removal.py	libs/update-driver/tests/test_source_removal.py
+copy	libs/update-driver/tests/test_sqlite_paths.py	libs/update-driver/tests/test_sqlite_paths.py
 copy	libs/update-driver/tests/test_vault_selection_context.py	libs/update-driver/tests/test_vault_selection_context.py
 copy	libs/update-driver/tests/test_windows_broker.py	libs/update-driver/tests/test_windows_broker.py
 copy	libs/update-driver/tests/test_windows_directory.py	libs/update-driver/tests/test_windows_directory.py

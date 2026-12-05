@@ -79,7 +79,7 @@ cadence limits follow the implementation review rather than this proposal.
 
 ## Implementation sequence
 
-- [ ] Land this ownership/consent amendment and its vision update through review.
+- [x] Land this ownership/consent amendment and its vision update through review.
 - [ ] Resolve installation scope, existing updater invocation, authentication,
   process lifetime, locks and update telemetry in their existing owners before
   adding interfaces. Reuse those primitives rather than another installer.
@@ -139,3 +139,21 @@ Native startup changes, exact cadence, credentials, legacy-owner retirement,
 service impact and rollback must pass the adopter's own approval flow before
 enabling anything. The parent Plan and Validation Plan remain the broader
 source-managed campaign's completion gate.
+
+### Qualification granularity
+
+The opt-in process qualification scenario and its observer/identity regression
+tests are a separate delivery unit from the default-off implementation.
+Native acceptance remains open until that rig and its results pass review;
+implementation-unit success does not qualify native startup or installed state.
+The scenario separates handover/cadence, failed-successor and native signal-drain
+cases, with independently bounded preparation, observer sensitivity and final
+preservation. Keep the venue's timeout/resource ceilings and any independent
+aggregate limit; do not extend a deadline to accommodate a combined run or leave
+a worker alive across job boundaries.
+
+Case-routing tests use fakes without native APIs, subprocesses or sleeps.
+Actual process lifetime and the genuine 300-second cadence belong only in the
+explicit native integration cases. Their reports expose scope, intentional
+wait and elapsed case cost; a subset pass cannot close the complete native
+matrix or real installation/adoption gates.

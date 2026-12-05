@@ -50,6 +50,21 @@ def _import_suffix(path: Path) -> str:
     return suffix
 
 
+def project_import_paths(
+    root: Path, files: tuple[str, ...], owns: Callable[[str], bool],
+) -> list[str]:
+    imports = {str(root), str(root / "libs" / "installer-engine")}
+    selected: set[str] = set()
+    for file in files:
+        parts = file.split("/")
+        if "src" in parts:
+            source = str(root.joinpath(*parts[:parts.index("src") + 1]))
+            imports.add(source)
+            if owns(file):
+                selected.add(source)
+    return sorted(selected) + sorted(imports - selected)
+
+
 def _run(argv: list[str], root: Path, *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",

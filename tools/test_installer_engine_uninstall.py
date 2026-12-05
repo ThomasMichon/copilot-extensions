@@ -779,7 +779,8 @@ def installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     )
     origin = REPO / "plugins" / "agent-bridge" / "scripts"
     shutil.copytree(origin / "installation-context", scripts / "installation-context")
-    for name in (*MODULE.RUNTIME_MODULES, "command_binding.py", "command_lifecycle.py"):
+    for name in (*sorted(path.name for path in origin.glob("versioned_runtime*.py")),
+                 "command_binding.py", "command_lifecycle.py"):
         shutil.copyfile(origin / name, scripts / name)
     (payload / "pyproject.toml").write_text(
         '[project]\nname="agent-bridge"\nversion="1.0.0"\n', encoding="utf-8",

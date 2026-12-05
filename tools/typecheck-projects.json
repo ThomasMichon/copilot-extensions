@@ -24,6 +24,7 @@
         "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_imports.py",
         "tools/test_typecheck_programs.py",
         "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",
@@ -189,8 +190,16 @@
         "libs/installer-engine",
         "libs/versioned-runtime"
       ],
-      "exclude": [],
+      "exclude": ["libs/installer-engine/installer_engine.py"],
       "level": "pending"
+    },
+    {
+      "name": "lib-installer-engine-core",
+      "include": ["libs/installer-engine/installer_engine.py"],
+      "import_roots": ["libs/installer-engine", "libs/versioned-runtime"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "lib-installer-readiness",
@@ -349,8 +358,15 @@
       "include": [
         "libs/update-driver"
       ],
-      "exclude": [],
+      "exclude": ["libs/update-driver/scripts/installer_engine.py"],
       "level": "pending"
+    },
+    {
+      "name": "lib-update-driver-installer",
+      "include": ["libs/update-driver/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "lib-update-telemetry",
@@ -428,7 +444,7 @@
       "include": [
         "plugins/agent-bridge"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-bridge/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-bridge-requirements.txt",
       "import_roots": [
@@ -438,13 +454,27 @@
       ]
     },
     {
+      "name": "agent-bridge-installer",
+      "include": ["plugins/agent-bridge/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
+    },
+    {
       "name": "agent-codespaces",
       "requirements": "tools/typecheck-build-requirements.txt",
       "include": [
         "plugins/agent-codespaces"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-codespaces/scripts/installer_engine.py"],
       "level": "pending"
+    },
+    {
+      "name": "agent-codespaces-installer",
+      "include": ["plugins/agent-codespaces/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-conduct-guidance",
@@ -463,53 +493,95 @@
       "include": [
         "plugins/agent-containers"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-containers/scripts/installer_engine.py"],
       "level": "pending"
+    },
+    {
+      "name": "agent-containers-installer",
+      "include": ["plugins/agent-containers/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-dispatch",
       "include": [
         "plugins/agent-dispatch"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-dispatch/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-dispatch-requirements.txt"
+    },
+    {
+      "name": "agent-dispatch-installer",
+      "include": ["plugins/agent-dispatch/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-index",
       "include": [
         "plugins/agent-index"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-index/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-service-index-requirements.txt"
+    },
+    {
+      "name": "agent-index-installer",
+      "include": ["plugins/agent-index/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-logger",
       "include": [
         "plugins/agent-logger"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-logger/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-yaml-requirements.txt"
+    },
+    {
+      "name": "agent-logger-installer",
+      "include": ["plugins/agent-logger/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-machines",
       "include": [
         "plugins/agent-machines"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-machines/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-yaml-requirements.txt"
+    },
+    {
+      "name": "agent-machines-installer",
+      "include": ["plugins/agent-machines/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-mcp",
       "include": [
         "plugins/agent-mcp"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-mcp/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-yaml-requirements.txt"
+    },
+    {
+      "name": "agent-mcp-installer",
+      "include": ["plugins/agent-mcp/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-pull-requests",
@@ -520,9 +592,16 @@
       "include": [
         "plugins/agent-pull-requests"
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-pull-requests/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-service-ssh-requirements.txt"
+    },
+    {
+      "name": "agent-pull-requests-installer",
+      "include": ["plugins/agent-pull-requests/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-remote-driver",
@@ -548,9 +627,16 @@
         "plugins/agent-ssh"
       ],
       "import_roots": ["tools"],
-      "exclude": [],
+      "exclude": ["plugins/agent-ssh/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-runner-requirements.txt"
+    },
+    {
+      "name": "agent-ssh-installer",
+      "include": ["plugins/agent-ssh/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-vault",
@@ -562,6 +648,7 @@
         "plugins/agent-vault",
         "plugins/agent-vault/scripts",
         "libs/agent-procutil/src",
+        "libs/update-driver/src",
         "libs/single-instance-lease/src",
         "libs/zdd/src"
       ],
@@ -576,9 +663,16 @@
           ]
         }
       ],
-      "exclude": [],
+      "exclude": ["plugins/agent-vault/scripts/installer_engine.py"],
       "level": "pending",
       "requirements": "tools/typecheck-service-ssh-requirements.txt"
+    },
+    {
+      "name": "agent-vault-installer",
+      "include": ["plugins/agent-vault/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "agent-worktrees",
@@ -587,7 +681,8 @@
         "plugins/agent-worktrees"
       ],
       "exclude": [
-        "plugins/agent-worktrees/scripts/_runtime_admission"
+        "plugins/agent-worktrees/scripts/_runtime_admission",
+        "plugins/agent-worktrees/scripts/installer_engine.py"
       ],
       "level": "pending",
       "import_roots": [
@@ -631,7 +726,9 @@
           ]
         }
       ],
-      "exclude": [],
+      "exclude": [
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine"
+      ],
       "level": "pending",
       "requirements": "tools/typecheck-worktrees-requirements.txt",
       "additional_python_versions": [
@@ -652,6 +749,35 @@
       ]
     },
     {
+      "name": "agent-worktrees-admission-engine",
+      "include": ["plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine"],
+      "additional_python_versions": ["3.11"],
+      "import_roots": [
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime"
+      ],
+      "exclude": ["plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine/installer_engine.py"],
+      "level": "pending"
+    },
+    {
+      "name": "agent-worktrees-admission-engine-core",
+      "include": ["plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine/installer_engine.py"],
+      "import_roots": [
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
+        "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime"
+      ],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
+    },
+    {
+      "name": "agent-worktrees-installer",
+      "include": ["plugins/agent-worktrees/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
+    },
+    {
       "name": "ai-attribution",
       "include": [
         "plugins/ai-attribution"
@@ -664,8 +790,15 @@
       "include": [
         "plugins/budget-guidance"
       ],
-      "exclude": [],
+      "exclude": ["plugins/budget-guidance/scripts/installer_engine.py"],
       "level": "pending"
+    },
+    {
+      "name": "budget-guidance-installer",
+      "include": ["plugins/budget-guidance/scripts/installer_engine.py"],
+      "exclude": [],
+      "level": "pending",
+      "python_version": "3.11"
     },
     {
       "name": "context-handoff",
@@ -811,6 +944,7 @@
         "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_imports.py",
         "tools/test_typecheck_programs.py",
         "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",
@@ -843,6 +977,7 @@
         "worktree-manager/tests/production_picker",
         "worktree-manager/tests/native"
       ],
+      "python_version": "3.11",
       "requirements": "tools/typecheck-manager-requirements.txt"
     }
   ]
