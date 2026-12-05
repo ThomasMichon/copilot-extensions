@@ -51,6 +51,12 @@ def _powershell() -> str | None:
     return shutil.which("pwsh")
 
 
+def _required_powershell() -> str:
+    powershell = _powershell()
+    assert powershell
+    return powershell
+
+
 def _producers() -> list[Path]:
     if os.name == "nt":
         powershell = _powershell()
@@ -103,7 +109,7 @@ def _run(
     env_overrides: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     if producer.suffix == ".ps1":
-        command = [_powershell(), "-NoProfile", "-File", str(producer)]
+        command = [_required_powershell(), "-NoProfile", "-File", str(producer)]
     else:
         command = ["bash", str(producer)]
     assert all(command)
@@ -127,7 +133,8 @@ def _run(
 def _context(result: subprocess.CompletedProcess[bytes]) -> str:
     payload = json.loads(result.stdout)
     assert set(payload) == {"additionalContext"}
-    return payload["additionalContext"]
+    context: str = payload["additionalContext"]
+    return context
 
 
 def _check_adoption(
@@ -140,7 +147,7 @@ def _check_adoption(
 ) -> subprocess.CompletedProcess[bytes]:
     if producer.suffix == ".ps1":
         command = [
-            _powershell(),
+            _required_powershell(),
             "-NoProfile",
             "-File",
             str(producer),
@@ -334,7 +341,7 @@ def test_read_only_probe_requires_authoritative_local_checkout(
         if producer.suffix == ".ps1":
             positional = subprocess.run(
                 [
-                    _powershell(),
+                    _required_powershell(),
                     "-NoProfile",
                     "-File",
                     str(producer),
@@ -346,7 +353,7 @@ def test_read_only_probe_requires_authoritative_local_checkout(
             )
             abbreviated = subprocess.run(
                 [
-                    _powershell(),
+                    _required_powershell(),
                     "-NoProfile",
                     "-File",
                     str(producer),
@@ -466,7 +473,7 @@ def test_read_only_probe_rejects_fifo_without_blocking(tmp_path: Path) -> None:
     _commit(repo)
     config = repo / CONFIG
     config.unlink()
-    os.mkfifo(config)
+    getattr(os, "mkfifo")(config)  # noqa: B009
     for producer in _producers():
         environment = {"OS": "Windows_NT"} if producer.suffix == ".ps1" else None
         assert _check_adoption(
@@ -484,7 +491,7 @@ def test_session_policy_rejects_fifo_without_blocking(tmp_path: Path) -> None:
     )
     config = repo / CONFIG
     config.unlink()
-    os.mkfifo(config)
+    getattr(os, "mkfifo")(config)  # noqa: B009
     for producer in _producers():
         result = _run(producer, repo)
         assert result.stdout == b"{}"

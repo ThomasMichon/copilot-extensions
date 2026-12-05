@@ -51,7 +51,8 @@ def _powershell() -> str:
 
 def _hooks(event: str) -> list[dict[str, object]]:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
-    return hooks["hooks"][event]
+    event_hooks: list[dict[str, object]] = hooks["hooks"][event]
+    return event_hooks
 
 
 def _rule(rule_id: str) -> str:
@@ -64,7 +65,7 @@ def _rule(rule_id: str) -> str:
     return text
 
 
-def test_session_guidance_rule_points_to_hook_written_file():
+def test_session_guidance_rule_points_to_hook_written_file() -> None:
     projections = json.loads(
         (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
     )
@@ -129,7 +130,7 @@ def _powershell_wrapper(command: str, script: Path) -> str:
     return f"$s = '{escaped}'; {command[wrapper_start:]}"
 
 
-def test_bash_hooks_emit_empty_context_when_runtime_scripts_are_absent(tmp_path: Path):
+def test_bash_hooks_emit_empty_context_when_runtime_scripts_are_absent(tmp_path: Path) -> None:
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
     home.mkdir()
@@ -141,7 +142,7 @@ def test_bash_hooks_emit_empty_context_when_runtime_scripts_are_absent(tmp_path:
         assert result.stdout == "{}"
 
 
-def test_bash_session_end_hook_succeeds_when_runtime_script_is_absent(tmp_path: Path):
+def test_bash_session_end_hook_succeeds_when_runtime_script_is_absent(tmp_path: Path) -> None:
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
     home.mkdir()
@@ -152,7 +153,7 @@ def test_bash_session_end_hook_succeeds_when_runtime_script_is_absent(tmp_path: 
     assert result.stdout == ""
 
 
-def test_bash_session_end_transport_remains_best_effort(tmp_path: Path):
+def test_bash_session_end_transport_remains_best_effort(tmp_path: Path) -> None:
     for index, hook in enumerate(_hooks("sessionStart") + _hooks("sessionEnd")):
         home = tmp_path / str(index) / "home"
         cwd = tmp_path / str(index) / "cwd"
@@ -167,7 +168,7 @@ def test_bash_session_end_transport_remains_best_effort(tmp_path: Path):
         assert result.returncode == 0
 
 
-def test_bash_lifecycle_hook_is_one_bounded_client():
+def test_bash_lifecycle_hook_is_one_bounded_client() -> None:
     commands = [
         str(hook["bash"])
         for hook in _hooks("sessionStart")
@@ -177,7 +178,7 @@ def test_bash_lifecycle_hook_is_one_bounded_client():
     assert "sessionStart" in commands[0]
 
 
-def test_register_session_bash_coalesces_command_catalog(tmp_path: Path):
+def test_register_session_bash_coalesces_command_catalog(tmp_path: Path) -> None:
     home = tmp_path / "home"
     bin_dir = home / ".agent-worktrees" / "bin"
     plugin_root = tmp_path / "plugin"
@@ -353,7 +354,7 @@ def test_register_session_bash_coalesces_command_catalog(tmp_path: Path):
     assert json.loads(changed_version.stdout) == {}
 
 
-def test_register_session_bash_fails_open_when_merge_python_breaks(tmp_path: Path):
+def test_register_session_bash_fails_open_when_merge_python_breaks(tmp_path: Path) -> None:
     home = tmp_path / "home"
     bin_dir = home / ".agent-worktrees" / "bin"
     bin_dir.mkdir(parents=True)
@@ -388,7 +389,7 @@ def test_register_session_bash_fails_open_when_merge_python_breaks(tmp_path: Pat
     assert result.stdout == "{}\n"
 
 
-def test_register_session_bash_omits_catalog_without_binding(tmp_path: Path):
+def test_register_session_bash_omits_catalog_without_binding(tmp_path: Path) -> None:
     home = tmp_path / "home"
     bin_dir = home / ".agent-worktrees" / "bin"
     plugin_root = tmp_path / "plugin"
@@ -447,7 +448,7 @@ def test_register_session_bash_omits_catalog_without_binding(tmp_path: Path):
     assert result.stdout == "{}\n"
 
 
-def test_powershell_hooks_fail_open_when_runtime_scripts_are_absent(tmp_path: Path):
+def test_powershell_hooks_fail_open_when_runtime_scripts_are_absent(tmp_path: Path) -> None:
     powershell = _powershell()
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
@@ -469,7 +470,7 @@ def test_powershell_hooks_fail_open_when_runtime_scripts_are_absent(tmp_path: Pa
     assert result.stdout == ""
 
 
-def test_powershell_hooks_do_not_mask_runtime_script_failures(tmp_path: Path):
+def test_powershell_hooks_do_not_mask_runtime_script_failures(tmp_path: Path) -> None:
     powershell = _powershell()
 
     for index, hook in enumerate(_hooks("sessionStart") + _hooks("sessionEnd")):
@@ -488,7 +489,7 @@ def test_powershell_hooks_do_not_mask_runtime_script_failures(tmp_path: Path):
         assert result.returncode != 0
 
 
-def test_powershell_lifecycle_hook_is_one_bounded_client():
+def test_powershell_lifecycle_hook_is_one_bounded_client() -> None:
     commands = [
         str(hook["powershell"])
         for hook in _hooks("sessionStart")
@@ -503,7 +504,7 @@ def test_powershell_lifecycle_hook_is_one_bounded_client():
 def test_powershell_lifecycle_hook_ignores_windowsapps_alias(
     tmp_path: Path,
     alias_first: bool,
-):
+) -> None:
     powershell = _powershell()
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
@@ -531,7 +532,7 @@ def test_powershell_lifecycle_hook_ignores_windowsapps_alias(
     env["USERPROFILE"] = str(home)
     env["COPILOT_PROJECT_DIR"] = str(cwd)
     env["COPILOT_PLUGIN_ROOT"] = str(plugin_root)
-    candidates = (str(alias_bin), str(Path(sys.executable).parent))
+    candidates: tuple[str, ...] = (str(alias_bin), str(Path(sys.executable).parent))
     if not alias_first:
         candidates = tuple(reversed(candidates))
     env["PATH"] = os.pathsep.join(candidates)
@@ -554,7 +555,7 @@ def test_powershell_lifecycle_hook_ignores_windowsapps_alias(
 def test_powershell_lifecycle_hook_prefers_supported_python(
     tmp_path: Path,
     supported_available: bool,
-):
+) -> None:
     powershell = _powershell()
     home = tmp_path / "home"
     cwd = tmp_path / "cwd"
@@ -615,7 +616,7 @@ def test_powershell_lifecycle_hook_prefers_supported_python(
 
 def test_register_session_powershell_coalesces_context_and_fails_open(
     tmp_path: Path,
-):
+) -> None:
     powershell = _powershell()
     home = tmp_path / "home"
     bin_dir = home / ".agent-worktrees" / "bin"
@@ -839,7 +840,7 @@ def test_register_session_powershell_coalesces_context_and_fails_open(
     assert result.stdout == "{}"
 
 
-def test_register_session_scripts_keep_catalog_and_binding_together():
+def test_register_session_scripts_keep_catalog_and_binding_together() -> None:
     for name in ("register-session.sh", "register-session.ps1"):
         text = (_PLUGIN / "scripts" / name).read_text(encoding="utf-8")
         assert "emit-command-catalog" in text

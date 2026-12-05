@@ -22,7 +22,7 @@ def _normalized(path: Path) -> str:
     return " ".join(path.read_text(encoding="utf-8").split())
 
 
-def test_question_framing_ships_as_a_bounded_owned_rule():
+def test_question_framing_ships_as_a_bounded_owned_rule() -> None:
     body = read_rule_body("question-framing")
     assert "[owner: agent-conduct-guidance]" in body
     assert "using-standing-authority" in body
@@ -49,11 +49,11 @@ def test_question_framing_ships_as_a_bounded_owned_rule():
     "Use a count only to protect a named scarce resource",
     "State the current state plainly in the question",
 ])
-def test_kernel_frames_options_at_decision_scope(clause):
+def test_kernel_frames_options_at_decision_scope(clause: str) -> None:
     assert clause in normalized_rule_body("question-framing")
 
 
-def test_skill_check_and_packet_keep_the_broad_option_and_binding_narrowing():
+def test_skill_check_and_packet_keep_the_broad_option_and_binding_narrowing() -> None:
     skill = _normalized(_SKILL)
     for clause in (
         "The same framing applies to every question about how to proceed",

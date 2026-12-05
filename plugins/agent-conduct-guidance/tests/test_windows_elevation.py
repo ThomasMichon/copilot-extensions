@@ -28,7 +28,9 @@ def quote(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def desktop_binding_verified(baseline, observer, target) -> bool:
+def desktop_binding_verified(
+    baseline: str | None, observer: str | None, target: str | None,
+) -> bool:
     return bool(target and baseline and observer and baseline.casefold() == observer.casefold() == target.casefold())
 
 
@@ -37,11 +39,11 @@ def run_ps(*arguments: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", *arguments],
         capture_output=True, text=True, encoding="utf-8", timeout=25,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
 
 
-def test_owned_rule_and_discoverable_skill():
+def test_owned_rule_and_discoverable_skill() -> None:
     content = read_rule_body("elevation-fallback")
     assert "requesting-windows-elevation" in content
     assert "[owner: agent-conduct-guidance]" in content
@@ -66,7 +68,9 @@ def test_owned_rule_and_discoverable_skill():
         ("2|WinSta0|Default", "2|WinSta0|Other", "2|WinSta0|Default", False),
     ],
 )
-def test_window_observation_requires_actual_desktop_binding(baseline, observer, target, bound):
+def test_window_observation_requires_actual_desktop_binding(
+    baseline: str | None, observer: str | None, target: str | None, bound: bool,
+) -> None:
     assert desktop_binding_verified(baseline, observer, target) is bound
 
 
@@ -74,7 +78,7 @@ def test_window_observation_requires_actual_desktop_binding(baseline, observer, 
     os.name != "nt" or not PWSH,
     reason="Discovery control constructs the Windows-only IdentityNotMappedException",
 )
-def test_discovery_excludes_inaccessible_entries_but_requires_positive_owner_match():
+def test_discovery_excludes_inaccessible_entries_but_requires_positive_owner_match() -> None:
     control = r"""
 public static class ElevationDiscoveryControl {
     public static int[] Select() {
@@ -108,7 +112,7 @@ public static class ElevationDiscoveryControl {
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell 7 is unavailable")
-def test_same_account_capability_uses_linked_token_not_filtered_group_membership():
+def test_same_account_capability_uses_linked_token_not_filtered_group_membership() -> None:
     result = run_ps(
         "-Command",
         f"Add-Type -Path {quote(NATIVE)}; "
@@ -122,7 +126,7 @@ def test_same_account_capability_uses_linked_token_not_filtered_group_membership
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Windows same-account preflight")
-def test_unsupported_credential_elevation_stops_before_staging_or_prompt(tmp_path):
+def test_unsupported_credential_elevation_stops_before_staging_or_prompt(tmp_path: Path) -> None:
     fake = "namespace AgentConduct { public static class ElevationNative { public static bool CanElevateSameAccount() { return false; } } }"
     log = tmp_path / "not-created.log"
     result = run_ps(
@@ -142,7 +146,9 @@ def test_unsupported_credential_elevation_stops_before_staging_or_prompt(tmp_pat
     ("state", "code", "elevated"),
     [("success", 0, True), ("failed", 7, True), ("canceled", 1223, False), ("probe", 0, False)],
 )
-def test_terminal_round_trip_uses_exact_log_and_actual_result(tmp_path, state, code, elevated):
+def test_terminal_round_trip_uses_exact_log_and_actual_result(
+    tmp_path: Path, state: str, code: int, elevated: bool,
+) -> None:
     log = tmp_path / "quoted ' log.log"
     request = {"runId": RUN_ID, "logPath": str(log)}
     command = (
@@ -173,7 +179,7 @@ def test_terminal_round_trip_uses_exact_log_and_actual_result(tmp_path, state, c
         {"schema": 1, "runId": RUN_ID, "state": "probe", "exitCode": 7, "elevated": False},
     ],
 )
-def test_terminal_refuses_stale_or_success_shaped_failures(tmp_path, value):
+def test_terminal_refuses_stale_or_success_shaped_failures(tmp_path: Path, value: dict[str, object]) -> None:
     log = tmp_path / "operation.log"
     log.write_text("AGENT_ELEVATION_END " + json.dumps(value) + "\n", encoding="utf-8")
     result = run_ps(
@@ -185,7 +191,7 @@ def test_terminal_refuses_stale_or_success_shaped_failures(tmp_path, value):
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell 7 is unavailable")
-def test_incomplete_terminal_is_not_completion(tmp_path):
+def test_incomplete_terminal_is_not_completion(tmp_path: Path) -> None:
     log = tmp_path / "operation.log"
     log.write_text('AGENT_ELEVATION_END {"schema":', encoding="utf-8")
     result = run_ps(
@@ -202,7 +208,7 @@ def native_request(tmp_path: Path, script: str, *, seconds: int = 10) -> tuple[P
     from ctypes import wintypes
 
     session = wintypes.DWORD()
-    assert ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
+    assert getattr(ctypes, "windll").kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))  # noqa: B009
     payload = tmp_path / "payload ' spaced.ps1"
     payload.write_text(script, encoding="utf-8")
     log = tmp_path / "operation.log"
@@ -223,7 +229,7 @@ def native_request(tmp_path: Path, script: str, *, seconds: int = 10) -> tuple[P
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows PowerShell worker")
 @pytest.mark.parametrize("code", [0, 7])
-def test_native_worker_preserves_both_streams_arguments_and_exit(tmp_path, code):
+def test_native_worker_preserves_both_streams_arguments_and_exit(tmp_path: Path, code: int) -> None:
     request, log = native_request(tmp_path, (
         "param([string]$Value)\n"
         "Write-Output ($Value | ConvertTo-Json -Compress)\n"
@@ -241,7 +247,7 @@ def test_native_worker_preserves_both_streams_arguments_and_exit(tmp_path, code)
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows PowerShell worker")
-def test_native_worker_deadline_is_not_a_success_marker(tmp_path):
+def test_native_worker_deadline_is_not_a_success_marker(tmp_path: Path) -> None:
     request, log = native_request(tmp_path, "Start-Sleep -Seconds 60\n", seconds=2)
     result = run_ps("-File", str(WORKER), "-RequestPath", str(request), "-Worker")
     assert result.returncode == 124, result.stderr
@@ -251,7 +257,7 @@ def test_native_worker_deadline_is_not_a_success_marker(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows PowerShell worker")
-def test_native_worker_refuses_script_drift_before_start(tmp_path):
+def test_native_worker_refuses_script_drift_before_start(tmp_path: Path) -> None:
     request, log = native_request(tmp_path, "Write-Output 'should-not-run'\n")
     data = json.loads(request.read_text())
     Path(data["scriptPath"]).write_text("Write-Output 'changed'\n", encoding="utf-8")
@@ -262,7 +268,7 @@ def test_native_worker_refuses_script_drift_before_start(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Windows consent preflight")
-def test_normal_invocation_requires_prior_explicit_consent(tmp_path):
+def test_normal_invocation_requires_prior_explicit_consent(tmp_path: Path) -> None:
     result = run_ps(
         "-File", str(INVOKE), "-ScriptPath", str(SKILL / "assets" / "probe.ps1"),
         "-LogPath", str(tmp_path / "not-created.log"),
@@ -274,7 +280,7 @@ def test_normal_invocation_requires_prior_explicit_consent(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Windows broker failure controls")
 @pytest.mark.parametrize("canceled", [False, True])
-def test_broker_reports_cancellation_and_missing_worker_without_requesting_uac(tmp_path, canceled):
+def test_broker_reports_cancellation_and_missing_worker_without_requesting_uac(tmp_path: Path, canceled: bool) -> None:
     request, log = native_request(tmp_path, "exit 0\n")
     data = json.loads(request.read_text())
     data["interactiveProbe"] = False
@@ -298,7 +304,7 @@ def test_broker_reports_cancellation_and_missing_worker_without_requesting_uac(t
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Windows consent preflight")
-def test_interactive_probe_does_not_authorize_another_script(tmp_path):
+def test_interactive_probe_does_not_authorize_another_script(tmp_path: Path) -> None:
     script = tmp_path / "not-the-probe.ps1"
     script.write_text("throw 'must not execute'\n", encoding="utf-8")
     result = run_ps(
@@ -311,7 +317,7 @@ def test_interactive_probe_does_not_authorize_another_script(tmp_path):
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell 7 is unavailable")
-def test_completion_observes_task_stop_before_reading_its_terminal(tmp_path):
+def test_completion_observes_task_stop_before_reading_its_terminal(tmp_path: Path) -> None:
     log = tmp_path / "completion-race.log"
     log.write_text("begin\n", encoding="utf-8")
     command = (
@@ -330,7 +336,7 @@ def test_completion_observes_task_stop_before_reading_its_terminal(tmp_path):
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell 7 is unavailable")
 @pytest.mark.parametrize(("state", "last"), [(4, 267009), (3, 267011), (2, 267009)])
-def test_startup_and_running_states_are_not_missing_completion(tmp_path, state, last):
+def test_startup_and_running_states_are_not_missing_completion(tmp_path: Path, state: int, last: int) -> None:
     log = tmp_path / "starting.log"
     log.write_text("begin\n", encoding="utf-8")
     result = run_ps(
@@ -351,7 +357,7 @@ def test_startup_and_running_states_are_not_missing_completion(tmp_path, state, 
     ),
     'AGENT_ELEVATION_END {"schema":',
 ])
-def test_running_task_output_is_not_parsed_as_a_terminal_result(tmp_path, line):
+def test_running_task_output_is_not_parsed_as_a_terminal_result(tmp_path: Path, line: str) -> None:
     log = tmp_path / "running-output.log"
     log.write_text(line + "\n", encoding="utf-8")
     result = run_ps(
@@ -366,7 +372,7 @@ def test_running_task_output_is_not_parsed_as_a_terminal_result(tmp_path, line):
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows worker admission")
-def test_expired_request_cannot_start_payload_after_late_consent(tmp_path):
+def test_expired_request_cannot_start_payload_after_late_consent(tmp_path: Path) -> None:
     request, log = native_request(tmp_path, "Write-Output 'must-not-run'\n")
     data = json.loads(request.read_text())
     data["deadline"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
@@ -380,7 +386,7 @@ def test_expired_request_cannot_start_payload_after_late_consent(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Windows resumed-wait controls")
-def test_missing_task_without_terminal_is_not_completed(tmp_path):
+def test_missing_task_without_terminal_is_not_completed(tmp_path: Path) -> None:
     request = tmp_path / "missing-request.json"
     log = tmp_path / "missing.log"
     log.write_text("begin\n", encoding="utf-8")
@@ -397,7 +403,7 @@ def test_missing_task_without_terminal_is_not_completed(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows consent admission")
-def test_expired_consent_cannot_borrow_payload_execution_budget(tmp_path):
+def test_expired_consent_cannot_borrow_payload_execution_budget(tmp_path: Path) -> None:
     request, log = native_request(tmp_path, "Write-Output 'must-not-run'\n")
     data = json.loads(request.read_text())
     data["admissionDeadline"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
@@ -409,7 +415,7 @@ def test_expired_consent_cannot_borrow_payload_execution_budget(tmp_path):
     assert not (tmp_path / "worker-started.json").exists()
 
 
-def wait_file(path: Path, process: subprocess.Popen, seconds: float = 12) -> None:
+def wait_file(path: Path, process: subprocess.Popen[str], seconds: float = 12) -> None:
     deadline = time.monotonic() + seconds
     while not path.exists():
         assert process.poll() is None, "Native worker exited before its fixture signal"
@@ -417,22 +423,23 @@ def wait_file(path: Path, process: subprocess.Popen, seconds: float = 12) -> Non
         time.sleep(.02)
 
 
-def start_worker(*arguments: str) -> subprocess.Popen:
+def start_worker(*arguments: str) -> subprocess.Popen[str]:
+    assert PWSH
     return subprocess.Popen(
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", *arguments],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
+        text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
 
-def settle_worker(process: subprocess.Popen) -> None:
+def settle_worker(process: subprocess.Popen[str]) -> None:
     if process.poll() is None:
         process.kill()
     process.communicate(timeout=5)
 
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows script read sharing")
-def test_verified_script_cannot_be_saved_or_replaced_before_execution(tmp_path):
+def test_verified_script_cannot_be_saved_or_replaced_before_execution(tmp_path: Path) -> None:
     request, log = native_request(tmp_path, "Write-Output 'locked-script-ran'\nexit 0\n")
     payload = Path(json.loads(request.read_text())["scriptPath"])
     verified = tmp_path / "verified"
@@ -490,11 +497,11 @@ def descendant_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
 
 
 class ChildHandle:
-    def __init__(self, pid: int):
+    def __init__(self, pid: int) -> None:
         import ctypes
         from ctypes import wintypes
 
-        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
         self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self.kernel.OpenProcess.restype = wintypes.HANDLE
         self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -505,10 +512,10 @@ class ChildHandle:
         assert self.handle, "Could not retain the exact fixture child's process handle"
         assert self.kernel.WaitForSingleObject(self.handle, 0) == 258
 
-    def assert_stopped(self):
+    def assert_stopped(self) -> None:
         assert self.kernel.WaitForSingleObject(self.handle, 5000) == 0, "Owned descendant survived"
 
-    def close(self):
+    def close(self) -> None:
         if self.kernel.WaitForSingleObject(self.handle, 0) == 258:
             assert self.kernel.TerminateProcess(self.handle, 99)
             assert self.kernel.WaitForSingleObject(self.handle, 5000) == 0
@@ -517,7 +524,7 @@ class ChildHandle:
 
 @pytest.mark.skipif(os.name != "nt" or not PWSH, reason="Native Windows descendant custody")
 @pytest.mark.parametrize("kill_worker", [False, True])
-def test_native_job_retires_descendants_on_leftover_or_worker_exit(tmp_path, kill_worker):
+def test_native_job_retires_descendants_on_leftover_or_worker_exit(tmp_path: Path, kill_worker: bool) -> None:
     request, log, pid_file, release = descendant_fixture(tmp_path)
     process = start_worker("-File", str(WORKER), "-RequestPath", str(request), "-Worker")
     child = None

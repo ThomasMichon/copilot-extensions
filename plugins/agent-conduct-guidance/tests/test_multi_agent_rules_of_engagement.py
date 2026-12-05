@@ -26,7 +26,7 @@ import scan_skills  # noqa: E402
 from rule_contract import normalized_rule_body, read_rule_body  # noqa: E402
 
 
-def _projection_source(payload):
+def _projection_source(payload: Path) -> SimpleNamespace:
     return SimpleNamespace(
         origin="copilot-extensions/agent-conduct-guidance",
         payload_root=payload,
@@ -37,13 +37,13 @@ def _projection_source(payload):
     )
 
 
-def test_owned_bounded_kernel_ships_as_always_applied_rule():
+def test_owned_bounded_kernel_ships_as_always_applied_rule() -> None:
     body = read_rule_body(_RULE_ID)
     assert "[owner: agent-conduct-guidance]" in body
     assert _SKILL_NAME in body
 
 
-def test_skill_is_discoverable_from_payload_manifest():
+def test_skill_is_discoverable_from_payload_manifest() -> None:
     manifest = json.loads((_PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     assert _SKILL.parent.parent == _PLUGIN / manifest["skills"]
     content = _SKILL.read_text(encoding="utf-8")
@@ -63,7 +63,7 @@ def test_skill_is_discoverable_from_payload_manifest():
     assert len(content.splitlines()) < 500
 
 
-def test_projection_sync_publishes_no_consumer_copy_of_the_rule(tmp_path):
+def test_projection_sync_publishes_no_consumer_copy_of_the_rule(tmp_path: Path) -> None:
     payload = tmp_path / "payload"
     shutil.copytree(
         _PLUGIN, payload,
@@ -82,7 +82,7 @@ def test_projection_sync_publishes_no_consumer_copy_of_the_rule(tmp_path):
     ).exists()
 
 
-def test_guidance_remains_static_and_has_no_runtime_activation():
+def test_guidance_remains_static_and_has_no_runtime_activation() -> None:
     manifest = json.loads((_PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     assert manifest["runtimeScope"] == "none"
     assert not any(manifest.get(key) for key in ("hooks", "mcpServers", "agents", "commands"))
@@ -131,7 +131,7 @@ def test_guidance_remains_static_and_has_no_runtime_activation():
         ),
     ],
 )
-def test_skill_retains_explicit_policy_decision_examples(situation, required):
+def test_skill_retains_explicit_policy_decision_examples(situation: str, required: str) -> None:
     content = _SKILL.read_text(encoding="utf-8")
     assert f"| {situation} | {required} |" in content
 
@@ -150,6 +150,6 @@ def test_skill_retains_explicit_policy_decision_examples(situation, required):
         "not raw transcript replication",
     ],
 )
-def test_ambient_kernel_keeps_authority_limits_between_skill_invocations(clause):
+def test_ambient_kernel_keeps_authority_limits_between_skill_invocations(clause: str) -> None:
     content = normalized_rule_body(_RULE_ID)
     assert clause in content

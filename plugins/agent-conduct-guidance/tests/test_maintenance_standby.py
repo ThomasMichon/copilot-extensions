@@ -8,7 +8,9 @@ import shutil
 import pytest
 
 from rule_contract import normalized_rule_body, read_rule_body
-from test_multi_agent_rules_of_engagement import _projection_source, projections
+from test_multi_agent_rules_of_engagement import _projection_source
+
+import instruction_projections as projections  # sys.path set by the import above
 
 pytestmark = pytest.mark.guard
 PLUGIN = Path(__file__).resolve().parents[1]
