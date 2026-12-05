@@ -93,29 +93,47 @@ One promotion publishes both footprints; neither replaces the other.
   the legacy installers. Nothing under `apps/` is read by a legacy path, and no
   legacy path reads `apps/`.
 - **New (additive, opt-in).** Each declared roster app also emits
-  `apps/<app>` from the promoted tree. The app name is the existing roster
-  identity, the standalone component key (`fleet-manager`, `pr-service`,
-  `chat-service`, `dispatch-service`, `ssh-service`, `index-service`,
-  `index-engine`, `worktree-manager`) or the plugin directory name, so it
-  matches prepared footprints and `<home>/.copilot-extensions/apps/<app>`.
+  `apps/<app>` from the promoted tree. The app name is the **prepared
+  application identity** that the prepared-footprint pipeline already derives
+  (`tools/local_install_profile.py`): the project name when it is one of the
+  project's console commands, otherwise its first command. Published
+  `apps/<app>` and a prepared footprint's `apps/<app>` (and so
+  `<home>/.copilot-extensions/apps/<app>`) therefore share one root, with no
+  identity migration. Examples: `worktree-manager`, `fleet-manager`,
+  `agent-pull-requests-service` (component key `pr-service`),
+  `agent-chat-service`, `agent-dispatch-service`, `agent-ssh-service` and
+  `agent-index-service`. A project with no console command has no application
+  identity yet: `index-engine` (`plugins/agent-index/server`) stays undeclared
+  until its entrypoint is settled by its own owner.
 - **Declaration.** A per-app `application-source.json` beside the source
   project's `pyproject.toml` (`{"schema": "copilot-extensions.application-source",
   "version": 1, "name": "<app>"}`) is the only switch. `name` must equal the
-  roster identity of the directory holding it. Promotion iterates the declared
-  apps in name order; an undeclared app emits nothing, so the roster converts in
-  reviewable batches and a bad declaration skips only its own app. Manager's
-  declaration is the first and its output stays byte-identical.
+  prepared application identity of the project in that directory, which
+  promotion discovers from the standalone component sources and the
+  `plugins/*` projects rather than from a hardcoded list. Promotion iterates the
+  declared apps in name order; an undeclared app emits nothing, so the roster
+  converts in reviewable batches and a bad declaration skips only its own app.
+  Manager's declaration is the first and its output stays byte-identical.
 - **Vendored libraries.** The emitter reads the already-materialized (Main-shaped)
   project, so promotion's existing reference materialization has already placed
-  every first-party library the app imports inside the project. Manager keeps
-  its `first-party-core` embedding into `src`. Every other app copies the
-  project-local `tool.uv.sources` `libs/<lib>` closure wholesale into
-  `apps/<app>/libs/`. No second vendoring implementation, and no pointer that
-  resolves back to Dev.
-- **Contents.** `apps/<app>` is the Python application project only: `src`,
-  `pyproject.toml`, `README`/`LICENSE`, `setup.py`, `libs/`, declared packaged
-  assets and the canonical `install.py`/build helper. Skills, agents, hooks,
-  instructions and other plugin payload stay in the legacy `plugins/<x>`.
+  every first-party library the app imports inside the project. The emitter then
+  embeds those libraries into `apps/<app>/src`, the required model above, with
+  no second vendoring implementation and no pointer that resolves back to Dev.
+  Manager keeps its declared `first-party-core` group. Every other app derives
+  the same set from its own declarations: the project-local path
+  `tool.uv.sources` libraries reachable from `[project].dependencies`,
+  transitively through each library's own dependencies. Each library's
+  `src/<package>` tree, declared package data and license are flattened into
+  `src`; the embedded library requirements and their `tool.uv.sources` are
+  dropped from the emitted `pyproject.toml`, and the libraries' external
+  requirements are added to it. A project that cannot be embedded this way
+  (for example one that names an embedded library in an optional extra) is
+  reported and skipped rather than shipping a pointer.
+- **Contents.** `apps/<app>` is the Python application project only: `src`
+  (with the embedded libraries), `pyproject.toml`, `README`/`LICENSE`,
+  `setup.py` and its build helper when the source has them, declared packaged
+  assets and the canonical `install.py`. Skills, agents, hooks, instructions
+  and other plugin payload stay in the legacy `plugins/<x>`.
 - **Versions.** The project's package version is unchanged. Promotion binds each
   emitted app to the promoted commit/tree through the existing `SourceIdentity`
   and `runtime_version` owner (`runtime-source.json`), so different promoted
