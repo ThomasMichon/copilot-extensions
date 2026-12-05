@@ -240,3 +240,50 @@ def test_acp_connect_loading_retry_is_bounded(monkeypatch: pytest.MonkeyPatch) -
     rc, sleeps = _relay([*(loading for _ in range(200)), None], monkeypatch)
     assert rc == 1
     assert 290.0 <= sum(sleeps) < 300.0
+
+
+def test_acp_connect_unanswered_handshake_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The server accepts the connection but never answers the upgrade.
+    monkeypatch.setattr(acp_connect, "_HANDSHAKE_TIMEOUT_S", 0.2)
+    started = time.monotonic()
+    rc, sleeps = _relay([_Stalled(b""), None], monkeypatch)
+    assert (rc, sleeps) == (1, [])
+    assert time.monotonic() - started < 5.0
+
+
+def test_acp_connect_retry_handshake_stays_within_loading_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # After a loading refusal, an unanswered retry waits only for what is left
+    # of the loading window (2.0 s here), not the full handshake bound.
+    monkeypatch.setattr(acp_connect, "SESSIONS_LOADING_WINDOW_S", 2.5)
+    loading = _http_refusal("503 Service Unavailable", LOADING)
+    started = time.monotonic()
+    rc, sleeps = _relay([loading, _Stalled(b""), None], monkeypatch)
+    assert (rc, sleeps) == (1, [0.5])
+    assert time.monotonic() - started < 5.0
+
+
+def test_acp_connect_incomplete_loading_refusal_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The body parses as sessions_loading, but the server never finishes it.
+    monkeypatch.setattr(acp_connect, "_REFUSAL_BODY_TIMEOUT_S", 0.2)
+    body = json.dumps(LOADING).encode()
+    head = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 4096\r\n\r\n")
+    rc, sleeps = _relay([_Stalled(head + body), None], monkeypatch)
+    assert (rc, sleeps) == (1, [])
+
+
+def test_acp_connect_truncated_loading_refusal_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The body is cut off at the read cap, so it is not known to be complete.
+    body = json.dumps(LOADING).encode()
+    monkeypatch.setattr(acp_connect, "_REFUSAL_BODY_MAX", len(body) + 1)
+    padded = body + b" " * 64
+    head = (f"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(padded)}\r\nConnection: close\r\n\r\n").encode()
+    rc, sleeps = _relay([head + padded, None], monkeypatch)
+    assert (rc, sleeps) == (1, [])

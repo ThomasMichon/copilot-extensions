@@ -45,17 +45,29 @@ _LOADING_BACKOFF_S = (0.5, 2.0)  # first and maximum retry delay
 # Only a 503 refusal's body is read, to classify it; bounded so it cannot hang.
 _REFUSAL_BODY_MAX = 65536
 _REFUSAL_BODY_TIMEOUT_S = 5.0
+# Bounds each attempt's connect, TLS and upgrade response.
+_HANDSHAKE_TIMEOUT_S = 30.0
+
+
+class _HandshakeTimeout(Exception):
+    """The server did not answer the WebSocket handshake in time."""
 
 
 class _Rejected(Exception):
-    """The WebSocket handshake did not complete (``event`` is a ``RejectConnection``)."""
+    """The WebSocket handshake did not complete (``event`` is a ``RejectConnection``).
 
-    def __init__(self, event: Any = None, body: bytes = b"") -> None:
+    ``complete`` is true only when the refusal's whole body was received.
+    """
+
+    def __init__(self, event: Any = None, body: bytes = b"", complete: bool = False) -> None:
         self.status: int | None = getattr(event, "status_code", None)
+        self.complete = complete
         # A passive cutover successor refuses with 503 sessions_loading until
-        # its predecessor exits; that refusal is retryable.
+        # its predecessor exits; only a complete such refusal is retryable.
         try:
-            self.loading = self.status == 503 and error_detail(io.BytesIO(body))[1]
+            self.loading = (
+                self.status == 503 and complete and error_detail(io.BytesIO(body))[1]
+            )
         except (ValueError, AttributeError):
             self.loading = False
         super().__init__(f"status={self.status}")
@@ -76,18 +88,39 @@ def _parse_ws_url(url: str) -> tuple[str, int, str, bool]:
 
 
 async def _open(
+    url: str, token: str | None, timeout: float = _HANDSHAKE_TIMEOUT_S,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, Any]:
+    """Connect and complete the WebSocket handshake within ``timeout`` seconds.
+
+    Raises ``_Rejected`` if refused and ``_HandshakeTimeout`` if unanswered.
+    """
+    try:
+        return await asyncio.wait_for(_connect(url, token), timeout)
+    except (TimeoutError, asyncio.TimeoutError):
+        raise _HandshakeTimeout(f"no handshake answer within {timeout:.1f}s") from None
+
+
+async def _connect(
     url: str, token: str | None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, Any]:
-    """Connect and complete the WebSocket handshake; raise ``_Rejected`` if refused."""
+    host, port, target, tls = _parse_ws_url(url)
+    ssl_ctx: ssl.SSLContext | None = ssl.create_default_context() if tls else None
+    reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
+    try:
+        return await _handshake(reader, writer, host, port, target, token)
+    except BaseException:
+        writer.close()
+        raise
+
+
+async def _handshake(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    host: str, port: int, target: str, token: str | None,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, Any]:
     from wsproto import ConnectionType, WSConnection  # type: ignore[import-not-found]
     from wsproto.events import (  # type: ignore[import-not-found]
         AcceptConnection, RejectConnection, RejectData, Request,
     )
-
-    host, port, target, tls = _parse_ws_url(url)
-    ssl_ctx: ssl.SSLContext | None = ssl.create_default_context() if tls else None
-
-    reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
 
     ws = WSConnection(ConnectionType.CLIENT)
     subprotocols = [_ACP_SUBPROTOCOL]
@@ -122,25 +155,23 @@ async def _open(
         except (TimeoutError, asyncio.TimeoutError):
             data = b""
         if not data:
-            writer.close()
             raise _Rejected(rejected, body)
         ws.receive_data(data)
         for event in ws.events():
             if isinstance(event, AcceptConnection):
                 return reader, writer, ws
+            finished = False
             if isinstance(event, RejectConnection):
                 rejected = event
+                finished = not event.has_body
                 body_deadline = loop.time() + _REFUSAL_BODY_TIMEOUT_S
             elif isinstance(event, RejectData):
                 body += event.data
+                finished = event.body_finished
             if rejected is not None and (
-                rejected.status_code != 503
-                or not rejected.has_body
-                or getattr(event, "body_finished", False)
-                or len(body) >= _REFUSAL_BODY_MAX
+                rejected.status_code != 503 or finished or len(body) >= _REFUSAL_BODY_MAX
             ):
-                writer.close()
-                raise _Rejected(rejected, body)
+                raise _Rejected(rejected, body, complete=finished)
 
 
 async def _relay(url: str, token: str | None) -> int:
@@ -151,13 +182,21 @@ async def _relay(url: str, token: str | None) -> int:
     deadline = time.monotonic() + SESSIONS_LOADING_WINDOW_S
     delay, max_delay = _LOADING_BACKOFF_S
     while True:
+        # A retry never waits past the loading window for an answer.
+        timeout = min(_HANDSHAKE_TIMEOUT_S, max(deadline - time.monotonic(), 0.0))
         try:
-            reader, writer, ws = await _open(url, token)
+            reader, writer, ws = await _open(url, token, timeout)
             break
+        except _HandshakeTimeout:
+            log.error("acp-connect: no WebSocket handshake answer within %.1fs", timeout)
+            return 1
         except _Rejected as exc:
             if not exc.loading or time.monotonic() + delay >= deadline:
                 if exc.status is None:
                     log.error("acp-connect: connection closed during handshake")
+                elif exc.status == 503 and not exc.complete:
+                    log.error("acp-connect: server refused WebSocket (status=503) "
+                              "with an incomplete response")
                 else:
                     log.error(
                         "acp-connect: server rejected WebSocket (status=%s) -- "
