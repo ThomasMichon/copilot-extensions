@@ -13,7 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,25 @@ log = logging.getLogger("ssh-manager.proxy")
 _DRAIN_TIMEOUT = 2.0
 WINDOWS_OWNED_PROBE_VERSION = 1
 _CLIENT_SHELLS: dict[tuple[str, int], str | None] = {}
+_CLIENT_SHELL_LOCKS: dict[
+    tuple[asyncio.AbstractEventLoop, tuple[str, int]], tuple[asyncio.Lock, int]
+] = {}
+
+
+@contextlib.asynccontextmanager
+async def _client_shell_probe(key: tuple[str, int]) -> AsyncIterator[None]:
+    selected = asyncio.get_running_loop(), key
+    lock, users = _CLIENT_SHELL_LOCKS.get(selected, (asyncio.Lock(), 0))
+    _CLIENT_SHELL_LOCKS[selected] = lock, users + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        _, users = _CLIENT_SHELL_LOCKS[selected]
+        if users == 1:
+            del _CLIENT_SHELL_LOCKS[selected]
+        else:
+            _CLIENT_SHELL_LOCKS[selected] = lock, users - 1
 
 
 def _is_windows() -> bool:
@@ -79,19 +98,22 @@ async def _resolve_shell(
 
     path = Path(shutil.which(executable) or executable)
     key = str(path), path.stat().st_mtime_ns
-    if key not in _CLIENT_SHELLS:
-        result = await capture([str(path), "-V"], timeout=5, cwd=cwd, environment=environment)
-        if result.returncode != 0:
-            raise RuntimeError(f"Could not identify SSH client: {result.stderr.strip()}")
-        shell = path.with_name("sh.exe")
-        selected = (
-            str(shell) if "OpenSSH_for_Windows" not in result.stdout + result.stderr
-            and shell.is_file() else None
-        )
-        if len(_CLIENT_SHELLS) >= 8:
-            _CLIENT_SHELLS.pop(next(iter(_CLIENT_SHELLS)))
-        _CLIENT_SHELLS[key] = selected
-    return _CLIENT_SHELLS[key]
+    if key in _CLIENT_SHELLS:
+        return _CLIENT_SHELLS[key]
+    async with _client_shell_probe(key):
+        if key not in _CLIENT_SHELLS:
+            result = await capture([str(path), "-V"], timeout=5, cwd=cwd, environment=environment)
+            if result.returncode != 0:
+                raise RuntimeError(f"Could not identify SSH client: {result.stderr.strip()}")
+            shell = path.with_name("sh.exe")
+            selected = (
+                str(shell) if "OpenSSH_for_Windows" not in result.stdout + result.stderr
+                and shell.is_file() else None
+            )
+            if len(_CLIENT_SHELLS) >= 8:
+                _CLIENT_SHELLS.pop(next(iter(_CLIENT_SHELLS)))
+            _CLIENT_SHELLS[key] = selected
+        return _CLIENT_SHELLS[key]
 
 
 def _client_command(port: int, capability: str, *, shell: bool = False) -> str:

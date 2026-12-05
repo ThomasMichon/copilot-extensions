@@ -272,6 +272,11 @@ launch caller returns. Unconfirmed cleanup retains that caller and its native
 custody for retry. The cached Windows client-version query uses the same
 capture owner, selected environment and working directory. Configuration and
 version lookup allowances remain fifteen and five seconds.
+Concurrent version lookups for the same binary snapshot share the first
+caller's probe through per-client, event-loop-local coordination. Other clients
+can probe concurrently. Cancelling a waiter does not cancel that original
+probe; a failed or cancelled owner leaves the next caller free to retry.
+Coordination ends when its last caller leaves, including across event loops.
 Windows retirement pins the original Job members and waits for their process
 handles, not only an empty active-member count. An unavailable native retirement
 provider refuses before creating a probe.
