@@ -196,7 +196,7 @@ class _SessionResumeMixin:
             raise KeyError(f"Session {session_id} not found")
         from .retained_session_recovery import require_resume
 
-        session.refuse_while_history_pending()  # before the startup-progress observer writes
+        session.refuse_while_history_pending(self._db)  # before the startup-progress observer writes
         require_resume(self, session)
         if recovery_operation is not None:
             recovery_operation.require_current()
@@ -209,7 +209,7 @@ class _SessionResumeMixin:
 
         with recovery_admission(self, session_id):
             hosting_fence = await require_session_hosting(self, session, operation="resume", activate=True)
-            session.refuse_while_history_pending()  # a refresh may have retired it during admission; before any wrapper
+            session.refuse_while_history_pending(self._db)  # recheck after admission, before any wrapper
             return cast(Session, await self._resume_session_admitted(
                 session_id, permission_callback, drain=drain, allow_recreate=allow_recreate,
                 owner_native_resume=owner_native_resume, hosting_fence=hosting_fence,
@@ -283,7 +283,7 @@ class _SessionResumeMixin:
                     raise ValueError("cold native recovery has no retained project workspace")
             from .acquisition_gates import assert_resume_allowed
             assert_resume_allowed(self._db, session)
-            session.refuse_while_history_pending()
+            session.refuse_while_history_pending(self._db)
             if relay_agent(session.target) is not None or CONTEXT_KEY in (session.target.venue or {}):
                 allow_recreate = False
             worktree_id = session.target.worktree_id
@@ -385,7 +385,7 @@ class _SessionResumeMixin:
                          and cold_outage["recovery_phase"] == "registered")
                 ) and await self._try_reattach_live_host(session)
             if not reattached:  # a deferred live-Host reattach must never fall through to a respawn
-                session.refuse_while_history_pending()
+                session.refuse_while_history_pending(self._db)
             if reattached:
                 await register_retained_native()
                 log.info(

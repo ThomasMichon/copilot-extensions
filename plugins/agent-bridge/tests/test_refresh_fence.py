@@ -180,3 +180,44 @@ async def test_resume_refuses_rather_than_respawning_when_its_live_host_reattach
         assert manager._host_index is not None and manager._host_index.get(sid) is not None
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold", ["recovery-owner", "durable-hold"])
+async def test_a_retained_recovery_hold_is_not_deferred_on_its_unrefreshable_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold: str,
+) -> None:
+    from agent_bridge.privileged_plugins import PrivilegedLaunchRefused
+
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        manager, session, writer = _resynced(tmp_path, monkeypatch, db)
+        sid = session.session_id
+        session.acp_session_id = "native-resynced"
+        writer.append("agent_message", {"text": "after the snapshot"})
+        db.flush()
+        manager.add_subscriber(sid)  # a reader keeps the stale snapshot awaiting its refresh
+        if hold == "recovery-owner":
+            session._retained_recovery_owner = object()
+        else:
+            monkeypatch.setattr(db, "retained_recovery_held", lambda held: held == sid)
+        # The hold keeps the maintenance refresh from installing, so a deferral could never clear.
+        await _own_maintenance(manager, passes=1)
+        assert session.awaiting_maintenance_refresh and session.event_log is not None
+        assert not session.event_log.source_refreshing
+        attempts = _spy_attach_attempts(manager, monkeypatch)
+        assert manager._host_index is not None
+        rec = manager._host_index.get(sid)
+        session.status = SessionStatus.STOPPED
+        # Retained post-load completion reattaches the original Host rather than refusing terminally.
+        with pytest.raises(PrivilegedLaunchRefused):
+            await asyncio.wait_for(manager._reattach_one(
+                rec, session, new_status=SessionStatus.STOPPED, retained_check=lambda: None,
+            ), timeout=30)
+        assert attempts == [sid]
+        with pytest.raises(Exception) as resumed:
+            await asyncio.wait_for(_resume(manager, sid), timeout=30)
+        assert not isinstance(resumed.value, HistoryRefreshPending)
+    finally:
+        db.close()

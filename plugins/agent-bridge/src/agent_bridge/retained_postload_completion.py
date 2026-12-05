@@ -155,6 +155,8 @@ async def complete(
                     events, host, request, scope.worktree_writer, scope.worktree_path,
                 )
                 before = await idle(host)
+                # Under the lifecycle lock: defer retryably before any claim or teardown.
+                session.refuse_while_history_pending(manager.db)
                 if not manager._claim_host_record(host):
                     raise recovery._refuse("Another live frontend retains the original Host")
                 claimed, owned = inventory()

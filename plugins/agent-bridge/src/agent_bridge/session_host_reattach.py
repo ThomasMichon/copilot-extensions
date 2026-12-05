@@ -34,7 +34,7 @@ class _SessionHostReattachMixin:
         from .retained_session_recovery import _refuse, permission_held
 
         require_unassociated_session(self, session, operation="Host reattachment")
-        if session.history_pending:
+        if session.history_pending(self._db):
             # Defer, keeping the Host: an attach would pin the stale or retired inherited
             # history and make its maintenance refresh skip the session indefinitely.
             log.info("Deferring Host reattachment for %s until its inherited history refreshes",

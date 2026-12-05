@@ -9,10 +9,11 @@ IDs, so either one would leave writes refused forever.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
+    from .db import Database
     from .events import EventLog
 
 
@@ -26,6 +27,7 @@ class RefreshFence:
     session_id: str
     awaiting_maintenance_refresh: bool
     subscriber_count: int
+    _retained_recovery_owner: Any
     _client: AcpClient | None = None
     _event_log: EventLog | None = None
 
@@ -53,20 +55,24 @@ class RefreshFence:
         """Install authoritative durable history; only rehydration may bypass the fence."""
         self._event_log = value
 
-    @property
-    def history_pending(self) -> bool:
+    def history_pending(self, db: Database) -> bool:
         """Whether an attach now would pin a retired or not-yet-refreshed inherited history.
 
         A plain merge skips an inherited snapshot that readers hold, so its log
         stays the stale startup copy until the maintenance refresh installs it.
+        A retained-recovery hold keeps that refresh from installing, so a held
+        session is not deferred on its stale snapshot: only its release could
+        clear the deferral, and the recovery holding it needs this attach.
         """
         log_ = self._event_log
         return (log_ is not None and log_.source_refreshing is True) or (
             self.awaiting_maintenance_refresh and self.subscriber_count > 0
+            and self._retained_recovery_owner is None
+            and not db.retained_recovery_held(self.session_id)
         )
 
-    def refuse_while_history_pending(self) -> None:
-        if self.history_pending:
+    def refuse_while_history_pending(self, db: Database) -> None:
+        if self.history_pending(db):
             from .passive_maintenance import HistoryRefreshPending
 
             raise HistoryRefreshPending(self.session_id)
