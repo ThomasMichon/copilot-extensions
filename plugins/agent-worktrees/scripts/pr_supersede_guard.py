@@ -56,6 +56,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -83,11 +84,7 @@ _GH_TIMEOUT_S = 15.0
 # accepts a PR URL or branch name in that position, which is out of scope for
 # this narrow, deliberately conservative first cut (fail open on that shape).
 _GH_PR_CLOSE = re.compile(
-    r"\bgh\s+pr\s+close\s+(?P<number>\d+)\b(?P<rest>[^;|&\n\r$`()]*)",
-    re.IGNORECASE,
-)
-_REPO_FLAG = re.compile(
-    r"--repo(?:=|\s+)[\"']?(?P<repo>[\w.-]+/[\w.-]+)[\"']?",
+    r"\bgh\s+pr\s+close\s+(?P<number>\d+)\b",
     re.IGNORECASE,
 )
 
@@ -96,7 +93,7 @@ _REPO_FLAG = re.compile(
 # ``"state": "closed"`` / ``"state":"closed"``).
 _GH_API_PULL = re.compile(
     r"\bgh\s+api\s+(?:[\w.-]+\.com)?/?repos/(?P<repo>[\w.-]+/[\w.-]+)/pulls/"
-    r"(?P<number>\d+)\b(?P<rest>[^;|&\n\r$`()]*)",
+    r"(?P<number>\d+)\b",
     re.IGNORECASE,
 )
 _STATE_CLOSED = re.compile(
@@ -134,6 +131,61 @@ def _pick(args: dict[str, Any], keys: Sequence[str]) -> str | None:
     return None
 
 
+def _command_rest(command: str, start: int) -> str:
+    """Keep quoted arguments, masking substitutions classified independently."""
+    result: list[str] = []
+    quote = ""
+    substitutions: list[tuple[str, str]] = []
+    index = start
+    while index < len(command):
+        char = command[index]
+        if char == "\\" and quote != "'" and index + 1 < len(command):
+            result.append(" " if substitutions else command[index:index + 2])
+            index += 2
+            continue
+        if substitutions and not quote and char == substitutions[-1][1]:
+            quote, _ = substitutions.pop()
+            result.append(" ")
+            index += 1
+            continue
+        if char == "`" and quote != "'":
+            substitutions.append((quote, "`"))
+            quote = ""
+        elif command.startswith("$(", index) and quote != "'":
+            substitutions.append((quote, ")"))
+            quote = ""
+            index += 1
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "(" and substitutions:
+            substitutions.append(("", ")"))
+        elif not substitutions and char in ";|&\n\r()":
+            break
+        result.append(" " if substitutions else char)
+        index += 1
+    return "".join(result)
+
+
+def _command_repo(rest: str) -> str | None:
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        return None
+    for index, token in enumerate(tokens):
+        if token.lower() == "--repo" and index + 1 < len(tokens):
+            repo = tokens[index + 1]
+        elif token.lower().startswith("--repo="):
+            repo = token.partition("=")[2]
+        else:
+            continue
+        if re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            return repo
+    return None
+
+
 def _find_close_attempts(cmd: str) -> list[CloseAttempt]:
     """Every ``gh pr close``/API-equivalent invocation found in ``cmd``.
 
@@ -143,13 +195,12 @@ def _find_close_attempts(cmd: str) -> list[CloseAttempt]:
     """
     attempts: list[CloseAttempt] = []
     for m in _GH_PR_CLOSE.finditer(cmd):
-        repo_m = _REPO_FLAG.search(m.group("rest"))
         attempts.append({
             "number": int(m.group("number")),
-            "repo": repo_m.group("repo") if repo_m else None,
+            "repo": _command_repo(_command_rest(cmd, m.end())),
         })
     for m in _GH_API_PULL.finditer(cmd):
-        if not _STATE_CLOSED.search(m.group("rest")):
+        if not _STATE_CLOSED.search(_command_rest(cmd, m.end())):
             continue
         attempts.append({
             "number": int(m.group("number")),
