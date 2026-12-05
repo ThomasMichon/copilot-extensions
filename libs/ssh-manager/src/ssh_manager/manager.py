@@ -15,12 +15,13 @@ import math
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .carrier import CarrierLease, CarrierUnavailable, PersistentCarrier
+from .carrier_protocol import _Process
 from .config_sources import ConfigSource, SSHConfig
 from .platform import (
     PlatformInfo,
@@ -29,7 +30,7 @@ from .platform import (
     socket_path_for_host,
 )
 from .process import PROCESS_CLEANUP_TIMEOUT, TERMINATE_GRACE, terminate_ssh_process_tree
-from .proxy import create_ssh_subprocess
+from .proxy import create_ssh_subprocess, unbrokered_ssh_launch
 
 log = logging.getLogger("ssh-manager")
 
@@ -158,7 +159,7 @@ async def exec_with_retry(
     timeout: float | None = 60.0,
     input_bytes: bytes | None = None,
     attempts: int = 3,
-    reconnect=None,
+    reconnect: Callable[[], Awaitable[object]] | None = None,
 ) -> CommandResult:
     """``exec_command`` with retry and backoff on transient SSH/tunnel failures.
 
@@ -167,7 +168,7 @@ async def exec_with_retry(
     it best-effort awaits ``reconnect()`` to heal a dropped ControlMaster (a
     no-op for direct SSH, where each exec is a fresh connection).
     """
-    kwargs: dict = {"timeout": timeout}
+    kwargs: dict[str, Any] = {"timeout": timeout}
     if input_bytes is not None:
         kwargs["input_bytes"] = input_bytes
     result = await manager.exec_command(host, command, **kwargs)
@@ -671,6 +672,42 @@ class ConnectionManager:
         info.child_processes.append(proc)
         return proc
 
+    async def direct_stdio_command(
+        self,
+        host: str,
+        remote_cmd: str,
+        *,
+        port_forwards: list[str] | None = None,
+    ) -> tuple[list[str], dict[str, str] | None]:
+        """Argv and env for a self-contained stdio SSH client owned elsewhere.
+
+        Unlike :meth:`open_stdio_channel`, nothing is spawned or tracked here:
+        the command never rides this manager's ControlMaster and carries its
+        own ``-R`` forwards (``port_forwards``, default: the connection's), so
+        a separate owner such as a session host keeps it alive across
+        :meth:`disconnect_all`. A duplicate remote forward only warns, because
+        the master may already hold the same listener.
+        """
+        info = self._connections.get(host)
+        if info is None:
+            raise RuntimeError(
+                f"No connection to {host}. Call ensure_connected() first."
+            )
+        args = self._base_ssh_args(info.config)
+        # ssh keeps the first value for each option, so these precede any
+        # profile-supplied extra options.
+        args[1:1] = [
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ExitOnForwardFailure=no",
+        ]
+        forwards = info.port_forwards if port_forwards is None else port_forwards
+        for fwd in forwards:
+            args.extend(fwd.split(None, 1))
+        args.append(info.config.ssh_target)
+        args.append(remote_cmd)
+        return await unbrokered_ssh_launch(args, info.config, info.env)
+
     async def close_stdio_channel(
         self,
         host: str,
@@ -747,11 +784,14 @@ class ConnectionManager:
                 await _terminate_process_tree(proc)
 
         def _new_carrier() -> PersistentCarrier:
+            # asyncio's Process satisfies the carrier's process protocol at
+            # runtime; its read-only ``returncode`` property is not a settable
+            # protocol attribute, and the closer receives what the opener made.
             return PersistentCarrier(
                 identity,
                 remote_command,
-                _open,
-                _close,
+                cast("Callable[[], Awaitable[_Process]]", _open),
+                cast("Callable[[_Process], Awaitable[None]]", _close),
                 on_retired=self._carrier_retired,
                 **options,
             )

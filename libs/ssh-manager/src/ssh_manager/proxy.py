@@ -49,6 +49,8 @@ def _is_windows() -> bool:
 
 
 def _split_windows_command(command: str) -> list[str]:
+    if sys.platform != "win32":
+        raise OSError("Native Windows command-line splitting is unavailable")
     from ctypes import wintypes
 
     shell = ctypes.WinDLL("shell32", use_last_error=True)
@@ -150,11 +152,11 @@ class _ProxyBroker:
         self._ssh_route = ssh_route
         self.capability = capability or secrets.token_hex(32)
         self._server: asyncio.Server | None = None
-        self._clients: set[asyncio.Task] = set()
-        self._cleanups: set[asyncio.Task] = set()
+        self._clients: set[asyncio.Task[None]] = set()
+        self._cleanups: set[asyncio.Task[None]] = set()
         self._child_jobs: set[JobHandle] = set()
         self._used = False
-        self._close_task: asyncio.Task | None = None
+        self._close_task: asyncio.Task[None] | None = None
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
@@ -171,7 +173,7 @@ class _ProxyBroker:
         task.add_done_callback(self._clients.discard)
 
     async def _spawn_child(self) -> tuple[asyncio.subprocess.Process, JobHandle | None]:
-        options = {
+        options: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
             "stdout": asyncio.subprocess.PIPE,
             "stderr": asyncio.subprocess.PIPE,
@@ -193,7 +195,7 @@ class _ProxyBroker:
     ) -> None:
         process = None
         child_job = None
-        tasks: list[asyncio.Task] = []
+        tasks: list[asyncio.Task[Any]] = []
         stderr_tail = bytearray()
 
         async def drain_stderr(stream: asyncio.StreamReader) -> None:
@@ -260,7 +262,7 @@ class _ProxyBroker:
 
     async def _cleanup_connection(
         self, process: asyncio.subprocess.Process | None,
-        tasks: list[asyncio.Task],
+        tasks: list[asyncio.Task[Any]],
         writer: asyncio.StreamWriter,
         child_job: JobHandle | None,
     ) -> None:
@@ -314,11 +316,11 @@ async def _watch_process(process: asyncio.subprocess.Process) -> None:
         await run_process_cleanup(process, timeout=_WATCHER_CLEANUP_TIMEOUT)
 
 
-_WATCHERS: set[asyncio.Task] = set()
-_OWNER_JOB_WATCHERS: set[asyncio.Task] = set()
+_WATCHERS: set[asyncio.Task[None]] = set()
+_OWNER_JOB_WATCHERS: set[asyncio.Task[None]] = set()
 
 
-def _watcher_done(task: asyncio.Task) -> None:
+def _watcher_done(task: asyncio.Task[None]) -> None:
     _WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
         log.warning(
@@ -336,7 +338,7 @@ async def _close_owner_job_when_process_ends(
         close_process_job(process)
 
 
-def _job_watcher_done(task: asyncio.Task) -> None:
+def _job_watcher_done(task: asyncio.Task[None]) -> None:
     _OWNER_JOB_WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
         log.debug(
@@ -447,3 +449,33 @@ async def _create_prepared_ssh(
     _WATCHERS.add(watcher)
     watcher.add_done_callback(_watcher_done)
     return process
+
+
+async def unbrokered_ssh_launch(
+    args: Sequence[str], config: SSHConfig, environment: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str] | None]:
+    """Argv and environment for an SSH client another process owns and spawns.
+
+    :func:`create_ssh_subprocess` may route a Windows ProxyCommand/ProxyJump
+    through a broker that lives in *this* process; a client spawned elsewhere
+    cannot use it, so such a route fails loud instead of silently degrading.
+    Every other launch mirrors :func:`create_ssh_subprocess`'s argv and env.
+    """
+    env = _redirected_environment(config, environment)
+    argv = list(args)
+    if _is_windows():
+        prepared, config = await prepare_windows_launch(argv, config, argv[0], environment=env)
+        argv = list(prepared)
+        route = await resolve_jump_route(config, argv[0], environment=env)
+        proxy = getattr(config, "proxy_command", None) or _option(config, "proxycommand")
+        if route is not None or (proxy and proxy.casefold() != "none"):
+            raise RuntimeError(
+                f"SSH route to {config.host_alias} needs an in-process proxy broker; "
+                "an externally owned SSH client cannot carry it"
+            )
+        if (
+            config.effective_config or config.proxy_command is not None
+            or _option(config, "proxyjump") is not None
+        ):
+            argv = _broker_args(argv, "none")
+    return argv, dict(env) if env is not None else None
