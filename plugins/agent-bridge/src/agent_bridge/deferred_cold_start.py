@@ -32,6 +32,7 @@ from zdd import process_exit, routing
 from zdd.diagnostics import process_start_time
 
 from . import consumer_telemetry
+from .passive_refresh import JUST_LOADED
 from .session_manager import DaemonDrainingError
 from .sessions_loading import RETRY_AFTER_S, SESSIONS_LOADING_CODE, SESSIONS_LOADING_WINDOW_S
 
@@ -206,7 +207,7 @@ class DeferredColdStart:
                 log.warning("Deferred session load failed; will retry", exc_info=True)
                 return False
             self._rehydrated = True
-            self._reattach = asyncio.ensure_future(mgr.reattach_session_hosts(recover_cold=True))
+            self._reattach = asyncio.ensure_future(_reattach_loaded(mgr))
             self._reattach.add_done_callback(_log_reattach)
         reattach = self._reattach
         # Serve after a bounded wait, as an ordinary start serves while its
@@ -225,6 +226,12 @@ def _load(mgr: SessionManager) -> dict[str, Session]:
     staged: dict[str, Session] = {}
     mgr._rehydrate(into=staged)
     return staged
+
+
+async def _reattach_loaded(mgr: SessionManager) -> int:
+    """The ordinary startup reattach, keeping the sessions just loaded off-loop."""
+    JUST_LOADED.set(True)  # this task's context only
+    return await mgr.reattach_session_hosts(recover_cold=True)
 
 
 def _log_reattach(task: asyncio.Future[int]) -> None:

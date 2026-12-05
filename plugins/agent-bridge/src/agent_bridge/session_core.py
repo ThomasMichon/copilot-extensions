@@ -19,7 +19,7 @@ from .models import (
     PhasedTimeouts,
     RetentionConfig,
 )
-from .passive_refresh import InheritedRefresh, stored_target
+from .passive_refresh import JUST_LOADED, InheritedRefresh, stored_target
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .session_manager import (
@@ -713,9 +713,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             sid = row["id"]
             status = row["status"]
             existing = self._sessions.get(sid) if merge else None
-            if prepared is None and existing is not None and self._session_metadata_in_use(existing):
+            if prepared is None and existing is not None and (
+                    JUST_LOADED.get() or self._session_metadata_in_use(existing)):
                 continue
-
             if prepared is None and status == SessionStatus.ENDED.value and sid not in retained:
                 if read_only:
                     if existing is not None:

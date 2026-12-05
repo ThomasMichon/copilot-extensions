@@ -356,21 +356,39 @@ def test_shutdown_endpoint_cancels_deferred_reattach_before_releasing_claims(
 
 
 def test_deferred_load_keeps_the_event_loop_responsive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reattach_calls: list[int],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    original = SessionManager._rehydrate
-    loading, release = threading.Event(), threading.Event()
+    original = EventLog.from_db
+    original_reattach = SessionManager.reattach_session_hosts
+    loading, release, reattaching = threading.Event(), threading.Event(), threading.Event()
+    on_loop: list[str] = []
+    reattached: list[int] = []
 
-    def slow_rehydrate(self: SessionManager, *args: Any, **kwargs: Any) -> None:
-        loading.set()
-        release.wait(10)  # stands in for a large history or startup VACUUM
-        original(self, *args, **kwargs)
+    def slow_history(cls: type[EventLog], db: Database, sid: str, /, **kwargs: Any) -> EventLog:
+        # Stands in for rebuilding a large retained history.
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            loading.set()
+            release.wait(10)
+        else:
+            on_loop.append(sid)
+            time.sleep(2.0)
+        return original(db, sid, **kwargs)
 
-    monkeypatch.setattr(SessionManager, "_rehydrate", slow_rehydrate)
+    async def real_reattach(self: SessionManager, *args: Any, **kwargs: Any) -> int:
+        reattaching.set()
+        count = await original_reattach(self, *args, **kwargs)
+        reattached.append(count)
+        return count
+
+    monkeypatch.setattr(EventLog, "from_db", classmethod(slow_history))
+    monkeypatch.setattr(SessionManager, "reattach_session_hosts", real_reattach)
     _seed(tmp_path / "test.db")
     _write_routing(_runtime_root(), _endpoint(os.getpid(), PORT))
     app = _app(tmp_path, passive=True)
     with _client(app) as client:
+        assert app.state.session_manager._host_index is not None
         assert loading.wait(10)
         started = time.monotonic()
         health = client.get("/health").json()
@@ -380,10 +398,16 @@ def test_deferred_load_keeps_the_event_loop_responsive(
         assert elapsed < 2.0
         assert health["sessions_loaded"] is False
         assert refused.status_code == 503 and refused.json()["code"] == "sessions_loading"
+        # The real Session-Host reattach follows the load on the serving loop.
+        assert reattaching.wait(10)
+        started = time.monotonic()
+        client.get("/health")
+        assert time.monotonic() - started < 1.0
         assert _wait(lambda: client.get("/health").json()["sessions_loaded"] is True)
         _assert_cold_started(app.state.db)
         assert client.get("/api/v1/sessions/s1").status_code == 200
-        assert reattach_calls == [1]
+        assert reattached == [0]
+        assert on_loop == []
 
 
 def test_close_waits_for_the_load_thread(
