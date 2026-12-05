@@ -77,6 +77,8 @@ jobs:
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Qualify native writes and original policy fallback
         env:
           AGENT_WORKTREES_REQUIRE_NATIVE_MEMBERSHIP: "1"
@@ -126,6 +128,8 @@ jobs:
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Require actual Windows PowerShell and PowerShell 7 membership and post-tool controls
         env:
           AGENT_WORKTREES_REQUIRE_NATIVE_MEMBERSHIP: "1"
@@ -157,7 +161,7 @@ jobs:
           --test-file tests/test_managed_session.py
           --test-file tests/test_native_tool_hook_transport.py
           --test-file tests/test_pre_tool_bounded_reads.py
-          -k "registered_pretool_reader_compatibility or pretool_bounded_read_inputs or pretool_bounded_source_inputs or native_batch_entry_and_live_scoped_grants or real_powershell_hook_does_not_activate_unmanaged_repo or real_powershell_managed_pretool_preserves_protection or native_entry_resolves_caller_session_before_resident_admission or native_entry_resolves_caller_directory_before_resident_admission or original_guards_execute_without_any_process or command_entry_never_launches_python"
+          -k "registered_pretool_reader_compatibility or pretool_bounded_read_inputs or pretool_bounded_source_inputs or native_batch_entry_and_live_scoped_grants or real_powershell_hook_does_not_activate_unmanaged_repo or real_powershell_managed_pretool_preserves_protection or native_entry_resolves_caller_session_before_resident_admission or native_entry_resolves_caller_directory_before_resident_admission or original_guards_execute_without_any_process or command_entry_never_launches_python or shell_fallback_prepares_membership_only_for_native_proofs"
           --allow-explicit-tiers --test-timeout 30 --timeout 300
 
   prepared-membership-linux:
@@ -174,6 +178,8 @@ jobs:
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Qualify original stamped cell publication and isolation
         shell: bash
         run: |

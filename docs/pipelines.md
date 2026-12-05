@@ -643,8 +643,25 @@ owned scratch checkout; the input checkout and pending bump intent remain
 unchanged. Main version metadata is read in bounded raw-blob batches, and
 inherited Git repository/index/config selectors do not redirect composition.
 
-Manager's `application-source.json` opts its source project into an additional
-promotion output, `apps/worktree-manager`. After the existing reference and
+An `application-source.json` beside a source project opts that project into an
+additional promotion output, `apps/<name>`, beside its unchanged legacy
+output. Declarations are discovered only in the standalone component source
+directories and `plugins/*` projects; the declared `name` must equal the
+prepared application identity (the project name when it is a console command,
+else its first command). The materializer iterates every declared project, and
+a fault in one declaration is reported as that application's `SKIP` without
+blocking the others or the legacy outputs. Manager is the first declaration.
+Applications other than Manager have no embedded first-party group: their
+project metadata is emitted unchanged and the contained transitive closure of
+their local path libraries, including libraries that reference one another, is
+copied under the same relative paths. A plugin application's `apps/<name>`
+holds only that Python project, its libraries, its resources and the generated
+setup/command frontdoors; skills, agents and hooks stay legacy plugin content.
+Files a plugin project lists under `[tool.setuptools.data-files]` (for example
+`readiness-isolation.json`, which sits at the plugin root) are copied beside the
+emitted `pyproject.toml`; each entry must be a literal relative path to a regular
+file inside the source, and a glob, escape or missing file skips that application.
+For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,
 package data and license notices under the application's own `src/`. Each
@@ -654,15 +671,15 @@ build paths so a relocated source build needs no sibling source tree.
 Declared sibling-library resources use the existing contained-source resolver
 before ordinary-file admission; missing, linked or escaping resources still
 refuse emission before output is created.
-Generated
+Manager's generated
 project metadata removes the embedded first-party dependency group and its
 development source mappings, while retaining external requirements and their
 project-local inputs, including the existing vendor archive. The input project
 and its version declarations are unchanged. No prebuilt Manager wheel is
 committed as a replacement for this source representation.
 
-The local composer retains that generated directory when its corresponding
-Manager source root is selected for export. Main and local composition therefore
+The local composer retains each generated directory when its corresponding
+source root is selected for export. Main and local composition therefore
 use the same source emitter, not a second local vendoring implementation.
 After emission, promotion associates the selected Git commit/tree and emitted
 source bytes through the existing `SourceIdentity` and local-runtime-version

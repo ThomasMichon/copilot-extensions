@@ -32,7 +32,10 @@ def test_generated_command_staging_preserves_attributes_and_git_configuration(
         (repo / ".gitignore").write_bytes(b"apps/\n")
         declaration = repo / "worktree-manager" / "application-source.json"
         declaration.parent.mkdir()
-        declaration.write_bytes(b"{}\n")
+        declaration.write_bytes(
+            b'{"schema": "copilot-extensions.application-source", "version": 1,'
+            b' "name": "worktree-manager"}\n'
+        )
     support._commit(repo, "Declare generated command checkout endings")
     support._git(["config", "core.safecrlf", "true"], repo)
     configuration = (repo / ".git" / "config").read_bytes()

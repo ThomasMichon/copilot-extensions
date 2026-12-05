@@ -489,23 +489,33 @@ function FixtureOriginalReadPreToolJson""", 1)
                 for _, name in phases
             ]
             if attributed:
-                required = [
-                    "command-entry", "script-entry", "admission-start", "admission-complete",
-                    "read-proof-start",
-                ]
-                if shell_proof and not native_literal:
-                    required += ["source-proof-start", "source-proof-complete"]
-                    required += [
-                        "read-proof-complete",
-                        "policy-start", "policy-complete",
+                if shell_event and not env.get("COPILOT_EXTENSIONS_CONTEXT"):
+                    required = [
+                        "command-entry", "script-entry", "read-proof-start",
+                        "source-proof-start", "source-proof-complete", "read-proof-complete",
                     ]
-                elif variant == "attributed-read":
-                    required += ["source-proof-start", "source-proof-complete", "read-proof-complete"]
+                    required += (
+                        ["admission-start", "admission-complete"]
+                        if native_literal else ["policy-start", "policy-complete"]
+                    )
                 else:
-                    required += [
-                        "read-proof-complete", "source-proof-start", "source-proof-complete",
-                        "policy-start", "policy-complete",
+                    required = [
+                        "command-entry", "script-entry", "admission-start", "admission-complete",
+                        "read-proof-start",
                     ]
+                    if shell_proof and not native_literal:
+                        required += ["source-proof-start", "source-proof-complete"]
+                        required += [
+                            "read-proof-complete",
+                            "policy-start", "policy-complete",
+                        ]
+                    elif variant == "attributed-read":
+                        required += ["source-proof-start", "source-proof-complete", "read-proof-complete"]
+                    else:
+                        required += [
+                            "read-proof-complete", "source-proof-start", "source-proof-complete",
+                            "policy-start", "policy-complete",
+                        ]
                 required += ["command-complete"]
                 if "policy-start" in required:
                     position = required.index("policy-start") + 1
