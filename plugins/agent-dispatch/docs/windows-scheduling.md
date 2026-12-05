@@ -169,8 +169,11 @@ the existing unsupported-probe fallback without treating startup-action failures
 as permission to start a classic lane.
 
 A classic lane observes selected-version/profile supersession at a cycle
-boundary and leaves its loop without stopping its workers. The incoming ensure
-waits for its own completed cycle. There is no migration to a master daemon.
+boundary and leaves its loop without stopping its workers. An ordinary ensure
+waits for its own completed cycle. The installer waits up to 60 seconds; if it
+has observed a live native owner but no completed first cycle when that wait
+ends, it continues with a warning. That warning does not mean the lane is
+ready. There is no migration to a master daemon.
 Existing `serve` mode retains its own role and singleton contract.
 Generated scheduled activation uses that same profile-bound ensure and lease,
 not an unmarked classic loop. Admission output has a separate log so the
