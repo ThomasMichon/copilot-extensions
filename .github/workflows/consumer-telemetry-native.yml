@@ -70,6 +70,8 @@ jobs:
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Qualify exact source through the contained plugin owner
         shell: pwsh
         env:
@@ -194,6 +196,8 @@ jobs:
         with:
           python-version-file: .python-version
       - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.12.6"
       - name: Qualify exact source through the contained plugin owner
         shell: pwsh
         env:
