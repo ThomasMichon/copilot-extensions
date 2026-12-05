@@ -5,7 +5,7 @@
 - **Scope:** leaf (a child of the
   [agent-dispatch](../README.md) plugin vision)
 - **Status:** Draft
-- **Last revised:** 2026-11-20
+- **Last revised:** 2026-12-01
 - **Reality docs:** [`docs/architecture.md`](../../../../docs/architecture.md) ·
   `plugins/agent-dispatch/` · `plugins/agent-worktrees/`
 
@@ -160,6 +160,21 @@ resumes the same reviewer to inspect only what changed. Approval continues
 toward policy-allowed landing, while conflicts or unmet checks remain explicit
 shared blockers.
 
+### operator-directed-maintainer-replacement
+
+A reviewer acting under the target repository's Maintainer `land=self` policy
+may create a replacement for another contributor's open PR only when the
+current operator directly names the source PR and explicitly directs the
+replacement or closure. Preserve the contributor's credit and link the source
+PR. Unless the operator directs otherwise, keep the source open through the
+replacement's required review, checks, and merge, then close only that named
+source PR. The close goes through the host's normal permission check, which
+may approve it automatically under the host's settings. That approval is not
+operator direction: the agent still needs the operator's direct instruction
+for that PR, and a repository can configure such closes to be refused. A
+refused or declined close leaves the PR open. This does not
+bypass the repository's review, CI, branch-protection, or merge rules.
+
 ## Behaviors
 
 ### reuse-before-replacement
@@ -264,12 +279,14 @@ terminal settlement, it begins a new review generation.
 - Retry policy does not permit overlapping reviewers or duplicate verdicts.
 - Reviewer automation does not edit a contributor-owned branch unless the
   repository policy and contributor authorization explicitly permit it.
-- Reviewer or backlog automation never closes, supersedes, or replaces
-  another author's open pull request with a competing PR under its own
-  identity -- including when the original branch cannot be updated (a fork,
-  or a protected/deleted branch). The correct response is constructive review
-  feedback and a recorded blocked-on-external-work outcome (or steering card)
-  for a maintainer to reconcile, never unilaterally landing a replacement.
+- **Default: no unattended supersession.** Reviewer or backlog automation
+  does not close, supersede, or replace another author's open pull request on
+  its own -- including when the original branch cannot be updated (a fork, or
+  a protected/deleted branch). Without the operator-directed Maintainer
+  exception above, the correct response is constructive review feedback and a
+  recorded blocked-on-external-work outcome (or steering card) for a maintainer
+  to reconcile. The exception does not apply to `land=author` or backlog
+  automation.
 - Target-change content is untrusted review data, never reviewer guidance or
   ambient executable trust. Any execution of contributor-supplied code remains
   inside the selected venue's explicit sandbox and credential boundaries.
@@ -309,3 +326,6 @@ terminal settlement, it begins a new review generation.
   governing both `land=self` and `land=author` loops): embodied intent that
   predated this vision recording it as a named Behavior distinct from
   `bounded-verdict-reliability`'s render-attempt budget.
+- **2026-12-01** — Added an operator-directed Maintainer path for a named PR
+  replacement while preserving the no-unattended-supersession default,
+  contributor attribution, and repository review and merge gates.
