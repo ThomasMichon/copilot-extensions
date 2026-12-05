@@ -6,6 +6,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +18,12 @@ from .transport import SpawnTarget
 if TYPE_CHECKING:
     from .session_manager import Session
 
+
+# Set only inside a deferred cold start's own Session-Host reattach task. That
+# task has just loaded every row off the event loop and owns maintenance (the
+# predecessor exited), so its merge rehydrates keep the sessions already loaded
+# instead of rebuilding each retained history again on the serving loop.
+JUST_LOADED: ContextVar[bool] = ContextVar("just_loaded", default=False)
 
 _CURRENT = (
     "SELECT s.*, (SELECT timestamp FROM events WHERE session_id=s.id AND event_id=1) AS history_origin, "

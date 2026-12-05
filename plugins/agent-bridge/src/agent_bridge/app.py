@@ -242,6 +242,9 @@ async def _recover_owned_cold(
     server = getattr(app.state, "uvicorn_server", None)
     if getattr(app.state, "shutting_down", False) or getattr(server, "should_exit", False):
         return 0
+    deferred = getattr(app.state, "deferred_cold_start", None)
+    if deferred is not None and not (await deferred.ensure_loaded() and deferred.settled):
+        return 0
     table = await asyncio.to_thread(routing.read_table, config_dir())
     raw = table.get("active") if isinstance(table, dict) else None
     active = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
@@ -304,13 +307,23 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     db.start_writer()
     app.state.db = db
 
+    # A passive cutover start loads sessions only once it owns them.
+    defer_sessions = bool(getattr(app.state, "passive", False)) and not independent_source
     if independent_source:
         from .session_host.host_index import HostIndex
 
         HostIndex.provision_root(db_path.parent / "hosts")
         mgr = session_manager_from_config(db, cfg, read_only_rehydrate=True)
     else:
-        mgr = session_manager_from_config(db, cfg)
+        mgr = session_manager_from_config(db, cfg, defer_rehydrate=defer_sessions)
+    app.state.deferred_cold_start = None
+    if defer_sessions:
+        from .config import config_dir as _root
+        from .deferred_cold_start import DeferredColdStart
+
+        app.state.deferred_cold_start = DeferredColdStart(
+            mgr, _root(), getattr(app.state, "bound_port", cfg.port),
+            shutting_down=lambda: bool(getattr(app.state, "shutting_down", False)))
     app.state.session_manager = mgr
     # Record/stage this process's real generation_id -- see
     # runtime_version.py's own module docstring for the full rationale (why
@@ -521,7 +534,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 or (lifecycle_start_task is not None and lifecycle_start_task.done())
             )
             and bool(app.state.cold_recovery_ready)
+            and _sessions_settled()
         )
+
+    def _sessions_settled() -> bool:
+        deferred = app.state.deferred_cold_start
+        return deferred is None or deferred.settled
 
     # Periodic GC sweep -- prune aged terminal/disconnected sessions and
     # compact the DB while the daemon runs (startup GC already ran in the
@@ -563,7 +581,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # the misleading turn-boundary `updated_at`. Always on; an idle tick stays in
     # memory (see heartbeat_loop).
     heartbeat_task = asyncio.create_task(run_heartbeat_loop(mgr, app.state, HeartbeatHooks(
-        interval=lambda: _HEARTBEAT_INTERVAL_S,
+        interval=lambda: _HEARTBEAT_INTERVAL_S if _sessions_settled() else 1.0,
         idle_interval=lambda: _HEARTBEAT_IDLE_INTERVAL_S,
         backoff=lambda checkpoint: _governance_backoff(
             governance, checkpoint, loop_name="heartbeat loop",
@@ -644,6 +662,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     "pre-mutation:host-sweep",
                     loop_name="host sweep",
                 ):
+                    continue
+                if not _sessions_settled():
                     continue
                 n = await asyncio.to_thread(mgr.sweep_stranded_hosts)
                 if n:
@@ -940,6 +960,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     reattach_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await reattach_task
+    # A passive start's real reattach belongs to its deferred load; stop it
+    # before the detach-only drain and host-claim release below.
+    if app.state.deferred_cold_start is not None:
+        await app.state.deferred_cold_start.close()
 
     # Shutdown: stop the periodic GC sweep
     if gc_task is not None:

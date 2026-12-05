@@ -169,6 +169,14 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
     readiness_error = getattr(request.app.state, "readiness_error", None)
     if readiness_error:
         body["readiness_error"] = readiness_error
+    # A passive cutover start loads sessions only after it owns them; this
+    # never gates readiness (the routing flip it waits for needs readiness).
+    # Other starts load at startup and keep their existing health body.
+    deferred = getattr(request.app.state, "deferred_cold_start", None)
+    if deferred is not None:
+        body["sessions_loaded"] = deferred.loaded
+        if not deferred.loaded:
+            body["sessions_load_reason"] = deferred.reason
     # Live Session Host census (dotfiles#1656): how many independent Session
     # Hosts (each owning a possibly-mid-turn child that survives a frontend
     # restart) this daemon is fronting. Always surfaced so a drain/cutover is

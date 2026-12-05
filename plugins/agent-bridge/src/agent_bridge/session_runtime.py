@@ -46,6 +46,7 @@ def session_manager_from_config(
     drain_auto_release_s: float | None = None, drain_warn_interval_s: float | None = None,
     read_only_rehydrate: bool = False,
     captured_sessions: SessionSnapshot | None = None,
+    defer_rehydrate: bool = False,
 ) -> SessionManager:
     """Build a :class:`SessionManager` wired from service config.
 
@@ -58,6 +59,7 @@ def session_manager_from_config(
 
     Private successor restoration supplies captured manager-only settings and
     read-only hydration. Ordinary callers retain the existing defaults.
+    ``defer_rehydrate`` builds an unloaded manager for a passive cutover start.
     """
     from .session_manager import SessionManager
 
@@ -74,6 +76,7 @@ def session_manager_from_config(
             drain_warn_interval_s=drain_warn_interval_s,
             read_only_rehydrate=read_only_rehydrate,
             captured_sessions=captured_sessions,
+            defer_rehydrate=defer_rehydrate,
             context_thresholds=cfg.context_thresholds,
             auto_handoff=cfg.auto_handoff,
             timeouts=cfg.timeouts,
