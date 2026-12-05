@@ -45,7 +45,7 @@ def test_engine_home_default_and_override(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert daemon.engine_home() == tmp_path
 
 
-@pytest.mark.parametrize("legacy_port", ["", "not-an-integer"])
+@pytest.mark.parametrize("legacy_port", ["", "not-an-integer", "-1", "0", "65536"])
 def test_engine_endpoint_defaults_through_empty_or_invalid_legacy_port(
     monkeypatch: pytest.MonkeyPatch, legacy_port: str,
 ) -> None:

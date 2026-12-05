@@ -31,8 +31,9 @@ if [[ "$mode" == engine ]]; then
     legacy_port="${AGENT_INDEX_PORT:-}"
     if [[ -z "${engine_port//[[:space:]]/}" ]]; then
         if [[ -n "${legacy_port//[[:space:]]/}" ]]; then
-            if [[ "$legacy_port" =~ ^[[:space:]]*[+-]?[0-9]+[[:space:]]*$ ]]; then
-                AGENT_INDEX_ENGINE_PORT="$legacy_port"
+            if [[ "$legacy_port" =~ ^[[:space:]]*([0-9]{1,5})[[:space:]]*$ ]] &&
+               (( 10#${BASH_REMATCH[1]} > 0 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+                AGENT_INDEX_ENGINE_PORT="${BASH_REMATCH[1]}"
             else
                 AGENT_INDEX_ENGINE_PORT=8421
             fi

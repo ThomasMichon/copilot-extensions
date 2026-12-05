@@ -2224,10 +2224,16 @@ if (Test-Path `$envFile) {
     }
 }
 if ([string]::IsNullOrWhiteSpace(`$env:AGENT_INDEX_ENGINE_PORT)) {
-    if ([string]::IsNullOrWhiteSpace(`$env:AGENT_INDEX_PORT)) {
-        `$env:AGENT_INDEX_ENGINE_PORT = '8421'
+    `$legacyPort = 0
+    `$legacyPortText = `$env:AGENT_INDEX_PORT
+    if (
+        `$legacyPortText -match '^\s*([0-9]{1,5})\s*$' -and
+        [int]::TryParse(`$Matches[1], [ref]`$legacyPort) -and
+        `$legacyPort -ge 1 -and `$legacyPort -le 65535
+    ) {
+        `$env:AGENT_INDEX_ENGINE_PORT = [string]`$legacyPort
     } else {
-        `$env:AGENT_INDEX_ENGINE_PORT = `$env:AGENT_INDEX_PORT
+        `$env:AGENT_INDEX_ENGINE_PORT = '8421'
     }
 }
 `$env:AGENT_INDEX_PORT = `$env:AGENT_INDEX_ENGINE_PORT

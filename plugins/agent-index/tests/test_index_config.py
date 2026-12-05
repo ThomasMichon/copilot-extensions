@@ -158,7 +158,8 @@ def test_engine_port_environment_wins_over_legacy_service_port(
     ("engine_port", "legacy_port", "expected"),
     [("  ", "19422", 19422), (None, "19422", 19422),
      ("19421", "not-an-integer", 19421), ("  ", "not-an-integer", 8421),
-     (None, "not-an-integer", 8421)],
+     (None, "not-an-integer", 8421), ("  ", "-1", 8421),
+     ("  ", "0", 8421), ("  ", "65536", 8421)],
 )
 def test_engine_profile_uses_legacy_port_when_current_port_is_unset_or_blank(
     monkeypatch: pytest.MonkeyPatch, engine_port: str | None, legacy_port: str, expected: int,

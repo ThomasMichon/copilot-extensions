@@ -185,6 +185,9 @@ def test_actual_stop_keeps_selected_slot_immutable_with_cold_warm_cache(
         ("AGENT_INDEX_ENGINE_PORT=19421\n", "19421"),
         ("AGENT_INDEX_PORT=19422\n", "19422"),
         ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=not-an-integer\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=-1\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=65536\n", "8421"),
     ],
 )
 def test_shipped_engine_launcher_uses_engine_cli_only_for_foreground_run(
@@ -195,6 +198,7 @@ def test_shipped_engine_launcher_uses_engine_cli_only_for_foreground_run(
     home.mkdir()
     env_file = home / "engine.env"
     env_file.write_text(env_content, encoding="utf-8")
+    monkeypatch.delenv("AGENT_INDEX_ENGINE_PORT", raising=False)
     monkeypatch.delenv("AGENT_INDEX_PORT", raising=False)
     if versioned:
         (home / "current-version").write_text("retained-engine", encoding="utf-8")
