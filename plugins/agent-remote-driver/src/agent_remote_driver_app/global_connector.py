@@ -15,21 +15,53 @@ def _same_directory(left: Path, right: Path) -> bool:
         return False
 
 
+def _containing_checkout(directory: Path) -> Path:
+    for candidate in (directory, *directory.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return directory
+
+
+def _require_effective_source(home: Path, checkout: Path, source: str, root: Path) -> None:
+    from dataclasses import replace
+    from dropin_registry import ScanAuthority
+    from plugin_activation import PluginStateError, current_declarations, declared_payload_roots
+    from plugin_resolve import RepoPluginSettings
+
+    declared = current_declarations(
+        home=Path.home(), project_root=checkout, copilot_home=home,
+        plugin_names=("agent-remote-driver",),
+    )
+    if declared.authority is ScanAuthority.INDETERMINATE:
+        raise ValueError("Global Driver activation has uncertain merged declarations")
+    scoped = replace(declared, settings=RepoPluginSettings(
+        enabled={source: True}, marketplaces=declared.settings.marketplaces,
+    ))
+    try:
+        effective = declared_payload_roots(scoped, home=Path.home(), copilot_home=home)[source]
+    except PluginStateError as error:
+        raise ValueError("Global Driver activation has an invalid merged source") from error
+    if effective is None or not _same_directory(effective, root):
+        raise ValueError("Global Driver activation differs from the checkout's effective source")
+
+
 def selected_global_root(
     home: Path | None = None, launch_directory: Path | None = None,
 ) -> Path:
     """Resolve one unambiguous enabled global Driver in the selected CLI home.
 
-    A launch directory also applies that checkout's own settings overrides,
-    without scanning other registered projects.
+    A launch directory also applies its containing checkout's own settings
+    overrides and merged marketplace declarations, without scanning other
+    registered projects.
     """
     from dropin_registry import EntryStatus, ScanAuthority
     from plugin_activation import resolve_active_plugins
 
     home = home or Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    checkout = _containing_checkout(launch_directory) if launch_directory else None
     report = resolve_active_plugins(
         copilot_home=home, include_projects=False, plugin_names=("agent-remote-driver",),
-        project_root=launch_directory,
+        project_root=checkout,
     )
     if report.authority is not ScanAuthority.COMPLETE or len(report.decisions) != 1:
         raise ValueError("Global Driver activation is absent, uncertain or ambiguous")
@@ -44,6 +76,8 @@ def selected_global_root(
     root = decision.value.root_for_scope("global")
     if root is None:
         raise ValueError("Global Driver activation has no selected global root")
+    if checkout is not None:
+        _require_effective_source(home, checkout, decision.value.source, root)
     return root
 
 
