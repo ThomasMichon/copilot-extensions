@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 from fastapi import FastAPI
 from zdd.private_protocol import PrivateIPCError, Refusal
@@ -53,14 +54,15 @@ def verify_auth_consumers(app: FastAPI, custody: AuthCustody, token: str) -> Non
         raise PrivateIPCError(Refusal.AUTHORITY)
     outer, auth, gate = app.user_middleware
     if (
-        outer.cls is not AuthCustodyMiddleware or outer.args
+        cast(object, outer.cls) is not AuthCustodyMiddleware or outer.args
         or outer.kwargs != {"custody": custody}
-        or auth.cls is not BearerAuthMiddleware or auth.args or auth.kwargs != {"token": token}
-        or gate.cls is not SessionsUnloadedGate or gate.args or gate.kwargs
+        or cast(object, auth.cls) is not BearerAuthMiddleware
+        or auth.args or auth.kwargs != {"token": token}
+        or cast(object, gate.cls) is not SessionsUnloadedGate or gate.args or gate.kwargs
     ):
         raise PrivateIPCError(Refusal.AUTHORITY)
-    current = app.middleware_stack
-    reference = FastAPI.build_middleware_stack(app)
+    current: Any = app.middleware_stack
+    reference: Any = FastAPI.build_middleware_stack(app)
     for _ in range(16):
         if type(current) is not type(reference):
             raise PrivateIPCError(Refusal.AUTHORITY)

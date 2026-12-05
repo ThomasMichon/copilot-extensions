@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -196,7 +196,7 @@ def test_unloaded_refusals_check_credentials_first(
                 {"subprotocols": ["bearer.wrong"]},
             ):
                 with pytest.raises(WebSocketDisconnect) as closed:
-                    with client.websocket_connect(path, **credentials):  # type: ignore[arg-type]
+                    with client.websocket_connect(path, **credentials):
                         pass
                 assert type(closed.value) is WebSocketDisconnect  # not a loading denial
                 assert closed.value.code == 1008
@@ -345,7 +345,7 @@ def test_retried_load_keeps_each_sessions_original_restart_status(
         histories.append(sid)
         if len(histories) == 2:
             raise RuntimeError("boom")
-        return from_db(cls, db, sid, **kwargs)
+        return cast(EventLog, from_db(cls, db, sid, **kwargs))
 
     monkeypatch.setattr(EventLog, "from_db", classmethod(fail_second))
     records = [

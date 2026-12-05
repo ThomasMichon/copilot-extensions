@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from starlette.middleware import Middleware
 from starlette.requests import Request
+from starlette.types import Message, Receive, Scope, Send
 from zdd.private_protocol import Deadline, PrivateIPCError
 
 from agent_bridge.app import create_app
@@ -31,31 +36,31 @@ from test_runtime_transfer import MemoryChannel, request
 from test_worktree_runtime import full_capture
 
 
-def serving():
+def serving() -> FastAPI:
     app = configure_serving_app(ServiceConfig(), "synthetic-auth-value", lifespan=None)
     app.middleware_stack = app.build_middleware_stack()
     return app
 
 
-def headers():
+def headers() -> dict[str, str]:
     scheme = "Bear" + "er "
     value = scheme + "synthetic-auth-value"
     assert value[7:] == "synthetic-auth-value" and "*" not in value
     return {"Authorization": value}
 
-def declared(app, kind):
+def declared(app: FastAPI, kind: object) -> Middleware:
     return next(item for item in app.user_middleware if item.cls is kind)
 
 
-def layer(app, kind):
-    current = app.middleware_stack
+def layer(app: FastAPI, kind: type) -> Any:
+    current: Any = app.middleware_stack
     while type(current) is not kind:
         current = current.app
     return current
 
 
 @pytest.mark.parametrize("state", ["absent", "none", "empty", "codes"])
-def test_code_roundtrip_preserves_absence_expiry_and_detachment(state):
+def test_code_roundtrip_preserves_absence_expiry_and_detachment(state: str) -> None:
     app = serving()
     if state != "absent":
         app.state.ui_login_codes = (
@@ -81,7 +86,7 @@ def test_code_roundtrip_preserves_absence_expiry_and_detachment(state):
     "unbuilt", "state-token", "middleware-token", "declaration", "custody",
     "stack", "active", "gate-declaration", "gate-missing",
 ])
-def test_actual_http_state_or_ownership_disagreement_refuses(mutation):
+def test_actual_http_state_or_ownership_disagreement_refuses(mutation: str) -> None:
     app = serving()
     if mutation == "unbuilt":
         app.middleware_stack = None
@@ -106,8 +111,8 @@ def test_actual_http_state_or_ownership_disagreement_refuses(mutation):
 
 
 @pytest.mark.parametrize("mutation", ["extra", "bool", "state", "code", "expiry", "large"])
-def test_malformed_private_authentication_refuses_without_coercion(mutation):
-    value = {"schema": 1, "codes_state": "present", "codes": {"code": 123.0}}
+def test_malformed_private_authentication_refuses_without_coercion(mutation: str) -> None:
+    value: dict[str, Any] = {"schema": 1, "codes_state": "present", "codes": {"code": 123.0}}
     if mutation == "extra":
         value["extra"] = "secret"
     elif mutation == "bool":
@@ -125,7 +130,9 @@ def test_malformed_private_authentication_refuses_without_coercion(mutation):
 
 
 @pytest.mark.asyncio
-async def test_restored_http_ui_and_websocket_authentication_use_same_actual_token(monkeypatch):
+async def test_restored_http_ui_and_websocket_authentication_use_same_actual_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     source = serving()
     source.state.ui_login_codes = {
         "unused": time.monotonic() + 50.0, "expired": time.monotonic() - 1.0,
@@ -151,10 +158,10 @@ async def test_restored_http_ui_and_websocket_authentication_use_same_actual_tok
     from agent_bridge.routes.acp_ws import _run_bridge_ws
     from starlette.websockets import WebSocket
 
-    sent = []
-    async def send(message):
+    sent: list[Message] = []
+    async def send(message: Message) -> None:
         sent.append(message)
-    async def receive():
+    async def receive() -> Message:
         return {"type": "websocket.connect"}
     ws = WebSocket({
         "type": "websocket", "app": app, "path": "/acp/actual",
@@ -162,7 +169,7 @@ async def test_restored_http_ui_and_websocket_authentication_use_same_actual_tok
     }, receive, send)
     await _run_bridge_ws(ws, agent_name="actual", adopt_session_id=None)
     assert sent == [{"type": "websocket.close", "code": 1008, "reason": ""}]
-    def reached_target(_agent):
+    def reached_target(_agent: str) -> None:
         assert restored.custody._inflight == 1
         raise RuntimeError("authenticated target reached")
     app.state.resolver = SimpleNamespace(canonical_agent_name=reached_target)
@@ -177,10 +184,10 @@ async def test_restored_http_ui_and_websocket_authentication_use_same_actual_tok
 
 
 @pytest.mark.asyncio
-async def test_direct_ui_body_await_and_cancel_remain_owned():
+async def test_direct_ui_body_await_and_cancel_remain_owned() -> None:
     app = serving()
     entered, release = asyncio.Event(), asyncio.Event()
-    async def receive():
+    async def receive() -> Message:
         entered.set()
         await release.wait()
         return {"type": "http.request", "body": b'{"code":"unused"}'}
@@ -198,10 +205,12 @@ async def test_direct_ui_body_await_and_cancel_remain_owned():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope_type", ["http", "websocket"])
-async def test_entire_asgi_operation_including_response_or_connection_is_owned(scope_type):
+async def test_entire_asgi_operation_including_response_or_connection_is_owned(
+    scope_type: str,
+) -> None:
     app = serving()
     entered, release = asyncio.Event(), asyncio.Event()
-    async def endpoint(scope, receive, send):
+    async def endpoint(scope: Scope, receive: Receive, send: Send) -> None:
         entered.set()
         await release.wait()
     # Retain the real custody wrapper and replace only its downstream test handler.
@@ -219,10 +228,12 @@ async def test_entire_asgi_operation_including_response_or_connection_is_owned(s
 
 
 @pytest.mark.asyncio
-async def test_full_private_runtime_retains_exact_authentication_graph(captured, monkeypatch):
+async def test_full_private_runtime_retains_exact_authentication_graph(
+    captured: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     source, origins, _capture = captured
-    full_capture(captured)
-    source.state.live_event_store, _ = represented_graph()
+    full_capture(captured)  # type: ignore[no-untyped-call]
+    source.state.live_event_store, _ = represented_graph()  # type: ignore[no-untyped-call]
     configured = serving()
     source.state.auth_token = configured.state.auth_token
     source.state.auth_custody = configured.state.auth_custody
@@ -234,8 +245,10 @@ async def test_full_private_runtime_retains_exact_authentication_graph(captured,
         include_sessions=True, include_worktrees=True, include_live_events=True,
         include_authentication=True, session_deadline=Deadline(10),
     )
-    payload = capture.capture().private_payload()
-    assert restore_runtime(payload).authentication.private_payload() == payload["runtime"]["authentication"]
+    payload: dict[str, Any] = capture.capture().private_payload()
+    authentication = restore_runtime(payload).authentication
+    assert authentication is not None
+    assert authentication.private_payload() == payload["runtime"]["authentication"]
     old = capture.capture()
     source.state.ui_login_codes["unused"] += 1.0
     assert not capture.matches(old)
@@ -243,7 +256,9 @@ async def test_full_private_runtime_retains_exact_authentication_graph(captured,
     monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(origins.install_root))
     channel = MemoryChannel(_self())
     request(capture, channel, "c" * 64)
-    pending = receive_runtime(channel, channel.peer, namespace="c" * 64, deadline=Deadline(10))
+    pending = receive_runtime(
+        cast(Any, channel), channel.peer, namespace="c" * 64, deadline=Deadline(10),
+    )
     app = create_app(restored_runtime=pending.runtime)
     async with app.router.lifespan_context(app):
         pending.acknowledge(app)
@@ -260,11 +275,13 @@ async def test_full_private_runtime_retains_exact_authentication_graph(captured,
 
 
 @pytest.mark.asyncio
-async def test_actual_result_routes_retarget_position_event_and_span_after_restoration(tmp_path):
+async def test_actual_result_routes_retarget_position_event_and_span_after_restoration(
+    tmp_path: Path,
+) -> None:
     app = serving()
     db = Database(tmp_path / "represented.db")
     app.state.db = db
-    source, continuities = represented_graph()
+    source, continuities = represented_graph()  # type: ignore[no-untyped-call]
     app.state.live_event_store = source
     try:
         db.create_cli_mode_reservation("synthetic-venue", now=time.time())
@@ -282,7 +299,7 @@ async def test_actual_result_routes_retarget_position_event_and_span_after_resto
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers(),
         ) as client:
-            async def consume():
+            async def consume() -> list[Any]:
                 position = await client.get(
                     "/api/v1/live-sessions/c/result", params={"position": tokens["position"]},
                 )

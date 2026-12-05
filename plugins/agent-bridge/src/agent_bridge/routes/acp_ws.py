@@ -59,7 +59,7 @@ class _WsOutTransport(asyncio.BaseTransport):
         self._closing = False
         self._buf = bytearray()
 
-    def write(self, data: bytes) -> None:  # type: ignore[override]
+    def write(self, data: bytes) -> None:
         if self._closing:
             return
         self._buf.extend(data)
@@ -72,10 +72,10 @@ class _WsOutTransport(asyncio.BaseTransport):
             if line:
                 self._queue.put_nowait(line.decode("utf-8", "replace"))
 
-    def is_closing(self) -> bool:  # type: ignore[override]
+    def is_closing(self) -> bool:
         return self._closing
 
-    def close(self) -> None:  # type: ignore[override]
+    def close(self) -> None:
         if self._closing:
             return
         self._closing = True
@@ -86,10 +86,10 @@ class _WsOutTransport(asyncio.BaseTransport):
         # Sentinel: tell the drain task there is nothing more to send.
         self._queue.put_nowait(None)
 
-    def abort(self) -> None:  # type: ignore[override]
+    def abort(self) -> None:
         self.close()
 
-    def get_extra_info(self, name: str, default: Any = None) -> Any:  # type: ignore[override]
+    def get_extra_info(self, name: str, default: Any = None) -> Any:
         return default
 
 
@@ -136,7 +136,7 @@ async def reject_unauthenticated(ws: WebSocket) -> bool:
     return False
 
 
-@owned_auth_operation
+@owned_auth_operation  # type: ignore[misc]  # untyped custody wrapper keeps the signature
 async def _run_bridge_ws(
     ws: WebSocket,
     *,
