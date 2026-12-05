@@ -35,42 +35,59 @@ def _owner_document(raw: str) -> dict[str, Any] | None:
     return payload
 
 
-async def _read_archive_owner(
-    owner: str, config: Any, resolver: Any, args: list[str], *,
-    local_only: bool, timeout: float,
-) -> tuple[str | None, str | None]:
-    from .routes import worktree_inventory, worktrees
+_LOCAL_TRANSPORT = ("local", None, None)
+_UNRESOLVED: Any = object()
+
+
+def _archive_transport(
+    owner: str, config: Any, resolver: Any, *, local_only: bool,
+) -> tuple[str, str | None, str | None] | None:
+    """Resolve one owner's read-only transport once, not once per record."""
+    from .routes import worktrees
 
     if not config.project:
-        return None, "unavailable"
-    target = None
-    if config.host:
-        try:
-            target = resolver.resolve(owner)
-            is_local = worktrees._is_local_target(
-                target.host, resolver, target.execution_space_key,
-            )
-        except (KeyError, ValueError, RuntimeError):
-            return None, "unavailable"
-    else:
-        is_local = True
+        return None
+    if not config.host:
+        return _LOCAL_TRANSPORT
+    try:
+        target = resolver.resolve(owner)
+        is_local = worktrees._is_local_target(
+            target.host, resolver, target.execution_space_key,
+        )
+    except (KeyError, ValueError, RuntimeError):
+        return None
     if is_local:
+        return _LOCAL_TRANSPORT
+    if local_only:
+        return None
+    return "ssh", target.host or config.host, target.ssh_shell
+
+
+async def _read_archive_owner(
+    owner: str, config: Any, resolver: Any, args: list[str], *,
+    local_only: bool, timeout: float, transport: Any = _UNRESOLVED,
+) -> tuple[str | None, str | None]:
+    from .routes import worktree_inventory
+
+    if transport is _UNRESOLVED:
+        transport = _archive_transport(owner, config, resolver, local_only=local_only)
+    if transport is None:
+        return None, "unavailable"
+    kind, host, shell = transport
+    if kind == "local":
         raw, error = await worktree_inventory.read(config.project, args, timeout=timeout)
         return raw, (
             None if raw is not None
             else "timeout" if error == "worktree_owner_timeout"
             else "unavailable"
         )
-    if local_only or target is None:
-        return None, "unavailable"
 
     from .local_cache_refresh import _run_bounded_result
     from .worktree_owner_operation import owner_ssh_command
 
-    remote = owner_ssh_command(config.project, args, target.ssh_shell)
+    remote = owner_ssh_command(config.project, args, shell)
     result = await _run_bounded_result(
-        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-T",
-         target.host or config.host, remote],
+        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-T", host, remote],
         timeout=timeout, retire_group=True,
     )
     if result.status == "completed" and result.returncode == 0:
@@ -106,7 +123,7 @@ async def _archived_history_targets(
     failures: set[str] = set()
     roster_deadlines: list[float] = []
 
-    async def read(owner: str, config: Any, args: list[str]) -> str | None:
+    async def read(owner: str, config: Any, args: list[str], transport: Any) -> str | None:
         async with slots:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -116,7 +133,7 @@ async def _archived_history_targets(
                 raw, error = await asyncio.wait_for(
                     _read_archive_owner(
                         owner, config, resolver, args,
-                        local_only=local_only, timeout=remaining,
+                        local_only=local_only, timeout=remaining, transport=transport,
                     ),
                     timeout=remaining,
                 )
@@ -128,9 +145,10 @@ async def _archived_history_targets(
             return raw
 
     async def read_owner(owner: str, config: Any) -> list[dict[str, Any]]:
+        transport = _archive_transport(owner, config, resolver, local_only=local_only)
         read_started = time.monotonic()
         raw = await read(
-            owner, config, ["list", "--json", "--passive", "--all"],
+            owner, config, ["list", "--json", "--passive", "--all"], transport,
         )
         if raw is None:
             return []
@@ -179,7 +197,7 @@ async def _archived_history_targets(
                     continue
                 worktree_id = record["id"]
                 record_raw = await read(
-                    owner, config, ["record", "--worktree-id", worktree_id, "--json"],
+                    owner, config, ["record", "--worktree-id", worktree_id, "--json"], transport,
                 )
                 if record_raw is None:
                     continue
@@ -284,6 +302,29 @@ async def _archived_history_targets(
         "availability": "available" if reason is None else "unavailable",
         "reason": reason,
     }, min(roster_deadlines) if roster_deadlines else None)
+
+
+def _expiring_discovery(request: Any, discovery: dict[str, Any]) -> dict[str, Any]:
+    """Carry each fresh owner observation's original deadline across archive reads."""
+    from .bridge_observations import ArchiveEvidence
+    from .routes import worktrees
+
+    refresh = worktrees.cache_for_app(request.app)._refresh
+    owners = discovery.get("sources")
+    if not isinstance(owners, dict):
+        return discovery
+    expiring: dict[str, Any] = {}
+    deadlines = []
+    for name, observation in owners.items():
+        if isinstance(observation, dict) and observation.get("freshness") == "fresh":
+            deadline = refresh.source_deadline(name, observation.get("generation"))
+            deadlines.append(deadline)
+            observation = ArchiveEvidence(observation, deadline)
+        expiring[name] = observation
+    value = {**discovery, "sources": expiring}
+    if not deadlines or discovery.get("freshness") != "fresh":
+        return value
+    return ArchiveEvidence(value, min(deadlines))
 
 
 def host_observation_key(registration: object) -> tuple[int, str, str] | None:
@@ -433,6 +474,8 @@ async def inventory(
     else:
         workspaces = await worktrees.list_worktrees(request, render=False, refresh=refresh)
     sources["worktrees"] = workspaces["discovery"]
+    if include_archived:
+        sources["worktrees"] = _expiring_discovery(request, sources["worktrees"])
     resolver = request.app.state.resolver
     from .routes.worktree_refresh import worktree_sources
     configured_sources = worktree_sources(resolver)

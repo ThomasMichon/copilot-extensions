@@ -478,6 +478,18 @@ class WorktreeRefreshOwner:
                 if task is not None and not task.done()
             }, timeout=SHUTDOWN_WAIT_SECONDS)
 
+    def source_deadline(
+        self, name: str, generation: object, *, max_age: float = FRESH_SECONDS,
+    ) -> float:
+        """The original expiry of one published observation; never renewed."""
+        source = self.sources.get(name)
+        if (
+            self.closed or source is None or source.updated is None
+            or source.diagnostic is not None or source.generation != generation
+        ):
+            return time.monotonic()
+        return source.valid_until if source.valid_until is not None else source.updated + max_age
+
     def metadata(self, *, max_age: float = FRESH_SECONDS) -> dict[str, Any]:
         now = time.monotonic()
         sources = {}

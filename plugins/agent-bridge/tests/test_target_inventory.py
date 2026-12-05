@@ -70,7 +70,7 @@ async def test_explicit_archives_read_retained_sessions_from_worktree_owner(
 
     async def read_owner(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         calls.append(args)
         if args[0] == "list":
@@ -133,7 +133,7 @@ async def test_archive_includes_finalized_history_without_reading_active_records
 
     async def read_owner(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         if args[0] == "list":
             selected = records
@@ -170,7 +170,7 @@ async def test_archive_reports_unknown_worktree_status_as_incomplete(
 
     async def read_owner(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         assert args[0] == "list"
         return archive_roster({"id": "unknown", "status": status}), None
@@ -200,7 +200,7 @@ async def test_unavailable_archive_owner_is_reported_as_incomplete(
 
     async def unavailable(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         if failure == "unavailable":
             return None, "unavailable"
@@ -262,7 +262,7 @@ async def test_archive_lookup_reaches_owner_from_bridge_api(
 
     async def owner(
         name: str, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         calls.append((name, args))
         if not available:
@@ -333,7 +333,7 @@ async def test_stale_archive_roster_preserves_history_without_claiming_liveness(
 
     async def read_owner(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         if args[0] == "list":
             return archive_roster(
@@ -537,7 +537,7 @@ async def test_archive_keeps_distinct_native_conversations_in_one_worktree(
 
     async def read_owner(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         if args[0] == "list":
             return archive_roster({
@@ -604,12 +604,163 @@ async def test_archive_keeps_distinct_native_conversations_in_one_worktree(
     new = select_bridge(report, "native-new")["bridge"]
     assert (old["live"], old["archived"]) == (False, True)
     assert (new["live"], new["archived"]) == (True, False)
+    assert old["activity_reason"] == "session-replaced"
     assert new["control"] == ("registered" if include_registration else "unavailable")
     if include_managed:
         assert select_bridge(report, "managed-old")["bridge"]["session_id"] == "native-old"
     with pytest.raises(BridgeSelectionError) as error:
         select_bridge(report, "removed-workspace")
     assert error.value.status == 409
+
+
+def _headless_workspace() -> dict[str, Any]:
+    return {
+        "kind": "worktree",
+        "handle": "retained",
+        "sources": ["worktrees"],
+        "worktree": {
+            "id": "retained", "project": "demo", "machine": "fixture-machine",
+            "path": "/work/retained", "session_count": 2,
+            "last_session_id": None, "session_lock_live": False, "live_session_ids": [],
+        },
+        "observation": {"freshness": "fresh", "completeness": "complete"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("natives", [("native-only",), ("native-old", "native-new")])
+async def test_archive_covers_headless_cached_workspace_without_merging_conversations(
+    monkeypatch: pytest.MonkeyPatch, natives: tuple[str, ...],
+) -> None:
+    from agent_bridge import target_inventory
+    from agent_bridge.agent_registry import AgentConfig
+    from agent_bridge.bridge_inventory import project_bridges, select_bridge
+
+    config = AgentConfig(name="owner", project="demo", worktree_discovery=True)
+    resolver = SimpleNamespace(
+        agents={"owner": config}, inventory_sources={},
+        _local_machine=SimpleNamespace(key="fixture-machine"),
+    )
+
+    async def read_owner(
+        _name: Any, _config: Any, _resolver: Any, args: list[str], **_kwargs: Any,
+    ) -> tuple[str | None, str | None]:
+        if args[0] == "list":
+            return archive_roster({"id": "retained", "session_lock_live": False}), None
+        return archive_record("retained", *natives), None
+
+    monkeypatch.setattr(target_inventory, "_read_archive_owner", read_owner)
+    targets, source = await target_inventory._archived_history_targets(resolver, local_only=True)
+    report = project_bridges(
+        [_headless_workspace(), *targets], {"archived_history": source},
+        project="demo", include_archived=True,
+    )
+    assert sorted(row["session_id"] for row in report["bridges"]) == sorted(natives)
+    assert all(row["archived"] is True for row in report["bridges"])
+    if len(natives) == 1:
+        assert select_bridge(report, "retained")["bridge"]["session_id"] == "native-only"
+
+
+@pytest.mark.asyncio
+async def test_joined_workspace_evidence_expires_during_archive_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import bridge_observations, target_inventory
+    from agent_bridge.agent_registry import AgentConfig
+    from agent_bridge.bridge_inventory import project_bridges
+    from agent_bridge.routes import worktree_refresh
+
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: 1000.0)
+    monkeypatch.setattr(worktree_refresh, "time", clock)
+    monkeypatch.setattr(target_inventory, "time", clock)
+    monkeypatch.setattr(bridge_observations, "time", clock)
+    refresh = worktree_refresh.WorktreeRefreshOwner()
+    refresh.bind(("fixture",), ["owner"], available=True)
+    refresh.published(refresh.epoch, {"owner": None}, observed={"owner": 95.0})
+    discovery = refresh.metadata()
+    assert discovery["sources"]["owner"]["freshness"] == "fresh"
+    app = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setattr(
+        worktrees, "cache_for_app", lambda _app: SimpleNamespace(_refresh=refresh),
+    )
+    expiring = target_inventory._expiring_discovery(SimpleNamespace(app=app), discovery)
+    # The read cannot renew the evidence published before it started.
+    refresh.published(refresh.epoch, {"owner": None}, observed={"owner": 129.0})
+
+    config = AgentConfig(name="owner", project="demo", worktree_discovery=True)
+    resolver = SimpleNamespace(
+        agents={"owner": config}, inventory_sources={},
+        _local_machine=SimpleNamespace(key="fixture-machine"),
+    )
+
+    async def read_owner(
+        _name: Any, _config: Any, _resolver: Any, args: list[str], **_kwargs: Any,
+    ) -> tuple[str | None, str | None]:
+        if args[0] == "list":
+            document = json.loads(archive_roster({"id": "removed", "session_lock_live": False}))
+            document["projection"]["observed_at"] = 999.0
+            return json.dumps(document), None
+        now[0] = 125.5
+        return archive_record("removed", "native-retained"), None
+
+    monkeypatch.setattr(target_inventory, "_read_archive_owner", read_owner)
+    targets, source = await target_inventory._archived_history_targets(resolver, local_only=True)
+    workspace = {
+        "kind": "worktree", "handle": "removed", "project": "demo",
+        "worktree": {
+            "id": "removed", "kind": "worktree", "machine": "fixture-machine",
+            "path": "/work/removed", "session_lock_live": False,
+            "last_session_id": "native-retained", "live_session_ids": [],
+        },
+        "observation": expiring["sources"]["owner"],
+    }
+    report = project_bridges(
+        [workspace, *targets], {"archived_history": source, "worktrees": expiring},
+        include_archived=True,
+    )
+    (row,) = report["bridges"]
+    assert row["live"] is None and row["archived"] is False
+    assert report["complete"] is False
+    assert report["sources"]["worktrees"]["sources"]["owner"]["freshness"] == "stale"
+    assert report["sources"]["worktrees"]["freshness"] == "stale"
+    assert "valid_until" not in json.dumps(report)
+
+
+@pytest.mark.asyncio
+async def test_archive_resolves_owner_transport_once_for_all_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import target_inventory
+    from agent_bridge.agent_registry import AgentConfig
+    from agent_bridge.routes import worktree_inventory
+
+    config = AgentConfig(
+        name="owner", project="demo", host="configured-host", worktree_discovery=True,
+    )
+    resolutions: list[str] = []
+
+    def resolve(owner: str) -> Any:
+        resolutions.append(owner)
+        return SimpleNamespace(host="ssh-alias", execution_space_key="fixture", ssh_shell="pwsh")
+
+    resolver = SimpleNamespace(
+        agents={"owner": config}, inventory_sources={}, resolve=resolve,
+        is_local_transport=lambda _host, **_kwargs: True,
+        _is_local_loopback_agent=lambda _config: True,
+    )
+    ids = ["one", "two", "three"]
+
+    async def local(_project: str, args: list[str], *, timeout: float) -> tuple[str, str]:
+        if args[0] == "list":
+            return archive_roster(*({"id": wid, "session_lock_live": False} for wid in ids)), ""
+        return archive_record(args[2], f"native-{args[2]}"), ""
+
+    monkeypatch.setattr(worktree_inventory, "read", local)
+    targets, source = await target_inventory._archived_history_targets(resolver, local_only=True)
+    assert source == {"availability": "available", "reason": None}
+    assert len(targets) == len(ids)
+    assert resolutions == ["owner"]
 
 
 @pytest.mark.asyncio
@@ -687,7 +838,7 @@ async def test_archive_reads_share_deadline_and_preserve_partial_results(
 
     async def read_owner(
         _name: Any, _config: Any, _resolver: Any, args: list[str], *,
-        local_only: bool, timeout: float,
+        local_only: bool, timeout: float, **_kwargs: Any,
     ) -> tuple[str | None, str | None]:
         nonlocal active, peak, cancelled
         if args[0] == "list":

@@ -136,7 +136,13 @@ def _matches(first: dict[str, Any], second: dict[str, Any]) -> bool:
     return bool(a[1] and b[1] and a[3] and b[3] and (ntpath.isabs(a[3]) or posixpath.isabs(a[3])))
 
 
-def _matches_group(item: dict[str, Any], group: list[dict[str, Any]]) -> bool:
+def _sessionless_workspace(item: dict[str, Any]) -> bool:
+    return item.get("kind") == "worktree" and not workspace_native_identities(item["worktree"])
+
+
+def _matches_group(
+    item: dict[str, Any], group: list[dict[str, Any]], *, sole_history: bool = False,
+) -> bool:
     if any(_scope_conflicts(item, other) for other in group):
         return False
     if _archive_history(item) or any(_archive_history(other) for other in group):
@@ -146,11 +152,18 @@ def _matches_group(item: dict[str, Any], group: list[dict[str, Any]]) -> bool:
             for other in group
         ):
             return False
+        workspace = _identity(item)[2]
         return any(
             _native(other) == native
             or (
                 other.get("kind") == "worktree"
                 and native in workspace_native_identities(other["worktree"])
+            )
+            # The owner's only retained conversation covers a workspace whose
+            # cached row has no head; distinct conversations never merge here.
+            or (
+                sole_history and _archive_history(item) and bool(workspace)
+                and _sessionless_workspace(other) and _identity(other)[2] == workspace
             )
             for other in group
         )
@@ -193,7 +206,9 @@ def _project(
     metadata = workspace["worktree"] if workspace else (history.get("archive_worktree") or {} if history else {})
     if history and history.get("archive_worktree", {}).get("archive_record") is True:
         metadata = {**metadata, "archive_record": True}
-    owner_natives = observed_native_sessions(metadata, owner_current=owner_current)
+    observed_natives = owner_natives = observed_native_sessions(
+        metadata, owner_current=owner_current,
+    )
     if history_native and owner_natives is not None:
         owner_natives = {history_native} if history_native in owner_natives else set()
     candidates = [item for item in group if item.get("kind") != "worktree"]
@@ -349,8 +364,10 @@ def _project(
         else worktree_id or _text(group[0].get("handle"))
     )
     controlled = not ambiguous and bool(registration or current)
+    # Liveness is per conversation; the activity reason needs the full owner
+    # observation so a replaced conversation is not reported as exited.
     active, activity_reason = native_activity(
-        native, owner_natives=owner_natives, managed=managed, hosts=hosts, ambiguous=ambiguous,
+        native, owner_natives=observed_natives, managed=managed, hosts=hosts, ambiguous=ambiguous,
     )
     return {
         "handle": handle,
@@ -482,6 +499,12 @@ def project_bridges(
                 groups.append(group)
                 workspaces[key] = group
                 index(item, group)
+    history_natives: dict[str, set[str]] = {}
+    history_items: dict[str, list[dict[str, Any]]] = {}
+    for item in targets:
+        if _archive_history(item) and (covered := _identity(item)[2]) and (native := _native(item)):
+            history_natives.setdefault(covered, set()).add(native)
+            history_items.setdefault(covered, []).append(item)
     for item in sorted(
         (item for item in targets if item.get("kind") != "worktree"),
         key=lambda item: (
@@ -497,7 +520,11 @@ def project_bridges(
                 *by_path.get(path_key(item) or ("", ""), []),
             ]
         }
-        matches = [group for group in candidates.values() if _matches_group(item, group)]
+        sole_history = len(history_natives.get(_identity(item)[2] or "", ())) == 1
+        matches = [
+            group for group in candidates.values()
+            if _matches_group(item, group, sole_history=sole_history)
+        ]
         if len(matches) == 1:
             group = matches[0]
             group.append(item)
@@ -531,6 +558,16 @@ def project_bridges(
             include_archived=include_archived,
         )
         if row is None:
+            continue
+        # Distinct archived conversations already represent this headless
+        # workspace; its sessionless row would only shadow their selectors.
+        if (
+            len(group) == 1 and _sessionless_workspace(group[0]) and row["live"] is not True
+            and any(
+                not _scope_conflicts(group[0], other)
+                for other in history_items.get(_identity(group[0])[2] or "", ())
+            )
+        ):
             continue
         if any(
             value is not None and row[key] != value

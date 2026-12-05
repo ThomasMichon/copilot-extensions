@@ -12,10 +12,10 @@ class ArchiveEvidence(dict[str, Any]):
     def __init__(self, value: dict[str, Any], valid_until: float | None) -> None:
         super().__init__(value)
         self.valid_until = valid_until
-        self.update(self.snapshot())
+        # Nested evidence keeps its own deadline until a projection snapshots it.
+        self._expire(self)
 
-    def snapshot(self) -> dict[str, Any]:
-        value = dict(self)
+    def _expire(self, value: dict[str, Any]) -> None:
         if self.valid_until is not None and time.monotonic() >= self.valid_until:
             if "availability" in value:
                 value.update(
@@ -24,7 +24,19 @@ class ArchiveEvidence(dict[str, Any]):
                 )
             else:
                 value.update(completeness="incomplete", freshness="stale")
+
+    def snapshot(self) -> dict[str, Any]:
+        value = {name: _resolved(item) for name, item in self.items()}
+        self._expire(value)
         return value
+
+
+def _resolved(value: Any) -> Any:
+    if isinstance(value, ArchiveEvidence):
+        return value.snapshot()
+    if isinstance(value, dict):
+        return {name: _resolved(item) for name, item in value.items()}
+    return value
 
 
 def local_machine(resolver: Any) -> str | None:
