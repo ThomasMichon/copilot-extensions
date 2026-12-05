@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 import importlib.util
 import sys
@@ -34,7 +35,7 @@ for _library, _package in (
 
 
 @contextmanager
-def _replaced_host():
+def _replaced_host() -> Iterator[None]:
     names = (
         "agent_remote_driver", "agent_remote_driver.session_host",
         "agent_remote_driver.session_host.launcher",
