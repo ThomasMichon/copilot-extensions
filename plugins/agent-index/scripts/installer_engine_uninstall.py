@@ -532,7 +532,6 @@ def _consumer_closure(shell: str, operations: list[tuple[Path, tuple[str, ...]]]
 
 
 def _run(payload: Path, command: list[str], *, timeout: float = 45) -> str:
-    result: subprocess.CompletedProcess[str]
     if os.name == "nt":
         result = subprocess.run(  # noqa: S603 - finite, validated native argument vector
             command, capture_output=True, text=True, timeout=timeout, check=False,

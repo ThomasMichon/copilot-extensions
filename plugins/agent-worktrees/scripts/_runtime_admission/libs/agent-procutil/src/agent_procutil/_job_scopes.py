@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
 from . import (
     _JOB_SCOPES_ENV as ENVIRONMENT_KEY,
     _job_child_environment as child_environment,
@@ -19,7 +17,7 @@ __all__ = [
 ]
 
 
-def _api() -> Any:
+def _api():
     import ctypes
     from ctypes import wintypes
     from . import _kernel32
@@ -37,7 +35,7 @@ def _api() -> Any:
 
 
 @contextmanager
-def query_scopes(environment: Mapping[str, str]) -> Iterator[Callable[[int], None]]:
+def query_scopes(environment):
     """Pin exact scope objects only during suspended-child admission."""
     names = scope_names(environment)
     if not names:
@@ -46,24 +44,20 @@ def query_scopes(environment: Mapping[str, str]) -> Iterator[Callable[[int], Non
     import ctypes
     from ctypes import wintypes
 
-    windows: Any = ctypes
     kernel = _api()
-    handles: list[int] = []
+    handles = []
     try:
         for name in names:
             handle = kernel.OpenJobObjectW(4, False, name)  # JOB_OBJECT_QUERY
             if not handle:
-                error = windows.get_last_error()
-                if error == 2:  # ERROR_FILE_NOT_FOUND: a destroyed Job cannot retain a child.
-                    continue
-                raise windows.WinError(error)
+                raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)
 
-        def verify(process_handle: int) -> None:
+        def verify(process_handle):
             for handle in handles:
                 inside = wintypes.BOOL()
                 if not kernel.IsProcessInJob(process_handle, handle, ctypes.byref(inside)):
-                    raise windows.WinError(windows.get_last_error())
+                    raise ctypes.WinError(ctypes.get_last_error())
                 if inside.value:
                     raise OSError("daemon retained a launcher-owned cleanup Job")
 
@@ -72,6 +66,6 @@ def query_scopes(environment: Mapping[str, str]) -> Iterator[Callable[[int], Non
         failure = None
         for handle in reversed(handles):
             if not kernel.CloseHandle(handle):
-                failure = windows.WinError(windows.get_last_error())
+                failure = ctypes.WinError(ctypes.get_last_error())
         if failure is not None:
             raise failure
