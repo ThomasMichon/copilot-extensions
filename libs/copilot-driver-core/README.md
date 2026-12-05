@@ -172,14 +172,20 @@ before the child starts:
   Windows). An empty or malformed value refuses the launch.
 - `AGENT_REMOTE_DRIVER_CHILD_STDERR_LOG`: a file path that receives the newest
   64 KiB of the child's stderr. An empty value refuses the launch. A
-  dedicated writer thread, never the Host's event loop, opens the path
-  without blocking and without following a symlink, refuses anything but a
-  regular file (a FIFO, device or directory), tightens an existing file to
-  0600 on POSIX (new files are created 0600), and truncates it. Updates that
-  arrive during a slow write coalesce into the newest snapshot. The Host keeps
-  draining stderr even when the file cannot be opened or written, so the
-  child never stalls on a full pipe; on Windows the file keeps the ACL it
-  inherits.
+  dedicated writer thread, never the Host's event loop, owns the file. It
+  always creates a new file exclusively, with private permissions (`0600` on
+  POSIX, a private DACL on Windows) and without following a link. A regular
+  file already at the path is unlinked first; unlinking removes only the
+  name, never another file's content. Anything else (a symlink, a Windows
+  junction or other reparse point, a FIFO, device or directory) refuses the
+  log, so nothing is ever opened or truncated through the path. Updates that
+  arrive during a slow write coalesce into the newest snapshot. The Host
+  keeps draining stderr even when the file cannot be created or written, so
+  the child never stalls on a full pipe. Host teardown waits a bounded time
+  (5 seconds for the drain, then 5 for the writer) for the final snapshot,
+  and an exit hook bounds the same flush when teardown is skipped; a Host
+  killed outright keeps the last completed snapshot. Readers of the log
+  refuse a path that is not the same plain file after opening it.
 
 Launches that set neither variable behave as before. An older Host does not
 know these names: it passes them through to the child and still discards

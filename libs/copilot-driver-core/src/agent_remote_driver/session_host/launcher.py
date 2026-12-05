@@ -25,6 +25,7 @@ from agent_procutil.daemon_instances import (
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import secrets
@@ -48,7 +49,7 @@ from agent_procutil import (
 from .. import winjob
 from ..session_preferences import execution_receipt
 from . import protocol as proto
-from .child_io import capture_stderr, stderr_mode, take_child_options
+from .child_io import capture_stderr, finish_stderr_capture, stderr_mode, take_child_options
 from .host import SessionHost
 from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
@@ -700,6 +701,7 @@ async def run_host(
             if native_child.returncode is None:
                 native_child.kill()
             await native_child.wait()
+            await finish_stderr_capture(native_child)
             raise
     state_path = Path(state_file) if state_file is not None else None
     state: dict[str, Any] = {}
@@ -823,15 +825,14 @@ async def run_host(
                         if sdk_child is not None:
                             await sdk_child.close()
                     finally:
-                        if native_child.returncode is None:
-                            try:
-                                native_child.kill()
-                            except ProcessLookupError:
-                                pass
-                            try:
-                                await native_child.wait()
-                            except ProcessLookupError:
-                                pass
+                        try:
+                            if native_child.returncode is None:
+                                with contextlib.suppress(ProcessLookupError):
+                                    native_child.kill()
+                                with contextlib.suppress(ProcessLookupError):
+                                    await native_child.wait()
+                        finally:
+                            await finish_stderr_capture(native_child)
 
 
 def _boot_id() -> str:
