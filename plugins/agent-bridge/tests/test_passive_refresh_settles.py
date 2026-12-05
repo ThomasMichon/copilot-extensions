@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import time
@@ -164,7 +165,7 @@ async def test_owned_maintenance_leaves_no_inherited_session_deferred(
         _live_host(manager, "rebuilt", monkeypatch)
         _live_host(manager, "deleted-live", monkeypatch)
         _dead_host(manager, "deleted-dead")
-        monkeypatch.setattr(manager, "_reap_host_record", Mock())
+        _spy_terminations(monkeypatch)
         EventLog.from_db(db, "rebuilt").rebuild([("agent_message", {"text": "replayed"})])
         # The predecessor deleted these rows without removing their Host records.
         for sid in ("deleted-live", "deleted-dead"):
@@ -176,6 +177,18 @@ async def test_owned_maintenance_leaves_no_inherited_session_deferred(
         assert manager.get_session("deleted-live") is None and manager.get_session("deleted-dead") is None
     finally:
         db.close()
+
+
+def _spy_terminations(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str | None]]:
+    """Record identity-bound signals instead of sending them (the fake Host is this test process)."""
+    signalled: list[tuple[int, str | None]] = []
+
+    def terminate(pid: int, birth: str | None, **_kwargs: object) -> dict[str, object]:
+        signalled.append((pid, birth))
+        return {"killed": True, "identity_verified": True, "method": "test"}
+
+    monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", terminate)
+    return signalled
 
 
 def _dead_host(manager: SessionManager, sid: str) -> None:
@@ -234,14 +247,13 @@ async def test_deleted_row_is_final_even_while_a_host_record_remains(
             _live_host(manager, sid, monkeypatch)
         else:
             _dead_host(manager, sid)
-        reaped = Mock()
-        monkeypatch.setattr(manager, "_reap_host_record", reaped)
+        signalled = _spy_terminations(monkeypatch)
         db.delete_session(sid)
         db.flush()
         await _own_maintenance(manager)
         assert manager.get_session(sid) is None and session.event_log.source_unavailable
         assert not session.event_log.source_refreshing
-        assert reaped.call_count == (1 if host == "live" else 0)
+        assert len(signalled) == (2 if host == "live" else 0)
         if host == "dead":
             # No longer skipped as a deferred owner, the dead record goes to the normal prune.
             manager._prune_dead_hosts()
@@ -303,7 +315,7 @@ def _resynced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db: Database) -> 
     """A passive snapshot whose predecessor rebuilt the history while keeping its live Host."""
     sid = "resynced"
     db.create_session(sid, sid, None, str(tmp_path), "local", "running", time.time(),
-                      target_json=f'{{"type":"local","cwd":"{tmp_path}","worktree_id":"tree"}}')
+                      target_json=json.dumps({"type": "local", "cwd": str(tmp_path), "worktree_id": "tree"}))
     writer = EventLog(db=db, session_id=sid)
     writer.append("agent_message", {"text": "before resync"})
     db.flush()

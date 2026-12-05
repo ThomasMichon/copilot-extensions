@@ -694,11 +694,10 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             with prepared.if_current(self._db) as current:
                 if current and prepared.row is None:
                     # The row is gone for good; only an in-flight Host probe could still bind it.
+                    # Any orphan Host is reaped by the caller after this transaction, off-loop.
                     cursor = prepared.target.cursor
                     if not pending._remote_recovery_probes and pending.event_log.retire_missing_source(cursor):
                         self._sessions.pop(session_id)
-                        from . import passive_maintenance
-                        passive_maintenance.reap_deleted_session_host(cast("SessionManager", self), prepared.host)
                 elif current and (row := prepared.row) is not None \
                         and not pending.event_log.continues(prepared.history):
                     owned = cast("SessionManager", self)._holds_remote_ownership(pending)

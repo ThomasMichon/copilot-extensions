@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from single_instance_lease import AlreadyRunningError
 from single_instance_lease.supersession import pid_alive
-from zdd import process_exit, routing
+from zdd import diagnostics, process_exit, routing
 from zdd.claims import ClaimConflict, decide_acquire
 from zdd.diagnostics import process_start_time
 
@@ -121,6 +122,7 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
         if not session.awaiting_maintenance_refresh or session.metadata_in_use(include_readers=False):
             continue
         sid = session.session_id
+        orphan: HostRecord | None = None
         try:
             async with session._turn_start_lock, session._lifecycle_lock:
                 if session.event_log is None or manager.get_session(sid) is not session:
@@ -139,7 +141,9 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
                             and index.accept_prepared(sid, expected, prepared.host)):
                         # This task holds the turn and lifecycle locks; they do not mark local use.
                         manager._rehydrate(merge=True, session_id=sid, prepared=prepared, owns_refresh_locks=True)
-                        if not session.awaiting_maintenance_refresh:
+                        if prepared.row is None and manager.get_session(sid) is None:
+                            orphan = prepared.host
+                        elif not session.awaiting_maintenance_refresh:
                             acquired.clear()
                             _stop_blocked_restart(manager, session)
                 finally:
@@ -148,20 +152,57 @@ async def refresh_inherited_sessions(manager: SessionManager, route: Callable[[]
                         await settled_thread_call(worker_index.release, sid, manager._generation_id, expected=record)
         except (AlreadyRunningError, OSError, ValueError, sqlite3.Error):
             log.warning("Session %s refresh deferred", sid, exc_info=True)
+        if orphan is not None:
+            # Outside the DB transaction and session locks, and off the serving loop.
+            try:
+                if await settled_thread_call(reap_deleted_session_host, index.independent_cache(), manager._generation_id,
+                                             orphan):
+                    index.accept_prepared(sid, orphan, None)
+            except (AlreadyRunningError, OSError, ValueError):
+                log.warning("Orphan Session Host for deleted session %s left to the sweeps", sid, exc_info=True)
 
 
-def reap_deleted_session_host(manager: SessionManager, record: HostRecord | None) -> None:
+class _KeepRecord(Exception):
+    pass
+
+
+def reap_deleted_session_host(index: HostIndex, generation: str, record: HostRecord | None) -> bool:
     """Treat a deleted durable row as cold start does: a live local Host with no adoptable session is reaped.
 
-    Dead and remote records, and container or Codespace locks, are left to the existing sweeps.
+    Signals only through OS objects bound to the recorded birth identities, and drops the record only once
+    each original process was signalled or is proven gone. Missing identity evidence, remote and dead
+    records, and container or Codespace locks are left to the existing sweeps. Returns True if removed.
     """
-    index = manager._host_index
-    if (index is None or record is None or record.boundary != "local"
-            or live_other_owner(record, manager._generation_id) or not manager._rec_host_alive(record)):
-        return
-    with index.retiring_current(record) as admitted:
-        if admitted:
-            manager._reap_host_record(record, "inherited session row was deleted", remove_index=False)
+    if record is None or record.boundary != "local" or live_other_owner(record, generation):
+        return False
+    births = [(pid, record.extra.get(f"{name}_process_start"))
+              for name, pid in (("child", record.child_pid), ("host", record.host_pid))]
+    if not all(isinstance(birth, str) and birth and pid > 0 for pid, birth in births):
+        log.warning("Orphan Session Host for deleted session %s has no identity evidence; not signalled",
+                    record.session_id)
+        return False
+    with contextlib.suppress(_KeepRecord), index.retiring_current(record) as admitted:
+        if not admitted:
+            return False
+        for pid, birth in births:
+            assert isinstance(birth, str)
+            if not diagnostics.terminate_pid_if_identity(pid, birth).get("killed") \
+                    and not _original_exited(pid, birth):
+                log.warning("Orphan Session Host %s pid %s not signalled; record kept", record.session_id, pid)
+                raise _KeepRecord
+        log.info("Reaped orphan Session Host for deleted session %s", record.session_id)
+        with contextlib.suppress(Exception):
+            from . import bridge_lock
+            bridge_lock.remove_sync(record.session_id)
+        return True
+    return False
+
+
+def _original_exited(pid: int, birth: str) -> bool:
+    try:
+        return process_exit.observe_original_exit(pid, birth)
+    except (OSError, ValueError, NotImplementedError):
+        return False
 
 
 class HistoryRefreshPending(DaemonDrainingError):
