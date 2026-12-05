@@ -1256,9 +1256,8 @@ Installed fleet adoption is not claimed.
   adoption and complete placement coverage remain open.
 - [ ] Keep dormant anchor history out of the default roster and provide explicit
   archive lookup through the existing retained-history owner.
-  The opt-in `list --archived` source merges in #15446 (`63a941dbd33e`) after
-  four review corrections, Copilot approval on the exact head, required CI and
-  both native acceptance jobs. Ordinary listing adds no owner read. Main
+  The opt-in `list --archived` source merged in #15446 (`63a941dbd33e`); see
+  the [2026-12-05 journal](journal/2026/12.05-archive-lookup-merge.md). Main
   release and installed-consumer adoption remain open.
 - [ ] Update CLI help, owning skill guidance and real consumers so namespace
   and cross-project discovery do not depend on prior agent knowledge.
