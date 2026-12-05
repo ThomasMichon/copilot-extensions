@@ -16,7 +16,7 @@ POWERSHELL_PRODUCER = PLUGIN / "scripts" / "emit-policy.ps1"
 PLUGIN_MANIFEST = PLUGIN / "plugin.json"
 SETUP_SKILL = PLUGIN / "skills" / "efforts-setup" / "SKILL.md"
 PROJECTION_DECLARATION = PLUGIN / "instruction-projections.json"
-PROJECTION_TEMPLATE = PLUGIN / "instructions" / "completion-gate.instructions.md"
+COMPLETION_GATE_RULE = PLUGIN / "rules" / "completion-gate.mdc"
 PLANNING_SKILL = PLUGIN / "skills" / "planning-efforts" / "SKILL.md"
 PLANNING_REFERENCE = (
     PLUGIN / "skills" / "planning-efforts" / "references" / "efforts.md"
@@ -49,6 +49,12 @@ def _powershell() -> str | None:
     if os.name == "nt":
         return shutil.which("pwsh") or shutil.which("powershell.exe")
     return shutil.which("pwsh")
+
+
+def _required_powershell() -> str:
+    powershell = _powershell()
+    assert powershell
+    return powershell
 
 
 def _producers() -> list[Path]:
@@ -103,7 +109,7 @@ def _run(
     env_overrides: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     if producer.suffix == ".ps1":
-        command = [_powershell(), "-NoProfile", "-File", str(producer)]
+        command = [_required_powershell(), "-NoProfile", "-File", str(producer)]
     else:
         command = ["bash", str(producer)]
     assert all(command)
@@ -127,7 +133,8 @@ def _run(
 def _context(result: subprocess.CompletedProcess[bytes]) -> str:
     payload = json.loads(result.stdout)
     assert set(payload) == {"additionalContext"}
-    return payload["additionalContext"]
+    context: str = payload["additionalContext"]
+    return context
 
 
 def _check_adoption(
@@ -140,7 +147,7 @@ def _check_adoption(
 ) -> subprocess.CompletedProcess[bytes]:
     if producer.suffix == ".ps1":
         command = [
-            _powershell(),
+            _required_powershell(),
             "-NoProfile",
             "-File",
             str(producer),
@@ -334,7 +341,7 @@ def test_read_only_probe_requires_authoritative_local_checkout(
         if producer.suffix == ".ps1":
             positional = subprocess.run(
                 [
-                    _powershell(),
+                    _required_powershell(),
                     "-NoProfile",
                     "-File",
                     str(producer),
@@ -346,7 +353,7 @@ def test_read_only_probe_requires_authoritative_local_checkout(
             )
             abbreviated = subprocess.run(
                 [
-                    _powershell(),
+                    _required_powershell(),
                     "-NoProfile",
                     "-File",
                     str(producer),
@@ -466,7 +473,7 @@ def test_read_only_probe_rejects_fifo_without_blocking(tmp_path: Path) -> None:
     _commit(repo)
     config = repo / CONFIG
     config.unlink()
-    os.mkfifo(config)
+    getattr(os, "mkfifo")(config)  # noqa: B009
     for producer in _producers():
         environment = {"OS": "Windows_NT"} if producer.suffix == ".ps1" else None
         assert _check_adoption(
@@ -484,7 +491,7 @@ def test_session_policy_rejects_fifo_without_blocking(tmp_path: Path) -> None:
     )
     config = repo / CONFIG
     config.unlink()
-    os.mkfifo(config)
+    getattr(os, "mkfifo")(config)  # noqa: B009
     for producer in _producers():
         result = _run(producer, repo)
         assert result.stdout == b"{}"
@@ -771,32 +778,27 @@ def test_powershell_parity_lane_is_explicit() -> None:
         pytest.skip("PowerShell unavailable; live producer parity unverified")
 
 
-def test_setup_contract_projects_fallback_and_defers_hook_registration() -> None:
-    version = json.loads(PLUGIN_MANIFEST.read_text(encoding="utf-8"))["version"]
+def test_setup_contract_ships_rule_fallback_and_defers_hook_registration() -> None:
     setup = SETUP_SKILL.read_text(encoding="utf-8")
     readme = README.read_text(encoding="utf-8")
     root_instructions = ROOT_INSTRUCTIONS.read_text(encoding="utf-8")
-    root_projection = ROOT_PROJECTION.read_text(encoding="utf-8")
-    template = PROJECTION_TEMPLATE.read_text(encoding="utf-8")
-    declaration = json.loads(PROJECTION_DECLARATION.read_text(encoding="utf-8"))
+    rule = COMPLETION_GATE_RULE.read_text(encoding="utf-8")
     manifest = json.loads(PLUGIN_MANIFEST.read_text(encoding="utf-8"))
-    assert f"[owner: efforts@{version}]" in template
+    assert rule.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in rule
+    assert "](" not in rule
+    assert "[owner: efforts]" in rule
     assert '{"version": 1, "enforcement": "required"}' in setup
-    assert "manage-instruction-projections.py" in setup
-    assert "instruction-projections.json" in setup
-    assert "hand-copying the template" in setup
-    assert declaration["schema"] == "copilot-extensions.instruction-projections"
-    assert declaration["version"] == 1
-    assert declaration["projections"][0]["legacyMarkers"] == [
-        "efforts:static-fallback"
-    ]
+    assert "rules/completion-gate.mdc" in setup
+    assert "manage-instruction-projections.py" not in setup
+    assert "hand-copying the rule" in setup
+    assert not PROJECTION_DECLARATION.exists()
     assert "issue #1234" in setup
     assert "efforts:static-fallback:start" not in root_instructions
     assert "efforts:static-fallback:end" not in root_instructions
-    # The checked-in projection is a locator; its reviewed fallback carries the body.
-    assert f'"pluginVersion":"{version}"' in root_projection
-    assert "copilot-extension-instruction-projection" in root_projection
-    assert f"[owner: efforts@{version}]" in ROOT_FALLBACK.read_text(encoding="utf-8")
+    # The plugin rule replaces this repository's checked-in consumer copies.
+    assert not ROOT_PROJECTION.exists()
+    assert not ROOT_FALLBACK.exists()
     assert "hooks" not in manifest
     assert "#1234" in readme
 

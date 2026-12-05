@@ -180,7 +180,7 @@ def test_powershell_wrapper_writes_bounded_session_file(tmp_path: Path) -> None:
     assert len(content.encode("utf-8")) <= writer._GUIDANCE_MAX_BYTES
 
 
-def test_hook_and_projection_contracts() -> None:
+def test_hook_and_rule_contracts() -> None:
     hooks = json.loads((_PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     entries = hooks["hooks"]["sessionStart"]
     assert entries == []
@@ -191,10 +191,12 @@ def test_hook_and_projection_contracts() -> None:
     declaration = json.loads(
         (_PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
     )
-    assert declaration["projections"][0]["legacyMarkers"] == []
-    pointer = (
-        _PLUGIN / "instructions" / "session-guidance.instructions.md"
-    ).read_text(encoding="utf-8")
+    assert "session-guidance" not in {row["id"] for row in declaration["projections"]}
+    assert not (_PLUGIN / "instructions" / "session-guidance.instructions.md").exists()
+    pointer = (_PLUGIN / "rules" / "session-guidance.mdc").read_text(encoding="utf-8")
+    assert pointer.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in pointer
+    assert "](" not in pointer
     assert "already-disclosed session folder" in pointer
     assert "instructions/context-handoff/session-guidance.instructions.md" in pointer
     assert "~/.copilot/session-state" not in pointer

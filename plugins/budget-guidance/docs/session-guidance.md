@@ -83,8 +83,9 @@ this is not a tokenizer guarantee. An oversized cue is replaced by a small
 explicit-unavailable cue with all budget values withheld, never truncated
 numbers or silently dropped attribution.
 
-The plugin's reviewed instruction projections provide the minimal file pointer
-and a separate static advisory boundary. The computed file contains facts only,
+The plugin's always-applied rules (`rules/session-guidance.mdc` and
+`rules/posture-boundary.mdc`, loaded with the plugin) provide the minimal file
+pointer and a separate static advisory boundary. The computed file contains facts only,
 not regenerated reference prose or policy. The pattern needs no cross-plugin
 aggregator and does not claim native `additionalContext` composition.
 

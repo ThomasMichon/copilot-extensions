@@ -1,35 +1,30 @@
-"""Contract test for the contribution-boundary static instruction projection."""
+"""Contract test for the contribution-boundary always-applied plugin rule."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _DECLARATION = _PLUGIN / "instruction-projections.json"
-_TEMPLATE = _PLUGIN / "instructions" / "contribution-boundary.instructions.md"
+_RULE = _PLUGIN / "rules" / "contribution-boundary.mdc"
 
 
-def test_projection_declaration_shape() -> None:
-    declaration = json.loads(_DECLARATION.read_text(encoding="utf-8"))
-    assert declaration["schema"] == "copilot-extensions.instruction-projections"
-    projections = declaration["projections"]
-    by_id = {p["id"]: p for p in projections if isinstance(p, dict)}
-    assert "contribution-boundary" in by_id
-    projection = by_id["contribution-boundary"]
-    assert projection["id"] == "contribution-boundary"
-    assert projection["template"] == "instructions/contribution-boundary.instructions.md"
-    assert projection["destination"] == (
-        ".github/instructions/copilot-extensions-maintainer/"
-        "contribution-boundary.instructions.md"
-    )
-    assert projection["applyTo"] == "**"
-    assert projection["legacyMarkers"] == []
+def _rule_body(path: Path) -> str:
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith("---\ndescription: '")
+    assert "\nalwaysApply: true\n---\n" in text
+    assert "](" not in text
+    return text.split("\n---\n", 1)[1]
 
 
-def test_template_is_reviewable_static_fallback() -> None:
-    content = _TEMPLATE.read_text(encoding="utf-8")
-    assert content.startswith('---\napplyTo: "**"\n---\n')
+def test_rule_replaces_the_projection_declaration() -> None:
+    assert not _DECLARATION.exists()
+    assert not (_PLUGIN / "instructions" / "contribution-boundary.instructions.md").exists()
+    assert _RULE.is_file()
+
+
+def test_rule_is_reviewable_static_fallback() -> None:
+    content = _rule_body(_RULE)
     assert "contributing-to-copilot-extensions" in content
     assert "[owner: copilot-extensions-maintainer]" in content
     assert "organization-neutral" in content

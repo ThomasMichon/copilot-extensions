@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -15,38 +14,20 @@ _PLUGIN = Path(__file__).resolve().parents[1]
 _SKILL = _PLUGIN / "skills/using-standing-authority/SKILL.md"
 _RECORD = _SKILL.parent / "references/approval-evidence.md"
 _DECISION = _SKILL.parent / "references/decision-preparation.md"
-_TEMPLATE = _PLUGIN / "instructions/useful-autonomy.instructions.md"
 _SCRIPTS = _PLUGIN.parent / "customizing-copilot/skills/reviewing-customizations/scripts"
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
-import instruction_projections as projections  # noqa: E402
 import scan_skills  # noqa: E402
+from rule_contract import normalized_rule_body, read_rule_body  # noqa: E402
 
 
-def test_owned_kernel_is_declared_bounded_and_has_an_offline_fallback(tmp_path):
-    source = SimpleNamespace(
-        origin="copilot-extensions/agent-conduct-guidance",
-        payload_root=_PLUGIN, skills_root=_PLUGIN / "skills",
-        controlled=False, source="", version="",
-    )
-    result = projections.Result(operation="test")
-    specs, unknown = projections._load_specs(tmp_path, [source], result)
-    assert not unknown and result.blocking == 0, result.findings
-    matches = [spec for spec in specs if spec.source_id == "useful-autonomy"]
-    assert len(matches) == 1
-    spec = matches[0]
-    assert spec.apply_to == "**"
-    assert spec.template_bytes <= projections.MAX_TEMPLATE_BYTES
-    rendered = projections.render_projection(spec)
-    assert rendered.byte_count <= projections.MAX_PROJECTION_BYTES
-    assert rendered.marker["deliveryKind"] == "selector"
-    assert rendered.fallback_content is not None
-    fallback = rendered.fallback_content.decode()
-    assert "[owner: agent-conduct-guidance]" in fallback
-    assert "using-standing-authority" in fallback
+def test_owned_kernel_ships_as_a_bounded_always_applied_rule() -> None:
+    body = read_rule_body("useful-autonomy")
+    assert "[owner: agent-conduct-guidance]" in body
+    assert "using-standing-authority" in body
 
 
-def test_skill_and_record_are_discoverable_without_a_runtime():
+def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     manifest = json.loads((_PLUGIN / "plugin.json").read_text())
     assert manifest["runtimeScope"] == "none"
     assert not any(manifest.get(key) for key in ("hooks", "mcpServers", "agents", "commands"))
@@ -63,8 +44,9 @@ def test_skill_and_record_are_discoverable_without_a_runtime():
     assert len(content.splitlines()) < 500
     assert "references/approval-evidence.md" in content
     assert "../SKILL.md" in _RECORD.read_text()
-    for path in (_TEMPLATE, _SKILL, _RECORD, _DECISION):
-        text = path.read_text()
+    texts = [read_rule_body("useful-autonomy")]
+    texts += [path.read_text() for path in (_SKILL, _RECORD, _DECISION)]
+    for text in texts:
         assert text.isascii()
         for forbidden in ("COPILOT_AGENT_SESSION_ID", "C:\\", "/home/", "session-state/"):
             assert forbidden not in text
@@ -95,8 +77,8 @@ def test_skill_and_record_are_discoverable_without_a_runtime():
     "add, move or delete files in its change",
     "An accepted expiry binds, so never invent one (default: until task completion)",
 ])
-def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause):
-    assert clause in " ".join(_TEMPLATE.read_text().split())
+def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str) -> None:
+    assert clause in normalized_rule_body("useful-autonomy")
 
 
 @pytest.mark.parametrize(("situation", "required"), [
@@ -175,12 +157,12 @@ def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause):
         "data outside source control keeps its gates.",
     ),
 ])
-def test_record_preserves_explicit_decision_cases(situation, required):
+def test_record_preserves_explicit_decision_cases(situation: str, required: str) -> None:
     assert f"| {situation} | {required} |" in _RECORD.read_text()
 
 
-def test_blocking_question_follows_decision_preparation_not_presence_polling():
-    kernel = " ".join(_TEMPLATE.read_text().split())
+def test_blocking_question_follows_decision_preparation_not_presence_polling() -> None:
+    kernel = normalized_rule_body("useful-autonomy")
     for clause in (
         "Defer a blocking question",
         "conditional future projections",
@@ -206,7 +188,7 @@ def test_blocking_question_follows_decision_preparation_not_presence_polling():
         assert clause in packet.lower()
 
 
-def test_skill_checks_recorded_grants_and_limit_origin_before_asking():
+def test_skill_checks_recorded_grants_and_limit_origin_before_asking() -> None:
     skill = " ".join(_SKILL.read_text().split())
     for clause in (
         "Before asking for approval of an operation, run this self-check",
@@ -219,7 +201,7 @@ def test_skill_checks_recorded_grants_and_limit_origin_before_asking():
         assert clause in skill
 
 
-def test_skill_treats_own_pr_maintenance_as_delivery_not_a_new_revision():
+def test_skill_treats_own_pr_maintenance_as_delivery_not_a_new_revision() -> None:
     skill = " ".join(_SKILL.read_text().split())
     for clause in (
         "never needs an operator approval prompt",

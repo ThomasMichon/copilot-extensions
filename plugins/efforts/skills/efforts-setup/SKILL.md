@@ -23,12 +23,13 @@ For day-to-day work (start/plan/resume/archive an effort), see the
 `planning-efforts` skill. The canonical pattern lives in that skill and its
 [reference guide](../planning-efforts/references/efforts.md); this skill wires a
 repo into it. The plugin itself has no runtime setup; this skill only scaffolds
-repo-local effort state, adoption policy, and the minimal always-on projection.
+repo-local effort state and adoption policy; the minimal always-on completion
+gate ships with the plugin as the plugin rule `rules/completion-gate.mdc`.
 The payload also ships cross-platform policy producers, but issue #1234
 currently prevents Copilot CLI from deterministically joining multiple plugins'
-`sessionStart` context. Until that runtime defect is fixed, the marked fallback
-below is the authoritative ambient delivery and the producers remain
-direct-testable but unregistered.
+`sessionStart` context. Until that runtime defect is fixed, the always-applied
+completion-gate plugin rule is the authoritative ambient delivery and the
+producers remain direct-testable but unregistered.
 
 ## The model: skill governs, repo adds an addendum
 
@@ -131,25 +132,13 @@ So efforts are actually used, add to the repo's agent instructions
   the effort under `efforts/active/<slug>/`.*
 - If the repo had a legacy `plans/` (or similar), mark it superseded and treat
   existing plans as a backlog of efforts-in-waiting.
-- **Install the minimal completion-gate projection.** Its canonical source is
-  `instructions/completion-gate.instructions.md`, declared by
-  `instruction-projections.json`. Do not copy its prose into `AGENTS.md`.
-  Run the manager shipped by
-  `customizing-copilot:reviewing-customizations`:
-
-  ```bash
-  python3 <reviewing-customizations-skill-dir>/scripts/manage-instruction-projections.py \
-    sync <repo-root>
-  ```
-
-  The manager creates only the declared
-  `.github/instructions/efforts/completion-gate.instructions.md` destination,
-  maintains `.github/copilot/context-projections.json`, refuses ambiguous or
-  locally modified ownership, and never deletes files. Review and commit the
-  diff. If the manager is not installed, efforts remains independently usable,
-  but this reference hook-less projection workflow is unavailable; enable the
-  manager or use another implementation of the same inert contract rather than
-  hand-copying the template.
+- **Confirm the minimal completion-gate rule loads.** Its canonical source is
+  the always-applied plugin rule `rules/completion-gate.mdc`, which Copilot CLI
+  loads with the enabled plugin without a hook, sync step or checked-in
+  repository copy. Do not copy its prose into `AGENTS.md`. If the
+  completion-gate rule is missing from `/instructions`, repair the plugin
+  installation or upgrade to a rules-capable Copilot CLI rather than
+  hand-copying the rule.
 - **A persistent cross-repo sequencing rule — keep the compatibility/fallback
   rule until plugin injection exists.** This plugin currently ships only
   on-demand skills, so setup must still add a concise rule to the adopting
@@ -191,17 +180,9 @@ So efforts are actually used, add to the repo's agent instructions
 - `efforts/TEMPLATE.md` matches the addendum's section set.
 - `efforts/active/` exists and is tracked.
 - The repo's agent instructions route planning to efforts.
-- Projection sync is clean and the lock owns exactly one current
-  `.github/instructions/efforts/completion-gate.instructions.md` file.
-- Projection scan succeeds without blocking findings:
-
-  ```bash
-  python3 <reviewing-customizations-skill-dir>/scripts/manage-instruction-projections.py \
-    scan <repo-root> --from-settings
-  ```
-
-- Any old `efforts:static-fallback` region is reported as a legacy migration
-  finding and remains untouched until a reviewer removes it manually.
+- The efforts completion-gate rule is listed as enabled in `/instructions`.
+- Any old `efforts:static-fallback` region is legacy and remains untouched
+  until a reviewer removes it manually.
 - The repo's **compatibility/fallback always-on** instructions carry the
   cross-repo sequencing rule in the stable `efforts` owner region
   (effort-update PR before an unreviewed direct push; only completion markers
