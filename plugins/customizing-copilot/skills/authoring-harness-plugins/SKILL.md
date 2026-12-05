@@ -118,9 +118,12 @@ status). Substance in the plugin; keep the narrative thin.
    versioned source of truth. Reference them rather than duplicating detail that
    drifts.
 5. **Own generic ambient policy.** If the harness plugin carries policy that
-   must remain active throughout a session, keep it config-backed and inject a
-   concise `sessionStart` context kernel from the plugin. Leave repository
-   identity, local invariants, and minimal safety/publication fail-safes in the
+   must remain active throughout a session, ship static text as a plugin rule
+   (`rules/<topic>.mdc` with `alwaysApply: true`; see
+   `customizing-copilot:authoring-skills` § *Plugin rules*) and reserve a
+   config-backed `sessionStart` context kernel for values computed at session
+   start. Leave repository identity, local invariants, and minimal
+   safety/publication fail-safes in the
    target repository's lean `AGENTS.md`; keep detailed procedures in skills.
    The dividing line between the two surfaces is not "static vs. dynamic" by
    itself -- it's audience and resolvability: `AGENTS.md` is the universal
@@ -190,6 +193,8 @@ can't fully see.
 plugins/<repo>-harness/
   plugin.json                                  # payload-only manifest
   README.md                                    # overview + the <repo>-harness standard note
+  rules/
+    <topic>.mdc                                # optional static standing policy (alwaysApply: true)
   skills/
     diagnosing-<repo>/SKILL.md                 # symptom -> cause -> action for its deployed artifacts
 

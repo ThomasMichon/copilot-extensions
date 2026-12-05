@@ -1,0 +1,102 @@
+# Plugin Rules (`rules/*.mdc`)
+
+Authoring and review contract for plugin-contributed rules. Read this with
+[authoring-skills](../SKILL.md) and
+[reviewing-customizations](../../reviewing-customizations/SKILL.md).
+
+A plugin rule is static, plugin-owned instruction text that Copilot CLI loads
+with the plugin at session start. It needs no hook, writer, launcher-injected
+instructions directory or checked-in consumer copy. Behavior below was verified
+on Copilot CLI 1.0.122; re-verify before relying on a newer runtime change.
+
+## Discovery
+
+- `plugin.json` may declare `rules` as a string, array or object of paths.
+  When the field is absent or empty, the runtime scans `<plugin-root>/rules/`.
+  Declared paths must stay inside the plugin root.
+- Only files ending in `.mdc` are rules. Other files in the directory are
+  ignored. A symlinked rule must resolve inside the rules directory.
+- Each rule's id is `<plugin-name>:<file stem>`; `rules/posture-boundary.mdc`
+  in plugin `budget-guidance` is `budget-guidance:posture-boundary`. Renaming
+  the file changes the id and any user enable/disable state keyed on it.
+
+## Frontmatter
+
+```markdown
+---
+description: One-line summary of the standing rule.
+alwaysApply: true
+---
+
+Rule body.
+```
+
+| Field | Type | Required | Meaning |
+|-------|------|----------|---------|
+| `description` | string | yes | Shown in `/instructions`; a rule without it is invalid |
+| `alwaysApply` | boolean | no (default `false`) | `true` loads the rule into every session |
+| `globs` | string (comma-separated) or string array | no | File scope, mapped to the rule's `applyTo` |
+
+An invalid rule (missing/non-string `description`, wrong field types,
+unparseable frontmatter) is **skipped with a warning**; the session still
+starts. A rule that silently fails to load is a defect, so validate in CI
+rather than trusting startup.
+
+### `alwaysApply: false` is off by default
+
+A rule without `alwaysApply: true` -- including one that only sets `globs` --
+is registered **disabled**. It loads only after a user enables it in
+`/instructions`. Do not ship standing plugin policy as `alwaysApply: false`
+and expect it to reach the model; use it only for opt-in guidance whose
+absence is acceptable.
+
+## House conventions
+
+These keep rules parseable by the repository's lightweight frontmatter
+validator and consistent with other always-on text:
+
+- Write frontmatter in canonical single-line form: `description:` on one line,
+  `alwaysApply: true`/`false` as a bare boolean, and `globs` as a quoted
+  comma-separated string. Quote any `description` that contains `: ` or ` #`,
+  starts with a YAML indicator, or would read as a boolean, null or number;
+  prefer single quotes, and never use backslash escapes. No
+  block scalars, anchors or multi-line values; the closing `---` stands alone.
+- Plugin standing policy uses `alwaysApply: true`. Always write `alwaysApply`
+  explicitly; `alwaysApply: false` is allowed only as a deliberate opt-in whose
+  `description` says `Opt-in`.
+- Keep bodies lean. Every enabled rule shares the model's context budget on
+  every turn; put mechanics in a skill or doc and point at it.
+- Never use Markdown links in a rule body. Like other custom-instruction text,
+  linked files may be auto-loaded; reference paths with backtick code spans.
+- State ownership once in the body as `[owner: <plugin>]` when the text could
+  be mistaken for repository-owned policy.
+- One topic per file, named for that topic (`rules/<topic>.mdc`).
+
+## Choosing a delivery channel
+
+| Content | Home |
+|---------|------|
+| Static plugin-owned standing policy every session needs | `rules/<topic>.mdc` with `alwaysApply: true` |
+| Static text a consuming repository must carry as a checked-in copy (hookless or non-plugin readers, cloud agents reading the clone) | Declared static instruction projection |
+| A fact computed at session start (resolved command, readiness, local state) | Output-free `sessionStart` exact-session writer |
+| Task-time procedure, reference or trigger-driven detail | The owning skill and its `references/` |
+| Occurrence-specific intervention | A circumstantial hook (see [circumstantial-hooks](circumstantial-hooks.md)) |
+
+Do not duplicate the same policy text in a rule and a projection or writer.
+When migrating, remove the superseded projection entry, template, reviewed
+fallback and hook in the same change, or record an explicit compatibility
+window for hosts below the rules-capable runtime floor.
+
+## Validation
+
+`tools/check-plugin-rules.py` (an unconditional CI step; its contract tests are
+`plugins/customizing-copilot/tests/test_shipped_plugin_rules.py`) checks every
+shipped rule: canonical frontmatter with only the known keys, a string
+`description` from the safe quoting subset, explicit boolean `alwaysApply`
+(`false` only for a described opt-in), single-line string `globs`, a non-empty
+body without Markdown links, and rule directories that stay inside their plugin
+and hold only `.mdc` files.
+
+The `reviewing-customizations` troubleshooting-index guard counts an
+`alwaysApply: true` rule as ambient coverage, so a category's pointer may move
+from a projection into a rule.

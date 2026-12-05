@@ -180,8 +180,9 @@ specifically when reviewing a pull request, not a replacement for them.
     `bootstrap-check`, version-check, or installer-launching hooks; flag
     per-session `register-*` drop-in hooks where cached on-demand active-plugin
     discovery applies; flag `sessionStart` writers whose output is static (route
-    to declarative `instruction-projection` and the consolidated launcher
-    surface instead); and challenge any new per-plugin `sessionStart` entry
+    to a plugin rule, `rules/<topic>.mdc` with `alwaysApply: true`, or a
+    declarative `instruction-projection` when consumers need a checked-in
+    copy); and challenge any new per-plugin `sessionStart` entry
     rather than integrating into `agent-worktrees`' single consolidated pass.
   - **`preToolUse`, `postToolUse`, and `sessionEnd` hot paths:** require a
     tight `matcher` kept in sync with handled tool names; flag synchronous
@@ -221,6 +222,18 @@ specifically when reviewing a pull request, not a replacement for them.
     opt-out.
   - **Cross-platform parity:** confirm matching `bash` and Windows PowerShell
     5.1 behavior for declarative hooks.
+- **Plugin rules and static ambient guidance.** Apply CONTRIBUTING.md's
+  "Static ambient guidance (plugin rules)" and
+  `plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md`.
+  Flag a new or expanded `instruction-projections.json` entry or `sessionStart`
+  writer that carries static plugin-owned standing policy without a stated
+  need for a consumer checked-in copy or computed content; flag the same
+  policy shipped in both a rule and another channel. For any
+  `plugins/*/rules/*.mdc` change, flag a missing string `description`, a
+  non-boolean or non-canonical `alwaysApply`, a rule meant as standing policy
+  with `alwaysApply: false` or only `globs` (it stays disabled until a user
+  enables it), Markdown links in the body, a non-`.mdc` file expected to load,
+  or a rename that silently changes the `<plugin>:<stem>` id.
 - **Unattended Windows validation.** Require the focused automated launch,
   result, deadline and cleanup controls described in CONTRIBUTING.md.
   Desktop/window/focus observation is opportunistic on an already active console

@@ -210,15 +210,17 @@ fades on later turns. Author with that grain, not against it:
   skill body decays after its turn, so the guidance quietly stops applying.
   Put the durable guidance in its authoritative always-on channel: genuinely
   repository-owned invariants stay in `AGENTS.md` / custom instructions, while
-  generic plugin-owned policy is injected by that plugin as a concise
-  `sessionStart` context kernel. Keep detailed mechanics in a skill or linked
-  file and have the kernel point at them with a faux-link. The skill's job is
+  static plugin-owned policy ships as a plugin rule (`rules/<topic>.mdc`,
+  `alwaysApply: true`; see *Plugin rules* below). Only facts computed at
+  session start belong in a `sessionStart` writer. Keep detailed mechanics in a
+  skill or linked file and have the rule point at them with a faux-link. The skill's job is
   the task-time procedure, not a transient or materialized copy of ambient
   policy.
 
 This preserves one owner for each rule and prevents both skill decay and
-`AGENTS.md` bloat. Follow *sessionStart dynamic guidance* below when a plugin
-owns the ambient policy.
+`AGENTS.md` bloat. Follow *Plugin rules* below when a plugin owns static
+ambient policy, and *sessionStart dynamic guidance* only when it must be
+computed.
 
 ## Custom Instructions
 
@@ -234,8 +236,21 @@ Always-on context injected into every prompt.
 | Personal (all repos) | `~/.copilot/copilot-instructions.md` |
 | Personal (all repos) | `~/.copilot/instructions/**/*.instructions.md` |
 | Host/machine-scoped (deployed) | a generated instructions directory loaded via `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` |
+| Plugin (loaded with the plugin) | `<plugin-root>/rules/*.mdc` (or the `plugin.json` `rules` paths) |
 
 Suppress with `--no-custom-instructions`.
+
+### Plugin rules (`rules/*.mdc`)
+
+The default home for **static, plugin-owned standing policy**, loaded with the
+plugin at session start (no hook, writer or consumer-repo copy). Ship
+`rules/<topic>.mdc` with a `description` and `alwaysApply: true` -- a `false`
+rule stays disabled until the user enables it, and invalid frontmatter is
+skipped with only a warning, so CI validates every shipped rule. Prefer a rule
+over a static projection unless consumers need a checked-in copy, and over a
+`sessionStart` writer unless the text is computed; never ship the same text in
+two channels. Spec, conventions and channel matrix:
+[`references/plugin-rules.md`](references/plugin-rules.md).
 
 > **Static instructions dir vs. a dynamic `sessionStart` hook.** The
 > `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` row is a **static** delivery: a plugin
@@ -250,8 +265,9 @@ Suppress with `--no-custom-instructions`.
 > also removes the launcher's `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`-injection
 > dependency for launch paths that load plugin hooks. Some headless/cloud paths
 > do not load plugin hooks, so irreducible safety and publication rules still
-> need a minimal static fail-safe there. Prefer the static dir for truly
-> fixed, always-identical text; reach for the hook when the payload is dynamic,
+> need a minimal static fail-safe there. For truly fixed, always-identical
+> plugin-owned text, prefer a plugin rule (above) over either; reach for the
+> hook when the payload is dynamic,
 > conditional, or repo-scoped. Hook output is bounded, and injected text shares
 > the model's context budget, so keep it lean:
 > inline only what every turn needs and **point at a file** (a backtick faux-link
