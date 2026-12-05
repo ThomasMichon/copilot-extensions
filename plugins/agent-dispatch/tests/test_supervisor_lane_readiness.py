@@ -49,9 +49,15 @@ def test_native_life_or_started_cycle_is_not_completed_readiness(native: Any) ->
     with lane.LaneStatus(root, profile, argv, guard) as status:
         assert lane.observation(root, profile, argv)["status"] == "starting"
         status.start()
-        assert lane.observation(root, profile, argv)["status"] == "starting"
+        observation = lane.observation(root, profile, argv)
+        assert observation is not None
+        assert observation["status"] == "starting"
+        assert observation["first_cycle_pending"] is True
         status.complete()
-        assert lane.observation(root, profile, argv)["status"] == "ready"
+        observation = lane.observation(root, profile, argv)
+        assert observation is not None
+        assert observation["status"] == "ready"
+        assert observation["first_cycle_pending"] is False
         status.start()
         assert lane.observation(root, profile, argv)["status"] == "ready"
         for _ in range(40):
@@ -293,6 +299,38 @@ def test_classic_source_start_reports_pending_first_cycle(
     assert "first cycle is not complete yet" in capsys.readouterr().err
 
 
+def test_classic_source_start_keeps_legacy_readiness_call_strict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import installation_policy, source_start, supervisor_lane_status
+
+    profile = tmp_path / "supervisor.env"
+    plan = source_start.ClassicStartupPlan(
+        tmp_path, ((profile, ["supervise", "--all-repos"], "fixture-generation"),),
+    )
+    calls: list[str | None] = []
+
+    def allow_start(
+        _root: Path, *, supervisor_profile: str | None = None,
+    ) -> dict[str, bool]:
+        return {"start_supervisor": True}
+
+    def legacy_ensure(
+        _root: Path, _profile: Path, _arguments: list[str], *,
+        generation: str | None = None,
+    ) -> dict[str, object]:
+        calls.append(generation)
+        return {"status": "ready"}
+
+    monkeypatch.setattr(installation_policy, "windows_policy", allow_start)
+    monkeypatch.setattr(supervisor_lane_status, "ensure", legacy_ensure)
+
+    assert source_start.ensure_supervisor(tmp_path, plan=plan) == {
+        "status": "ready", "profiles": 1,
+    }
+    assert calls == ["fixture-generation"]
+
+
 def test_installer_does_not_accept_malformed_completed_cycle_as_pending(
     native: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -312,6 +350,10 @@ def test_installer_does_not_accept_malformed_completed_cycle_as_pending(
         payload = json.loads(status.path.read_text())
         payload["updated_at"] = float("nan")
         status.path.write_text(json.dumps(payload))
+        observed = lane.observation(root, profile, argv)
+        assert observed is not None
+        assert observed["status"] == "starting"
+        assert observed["first_cycle_pending"] is False
         with pytest.raises(RuntimeError, match="readiness remains unconfirmed"):
             lane.ensure(root, profile, argv, timeout=0, pending_on_timeout=True)
 

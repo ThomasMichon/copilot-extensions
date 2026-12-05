@@ -6,6 +6,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -636,9 +637,15 @@ def ensure_supervisor(root: Path, *, plan: object = _UNPLANNED) -> dict[str, Any
         for profile, arguments, profile_generation in plan.profiles:
             name = None if profile == root / "supervisor.env" else profile.stem
             if windows_policy(root, supervisor_profile=name)["start_supervisor"]:
-                readiness = ensure(
-                    root, profile, arguments, generation=profile_generation, pending_on_timeout=True,
-                )
+                if "pending_on_timeout" in inspect.signature(ensure).parameters:
+                    readiness = ensure(
+                        root, profile, arguments, generation=profile_generation,
+                        pending_on_timeout=True,
+                    )
+                else:
+                    readiness = ensure(
+                        root, profile, arguments, generation=profile_generation,
+                    )
                 if readiness.get("status") == "first-cycle-pending":
                     print(
                         "WARNING: The supervisor is running, but its first cycle is not complete yet.",
