@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -162,7 +163,7 @@ def test_settings_change_between_reads_refuses(
     environment = _environment(home, root)
     original = plugin_activation.current_declarations
 
-    def changed(**arguments: object) -> object:
+    def changed(**arguments: Any) -> Any:
         settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
         selected = settings["extraKnownMarketplaces"]["selected"]
         if change == "disabled":
