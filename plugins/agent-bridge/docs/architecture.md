@@ -1220,7 +1220,10 @@ the authority file (`session_host/ssh_spawner.py`, `session_host/ssh_probe.py`):
   parentheses cannot shift the fields. A process is *gone* only when it is
   absent or a zombie, or the boot id changed; a process whose start ticks
   match is the recorded one; anything else (unreadable state, a mismatched
-  start time, no procfs) is *unknown*.
+  start time, no procfs) is *unknown*. Output that does not match the probe's
+  schema exactly (a non-canonical PID key, an unknown status, non-digit start
+  ticks, an authority state that disagrees with its record) and authority
+  fields of the wrong type are inconclusive, never coerced into *gone*.
 - **Classification**: an authority record names one launch (version 2, session
   id, nonce, boot id and both start ticks). The Host is *dead* when both
   recorded processes are gone, *live* when the Host matches and the child
@@ -1232,7 +1235,9 @@ the authority file (`session_host/ssh_spawner.py`, `session_host/ssh_probe.py`):
   launch's nonce, then opens its own `-L` forward, attaches with that nonce and
   sends `TERMINATE`. The Host tree-kills its own child and exits. The bridge
   then polls the probe until every recorded process it still owns has exited
-  (a boot change counts) or a 20-second bound passes. Only a confirmed exit releases the
+  (a boot change counts) or a 20-second bound passes. Each probe and
+  `TERMINATE` attempt takes its timeout from the budget that remains, so a
+  stalled probe ends the stop as inconclusive within that bound. Only a confirmed exit releases the
   session's launch and target locks; a missing or foreign authority, an
   unreachable machine or a survivor is inconclusive and keeps them.
 - **Launch guard**: `MeshSshSpawner.spawn` refuses to launch while the

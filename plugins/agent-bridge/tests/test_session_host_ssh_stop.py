@@ -173,6 +173,19 @@ async def _stop(transport: _FakeTransport, log: list[str], **kwargs: Any) -> boo
 @pytest.fixture(autouse=True)
 def _fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ssh_spawner_module, "_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(ssh_spawner_module, "_PROBE_TIMEOUT_FLOOR", 0.01)
+
+
+def _raw_probe(**fields: Any) -> str:
+    data: dict[str, Any] = {
+        "marker": PROBE_MARKER, "authority": "absent", "record": None,
+        "boot_id": "boot", "procs": {},
+    }
+    data.update(fields)
+    return json.dumps(data)
+
+
+_ABSENT = {"status": "absent", "ticks": ""}
 
 
 # -- probe script ----------------------------------------------------------
@@ -297,11 +310,76 @@ def test_host_liveness(procs: dict[int, tuple[str, str]], state: str, expected: 
 @pytest.mark.parametrize(
     "overrides",
     [{"version": 1}, {"session_id": "s2"}, {"nonce": ""}, {"boot_id": ""},
-     {"host_start_ticks": ""}, {"state": "starting"}, {"child_pid": 1}],
+     {"host_start_ticks": ""}, {"state": "starting"}, {"child_pid": 1},
+     # Types are checked, never coerced into some other process's identity.
+     {"host_pid": 100.9, "pid": 100.9}, {"child_pid": True}, {"port": "4242"},
+     {"host_pid": "100", "pid": "100"}, {"pid": 200}, {"version": "2"},
+     {"host_start_ticks": 1}, {"child_start_ticks": "2x"}, {"nonce": 5},
+     {"boot_id": ["boot"]}],
 )
 def test_parse_authority_rejects_unbound_records(overrides: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         parse_authority(_authority(**overrides), "s1")
+
+
+def test_parse_authority_accepts_a_record_naming_only_pid() -> None:
+    record = {key: value for key, value in _authority().items() if key != "host_pid"}
+
+    assert parse_authority(record, "s1").host_pid == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output",
+    [
+        _raw_probe(procs={"100x": _ABSENT}),
+        _raw_probe(procs={"\u00b2": _ABSENT}),
+        _raw_probe(procs={"0100": _ABSENT}),
+        _raw_probe(procs={"100": {"status": "alive", "ticks": "1"}}),
+        _raw_probe(procs={"100": {"status": "present", "ticks": ""}}),
+        _raw_probe(procs={"100": {"status": "present", "ticks": "1e3"}}),
+        _raw_probe(procs={"100": ["present", "1"]}),
+        _raw_probe(procs=[["100", "present"]]),
+        _raw_probe(boot_id=7),
+        _raw_probe(boot_id=None),
+        _raw_probe(authority="present"),
+        _raw_probe(authority="absent", record=_authority()),
+        _raw_probe(authority="present", record=[100, 101]),
+        _raw_probe(authority="gone"),
+    ],
+)
+async def test_malformed_probe_output_is_inconclusive(output: str) -> None:
+    with pytest.raises(ConnectionError) as excinfo:
+        await probe_host(_FakeTransport(output), STATE)
+
+    assert not isinstance(excinfo.value, RemoteHostDeadError)
+
+
+@pytest.mark.asyncio
+async def test_a_corrupt_pid_key_never_classifies_a_host_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    corrupt = _raw_probe(
+        authority="present", record=_authority(), procs={"100": _ABSENT, "1O1": _ABSENT},
+    )
+    with pytest.raises(ConnectionError) as excinfo:
+        await _spawner(_FakeTransport(corrupt)).recover_record("s1")
+    assert not isinstance(excinfo.value, RemoteHostDeadError)
+
+    missing = _spawner(_FakeTransport(_probe_output({}), _raw_probe(procs={"1O1": _ABSENT})))
+    missing.expect_record(SimpleNamespace(session_id="s1", host_pid=100, child_pid=101))
+    with pytest.raises(ConnectionError):
+        await missing.recover_record("s1")
+
+    transport = _FakeTransport(corrupt)
+    monkeypatch.setattr(
+        "agent_bridge.session_host.ssh_transport.ssh_transport_from_endpoint",
+        lambda endpoint: transport,
+    )
+    record = SimpleNamespace(session_id="s1", state_file=STATE, nonce="n")
+    endpoint = {"kind": "ssh", "ssh": {"host_alias": "mesh-a", "user": "u"}}
+    assert not await stop_mesh_host_record(record, endpoint)
+    transport.assert_read_only()
 
 
 # -- Host-owned stop -------------------------------------------------------
@@ -377,6 +455,54 @@ async def test_stop_is_inconclusive_when_a_process_survives() -> None:
 
     assert log.count("terminate") == 1
     transport.assert_read_only()
+
+
+class _StallingTransport(_FakeTransport):
+    """Answers scripted probes, except that probe ``stall_at`` never answers."""
+
+    def __init__(self, *outputs: str, stall_at: int) -> None:
+        super().__init__(*outputs)
+        self.stall_at = stall_at
+        self.timeouts: list[float] = []
+
+    async def run(self, command: str, *, timeout: float = 60.0) -> tuple[int, str, str]:
+        self.timeouts.append(timeout)
+        if len(self.timeouts) - 1 == self.stall_at:
+            self.commands.append(command)
+            await asyncio.Event().wait()
+        return await super().run(command, timeout=timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", [0, 1])
+async def test_stop_ends_inconclusive_within_its_budget_when_a_probe_stalls(
+    stall_at: int,
+) -> None:
+    transport = _StallingTransport(
+        _probe_output(LIVE, authority=_authority()), _probe_output(GONE), stall_at=stall_at,
+    )
+    log: list[str] = []
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    stopped = await asyncio.wait_for(_stop(transport, log, timeout=1.0), 5.0)
+
+    assert stopped is False
+    assert loop.time() - started < 1.5
+    assert all(0 < timeout <= 1.0 for timeout in transport.timeouts)
+    assert log.count("terminate") == stall_at
+    transport.assert_read_only()
+
+
+@pytest.mark.asyncio
+async def test_stop_caps_each_probe_below_a_long_stop_budget() -> None:
+    transport = _StallingTransport(
+        _probe_output(LIVE, authority=_authority()), _probe_output(GONE), stall_at=-1,
+    )
+
+    assert await _stop(transport, [], timeout=60.0)
+
+    assert max(transport.timeouts) <= ssh_spawner_module._PROBE_TIMEOUT_CAP
 
 
 @pytest.mark.asyncio
@@ -484,6 +610,50 @@ async def test_recover_record_never_releases_a_host_it_cannot_prove_gone() -> No
     rebooted = _FakeTransport(_probe_output(LIVE, authority=_authority(), boot_id="new"))
     with pytest.raises(RemoteHostDeadError):
         await _spawner(rebooted).recover_record("s1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"reverse_forwards": "4100:127.0.0.1:4100"},
+        {"reverse_forwards": ["4100:0.0.0.0:4100"]},
+        {"reverse_forwards": ["70000:127.0.0.1:4100"]},
+        {"reverse_forwards": [4100]},
+        {"protocol_version": "1"},
+        {"protocol_version": True},
+        {"created_at": "yesterday"},
+        {"created_at": float("nan")},
+        {"host_version": 3},
+        {"cwd": ["/w"]},
+    ],
+)
+async def test_recover_record_rejects_fields_the_launcher_never_writes(
+    overrides: dict[str, Any],
+) -> None:
+    transport = _FakeTransport(_probe_output(LIVE, authority=_authority(**overrides)))
+
+    with pytest.raises(ConnectionError) as excinfo:
+        await _spawner(transport).recover_record("s1")
+
+    assert not isinstance(excinfo.value, RemoteHostDeadError)
+
+
+@pytest.mark.asyncio
+async def test_recover_record_keeps_well_formed_optional_fields() -> None:
+    authority = _authority(
+        reverse_forwards=["4100:127.0.0.1:4100"], created_at=1_700_000_000,
+        host_version="1.2", cwd="/w",
+    )
+
+    record = await _spawner(
+        _FakeTransport(_probe_output(LIVE, authority=authority)),
+    ).recover_record("s1")
+
+    assert record is not None
+    assert record.created_at == 1_700_000_000.0
+    assert record.endpoint["reverse_forwards"] == ["4100:127.0.0.1:4100"]
+    assert record.extra["cwd"] == "/w"
 
 
 @pytest.mark.asyncio

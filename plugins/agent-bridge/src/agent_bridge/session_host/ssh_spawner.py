@@ -24,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -51,6 +53,11 @@ STOP_TIMEOUT = 20.0
 _POLL_INTERVAL = 0.5
 _DRAIN_TIMEOUT = 5.0
 _ATTEMPT_TIMEOUT = 10.0
+#: Each stop probe gets at most the remaining stop budget, capped here; less
+#: than the floor left means the stop ends inconclusive instead of overrunning.
+_PROBE_TIMEOUT_CAP = 10.0
+_PROBE_TIMEOUT_FLOOR = 0.5
+_RELAY_SPEC = re.compile(r"([1-9][0-9]{0,4}):127\.0\.0\.1:([1-9][0-9]{0,4})")
 
 
 class _Forward(Protocol):
@@ -175,6 +182,29 @@ async def _drain(client: _Client) -> None:
         pass
 
 
+async def _budgeted_probe(
+    transport: ProbeTransport,
+    path: str,
+    pids: tuple[int, ...],
+    deadline: float,
+) -> AuthorityProbe | None:
+    """One probe bounded by what is left of the stop budget.
+
+    The transport gets the same timeout, and the outer ``wait_for`` holds the
+    bound even if a transport spends extra time connecting first. ``None``
+    means the budget ran out before the probe could answer (inconclusive).
+    """
+    budget = min(deadline - asyncio.get_running_loop().time(), _PROBE_TIMEOUT_CAP)
+    if budget < _PROBE_TIMEOUT_FLOOR:
+        return None
+    try:
+        return await asyncio.wait_for(
+            probe_host(transport, path, pids, timeout=budget), budget,
+        )
+    except (TimeoutError, asyncio.TimeoutError):
+        return None
+
+
 async def stop_mesh_host(
     transport: ProbeTransport,
     config: SSHConfig,
@@ -191,17 +221,23 @@ async def stop_mesh_host(
     Returns True only when the authority names this exact launch (session and
     nonce) and every recorded process it still owns (the Host, plus its child
     unless the Host already published ``child_exited``) is then proven gone.
-    A missing or
-    foreign authority, a Host that never accepts TERMINATE, or a process that
-    does not exit before ``timeout`` returns False so the caller keeps the
-    record and target ownership. A transport failure while probing raises
+    A missing or foreign authority, a Host that never accepts TERMINATE, or a
+    process that does not exit before ``timeout`` returns False so the caller
+    keeps the record and target ownership. Every probe and TERMINATE attempt
+    is bounded by what is left of ``timeout``, so a stalled machine also ends
+    the stop as False within the budget; only tearing down a forward this
+    stop opened (after a failed attempt, or on return) adds that forward's own
+    bounded termination grace. A transport failure while probing raises
     ``ConnectionError`` (also inconclusive).
     """
     if not state_file or not nonce:
         return False
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    probe = await probe_host(transport, state_file)
+    probe = await _budgeted_probe(transport, state_file, (), deadline)
+    if probe is None:
+        log.warning("Mesh Session Host stop for %s ran out of time probing", session_id)
+        return False
     authority = _authority_of(probe, session_id)
     if authority is None or authority.nonce != nonce:
         log.warning(
@@ -219,17 +255,20 @@ async def stop_mesh_host(
     )
     try:
         while True:
-            await terminator.attempt(min(deadline - loop.time(), _ATTEMPT_TIMEOUT))
-            current = await probe_host(transport, "", pids)
-            if _all_exited(authority, baseline, current):
+            remaining = deadline - loop.time()
+            if not terminator.sent and remaining >= 2 * _PROBE_TIMEOUT_FLOOR:
+                # Leave at least half of what is left for the verifying probe.
+                await terminator.attempt(min(remaining / 2, _ATTEMPT_TIMEOUT))
+            current = await _budgeted_probe(transport, "", pids, deadline)
+            if current is not None and _all_exited(authority, baseline, current):
                 return True
-            if loop.time() >= deadline:
+            if current is None or loop.time() >= deadline:
                 log.warning(
                     "Mesh Session Host for %s did not exit (terminate sent: %s)",
                     session_id, terminator.sent,
                 )
                 return False
-            await asyncio.sleep(_POLL_INTERVAL)
+            await asyncio.sleep(min(_POLL_INTERVAL, deadline - loop.time()))
     finally:
         await terminator.close()
 
@@ -368,7 +407,8 @@ class MeshSshSpawner(CodeSpaceSpawner):
                 f"(state={authority.state})"
             )
         state = authority.record
-        reverse = [str(spec) for spec in state.get("reverse_forwards") or [] if spec]
+        fields = _recovered_fields(state, session_id)
+        reverse = fields["reverse_forwards"]
         get_extra = getattr(self.transport, "endpoint_extra", None)
         extra = (get_extra() or {}) if callable(get_extra) else {}
         endpoint = endpoint_from_ssh_config(
@@ -380,17 +420,67 @@ class MeshSshSpawner(CodeSpaceSpawner):
             port=0,
             host_pid=authority.host_pid,
             child_pid=authority.child_pid,
-            host_version=str(state.get("host_version") or ""),
-            protocol_version=int(state.get("protocol_version", 1)),
+            host_version=fields["host_version"],
+            protocol_version=fields["protocol_version"],
             state_file=state_remote,
-            created_at=float(state.get("created_at") or 0.0),
+            created_at=fields["created_at"],
             nonce=authority.nonce,
             boundary=self.boundary,
             endpoint=endpoint,
             extra={
                 "recovered_from_remote": True,
                 "remote_authority_v2": True,
-                "child_executable": str(state.get("child_executable") or ""),
-                "cwd": str(state.get("cwd") or ""),
+                "child_executable": fields["child_executable"],
+                "cwd": fields["cwd"],
             },
         )
+
+
+def _relay_spec(spec: object) -> str | None:
+    if not isinstance(spec, str):
+        return None
+    match = _RELAY_SPEC.fullmatch(spec)
+    if match is None or not all(int(port) <= 65535 for port in match.groups()):
+        return None
+    return spec
+
+
+def _recovered_fields(state: Mapping[str, Any], session_id: str) -> dict[str, Any]:
+    """The optional authority fields a recovered record carries, type-checked.
+
+    ``reverse_forwards`` decides which relay ports a re-established forward
+    asks for, so a value the launcher could not have written (a bare string,
+    a non-loopback spec) makes recovery inconclusive rather than guessing.
+    """
+    def bad(name: str) -> ConnectionError:
+        return ConnectionError(
+            f"Remote Session Host authority field {name!r} is malformed for {session_id}"
+        )
+
+    protocol = state.get("protocol_version", 1)
+    if not isinstance(protocol, int) or isinstance(protocol, bool) or protocol < 1:
+        raise bad("protocol_version")
+    created = state.get("created_at") or 0.0
+    if (
+        not isinstance(created, (int, float)) or isinstance(created, bool)
+        or not math.isfinite(created) or created < 0
+    ):
+        raise bad("created_at")
+    raw_forwards = state.get("reverse_forwards") or []
+    if not isinstance(raw_forwards, list):
+        raise bad("reverse_forwards")
+    forwards = [_relay_spec(spec) for spec in raw_forwards]
+    if any(spec is None for spec in forwards):
+        raise bad("reverse_forwards")
+    text: dict[str, str] = {}
+    for name in ("host_version", "child_executable", "cwd"):
+        value = state.get(name) or ""
+        if not isinstance(value, str):
+            raise bad(name)
+        text[name] = value
+    return {
+        "protocol_version": protocol,
+        "created_at": float(created),
+        "reverse_forwards": [spec for spec in forwards if spec is not None],
+        **text,
+    }

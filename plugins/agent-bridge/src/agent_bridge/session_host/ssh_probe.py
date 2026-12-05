@@ -32,6 +32,9 @@ PROBE_MARKER = "__AGENT_BRIDGE_SSH_HOST_PROBE__"
 Identity = Literal["gone", "match", "unknown"]
 Liveness = Literal["dead", "live", "inconclusive"]
 _STATES = frozenset({"running", "stopped", "child_exited"})
+_PROC_STATUSES = frozenset({"absent", "unreadable", "zombie", "present"})
+_AUTHORITY_STATES = frozenset({"skipped", "absent", "unreadable", "present", "malformed"})
+_PID_DIGITS = 10
 
 _PROBE_SCRIPT = """
 import json
@@ -153,27 +156,69 @@ def build_probe_command(path: str, pids: list[int] | tuple[int, ...] = ()) -> st
     return f"python3 -I -S -c {shlex.quote(script)}"
 
 
+def _malformed(detail: str) -> ConnectionError:
+    return ConnectionError(f"far-side Session Host probe output is malformed: {detail}")
+
+
+def _is_digits(value: object) -> bool:
+    return isinstance(value, str) and value.isascii() and value.isdigit()
+
+
+def _probe_pid(key: object) -> int:
+    """A canonical decimal PID key; anything else (``"1_0"``, ``" 12"``) is malformed."""
+    if not _is_digits(key) or len(str(key)) > _PID_DIGITS or str(int(str(key))) != key:
+        raise _malformed(f"process key {str(key)[:32]!r}")
+    return int(str(key))
+
+
+def _process_reading(pid: int, reading: object) -> ProcessProbe:
+    if not isinstance(reading, dict):
+        raise _malformed(f"reading for pid {pid}")
+    status = reading.get("status")
+    ticks = reading.get("ticks", "")
+    if status not in _PROC_STATUSES or not isinstance(ticks, str):
+        raise _malformed(f"reading for pid {pid}")
+    if (status == "present" or ticks) and not _is_digits(ticks):
+        raise _malformed(f"start time for pid {pid}")
+    return ProcessProbe(status, ticks)
+
+
 def parse_probe_output(output: str) -> AuthorityProbe:
-    """Parse probe output; raises ``ConnectionError`` when it is not a probe."""
+    """Parse probe output strictly; raises ``ConnectionError`` otherwise.
+
+    The probe's verdicts decide whether a Host is dead, so output that does
+    not have exactly the probe's shape -- a non-decimal PID key, an unknown
+    status, a non-numeric start time, a non-string boot id -- is never
+    coerced into a reading: it is inconclusive, like an unreachable machine.
+    """
     try:
         data = json.loads(output)
     except ValueError as exc:
         raise ConnectionError("far-side Session Host probe output is unreadable") from exc
     if not isinstance(data, dict) or data.get("marker") != PROBE_MARKER:
         raise ConnectionError("far-side Session Host probe output is unrecognised")
+    authority = data.get("authority")
     record = data.get("record")
+    boot_id = data.get("boot_id")
+    raw_procs = data.get("procs", {})
+    if authority not in _AUTHORITY_STATES:
+        raise _malformed(f"authority status {str(authority)[:32]!r}")
+    if record is not None and not isinstance(record, dict):
+        raise _malformed("authority record")
+    if (authority == "present") != (record is not None):
+        raise _malformed("authority record")
+    if not isinstance(boot_id, str):
+        raise _malformed("boot id")
+    if not isinstance(raw_procs, dict):
+        raise _malformed("process readings")
     procs: dict[int, ProcessProbe] = {}
-    for pid, reading in (data.get("procs") or {}).items():
-        if not isinstance(reading, dict):
-            continue
-        procs[int(pid)] = ProcessProbe(
-            str(reading.get("status") or "unreadable"),
-            str(reading.get("ticks") or ""),
-        )
+    for key, reading in raw_procs.items():
+        pid = _probe_pid(key)
+        procs[pid] = _process_reading(pid, reading)
     return AuthorityProbe(
-        authority=str(data.get("authority") or "unreadable"),
+        authority=authority,
         record=record if isinstance(record, dict) else None,
-        boot_id=str(data.get("boot_id") or ""),
+        boot_id=boot_id,
         procs=procs,
     )
 
@@ -191,32 +236,52 @@ async def probe_host(
     return parse_probe_output((out or "").strip())
 
 
+def _int_field(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
 def parse_authority(record: dict[str, Any], session_id: str) -> HostAuthority:
-    """Validate a version-2 authority record; raises ``ValueError`` otherwise."""
-    try:
-        recorded_session = str(record["session_id"])
-        host_pid = int(record.get("host_pid", record["pid"]))
-        child_pid = int(record["child_pid"])
-        port = int(record["port"])
-        version = int(record.get("version", 0))
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"authority record is invalid for {session_id}") from exc
-    state = str(record.get("state") or "")
-    nonce = str(record.get("nonce") or "")
-    boot_id = str(record.get("boot_id") or "")
-    host_ticks = str(record.get("host_start_ticks") or "")
-    child_ticks = str(record.get("child_start_ticks") or "")
+    """Validate a version-2 authority record; raises ``ValueError`` otherwise.
+
+    Fields are checked by type, never coerced: a float or string PID could
+    otherwise truncate to a different, absent process and fake a "gone".
+    """
+    raw_host = record.get("host_pid", record.get("pid"))
+    host_pid = _int_field(raw_host)
+    pid = _int_field(record.get("pid", raw_host))
+    child_pid = _int_field(record.get("child_pid"))
+    port = _int_field(record.get("port"))
+    version = _int_field(record.get("version"))
+    if host_pid is None or pid is None or child_pid is None or port is None or version is None:
+        raise ValueError(f"authority record is invalid for {session_id}")
+    fields = {
+        key: record.get(key)
+        for key in ("session_id", "state", "nonce", "boot_id")
+    }
+    host_ticks = record.get("host_start_ticks")
+    child_ticks = record.get("child_start_ticks")
+    if (
+        not all(isinstance(value, str) for value in fields.values())
+        or not _is_digits(host_ticks)
+        or not _is_digits(child_ticks)
+    ):
+        raise ValueError(f"authority record is invalid for {session_id}")
+    recorded_session = str(fields["session_id"])
+    state = str(fields["state"])
+    nonce = str(fields["nonce"])
+    boot_id = str(fields["boot_id"])
     if (
         version != 2
         or recorded_session != session_id
+        or pid != host_pid
         or host_pid <= 1
         or child_pid <= 1
         or port <= 0
         or state not in _STATES
         or not nonce
         or not boot_id
-        or not host_ticks
-        or not child_ticks
     ):
         raise ValueError(
             f"authority record does not identify a Host for {session_id} "
@@ -224,8 +289,8 @@ def parse_authority(record: dict[str, Any], session_id: str) -> HostAuthority:
         )
     return HostAuthority(
         session_id=recorded_session, nonce=nonce, state=state, host_pid=host_pid,
-        child_pid=child_pid, port=port, boot_id=boot_id, host_ticks=host_ticks,
-        child_ticks=child_ticks, record=record,
+        child_pid=child_pid, port=port, boot_id=boot_id, host_ticks=str(host_ticks),
+        child_ticks=str(child_ticks), record=record,
     )
 
 
