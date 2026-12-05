@@ -26,6 +26,10 @@ if [[ -f "$env_file" ]]; then
     . "$env_file"
     set +a
 fi
+if [[ "$mode" == engine ]]; then
+    AGENT_INDEX_ENGINE_PORT="${AGENT_INDEX_ENGINE_PORT:-${AGENT_INDEX_PORT:-8421}}"
+    export AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
+fi
 AGENT_RT_PY=""
 if [[ "$mode" == engine && ! -e "$root/current-version" &&
       ! -L "$root/current-version" && ! -e "$root/last-known-good" &&

@@ -179,13 +179,21 @@ def test_actual_stop_keeps_selected_slot_immutable_with_cold_warm_cache(
 
 
 @pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize(
+    ("env_content", "expected_port"),
+    [
+        ("AGENT_INDEX_ENGINE_PORT=19421\n", "19421"),
+        ("AGENT_INDEX_PORT=19422\n", "19422"),
+        ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=\n", "8421"),
+    ],
+)
 def test_shipped_engine_launcher_uses_engine_cli_only_for_foreground_run(
-    tmp_path: Path, versioned: bool,
+    tmp_path: Path, versioned: bool, env_content: str, expected_port: str,
 ) -> None:
     home = tmp_path / "engine"
     home.mkdir()
     env_file = home / "engine.env"
-    env_file.write_text("AGENT_INDEX_ENGINE_PORT=19421\n", encoding="utf-8")
+    env_file.write_text(env_content, encoding="utf-8")
     if versioned:
         (home / "current-version").write_text("retained-engine", encoding="utf-8")
     support = home / "bin" / "service-runtime.ps1"
@@ -208,10 +216,11 @@ def test_shipped_engine_launcher_uses_engine_cli_only_for_foreground_run(
         "function Write-Ok { }\nfunction Write-Skip { }\n"
         "function Publish-IndexServiceSupport { param($Root); return 'prepared-uv' }\n"
         "function Get-ActiveSlotPython { throw 'Unexpected primary lookup' }\n"
+        "$env:AGENT_INDEX_PORT = ''\n"
         "function engine-python {\n"
         " Write-Host ('ENGINE:' + ($args -join '|'))\n"
         " Write-Host ('CONTEXT:' + $env:AGENT_INDEX_ENGINE_HOME + '|' + "
-        "$env:AGENT_INDEX_ENGINE_PORT)\n"
+        "$env:AGENT_INDEX_ENGINE_PORT + '|' + $env:AGENT_INDEX_PORT)\n"
         " $global:LASTEXITCODE = 23\n"
         "}\n"
         "function selected-engine-python { engine-python @args }\n"
@@ -220,8 +229,8 @@ def test_shipped_engine_launcher_uses_engine_cli_only_for_foreground_run(
     )
     assert result.returncode == 23, result.stderr
     assert "ENGINE:-I|-B|-X|utf8|-m|agent_index|engine|run" in result.stdout
-    assert f"CONTEXT:{home}|19421" in result.stdout
-    assert env_file.read_text(encoding="utf-8") == "AGENT_INDEX_ENGINE_PORT=19421\n"
+    assert f"CONTEXT:{home}|{expected_port}|{expected_port}" in result.stdout
+    assert env_file.read_text(encoding="utf-8") == env_content
     assert not (home / ".runtime-bootstrap").exists()
 
 
@@ -248,8 +257,10 @@ def test_embedded_cli_run_never_requests_a_detached_broker(
     class ReplacedProcess(Exception):
         pass
 
-    def replace(executable: str, argv: list[str]) -> NoReturn:
+    def replace(executable: str, argv: list[str], env: dict[str, str]) -> NoReturn:
         assert executable == str(engine_python)
+        assert env["AGENT_INDEX_ENGINE_PORT"] == "19421"
+        assert env["AGENT_INDEX_PORT"] == "19421"
         calls.append(list(argv))
         raise ReplacedProcess
 
@@ -265,7 +276,7 @@ def test_embedded_cli_run_never_requests_a_detached_broker(
     monkeypatch.setattr(daemon, "spawn_daemon", forbidden)
     monkeypatch.setattr(cli, "spawn_daemon", forbidden)
     monkeypatch.setattr(daemon, "os", SimpleNamespace(
-        name=platform, environ=os.environ, path=os.path, execv=replace,
+        name=platform, environ=os.environ, path=os.path, execve=replace,
     ))
     monkeypatch.setattr(daemon, "spawn_instance", foreground)
     if platform == "nt":

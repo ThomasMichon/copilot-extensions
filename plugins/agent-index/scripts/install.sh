@@ -1930,6 +1930,7 @@ _write_engine_files() {
 # agent-index engine daemon environment
 AGENT_INDEX_ENGINE_HOST=127.0.0.1
 AGENT_INDEX_ENGINE_PORT=8421
+AGENT_INDEX_PORT=8421
 ENVEOF
         _ok "Engine env: $ENGINE_ENV_FILE"
     else
@@ -1966,6 +1967,8 @@ if [[ -f "$env_file" ]]; then
     . "$env_file"
     set +a
 fi
+AGENT_INDEX_ENGINE_PORT="${AGENT_INDEX_ENGINE_PORT:-${AGENT_INDEX_PORT:-8421}}"
+export AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
 for support in resolve-runtime.sh bootstrap-uv.sh native_capture.sh; do
     [[ -f "$root/bin/$support" ]] || {
         printf '%s\n' 'Engine admission support unavailable; use explicit installation management.' >&2
