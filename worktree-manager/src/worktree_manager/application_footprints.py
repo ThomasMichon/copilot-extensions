@@ -411,6 +411,14 @@ def _source_selection_key(applications: tuple[Application, ...]) -> str:
     return "source-apps:" + digest.hexdigest()
 
 
+def _require_complete(
+    application: Application, incoming: set[tuple[Path, bool]], retained: set[tuple[Path, bool]],
+) -> None:
+    # A retained slot is reused without copying, so it must already hold every incoming input.
+    if not incoming <= retained:
+        raise ValueError(f"retained application snapshot is incomplete: {application.name}")
+
+
 def _preflight(applications: tuple[Application, ...]) -> tuple[Any, str]:
     """Reject known no-effect failures before admitting execution custody."""
     from .self_install import _runtime_installer
@@ -419,10 +427,10 @@ def _preflight(applications: tuple[Application, ...]) -> tuple[Any, str]:
     if len(set(environments)) != len(environments):
         raise ValueError("application root-environment declarations conflict")
     for application in applications:
-        _verify_copy(application.source, application)
+        incoming = _verify_copy(application.source, application)
         _ordinary(application.slot)
         if os.path.lexists(application.slot):
-            _verify_copy(application.slot, application)
+            _require_complete(application, incoming, _verify_copy(application.slot, application))
     installer_factory: Callable[[], Any] = _runtime_installer
     installer = installer_factory()
     shell = shutil.which("pwsh" if os.name == "nt" else "sh")
@@ -465,9 +473,7 @@ def install(
                 path: Path, app: Application = application,
                 expected: set[tuple[Path, bool]] = incoming,
             ) -> None:
-                # A retained slot is reused without copying, so it must already hold every incoming input.
-                if not expected <= _verify_copy(path, app):
-                    raise ValueError(f"retained application snapshot is incomplete: {app.name}")
+                _require_complete(app, expected, _verify_copy(path, app))
 
             with runtime.construction_lease(application.root, application.version, timeout=remaining()):
                 construction.publish_source_snapshot(

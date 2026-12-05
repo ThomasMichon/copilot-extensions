@@ -825,3 +825,31 @@ def test_source_restaging_refuses_a_retained_slot_missing_an_incoming_input(
         footprints.install(planned, stage=True, deadline=time.monotonic() + 60)
     assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
     assert not retained.exists()
+
+
+def test_source_restaging_with_a_missing_retained_input_does_not_fence_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import update_driver
+
+    opt_in("new")
+    tree = source_tree(tmp_path, [("example", "1.0.0")])
+    log = tmp_path / "setup-events"
+    monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
+    target = tmp_path / "installed"
+    arguments = [str(tree), "--source", "--apps-root", str(target), "--apply", "--stage"]
+    assert footprints.main(arguments) == 0
+    retained = footprints.plan_source(tree, target)[0].slot / "src" / "example.py"
+    content = retained.read_bytes()
+    retained.unlink()
+    submitted = update_driver.status()
+    assert isinstance(submitted, tuple)
+    assert footprints.main(arguments) == 1
+    assert update_driver.status() == submitted
+    assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
+    retained.write_bytes(content)
+    assert footprints.main(arguments) == 0
+    requests = update_driver.status()
+    assert isinstance(requests, tuple) and len(requests) == len(submitted) + 1
+    assert requests[-1].state == "completed" and requests[-1].exit_code == 0
+    assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"] * 2
