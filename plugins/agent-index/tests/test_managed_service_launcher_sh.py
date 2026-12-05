@@ -207,6 +207,22 @@ def test_native_launch_qualifies_selected_runtime_and_preserves_exec(
         assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
 
+def test_engine_launch_uses_legacy_port_when_current_port_is_whitespace(
+    ingress: Ingress,
+) -> None:
+    _service, engine, _uv, _publish, environment = ingress
+    (engine / "engine.env").write_text(
+        "AGENT_INDEX_ENGINE_PORT=  \nAGENT_INDEX_PORT=19422\n", encoding="utf-8",
+    )
+
+    result = _launch(engine, "engine", environment)
+
+    assert result.returncode == 23, result.stdout + result.stderr
+    observed = json.loads(result.stdout.splitlines()[1])
+    assert observed["engine_port"] == "19422"
+    assert observed["port"] == "19422"
+
+
 @pytest.mark.parametrize("mode", ["service", "engine"])
 @pytest.mark.parametrize("failure", ["absent-runtime", "denied", "wrong", "missing-uv", "warning"])
 def test_selector_failures_never_fall_back_to_ambient_tools(
