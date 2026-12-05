@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -104,7 +105,8 @@ def test_only_the_exact_leased_bootstrap_is_accepted() -> None:
     from agent_dispatch.reap import _LEASED_BOOTSTRAP
 
     boot = f'"{_LEASED_BOOTSTRAP}"'
-    root = r"C:\py\Lib\site-packages"
+    # Splitting is platform-specific (POSIX shlex treats backslashes as escapes).
+    root = r"C:\py\Lib\site-packages" if os.name == "nt" else "/py/lib/site-packages"
     launch = "-m agent_dispatch serve"
     assert is_coordinator_cmdline(f"python.exe -c {boot} {root} {launch}")
     for cmdline in (
