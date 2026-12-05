@@ -1195,6 +1195,8 @@ def dispatch_effect_adapter(payload: Path, env: dict[str, str], area: Path) -> P
     assert body.count(seam) >= 1
     # Change the fixture source before acceptance, never a built or completed slot.
     synthetic = (
+        "    import json, os, sys\n"
+        "    from pathlib import Path\n"
         "    if sys.argv[1:] in (['--local', 'health'], ['--local', 'deploy', '--json']):\n"
         f"        _effects = Path({str(adapter)!r})\n"
         "        _task = _effects / 'agent-dispatch.json'\n"
@@ -1213,6 +1215,38 @@ def dispatch_effect_adapter(payload: Path, env: dict[str, str], area: Path) -> P
     )
     main.write_text(body.replace(seam, seam + synthetic, 1), encoding="utf-8")
     return adapter
+
+
+@pytest.mark.parametrize("operation", ["health", "serve"])
+def test_dispatch_effect_adapter_executes_without_upstream_imports(
+    area: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    operation: str,
+) -> None:
+    payload = area / "payload"
+    main = payload / "src/agent_dispatch/__main__.py"
+    main.parent.mkdir(parents=True)
+    main.write_text('if __name__ == "__main__":\n    pass\n', encoding="utf-8")
+    adapter = dispatch_effect_adapter(payload, {}, area)
+    (adapter / "agent-dispatch.json").write_text('{"State": "Ready"}', encoding="utf-8")
+    package = ModuleType("_dispatch_effect_fixture")
+    package.__dict__["__version__"] = "1.0.0"
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    arguments = ["--local", "health"] if operation == "health" else ["serve"]
+    monkeypatch.setattr(sys, "argv", ["agent-dispatch", *arguments])
+    namespace = {"__name__": "__main__", "__package__": package.__name__}
+
+    if operation == "serve":
+        with pytest.raises(RuntimeError, match="fixture refuses actual service launch"):
+            exec(compile(main.read_text(encoding="utf-8"), str(main), "exec"), namespace)
+        assert not (adapter / "effects.jsonl").exists()
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            exec(compile(main.read_text(encoding="utf-8"), str(main), "exec"), namespace)
+        assert stopped.value.code == 0
+        assert json.loads(capsys.readouterr().out) == {"version": "1.0.0", "fixture": True}
+        assert json.loads((adapter / "effects.jsonl").read_text()) == {
+            "operation": "synthetic-health",
+        }
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX synthetic registration tools")

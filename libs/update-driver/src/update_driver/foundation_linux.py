@@ -49,7 +49,11 @@ def _uv(bootstrap: Path) -> Path:
 
 
 def prerequisite_environment(bootstrap: Path, *, path: str) -> dict[str, str]:
-    """Read the native producer's owned prerequisites without acquisition or mutation."""
+    """Read owned prerequisites without acquisition or mutation.
+
+    UV_CACHE_DIR may be absent for uv's lazy creation; an existing cache must
+    already be an ordinary, unlinked directory.
+    """
     _plain(bootstrap, directory=True)
     _plain(bootstrap / "python", directory=True)
     cache = bootstrap / "cache"
