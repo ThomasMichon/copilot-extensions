@@ -684,7 +684,7 @@ class ServiceGeneration:
             self.has_generation = False
 
 
-def ensure_selected(timeout: float = 60.0) -> bool:
+def ensure_selected(timeout: float = 300.0) -> bool:
     """Ensure this installed generation without stopping or relying on its peer."""
     from . import service
     from .launch import spawn_service
