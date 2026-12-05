@@ -79,6 +79,7 @@ class EventLog:
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._observation_revision = 0
         self.source_unavailable = False
+        self.source_refreshing = False  # retired only until its inherited replacement installs
         self._tool_statistics: ToolStartCounter | None
         self._reset_tool_statistics()
         #: Set when this log was merged into another: (target log, old id -> new id).
@@ -183,13 +184,14 @@ class EventLog:
             and hydrated._events[-1].id >= events[-1].id
         )
 
-    def retire_missing_source(self, expected: tuple[str | None, int, int]) -> bool:
+    def retire_missing_source(self, expected: tuple[str | None, int, int], *, refreshing: bool = False) -> bool:
         if not self._lock.acquire(blocking=False):
             return False
         try:
             if expected != self._refresh_position():
                 return False
             self.source_unavailable = True
+            self.source_refreshing = refreshing
             self._observation_revision += 1
             waiters = list(self._waiters)
         finally:
@@ -198,6 +200,24 @@ class EventLog:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(waiter.set)
         return True
+
+    def retirement_outcome(self, *, replay: bool) -> tuple[str, str, dict[str, Any]]:
+        """Reader-facing control for a retired source: transient replay or terminal loss.
+
+        Only a reader that can *replay* a replaced history learns it is transient;
+        any other reader could reconnect onto the replacement with a stale cursor.
+        Attention waits may replay: their positions carry continuity, so a retry cannot skip.
+        """
+        if self.source_refreshing and replay:
+            # The retained Host's replacement history installs once readers detach.
+            return ("history_refreshing", "the inherited history is merging; reconnect from the start",
+                    {"action": "reconnect", "after": 0})
+        return ("source_unavailable", "the inherited event source is no longer available", {})
+
+    def attached(self, subscribers: int) -> bool:
+        """Whether any stream or waiter could still hold a cursor into this history."""
+        with self._lock:
+            return subscribers > 0 or bool(self._waiters)
 
     def refresh_subscribed_history(
         self, hydrated: EventLog, *, expected: tuple[str | None, int, int] | None = None,
@@ -220,6 +240,9 @@ class EventLog:
             self._open_tool_calls, hydrated._open_tool_calls = hydrated._open_tool_calls, self._open_tool_calls
             self._tool_statistics, hydrated._tool_statistics = hydrated._tool_statistics, self._tool_statistics
             self._telemetry, hydrated._telemetry = hydrated._telemetry, self._telemetry
+            # An earlier pass may have retired this source for readers that have since detached.
+            self.source_unavailable = False
+            self.source_refreshing = False
             self._observation_revision += 1
             waiters = list(self._waiters)
         finally:
@@ -228,6 +251,12 @@ class EventLog:
             if not loop.is_closed():
                 loop.call_soon_threadsafe(waiter.set)
         return True
+
+    def _refuse_retired(self) -> None:
+        """A history awaiting its inherited replacement must not grow: the install would reject the gap."""
+        if self.source_refreshing:
+            from .passive_maintenance import HistoryRefreshPending
+            raise HistoryRefreshPending(self._session_id)
 
     def append(
         self, event_type: str, data: dict[str, Any], *, timestamp: float | None = None,
@@ -241,6 +270,7 @@ class EventLog:
         ts = time.time() if timestamp is None else timestamp
 
         with self._lock:
+            self._refuse_retired()
             event_id = self._next_id
             self._next_id += 1
             evt = SseEvent(id=event_id, event=event_type, data=data, timestamp=ts)
@@ -351,6 +381,7 @@ class EventLog:
         disconnect. Returns the number of events written.
         """
         with self._lock:
+            self._refuse_retired()
             prior_head_id = self._events[-1].id if self._events else 0
             prior_origin_timestamp = (
                 self._events[0].timestamp if self._events else None

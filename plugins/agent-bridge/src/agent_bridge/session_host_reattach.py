@@ -34,6 +34,12 @@ class _SessionHostReattachMixin:
         from .retained_session_recovery import _refuse, permission_held
 
         require_unassociated_session(self, session, operation="Host reattachment")
+        if session.history_pending(self._db):
+            # Defer, keeping the Host: an attach would pin the stale or retired inherited
+            # history and make its maintenance refresh skip the session indefinitely.
+            log.info("Deferring Host reattachment for %s until its inherited history refreshes",
+                     session.session_id)
+            return False
         native = session.acp_session_id
         if native is None:
             return False
@@ -141,12 +147,13 @@ class _SessionHostReattachMixin:
             await _close_partial_reattach()
             raise
         except Exception as exc:
+            from .passive_maintenance import HistoryRefreshPending
             from .privileged_plugins import PrivilegedLaunchRefused
 
             child_exit_code = streams.child_exit_code if streams is not None else None
             await _close_partial_reattach()
-            if isinstance(exc, (CredentialRelayReadinessError, PrivilegedLaunchRefused)):
-                raise
+            if isinstance(exc, (CredentialRelayReadinessError, PrivilegedLaunchRefused, HistoryRefreshPending)):
+                raise  # a refresh fence is a deferral: keep the Host record for a later attach
             if child_exit_code is not None and retained_check is None:
                 session.client = client
                 _settle_dead_child(child_exit_code)

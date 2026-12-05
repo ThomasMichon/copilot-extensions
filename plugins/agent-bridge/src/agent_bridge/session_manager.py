@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_flags
 
-from .events import EventLog
 from .session_status import SessionStatus
 from .provider_process import run_captured
+from .refresh_fence import RefreshFence
 from .session_host_liveness import _HostLivenessMixin
 from .session_lifecycle_cli import _agent_worktrees_environment, _agent_worktrees_launch_prefix
 from .session_recovery_dormancy import (
@@ -744,7 +744,7 @@ def _default_cwd(target: SpawnTarget) -> str:
 _STALL_AFTER_S = 300.0
 
 
-class Session:
+class Session(RefreshFence):
     """In-memory state for a single agent-bridge session."""
 
     def __init__(
@@ -768,7 +768,7 @@ class Session:
 
         if not preserve_target:
             migrate_selected_instance(target)
-        self.client: AcpClient | None = None
+        self.client = None
         self._local_launch_owner: LocalLaunchOwner | None = None
         self._retained_recovery_owner: Any = None
         self._remote_recovery_probes = 0
@@ -779,10 +779,8 @@ class Session:
         self._remote_affinity_cookies: Any = None
         self._remote_requested_session_id: str | None = None
         self.status = SessionStatus.CREATED
-        # Status read from durable storage during daemon startup before
-        # rehydrate converts an adoptable session to STOPPED. Used only by the
-        # startup reattach path to decide whether a surviving Session Host needs
-        # an explicit driver nudge.
+        # Durable status read at startup before rehydrate converts an adoptable session to STOPPED;
+        # the startup reattach path uses it to decide whether a surviving Host needs a driver nudge.
         self.restart_status: str | None = None
         # Gates startup/heartbeat auto-recovery; stop clears it, resume arms it.
         self.background_recovery_enabled = True
@@ -812,7 +810,7 @@ class Session:
         # Drives the idle reaper (#1826): a session with zero subscribers is
         # "unwatched" and eligible for idle reclamation. In-memory only.
         self.subscriber_count = 0
-        self.event_log: EventLog | None = None
+        self.event_log = None
         self.acp_session_id: str | None = None
         # Effective per-session MCP configuration for any within-daemon fresh
         # recreation. Deliberately in-memory only: MCP definitions may contain
@@ -865,21 +863,25 @@ class Session:
     def touch(self) -> None:
         self.updated_at = time.time()
 
+    @property
+    def maintenance_deferred(self) -> bool:  # stale passive snapshot until its serialized refresh
+        return self.awaiting_maintenance_refresh and self.client is None
+
     def finish_inherited_refresh(self) -> None:
         """Record the status this refresh applied, so readers never mistake a transient local status for it."""
         self.awaiting_maintenance_refresh = False
         self.refreshed_status = ((self.refreshed_status[0] if self.refreshed_status else 0) + 1, self.status)
 
-    def metadata_in_use(self, *, include_readers: bool = True) -> bool:
+    def metadata_in_use(self, *, include_readers: bool = True, owns_refresh_locks: bool = False) -> bool:
         return (
             self.client is not None
             or self._local_launch_owner is not None
             or self._native_turn_transport is not None
             or self._handoff_in_progress
             or (include_readers and self.subscriber_count > 0)
-            or self._lifecycle_lock.locked()
+            or (not owns_refresh_locks and self._lifecycle_lock.locked())
             or self._codespace_ownership_lock.locked()
-            or self._turn_start_lock.locked()
+            or (not owns_refresh_locks and self._turn_start_lock.locked())
             or (self._prompt_task is not None and not self._prompt_task.done())
         )
 

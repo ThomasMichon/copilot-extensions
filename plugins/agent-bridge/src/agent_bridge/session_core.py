@@ -10,6 +10,7 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+from . import restart_stop
 from .cold_store import ColdStoreSession, fetch_cold_store_session
 from .db import Database
 from .events import EventLog
@@ -662,8 +663,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
     def _rehydrate(
         self, *, read_only: bool = False, merge: bool = False,
-        session_id: str | None = None, prepared: InheritedRefresh | None = None,
-    ) -> None:
+        session_id: str | None = None, prepared: InheritedRefresh | None = None, owns_refresh_locks: bool = False,
+        finish_refresh: bool = True,
+    ) -> bool:
         """Reload session metadata from DB on startup.
 
         Running processes are gone after a restart, so any session that
@@ -675,9 +677,9 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         independent hosts may still own live turns. Preserve status/cursors,
         do not append restart events, delete sessions or run startup GC.
 
-        A merge is read-only and refreshes unowned metadata in place. Never
-        replace a live successor's client, event stream, locks or turn state.
-        A prepared history that would renumber consumed events retires the source.
+        A merge is read-only and refreshes unowned metadata in place, never a live successor's client,
+        event stream, locks or turn state. A prepared history renumbering consumed events retires the source.
+        Return whether a prepared refresh installed; ``finish_refresh=False`` leaves it pending for the caller.
         """
         read_only = read_only or merge
         if prepared is not None:
@@ -687,27 +689,45 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 raise ValueError("Expected complete metadata for the inherited session")
             pending = self._sessions.get(session_id)
             if (pending is None or not pending.awaiting_maintenance_refresh or pending.event_log is None
-                    or pending._retained_recovery_owner is not None or pending.metadata_in_use(include_readers=False)
+                    or pending._retained_recovery_owner is not None
+                    or pending.metadata_in_use(include_readers=False, owns_refresh_locks=owns_refresh_locks)
                     or prepared.target is None or not prepared.target.matches(pending)):
-                return
+                return False
+            installed = False
             with prepared.if_current(self._db) as current:
-                if current and (prepared.row is None or not pending.event_log.continues(prepared.history)):
+                if current and prepared.row is None:
+                    # The row is gone for good; only an in-flight Host probe could still bind it.
+                    # Any Host record is left to the existing dead-Host prune and orphan reap.
+                    cursor = prepared.target.cursor
+                    if not pending._remote_recovery_probes and pending.event_log.retire_missing_source(cursor):
+                        self._sessions.pop(session_id)
+                elif current and (row := prepared.row) is not None \
+                        and not pending.event_log.continues(prepared.history):
                     owned = cast("SessionManager", self)._holds_remote_ownership(pending)
-                    if not owned and pending.event_log.retire_missing_source(prepared.target.cursor):
+                    if owned and not pending.event_log.attached(pending.subscriber_count):
+                        # Retaining Host ownership: no reader holds a cursor this history could skip.
+                        installed = self._restore_rows(
+                            [row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
+                    elif pending.event_log.retire_missing_source(prepared.target.cursor, refreshing=owned) \
+                            and not owned:
                         self._sessions.pop(session_id)
                 elif current and prepared.row is not None:
-                    self._restore_rows([prepared.row], merge=True, read_only=True, prepared=prepared)
-            return
+                    installed = self._restore_rows(
+                        [prepared.row], merge=True, read_only=True, prepared=prepared, finish=finish_refresh)
+            return installed
         if session_id is None:
             rows = self._db.list_sessions()
         else:
             row = self._db.get_session(session_id)
             rows = [row] if row is not None else []
         self._restore_rows(rows, merge=merge, read_only=read_only)
+        return False
 
     def _restore_rows(
         self, rows: list[dict[str, Any]], *, merge: bool, read_only: bool, prepared: InheritedRefresh | None = None,
-    ) -> None:
+        finish: bool = True,
+    ) -> bool:
+        """Restore ``rows``; for a prepared refresh, return whether its history installed."""
         retained = self._db.gc_retained_relationship_session_ids() if prepared is None else set()
         now = time.time()
         for row in rows:
@@ -748,7 +768,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             if prepared is not None:
                 assert session.event_log is not None and prepared.history is not None and prepared.target is not None
                 if not session.event_log.refresh_subscribed_history(prepared.history, expected=prepared.target.cursor):
-                    return
+                    # A local append since capture (or a busy log) moved the cursor; a later pass retries fresh.
+                    return False
             session.name = row["name"]
             session.target = target
             session.agent_name = row.get("agent_name")
@@ -795,54 +816,21 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                         ]
 
             # Mark formerly-active sessions as stopped
+            restarted = not read_only and status in restart_stop.ACTIVE
             interrupted_on_restart = False
-            if not read_only and status in (
-                SessionStatus.RUNNING.value,
-                SessionStatus.IDLE.value,
-                SessionStatus.STARTING.value,
-            ):
-                session.status = SessionStatus.STOPPED
-                self._db.update_session_status(sid, SessionStatus.STOPPED.value, now)
-                log.info("Session %s (%s) marked STOPPED after restart", sid, session.name)
-
-                # Mark incomplete turns as interrupted
-                for turn in self._db.get_turns(sid):
-                    if turn.get("completed_at") is None:
-                        self._db.update_turn(
-                            sid, turn["turn_index"],
-                            stop_reason="interrupted",
-                            completed_at=now,
-                        )
-                        interrupted_on_restart = True
+            if restarted:
+                interrupted_on_restart = restart_stop.stop_after_restart(self._db, session, now)
             else:
                 session.status = SessionStatus(status)
 
             # Restore event log from DB
-            if prepared is None:
-                session.event_log = EventLog.from_db(
+            if prepared is None:  # authoritative durable history: the rehydrate install bypasses the refresh fence
+                session.install_event_log(EventLog.from_db(
                     self._db, sid, acp_session_id=session.acp_session_id, worktree_id=target.worktree_id,
-                )
+                ))
             assert session.event_log is not None
-            if not read_only and status in (
-                SessionStatus.RUNNING.value,
-                SessionStatus.IDLE.value,
-                SessionStatus.STARTING.value,
-            ):
-                # Persist the restart boundary the DB state already records.
-                # A formerly-running turn cannot remain open in telemetry/SSE
-                # after its process is gone.
-                if (
-                    interrupted_on_restart
-                    and session.event_log.telemetry_conversation_state
-                    in {None, "sending", "responding"}
-                ):
-                    session.event_log.append(
-                        "turn_complete", {"stop_reason": "interrupted"}
-                    )
-                session.event_log.append(
-                    "session_state_changed",
-                    {"status": SessionStatus.STOPPED.value, "trigger": "daemon_restart"},
-                )
+            if restarted:
+                restart_stop.publish_restart_stop(session.event_log, interrupted_on_restart)
             if prepared is None:
                 session.turn_count = len(self._db.get_turns(sid))
                 for ev in session.event_log.get_events(0):
@@ -851,7 +839,8 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 session.turn_count = prepared.turns
                 session.progress = dict(prepared.progress or {})
                 session.last_output_at = prepared.last_output
-                session.finish_inherited_refresh()
+                if finish:
+                    session.finish_inherited_refresh()
 
             # Restore context usage from DB
             session.context_size = row.get("context_size")
@@ -864,12 +853,13 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         log.info("Rehydrated %d sessions from DB", len(self._sessions))
 
         if read_only:
-            return
+            return prepared is not None
 
         try:
             self.gc(reason="startup")
         except Exception:
             log.warning("Startup GC failed", exc_info=True)
+        return False
 
     def gc(self, *, now: float | None = None, reason: str = "manual") -> dict[str, Any]:
         """Garbage-collect terminal/disconnected sessions and compact the DB.
@@ -920,7 +910,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             # Safety: never prune a session whose client is still running,
             # even if its persisted status looks terminal.
             sess = self._sessions.get(sid)
-            if sess is not None and sess.client and sess.client.is_running:
+            if sess is not None and (sess.maintenance_deferred or (sess.client and sess.client.is_running)):
                 continue
             try:
                 self._db.delete_session(sid)

@@ -607,6 +607,7 @@ def guarded_resume(method: Any) -> Any:
         session = manager.get_session(session_id)
         if session is None:
             raise KeyError(session_id)
+        session.refuse_while_refreshing()  # before claiming the outage or replacing the retired history
         _assert_recovery_current(manager, session_id)
         with operation(manager, session_id):
             row = claim(manager, session)
@@ -928,6 +929,8 @@ async def recover(
         session = manager.get_session(row["session_id"])
         if session is None:
             log.error("Cold recovery has no retained session %s", row["session_id"])
+            continue
+        if session.maintenance_deferred:
             continue
         if _stop_token(manager, session.session_id) is not None:
             continue

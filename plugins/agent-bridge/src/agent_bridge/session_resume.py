@@ -196,6 +196,7 @@ class _SessionResumeMixin:
             raise KeyError(f"Session {session_id} not found")
         from .retained_session_recovery import require_resume
 
+        session.refuse_while_history_pending(self._db)  # before the startup-progress observer writes
         require_resume(self, session)
         if recovery_operation is not None:
             recovery_operation.require_current()
@@ -208,6 +209,7 @@ class _SessionResumeMixin:
 
         with recovery_admission(self, session_id):
             hosting_fence = await require_session_hosting(self, session, operation="resume", activate=True)
+            session.refuse_while_history_pending(self._db)  # recheck after admission, before any wrapper
             return cast(Session, await self._resume_session_admitted(
                 session_id, permission_callback, drain=drain, allow_recreate=allow_recreate,
                 owner_native_resume=owner_native_resume, hosting_fence=hosting_fence,
@@ -281,6 +283,7 @@ class _SessionResumeMixin:
                     raise ValueError("cold native recovery has no retained project workspace")
             from .acquisition_gates import assert_resume_allowed
             assert_resume_allowed(self._db, session)
+            session.refuse_while_history_pending(self._db)
             if relay_agent(session.target) is not None or CONTEXT_KEY in (session.target.venue or {}):
                 allow_recreate = False
             worktree_id = session.target.worktree_id
@@ -381,6 +384,8 @@ class _SessionResumeMixin:
                     and (not cold_pending or cold_outage is not None
                          and cold_outage["recovery_phase"] == "registered")
                 ) and await self._try_reattach_live_host(session)
+            if not reattached:  # a deferred live-Host reattach must never fall through to a respawn
+                session.refuse_while_history_pending(self._db)
             if reattached:
                 await register_retained_native()
                 log.info(
@@ -852,6 +857,7 @@ class _SessionResumeMixin:
             raise KeyError(f"Session {session_id} not found")
         from .retained_metadata_lineage import EPOCH_KEY
 
+        session.refuse_while_refreshing()
         if (session.target.venue or {}).get(EPOCH_KEY) == session.session_id:
             raise ValueError("Adopted metadata cannot reconstruct its missing predecessor event stream")
         from .acquisition_launch_owner import require_unassociated_session
@@ -887,6 +893,7 @@ class _SessionResumeMixin:
 
             await require_session_hosting(self, session, operation="resync", fence=hosting_fence)
             require_unassociated_session(self, session, operation="resync")
+            session.refuse_while_refreshing()  # a refresh may have retired the history during admission
             core = _core()
             if session.status == SessionStatus.RUNNING:
                 turn_live = (

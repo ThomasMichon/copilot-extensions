@@ -270,7 +270,7 @@ class HostIndex:
             raise HostInventoryError("Host inventory changed after observation")
 
     # -- mutation ----------------------------------------------------------
-    def refresh(self) -> None:
+    def refresh(self, *, strict: bool = False) -> None:
         """Reload the in-memory cache from the latest on-disk state.
 
         Query methods (``get``/``all``/``live_records``/...) read this
@@ -283,9 +283,13 @@ class HostIndex:
         registered after this ``HostIndex`` was constructed. No lock is
         needed for a plain reload: writes are atomic replace, so a reader
         never observes a torn file, only possibly a slightly earlier or
-        later complete version.
+        later complete version. ``strict`` raises on an unreadable index
+        instead of keeping the previous snapshot.
         """
-        self._load()
+        if strict:
+            self._load_or_raise()
+        else:
+            self._load()
 
     def register(self, record: HostRecord) -> None:
         """Register (or update the location/metadata of) a Session Host.
@@ -492,6 +496,21 @@ class HostIndex:
         ]
 
     # -- query -------------------------------------------------------------
+    def independent_cache(self) -> HostIndex:
+        """Use the same locked durable index from an independent preparation thread."""
+        return HostIndex(self._path, load=False)
+
+    def accept_prepared(self, sid: str, expected: HostRecord | None, fresh: HostRecord | None) -> bool:
+        """Update only a still-current local projection. Never write a prepared snapshot to disk."""
+        current = self.get(sid)
+        if current != expected and current != fresh:
+            return False
+        if fresh is None:
+            self._records.pop(sid, None)
+        else:
+            self._records[sid] = fresh
+        return True
+
     def get(self, session_id: str) -> HostRecord | None:
         return self._records.get(session_id)
 

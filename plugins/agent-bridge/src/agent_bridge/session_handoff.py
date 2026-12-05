@@ -322,6 +322,9 @@ class _SessionHandoffMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        from .passive_maintenance import refuse_while_refreshing
+
+        refuse_while_refreshing(session)
         retained = handoff_state(self._db, session_id)
         inputs = {
             "reason": reason, "seed": seed, "seed_text": seed_text, "handoff_token": handoff_token,
@@ -345,6 +348,7 @@ class _SessionHandoffMixin:
         from .cold_outages import assert_prompt_allowed
 
         hosting_fence = await require_session_hosting(self, session, operation="handoff successor")
+        refuse_while_refreshing(session)  # a refresh may have retired the history during admission
         require_unassociated_session(self, session, operation="lifecycle handoff")
         assert_prompt_allowed(self._db, session_id, None)
         # A cooperative stop announced before or at any point during this

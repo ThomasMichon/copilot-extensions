@@ -1155,6 +1155,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         controlled: bool = False,
         continuity_id: str | None = None,
         transient: bool = False,
+        refresh_aware: bool | None = None,
         request_timeout: float | None = None,
     ) -> SseStream:
         """GET /api/v1/sessions/{id}/events (SSE stream).
@@ -1174,6 +1175,11 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             params["continuity_id"] = continuity_id
         if transient:
             params["transient"] = "true"
+        if (not controlled) if refresh_aware is None else refresh_aware:
+            # Only the uncontrolled feed replays from 0 on ``history_refreshing``;
+            # controlled readers are continuity-fenced and get the terminal
+            # ``source_unavailable`` outcome instead.
+            params["refresh_aware"] = "true"
         options: dict[str, Any] = (
             {"request_timeout": request_timeout} if request_timeout is not None else {}
         )

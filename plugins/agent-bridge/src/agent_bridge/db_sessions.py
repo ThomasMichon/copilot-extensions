@@ -8,6 +8,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 import uuid
 
+from .owner_membership_signal import commit as commit_membership
 from .runtime_custody import RuntimeAdmission, admission_document
 from .creation_writer_schema import METADATA_RECOVERY_HELD, RETAINED_RECOVERY_HELD
 
@@ -98,6 +99,34 @@ class _SessionsMixin:
                 (status, now, session_id),
                 membership=True,
             )
+
+    def stop_after_restart(self, session_id: str, now: float) -> bool:
+        """Atomically persist a restart's STOPPED status with its interrupted turns.
+
+        A failure between the two writes would leave a STOPPED row whose turn no
+        later settlement (keyed on an active status) finishes. Return whether a
+        turn was interrupted.
+        """
+        self = cast("Database", self)
+        if self.read_only:
+            raise PermissionError("Read-only database cannot execute writes")
+        conn = self._get_conn()
+        with self._write_lock:
+            try:
+                conn.execute(
+                    "UPDATE sessions SET status='stopped', pid=NULL, updated_at=? WHERE id=?",
+                    (now, session_id),
+                )
+                turns = conn.execute(
+                    "UPDATE turns SET stop_reason='interrupted', completed_at=? "
+                    "WHERE session_id=? AND completed_at IS NULL",
+                    (now, session_id),
+                )
+                commit_membership(conn, membership=True)
+                return turns.rowcount > 0
+            except BaseException:
+                conn.rollback()
+                raise
 
     def update_session_stopped(
         self, session_id: str, now: float, background_recovery_enabled: bool,

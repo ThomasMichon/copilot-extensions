@@ -24,6 +24,11 @@ if TYPE_CHECKING:
     from .session_manager import SessionManager
 
 
+def refuse_while_refreshing(session: Session) -> None:
+    from .passive_maintenance import refuse_while_refreshing as refuse  # passive_maintenance imports the manager
+    refuse(session)
+
+
 def _core() -> Any:
     from . import session_manager as core
 
@@ -165,6 +170,7 @@ class _SessionLifecycleMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        refuse_while_refreshing(session)
 
         task = session._prompt_task
         if (session.status != SessionStatus.RUNNING
@@ -301,6 +307,7 @@ class _SessionLifecycleMixin:
         session = self._sessions.get(session_id)
         if not session:
             raise KeyError(f"Session {session_id} not found")
+        refuse_while_refreshing(session)  # every stop writes its intent before teardown
 
         def require_exact_stop(*, before_teardown: bool = False) -> None:
             if not exact:
@@ -358,6 +365,7 @@ class _SessionLifecycleMixin:
                     raise ValueError("native_stop_lifecycle_busy") from exc
                 raise
             require_exact_stop(before_teardown=True)
+            refuse_while_refreshing(session)
             if exact:
                 if session.has_active_background_tasks:
                     raise SessionBusyError(session_id, session.active_background_tasks)
@@ -497,6 +505,7 @@ class _SessionLifecycleMixin:
             raise KeyError(f"Session {session_id} not found")
         from .runtime_custody import RuntimeCustodyError
         from .creation_worktree_writer import JOURNAL_KEY
+        refuse_while_refreshing(session)
 
         if self._db.retained_recovery_held(session_id):
             raise RuntimeCustodyError("Retained recovery requires outcome reconciliation before teardown")

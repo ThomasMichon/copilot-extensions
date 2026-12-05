@@ -114,7 +114,8 @@ class InheritedRefresh:
             try:
                 record = conn.execute(_CURRENT, (self.target.session.session_id,)).fetchone()
                 if record is None or self.row is None:
-                    yield record is None and self.row is None and self.host is None
+                    # A deleted row is final whatever Host record remains; the caller retires it.
+                    yield record is None and self.row is None
                     return
                 current = dict(record)
                 position = current.pop("history_origin"), current.pop("history_head"), current.pop("history_turns")
