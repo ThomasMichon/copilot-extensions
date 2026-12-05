@@ -19,12 +19,8 @@ POWERSHELL_HOOK = PLUGIN / "scripts" / "emit-policy.ps1"
 HOOKS = PLUGIN / "hooks.json"
 SETUP_SKILL = PLUGIN / "skills" / "ai-attribution-setup" / "SKILL.md"
 PROJECTION_DECLARATION = PLUGIN / "instruction-projections.json"
-PROJECTION_TEMPLATE = (
-    PLUGIN / "instructions" / "publication-safety.instructions.md"
-)
-SESSION_GUIDANCE_TEMPLATE = (
-    PLUGIN / "instructions" / "session-guidance.instructions.md"
-)
+PUBLICATION_SAFETY_RULE = PLUGIN / "rules" / "publication-safety.mdc"
+SESSION_GUIDANCE_RULE = PLUGIN / "rules" / "session-guidance.mdc"
 # The hook derives its emitted version from this plugin's own plugin.json at
 # runtime (falling back to a compiled-in literal only when unreadable); tests
 # that assert on normal hook output must derive the expected marker the same
@@ -1476,10 +1472,9 @@ def test_bash_input_bounds_and_cwd_controls_are_structural() -> None:
 
 @pytest.mark.guard
 def test_version_owner_markers_match_manifest_and_fallback() -> None:
-    version = PLUGIN_VERSION
     bash_source = BASH_HOOK.read_text(encoding="utf-8")
     powershell_source = POWERSHELL_HOOK.read_text(encoding="utf-8")
-    template = PROJECTION_TEMPLATE.read_text(encoding="utf-8")
+    rule = PUBLICATION_SAFETY_RULE.read_text(encoding="utf-8")
     # Each hook derives its EMITTED version dynamically from plugin.json at
     # runtime (see test_hook_prefers_plugin_json_version_over_compiled_in_fallback);
     # its own compiled-in literal is only the last-resort fallback for a
@@ -1490,8 +1485,11 @@ def test_version_owner_markers_match_manifest_and_fallback() -> None:
     assert re.search(
         r"\$script:PluginVersion = '[0-9]+\.[0-9]+\.[0-9]+(?:-dev[0-9]+)?'", powershell_source
     )
-    assert f"[owner: ai-attribution@{version}]" in template
-    assert "Invoke the `ai-attribution` skill" in template
+    # The static plugin rule carries an unversioned owner tag, so a version
+    # bump can never leave it stale.
+    assert "[owner: ai-attribution]" in rule
+    assert "[owner: ai-attribution@" not in rule
+    assert "Invoke the `ai-attribution` skill" in rule
     assert 'kernel="[owner: ai-attribution@$plugin_version]' in bash_source
 
 
@@ -1560,31 +1558,20 @@ def test_hook_falls_back_to_compiled_in_version_without_plugin_json(
 @pytest.mark.guard
 def test_setup_skill_structurally_owns_fallback_and_policy_setup() -> None:
     source = SETUP_SKILL.read_text(encoding="utf-8")
-    declaration = json.loads(PROJECTION_DECLARATION.read_text(encoding="utf-8"))
     assert source.startswith("---\nname: ai-attribution-setup\n")
-    assert "manage-instruction-projections.py" in source
-    assert "instruction-projections.json" in source
+    assert "rules/publication-safety.mdc" in source
+    assert "manage-instruction-projections.py" not in source
     assert "do not hand-copy" in source.lower()
     assert "owned_account=github.com/example-owner" in source
     assert "hook-less launch paths" in source
-    assert declaration["schema"] == "copilot-extensions.instruction-projections"
-    assert declaration["version"] == 1
-    assert declaration["projections"][0]["legacyMarkers"] == [
-        "ai-attribution:static-fallback"
-    ]
-    assert declaration["projections"][1] == {
-        "id": "session-guidance",
-        "deliveryMode": "selector",
-        "template": "instructions/session-guidance.instructions.md",
-        "destination": (
-            ".github/instructions/ai-attribution/"
-            "session-guidance.instructions.md"
-        ),
-        "customizationKind": "instructions",
-        "applyTo": "**",
-        "legacyMarkers": [],
-    }
-    pointer = SESSION_GUIDANCE_TEMPLATE.read_text(encoding="utf-8")
+    assert not PROJECTION_DECLARATION.exists()
+    assert not (PLUGIN / "instructions").exists()
+    for rule in (PUBLICATION_SAFETY_RULE, SESSION_GUIDANCE_RULE):
+        text = rule.read_text(encoding="utf-8")
+        assert text.startswith("---\ndescription: '")
+        assert "\nalwaysApply: true\n---\n" in text
+        assert "](" not in text
+    pointer = SESSION_GUIDANCE_RULE.read_text(encoding="utf-8")
     assert "already-disclosed session folder" in pointer
     assert "instructions/ai-attribution/session-guidance.instructions.md" in pointer
     assert "~/.copilot/session-state" not in pointer

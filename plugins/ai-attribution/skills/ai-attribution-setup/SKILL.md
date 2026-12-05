@@ -1,8 +1,8 @@
 ---
 name: ai-attribution-setup
 description: >
-  Adopt or repair ai-attribution policy in a repository. Synchronize the
-  plugin-owned static fallback projection, configure host-qualified operator
+  Adopt or repair ai-attribution policy in a repository. Validate the
+  plugin-owned static fallback rule, configure host-qualified operator
   ownership policy, and validate hook-less launch paths. Use for first-time
   ai-attribution setup, fallback installation, ownership-account configuration,
   or hook-less validation; not for publishing an artifact (use ai-attribution).
@@ -19,30 +19,17 @@ description: >
 
 Adopt the plugin's durable safety boundary in a target repository. Enabling the
 plugin supplies the richer `sessionStart` kernel, but some launch paths do not
-run plugin hooks. The canonical minimal fallback lives at
-`instructions/publication-safety.instructions.md` and is declared by
-`instruction-projections.json`; do not duplicate its prose in setup guidance.
+run plugin hooks. The canonical minimal fallback is the always-applied plugin
+rule `rules/publication-safety.mdc`; do not duplicate its prose in setup
+guidance.
 
-## 1. Synchronize the static projection
+## 1. Confirm the plugin rule is loaded
 
-Use the projection manager shipped by
-`customizing-copilot:reviewing-customizations`:
-
-```bash
-python3 <reviewing-customizations-skill-dir>/scripts/manage-instruction-projections.py \
-  sync <repo-root>
-```
-
-The manager reads only explicit data declarations from enabled plugin payloads,
-writes the declared `.github/instructions/ai-attribution/` destination, and
-updates `.github/copilot/context-projections.json`. It refuses unmarked,
-modified, differently owned, malformed, escaped, symlinked, or reparse-point
-destinations and never deletes files. Review and commit the resulting diff.
-
-If `customizing-copilot` is not installed, ai-attribution remains independently
-usable through its primary hook and skills, but the hook-less projection cannot
-be materialized by this reference workflow. Enable that manager or use another
-implementation of the same declarative contract; do not hand-copy the template.
+Copilot CLI loads plugin rules with the enabled plugin at session start, without
+a hook, a sync step or a checked-in repository copy. Confirm that
+the publication-safety rule appears as enabled in `/instructions`. If it
+is missing, repair the plugin installation or upgrade to a rules-capable Copilot
+CLI; do not hand-copy the rule into the repository.
 
 ## 2. Configure operator policy
 
@@ -81,21 +68,13 @@ at `.github/ai-attribution.conf`.
 
 1. Launch a normal session with the plugin enabled and confirm the emitted
    context starts with `[owner: ai-attribution@0.1.0-dev16]`.
-2. Run the projection scan and require no blocking findings:
-
-   ```bash
-   python3 <reviewing-customizations-skill-dir>/scripts/manage-instruction-projections.py \
-     scan <repo-root> --from-settings
-   ```
-
-3. Exercise every known hook-less launch path and confirm the projected
-   instruction remains active.
-4. Re-run sync and confirm the generated file and lock are unchanged.
-5. Confirm operator config is outside the target repository and every ownership
+2. Exercise every known hook-less launch path and confirm the
+   `ai-attribution:publication-safety` rule remains active.
+3. Confirm operator config is outside the target repository and every ownership
    hint is host-qualified.
 
-The scanner reports old `ai-attribution:static-fallback` managed regions as
-legacy migration findings. Do not remove or shrink a fuller pre-existing static
-publication policy until the projection is installed and the adopting
+Old `ai-attribution:static-fallback` managed regions are legacy. Do not remove
+or shrink a fuller pre-existing static publication policy until the plugin rule
+is confirmed loaded and the adopting
 repository's hook-less launch paths have been validated. Then remove only the
 legacy duplicate manually and preserve stricter repository-owned invariants.

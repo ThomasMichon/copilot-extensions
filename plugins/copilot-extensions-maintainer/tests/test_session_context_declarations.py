@@ -85,7 +85,7 @@ def test_static_projection_plugins_register_no_session_start_hook() -> None:
         manifest = _json(plugin / "plugin.json")
         assert "sessionContext" not in manifest
         assert not (plugin / "session-context.json").exists()
-        assert (plugin / "instruction-projections.json").is_file()
+        assert any((plugin / "rules").glob("*.mdc"))
         hooks_ref = manifest.get("hooks")
         if hooks_ref is None:
             assert not (plugin / "hooks.json").exists()
@@ -125,21 +125,22 @@ def test_output_free_hooks_do_not_invoke_context_producers() -> None:
 def test_dynamic_pointer_projections_have_exact_session_writers() -> None:
     for plugin_name in _marketplace_plugin_names():
         plugin = PLUGINS / plugin_name
+        sources = sorted((plugin / "rules").glob("*.mdc"))
         projections_path = plugin / "instruction-projections.json"
-        if not projections_path.is_file():
-            continue
-        projections = _json(projections_path).get("projections", [])
-        dynamic = False
+        projections = (
+            _json(projections_path).get("projections", [])
+            if projections_path.is_file()
+            else []
+        )
         for projection in projections if isinstance(projections, list) else []:
             if not isinstance(projection, dict):
                 continue
             template = projection.get("template")
-            if not isinstance(template, str):
-                continue
-            template_path = plugin / template
-            if not template_path.is_file():
-                continue
-            body = template_path.read_text(encoding="utf-8")
+            if isinstance(template, str) and (plugin / template).is_file():
+                sources.append(plugin / template)
+        dynamic = False
+        for source in sources:
+            body = source.read_text(encoding="utf-8")
             if "session-state folder" in body and "instructions/" in body:
                 dynamic = True
         if not dynamic:

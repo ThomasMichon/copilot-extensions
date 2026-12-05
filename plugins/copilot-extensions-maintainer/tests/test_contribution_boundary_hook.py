@@ -22,7 +22,7 @@ def _without_plugin_root() -> dict[str, str]:
             if key != "COPILOT_PLUGIN_ROOT"}
 
 
-def test_manifest_uses_static_projection_for_context_without_a_session_hook() -> None:
+def test_manifest_uses_static_rule_for_context_without_a_session_hook() -> None:
     """No sessionStart/additionalContext-composition hook -- that path is
     intentionally deferred to native host composition (see README). A
     preToolUse guardrail (the @copilot-mention guard) has no such
@@ -34,12 +34,9 @@ def test_manifest_uses_static_projection_for_context_without_a_session_hook() ->
     declared = json.loads((PLUGIN / "hooks.json").read_text(encoding="utf-8"))
     assert "sessionStart" not in declared.get("hooks", {})
     assert "preToolUse" in declared.get("hooks", {})
-    declaration = json.loads(
-        (PLUGIN / "instruction-projections.json").read_text(encoding="utf-8")
-    )
-    assert declaration["projections"][0]["template"] == (
-        "instructions/contribution-boundary.instructions.md"
-    )
+    assert not (PLUGIN / "instruction-projections.json").exists()
+    rule = (PLUGIN / "rules" / "contribution-boundary.mdc").read_text(encoding="utf-8")
+    assert "\nalwaysApply: true\n---\n" in rule
 
 
 def test_bash_hook_has_interpreter_and_json_fallbacks() -> None:

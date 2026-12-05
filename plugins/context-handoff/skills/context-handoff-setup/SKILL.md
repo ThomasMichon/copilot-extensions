@@ -41,7 +41,7 @@ of this plugin's installation contract.
 When `context-handoff@copilot-extensions` is enabled, the CLI reads the
 plugin-declared `hooks.json`. One hook invokes the full `emit-guidance`
 producer with `--own-only` and atomically writes its result beneath the exact
-session's `instructions/context-handoff/` folder. The projected static pointer
+session's `instructions/context-handoff/` folder. The plugin's static `rules/session-guidance.mdc` rule
 directs the agent to that file. No cross-plugin authority or competing startup
 output is involved.
 
