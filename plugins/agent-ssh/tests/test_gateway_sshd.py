@@ -546,6 +546,47 @@ def test_foreground_cleanup_failure_retains_the_original_custody() -> None:
     process.wait.assert_called_once_with(timeout=5.0)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows listener working-directory limit")
+def test_native_listener_accepts_a_long_ingress_path_without_moving_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import spawn_sync_in_kill_on_close_job
+
+    padding = 246 - len(str(tmp_path)) - 1
+    if not 1 <= padding <= 250:
+        pytest.skip("Fixture root cannot isolate the listener-only path boundary")
+    data = tmp_path / ("d" * padding)
+    root = data / "native-ingress"
+    root.mkdir(parents=True)
+    assert len(str(data)) < 260 <= len(str(root))
+    target = root / "sshd_config"
+    target.write_text("# fixture configuration\n", encoding="utf-8")
+    selected = config(tmp_path)
+    selected["state_dir"] = root
+    selected["sshd"] = Path(sys.executable)
+    monkeypatch.setattr(ingress, "_check_endpoint", lambda _: None)
+    monkeypatch.setattr(ingress, "prepare", lambda *a, **k: target)
+    calls: list[dict[str, Any]] = []
+
+    def spawn(arguments: list[str], **kwargs: Any) -> Any:
+        assert arguments == [str(selected["sshd"]), "-D", "-e", "-f", str(target)]
+        calls.append(kwargs)
+        return spawn_sync_in_kill_on_close_job(
+            [sys.executable, "-c", "import time;time.sleep(60)"], **kwargs,
+        )
+
+    monkeypatch.setattr(ingress, "spawn_sync_in_kill_on_close_job", spawn)
+    owner = ingress.start(selected)
+    try:
+        assert owner.process.poll() is None
+        assert len(str(calls[0]["cwd"])) < 260
+        assert selected["state_dir"] == root
+        assert target.read_text(encoding="utf-8") == "# fixture configuration\n"
+    finally:
+        owner.close()
+    assert owner.process.poll() is not None
+
+
 def test_cancelled_preparation_retains_unconfirmed_probe_cleanup_until_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -426,6 +426,37 @@ async def test_failed_broker_close_retries_the_original_server() -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_writer_close_keeps_original_connection_pending_until_retry() -> None:
+    failed = asyncio.Event()
+    allowed = False
+
+    def close() -> None:
+        if not allowed:
+            failed.set()
+            raise OSError("writer close refused")
+
+    writer: Any = SimpleNamespace(close=Mock(side_effect=close), wait_closed=AsyncMock())
+    broker = proxy._ProxyBroker(["unused"], None)
+    cleanup = asyncio.create_task(broker._cleanup_connection(None, [], writer, None))
+    broker._cleanups.add(cleanup)
+    cleanup.add_done_callback(broker._cleanup_done)
+    closing = asyncio.create_task(broker.close())
+    try:
+        await asyncio.wait_for(failed.wait(), 2)
+        await asyncio.sleep(0)
+        assert not cleanup.done() and not closing.done()
+        assert cleanup in broker._cleanups
+        allowed = True
+        await asyncio.wait_for(closing, 2)
+        assert writer.close.call_count >= 2
+        writer.wait_closed.assert_awaited_once()
+        assert not broker._cleanups
+    finally:
+        allowed = True
+        await asyncio.gather(cleanup, closing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_proxy_preserves_binary_stream_and_reaps_on_close(monkeypatch: pytest.MonkeyPatch) -> None:
     spawn = asyncio.create_subprocess_exec
     processes: list[Any] = []

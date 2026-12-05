@@ -458,9 +458,12 @@ def start(
     target = prepare(config, **options) if update is None else prepare_update(config, update, **options)
     if preparation is not None:
         preparation.check()
+    cwd = config["state_dir"]
+    if len(str(cwd)) >= 260:
+        cwd = Path(cwd.anchor)
     process, job = spawn_sync_in_kill_on_close_job(
         [str(config["sshd"]), "-D", "-e", "-f", str(target)],
-        require_job=True, allow_breakaway=False, cwd=config["state_dir"],
+        require_job=True, allow_breakaway=False, cwd=cwd,
         stdin=subprocess.DEVNULL, env=_process_environment(), **no_window_kwargs(),
     )
     assert job is not None

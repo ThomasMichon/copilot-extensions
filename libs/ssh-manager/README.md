@@ -29,6 +29,8 @@ An explicit retiring caller takes the root Job from ambient cleanup, retains
 it after native retirement refusal, pins its members and joins their actual
 exit. Default ambient Job closure is unchanged. A failed cleanup callback or broker close
 does not become a successful cached result; the same callback/server is retried.
+Transient writer-close failure keeps its connection cleanup pending and retries
+that original writer before broker shutdown can complete.
 Unconfirmed retirement is not a successful budgeted cleanup.
 
 ## Features

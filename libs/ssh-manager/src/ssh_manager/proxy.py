@@ -327,7 +327,17 @@ class _ProxyBroker:
         finally:
             if settled and child_job is not None:
                 self._child_jobs.discard(child_job)
-            await writer_cleanup
+            reported = False
+            while True:
+                try:
+                    await writer_cleanup
+                    break
+                except (OSError, RuntimeError, TimeoutError, asyncio.TimeoutError):
+                    if not reported:
+                        log.warning("SSH writer cleanup unconfirmed; retaining the original owner")
+                        reported = True
+                    await asyncio.sleep(.1)
+                    writer_cleanup = asyncio.create_task(_close_writer(writer))
 
     async def _close(self) -> None:
         if self._server is not None:
