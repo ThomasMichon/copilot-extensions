@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import ModuleType
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 APPLICATION = ROOT / "plugins/agent-remote-driver/src/agent_remote_driver_app"
@@ -79,6 +82,15 @@ _original = _load_source(
     "promotion_original_driver_global_connector",
     ROOT / "plugins/agent-remote-driver/tests/test_global_connector.py",
 )
+
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_file_operations(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = sys.modules["plugin_activation"].state
+    monkeypatch.setattr(state, "open_binary_shared", lambda path: path.open("rb"))
+    monkeypatch.setattr(state, "_replace_state", os.replace)
+
 
 for _name, _function in vars(_original).items():
     if _name.startswith("test_"):

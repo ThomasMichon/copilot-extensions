@@ -200,6 +200,7 @@ def _local_candidates(
 def resolve_active_plugins(
     *,
     home: str | Path | None = None,
+    copilot_home: str | Path | None = None,
     include_projects: bool = True,
     plugin_names: tuple[str, ...] | None = None,
     project_root: Path | None = None,
@@ -207,6 +208,8 @@ def resolve_active_plugins(
 ) -> ActivationReport:
     """Resolve sources with tri-state authority; optionally restrict to global.
 
+    Home selects the user registry root; copilot_home can select separate CLI state.
+    Neither selection is inferred from COPILOT_HOME in the process environment.
     Global-only callers do not inspect registered projects or their overrides.
     Named callers resolve only those plugins, retaining marketplace ambiguity checks.
     An explicit project root resolves that checkout instead of scanning the registry.
@@ -214,7 +217,10 @@ def resolve_active_plugins(
     in source order, retaining the same per-call marketplace snapshot.
     """
     user_home = Path(home).expanduser() if home is not None else Path.home()
-    copilot_home = user_home / ".copilot"
+    copilot_home = (
+        Path(copilot_home).expanduser() if copilot_home is not None
+        else user_home / ".copilot"
+    )
     agent_worktrees_home = user_home / ".agent-worktrees"  # marketplace-isolation: allow registry
     registry_findings: list[Finding] = []
     scopes: dict[str, set[str]] = defaultdict(set)

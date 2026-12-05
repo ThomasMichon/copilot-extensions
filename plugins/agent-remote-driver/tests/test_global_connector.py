@@ -31,11 +31,18 @@ def _global(home: Path, generation: str = "first") -> Path:
     return root.resolve()
 
 
+def _launch(home: Path) -> Path:
+    launch = home / "launch-checkout"
+    launch.mkdir(parents=True, exist_ok=True)
+    return launch.resolve()
+
+
 def _environment(home: Path, root: Path) -> dict[str, str]:
     return {
         "COPILOT_HOME": str(home),
         "COPILOT_DRIVER_NATIVE_CONNECTOR": json.dumps({
             "contract": "driver-global-v1", "driverPluginRoot": str(root),
+            "cwd": str(_launch(home)),
         }),
     }
 
@@ -63,6 +70,33 @@ def test_uncertain_disabled_or_duplicate_global_selection_refuses(
     _write(tmp_path / "settings.local.json", override)
     with pytest.raises(ValueError, match="Global Driver activation"):
         global_connector.require_selected_global(_environment(tmp_path, root))
+
+
+@pytest.mark.parametrize("override", [
+    {"enabledPlugins": {"agent-remote-driver@selected": False}},
+    {"enabledPlugins": "invalid"},
+])
+def test_launch_checkout_disabled_or_uncertain_override_refuses(
+    tmp_path: Path, override: object,
+) -> None:
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    environment = _environment(home, root)
+    global_connector.require_selected_global(environment)
+    _write(_launch(home) / ".github" / "copilot" / "settings.local.json", override)
+    with pytest.raises(ValueError, match="Global Driver activation"):
+        global_connector.require_selected_global(environment)
+
+
+def test_missing_launch_directory_refuses(tmp_path: Path) -> None:
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    environment = _environment(home, root)
+    selection = json.loads(environment["COPILOT_DRIVER_NATIVE_CONNECTOR"])
+    selection["cwd"] = str(tmp_path / "absent")
+    environment["COPILOT_DRIVER_NATIVE_CONNECTOR"] = json.dumps(selection)
+    with pytest.raises(ValueError, match="existing launch directory"):
+        global_connector.require_selected_global(environment)
 
 
 def test_application_checks_activation_before_forwarding_to_the_host(
