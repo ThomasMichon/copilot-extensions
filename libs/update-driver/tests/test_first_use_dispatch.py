@@ -1351,7 +1351,10 @@ def test_dispatch_copied_foundation_supplies_the_actual_lifecycle_archive(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows foundation prerequisite handoff")
-@pytest.mark.parametrize("mode", ["private", "external", "wrong-operation", "missing-uv"])
+@pytest.mark.parametrize("mode", [
+    "private", "external", "wrong-operation", "missing-uv",
+    "cache-directory", "cache-file", "cache-junction", "cache-dangling",
+])
 def test_dispatch_foundation_prerequisites_restore_selected_uv(area: Path, mode: str) -> None:
     root = area / "queue"
     operation = "a" * 32
@@ -1361,6 +1364,19 @@ def test_dispatch_foundation_prerequisites_restore_selected_uv(area: Path, mode:
     uv.parent.mkdir(parents=True)
     if mode != "missing-uv":
         uv.write_text("fixture executable; never run", encoding="utf-8")
+    cache = bootstrap / "cache"
+    if mode == "cache-directory":
+        cache.mkdir()
+    elif mode == "cache-file":
+        cache.write_text("not a cache directory", encoding="utf-8")
+    elif mode in {"cache-junction", "cache-dangling"}:
+        destination = area / "unrelated-cache"
+        if mode == "cache-junction":
+            destination.mkdir()
+        subprocess.run(
+            [os.environ["COMSPEC"], "/c", "mklink", "/J", str(cache), str(destination)],
+            capture_output=True, text=True, check=True, timeout=10, **no_window_kwargs(),
+        )
     progress = {"operation_id": operation, "source_hash": "b" * 64}
     (bootstrap / "prerequisites.json").write_text(json.dumps({
         "schema": "copilot-extensions.foundation-prerequisites", "version": 1,
@@ -1401,7 +1417,7 @@ catch { $accepted = $false }
     )
     assert result.returncode == 0, result.stdout + result.stderr
     observed = json.loads(result.stdout)
-    accepted = mode in {"private", "external"}
+    accepted = mode in {"private", "external", "cache-directory"}
     assert observed == {
         "accepted": accepted,
         "path": str(uv.parent) + os.pathsep + "caller-tools" if accepted else "caller-tools",
@@ -1409,6 +1425,8 @@ catch { $accepted = $false }
         "cache": str(bootstrap / "cache") if accepted else None,
     }
     assert not (root / "queue.sqlite3").exists()
+    if mode in {"private", "external"}:
+        assert not cache.exists()
 
 
 @pytest.mark.parametrize("environment", [

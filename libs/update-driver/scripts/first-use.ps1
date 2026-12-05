@@ -448,13 +448,15 @@ function Set-DispatchFoundationEnvironment {
         -not [IO.File]::Exists($prerequisites.uv)) {
         throw 'Foundation prerequisites are unavailable or differ from the completed operation.'
     }
-    $env:PATH = [IO.Path]::GetDirectoryName($prerequisites.uv) + ';' + $env:PATH
     $ownedPython = Join-Path $bootstrap 'python'
     if ([IO.Directory]::Exists($ownedPython)) {
         $null = [CopilotExtensions.NativeFoundationState]::CheckPath($ownedPython, $true, $false)
+        $ownedCache = Join-Path $bootstrap 'cache'
+        $null = [CopilotExtensions.NativeFoundationState]::CheckPath($ownedCache, $true, $true)
         $env:UV_PYTHON_INSTALL_DIR = $ownedPython
-        $env:UV_CACHE_DIR = Join-Path $bootstrap 'cache'
+        $env:UV_CACHE_DIR = $ownedCache
     }
+    $env:PATH = [IO.Path]::GetDirectoryName($prerequisites.uv) + ';' + $env:PATH
 }
 if ($plugin -ceq 'agent-dispatch') {
     Set-DispatchFoundationEnvironment -Root $Root -Progress $progress

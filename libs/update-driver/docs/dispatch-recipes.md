@@ -70,9 +70,10 @@ publication. The queued Dispatch request captures PATH and UV-store/cache
 context so a different delayed worker cannot substitute its own prerequisites.
 POSIX uses the existing foundation reader for its bounded NUL-terminated UV
 result and binds that executable directory and private store/cache to the request.
-An existing cache must be an ordinary unlinked directory; files, links and dangling
-links refuse. An absent cache leaf remains available for uv's lazy creation under
-the validated bootstrap, without the reader creating it.
+Both handoffs require an existing cache to be an ordinary unlinked directory;
+files, links and dangling links refuse before any handoff environment changes.
+An absent cache leaf remains available for uv's lazy creation under the validated
+bootstrap, without the reader creating it.
 Smoke selectors and their sleep/grandchild controls refuse before acquisition.
 Accepted requests restore their absence before worker startup and clear them
 again at the installer boundary; a worker's test seam cannot replace the recipe.
