@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
 
 
-class _EngineOptions(TypedDict, total=False):
+class PassthroughOptions(TypedDict, total=False):
     environment: dict[str, str]
     engine_command: list[str]
     headless: bool
@@ -152,7 +152,7 @@ def run_update_steps(
 
     manager_update_check.invalidate()
     run.say("Updating harness plugins + runtimes via agent-worktrees")
-    options: _EngineOptions = {}
+    options: PassthroughOptions = {}
     if environment is not None:
         options["environment"] = environment
     if prepared.engine_command is not None:
