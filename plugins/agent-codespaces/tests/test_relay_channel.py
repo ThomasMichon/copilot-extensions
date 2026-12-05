@@ -71,7 +71,8 @@ def _ssh_options(argv: list[str]) -> list[str]:
     for arg in args:
         if arg == "-o":
             value = next(args, None)
-            assert value is not None, f"dangling -o at the end of ssh argv: {argv!r}"
+            if value is None:
+                raise AssertionError(f"dangling -o at the end of ssh argv: {argv!r}")
             options.append(value)
     return options
 
