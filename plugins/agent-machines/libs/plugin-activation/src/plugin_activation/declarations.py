@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,19 +23,28 @@ class PluginDeclarations:
     marketplace_bases: dict[str, Path]
     authority: ScanAuthority
     findings: tuple[Finding, ...]
+    # The user layer alone: a checkout override must not hide its disablement.
+    user_enabled: dict[str, bool] = field(default_factory=dict)
 
 
-def current_declarations(*, home: Path, project_root: Path) -> PluginDeclarations:
-    """Read the same user/current-checkout layers without resolving payloads."""
-    user_root = home / ".copilot"
+def current_declarations(
+    *, home: Path, project_root: Path, copilot_home: Path | None = None,
+    plugin_names: tuple[str, ...] | None = None,
+) -> PluginDeclarations:
+    """Read the same user/current-checkout layers without resolving payloads.
+
+    copilot_home selects separate CLI state; plugin_names narrows enablement reads.
+    """
+    user_root = copilot_home if copilot_home is not None else home / ".copilot"
     enabled: dict[str, bool] = {}
     marketplaces: dict[str, dict[str, Any]] = {}
     bases: dict[str, Path] = {}
     findings: list[Finding] = []
     authorities = []
+    user = _user_settings(user_root, plugin_names=plugin_names)
     for base, loaded in (
-        (user_root, _user_settings(user_root)),
-        (project_root, _read_settings(project_root, SETTINGS_RELS)),
+        (user_root, user),
+        (project_root, _read_settings(project_root, SETTINGS_RELS, plugin_names=plugin_names)),
     ):
         enabled.update(loaded.settings.enabled)
         marketplaces.update(loaded.settings.marketplaces)
@@ -47,11 +56,12 @@ def current_declarations(*, home: Path, project_root: Path) -> PluginDeclaration
         marketplace_bases=bases,
         authority=_combine_authority(*authorities),
         findings=tuple(findings),
+        user_enabled=dict(user.settings.enabled),
     )
 
 
 def declared_payload_roots(
-    declared: PluginDeclarations, *, home: Path,
+    declared: PluginDeclarations, *, home: Path, copilot_home: Path | None = None,
 ) -> dict[str, Path | None]:
     """Resolve the effective declarations without an authored-local cache fallback."""
     from ._installed_root import _installed_root
@@ -75,7 +85,9 @@ def declared_payload_roots(
                 source, loaded, base=declared.marketplace_bases[marketplace], _memo=memo,
             )
         elif kind is MarketplaceSourceKind.REMOTE:
-            candidate = _installed_root(home / ".copilot", source)
+            candidate = _installed_root(
+                copilot_home if copilot_home is not None else home / ".copilot", source,
+            )
         else:
             raise PluginStateError("Enabled payload has no valid marketplace declaration.")
         if candidate.indeterminate or any(
