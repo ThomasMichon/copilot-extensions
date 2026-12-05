@@ -721,6 +721,95 @@ def test_a_multiline_string_closing_after_content_quotes_does_not_swallow_adjace
     assert "agent-example" in emitted["project"]["scripts"]
 
 
+@pytest.mark.parametrize("order", ["sibling-copy-last", "sibling-copy-first"])
+def test_a_base_dependency_selecting_an_extra_of_any_marker_specific_copy_is_followed(
+    candidate: Path, order: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    alpha = plugin / "libs/alpha/pyproject.toml"
+    alpha.write_text(alpha.read_text() + '[project.optional-dependencies]\nfeature = ["agent-sibling"]\n')
+    _write(plugin, "libs/alpha-unix/pyproject.toml", (
+        '[project]\nname = "alpha-lib"\nversion = "1.0"\ndependencies = ["beta-lib"]\n'
+        '[project.optional-dependencies]\nfeature = ["requests"]\n'
+        '[tool.uv.sources]\nbeta-lib = {path = "../beta"}\n'
+    ))
+    _write(plugin, "libs/alpha-unix/src/alpha_lib/__init__.py", "VALUE = 'alpha'\n")
+    copies = [
+        '{path = "libs/alpha", marker = "sys_platform == \'win32\'"}',
+        '{path = "libs/alpha-unix", marker = "sys_platform != \'win32\'"}',
+    ]
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace(
+        'dependencies = ["alpha-lib"]', 'dependencies = ["alpha-lib[feature]"]',
+    ).replace(
+        'alpha-lib = {path = "libs/alpha"}',
+        "alpha-lib = [" + ", ".join(copies if order == "sibling-copy-first" else copies[::-1]) + "]",
+    ))
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "SKIP"], report
+    assert "outside its source closure: agent-sibling" in next(
+        line for line in report if line.startswith("SKIP")
+    )
+
+
+@pytest.mark.parametrize("header", [
+    "[ project.optional-dependencies ]",
+    '[project."optional-dependencies"]',
+    '["project" . "optional-dependencies"]',
+    "[project.optional-dependencies] # extras",
+    "[project.'optional-dependencies']",
+])
+def test_an_extras_table_is_found_however_its_header_is_spelled(candidate: Path, header: str) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text() + f'{header}\nfleet = ["agent-sibling", "requests"]\n')
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["project"]["optional-dependencies"] == {"fleet": ["requests"]}
+
+
+@pytest.mark.parametrize("header", [
+    "[ dependency-groups ]", '["dependency-groups"]', "[dependency-groups]   # groups", "['dependency-groups']",
+])
+def test_a_dependency_groups_table_is_found_however_its_header_is_spelled(
+    candidate: Path, header: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _add_sibling_application(candidate)
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text() + f'{header}\ndev = ["agent-sibling", "pytest"]\n')
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = tomllib.loads((candidate / "apps/agent-example/pyproject.toml").read_text())
+    assert emitted["dependency-groups"] == {"dev": ["pytest"]}
+
+
+def test_a_rewritten_table_replaces_its_subtables_and_every_other_definition() -> None:
+    text = (
+        '[tool.uv.sources.gone]\npath = "a"\n\n[tool.uv.sources.kept]\npath = "b"\n\n'
+        '[other]\nvalue = "x"\n'
+    )
+    rewritten = applications._table(text, "tool.uv.sources", {"kept": {"path": "b"}})
+    assert tomllib.loads(rewritten) == {
+        "tool": {"uv": {"sources": {"kept": {"path": "b"}}}}, "other": {"value": "x"},
+    }
+    assert "gone" not in rewritten and rewritten.count("kept") == 1
+
+
+def test_a_rewrite_refuses_rather_than_drop_settings_that_share_an_entry_with_the_table() -> None:
+    text = '[tool]\nuv = { sources = { a = "x" }, index = "y" }\n'
+    with pytest.raises(ValueError, match="shares an entry"):
+        applications._table(text, "tool.uv.sources", {})
+
+
+def test_a_rewrite_refuses_a_table_under_a_parent_that_is_not_a_table() -> None:
+    with pytest.raises(ValueError, match="non-table parent"):
+        applications._table('tool = "x"\n', "tool.uv.sources", {"a": "b"})
+
+
 def test_an_unrelated_malformed_project_manifest_does_not_stop_emission(candidate: Path) -> None:
     _add_plugin_application(candidate)
     _write(candidate, "plugins/agent-broken/pyproject.toml", 'project = "not a table"\n')

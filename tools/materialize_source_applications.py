@@ -1,13 +1,14 @@
 """Emit self-contained application source projects after canonical materialization."""
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import sys
 from collections.abc import Callable, Iterator
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import materialize_installer_engine as assets
 from promotion_complete_source import _path as source_path
@@ -86,24 +87,93 @@ def _setting(data: dict[str, Any], *path: str) -> dict[str, Any]:
     return current
 
 
-def _headers(text: str) -> list[tuple[int, int]]:
-    """Spans of the table header lines, found outside strings and multi-line values.
+class _Entry(NamedTuple):
+    """One logical entry of a TOML document: a table header or a key/value pair with its value."""
 
-    A line inside a multi-line string or array that merely starts with a bracket is part of
-    that value, so it neither opens nor ends a table.
+    start: int
+    end: int
+    parsed: dict[str, Any]
+    header: tuple[str, ...] | None
+    array: bool
+
+
+def _header_path(parsed: Any) -> tuple[str, ...]:
+    """The key path a table header names, read from its parsed single-entry document."""
+    path: list[str] = []
+    while True:
+        if isinstance(parsed, list):
+            parsed = parsed[0]
+        if not isinstance(parsed, dict) or not parsed:
+            return tuple(path)
+        key, parsed = next(iter(parsed.items()))
+        path.append(key)
+
+
+def _entries(text: str) -> list[_Entry]:
+    """The logical entries of ``text``, each the shortest run of lines that is valid TOML alone.
+
+    The TOML parser, not a scanner here, decides where a string, array, inline table or comment
+    ends, and the keys of an entry or header are the parsed ones, so quoting, whitespace and
+    dotted spelling cannot differ from what the document means.
     """
-    return [(start, end) for start, end in _entries(text) if text[start:end].lstrip(" \t").startswith("[")]
+    offsets = [0]
+    for line in text.split("\n"):
+        offsets.append(offsets[-1] + len(line) + 1)
+    count = len(offsets) - 1 - (1 if text.endswith("\n") or not text else 0)
+    entries: list[_Entry] = []
+    first = 0
+    while first < count:
+        for last in range(first + 1, count + 1):
+            start, end = offsets[first], min(offsets[last], len(text))
+            try:
+                parsed = tomllib.loads(text[start:end])
+            except tomllib.TOMLDecodeError:
+                continue
+            opener = text[start:end].lstrip(" \t")
+            header = _header_path(parsed) if opener.startswith("[") else None
+            entries.append(_Entry(start, end, parsed, header, opener.startswith("[[")))
+            first = last
+            break
+        else:
+            raise ValueError("application project manifest has an entry that is not valid TOML")
+    return entries
 
 
-def _sections(text: str, name: str) -> list[tuple[int, int, int]]:
-    """The header start, body start and end of each ``[name]`` table, ending at the next header."""
-    headers = _headers(text)
-    opener = "[" + name + "]"
-    return [
-        (start, end, headers[index + 1][0] if index + 1 < len(headers) else len(text))
-        for index, (start, end) in enumerate(headers)
-        if text[start:end].lstrip(" \t").startswith(opener)
-    ]
+def _prune(value: Any) -> Any:
+    """``value`` without empty tables, which a header may or may not leave behind."""
+    if isinstance(value, dict):
+        return {key: _prune(item) for key, item in value.items() if _prune(item) != {}}
+    return [_prune(item) for item in value] if isinstance(value, list) else value
+
+
+def _discard(parsed: dict[str, Any], key: tuple[str, ...]) -> dict[str, Any] | None:
+    """What remains of one parsed entry without its value at ``key``, or None if it has none."""
+    node: Any = parsed
+    for part in key:
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    remaining = copy.deepcopy(parsed)
+    holder = remaining
+    for part in key[:-1]:
+        holder = holder[part]
+    del holder[key[-1]]
+    return cast(dict[str, Any], _prune(remaining))
+
+
+def _replaced(data: dict[str, Any], path: tuple[str, ...], entries: dict[str, Any]) -> dict[str, Any]:
+    """``data`` with the table at ``path`` set to ``entries``, or absent when that is empty."""
+    result = copy.deepcopy(data)
+    node = result
+    for part in path[:-1]:
+        node = node.setdefault(part, {})
+        if not isinstance(node, dict):
+            raise ValueError("application project table has a non-table parent: " + ".".join(path))
+    if entries:
+        node[path[-1]] = entries
+    else:
+        node.pop(path[-1], None)
+    return result
 
 
 def _table(text: str, name: str, entries: dict[str, Any]) -> str:
@@ -123,85 +193,41 @@ def _table(text: str, name: str, entries: dict[str, Any]) -> str:
         + "".join(json.dumps(key) + " = " + value(item) + "\n" for key, item in entries.items())
         + "\n"
     ) if entries else ""
-    parts = name.split(".")
-    regions = _sections(text, name)
-    if len(regions) > 1:
-        raise ValueError("ambiguous application project table")
-    if regions:
-        (begin, _body, finish), = regions
-        result = text[:begin] + replacement + text[finish:]
-    else:
-        # No table header: the table may instead be an inline or dotted entry of its parent.
-        for split in range(len(parts)):
-            text = _without_entries(text, ".".join(parts[:split]), tuple(parts[split:]))
-        result = text.rstrip() + "\n\n" + replacement
-    current: Any = tomllib.loads(result)
-    for part in parts:
-        current = current.get(part, {}) if isinstance(current, dict) else None
-    if current != entries:
+    path = tuple(name.split("."))
+    expected = _replaced(tomllib.loads(text), path, entries)
+    owner: tuple[str, ...] = ()
+    owner_array = dropping = placed = False
+    cuts: list[list[Any]] = []
+    for entry in _entries(text):
+        if entry.header is not None:
+            owner, owner_array = entry.header, entry.array
+            dropping = entry.header[:len(path)] == path
+            if dropping:
+                # The table's own header is rewritten in place; any subtable header is subsumed by it.
+                here = entry.header == path and not entry.array
+                cuts.append([entry.start, entry.end, replacement if here else ""])
+                placed = placed or here
+        elif dropping:
+            cuts[-1][1] = entry.end
+        elif entry.parsed and not owner_array and owner == path[:len(owner)] and len(owner) < len(path):
+            # An inline or dotted definition of the table inside one of its parents.
+            rest = _discard(entry.parsed, path[len(owner):])
+            if rest:
+                raise ValueError("application project table shares an entry with other settings: " + name)
+            if rest is not None:
+                cuts.append([entry.start, entry.end, ""])
+    result = text
+    for start, end, new in reversed(cuts):
+        result = result[:start] + new + result[end:]
+    if not placed:
+        result = result.rstrip() + "\n\n" + replacement
+    try:
+        rewritten = tomllib.loads(result)
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError("application project table could not be rewritten: " + name) from error
+    if _prune(rewritten) != _prune(expected):
         raise ValueError("application project table could not be rewritten: " + name)
     return result
-
-
-def _entries(body: str) -> list[tuple[int, int]]:
-    """Spans of the lines of a table body, each key/value entry kept whole across its value."""
-    spans: list[tuple[int, int]] = []
-    start = depth = index = 0
-    while index < len(body):
-        character = body[index]
-        if character == "#":
-            end = body.find("\n", index)
-            index = len(body) if end < 0 else end
-            continue
-        if body.startswith(('"""', "'''"), index):
-            quote = body[index:index + 3]
-            index += 3
-            while index < len(body) and not body.startswith(quote, index):
-                index += 2 if quote[0] == '"' and body[index] == "\\" else 1
-            # The closing delimiter may follow up to two quotes of the string's own content.
-            while body.startswith(quote[0], index):
-                index += 1
-            continue
-        if character in "\"'":
-            index += 1
-            while index < len(body) and body[index] not in (character, "\n"):
-                index += 2 if character == '"' and body[index] == "\\" else 1
-            index += 1
-            continue
-        if character in "[{":
-            depth += 1
-        elif character in "]}":
-            depth -= 1
-        elif character == "\n" and depth <= 0:
-            spans.append((start, index + 1))
-            start = index + 1
-        index += 1
-    if start < len(body):
-        spans.append((start, len(body)))
-    return spans
-
-
-def _without_entries(text: str, header: str, key: tuple[str, ...]) -> str:
-    """Drop inline and dotted definitions of ``key`` from the body of ``[header]`` (root if empty)."""
-    if header:
-        sections = _sections(text, header)
-        if not sections:
-            return text
-        _opener, begin, finish = sections[0]
-    else:
-        headers = _headers(text)
-        begin, finish = 0, headers[0][0] if headers else len(text)
-    body = text[begin:finish]
-    segments = (r"(?:" + re.escape(part) + "|\"" + re.escape(part) + "\"|'" + re.escape(part) + "')" for part in key)
-    entry = re.compile(r"[ \t]*" + r"[ \t]*\.[ \t]*".join(segments) + r"[ \t]*[=.]")
-    kept: list[str] = []
-    position = 0
-    for start, end in _entries(body):
-        if entry.match(body, start):
-            kept.append(body[position:start])
-            position = end
-    kept.append(body[position:])
-    return text[:begin] + "".join(kept) + text[finish:]
 
 
 def _embedded(source: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
@@ -327,10 +353,11 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
             carried = tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")).get("project")
             if isinstance(carried, dict):
                 carried_projects.append(carried)
-                libraries[_normalized(name)] = {
-                    _normalized(extra): requirements(items)
-                    for extra, items in _setting(carried, "optional-dependencies").items()
-                }
+                # A marker-specific source carries several copies; a copy's extras may differ.
+                for extra, items in _setting(carried, "optional-dependencies").items():
+                    libraries.setdefault(_normalized(name), {}).setdefault(
+                        _normalized(extra), [],
+                    ).extend(requirements(items))
 
     def outside(
         requirement: Any, mandatory: bool, followed: frozenset[tuple[str, str]] = frozenset(),
