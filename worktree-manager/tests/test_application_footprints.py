@@ -118,6 +118,7 @@ def source_tree(root: Path, rows: list[tuple[str, str]]) -> Path:
 
 
 def opt_in(value: str | None) -> None:
+    # The autouse isolate_home fixture points Path.home() into tmp_path.
     selector = Path.home() / ".copilot-extensions" / "install-footprint"
     if value is None:
         selector.unlink(missing_ok=True)
@@ -763,6 +764,16 @@ def test_source_plan_refuses_an_unqualified_app_before_copy(
     assert not target.exists()
 
 
+def test_source_plan_names_the_runtime_source_declaration_when_it_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = source_tree(tmp_path, [("example", "1.0.0")])
+    declaration = tree / "apps" / "example" / "runtime-source.json"
+    monkeypatch.setattr(footprints, "_DECLARATION_LIMIT", declaration.stat().st_size - 1)
+    with pytest.raises(ValueError, match="runtime source declaration exceeds its"):
+        footprints.plan_source(tree, tmp_path / "installed")
+
+
 @pytest.mark.parametrize("selector", [None, "legacy\n", "unknown"])
 def test_source_install_requires_the_new_footprint_opt_in(
     tmp_path: Path, selector: str | None, capsys: pytest.CaptureFixture[str],
@@ -771,7 +782,10 @@ def test_source_install_requires_the_new_footprint_opt_in(
     tree = source_tree(tmp_path, [("example", "1.0.0")])
     target = tmp_path / "installed"
     assert footprints.main([str(tree), "--source", "--apps-root", str(target)]) == 1
-    assert "footprint" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "footprint" in error
+    if selector == "unknown":
+        assert "found b'unknown'" in error
     assert not target.exists()
     opt_in("new\n")
     assert footprints.main([str(tree), "--source", "--apps-root", str(target)]) == 0

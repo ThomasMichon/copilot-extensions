@@ -106,7 +106,7 @@ def _read_footprint(directory: Path) -> bytes:
 def _read_declaration(directory: Path, name: str = "application.json") -> bytes:
     return _read(
         directory / name, limit=_DECLARATION_LIMIT,
-        label="application declaration",
+        label="runtime source declaration" if name == _SOURCE_DECLARATION else "application declaration",
     )
 
 
@@ -248,7 +248,9 @@ def _require_opt_in() -> None:
             "source-form application installation is opt-in: write 'new' to "
             f"{path} (the legacy installation remains the default)"
         )
-    raise ValueError(f"invalid install footprint selector {path}: expected 'new' or 'legacy'")
+    raise ValueError(
+        f"invalid install footprint selector {path}: expected 'new' or 'legacy', found {value!r}"
+    )
 
 
 def plan_source(
