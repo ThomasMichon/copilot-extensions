@@ -1,5 +1,5 @@
 {
-  "comment": "The shared SSH manager can build a self-contained stdio SSH command for an external owner such as a Session Host: it never rides the caller's ControlMaster, owns only the forwards it is given (refusing any listener the connection or its SSH profile already binds), and exits when a required forward cannot be established.",
+  "comment": "The shared SSH manager can build a self-contained stdio SSH command for an external owner such as a Session Host: it never rides the caller's ControlMaster, owns only the forwards it is given (refusing any listener the connection already binds), exits when a required forward cannot be established, and is verified against OpenSSH's effective configuration so a profile, Include or Match block cannot add, clear or multiplex its forwards.",
   "changes": [
     {
       "plugin": "agent-bridge",

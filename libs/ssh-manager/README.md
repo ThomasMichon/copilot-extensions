@@ -100,17 +100,29 @@ client disables the ControlMaster (`ControlMaster=no`, `ControlPath=none`), so
 it survives `disconnect_all`, and owns exactly the `port_forwards` it is given,
 never the connection's own. A forward whose listener the connection already
 binds (same flag and port or socket, whatever the bind address) raises
-`ValueError`, as does a profile that declares its own
-`LocalForward`/`RemoteForward`/`DynamicForward`, because the duplicate bind
-would fail and leave the client riding the manager's listener only until
-`disconnect_all`. `ExitOnForwardFailure=yes` ends the client when a forward
-cannot be established, so it never runs without one; callers choose listeners
-that are free on the far side and tell the far side where they are.
+`ValueError`, because the duplicate bind would fail and leave the client
+riding the manager's listener only until `disconnect_all`. The client also
+forces `ExitOnForwardFailure=yes` and `ClearAllForwardings=no` ahead of every
+profile option, so it ends when a forward cannot be established and a profile
+cannot clear the requested forwards.
+
+The final command line (including any Windows profile resolution) is then
+checked against the configuration OpenSSH itself resolves for it (`ssh -G`,
+run locally without connecting). The client is refused with `ValueError`
+unless that effective configuration binds exactly the requested forwards --
+no forward added by the configuration file, an `Include` or a `Match` block,
+and none missing -- disables multiplexing, keeps forwards and forward-failure
+exits, and stays a foreground stdio session. A configuration OpenSSH cannot
+resolve is refused too. `ssh -G` evaluates `Match exec` commands, as the
+client itself would. Callers choose listeners that are free on the far side
+and tell the far side where they are.
 `ssh_manager.forward_ownership.forward_listener(spec)` returns the `(flag, port
-or socket)` a forward binds. On Windows, a route that needs the in-process
-proxy broker (a `ProxyCommand` or `ProxyJump`) raises `RuntimeError` rather
-than silently dropping the proxy, because an externally owned client cannot
-reach a broker in this process.
+or socket)` a forward binds, or `None` for a form it cannot read. On Windows, a
+route that needs the in-process proxy broker (a `ProxyCommand` or `ProxyJump`)
+raises `RuntimeError` rather than silently dropping the proxy, because an
+externally owned client cannot reach a broker in this process.
+`ssh_manager.config_sources.resolve_effective_config(argv, env=..., timeout=...)`
+returns the `ssh -G` key/value pairs for an exact command line.
 
 `SSHProfileSource` raises the public `SSHProfileResolutionError` when OpenSSH
 is absent, rejects the selected profile, or returns no effective configuration.
