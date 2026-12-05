@@ -747,6 +747,18 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
 
     async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         self = cast("SessionManager", self)
+        if getattr(rec, "boundary", None) == "ssh" or endpoint.get("kind") == "ssh":
+            # Mesh machines are persistent, so their PIDs are never signalled:
+            # the Host is asked to terminate its own child and exit is verified
+            # read-only. Anything uncertain stays inconclusive.
+            from .session_host.ssh_spawner import stop_mesh_host_record
+
+            confirmed = await stop_mesh_host_record(rec, endpoint)
+            if confirmed:
+                self._set_container_launch_pending(rec.session_id, False)
+                self._release_container_lock(rec.session_id)
+                self._release_unprotected_codespace_lock(rec.session_id)
+            return confirmed
         from ssh_manager import ConnectionManager, SSHConfig
 
         from .session_host.endpoints import ssh_config_from_endpoint
