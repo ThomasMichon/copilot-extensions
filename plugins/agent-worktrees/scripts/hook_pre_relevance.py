@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from typing import Any
 
 
 _READ_TOOLS = frozenset({"view", "rg", "glob"})
@@ -20,7 +22,7 @@ _GUARDS = (
 )
 
 
-def is_irrelevant(payload: dict, contextual: bool, load_guard) -> bool:
+def is_irrelevant(payload: dict[str, Any], contextual: bool, load_guard: Callable[[str], Any]) -> bool:
     # Cell admission and uncertain input retain the original policy path.
     if contextual or not isinstance(payload, dict):
         return False
