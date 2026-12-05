@@ -8,7 +8,9 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any, Callable, cast
 from urllib.error import URLError
+from urllib.request import Request
 
 import pytest
 
@@ -25,7 +27,7 @@ EVALUATION = "11111111-1111-1111-1111-111111111111"
 AT = "2026-10-18T01:00:00.1234567Z"
 
 
-def policy():
+def policy() -> dict[str, Any]:
     return {
         "evaluationId": EVALUATION, "startedDate": AT, "status": "rejected",
         "configuration": {"id": 12, "revision": 1, "isEnabled": True,
@@ -35,7 +37,7 @@ def policy():
     }
 
 
-def thread():
+def thread() -> dict[str, Any]:
     return {
         "id": 7, "status": "active", "lastUpdatedDate": AT,
         "pullRequestThreadContext": {"iterationContext": {
@@ -47,57 +49,57 @@ def thread():
 
 
 class Fake:
-    def __init__(self):
-        self.metadata = {"status": "active", "repository": {
+    def __init__(self) -> None:
+        self.metadata: dict[str, Any] = {"status": "active", "repository": {
             "id": "repo-guid", "name": "repository", "project": {"id": "project-guid", "name": "Project"}},
             "targetRefName": "refs/heads/main",
             "lastMergeSourceCommit": {"commitId": HEAD}}
         self.policies = [policy()]
         self.discussions = [thread()]
-        self.writes = []
+        self.writes: list[tuple[Any, ...]] = []
         self.policy_reads = 0
-        self.before_policy_read = None
+        self.before_policy_read: Callable[[Fake], None] | None = None
         self.fail = ""
         self.incomplete = False
-        self.after_comment = None
-        self.live_configs = None
+        self.after_comment: Callable[[Fake], object] | None = None
+        self.live_configs: list[dict[str, Any]] | None = None
 
-    def pr(self):
+    def pr(self) -> dict[str, Any]:
         return deepcopy(self.metadata)
 
-    def evaluations(self, *args):
+    def evaluations(self, *args: object) -> Collection:
         self.policy_reads += 1
         if self.before_policy_read:
             self.before_policy_read(self)
         return Collection(tuple(deepcopy(self.policies)))
 
-    def threads(self):
+    def threads(self) -> Collection:
         return Collection(tuple(deepcopy(self.discussions)), "incomplete" if self.incomplete else "")
 
-    def configurations(self, *args):
+    def configurations(self, *args: object) -> Collection:
         if self.live_configs is not None:
             return Collection(tuple(deepcopy(self.live_configs)))
         configs = {row["configuration"]["id"]: deepcopy(row["configuration"]) for row in self.policies}
         return Collection(tuple(configs.values()))
 
-    def iterations(self):
+    def iterations(self) -> Collection:
         return Collection(({"id": 1}, {"id": 2}, {"id": 3}))
 
-    def requeue_evaluation(self, evaluation):
+    def requeue_evaluation(self, evaluation: str) -> None:
         self.writes.append(("evaluation", evaluation, {"status": "queued"}))
         if self.fail == "evaluation":
             raise RuntimeError("uncertain")
         next(row for row in self.policies if row["evaluationId"] == evaluation)["status"] = "queued"
 
-    def evidence_thread(self, text):
+    def evidence_thread(self, text: str) -> dict[str, Any]:
         self.writes.append(("evidence", text))
         if self.fail == "evidence":
             raise RuntimeError("uncertain")
-        note = {"id": 8, "status": "closed", "comments": [{"id": 1, "content": text}]}
+        note: dict[str, Any] = {"id": 8, "status": "closed", "comments": [{"id": 1, "content": text}]}
         self.discussions.append(note)
         return note
 
-    def reply_comment(self, tid, parent, text):
+    def reply_comment(self, tid: int, parent: int, text: str) -> None:
         self.writes.append(("reply", tid, parent, text))
         row = self.discussions[0]
         row["comments"].append({"id": 4, "parentCommentId": parent, "author": {"id": "operator"},
@@ -108,7 +110,7 @@ class Fake:
         if self.fail == "reply":
             raise RuntimeError("response lost after POST")
 
-    def thread_status(self, tid, status):
+    def thread_status(self, tid: int, status: str) -> None:
         self.writes.append(("status", tid, status))
         if self.fail == "status":
             raise RuntimeError("response lost before PATCH")
@@ -116,7 +118,7 @@ class Fake:
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path: Path) -> tuple[Remediator, Fake, Path]:
     fake = Fake()
     provider = SimpleNamespace(_split_repo=lambda repo: repo.split("/", 1))
     operation = Remediator(provider, "Project/repository", 42, api_base="https://dev.azure.com/example",
@@ -125,7 +127,7 @@ def setup(tmp_path):
     return operation, fake, tmp_path
 
 
-def test_existing_evaluation_only_and_once_per_target_head(setup):
+def test_existing_evaluation_only_and_once_per_target_head(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     assert op.requeue("validation", expected_head=HEAD, reason="expired")["state"] == "verified"
     assert fake.writes == [("evaluation", EVALUATION, {"status": "queued"})]
@@ -136,10 +138,57 @@ def test_existing_evaluation_only_and_once_per_target_head(setup):
     assert len(fake.writes) == 1
 
 
+def test_expired_requeue_is_once_per_expired_build(setup: tuple[Remediator, Fake, Path]) -> None:
+    op, fake, _ = setup
+    fake.policies[0]["context"]["buildId"] = 100
+    assert op.requeue("12", expected_head=HEAD, reason="expired")["state"] == "verified"
+    fake.policies[0]["status"] = "rejected"
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    # The requeued build passed, then expired again while waiting for review.
+    fake.policies[0]["context"]["buildId"] = 101
+    assert op.requeue("12", expected_head=HEAD, reason="expired")["state"] == "verified"
+    assert len(fake.writes) == 2
+    fake.policies[0].update(status="rejected")
+    fake.policies[0]["context"].update(buildId=102, isExpired=False)
+    op.requeue("12", expected_head=HEAD, reason="flaky",
+               evidence="The agent disconnected before execution; logs confirm a transient outage.")
+    fake.policies[0].update(status="rejected")
+    fake.policies[0]["context"].update(buildId=103)
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="flaky",
+                   evidence="The agent disconnected before execution; logs confirm a transient outage.")
+    # The flaky marker covers the whole head, so a later expiry is refused too.
+    fake.policies[0].update(status="rejected", evaluationId="33333333-3333-3333-3333-333333333333")
+    fake.policies[0]["context"].update(buildId=104, isExpired=True)
+    with pytest.raises(RemediationError, match="marker"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert [w[0] for w in fake.writes] == ["evaluation", "evaluation", "evidence", "evaluation"]
+
+
+def test_per_build_key_respects_legacy_per_head_record(setup: tuple[Remediator, Fake, Path]) -> None:
+    op, fake, _ = setup
+    assert op.requeue("12", expected_head=HEAD, reason="expired")["state"] == "verified"
+    fake.policies[0]["status"] = "rejected"
+    fake.policies[0]["context"]["buildId"] = 100
+    with pytest.raises(RemediationError, match="consumed"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert len(fake.writes) == 1
+
+
+@pytest.mark.parametrize("build", ["100", 0, True])
+def test_invalid_build_identity_fails_without_write(setup: tuple[Remediator, Fake, Path], build: object) -> None:
+    op, fake, _ = setup
+    fake.policies[0]["context"]["buildId"] = build
+    with pytest.raises(RemediationError, match="build identity"):
+        op.requeue("12", expected_head=HEAD, reason="expired")
+    assert not fake.writes
+
+
 @pytest.mark.parametrize("optional_id", [11, 13])
 @pytest.mark.parametrize("optional_first", [False, True])
 @pytest.mark.parametrize("selector", ["12", "validation"])
-def test_selected_build_ignores_unrelated_optional_policy(setup, optional_id, optional_first, selector):
+def test_selected_build_ignores_unrelated_optional_policy(setup: tuple[Remediator, Fake, Path], optional_id: int, optional_first: bool, selector: str) -> None:
     op, fake, _ = setup
     required = fake.policies[0]
     optional = deepcopy(required)
@@ -155,7 +204,7 @@ def test_selected_build_ignores_unrelated_optional_policy(setup, optional_id, op
 
 
 @pytest.mark.parametrize("optional_first", [False, True])
-def test_required_optional_shared_name_is_ambiguous_before_eligibility(setup, optional_first):
+def test_required_optional_shared_name_is_ambiguous_before_eligibility(setup: tuple[Remediator, Fake, Path], optional_first: bool) -> None:
     op, fake, _ = setup
     required = fake.policies[0]
     optional = deepcopy(required)
@@ -183,7 +232,7 @@ def test_required_optional_shared_name_is_ambiguous_before_eligibility(setup, op
     lambda row: row["configuration"].update(type={"id": "human", "displayName": "Minimum approval"}),
     lambda row: row.update(startedDate="2026-10-18"),
 ])
-def test_ineligible_policy_fails_without_write(setup, edit):
+def test_ineligible_policy_fails_without_write(setup: tuple[Remediator, Fake, Path], edit: Callable[[dict[str, Any]], object]) -> None:
     op, fake, _ = setup
     edit(fake.policies[0])
     with pytest.raises((RemediationError, ValueError)):
@@ -191,7 +240,7 @@ def test_ineligible_policy_fails_without_write(setup, edit):
     assert not fake.writes
 
 
-def test_latest_fractional_offset_evaluation(setup):
+def test_latest_fractional_offset_evaluation(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     stale = deepcopy(fake.policies[0])
     stale["startedDate"] = "2026-10-18T03:00:00.100000+02:00"
@@ -202,7 +251,7 @@ def test_latest_fractional_offset_evaluation(setup):
 
 
 @pytest.mark.parametrize("change", ["disabled", "revision", "missing", "optional", "type", "duplicate"])
-def test_live_configuration_required(setup, change):
+def test_live_configuration_required(setup: tuple[Remediator, Fake, Path], change: str) -> None:
     op, fake, _ = setup
     native = deepcopy(fake.policies[0]["configuration"])
     fake.live_configs = [native]
@@ -223,7 +272,7 @@ def test_live_configuration_required(setup, change):
     assert not fake.writes
 
 
-def test_ambiguous_policy_name_and_equal_timestamp(setup):
+def test_ambiguous_policy_name_and_equal_timestamp(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     second = deepcopy(fake.policies[0])
     second["configuration"]["id"] = 13
@@ -238,9 +287,9 @@ def test_ambiguous_policy_name_and_equal_timestamp(setup):
 
 
 @pytest.mark.parametrize("change", ["head", "evaluation", "config", "expiry", "lifecycle"])
-def test_immediate_revalidation_consumes_without_patch(setup, change):
+def test_immediate_revalidation_consumes_without_patch(setup: tuple[Remediator, Fake, Path], change: str) -> None:
     op, fake, root = setup
-    def move(f):
+    def move(f: Fake) -> None:
         if f.policy_reads == 2:
             if change == "head":
                 f.metadata["lastMergeSourceCommit"]["commitId"] = "b" * 40
@@ -261,7 +310,7 @@ def test_immediate_revalidation_consumes_without_patch(setup, change):
 
 @pytest.mark.parametrize("state,expired", [("running", False), ("queued", False), ("broken", False),
                                           ("approved", False), ("rejected", True)])
-def test_flaky_ineligible_states(setup, state, expired):
+def test_flaky_ineligible_states(setup: tuple[Remediator, Fake, Path], state: str, expired: bool) -> None:
     op, fake, _ = setup
     fake.policies[0].update(status=state)
     fake.policies[0]["context"]["isExpired"] = expired
@@ -270,7 +319,7 @@ def test_flaky_ineligible_states(setup, state, expired):
     assert not fake.writes
 
 
-def test_flaky_evidence_closed_thread_then_patch(setup):
+def test_flaky_evidence_closed_thread_then_patch(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     fake.policies[0]["context"]["isExpired"] = False
     for evidence in ("", "x" * 20, "!" * 80):
@@ -283,23 +332,23 @@ def test_flaky_evidence_closed_thread_then_patch(setup):
     assert fake.discussions[-1]["status"] == "closed"
 
 
-def test_oldest_integer_marker_wins_racing_flaky_reservation(setup):
+def test_oldest_integer_marker_wins_racing_flaky_reservation(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     fake.policies[0]["context"]["isExpired"] = False
     original = fake.evidence_thread
-    def competing(text):
+    def competing(text: str) -> dict[str, Any]:
         note = original(text)
         fake.discussions.append({"id": 2, "status": "closed",
                                  "comments": [{"id": 1, "content": text}]})
         return note
-    fake.evidence_thread = competing
+    setattr(fake, "evidence_thread", competing)
     with pytest.raises(RemediationError, match="Earlier"):
         op.requeue("12", expected_head=HEAD, reason="flaky",
                    evidence="Confirmed agent outage before any task execution began on this run.")
     assert [w[0] for w in fake.writes] == ["evidence"]
 
 
-def test_legacy_marker_and_incomplete_read_refuse(setup):
+def test_legacy_marker_and_incomplete_read_refuse(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     fake.discussions[0]["comments"][0]["content"] += "\n<!-- watch_pr:requeue 12@aaaaaaaaaaaa -->"
     with pytest.raises(RemediationError, match="marker"):
@@ -310,7 +359,7 @@ def test_legacy_marker_and_incomplete_read_refuse(setup):
     assert not fake.writes
 
 
-def test_corrupt_and_interrupted_ledger(setup):
+def test_corrupt_and_interrupted_ledger(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, root = setup
     _, target, _ = op.active()
     ledger = Ledger(target, state_dir=root)
@@ -332,11 +381,11 @@ def test_corrupt_and_interrupted_ledger(setup):
         op.requeue("12", expected_head=HEAD, reason="expired")
 
 
-def test_local_concurrent_calls_only_one_patch(setup):
+def test_local_concurrent_calls_only_one_patch(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
-    def run(_):
+    def run(_: int) -> str:
         try:
-            return op.requeue("12", expected_head=HEAD, reason="expired")["state"]
+            return cast(str, op.requeue("12", expected_head=HEAD, reason="expired")["state"])
         except RemediationError:
             return "refused"
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -344,7 +393,7 @@ def test_local_concurrent_calls_only_one_patch(setup):
     assert len(fake.writes) == 1
 
 
-def test_os_lock_serializes_independent_processes(tmp_path):
+def test_os_lock_serializes_independent_processes(tmp_path: Path) -> None:
     import agent_worktrees
     code = """
 import sys
@@ -372,7 +421,7 @@ except RemediationError:
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(Path(agent_worktrees.__file__).parent.parent),
                                         str(Path(__file__).parent), env.get("PYTHONPATH", "")))
-    def run(_):
+    def run(_: int) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-c", code, str(tmp_path)], env=env,
                               capture_output=True, text=True, timeout=20,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -382,7 +431,7 @@ except RemediationError:
     assert (tmp_path / "native-writes").read_text().splitlines() == ["PATCH"]
 
 
-def test_ledger_scope_full_head_and_full_target(setup):
+def test_ledger_scope_full_head_and_full_target(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     op.requeue("12", expected_head=HEAD, reason="expired")
     new_head = "a" * 12 + "b" * 28
@@ -396,13 +445,13 @@ def test_ledger_scope_full_head_and_full_target(setup):
     assert len(fake.writes) == 3
 
 
-def reply_args(fake):
+def reply_args(fake: Fake) -> dict[str, Any]:
     return {"text": "Clarified; the original text stays intact.\n",
             "expected_thread": thread_fingerprint(fake.discussions[0]), "idempotency_key": "fix:round-2",
             "status": "fixed"}
 
 
-def test_reply_round_binding_source_push_allowed_and_dedup(setup):
+def test_reply_round_binding_source_push_allowed_and_dedup(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, root = setup
     args = reply_args(fake)
     fake.metadata["lastMergeSourceCommit"]["commitId"] = "b" * 40
@@ -422,7 +471,7 @@ def test_reply_round_binding_source_push_allowed_and_dedup(setup):
 
 
 @pytest.mark.parametrize("field", ["text", "author", "round", "date", "parent"])
-def test_thread_fingerprint_freshness(setup, field):
+def test_thread_fingerprint_freshness(setup: tuple[Remediator, Fake, Path], field: str) -> None:
     op, fake, _ = setup
     args = reply_args(fake)
     row = fake.discussions[0]
@@ -442,7 +491,7 @@ def test_thread_fingerprint_freshness(setup, field):
 
 
 @pytest.mark.parametrize("change", ["round", "author", "date", "vote", "deleted", "parent", "incomplete"])
-def test_missing_native_discussion_evidence_refuses(setup, change):
+def test_missing_native_discussion_evidence_refuses(setup: tuple[Remediator, Fake, Path], change: str) -> None:
     op, fake, _ = setup
     args = reply_args(fake)
     row = fake.discussions[0]
@@ -467,7 +516,7 @@ def test_missing_native_discussion_evidence_refuses(setup, change):
 
 
 @pytest.mark.parametrize("failure", ["reply", "status"])
-def test_reply_uncertain_partial_reconciles_no_post(setup, failure):
+def test_reply_uncertain_partial_reconciles_no_post(setup: tuple[Remediator, Fake, Path], failure: str) -> None:
     op, fake, _ = setup
     args = reply_args(fake)
     fake.fail = failure
@@ -479,7 +528,7 @@ def test_reply_uncertain_partial_reconciles_no_post(setup, failure):
     assert len(fake.writes) == count
 
 
-def test_reply_unknown_absent_readback_no_retry(setup):
+def test_reply_unknown_absent_readback_no_retry(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     args = reply_args(fake)
     fake.fail = "reply"
@@ -491,7 +540,7 @@ def test_reply_unknown_absent_readback_no_retry(setup):
     assert len(fake.writes) == 1
 
 
-def test_reply_concurrent_edit_never_resolves(setup):
+def test_reply_concurrent_edit_never_resolves(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, _ = setup
     args = reply_args(fake)
     fake.after_comment = lambda f: f.discussions[0]["comments"][0].update(content="Reviewer edited")
@@ -500,7 +549,7 @@ def test_reply_concurrent_edit_never_resolves(setup):
     assert [w[0] for w in fake.writes] == ["reply"]
 
 
-def test_reply_cross_venue_marker_reconciles_and_collision_refuses(setup):
+def test_reply_cross_venue_marker_reconciles_and_collision_refuses(setup: tuple[Remediator, Fake, Path]) -> None:
     op, fake, root = setup
     args = reply_args(fake)
     op.reply(7, **args)
@@ -513,18 +562,18 @@ def test_reply_cross_venue_marker_reconciles_and_collision_refuses(setup):
         op.reply(7, **{**args, "text": "Changed"})
 
 
-def test_fixed_transport_endpoints_no_build_creation():
-    requests = []
+def test_fixed_transport_endpoints_no_build_creation() -> None:
+    requests: list[Request] = []
     class Response:
         status = 200
-        def __enter__(self):
+        def __enter__(self) -> "Response":
             return self
-        def __exit__(self, *args):
+        def __exit__(self, *args: object) -> None:
             pass
-        def read(self, limit):
+        def read(self, limit: int) -> bytes:
             return b"{}"
     class Opener:
-        def open(self, request, timeout):
+        def open(self, request: Request, timeout: float) -> Response:
             requests.append(request)
             return Response()
     provider = SimpleNamespace(_split_repo=lambda repo: repo.split("/", 1),
@@ -534,23 +583,23 @@ def test_fixed_transport_endpoints_no_build_creation():
     reader.requeue_evaluation(EVALUATION)
     assert requests[0].method == "PATCH"
     assert requests[0].full_url.endswith("/policy/evaluations/" + EVALUATION + "?api-version=7.1-preview.1")
-    assert json.loads(requests[0].data) == {"status": "queued"}
+    assert json.loads(cast(bytes, requests[0].data)) == {"status": "queued"}
     reader.reply_comment(7, 3, "unchanged")
     reader.thread_status(7, "byDesign")
     reader.evidence_thread("operator evidence")
     assert all("/build/" not in req.full_url and "/reviewers" not in req.full_url for req in requests)
-    assert json.loads(requests[1].data)["parentCommentId"] == 3
+    assert json.loads(cast(bytes, requests[1].data))["parentCommentId"] == 3
     with pytest.raises(ValueError):
         reader.requeue_evaluation("../../build/builds")
     class Failed:
-        def open(self, *args, **kwargs):
+        def open(self, *args: object, **kwargs: object) -> Response:
             raise URLError("no network")
     reader.opener = Failed()
     with pytest.raises(Exception, match="unknown"):
         reader.requeue_evaluation(EVALUATION)
 
 
-def test_cli_dispatch_unknown_and_unsupported_provider(monkeypatch, capsys):
+def test_cli_dispatch_unknown_and_unsupported_provider(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from agent_worktrees.pr_remediation_cli import dispatch
     from agent_worktrees import pr_config, pr_read_context
     assert dispatch(["threads"]) is None
@@ -564,20 +613,22 @@ def test_cli_dispatch_unknown_and_unsupported_provider(monkeypatch, capsys):
     assert "unsupported" in capsys.readouterr().out
 
 
-def test_cli_binding_account_input_and_partial_exit(setup, monkeypatch, capsys, tmp_path):
+def test_cli_binding_account_input_and_partial_exit(setup: tuple[Remediator, Fake, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     from agent_worktrees.pr_remediation_cli import dispatch
     from agent_worktrees import pr_config, pr_read_context, providers
     op, fake, _ = setup
-    seen = []
+    seen: list[tuple[str, object]] = []
     binding = SimpleNamespace(provider="azure-devops", api_base="https://dev.azure.com/example")
     monkeypatch.setattr(pr_read_context, "load_read_config", lambda path: "caller-config")
     monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
                         lambda config, slug: SimpleNamespace(resolved=True,
                             repo_config=SimpleNamespace(pr=binding)))
     monkeypatch.setattr(providers, "get_provider", lambda provider: "native-provider")
-    monkeypatch.setattr(providers, "account_token_for_slug",
-                        lambda slug, pr: seen.append((slug, pr)) or "memory-only")
-    def factory(provider, repo, number, **kwargs):
+    def account_token(slug: str, pr: object) -> str:
+        seen.append((slug, pr))
+        return "memory-only"
+    monkeypatch.setattr(providers, "account_token_for_slug", account_token)
+    def factory(provider: object, repo: str, number: int, **kwargs: Any) -> Remediator:
         assert provider == "native-provider"
         assert repo == "Project/repository" and number == 42
         assert kwargs["token"] == "memory-only"

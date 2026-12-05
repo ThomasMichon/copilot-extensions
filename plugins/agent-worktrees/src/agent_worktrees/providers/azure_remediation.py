@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from pathlib import Path
+from typing import Any, Protocol, cast
 from urllib.request import Request
 from uuid import UUID
 
 from ..pr_ado_remediation import Ledger, RemediationError, digest
 from .azure_observation import BUILD_POLICY, current_evaluations, instant, property_value, validate_target
-from .azure_observation_reads import AdoReader, MAX_RESPONSE_BYTES
+from .azure_observation_reads import AdoReader, Collection, MAX_RESPONSE_BYTES
 from .base import ProviderError
+
+JsonRow = dict[str, Any]
+PolicySelection = tuple[str, str, str, str, str, int | None]
 
 
 STATUSES = ("fixed", "wontFix", "byDesign", "closed", "pending")
@@ -24,28 +31,50 @@ class AdoWriteRejected(ProviderError):
     """The selected status request was authoritatively rejected, not lost."""
 
 
-def positive(value, label):
+class _LockedLedger(Protocol):
+    records: dict[str, JsonRow]
+
+    def locked(self) -> AbstractContextManager[_LockedLedger]: ...
+
+    def consume(self, key: str, request_hash: str, **metadata: Any) -> None: ...
+
+    def update(self, key: str, **fields: Any) -> None: ...
+
+
+def _property_value(properties: object, key: str) -> Any:
+    return cast(Callable[[object, str], Any], property_value)(properties, key)
+
+
+def _current_evaluations(rows: Iterable[JsonRow]) -> tuple[JsonRow, ...]:
+    return cast(Callable[[Iterable[JsonRow]], tuple[JsonRow, ...]], current_evaluations)(rows)
+
+
+def _validate_target(pr: JsonRow, provider: Any, repo: str) -> JsonRow:
+    return cast(Callable[[JsonRow, Any, str], JsonRow], validate_target)(pr, provider, repo)
+
+
+def positive(value: object, label: str) -> int:
     if type(value) is not int or value <= 0:
         raise RemediationError(label + " is unavailable")
     return value
 
 
-def full_sha(value):
+def full_sha(value: object) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", value):
         raise RemediationError("A full source commit SHA is required")
     return value.lower()
 
 
-def complete(collection):
+def complete(collection: Collection) -> tuple[JsonRow, ...]:
     if not collection.complete:
         raise RemediationError("Complete native read required: " + collection.error)
     return collection.records
 
 
-def thread_fingerprint(thread):
+def thread_fingerprint(thread: JsonRow) -> str:
     """Full native thread revision, including native iteration and author evidence."""
     positive(thread.get("id"), "Thread identity")
-    if property_value(thread.get("properties") or {}, "CodeReviewThreadType") == "VoteUpdate":
+    if _property_value(thread.get("properties") or {}, "CodeReviewThreadType") == "VoteUpdate":
         raise RemediationError("Vote threads are not discussion remediation targets")
     comments = thread.get("comments")
     if (not isinstance(comments, list) or not comments
@@ -56,7 +85,7 @@ def thread_fingerprint(thread):
                                     "active", "fixed", "wontFix", "closed", "byDesign", "pending",
                                     1, 2, 3, 4, 5, 6):
         raise RemediationError("Thread status evidence is unavailable")
-    seen = set()
+    seen: set[int] = set()
     for comment in comments:
         if not isinstance(comment, dict):
             raise RemediationError("Comment evidence is invalid")
@@ -84,7 +113,8 @@ def thread_fingerprint(thread):
 
 
 class AdoMutator(AdoReader):
-    def _write(self, method, url, payload, *, authoritative_rejection=False):
+    def _write(self, method: str, url: str, payload: JsonRow, *,
+               authoritative_rejection: bool = False) -> JsonRow:
         remaining = self.deadline - self.clock()
         if remaining <= 0:
             raise ProviderError("ADO remediation budget exhausted; outcome must be reconciled")
@@ -115,32 +145,33 @@ class AdoMutator(AdoReader):
             raise ProviderError("ADO remediation response has invalid shape; reconcile outcome")
         return value
 
-    def requeue_evaluation(self, evaluation):
+    def requeue_evaluation(self, evaluation: str) -> JsonRow:
         evaluation = str(UUID(evaluation))
         return self._write("PATCH", self.project_base + "/policy/evaluations/"
                            + evaluation + "?api-version=7.1-preview.1", {"status": "queued"})
 
-    def evidence_thread(self, text):
+    def evidence_thread(self, text: str) -> JsonRow:
         return self._write("POST", self.base + "/threads?api-version=7.1", {
             "status": "closed",
             "comments": [{"parentCommentId": 0, "content": text, "commentType": 1}],
         })
 
-    def reply_comment(self, thread, parent, text):
+    def reply_comment(self, thread: int, parent: int, text: str) -> JsonRow:
         positive(thread, "Thread identity")
         positive(parent, "Parent comment identity")
         return self._write("POST", self.base + f"/threads/{thread}/comments?api-version=7.1", {
             "parentCommentId": parent, "content": text, "commentType": 1,
         })
 
-    def thread_status(self, thread, status, *, authoritative_rejection=False):
+    def thread_status(self, thread: int, status: str, *,
+                      authoritative_rejection: bool = False) -> JsonRow:
         positive(thread, "Thread identity")
         if status not in STATUSES:
             raise RemediationError("Unsupported native thread status")
         return self._write("PATCH", self.base + f"/threads/{thread}?api-version=7.1",
                            {"status": status}, authoritative_rejection=authoritative_rejection)
 
-    def reopen_thread(self, thread, *, authoritative_rejection=False):
+    def reopen_thread(self, thread: int, *, authoritative_rejection: bool = False) -> JsonRow:
         """Reopen only a selected discussion without expanding legacy status choices."""
         positive(thread, "Thread identity")
         return self._write("PATCH", self.base + f"/threads/{thread}?api-version=7.1",
@@ -148,20 +179,21 @@ class AdoMutator(AdoReader):
 
 
 class Remediator:
-    def __init__(self, provider, repo, number, *, api_base, token, state_dir=None,
-                 reader_factory=AdoMutator):
+    def __init__(self, provider: Any, repo: str, number: int, *, api_base: str, token: str | None,
+                 state_dir: Path | None = None,
+                 reader_factory: Callable[..., Any] = AdoMutator) -> None:
         positive(number, "PR number")
         self.provider, self.repo, self.number = provider, repo, number
-        self.reader = reader_factory(provider, repo, number, api_base, token)
+        self.reader: Any = reader_factory(provider, repo, number, api_base, token)
         self.state_dir = state_dir
         self.endpoint = api_base.rstrip("/").casefold()
         parsed = urlsplit(api_base)
         if parsed.username or parsed.password:
             raise RemediationError("Endpoint must not contain credentials")
 
-    def target(self) -> tuple[dict, str, str]:
-        pr = self.reader.pr()
-        project = validate_target(pr, self.provider, self.repo)
+    def target(self) -> tuple[JsonRow, str, str]:
+        pr: JsonRow = self.reader.pr()
+        project = _validate_target(pr, self.provider, self.repo)
         repository = pr.get("repository") or {}
         if not project.get("id") or not repository.get("id"):
             raise RemediationError("Canonical project/repository identity is unavailable")
@@ -169,29 +201,29 @@ class Remediator:
                          str(repository["id"]).casefold(), self.number])
         return pr, target, project["id"]
 
-    def active(self):
+    def active(self) -> tuple[JsonRow, str, str]:
         pr, target, project = self.target()
         if str(pr.get("status", "")).casefold() != "active":
             raise RemediationError("PR is not active")
         return pr, target, project
 
-    def ledger(self, target):
+    def ledger(self, target: str) -> _LockedLedger:
         return Ledger(target, state_dir=self.state_dir)
 
-    def threads(self):
+    def threads(self) -> tuple[JsonRow, ...]:
         rows = complete(self.reader.threads())
         ids = [positive(row.get("id"), "Thread identity") for row in rows]
         if len(set(ids)) != len(ids):
             raise RemediationError("Native thread identities are ambiguous")
         return rows
 
-    def policy(self, selector, expected_head, reason):
+    def policy(self, selector: str, expected_head: str, reason: str) -> PolicySelection:
         pr, target, project = self.active()
         head = full_sha((pr.get("lastMergeSourceCommit") or {}).get("commitId"))
         if head != full_sha(expected_head):
             raise RemediationError("Source head moved")
-        rows = current_evaluations(complete(self.reader.evaluations(project, self.number)))
-        matches = []
+        rows = _current_evaluations(complete(self.reader.evaluations(project, self.number)))
+        matches: list[JsonRow] = []
         for row in rows:
             cfg = row["configuration"]
             settings = cfg.get("settings") or {}
@@ -239,6 +271,9 @@ class Remediator:
                 raise RemediationError("Flaky recovery requires a rejected, non-expired evaluation")
         else:
             raise RemediationError("Unsupported requeue reason")
+        build = context.get("buildId")
+        if build is not None and (type(build) is not int or build <= 0):
+            raise RemediationError("Policy build identity is invalid")
         # Bracket the policy/configuration reads; do not PATCH a PR which moved
         # while those collections were being retrieved.
         latest, latest_target, _ = self.active()
@@ -246,25 +281,36 @@ class Remediator:
                 or full_sha((latest.get("lastMergeSourceCommit") or {}).get("commitId")) != head
                 or latest.get("targetRefName") != pr.get("targetRefName")):
             raise RemediationError("PR lifecycle, target or source moved during policy read")
-        return target, head, str(cfg["id"]), evaluation, digest(cfg)
+        return target, head, str(cfg["id"]), evaluation, digest(cfg), build
 
     @staticmethod
-    def marker_threads(rows, marker):
+    def marker_threads(rows: Iterable[JsonRow], marker: str) -> list[int]:
         return sorted(row["id"] for row in rows if any(
             marker in str(comment.get("content") or "")
             for comment in row.get("comments") or []))
 
-    def requeue(self, selector, *, expected_head, reason, evidence=""):
+    def requeue(self, selector: str, *, expected_head: str, reason: str,
+                evidence: str = "") -> JsonRow:
         if reason == "flaky" and (len(evidence.strip()) < 40
                                   or len(re.sub(r"\W", "", evidence)) < 30):
             raise RemediationError("Flaky recovery requires at least 40 characters of substantive evidence")
         selected = self.policy(selector, expected_head, reason)
-        target, head, policy, evaluation, _ = selected
-        key = "requeue:" + digest([head, policy])
+        target, head, policy, evaluation, _, build = selected
+        # Each expired build may be requeued once, so a requeued build that
+        # passes and later expires again on the same head can be requeued.
+        # Without a native build ID, expiry stays once per head and policy.
+        head_key = "requeue:" + digest([head, policy])
+        per_build = reason == "expired" and build is not None
+        key = ("requeue:" + digest([head, policy, "expired", build])
+               if per_build else head_key)
         marker = f"<!-- agent-worktrees:requeue {target} {policy}@{head} -->"
         legacy = f"<!-- watch_pr:requeue {policy}@{head[:12]} -->"
         with self.ledger(target).locked() as ledger:
             if key in ledger.records:
+                raise RemediationError("Requeue consumed locally; outcome requires read-only reconciliation")
+            # A ledger written before per-build keys holds this same evaluation
+            # under the per-head key; never issue it a second time.
+            if per_build and (ledger.records.get(head_key) or {}).get("evaluation_id") == evaluation:
                 raise RemediationError("Requeue consumed locally; outcome requires read-only reconciliation")
             rows = self.threads()
             if self.marker_threads(rows, marker) or self.marker_threads(rows, legacy):
@@ -286,7 +332,7 @@ class Remediator:
                     raise RemediationError("Policy configuration or evaluation moved")
                 self.reader.requeue_evaluation(evaluation)
                 pr, observed_target, project = self.active()
-                rows = current_evaluations(complete(self.reader.evaluations(project, self.number)))
+                rows = _current_evaluations(complete(self.reader.evaluations(project, self.number)))
                 verified = [row for row in rows if str((row.get("configuration") or {}).get("id")) == policy]
                 if (observed_target != target
                         or full_sha((pr.get("lastMergeSourceCommit") or {}).get("commitId")) != head
@@ -299,7 +345,7 @@ class Remediator:
                 ledger.update(key, state="unknown")
                 raise
 
-    def fresh_thread(self, thread):
+    def fresh_thread(self, thread: int) -> JsonRow:
         rows = self.threads()
         matches = [row for row in rows if row["id"] == thread]
         if len(matches) != 1:
@@ -316,7 +362,8 @@ class Remediator:
                 raise RemediationError("Discussion revision round is unavailable")
         return row
 
-    def reply(self, thread, *, text, expected_thread, idempotency_key, status=None):
+    def reply(self, thread: int, *, text: str, expected_thread: str, idempotency_key: str,
+              status: str | None = None) -> JsonRow:
         positive(thread, "Thread identity")
         if (not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 65536
                 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", idempotency_key)
