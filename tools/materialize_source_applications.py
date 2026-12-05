@@ -300,7 +300,8 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
     are emptied of that requirement, matching a prepared footprint that selects no extras; a base
     dependency on one, from the project or a library it copies, has no such fallback and refuses.
     A requirement also reaches a sibling through the extras it selects on a copied library, so those
-    are followed through the copied libraries' own extras.
+    are followed through the copied libraries' own extras, and through the application's own extras
+    when a base dependency selects them, since those extras are then part of the mandatory closure.
     """
     data = tomllib.loads(text)
     project = data["project"]
@@ -313,8 +314,14 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
             raise ValueError("application source requirements must be lists")
         return value
 
+    root_name = _normalized(str(project.get("name", "")))
     carried_projects: list[dict[str, Any]] = []
-    libraries: dict[str, dict[str, list[Any]]] = {}
+    libraries: dict[str, dict[str, list[Any]]] = {
+        root_name: {
+            _normalized(extra): requirements(items)
+            for extra, items in _setting(project, "optional-dependencies").items()
+        },
+    }
     for name, local in reached:
         if (local / "pyproject.toml").is_file():
             carried = tomllib.loads((local / "pyproject.toml").read_text(encoding="utf-8")).get("project")
@@ -325,8 +332,14 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
                     for extra, items in _setting(carried, "optional-dependencies").items()
                 }
 
-    def outside(requirement: Any, followed: frozenset[tuple[str, str]] = frozenset()) -> list[str]:
-        """First-party projects outside the closure that a requirement reaches, through selected extras."""
+    def outside(
+        requirement: Any, mandatory: bool, followed: frozenset[tuple[str, str]] = frozenset(),
+    ) -> list[str]:
+        """First-party projects outside the closure that a requirement reaches, through selected extras.
+
+        The application's own extras are trimmed, so a selection of one reaches a sibling only
+        from a base dependency, where it is part of the mandatory closure and trimming cannot help.
+        """
         match = re.match(
             r"\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[([^\]]*)\])?", str(requirement),
         )
@@ -335,19 +348,21 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
         name = _normalized(match.group(1))
         if name in first_party and name not in closure:
             return [name]
+        if name == root_name and not mandatory:
+            return []
         found: set[str] = set()
         for extra in (part.strip() for part in (match.group(2) or "").split(",")):
             key = (name, _normalized(extra))
             if extra and key not in followed:
                 for item in libraries.get(name, {}).get(key[1], []):
-                    found.update(outside(item, followed | {key}))
+                    found.update(outside(item, mandatory, followed | {key}))
         return sorted(found)
 
     # A copied library's own base dependencies are locked with the application's.
     base = list(requirements(project.get("dependencies", [])))
     for library in carried_projects:
         base += requirements(library.get("dependencies", []))
-    if blocked := sorted({name for item in base for name in outside(item)}):
+    if blocked := sorted({name for item in base for name in outside(item, True)}):
         raise ValueError(
             "application source requires first-party projects outside its source closure: "
             + ", ".join(blocked),
@@ -358,9 +373,9 @@ def _close_manifest(text: str, source: Path, root: Path) -> tuple[str, list[str]
         kept = {}
         for key, items in table.items():
             items = requirements(items)
-            kept[key] = [item for item in items if not outside(item)]
+            kept[key] = [item for item in items if not outside(item, False)]
             omitted.extend(
-                f"{label}:{key}:{name}" for item in items for name in outside(item)
+                f"{label}:{key}:{name}" for item in items for name in outside(item, False)
             )
         return kept
 
