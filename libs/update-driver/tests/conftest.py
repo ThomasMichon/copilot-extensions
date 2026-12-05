@@ -5,7 +5,9 @@ from contextlib import AbstractContextManager
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import sys
 import time
 from types import ModuleType
 from typing import Any, cast
@@ -394,6 +396,14 @@ def owning_dispatch(owning_payload: OwningPayload) -> OwningPayload:
                 else "plugins/agent-dispatch/scripts"
             ) / name
             shutil.copyfile(source, path)
+    # Real native materialization replaces this primitive-only preparation owner.
+    (payload / "scripts/bootstrap-uv.sh").write_text(
+        'resolve_uv_bootstrap_python() {\n'
+        '    [[ "$2" == Prepare ]] || return 92\n'
+        "    printf '%s\\n' " + shlex.quote(sys.executable) + "\n"
+        "}\n",
+        encoding="utf-8",
+    )
     scheduling = payload / "src/agent_dispatch/windows-scheduling.ps1"
     scheduling.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(

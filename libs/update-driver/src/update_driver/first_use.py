@@ -777,6 +777,14 @@ export PATH="$(dirname -- "$uv"):$PATH"
 exec "$BASH" "$1/scripts/init.sh" provision --install-dir "$2"
 """
             argv = [shell, "-c", command, "mcp-first-use", str(payload), str(runtime_root)]
+        elif plugin_id == "agent-dispatch" and installer_action == "provision":
+            command = """
+set -eu
+source "$1/scripts/bootstrap-uv.sh"
+resolve_uv_bootstrap_python "$1/scripts/installer-instance-python-version.txt" Prepare >/dev/null
+exec "$BASH" "$1/scripts/install.sh" provision --install-dir "$2"
+"""
+            argv = [shell, "-c", command, "dispatch-first-use", str(payload), str(runtime_root)]
     else:
         raise ProvisionError("native plugin provision execution is not qualified on this platform")
     if plugin_id == "agent-logger":

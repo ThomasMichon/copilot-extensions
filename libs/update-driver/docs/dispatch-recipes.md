@@ -2,11 +2,13 @@
 
 ## Current qualification boundary
 
-[Run 46867720965](https://github.com/ThomasMichon/copilot-extensions/actions/runs/46867720965)
-at `8b6c31ad780318e359b442132436af8842298a51` completed with 16 selected
+[Run 47543277465](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47543277465)
+at `3f52c2b0ffec8454613f662d1fc645c405e88992` completed with 16 selected
 successes and eight failures; 81 unrelated jobs were skipped. It is not native
-acceptance. Its Windows SDK admission failed before foundation acquisition
-because it required a prepared interpreter.
+acceptance. The SDK now admits the Windows cold source, but the next native
+daemon lease adapter requires Python before foundation acquisition. On Linux,
+the foundation completes with Python 3.11.16 while the installer helper
+requests the separately declared `cpython@3.11.18`.
 
 The original no-prepared-interpreter contract is retained. The SDK now supplies
 an optional [cold first-use entry](../../installation-context/README.md) that
@@ -21,9 +23,15 @@ The existing two exact-source comparison controls now enter the real native
 front without Python or UV. They and sixteen actual-prerequisite no-write
 controls pass. Fresh complete native qualification remains required.
 
-The independent POSIX prerequisite handoff and current WMI-control selection
-were corrected afterward. Their focused checks are not a replacement for a
-fresh admitted native result after the Windows boundary is resolved.
+The earlier POSIX UV-path handoff and current WMI-control corrections are
+retained. Their focused checks are not a replacement for a
+fresh admitted native result after the remaining bootstrap boundaries are resolved.
+An accepted POSIX provision now invokes the canonical UV prerequisite owner's
+`Prepare` operation for its frozen payload's declared helper before entering
+the installer. Preparation failure prevents installer entry. Two focused controls
+and ten existing recipe/prerequisite controls pass; native requalification is owed.
+Primitive recipe fixtures use a finite preparation stand-in; actual native
+materialization replaces the entire payload with the real helpers.
 
 ## Portfolio contract
 
