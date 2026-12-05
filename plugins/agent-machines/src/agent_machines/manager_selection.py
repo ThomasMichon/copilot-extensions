@@ -227,23 +227,22 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
             digest.update(str(path).encode("utf-8"))
             digest.update(repr(_stat_identity(info)).encode())
             digest.update(data)
-        expected = (
-            RETAINED_WINDOWS_SELECTION_STUB if os.name == "nt" else RETAINED_POSIX_SELECTION_STUB
-        )
-        supported = {
-            hashlib.sha256(expected.encode("utf-8")).hexdigest(),
-            CURRENT_RETAINED_SELECTION_DIGESTS[os.name],
-            _PREVIOUS_RETAINED_SELECTION_DIGESTS[os.name],
-        }
-        if not retained:
-            supported.add(
-                hashlib.sha256(
-                    (WINDOWS_SELECTION_STUB if os.name == "nt" else POSIX_SELECTION_STUB).encode("utf-8")
-                ).hexdigest()
+        if retained:
+            expected = (
+                RETAINED_WINDOWS_SELECTION_STUB if os.name == "nt" else RETAINED_POSIX_SELECTION_STUB
             )
+            supported = {
+                hashlib.sha256(expected.encode("utf-8")).hexdigest(),
+                CURRENT_RETAINED_SELECTION_DIGESTS[os.name],
+                _PREVIOUS_RETAINED_SELECTION_DIGESTS[os.name],
+            }
+        else:
+            expected = WINDOWS_SELECTION_STUB if os.name == "nt" else POSIX_SELECTION_STUB
+            supported = {hashlib.sha256(expected.encode("utf-8")).hexdigest()}
         if hashlib.sha256(contents[command]).hexdigest() not in supported:
+            layout = "retained" if retained else "legacy"
             raise ManagerSelectionRefused(
-                "Manager binstub does not match the known selection protocol"
+                f"Manager binstub does not match the known selection protocol for its {layout} layout"
             )
         if os.name != "nt" and not os.access(command, os.X_OK):
             raise ManagerSelectionRefused("Manager binstub is not executable")

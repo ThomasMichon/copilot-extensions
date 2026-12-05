@@ -168,7 +168,6 @@ def test_lock_refuses_live_owner_without_double_drive(tmp_path: Path, monkeypatc
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("timeout"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("timeout"))
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     lock = self_update_lock.TierLock(tier="watchdog", home=tmp_path)
     acquired, detail = lock.acquire()
     assert acquired is False
@@ -194,7 +193,6 @@ def test_lock_reclaims_dead_owner_only_after_stale_window(tmp_path: Path, monkey
     )
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     lock = self_update_lock.TierLock(
         tier="watchdog",
@@ -229,7 +227,6 @@ def test_lock_refuses_recent_dead_owner(tmp_path: Path, monkeypatch: pytest.Monk
     )
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     lock = self_update_lock.TierLock(
         tier="watchdog",
@@ -779,7 +776,6 @@ def test_native_linux_watchdog_cli_without_windows_environment(tmp_path: Path, p
 
 def test_run_tier_watchdog_appends_host_health_step_before_mesh_refresh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     config = self_update_dtssh.DtsshConfig(
@@ -825,7 +821,6 @@ def test_run_tier_watchdog_fails_when_host_health_errors_and_skips_mesh_refresh(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     config = self_update_dtssh.DtsshConfig(
@@ -868,7 +863,6 @@ def test_run_tier_watchdog_fails_when_host_health_errors_and_skips_mesh_refresh(
 
 def test_run_tier_watchdog_appends_mesh_refresh_step(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     config = self_update_dtssh.DtsshConfig(
@@ -905,7 +899,6 @@ def test_run_tier_watchdog_appends_mesh_refresh_step(monkeypatch: pytest.MonkeyP
 
 
 def test_run_tier_watchdog_fails_when_mesh_refresh_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -951,7 +944,6 @@ def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_l
     was already durably recorded before this (written before any step runs);
     what's new is that the caller gets a normal `RunResult` back instead of
     an unhandled exception, and the lock is still released."""
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     created_mutexes: list[_FakeMutex] = []
 
@@ -1374,7 +1366,6 @@ def test_cli_self_update_run_emits_json(monkeypatch: pytest.MonkeyPatch, capsys:
 
 def test_reconcile_task_registers_new_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     state = {"present": False}
@@ -1490,7 +1481,6 @@ def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(
@@ -1511,7 +1501,6 @@ def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(
 
 
 def test_reconcile_task_removes_opted_out_task_without_retry_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(self_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(self_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))

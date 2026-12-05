@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,6 +14,12 @@ import pytest
 from agent_machines import manager_compatibility as compatibility
 from agent_machines.automatic_update_ownership import suite_update_transaction
 from agent_machines.fleet_update import CommandResult
+from agent_machines.manager_selection import (
+    POSIX_SELECTION_STUB,
+    RETAINED_POSIX_SELECTION_STUB,
+    RETAINED_WINDOWS_SELECTION_STUB,
+    WINDOWS_SELECTION_STUB,
+)
 
 from ._manager_compatibility_helpers import (
     GUARDED_HELP,
@@ -64,6 +71,23 @@ def test_manager_compatibility_any_explicit_policy_prevents_fallback(
     runner = ManagerProtocol(installation, False)
     result = compatibility.run_compatible_manager_update(runner=runner, home=installation.home)
     assert result.status == "deferred"
+    assert runner.calls == []
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_manager_compatibility_rejects_a_selector_for_the_other_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
+) -> None:
+    installation = installed_manager(tmp_path, monkeypatch, retained=retained)
+    if retained:
+        stub = WINDOWS_SELECTION_STUB if os.name == "nt" else POSIX_SELECTION_STUB
+    else:
+        stub = RETAINED_WINDOWS_SELECTION_STUB if os.name == "nt" else RETAINED_POSIX_SELECTION_STUB
+    installation.command.write_bytes(stub.encode("utf-8"))
+    runner = ManagerProtocol(installation, retained)
+    result = compatibility.run_compatible_manager_update(runner=runner, home=installation.home)
+    assert result.status == "error"
+    assert "known selection protocol" in result.detail
     assert runner.calls == []
 
 

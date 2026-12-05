@@ -270,7 +270,6 @@ def test_run_tier_converts_unexpected_exception_into_error_result_and_releases_l
     (lock released, `last_attempt` recorded) instead of propagating past
     `run_tier` and crashing the whole `fleet-update run` CLI invocation."""
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     created_mutexes: list[_FakeMutex] = []
 
     def _make_mutex(_name: str) -> _FakeMutex:
@@ -418,7 +417,6 @@ def test_lock_refuses_live_owner_without_double_drive(tmp_path: Path, monkeypatc
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("timeout"))
     monkeypatch.setattr(fleet_update_state, "_WindowsMutex", lambda _name: _FakeMutex("timeout"))
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     lock = fleet_update_lock.TierLock(tier="sweep", home=tmp_path)
     acquired, detail = lock.acquire()
     assert acquired is False
@@ -444,7 +442,6 @@ def test_lock_reclaims_dead_owner_only_after_stale_window(tmp_path: Path, monkey
     )
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(fleet_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     lock = fleet_update_lock.TierLock(
         tier="sweep",
@@ -494,7 +491,6 @@ def test_tier_lock_refuses_concurrent_holder_on_posix(tmp_path: Path) -> None:
 # Windows Scheduled Task register/reconcile/status
 # --------------------------------------------------------------------------- #
 def test_reconcile_task_registers_new_opt_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(fleet_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
@@ -594,7 +590,6 @@ def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(fleet_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(
@@ -615,7 +610,6 @@ def test_reconcile_task_defers_to_elevated_install_when_registration_is_denied(
 
 
 def test_reconcile_task_removes_opted_out_task_without_retry_prompt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(fleet_update_lock, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))
     monkeypatch.setattr(fleet_update_state, "_WindowsMutex", lambda _name: _FakeMutex("acquired"))

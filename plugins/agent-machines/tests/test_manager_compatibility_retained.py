@@ -20,6 +20,7 @@ from agent_machines.fleet_update import CommandResult
 from agent_machines.manager_selection import (
     BOOTSTRAP_FILES,
     CURRENT_RETAINED_SELECTION_DIGESTS,
+    ManagerSelectionRefused,
     POSIX_SELECTION_STUB,
     WINDOWS_SELECTION_STUB,
     read_manager_selection,
@@ -97,8 +98,9 @@ def _run(argv: list[str], **kwargs: Any) -> CommandResult:
     return CommandResult(argv, result.returncode, result.stdout, result.stderr)
 
 
-def test_recognized_native_stubs_match_current_manager_owned_renderers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("legacy_layout", [False, True])
+def test_current_manager_owned_stub_is_accepted_only_for_retained_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_layout: bool,
 ) -> None:
     installation = installed_manager(tmp_path, monkeypatch, retained=True)
     source = Path(__file__).resolve().parents[3] / "worktree-manager/src/worktree_manager"
@@ -120,7 +122,13 @@ def test_recognized_native_stubs_match_current_manager_owned_renderers(
     posix, windows = json.loads(result.stdout)
     assert hashlib.sha256(posix.encode()).hexdigest() == CURRENT_RETAINED_SELECTION_DIGESTS["posix"]
     assert hashlib.sha256(windows.encode()).hexdigest() == CURRENT_RETAINED_SELECTION_DIGESTS["nt"]
+    if legacy_layout:
+        installation = installed_manager(tmp_path / "legacy", monkeypatch)
     installation.command.write_bytes((windows if os.name == "nt" else posix).encode())
+    if legacy_layout:
+        with pytest.raises(ManagerSelectionRefused, match="known selection protocol"):
+            read_manager_selection(installation.home)
+        return
     selected = read_manager_selection(installation.home)
     assert list(selected.invocation) == installation.invocation
     assert selected.root == installation.root
