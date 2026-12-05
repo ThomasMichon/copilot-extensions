@@ -25,6 +25,13 @@ forced kill. Registered proxy cleanup runs alongside root retirement and is
 joined before cancellation returns. Proxy writers drain concurrently with
 child retirement, so their two-second allowance does not extend that budget.
 Children without a confirmed exit remain registered to their connection.
+An explicit retiring caller takes the root Job from ambient cleanup, retains
+it after native retirement refusal, pins its members and joins their actual
+exit. Default ambient Job closure is unchanged. A failed cleanup callback or broker close
+does not become a successful cached result; the same callback/server is retried.
+Transient writer-close failure keeps its connection cleanup pending and retries
+that original writer before broker shutdown can complete.
+Unconfirmed retirement is not a successful budgeted cleanup.
 
 ## Features
 
@@ -101,6 +108,16 @@ errors. OS errors and an explicitly bounded resolver's
 `subprocess.TimeoutExpired` retain their existing types.
 
 ## Optional finite reverse-forward selection
+
+For an already-assigned fixed reverse port, `SupervisedRelayForward` accepts
+`remote_bind_host="127.0.0.1"` (also `localhost` or `::1`) to retain the literal
+host required by the Gateway's `permitlisten` grant. The default still omits
+the host, preserving existing consumers. `host_port=<local-port>` selects a
+fixed loopback target independently of the remote port; it cannot be combined
+with `host_port_resolver`. Both selections survive monitor-driven reconnects.
+An explicit bind requires an integer remote port in 1..65535; a fixed target
+requires the same range. These options do not allocate a port, widen a grant
+or turn process-settle observation into authenticated SSH readiness.
 
 `ssh_manager.reverse_candidates.FiniteReverseForward` subclasses the existing
 `SupervisedRelayForward` process and monitor owner; it does not start a second
@@ -249,6 +266,20 @@ that plain configuration; partial CLI overrides are not proof of a direct route.
 Native profile matching and explicit overrides remain authoritative; every hop
 uses the selected configuration file. This adds one fresh local root query per
 Windows launch, including plain programmatic configurations.
+Root and hop lookups use caller-owned asynchronous capture. Cancellation or
+timeout joins spawn, whole-tree retirement and pipe completion before the
+launch caller returns. Unconfirmed cleanup retains that caller and its native
+custody for retry. The cached Windows client-version query uses the same
+capture owner, selected environment and working directory. Configuration and
+version lookup allowances remain fifteen and five seconds.
+Concurrent version lookups for the same binary snapshot share the first
+caller's probe through per-client, event-loop-local coordination. Other clients
+can probe concurrently. Cancelling a waiter does not cancel that original
+probe; a failed or cancelled owner leaves the next caller free to retry.
+Coordination ends when its last caller leaves, including across event loops.
+Windows retirement pins the original Job members and waits for their process
+handles, not only an empty active-member count. An unavailable native retirement
+provider refuses before creating a probe.
 With an unchanged profile selection, explicit programmatic fields and proxy
 options remain overrides rather than cached file values. CLI selections take
 precedence; choosing another `-F` file does not resurrect the previous

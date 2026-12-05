@@ -18,6 +18,8 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 from agent_procutil import JobHandle, no_window_kwargs, spawn_sync_in_kill_on_close_job
@@ -31,6 +33,74 @@ DIRECTORY_UPDATE_CAPABILITY = "gateway-native-ingress-directory-v1"
 FOREGROUND_CAPABILITY = "gateway-native-ingress-foreground-v1"
 NATIVE_MEMBERSHIP_CAPABILITY = "gateway-native-ingress-membership-v1"
 Document = dict[str, Any]
+
+
+class PreparationCancelled(RuntimeError):
+    """The embedding stopped preparation before authorization publication."""
+
+
+class Preparation:
+    """Cancellation and retained native probe custody for one receiving run."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self.process: subprocess.Popen[bytes] | None = None
+        self.job: JobHandle | None = None
+
+    def check(self) -> None:
+        if self.cancelled.is_set():
+            raise PreparationCancelled("Native ingress preparation was cancelled")
+
+    def close(self) -> None:
+        if self.job is not None:
+            self.job.terminate_and_wait(2.0)
+            self.job = None
+        if self.process is not None:
+            self.process.communicate(timeout=2.0)
+            self.process = None
+
+    def run(self, arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
+        require_foreground_support()
+        self.check()
+        if self.process is not None or self.job is not None:
+            self.close()
+            self.check()
+        self.process, self.job = spawn_sync_in_kill_on_close_job(
+            arguments, require_job=True, allow_breakaway=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_process_environment(), **no_window_kwargs(),
+        )
+        assert self.job is not None
+        deadline = time.monotonic() + 10
+        try:
+            while True:
+                self.check()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(arguments, 10)
+                try:
+                    stdout, stderr = self.process.communicate(timeout=min(0.05, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                self.check()
+                assert self.process.returncode is not None
+                return subprocess.CompletedProcess(
+                    arguments, self.process.returncode, stdout, stderr,
+                )
+        finally:
+            self.close()
+
+
+def _probe(
+    arguments: list[str], preparation: Preparation | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    if preparation is not None:
+        return preparation.run(arguments)
+    return subprocess.run(
+        arguments, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+        check=False, env=_process_environment(), **no_window_kwargs(),
+    )
+
 
 _FIELDS = {
     "schema", "version", "policy", "directory", "machine", "environment",
@@ -141,13 +211,14 @@ def _executable(path: Path) -> None:
         raise ValueError("Selected native OpenSSH executable is unavailable")
 
 
-def _host_key(config: Document, expected: str) -> None:
+def _host_key(
+    config: Document, expected: str, preparation: Preparation | None = None,
+) -> None:
     authorization._private(config["host_key_file"], directory=False)
     _executable(config["ssh_keygen"])
-    result = subprocess.run(
+    result = _probe(
         [str(config["ssh_keygen"]), "-y", "-P", "", "-f", str(config["host_key_file"])],
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
-        check=False, env=_process_environment(), **no_window_kwargs(),
+        preparation,
     )
     if result.returncode != 0 or len(result.stdout) > 4096:
         raise ValueError("Selected native SSH host key is unavailable or encrypted")
@@ -208,7 +279,7 @@ def _check_endpoint(config: Document) -> None:
             raise OSError("Selected native loopback endpoint is already bound or unavailable") from exc
 
 
-def prepare(config: Document) -> Path:
+def prepare(config: Document, *, preparation: Preparation | None = None) -> Path:
     """Verify native target bindings, then converge the dedicated ingress files."""
     if config["version"] == 2:
         raise ValueError("Native ingress requires a current authenticated Gateway observation")
@@ -216,10 +287,12 @@ def prepare(config: Document) -> Path:
         config["policy"], config["directory"], machine=config["machine"],
         environment=config["environment"], public_key_file=config["public_key_file"],
     )
-    return _prepare(config, value)
+    return _prepare(config, value, preparation)
 
 
-def prepare_update(config: Document, update: object) -> Path:
+def prepare_update(
+    config: Document, update: object, *, preparation: Preparation | None = None,
+) -> Path:
     """Converge authenticated inbound membership without staging outbound profiles."""
     if config["version"] == 2:
         value = authorization.projection_from_native(
@@ -231,10 +304,13 @@ def prepare_update(config: Document, update: object) -> Path:
             update, policy_path=config["policy"], machine=config["machine"],
             environment=config["environment"], public_key_file=config["public_key_file"],
         )
-    return _prepare(config, value)
+    return _prepare(config, value, preparation)
 
 
-def _prepare(config: Document, value: Document) -> Path:
+def validate_bindings(
+    config: Document, value: Document, preparation: Preparation | None = None,
+) -> tuple[str, str]:
+    """Check incoming local identity and executables without changing listener state."""
     account = _account()
     matches = account.casefold() == value["user"].casefold() if os.name == "nt" else account == value["user"]
     if not matches:
@@ -243,24 +319,66 @@ def _prepare(config: Document, value: Document) -> Path:
     if not isinstance(value["host_key"], str):
         raise ValueError("Native Gateway ingress requires an admitted host pin")
     _executable(config["sshd"])
-    _host_key(config, value["host_key"])
+    _host_key(config, value["host_key"], preparation)
+    return account, principal
+
+
+def _retained_state(
+    config: Document, value: Document, account: str, principal: str,
+) -> tuple[Path, Document, str]:
     root = _absolute(str(config["state_dir"]))
+    owner = {
+        "schema": "agent-ssh.gateway-native-ingress", "version": 1,
+        "target": value["target"], "controller": value["controller"], "user": account,
+        "host_key": value["host_key"], "principal": principal,
+    }
+    content = _native_config(config, principal, root / "authorization" / "authorized_keys.gateway")
+    if not os.path.lexists(root):
+        return root, owner, content
+    authorization._private(root, directory=True)
+    allowed = {"owner.json", "ingress.lock", "authorization", "sshd_config"}
+    if any(entry.name not in allowed for entry in root.iterdir()):
+        raise ValueError("Select a dedicated native ingress directory; preserve existing service state")
+    for entry in root.iterdir():
+        authorization._private(entry, directory=entry.name == "authorization")
+    binding, target = root / "owner.json", root / "sshd_config"
+    if binding.exists():
+        if json.loads(authorization._read(binding)) != owner:
+            raise ValueError("Native ingress directory belongs to another target or host key")
+    elif any(entry.name != "ingress.lock" for entry in root.iterdir()):
+        raise ValueError("Native ingress directory has no owner binding; preserve it")
+    if os.path.lexists(target) and authorization._read(target) != content:
+        raise ValueError("Native sshd configuration differs from its owner; preserve it")
+    authorization.validate_state(
+        root / "authorization", target=value["target"], controller=value["controller"],
+    )
+    authorized_owner = root / "authorization" / "owner.json"
+    if authorized_owner.exists() and json.loads(authorization._read(authorized_owner)) != {
+        name: value[name] for name in authorization._BINDING
+    }:
+        raise ValueError("Authorization state belongs to another target/controller")
+    if "native_membership" in value:
+        authorization.validate_native_projection(value, root / "authorization")
+    return root, owner, content
+
+
+def validate_preparation(config: Document, value: Document) -> None:
+    """Refuse incompatible retained state without creating files or probing the bind."""
+    account, principal = validate_bindings(config, value)
+    _retained_state(config, value, account, principal)
+
+
+def _prepare(
+    config: Document, value: Document, preparation: Preparation | None = None,
+) -> Path:
+    account, principal = validate_bindings(config, value, preparation)
+    root, owner, content = _retained_state(config, value, account, principal)
     if not root.exists():
         if os.name == "nt":
             authorization._windows_create_directory(root)
         else:
             root.mkdir(mode=0o700)
     authorization._private(root, directory=True)
-    owner = {
-        "schema": "agent-ssh.gateway-native-ingress", "version": 1,
-        "target": value["target"], "controller": value["controller"], "user": account,
-        "host_key": value["host_key"], "principal": principal,
-    }
-    allowed = {"owner.json", "ingress.lock", "authorization", "sshd_config"}
-    if any(entry.name not in allowed for entry in root.iterdir()):
-        raise ValueError("Select a dedicated native ingress directory; preserve existing service state")
-    for entry in root.iterdir():
-        authorization._private(entry, directory=entry.name == "authorization")
     binding, target = root / "owner.json", root / "sshd_config"
     with exclusive_file_lock(root / "ingress.lock"):
         if os.name != "nt":
@@ -272,21 +390,20 @@ def _prepare(config: Document, value: Document) -> Path:
             raise ValueError("Native ingress directory has no owner binding; preserve it")
         else:
             atomic_write_text(binding, gateway_profile._json(owner))
-        authorized = root / "authorization" / "authorized_keys.gateway"
-        content = _native_config(config, principal, authorized)
         if os.path.lexists(target):
             if authorization._read(target) != content:
                 raise ValueError("Native sshd configuration differs from its owner; preserve it")
         else:
             atomic_write_text(target, content)
-        result = subprocess.run(
+        result = _probe(
             [str(config["sshd"]), "-t", "-f", str(target)],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
-            check=False, env=_process_environment(), **no_window_kwargs(),
+            preparation,
         )
         if result.returncode:
             raise ValueError("Native sshd configuration validation failed: " + result.stderr[:2048].decode("utf-8", errors="replace").strip())
         # Native syntax/identity validation precedes changing the login key set.
+        if preparation is not None:
+            preparation.check()
         authorization.apply_projection(value, root / "authorization")
     return target
 
@@ -321,19 +438,32 @@ class ForegroundIngress:
             self._closed = True
 
 
-def start(config: Document, *, update: object | None = None) -> ForegroundIngress:
+def require_foreground_support() -> None:
+    if sys.platform != "win32":
+        raise OSError("Owned native ingress currently requires Windows; POSIX CLI remains exec-based")
+
+
+def start(
+    config: Document, *, update: object | None = None,
+    preparation: Preparation | None = None,
+) -> ForegroundIngress:
     """Give the selected Windows lifetime owner custody of its foreground sshd.
 
     The embedding owns reconnect policy, directory refresh and durable startup.
     No detached process, registration, outbound profile or credential is created.
     """
-    if sys.platform != "win32":
-        raise OSError("Owned native ingress currently requires Windows; POSIX CLI remains exec-based")
+    require_foreground_support()
     _check_endpoint(config)
-    target = prepare(config) if update is None else prepare_update(config, update)
+    options = {} if preparation is None else {"preparation": preparation}
+    target = prepare(config, **options) if update is None else prepare_update(config, update, **options)
+    if preparation is not None:
+        preparation.check()
+    cwd = config["state_dir"]
+    if len(str(cwd)) >= 260:
+        cwd = Path(cwd.anchor)
     process, job = spawn_sync_in_kill_on_close_job(
         [str(config["sshd"]), "-D", "-e", "-f", str(target)],
-        require_job=True, allow_breakaway=False, cwd=config["state_dir"],
+        require_job=True, allow_breakaway=False, cwd=cwd,
         stdin=subprocess.DEVNULL, env=_process_environment(), **no_window_kwargs(),
     )
     assert job is not None
