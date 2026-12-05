@@ -113,27 +113,28 @@ One promotion publishes both footprints; neither replaces the other.
   `plugins/*` projects rather than from a hardcoded list. Promotion iterates the
   declared apps in name order; an undeclared app emits nothing, so the roster
   converts in reviewable batches and a bad declaration skips only its own app.
-  Manager's declaration is the first and its output stays byte-identical.
+  Manager's declaration is the first; its output is unchanged except for one
+  added file, the installer qualification module that source-form staging needs.
 - **Vendored libraries.** The emitter reads the already-materialized (Main-shaped)
   project, so promotion's existing reference materialization has already placed
-  every first-party library the app imports inside the project. The emitter then
-  embeds those libraries into `apps/<app>/src`, the required model above, with
-  no second vendoring implementation and no pointer that resolves back to Dev.
-  Manager keeps its declared `first-party-core` group. Every other app derives
-  the same set from its own declarations: the project-local path
-  `tool.uv.sources` libraries reachable from `[project].dependencies`,
-  transitively through each library's own dependencies. Each library's
-  `src/<package>` tree, declared package data and license are flattened into
-  `src`; the embedded library requirements and their `tool.uv.sources` are
-  dropped from the emitted `pyproject.toml`, and the libraries' external
-  requirements are added to it. A project that cannot be embedded this way
-  (for example one that names an embedded library in an optional extra) is
-  reported and skipped rather than shipping a pointer.
+  every first-party library the app uses inside the project, with no pointer that
+  resolves back to Dev and no second vendoring implementation. Manager keeps its
+  declared `first-party-core` group, which is embedded into
+  `apps/worktree-manager/src` (the required model above). Every other app keeps
+  its libraries as the contained transitive closure of its local path
+  `tool.uv.sources`: each library directory is copied unchanged under the same
+  relative path (plugin apps already carry vendored `libs/<lib>/` trees that
+  reference one another), and the app's `pyproject.toml` is emitted unchanged.
+  The closure is validated by the existing contained-source check, which refuses
+  links, escapes, editable entries, file URLs and workspace mappings, so a
+  relocated `apps/<app>` needs no sibling Dev tree. Flattening a plugin app's
+  libraries into `src` is a later refinement, not a Stage 1 requirement.
 - **Contents.** `apps/<app>` is the Python application project only: `src`
-  (with the embedded libraries), `pyproject.toml`, `README`/`LICENSE`,
-  `setup.py` and its build helper when the source has them, declared packaged
-  assets and the canonical `install.py`. Skills, agents, hooks, instructions
-  and other plugin payload stay in the legacy `plugins/<x>`.
+  (with Manager's embedded libraries), the other apps' contained libraries,
+  `pyproject.toml`, `README`/`LICENSE`, `setup.py` and its build helper when the
+  source has them, declared packaged assets and the canonical `install.py` with
+  its qualification module. Skills, agents, hooks, instructions and other
+  plugin payload stay in the legacy `plugins/<x>`.
 - **Versions.** The project's package version is unchanged. Promotion binds each
   emitted app to the promoted commit/tree through the existing `SourceIdentity`
   and `runtime_version` owner (`runtime-source.json`), so different promoted
