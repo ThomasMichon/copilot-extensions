@@ -10,10 +10,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
