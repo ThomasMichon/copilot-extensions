@@ -399,6 +399,7 @@ copy	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1	libs/update-d
 copy	libs/update-driver/tests/test_authority.py	libs/update-driver/tests/test_authority.py
 copy	libs/update-driver/tests/test_core.py	libs/update-driver/tests/test_core.py
 copy	libs/update-driver/tests/test_directory.py	libs/update-driver/tests/test_directory.py
+copy	libs/update-driver/tests/test_dispatch_prerequisites.py	libs/update-driver/tests/test_dispatch_prerequisites.py
 copy	libs/update-driver/tests/test_disposition.py	libs/update-driver/tests/test_disposition.py
 copy	libs/update-driver/tests/test_first_use.py	libs/update-driver/tests/test_first_use.py
 copy	libs/update-driver/tests/test_first_use_bridge.py	libs/update-driver/tests/test_first_use_bridge.py
