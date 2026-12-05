@@ -96,3 +96,39 @@ def test_config_stream_batch_size_is_device_aware(monkeypatch) -> None:
     assert IndexConfig().stream_batch_size == 64
     monkeypatch.setenv("AGENT_INDEX_DEVICE", "cuda")
     assert IndexConfig().stream_batch_size == 500
+
+
+def test_empty_integer_environment_values_use_defaults(monkeypatch) -> None:
+    for name in (
+        "AGENT_INDEX_BATCH_SIZE",
+        "AGENT_INDEX_CLUSTER_MIN_SIZE",
+        "AGENT_INDEX_ENGINE_PORT",
+        "AGENT_INDEX_MAX_SEQ_LENGTH",
+        "AGENT_INDEX_PORT",
+        "AGENT_INDEX_SEARCH_EMBED_CONCURRENCY",
+        "AGENT_INDEX_SEARCH_MAX_QUEUE",
+    ):
+        monkeypatch.setenv(name, "")
+
+    config = IndexConfig()
+    profile = config.model_profiles["code"]
+
+    assert config.batch_size == 16
+    assert config.cluster_min_size == 2
+    assert config.port == 8421
+    assert config.search_embed_concurrency == 0
+    assert config.search_max_queue == 8
+    assert profile.batch_size == 16
+    assert profile.engine_port == 8421
+    assert profile.max_seq_length == 1024
+
+
+def test_engine_port_environment_wins_over_legacy_service_port(monkeypatch) -> None:
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_PORT", "19421")
+    monkeypatch.setenv("AGENT_INDEX_PORT", "8420")
+
+    config = IndexConfig()
+    profile = config.model_profiles["code"]
+
+    assert config.port == 19421
+    assert profile.engine_port == 19421

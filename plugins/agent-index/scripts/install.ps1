@@ -2205,7 +2205,7 @@ function Write-EngineFiles {
     # not the detached launch manager. Ensure/restart use the primary CLI whose
     # imported procutil owns its broker; the engine slot needs no adoption here.
     if (-not (Test-Path $EngineEnvFile)) {
-        [System.IO.File]::WriteAllText($EngineEnvFile, "# agent-index engine daemon environment`nAGENT_INDEX_ENGINE_HOST=127.0.0.1`nAGENT_INDEX_ENGINE_PORT=8421`n", $utf8NoBom)
+        [System.IO.File]::WriteAllText($EngineEnvFile, "# agent-index engine daemon environment`nAGENT_INDEX_ENGINE_HOST=127.0.0.1`nAGENT_INDEX_ENGINE_PORT=8421`nAGENT_INDEX_PORT=8421`n", $utf8NoBom)
         Write-Ok "Engine env: $EngineEnvFile"
     } else { Write-Skip "Engine env already exists: $EngineEnvFile" }
     $uv = Publish-IndexServiceSupport -Root $EngineHome
@@ -2223,6 +2223,14 @@ if (Test-Path `$envFile) {
         }
     }
 }
+if ([string]::IsNullOrWhiteSpace(`$env:AGENT_INDEX_ENGINE_PORT)) {
+    if ([string]::IsNullOrWhiteSpace(`$env:AGENT_INDEX_PORT)) {
+        `$env:AGENT_INDEX_ENGINE_PORT = '8421'
+    } else {
+        `$env:AGENT_INDEX_ENGINE_PORT = `$env:AGENT_INDEX_PORT
+    }
+}
+`$env:AGENT_INDEX_PORT = `$env:AGENT_INDEX_ENGINE_PORT
 . '$((Join-Path $EngineHome 'bin\service-runtime.ps1') -replace "'","''")' ``
     -Root '$($EngineHome -replace "'","''")' -Uv '$($uv -replace "'","''")' ``
     -LegacyPython '$($EngineVenvPython -replace "'","''")'
