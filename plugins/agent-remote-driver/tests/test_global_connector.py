@@ -179,6 +179,20 @@ def test_settings_change_between_reads_refuses(
         global_connector.require_selected_global(environment)
 
 
+@pytest.mark.parametrize("spelling", ["home-relative", "relative"])
+def test_unnormalized_cli_home_is_read_as_one_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str,
+) -> None:
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    environment = _environment(home, root)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    environment["COPILOT_HOME"] = "~/cli-state" if spelling == "home-relative" else "cli-state"
+    global_connector.require_selected_global(environment)
+
+
 def test_missing_launch_directory_refuses(tmp_path: Path) -> None:
     home = tmp_path / "cli-state"
     root = _global(home)

@@ -601,20 +601,20 @@ directory this process can create and write to.
   never falls back or reconnects. Ordinary receiving does not select this
   optional contract automatically.
   The ordinary Driver application also rechecks an explicit global selection
-  against the native CLI's actual `COPILOT_HOME` before host dispatch. It
+  against the native CLI's actual `COPILOT_HOME`, normalized once (with `~`
+  and relative paths expanded), before host dispatch. It
   requires complete activation evidence and one clean globally enabled Driver
   source. It also applies the containing checkout of the selection's launch
   directory: that checkout's `.github/copilot` enablement overrides and its
   merged marketplace declarations must still select the same Driver root. The
   launch directory is resolved first, so a symlinked subdirectory still finds
   its real checkout. When no settings declare the Driver's marketplace, the
-  resolver's verified installed root stands. It
-  does not scan other registered projects. Disabled, ambiguous or uncertain
-  settings, a checkout marketplace override that moves or breaks the source, a
-  missing launch directory, settings that change between its two reads and a
-  changed selected generation refuse without
-  starting the host. This check does not enable a plugin, install a generation
-  or add global prerequisites to ordinary and
+  resolver's verified installed root stands. It does not scan other registered
+  projects. Disabled, ambiguous or uncertain settings, a checkout marketplace
+  override that moves or breaks the source, a missing launch directory,
+  settings that change between its two reads and a changed selected generation
+  refuse without starting the host. This check does not enable a plugin,
+  install a generation or add global prerequisites to ordinary and
   `driver-native-v1` launches. The standalone pre-uv receiver does not gain
   this application-side check.
 - [`extensions/agent-remote-driver/driver-server.mjs`](extensions/agent-remote-driver/driver-server.mjs) --

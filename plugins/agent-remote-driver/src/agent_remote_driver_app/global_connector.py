@@ -15,6 +15,11 @@ def _same_directory(left: Path, right: Path) -> bool:
         return False
 
 
+def _cli_home(value: Path | str | None) -> Path:
+    # One normalized identity for every settings and payload read.
+    return Path(value or Path.home() / ".copilot").expanduser().resolve()
+
+
 def _containing_checkout(directory: Path) -> Path:
     # Walk the target's parents: a symlinked subdirectory must not hide its checkout.
     directory = directory.resolve()
@@ -70,7 +75,7 @@ def selected_global_root(
     from dropin_registry import EntryStatus, ScanAuthority
     from plugin_activation import resolve_active_plugins
 
-    home = home or Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+    home = _cli_home(home or os.environ.get("COPILOT_HOME"))
     checkout = _containing_checkout(launch_directory) if launch_directory else None
     report = resolve_active_plugins(
         copilot_home=home, include_projects=False, plugin_names=("agent-remote-driver",),
@@ -110,7 +115,7 @@ def require_selected_global(environment: Mapping[str, str]) -> None:
     supplied = selection.get("driverPluginRoot")
     if not isinstance(supplied, str) or not supplied:
         raise ValueError("Global Driver selection requires its original plugin root")
-    home = Path(environment.get("COPILOT_HOME") or Path.home() / ".copilot")
+    home = _cli_home(environment.get("COPILOT_HOME"))
     cwd = selection.get("cwd")
     launch_directory = Path(cwd) if isinstance(cwd, str) and cwd else Path(os.getcwd())
     if not launch_directory.is_absolute() or not launch_directory.is_dir():
