@@ -324,10 +324,61 @@ from the full payload snapshot the eventual `provision` step consumes.
 
 ## Proposal
 
-_Pending — this section fills in once Phase 1's design is drafted in full and
-ready for review._
+**Vision-alignment steering (2026-12-04, `#15438`):** Re-anchor this Draft
+before Phase 1/2/3 implementation to match
+[`visions/plugin-services/README.md`](../../../visions/plugin-services/README.md)
+(`self-provisioning-runtime`,
+`consolidated-session-hooks-and-batched-discovery`,
+`proportionate-cooperation-safeguards`),
+[`docs/patterns/README.md`](../../../docs/patterns/README.md), and
+[`docs/patterns/runtime-agent-plugin.md`](../../../docs/patterns/runtime-agent-plugin.md):
+
+1. **Do not revive per-plugin `sessionStart` hooks (`bootstrap-check.ps1` /
+   `write-session-guidance.ps1`).** All 12 `bootstrap-check` hooks and all
+   per-plugin `write-session-guidance` hooks were retired in `#15387`, `#15412`,
+   and `#15420`. The original Phase 1/2/3 design placed the stamp step inside
+   per-plugin `bootstrap-check.ps1`/`.sh` hooks and modeled `hookCriticalFiles`
+   around `write-session-guidance.ps1`. That hook-side trigger is superseded;
+   any dynamic plugin guidance runs through the single consolidated runner
+   (`session_dynamic_guidance.py`, registered in `DYNAMIC_PLUGIN_SPECS` and
+   `_DYNAMIC_GUIDANCE_PLUGINS`).
+2. **Keep first-use binstubs discovery-only; route all runtime mutation to
+   independently invoked setup/update flows.** Under the current
+   `visions/plugin-services/README.md` (`self-provisioning-runtime`) and
+   `docs/patterns/README.md`, first-use commands/binstubs, `sessionStart` hooks,
+   and skills **must not** install, update, repair, or stamp backend runtimes or
+   reconcile them to the plugin payload's version — they resolve a compatible
+   installed command or report a bounded missing-backend outcome pointing to the
+   independent installer. The retained Phase 1–3 "provision-on-first-use" and
+   "binstub snapshot-ensure/stamp" requirements below therefore conflict with
+   current vision and must be explicitly reconciled or retired before any
+   implementation proceeds (rather than treated as vision-aligned).
+3. **Keep installation ownership leases separate from shared-data locks.**
+   Within the independently invoked installer/update owner, dedicated
+   installation ownership leases (`single_instance_lease`) remain valid
+   lifecycle-serialization primitives, must never block hot-path hooks or
+   shared-state readers, and must use cheap mtime/commit/marker debounce checks
+   plus bounded failure backoff.
+4. **Update `tools/check-install-contract.py` (Phase 3)** to enforce the
+   retired-hook and discovery-only-binstub invariants (no per-plugin
+   `bootstrap-check` or eager subprocess-spawning `sessionStart` reconcile
+   hooks, and no runtime mutation from first-use binstubs) rather than expecting
+   a `bootstrap-check` stamp hook per plugin.
+
+_This Draft requires an explicit disposition on the superseded
+provision-on-first-use requirements before drafting any implementation design._
 
 ## Journal
+
+### 2026-12-04 — Vision alignment steering (`#15438`)
+- Steered Proposal away from both retired per-plugin `bootstrap-check` /
+  `write-session-guidance` `sessionStart` hooks (`#15387`, `#15412`, `#15420`)
+  and first-use binstub stamping/provisioning (prohibited under current
+  `visions/plugin-services/README.md` §`self-provisioning-runtime` and
+  `docs/patterns/README.md`).
+- Flagged the retained Phase 1–3 provision-on-first-use items as conflicting
+  with current vision so they are explicitly reconciled or retired under
+  independently invoked setup/update ownership before any implementation starts.
 
 ### 2026-09-09 — Kickoff
 
