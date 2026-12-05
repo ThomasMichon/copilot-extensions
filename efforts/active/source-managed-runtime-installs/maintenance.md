@@ -142,12 +142,15 @@ source-managed campaign's completion gate.
 
 ### Qualification granularity
 
-The [existing process scenario](../../../tools/clean-room/scenarios/manager-automatic-updates/README.md#independently-bounded-qualification-jobs)
-supports separate handover/cadence, failed-successor and native signal-drain
-cases. Preparation, observer sensitivity and final preservation have their own
-bounded jobs as well. Keep the venue's timeout/resource ceilings and any
-independent aggregate limit; do not extend a deadline to accommodate a combined
-run or leave a worker alive across job boundaries.
+The opt-in process qualification scenario and its observer/identity regression
+tests are a separate delivery unit from the default-off implementation.
+Native acceptance remains open until that rig and its results pass review;
+implementation-unit success does not qualify native startup or installed state.
+The scenario separates handover/cadence, failed-successor and native signal-drain
+cases, with independently bounded preparation, observer sensitivity and final
+preservation. Keep the venue's timeout/resource ceilings and any independent
+aggregate limit; do not extend a deadline to accommodate a combined run or leave
+a worker alive across job boundaries.
 
 Case-routing tests use fakes without native APIs, subprocesses or sleeps.
 Actual process lifetime and the genuine 300-second cadence belong only in the
