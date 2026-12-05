@@ -1307,7 +1307,7 @@ def test_control_read_caches_reporting_context_per_project_with_ttl(
     from agent_worktrees import config_cache, record_reporting
 
     clock = [100.0]
-    monkeypatch.setattr(config_cache.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     sessions_by_project: dict[str, config_cache.ConfigCacheSession] = {}
 
     def cache_for(project: str) -> config_cache.ConfigCacheSession:
