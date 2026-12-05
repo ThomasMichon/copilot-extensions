@@ -1,0 +1,100 @@
+"""Global application selections must agree with the CLI's effective activation."""
+
+from contextlib import nullcontext
+import json
+from pathlib import Path
+
+import pytest
+
+import agent_remote_driver_app as application
+from agent_remote_driver_app import global_connector, service_lifecycle
+
+
+def _write(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def _global(home: Path, generation: str = "first") -> Path:
+    marketplace = home / "marketplace"
+    root = marketplace / generation
+    _write(root / "plugin.json", {"name": "agent-remote-driver"})
+    _write(marketplace / ".github" / "plugin" / "marketplace.json", {
+        "name": "selected", "plugins": [{"name": "agent-remote-driver", "source": generation}],
+    })
+    _write(home / "settings.json", {
+        "enabledPlugins": {"agent-remote-driver@selected": True},
+        "extraKnownMarketplaces": {
+            "selected": {"source": {"source": "directory", "path": str(marketplace)}},
+        },
+    })
+    return root.resolve()
+
+
+def _environment(home: Path, root: Path) -> dict[str, str]:
+    return {
+        "COPILOT_HOME": str(home),
+        "COPILOT_DRIVER_NATIVE_CONNECTOR": json.dumps({
+            "contract": "driver-global-v1", "driverPluginRoot": str(root),
+        }),
+    }
+
+
+def test_selected_global_root_uses_the_cli_home_and_retained_generation(tmp_path: Path) -> None:
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    assert global_connector.selected_global_root(home) == root
+    environment = _environment(home, root)
+    global_connector.require_selected_global(environment)
+    assert _global(home, "second") != root
+    with pytest.raises(ValueError, match="original selected generation"):
+        global_connector.require_selected_global(environment)
+
+
+@pytest.mark.parametrize("override", [
+    {"enabledPlugins": {"agent-remote-driver@selected": False}},
+    {"enabledPlugins": "invalid"},
+    {"enabledPlugins": {"agent-remote-driver@another": True}},
+])
+def test_uncertain_disabled_or_duplicate_global_selection_refuses(
+    tmp_path: Path, override: object,
+) -> None:
+    root = _global(tmp_path)
+    _write(tmp_path / "settings.local.json", override)
+    with pytest.raises(ValueError, match="Global Driver activation"):
+        global_connector.require_selected_global(_environment(tmp_path, root))
+
+
+def test_application_checks_activation_before_forwarding_to_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "cli-state"
+    root = _global(home)
+    for key, value in _environment(home, root).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(service_lifecycle, "retain_host_runtime", nullcontext)
+    observed = []
+    monkeypatch.setattr(application, "host_main", lambda args: observed.append(args) or 0)
+    arguments = ["--mode", "headed", "--", "copilot", "--session-id", "original"]
+    assert application.main(arguments) == 0
+    assert observed == [arguments]
+    _write(home / "settings.local.json", {
+        "enabledPlugins": {"agent-remote-driver@selected": False},
+    })
+    with pytest.raises(ValueError, match="Global Driver activation"):
+        application.main(arguments)
+    assert observed == [arguments]
+
+
+def test_legacy_or_unselected_application_does_not_resolve_global_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*_args: object) -> Path:
+        pytest.fail("Legacy execution must not acquire a new global prerequisite")
+
+    monkeypatch.setattr(global_connector, "selected_global_root", forbidden)
+    global_connector.require_selected_global({})
+    global_connector.require_selected_global({
+        "COPILOT_DRIVER_NATIVE_CONNECTOR": json.dumps({"contract": "driver-native-v1"}),
+    })
+    global_connector.require_selected_global({"COPILOT_DRIVER_NATIVE_CONNECTOR": "malformed"})

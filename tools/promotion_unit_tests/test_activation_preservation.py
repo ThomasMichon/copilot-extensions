@@ -58,6 +58,8 @@ for _name in (
     "test_project_identity_memo_unit_rejects_legacy_origin",
     "test_project_identity_memo_unit_native_write_version",
     "test_project_identity_memo_unit_windows_handle_cleanup",
+    "test_explicit_copilot_home_selects_its_settings_and_installed_payload",
+    "test_explicit_copilot_home_resolves_relative_marketplace_without_moving_user_registry",
 ):
     assert _name not in globals(), f"duplicate original identity test: {_name}"
     globals()[_name] = getattr(_identity_original, _name)
