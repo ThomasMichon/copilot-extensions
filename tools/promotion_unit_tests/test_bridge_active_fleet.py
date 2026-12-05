@@ -28,7 +28,7 @@ def fleet_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     package = ModuleType(root)
     package.__path__ = []
     monkeypatch.setitem(sys.modules, root, package)
-    for name in ("bridge_native_activity", "bridge_inventory", "bridge_merge"):
+    for name in ("bridge_native_activity", "bridge_observations", "bridge_inventory", "bridge_merge"):
         load(monkeypatch, root + "." + name, BRIDGE + name + ".py")
     errors = ModuleType(root + ".remote_errors")
     setattr(errors, "RemoteBridgeError", RuntimeError)
