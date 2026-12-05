@@ -2,6 +2,26 @@
 
 ## Goal
 
+On 2026-12-04, the operator selected:
+
+> Accept an owned historical-proof follow-up; complete the remaining backlog-cleanup checks
+
+The offered decision preserved existing source/copy holds and proposed a named,
+owned follow-up for historical proof obligations rather than keeping this
+entire cleanup effort open pending that proof. The alternative was to retain
+the entire effort open pending admissible historical evidence.
+
+**Execution interpretation (agent synthesis, not additional authority):**
+establish and retain ownership of a tracked historical-proof continuation,
+preserving every unresolved receiving, historical coverage and procedure
+obligation there. Accept and verify that transfer through the normal reviewed
+planning flow, then complete this effort's remaining current-backlog checks.
+Creating a tracker alone is not acceptance or completion. Do not waive
+historical requirements, release source/copy/resource holds, renew spent
+procedures, implement fixes or infer deployment authority. The useful
+unfinished-bugs objective and every non-transferred Plan/Validation gate below
+remain in force.
+
 On 2026-11-26, after the fixed half-backlog checkpoint was independently
 verified and its factual outcome merged, the operator selected:
 
@@ -344,6 +364,29 @@ claimed Phase 1, conditional-trigger and source-specific handoff gates survive.
 
 ## Request
 
+### Historical-proof follow-up acceptance - 2026-12-04
+
+After the reviewed closed-period record batch merged, the proposed decision
+identified 31 remaining historical receiving-proof gaps constrained by
+existing source/copy holds or an explicit acceptance condition. Ordinary
+current-intake metadata and actual PR-original checks had not established
+new fulfillment. The proposal recommended preserving those holds, transferring
+historical proof obligations into a named, owned follow-up and completing
+the cleanup effort's remaining current-backlog checks.
+
+The operator selected:
+
+> Accept an owned historical-proof follow-up; complete the remaining backlog-cleanup checks
+
+The alternative was:
+
+> Keep the entire effort open pending admissible historical proof
+
+This is an accepted change to completion scope, not permission to read held
+sources or declare the follow-up complete. The coordinator retains both
+responsibilities until their actual reviewed transfer and completion gates
+are satisfied. Earlier approvals, exclusions, limits and holds remain.
+
 ### Post-checkpoint continuation - 2026-11-26
 
 After reporting the independently verified 725-open census, the 729 fixed
@@ -521,6 +564,16 @@ another party's issue as a duplicate. This is a public summary, not a copy of
 the non-public approval conversation.
 
 ## Plan
+
+The operator-accepted
+[historical-proof continuation](../historical-receiving-proof/README.md)
+and [exact retained-obligation map](../historical-receiving-proof/retained-obligations.md)
+are proposed under owned tracker #15448. The coordinator retains historical
+receiving, attribution and procedure obligations there without releasing
+source/copy/resource holds. No parent clause is yet checked or transferred:
+normal plan review, actual whole merged receiving and recorded ownership
+must precede acceptance. Current-backlog checks and every new effect retain
+their original gates.
 
 The [closed-period complement](journal/2026/12.04-closed-period-complement.md)
 and [exact 227-identity frame](graph/closed-period-complement-20261204.json)

@@ -37,6 +37,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Status | Coordination |
 |--------|--------|--------------|
+| [Historical Receiving-Proof Reconciliation](active/historical-receiving-proof/README.md) | Draft; operator-accepted owned continuation proposed for review before parent transfer | #15448 from #7556; historical receiving, closure-attribution and procedure proof; existing source/copy/resource holds retained, no implementation or rollout |
 | [Vault Cache Observation](active/vault-cache-observation/README.md) | Done; implementation released and isolated Windows observation packet qualified; pending archive | #14983; preserves #12900 maintenance and existing protection/lifecycle owners; no production rollout or consumer acceptance |
 | [Discoverable Command Errors](active/discoverable-command-errors/README.md) | Active; shared error/trace owners and initial launch/setup scopes merged; complete command-family and launch/resume tracing, release and installed discovery remain open | #14336 under #8377; preserves #8370 installer and #8375 launch-attempt owners |
 | [Origin-Scoped Telemetry Routing](active/origin-scoped-telemetry-routing/README.md) | Active; planning accepted and P1 policy composition implemented in source, origin admission and producer convergence next | #14021/#14277; preserves #13545 predecessor and #7935/#5900/#10873, update and configuration owners; no installed activation or rollout |
