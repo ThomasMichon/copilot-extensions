@@ -119,7 +119,7 @@ async def _open(
         try:
             timeout = None if rejected is None else max(body_deadline - loop.time(), 0.0)
             data = await asyncio.wait_for(reader.read(_READ_CHUNK), timeout)
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             data = b""
         if not data:
             writer.close()
