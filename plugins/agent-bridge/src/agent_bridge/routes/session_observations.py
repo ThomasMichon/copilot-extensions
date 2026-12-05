@@ -81,6 +81,10 @@ async def observations(request: Request, read: ReadRequest) -> AsyncGenerator[by
                 return
             try:
                 current = admit(state, read)
+                if current.log.source_unavailable:
+                    # A retired log is never re-served; reconcile with a new snapshot.
+                    raise ObservationError("source-unavailable" if known is None else "source-changed",
+                                           "inherited event history is being replaced")
                 if known is not None and (
                     current.log is not known.log or current.source != known.source
                     or current.session is not known.session

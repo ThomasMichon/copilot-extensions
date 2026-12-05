@@ -193,3 +193,22 @@ def test_stream_feed_replays_a_replaced_history_instead_of_reporting_unavailable
     assert result == "complete"
     assert client.afters == [3, 0]
     assert "unavailable" not in capsys.readouterr().err
+
+
+def test_only_replaying_event_readers_declare_refresh_awareness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undeclared readers get the terminal outcome instead of a replay hint they would ignore."""
+    from agent_bridge.client import BridgeClient
+
+    seen: list[dict[str, str] | None] = []
+
+    def capture(self: BridgeClient, path: str, *, params: dict[str, str] | None = None,
+                **_: Any) -> Iterator[dict[str, Any]]:
+        seen.append(params)
+        return iter(())
+
+    monkeypatch.setattr(BridgeClient, "_stream_sse", capture)
+    client = BridgeClient("http://127.0.0.1:0", "tok")
+    client.stream_events("s", after=3)  # the CLI feed, which replays from 0
+    client.stream_events("s", after=3, controlled=True, caller_id="c")  # e.g. startup observation
+    client.stream_events("s", after=3, refresh_aware=False)
+    assert [(p or {}).get("refresh_aware") for p in seen] == ["true", None, None]

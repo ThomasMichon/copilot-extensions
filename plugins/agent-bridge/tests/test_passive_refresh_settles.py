@@ -10,7 +10,7 @@ import time
 import pytest
 from contextlib import aclosing
 from typing import AsyncGenerator, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from fastapi import HTTPException
 from zdd import diagnostics, process_exit
@@ -20,10 +20,12 @@ from agent_bridge.events import EventLog
 from agent_bridge import passive_maintenance
 from agent_bridge.models import AttentionReason
 from agent_bridge.passive_maintenance import HistoryRefreshPending, refresh_inherited_sessions
+from agent_bridge.routes.session_observations import observations
 from agent_bridge.routes.sessions import _sse_event_stream, wait_for_attention
+from agent_bridge.session_observation_contract import ReadRequest, decode
 from agent_bridge.runtime_custody import RuntimeInstallation, RuntimeProducer
 from agent_bridge.session_host.host_index import HostIndex, HostRecord
-from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_manager import Session, SessionManager
 from agent_bridge.session_status import SessionStatus
 
 _DEAD_OWNER_PID = 4_194_000
@@ -280,14 +282,93 @@ async def test_retained_host_refresh_refuses_attachment_and_tells_readers_to_rep
         assert busy.value.status_code == 503
         detail: object = getattr(busy.value, "detail")
         assert isinstance(detail, dict) and detail["code"] == "history_refreshing"
-        raw = _sse_event_stream(session, 1, server=None, is_disconnected=None, mgr=manager)
-        async with aclosing(cast(AsyncGenerator[str, None], raw)) as events:
-            frame = await asyncio.wait_for(anext(events), 1)
-        assert "history_refreshing" in frame and "source_unavailable" not in frame
+        assert "history_refreshing" in await _first_frame(session, manager, refresh_aware=True)
         manager.remove_subscriber(sid)
         await _own_maintenance(manager)
         assert not log.source_unavailable and not log.source_refreshing
         assert not session.awaiting_maintenance_refresh
         passive_maintenance.refuse_attach_while_refreshing(session)
+    finally:
+        db.close()
+
+
+async def _first_frame(session: Session, manager: SessionManager, *, refresh_aware: bool) -> str:
+    raw = _sse_event_stream(session, 1, server=None, is_disconnected=None, mgr=manager,
+                            refresh_aware=refresh_aware)
+    async with aclosing(cast(AsyncGenerator[str, None], raw)) as events:
+        return await asyncio.wait_for(anext(events), 1)
+
+
+def _resynced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db: Database) -> tuple[SessionManager, Session, EventLog]:
+    """A passive snapshot whose predecessor rebuilt the history while keeping its live Host."""
+    sid = "resynced"
+    db.create_session(sid, sid, None, str(tmp_path), "local", "running", time.time(),
+                      target_json=f'{{"type":"local","cwd":"{tmp_path}","worktree_id":"tree"}}')
+    writer = EventLog(db=db, session_id=sid)
+    writer.append("agent_message", {"text": "before resync"})
+    db.flush()
+    manager = _passive(db)
+    session = manager.get_session(sid)
+    assert session is not None and session.event_log is not None
+    _live_host(manager, sid, monkeypatch)
+    return manager, session, writer
+
+
+@pytest.mark.asyncio
+async def test_only_refresh_aware_readers_are_told_to_replay_a_merging_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        manager, session, writer = _resynced(tmp_path, monkeypatch, db)
+        writer.rebuild([("agent_message", {"text": "replayed"})])
+        db.flush()
+        manager.add_subscriber(session.session_id)
+        await _own_maintenance(manager)
+        assert session.event_log is not None and session.event_log.source_refreshing
+        aware = await _first_frame(session, manager, refresh_aware=True)
+        assert "history_refreshing" in aware and '"after":0' in aware
+        # A reader that ignores the replay frame would reconnect onto the
+        # replacement with a stale cursor, so it gets the terminal outcome.
+        legacy = await _first_frame(session, manager, refresh_aware=False)
+        assert "source_unavailable" in legacy and "history_refreshing" not in legacy
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_observation_follower_is_released_so_the_refresh_installs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "hosts").mkdir()
+    db = Database(str(tmp_path / "sessions.db"))
+    try:
+        manager, session, writer = _resynced(tmp_path, monkeypatch, db)
+        log = session.event_log
+        assert log is not None
+        req = Mock()
+        req.app.state.uvicorn_server = None
+        req.app.state.session_manager = manager
+        req.app.state.db = db
+        req.is_disconnected = AsyncMock(return_value=False)
+        read = ReadRequest.parse(session.session_id, [
+            ("contract_version", "1"), ("worktree_id", "tree"), ("follow", "true")], history=False)
+        async with aclosing(observations(req, read)) as stream:
+            snapshot = decode((await anext(stream)).split(b"data: ", 1)[1].strip())
+            assert snapshot["kind"] == "snapshot" and session.subscriber_count == 1
+            writer.rebuild([("agent_message", {"text": "replayed"})])
+            db.flush()
+            await _own_maintenance(manager, passes=1)
+            assert log.source_refreshing
+            # The follower must reconcile rather than keep the retired log attached.
+            frame = decode((await asyncio.wait_for(anext(stream), 2)).split(b"data: ", 1)[1].strip())
+            assert frame["kind"] == "gap" and frame["code"] == "source-changed"
+            assert frame["reconcile"] == "new-snapshot"
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(stream), 1)
+        assert session.subscriber_count == 0 and not log.attached(0)
+        await _own_maintenance(manager)
+        assert not log.source_unavailable and not session.awaiting_maintenance_refresh
     finally:
         db.close()

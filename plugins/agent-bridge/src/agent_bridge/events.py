@@ -201,9 +201,14 @@ class EventLog:
                 loop.call_soon_threadsafe(waiter.set)
         return True
 
-    def retirement_outcome(self) -> tuple[str, str, dict[str, Any]]:
-        """Reader-facing control for a retired source: transient replay or terminal loss."""
-        if self.source_refreshing:
+    def retirement_outcome(self, *, replay: bool) -> tuple[str, str, dict[str, Any]]:
+        """Reader-facing control for a retired source: transient replay or terminal loss.
+
+        Only a reader that can *replay* a replaced history learns it is transient;
+        any other reader could reconnect onto the replacement with a stale cursor.
+        Attention waits may replay: their positions carry continuity, so a retry cannot skip.
+        """
+        if self.source_refreshing and replay:
             # The retained Host's replacement history installs once readers detach.
             return ("history_refreshing", "the inherited history is merging; reconnect from the start",
                     {"action": "reconnect", "after": 0})
