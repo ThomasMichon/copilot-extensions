@@ -54,6 +54,11 @@ agent-single-instance-lease = { path = "../../libs/single-instance-lease", edita
 [tool.copilot-extensions.application-sources]
 fleet-manager = "standalone:fleet-manager"
 
+[tool.copilot-extensions.application]
+setup = []
+start = ["__source-start"]
+callback_timeout_seconds = { start = 360 }
+
 [project.optional-dependencies]
 # The persistent on-disk credential cache (opt-in) encrypts entries with Fernet,
 # and the seal/unseal envelope-KEK multi-machine system encrypts with AES-256-GCM -- both need

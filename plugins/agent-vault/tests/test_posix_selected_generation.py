@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import venv
 
@@ -25,6 +26,66 @@ def _function(name: str) -> str:
     match = re.search(rf"^{name}\(\) {opening}.*?^{closing}", source, re.M | re.S)
     assert match is not None, name
     return match.group()
+
+
+def test_posix_generation_wait_allows_300_seconds_and_rejects_larger_values(
+    tmp_path: Path,
+) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    calls = tmp_path / "python-calls"
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\000' \"$@\" >> \"$ARGS_FILE\"\n"
+        "printf '\\000' >> \"$ARGS_FILE\"\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    script = tmp_path / "generation.sh"
+    script.write_text(
+        "set -euo pipefail\n"
+        f"INSTALL_DIR={shlex.quote(str(tmp_path))}; RUN_DIR=\"$INSTALL_DIR/run\"\n"
+        "SOCKET_PATH=\"$RUN_DIR/socket\"; PIPE_PATH=\"$RUN_DIR/pipe\"\n"
+        "PID_FILE=\"$RUN_DIR/pid\"; LOG_FILE=\"$RUN_DIR/log\"\n"
+        "SERVICE_SUFFIX=; INSTALLATION_ID=fixture\n"
+        + _function("_vault_selected_generation")
+        + "\n_vault_selected_generation \"$PYTHON\" ready 120\n"
+        "_vault_selected_generation \"$PYTHON\" ready\n"
+        "if _vault_selected_generation \"$PYTHON\" ready 301; then exit 9; "
+        "else [[ $? == 2 ]]; fi\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [bash, str(script)], capture_output=True, text=True, timeout=10,
+        env={**os.environ, "ARGS_FILE": str(calls), "PYTHON": str(python)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    records = [record for record in calls.read_bytes().split(b"\0\0") if record]
+    invocations = [record.split(b"\0") for record in records]
+    assert [arguments[-2:] for arguments in invocations] == [
+        [b"ready", b"120"],
+        [b"ready", b"300"],
+    ]
+
+
+def test_posix_embedded_generation_probe_rejects_long_timeout_before_conversion() -> None:
+    source = _function("_vault_selected_generation")
+    start = source.index("try:\n    mode, raw_timeout")
+    end = source.index("\ndeadline = time.monotonic()", start)
+    validation = source[start:end]
+    code = (
+        "import sys\n"
+        "def int(_value):\n    raise RuntimeError('timeout was converted')\n"
+        + validation
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, "root", "ready", "9" * 10_000],
+        capture_output=True, text=True, timeout=5,
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "timeout is invalid" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -216,12 +277,14 @@ def test_posix_start_resolves_and_publishes_only_after_an_overlapping_update(tmp
 
 
 @pytest.mark.parametrize(
-    "mode,ready,selected,expected,staged",
-    [("ready", False, True, 1, False), ("ready", True, True, 0, False),
-     ("ready", True, False, 3, False), ("ready", True, True, 0, True)],
+    "mode,ready,selected,expected,staged,delayed",
+    [("ready", False, True, 1, False, False), ("ready", True, True, 0, False, False),
+     ("ready", True, False, 3, False, False), ("ready", True, True, 0, True, False),
+     ("ready", False, True, 0, False, True)],
 )
 def test_posix_generation_probe_uses_the_selected_isolated_runtime(
     tmp_path: Path, mode: str, ready: bool, selected: bool, expected: int, staged: bool,
+    delayed: bool,
 ) -> None:
     bash = shutil.which("bash")
     assert bash is not None
@@ -257,11 +320,24 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         encoding="utf-8",
     )
     (package / "service.py").write_text("def run_dir(): return 'fixture'\n", encoding="utf-8")
+    if delayed:
+        generation_source = (
+            "import time\n"
+            "now = [0.0]\n"
+            "time.monotonic = lambda: now[0]\n"
+            "time.sleep = lambda seconds: now.__setitem__(0, now[0] + 30.0)\n"
+            "def endpoint_health(endpoint): return {'accepting_work': now[0] >= 120.0}\n"
+            "def same_generation(status): return status is not None and status.get('accepting_work') is True\n"
+        )
+    else:
+        generation_source = (
+            f"def endpoint_health(endpoint): return {{'accepting_work':{ready!r}}}\n"
+            f"def same_generation(status): return {ready!r}\n"
+        )
     (package / "service_generation.py").write_text(
         "def read_endpoint(root): return root\n"
         f"def selected(): return {selected!r}\n"
-        f"def endpoint_health(endpoint): return {{'accepting_work':{ready!r}}}\n"
-        f"def same_generation(status): return {ready!r}\n",
+        + generation_source,
         encoding="utf-8",
     )
     suffix = (
@@ -271,7 +347,8 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         "SERVICE_SUFFIX=fixture; INSTALLATION_ID=fixture\n"
         f"COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT={shlex.quote(str(project))}\n"
         + _function("_vault_selected_generation")
-        + f"\n_vault_selected_generation {shlex.quote(str(python))} {mode} 0\n"
+        + f"\n_vault_selected_generation {shlex.quote(str(python))} {mode}"
+        + ("\n" if delayed else " 0\n")
     )
     script = tmp_path / "probe.sh"
     home = tmp_path / "home"
