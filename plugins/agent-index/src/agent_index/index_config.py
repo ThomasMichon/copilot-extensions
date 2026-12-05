@@ -131,19 +131,29 @@ def _default_model_profiles() -> dict[str, ModelProfile]:
 
 
 def _default_engine_port() -> int:
-    """Resolve the engine port; ignore malformed values only in the legacy fallback."""
+    """Resolve a decimal TCP port, preferring the engine-specific setting."""
     current = os.environ.get("AGENT_INDEX_ENGINE_PORT", "")
     if current.strip():
-        return _int_env("AGENT_INDEX_ENGINE_PORT", 8421)
-    legacy = os.environ.get("AGENT_INDEX_PORT", "")
-    legacy = legacy.strip()
-    if not legacy.isascii() or not legacy.isdigit():
-        return 8421
-    try:
-        port = int(legacy)
-    except ValueError:
-        return 8421
-    return port if 1 <= port <= 65535 else 8421
+        return _parse_engine_port(current) or 8421
+    legacy = _parse_engine_port(os.environ.get("AGENT_INDEX_PORT", ""))
+    return legacy or 8421
+
+
+def _parse_engine_port(value: str) -> int | None:
+    """Accept one to five ASCII decimal digits in the TCP port range."""
+    value = value.strip()
+    if not value.isascii() or not value.isdigit() or not 1 <= len(value) <= 5:
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
+def _default_engine_host() -> str:
+    """Keep the former AGENT_INDEX_HOST setting as a legacy fallback."""
+    current = os.environ.get("AGENT_INDEX_ENGINE_HOST", "")
+    if current.strip():
+        return current
+    return os.environ.get("AGENT_INDEX_HOST", "127.0.0.1")
 
 
 def _default_device() -> str:
@@ -369,7 +379,7 @@ class IndexConfig:
     engine_nice: int = field(default_factory=_default_engine_nice)
 
     # Engine subprocess defaults.
-    host: str = os.environ.get("AGENT_INDEX_ENGINE_HOST", "127.0.0.1")
+    host: str = field(default_factory=_default_engine_host)
     port: int = field(default_factory=_default_engine_port)
 
     # Optional backup target for fast recovery snapshots.
