@@ -13,7 +13,7 @@ import pytest
 from update_driver import (
     Request, RequestSpec, Transaction, TrustedRunner, UpdateAuthority, change_authority, enqueue,
 )
-from update_driver._invocation import spec_document
+from update_driver.core import _spec_document as spec_document
 
 LegacySubmission = tuple[str, str, str, str, float]
 
