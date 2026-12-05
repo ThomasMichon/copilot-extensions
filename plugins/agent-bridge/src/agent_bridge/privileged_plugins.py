@@ -74,13 +74,22 @@ def capabilities() -> dict[str, Any]:
 
 
 async def start_client(client: Any, process: Any, session: Any) -> None:
-    """Bind verified source context before session creation, not ambient state."""
-    agent = relay_agent(session.target)
+    """Start ``process``'s ACP client and bind its privileged source context."""
     await client.start(process)
+    await bind_privileged_context(client, session)
+
+
+async def bind_privileged_context(client: Any, session: Any) -> None:
+    """Bind verified source context before session creation, not ambient state.
+
+    Runs after ACP ``initialize`` and before ``session/new``/``session/load``,
+    whichever transport (Session Host streams or a direct process) carried it.
+    """
+    agent = relay_agent(session.target)
     if agent is not None:
         _require_capability(client)
         from .venue_plugins import resolve_controller_cwd
-        from .session_preferences import CONTEXT_ENV, SOURCE_ENV
+        from agent_remote_driver.session_preferences import CONTEXT_ENV, SOURCE_ENV
 
         target = session.target
         request = (target.venue or {}).get(REQUEST_OVERRIDES_KEY, {})
@@ -148,7 +157,7 @@ async def lifecycle_rpc(client: Any, method: Any, **params: Any) -> Any:
     ):
         raise PrivilegedLaunchRefused("Privileged receiver did not confirm the required preparation")
     from .acp_preferences import AcpPreferencesMixin
-    from .session_preferences import SOURCE_ENV
+    from agent_remote_driver.session_preferences import SOURCE_ENV
 
     if context.env.get(SOURCE_ENV) == "target-settings":
         selected = AcpPreferencesMixin._selected_preferences(getattr(result, "config_options", None))
@@ -185,7 +194,12 @@ def read_context(metadata: dict[str, Any], agent: str | None) -> PrivilegedConte
                 raise ValueError("controller source unavailable")
         return context
     except (OSError, TypeError, ValueError) as exc:
-        raise RequestError.invalid_params("Privileged launch context is invalid or unavailable") from exc
+        # The error data stays a plain string: it is the wire shape existing
+        # privileged callers already parse (``invalid_params`` is typed for a
+        # dict only).
+        raise RequestError(
+            -32602, "Invalid params", "Privileged launch context is invalid or unavailable",
+        ) from exc
 
 
 def apply_context(target: SpawnTarget, context: PrivilegedContext) -> SpawnTarget:
@@ -256,7 +270,7 @@ def receipt(session: Any, context: PrivilegedContext) -> dict[str, Any]:
 
 def preference_options(session: Any, context: PrivilegedContext) -> list[Any] | None:
     """Expose only the receiver's completed target-settings readback."""
-    from .session_preferences import SOURCE_ENV
+    from agent_remote_driver.session_preferences import SOURCE_ENV
 
     if context.env.get(SOURCE_ENV) != "target-settings":
         return None
@@ -304,7 +318,7 @@ def _wire_options(client: Any) -> list[dict[str, Any]]:
 
 def remember_host_launch(db: Any, target: SpawnTarget, client: Any, host: Any, acp_id: str) -> None:
     """Retain prior launch evidence, bound to the host that actually started."""
-    from .session_preferences import SOURCE_ENV
+    from agent_remote_driver.session_preferences import SOURCE_ENV
 
     bound = (target.venue or {}).get(CONTEXT_KEY)
     if bound is None:
@@ -322,7 +336,7 @@ def remember_host_launch(db: Any, target: SpawnTarget, client: Any, host: Any, a
 
 def remember_host_preferences(db: Any, session: Any) -> None:
     """Keep the host witness in step with actual verified selection updates."""
-    from .session_preferences import SOURCE_ENV
+    from agent_remote_driver.session_preferences import SOURCE_ENV
 
     bound = (session.target.venue or {}).get(CONTEXT_KEY, {})
     evidence = bound.get("prepared_launch")
@@ -339,7 +353,7 @@ def remember_host_preferences(db: Any, session: Any) -> None:
 def restore_host_launch(session: Any, host: Any, client: Any) -> None:
     """Recover evidence only after authenticated reattachment to that same child."""
     from .acp_preferences import AcpPreferencesMixin
-    from .session_preferences import SOURCE_ENV
+    from agent_remote_driver.session_preferences import SOURCE_ENV
 
     bound = (session.target.venue or {}).get(CONTEXT_KEY)
     if bound is None:

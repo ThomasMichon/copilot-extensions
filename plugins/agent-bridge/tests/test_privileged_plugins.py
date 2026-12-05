@@ -4,7 +4,10 @@ import asyncio
 import copy
 import json
 import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,17 +17,25 @@ from acp.agent.connection import AgentSideConnection
 from acp.client.connection import ClientSideConnection
 from acp.exceptions import RequestError
 from acp.schema import InitializeResponse, NewSessionResponse, TextContentBlock
+from agent_remote_driver.session_preferences import SOURCE_ENV
 from pydantic import ValidationError
 
 from agent_bridge import elevated, privileged_plugins as module, transport, venue_plugins
 from agent_bridge.acp_agent import BridgeAgent
 from agent_bridge.acp_client import AcpClient
-from agent_bridge.models import SessionStatus
 from agent_bridge.session_manager import SessionManager
-from agent_bridge.session_preferences import SOURCE_ENV
+from agent_bridge.session_status import SessionStatus
 from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY, SpawnTarget
 from plugin_resolve.registration import atomic_json
-from test_local_plugin_preparation import checkout, marketplace, target_for
+from test_local_plugin_preparation import checkout as _checkout
+from test_local_plugin_preparation import marketplace as _marketplace
+from test_local_plugin_preparation import target_for as _target_for
+
+
+# The shared fixture helpers are untyped; bind them as Any for strict callers.
+checkout: Any = _checkout
+marketplace: Any = _marketplace
+target_for: Any = _target_for
 
 
 class UpstreamClient(Client):
@@ -32,13 +43,17 @@ class UpstreamClient(Client):
 
 
 @pytest.fixture
-def receiver(monkeypatch):
+def receiver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(elevated, "is_process_elevated", lambda: True)
     monkeypatch.setattr(elevated, "is_subdaemon", lambda: True)
     monkeypatch.setattr("agent_bridge.related_plugins.control_plane_anchors", lambda: [])
 
 
-def context(**values):
+def meta(bound: module.PrivilegedContext) -> dict[str, Any]:
+    return {module.META_KEY: bound.model_dump()}
+
+
+def context(**values: Any) -> module.PrivilegedContext:
     return module.PrivilegedContext(
         **{"version": 1, "agent": "worker", "controller_cwd": None,
            "controller_origin": "affinity", **values},
@@ -46,12 +61,12 @@ def context(**values):
 
 
 @pytest.mark.parametrize("version", [True, "1", 0, 2, None])
-def test_context_version_is_explicit_and_strict(version):
+def test_context_version_is_explicit_and_strict(version: Any) -> None:
     with pytest.raises(ValidationError):
         context(version=version)
 
 
-def test_unknown_context_fields_are_tolerated_without_changing_identity():
+def test_unknown_context_fields_are_tolerated_without_changing_identity() -> None:
     raw = context().model_dump()
     assert module.PrivilegedContext.model_validate({**raw, "future": "ignored"}).digest() == context().digest()
     raw.pop("version")
@@ -59,7 +74,7 @@ def test_unknown_context_fields_are_tolerated_without_changing_identity():
         module.PrivilegedContext.model_validate(raw)
 
 
-def test_capability_is_actual_receiver_only(monkeypatch):
+def test_capability_is_actual_receiver_only(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(elevated, "is_subdaemon", lambda: False)
     assert module.capabilities() == {}
     monkeypatch.setattr(elevated, "is_subdaemon", lambda: True)
@@ -69,8 +84,10 @@ def test_capability_is_actual_receiver_only(monkeypatch):
 
 
 @pytest.mark.parametrize("version", [None, True, "1", 0, 2])
-def test_preparation_capability_without_exact_hosting_version_is_not_launch_authority(version):
-    client = SimpleNamespace(_initialize_result=InitializeResponse(
+def test_preparation_capability_without_exact_hosting_version_is_not_launch_authority(
+    version: Any,
+) -> None:
+    client: Any = SimpleNamespace(_initialize_result=InitializeResponse(
         protocol_version=PROTOCOL_VERSION, field_meta={
             module.META_KEY: {"version": 1, "repository_hosting_version": version},
         },
@@ -84,14 +101,19 @@ def test_preparation_capability_without_exact_hosting_version_is_not_launch_auth
     {"controller_origin": "explicit"}, {"controller_cwd": "not-absolute"},
     {"env": {"private": "x" * (256 * 1024)}},
 ])
-def test_invalid_context_is_redacted_before_target_resolution(receiver, change):
+def test_invalid_context_is_redacted_before_target_resolution(
+    receiver: None,
+    change: dict[str, Any],
+) -> None:
     raw = {**context().model_dump(), **change}
     with pytest.raises(RequestError) as error:
         module.read_context({module.META_KEY: raw}, "worker")
     assert "private" not in str(error.value) and "not-absolute" not in str(error.value)
+    assert error.value.code == -32602
+    assert error.value.data == "Privileged launch context is invalid or unavailable"
 
 
-def test_ordinary_metadata_and_unprivileged_refusal(monkeypatch):
+def test_ordinary_metadata_and_unprivileged_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
     assert module.read_context({"unrelated": {}}, "worker") is None
     monkeypatch.setattr(elevated, "is_subdaemon", lambda: False)
     with pytest.raises(RequestError):
@@ -99,15 +121,18 @@ def test_ordinary_metadata_and_unprivileged_refusal(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_old_peer_refused_before_session_request(monkeypatch, tmp_path):
+async def test_old_peer_refused_before_session_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     monkeypatch.setattr(module, "relay_agent", lambda target: "worker")
     monkeypatch.setattr(venue_plugins, "resolve_controller_cwd", AsyncMock(return_value=str(tmp_path)))
     target = SpawnTarget(type="command", elevated=True)
-    session = SimpleNamespace(
+    session: Any = SimpleNamespace(
         target=target, caller_id="affinity", caller_session_id="caller-session",
         model_override=None, effort_override=None,
     )
-    client = SimpleNamespace(
+    client: Any = SimpleNamespace(
         start=AsyncMock(), _initialize_result=InitializeResponse(protocol_version=PROTOCOL_VERSION),
         _lifecycle_rpc=AsyncMock(),
     )
@@ -118,8 +143,11 @@ async def test_old_peer_refused_before_session_request(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_sender_only_forwards_request_owned_values(monkeypatch, tmp_path):
-    from agent_bridge.session_preferences import CONTEXT_ENV, SOURCE_ENV
+async def test_sender_only_forwards_request_owned_values(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from agent_remote_driver.session_preferences import CONTEXT_ENV
 
     monkeypatch.setattr(module, "relay_agent", lambda target: "worker")
     lookup = AsyncMock(return_value=str(tmp_path))
@@ -134,11 +162,11 @@ async def test_sender_only_forwards_request_owned_values(monkeypatch, tmp_path):
             "env": {"REQUEST": "value"}, "mcp_servers": [],
         }},
     )
-    session = SimpleNamespace(
+    session: Any = SimpleNamespace(
         target=target, caller_id="affinity", caller_session_id="caller-session",
         model_override="selected", effort_override="high",
     )
-    client = SimpleNamespace(
+    client: Any = SimpleNamespace(
         start=AsyncMock(), _initialize_result=InitializeResponse(
             protocol_version=PROTOCOL_VERSION, **module.capabilities(),
         ),
@@ -163,8 +191,8 @@ async def test_sender_only_forwards_request_owned_values(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receipt", [None, {}, {"version": True}, {"version": 1, "digest": "other"}])
-async def test_missing_or_mismatched_receipt_cannot_authorize_delivery(receipt):
-    client = SimpleNamespace(
+async def test_missing_or_mismatched_receipt_cannot_authorize_delivery(receipt: Any) -> None:
+    client: Any = SimpleNamespace(
         _privileged_launch_context=context(),
         _initialize_result=InitializeResponse(
             protocol_version=PROTOCOL_VERSION, field_meta={
@@ -181,9 +209,9 @@ async def test_missing_or_mismatched_receipt_cannot_authorize_delivery(receipt):
 
 
 @pytest.mark.asyncio
-async def test_ordinary_lifecycle_keeps_original_packet():
+async def test_ordinary_lifecycle_keeps_original_packet() -> None:
     method, result = object(), object()
-    client = SimpleNamespace(_lifecycle_rpc=AsyncMock(return_value=result))
+    client: Any = SimpleNamespace(_lifecycle_rpc=AsyncMock(return_value=result))
     assert await module.lifecycle_rpc(client, method, cwd="original", mcp_servers=[]) is result
     client._lifecycle_rpc.assert_awaited_once_with(method, cwd="original", mcp_servers=[])
 
@@ -192,8 +220,12 @@ async def test_ordinary_lifecycle_keeps_original_packet():
 @pytest.mark.parametrize("subdirectory", ["", "nested"])
 @pytest.mark.parametrize("preference_source", ["caller-settings", "target-settings"])
 async def test_real_sdk_metadata_and_receiver_registration(
-    tmp_path, monkeypatch, receiver, subdirectory, preference_source,
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    receiver: None,
+    subdirectory: str,
+    preference_source: str,
+) -> None:
     from agent_bridge.spawn_target import PluginRef
 
     controller, allocated = tmp_path / "controller", checkout(tmp_path / "allocated")
@@ -229,21 +261,21 @@ async def test_real_sdk_metadata_and_receiver_registration(
     target.elevated = True
     target.env = {"PROFILE": "receiver"}
     allocation = AsyncMock(return_value={"launch": {
-        "cmd": [os.sys.executable], "work_dir": str(execution), "worktree_id": "allocated",
+        "cmd": [sys.executable], "work_dir": str(execution), "worktree_id": "allocated",
         "env": {"PROFILE": "receiver-plan"},
     }})
     monkeypatch.setattr(transport, "_resolve_worktree", allocation)
 
-    async def record(worktree_id, project, **_kwargs):
+    async def record(worktree_id: str, project: str, **_kwargs: Any) -> dict[str, str]:
         assert worktree_id == "allocated" and project == "sample-project"
         return {"id": worktree_id, "repo": project, "path": str(execution)}
 
     monkeypatch.setattr("agent_bridge.acquisition_authority.read_worktree_record", record)
-    resolver = SimpleNamespace(resolve_async=AsyncMock(return_value=target))
-    sessions = {}
+    resolver: Any = SimpleNamespace(resolve_async=AsyncMock(return_value=target))
+    sessions: dict[str, Any] = {}
     request_env = {"REQUEST": "yes", SOURCE_ENV: preference_source}
 
-    async def start(resolved, **kwargs):
+    async def start(resolved: Any, **kwargs: Any) -> Any:
         assert kwargs["copilot_args"] == ["--agent", "reviewer"]
         assert kwargs["env_overrides"] == request_env
         resolved.copilot_args += kwargs["copilot_args"]
@@ -256,18 +288,19 @@ async def test_real_sdk_metadata_and_receiver_registration(
         assert resolved.prepared_plugins["logical_payloads"]["sample@local"] == str(child_payload)
         assert (settings / "settings.local.json").is_file()
         downstream_client = await verified_preferences() if preference_source == "target-settings" else None
-        session = SimpleNamespace(
+        session: Any = SimpleNamespace(
             session_id="owned", target=resolved, status=SessionStatus.IDLE, client=downstream_client,
         )
         sessions[session.session_id] = session
         return session
 
-    manager = SimpleNamespace(start_session=AsyncMock(side_effect=start), get_session=sessions.get)
+    manager: Any = SimpleNamespace(start_session=AsyncMock(side_effect=start), get_session=sessions.get)
     agent = BridgeAgent(manager, resolver=resolver, default_agent="worker")
     upstream, downstream = memory_transport_pair()
     connection = AgentSideConnection(agent, downstream)
-    sdk_client = ClientSideConnection(UpstreamClient(), upstream)
-    sender = AcpClient(preference_source=preference_source)
+    upstream_client: Any = UpstreamClient
+    sdk_client = ClientSideConnection(upstream_client(), upstream)
+    sender: Any = AcpClient(preference_source=preference_source)
     sender._connection = sdk_client
     sender._resolve_caller_preferences = lambda: {}
     sender._privileged_launch_context = context(
@@ -302,7 +335,7 @@ async def test_real_sdk_metadata_and_receiver_registration(
         current.target = SpawnTarget.from_json(current.target.to_json())
         assert current.target.prepared_plugins is None
 
-        async def resume(session_id, **kwargs):
+        async def resume(session_id: str, **kwargs: Any) -> Any:
             assert session_id == "owned" and kwargs["allow_recreate"] is False
             await transport.resolve_local_launch(current.target)
             current.status = SessionStatus.IDLE
@@ -326,9 +359,9 @@ async def test_real_sdk_metadata_and_receiver_registration(
         await asyncio.wait_for(connection.listen(), timeout=5)
 
 
-async def verified_preferences():
+async def verified_preferences() -> Any:
     """Use actual preference application/readback, not a mocked ready bit."""
-    client = AcpClient(
+    client: Any = AcpClient(
         preference_source="target-settings",
         target_preferences={
             "status": "resolved", "values": {"model": "target", "reasoning_effort": "high"},
@@ -344,7 +377,7 @@ async def verified_preferences():
     ]
     client._connection = MagicMock()
 
-    async def set_option(*, config_id, session_id, value):
+    async def set_option(*, config_id: str, session_id: str, value: str) -> Any:
         assert session_id == "native"
         result = copy.deepcopy(client._verified_options)
         for option in result:
@@ -361,7 +394,7 @@ async def verified_preferences():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", ["unready", "mismatched", "missing-model"])
-async def test_receiver_never_attests_unverified_preferences(receiver, invalid):
+async def test_receiver_never_attests_unverified_preferences(receiver: None, invalid: str) -> None:
     client = await verified_preferences()
     if invalid == "unready":
         client._preferences_ready = False
@@ -375,9 +408,9 @@ async def test_receiver_never_attests_unverified_preferences(receiver, invalid):
 
 
 @pytest.mark.asyncio
-async def test_primary_rejects_unconfirmed_receiver_preferences():
+async def test_primary_rejects_unconfirmed_receiver_preferences() -> None:
     bound = context(env={SOURCE_ENV: "target-settings"})
-    client = AcpClient(preference_source="target-settings")
+    client: Any = AcpClient(preference_source="target-settings")
     client._privileged_launch_context = bound
     client._initialize_result = InitializeResponse(
         protocol_version=PROTOCOL_VERSION, field_meta={
@@ -395,8 +428,13 @@ async def test_primary_rejects_unconfirmed_receiver_preferences():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resume_failure", [None, "load", "missing-native"])
 async def test_receiver_cold_resume_keeps_binding_through_real_manager(
-    tmp_path, monkeypatch, receiver, session_manager, mock_acp_client, resume_failure,
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    receiver: None,
+    session_manager: SessionManager,
+    mock_acp_client: MagicMock,
+    resume_failure: str | None,
+) -> None:
     from agent_bridge import session_manager as core
 
     root = checkout(tmp_path / "receiver")
@@ -409,12 +447,12 @@ async def test_receiver_cold_resume_keeps_binding_through_real_manager(
     target = target_for(root)
     target.elevated = True
     target = module.apply_context(target, bound)
-    resolver = SimpleNamespace(resolve_async=AsyncMock(side_effect=AssertionError(
+    resolver: Any = SimpleNamespace(resolve_async=AsyncMock(side_effect=AssertionError(
         "static privileged metadata is not a provider declaration",
     )))
     session_manager._resolver = resolver
 
-    async def prepare(target, **kwargs):
+    async def prepare(target: SpawnTarget, **kwargs: Any) -> tuple[Any, str]:
         argv, cwd, _env = await transport.resolve_local_launch(target)
         assert str(payload) in argv and cwd == str(root)
         return mock_acp_client, "native"
@@ -425,13 +463,13 @@ async def test_receiver_cold_resume_keeps_binding_through_real_manager(
     await session_manager.stop_session(session.session_id)
     restarted = SessionManager(session_manager.db)
     restarted._resolver = resolver
-    current = restarted.get_session(session.session_id)
+    current: Any = restarted.get_session(session.session_id)
     assert current is not session and current.target.prepared_plugins is None
     module.require_bound_session(current, bound)
     assert not restarted._provider_backed_target(current.target)
     monkeypatch.setattr(restarted, "_try_reattach_live_host", AsyncMock(return_value=False))
 
-    async def spawn(target, **kwargs):
+    async def spawn(target: SpawnTarget, **kwargs: Any) -> MagicMock:
         await prepare(target)
         process = MagicMock()
         process.proc.pid = 12345
@@ -448,7 +486,8 @@ async def test_receiver_cold_resume_keeps_binding_through_real_manager(
         mock_acp_client.stderr_tail.return_value = ""
         if resume_failure == "load":
             mock_acp_client.load_session.side_effect = ConnectionError("native load unavailable")
-            error, message, attempts = ConnectionError, "native load unavailable", 2
+            error: type[Exception] = ConnectionError
+            message, attempts = "native load unavailable", 2
         else:
             current.acp_session_id = None
             error, message, attempts = RuntimeError, "no ACP session ID", 0
@@ -459,13 +498,14 @@ async def test_receiver_cold_resume_keeps_binding_through_real_manager(
             )
         assert current.status == SessionStatus.STOPPED
         assert current.acp_session_id == (native_id if resume_failure == "load" else None)
-        assert restarted.db.get_session(current.session_id)["acp_session_id"] == native_id
+        assert (restarted.db.get_session(current.session_id) or {})["acp_session_id"] == native_id
         assert mock_acp_client.load_session.await_count == attempts
         mock_acp_client.new_session.assert_not_awaited()
         mock_acp_client.send_prompt.assert_not_awaited()
         resolver.resolve_async.assert_not_awaited()
         return
-    response = await agent.load_session(str(root), session.session_id, **{module.META_KEY: bound.model_dump()})
+    response = await agent.load_session(str(root), session.session_id, **meta(bound))
+    assert response is not None
     assert response.field_meta == module.receipt(current, bound)
     assert current.status == SessionStatus.IDLE
     resolver.resolve_async.assert_not_awaited()
@@ -480,11 +520,17 @@ async def test_receiver_cold_resume_keeps_binding_through_real_manager(
     (False, "target-settings", True),
 ])
 async def test_receiver_restart_recovers_same_surviving_host_without_preparation(
-    tmp_path, monkeypatch, receiver, session_manager, startup_reattach, preference_source, missing_proof,
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    receiver: None,
+    session_manager: SessionManager,
+    startup_reattach: bool,
+    preference_source: str,
+    missing_proof: bool,
+) -> None:
     from agent_bridge import session_manager as core
     from agent_bridge.session_host import acp_adapter
-    from agent_bridge.session_host.client import SessionHostClient
+    from agent_remote_driver.session_host.client import SessionHostClient
     from agent_bridge.session_host.host_index import HostRecord
 
     root = checkout(tmp_path / "receiver")
@@ -496,11 +542,11 @@ async def test_receiver_restart_recovers_same_surviving_host_without_preparation
     target = target_for(root)
     target.elevated = True
     target = module.apply_context(target, bound)
-    original_client = await verified_preferences() if preference_source == "target-settings" else AcpClient()
+    original_client: Any = await verified_preferences() if preference_source == "target-settings" else AcpClient()
     original_client._acp_session_id = "native"
-    hosts = []
+    hosts: list[Any] = []
 
-    async def connect(target, **kwargs):
+    async def connect(target: SpawnTarget, **kwargs: Any) -> tuple[Any, str]:
         await transport.resolve_local_launch(target)
         host = HostRecord(
             session_id=kwargs["session_id"], port=1234, host_pid=2345, child_pid=3456,
@@ -522,22 +568,22 @@ async def test_receiver_restart_recovers_same_surviving_host_without_preparation
         assert original_client.confirmed_preferences["model"] == "native"
     session_manager.db.flush()
     restarted = SessionManager(session_manager.db)
-    current = restarted.get_session(session.session_id)
+    current: Any = restarted.get_session(session.session_id)
     assert current.target.prepared_plugins is None and current.status == SessionStatus.STOPPED
     resolve = AsyncMock(side_effect=AssertionError("surviving child must not be prepared or replaced"))
     monkeypatch.setattr(transport, "resolve_local_launch", resolve)
     monkeypatch.setattr(core, "spawn", resolve)
     monkeypatch.setattr(restarted, "_ensure_forward", AsyncMock())
-    sock = SimpleNamespace(attach=AsyncMock(), close=AsyncMock())
-    streams = SimpleNamespace(
+    sock: Any = SimpleNamespace(attach=AsyncMock(), close=AsyncMock())
+    streams: Any = SimpleNamespace(
         reader=object(), writer=object(), child_exit_code=None, aclose=AsyncMock(),
     )
     monkeypatch.setattr(SessionHostClient, "connect", AsyncMock(return_value=sock))
     monkeypatch.setattr(acp_adapter, "open_acp_streams", AsyncMock(return_value=streams))
-    clients = []
+    clients: list[Any] = []
 
-    def client_factory(**kwargs):
-        client = AcpClient(**kwargs)
+    def client_factory(**kwargs: Any) -> Any:
+        client: Any = AcpClient(**kwargs)
         client.start_streams = AsyncMock()
         client.new_session = AsyncMock(side_effect=AssertionError("must not create a conversation"))
         client.load_session = AsyncMock(side_effect=AssertionError("must not reload a running child"))
@@ -546,7 +592,7 @@ async def test_receiver_restart_recovers_same_surviving_host_without_preparation
 
     monkeypatch.setattr(core, "AcpClient", client_factory)
 
-    async def reattach(current):
+    async def reattach(current: Any) -> bool:
         return await restarted._reattach_one(hosts[0], current, new_status=SessionStatus.IDLE)
 
     monkeypatch.setattr(restarted, "_try_reattach_live_host", reattach)
@@ -555,7 +601,7 @@ async def test_receiver_restart_recovers_same_surviving_host_without_preparation
         current.target.venue[module.CONTEXT_KEY].pop("prepared_launch")
         with pytest.raises(module.PrivilegedLaunchRefused, match="evidence"):
             await agent.load_session(
-                str(root), current.session_id, **{module.META_KEY: bound.model_dump()},
+                str(root), current.session_id, **meta(bound),
             )
         assert current.status == SessionStatus.STOPPED and current.target.prepared_plugins is None
         assert current.acp_session_id == "native"
@@ -567,12 +613,14 @@ async def test_receiver_restart_recovers_same_surviving_host_without_preparation
     if startup_reattach:
         assert await reattach(current)
     result = await agent.load_session(
-        str(root), current.session_id, **{module.META_KEY: bound.model_dump()},
+        str(root), current.session_id, **meta(bound),
     )
+    assert result is not None
     assert current.status == SessionStatus.IDLE and current.acp_session_id == "native"
     assert result.field_meta == module.receipt(current, bound)
-    assert current.target.prepared_plugins["execution_cwd"] == str(root)
-    assert restarted.db.get_session(current.session_id)["acp_session_id"] == "native"
+    prepared: Any = current.target.prepared_plugins
+    assert prepared["execution_cwd"] == str(root)
+    assert (restarted.db.get_session(current.session_id) or {})["acp_session_id"] == "native"
     assert len(clients) == 1
     sock.attach.assert_awaited_once_with(0, nonce=b"synthetic-same-host")
     resolve.assert_not_awaited()
@@ -587,8 +635,11 @@ async def test_receiver_restart_recovers_same_surviving_host_without_preparation
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claim_hosts", [False, True])
 async def test_batch_host_recovery_retains_refused_host_and_continues(
-    session_manager, monkeypatch, caplog, claim_hosts,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    claim_hosts: bool,
+) -> None:
     from agent_bridge.session_manager import Session
     from agent_bridge.session_host.host_index import HostRecord
 
@@ -621,8 +672,12 @@ async def test_batch_host_recovery_retains_refused_host_and_continues(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mismatch", ["host", "conversation", "digest", "missing"])
 async def test_surviving_host_evidence_never_authorizes_another_launch(
-    tmp_path, monkeypatch, receiver, session_manager, mismatch,
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    receiver: None,
+    session_manager: SessionManager,
+    mismatch: str,
+) -> None:
     from agent_bridge.session_host.host_index import HostRecord
 
     root = checkout(tmp_path / "receiver")
@@ -635,40 +690,44 @@ async def test_surviving_host_evidence_never_authorizes_another_launch(
     host = HostRecord(session_id="owned", port=1, host_pid=2, child_pid=3, nonce="original")
     module.remember_host_launch(session_manager.db, target, None, host, "native")
     restored = SpawnTarget.from_json(target.to_json())
-    session = SimpleNamespace(target=restored, acp_session_id="native")
+    session: Any = SimpleNamespace(target=restored, acp_session_id="native")
+    venue: Any = restored.venue
     if mismatch == "host":
         host.nonce = "different"
     elif mismatch == "conversation":
         session.acp_session_id = "different"
     elif mismatch == "digest":
-        restored.venue[module.CONTEXT_KEY]["digest"] = "different"
+        venue[module.CONTEXT_KEY]["digest"] = "different"
     else:
-        restored.venue[module.CONTEXT_KEY].pop("prepared_launch")
+        venue[module.CONTEXT_KEY].pop("prepared_launch")
     with pytest.raises(module.PrivilegedLaunchRefused, match="evidence"):
         module.restore_host_launch(session, host, None)
     assert restored.prepared_plugins is None
 
 
 @pytest.mark.asyncio
-async def test_legacy_incumbent_is_refused_before_resume(receiver, tmp_path):
+async def test_legacy_incumbent_is_refused_before_resume(receiver: None, tmp_path: Path) -> None:
     target = target_for(tmp_path)
     target.elevated = True
-    session = SimpleNamespace(target=target, status=SessionStatus.STOPPED)
-    manager = SimpleNamespace(get_session=lambda sid: session, resume_session=AsyncMock())
+    session: Any = SimpleNamespace(target=target, status=SessionStatus.STOPPED)
+    manager: Any = SimpleNamespace(get_session=lambda sid: session, resume_session=AsyncMock())
     agent = BridgeAgent(manager, default_agent="worker")
     with pytest.raises(module.PrivilegedLaunchRefused, match="legacy"):
         await agent.load_session(
-            str(tmp_path), "old", **{module.META_KEY: context().model_dump()},
+            str(tmp_path), "old", **meta(context()),
         )
     manager.resume_session.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_false_elevation_and_gitless_targets_never_spawn(tmp_path, monkeypatch):
+async def test_false_elevation_and_gitless_targets_never_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     target = target_for(tmp_path)
     target.elevated = True
     child = AsyncMock()
-    monkeypatch.setattr(transport.asyncio, "create_subprocess_exec", child)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", child)
     monkeypatch.setattr(elevated, "is_process_elevated", lambda: False)
     with pytest.raises(module.PrivilegedLaunchRefused):
         await transport.spawn_local(target)
@@ -683,8 +742,13 @@ async def test_false_elevation_and_gitless_targets_never_spawn(tmp_path, monkeyp
     (module.PrivilegedLaunchRefused("legacy context"), 1), (ConnectionError("relay lost"), 2),
 ])
 async def test_parent_provenance_survives_restart_and_refusal_never_recreates(
-    session_manager, monkeypatch, tmp_path, mock_acp_client, failure, attempts,
-):
+    session_manager: SessionManager,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mock_acp_client: MagicMock,
+    failure: Exception,
+    attempts: int,
+) -> None:
     from agent_bridge import session_manager as core
 
     monkeypatch.setattr(elevated, "is_process_elevated", lambda: False)
@@ -717,8 +781,9 @@ async def test_parent_provenance_survives_restart_and_refusal_never_recreates(
     await session_manager.stop_session(session.session_id)
     previous = session
     session_manager = SessionManager(session_manager.db)
-    session = session_manager.get_session(session.session_id)
-    assert session is not previous
+    resumed: Any = session_manager.get_session(session.session_id)
+    assert resumed is not previous
+    session = resumed
     assert session.model_override == "requested" and session.effort_override == "high"
     request = session.target.venue[REQUEST_OVERRIDES_KEY]
     assert request["controller_worktree_origin"] == "affinity"
@@ -740,7 +805,11 @@ async def test_parent_provenance_survives_restart_and_refusal_never_recreates(
 
 
 @pytest.mark.parametrize("kind", ["command", "ssh", "missing-provenance", "wrapped", "container"])
-def test_context_does_not_promote_other_execution_owners(receiver, tmp_path, kind):
+def test_context_does_not_promote_other_execution_owners(
+    receiver: None,
+    tmp_path: Path,
+    kind: str,
+) -> None:
     target = target_for(tmp_path)
     target.elevated = True
     if kind in {"command", "ssh"}:
