@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -132,6 +133,16 @@ def _http_refusal(status: str, payload: dict[str, str]) -> bytes:
     return head.encode() + body
 
 
+class _Stalled(bytes):
+    """A refusal whose body never finishes: the connection stays open."""
+
+
+def _stalled_refusal(status: str) -> _Stalled:
+    head = (f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: 4096\r\n\r\n")
+    return _Stalled(head.encode() + b'{"detail": ')
+
+
 def _accept(request: bytes) -> bytes:
     key = next(line.split(b":", 1)[1].strip() for line in request.split(b"\r\n")
                if line.lower().startswith(b"sec-websocket-key:"))
@@ -144,7 +155,8 @@ def _accept(request: bytes) -> bytes:
 def _relay(plans: list[bytes | None], monkeypatch: pytest.MonkeyPatch) -> tuple[int, list[float]]:
     """Run ``acp-connect`` against a server answering each handshake per ``plans``.
 
-    ``None`` accepts the upgrade; bytes are a raw HTTP refusal.
+    ``None`` accepts the upgrade; bytes are a raw HTTP refusal (``_Stalled``
+    holds the connection open after it).
     """
     sleeps: list[float] = []
     now = [0.0]
@@ -164,14 +176,21 @@ def _relay(plans: list[bytes | None], monkeypatch: pytest.MonkeyPatch) -> tuple[
     monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=io.BytesIO()))
     pending = iter(plans)
 
+    async def drain(reader: asyncio.StreamReader) -> None:
+        while await reader.read(65536):
+            pass
+
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         request = await reader.readuntil(b"\r\n\r\n")
         plan = next(pending)
         writer.write(_accept(request) if plan is None else plan)
         await writer.drain()
         if plan is None:
-            while await reader.read(65536):
-                pass
+            await drain(reader)
+        elif isinstance(plan, _Stalled):
+            # Bounded so a client that hangs fails the test instead of the run.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(drain(reader), 12)
         writer.close()
 
     async def run() -> int:
@@ -201,6 +220,19 @@ def test_acp_connect_other_refusals_stay_terminal(
 ) -> None:
     rc, sleeps = _relay([_http_refusal(status, payload), None], monkeypatch)
     assert (rc, sleeps) == (1, [])
+
+
+@pytest.mark.parametrize("status", ["401 Unauthorized", "503 Service Unavailable"])
+def test_acp_connect_stalled_refusal_body_does_not_hang(
+    status: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A non-503 refusal is terminal without reading its body; a 503 body is
+    # read only within a bound, and an unreadable one is not a loading refusal.
+    monkeypatch.setattr(acp_connect, "_REFUSAL_BODY_TIMEOUT_S", 0.2)
+    started = time.monotonic()
+    rc, sleeps = _relay([_stalled_refusal(status), None], monkeypatch)
+    assert (rc, sleeps) == (1, [])
+    assert time.monotonic() - started < 5.0
 
 
 def test_acp_connect_loading_retry_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:

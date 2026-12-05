@@ -42,6 +42,9 @@ log = logging.getLogger("agent-bridge")
 _ACP_SUBPROTOCOL = "acp.v1"
 _READ_CHUNK = 65536
 _LOADING_BACKOFF_S = (0.5, 2.0)  # first and maximum retry delay
+# Only a 503 refusal's body is read, to classify it; bounded so it cannot hang.
+_REFUSAL_BODY_MAX = 65536
+_REFUSAL_BODY_TIMEOUT_S = 5.0
 
 
 class _Rejected(Exception):
@@ -108,10 +111,16 @@ async def _open(
     )
     await writer.drain()
 
+    loop = asyncio.get_running_loop()
     rejected: RejectConnection | None = None
     body = b""
+    body_deadline = 0.0
     while True:
-        data = await reader.read(_READ_CHUNK)
+        try:
+            timeout = None if rejected is None else max(body_deadline - loop.time(), 0.0)
+            data = await asyncio.wait_for(reader.read(_READ_CHUNK), timeout)
+        except TimeoutError:
+            data = b""
         if not data:
             writer.close()
             raise _Rejected(rejected, body)
@@ -121,10 +130,14 @@ async def _open(
                 return reader, writer, ws
             if isinstance(event, RejectConnection):
                 rejected = event
+                body_deadline = loop.time() + _REFUSAL_BODY_TIMEOUT_S
             elif isinstance(event, RejectData):
                 body += event.data
             if rejected is not None and (
-                not rejected.has_body or getattr(event, "body_finished", False)
+                rejected.status_code != 503
+                or not rejected.has_body
+                or getattr(event, "body_finished", False)
+                or len(body) >= _REFUSAL_BODY_MAX
             ):
                 writer.close()
                 raise _Rejected(rejected, body)
