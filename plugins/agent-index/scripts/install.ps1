@@ -1940,9 +1940,30 @@ function Get-ActivationRole {
 }
 
 function Test-EnginePort {
+    # Match _default_engine_port() and docs/configuration.md across launchers.
     $eh = '127.0.0.1'; $ep = 8421
-    if ($env:AGENT_INDEX_ENGINE_HOST) { $eh = $env:AGENT_INDEX_ENGINE_HOST }
-    if ($env:AGENT_INDEX_ENGINE_PORT) { $ep = [int]$env:AGENT_INDEX_ENGINE_PORT }
+    if (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_ENGINE_HOST)) {
+        $eh = $env:AGENT_INDEX_ENGINE_HOST
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:AGENT_INDEX_HOST)) {
+        $eh = $env:AGENT_INDEX_HOST
+    }
+    $currentPort = $env:AGENT_INDEX_ENGINE_PORT
+    $legacyPort = $env:AGENT_INDEX_PORT
+    if (-not [string]::IsNullOrWhiteSpace($currentPort)) {
+        $candidate = 0
+        if ($currentPort -match '^\s*([0-9]{1,5})\s*$' -and
+            [int]::TryParse($Matches[1], [ref]$candidate) -and
+            $candidate -ge 1 -and $candidate -le 65535) {
+            $ep = $candidate
+        }
+    } elseif (-not [string]::IsNullOrWhiteSpace($legacyPort)) {
+        $candidate = 0
+        if ($legacyPort -match '^\s*([0-9]{1,5})\s*$' -and
+            [int]::TryParse($Matches[1], [ref]$candidate) -and
+            $candidate -ge 1 -and $candidate -le 65535) {
+            $ep = $candidate
+        }
+    }
     try {
         $c = New-Object System.Net.Sockets.TcpClient
         $iar = $c.BeginConnect($eh, $ep, $null, $null)
@@ -2223,19 +2244,30 @@ if (Test-Path `$envFile) {
         }
     }
 }
-if ([string]::IsNullOrWhiteSpace(`$env:AGENT_INDEX_ENGINE_PORT)) {
-    `$legacyPort = 0
-    `$legacyPortText = `$env:AGENT_INDEX_PORT
+# Match _default_engine_port() and docs/configuration.md across launchers.
+`$currentPort = `$env:AGENT_INDEX_ENGINE_PORT
+`$legacyPort = `$env:AGENT_INDEX_PORT
+`$resolvedPort = 8421
+if (-not [string]::IsNullOrWhiteSpace(`$currentPort)) {
+    `$candidate = 0
     if (
-        `$legacyPortText -match '^\s*([0-9]{1,5})\s*$' -and
-        [int]::TryParse(`$Matches[1], [ref]`$legacyPort) -and
-        `$legacyPort -ge 1 -and `$legacyPort -le 65535
+        `$currentPort -match '^\s*([0-9]{1,5})\s*$' -and
+        [int]::TryParse(`$Matches[1], [ref]`$candidate) -and
+        `$candidate -ge 1 -and `$candidate -le 65535
     ) {
-        `$env:AGENT_INDEX_ENGINE_PORT = [string]`$legacyPort
-    } else {
-        `$env:AGENT_INDEX_ENGINE_PORT = '8421'
+        `$resolvedPort = `$candidate
+    }
+} elseif (-not [string]::IsNullOrWhiteSpace(`$legacyPort)) {
+    `$candidate = 0
+    if (
+        `$legacyPort -match '^\s*([0-9]{1,5})\s*$' -and
+        [int]::TryParse(`$Matches[1], [ref]`$candidate) -and
+        `$candidate -ge 1 -and `$candidate -le 65535
+    ) {
+        `$resolvedPort = `$candidate
     }
 }
+`$env:AGENT_INDEX_ENGINE_PORT = [string]`$resolvedPort
 `$env:AGENT_INDEX_PORT = `$env:AGENT_INDEX_ENGINE_PORT
 . '$((Join-Path $EngineHome 'bin\service-runtime.ps1') -replace "'","''")' ``
     -Root '$($EngineHome -replace "'","''")' -Uv '$($uv -replace "'","''")' ``

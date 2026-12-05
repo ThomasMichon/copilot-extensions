@@ -183,7 +183,12 @@ def test_actual_stop_keeps_selected_slot_immutable_with_cold_warm_cache(
     ("env_content", "expected_port"),
     [
         ("AGENT_INDEX_ENGINE_PORT=19421\n", "19421"),
+        ("AGENT_INDEX_ENGINE_PORT=19421\nAGENT_INDEX_PORT=19422\n", "19421"),
         ("AGENT_INDEX_PORT=19422\n", "19422"),
+        ("AGENT_INDEX_ENGINE_PORT=not-an-integer\nAGENT_INDEX_PORT=19422\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=0\nAGENT_INDEX_PORT=19422\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=65536\nAGENT_INDEX_PORT=19422\n", "8421"),
+        ("AGENT_INDEX_ENGINE_PORT=00080\n", "80"),
         ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=\n", "8421"),
         ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=not-an-integer\n", "8421"),
         ("AGENT_INDEX_ENGINE_PORT=\nAGENT_INDEX_PORT=-1\n", "8421"),

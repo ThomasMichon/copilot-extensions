@@ -157,7 +157,9 @@ def test_engine_port_environment_wins_over_legacy_service_port(
 @pytest.mark.parametrize(
     ("engine_port", "legacy_port", "expected"),
     [("  ", "19422", 19422), (None, "19422", 19422),
-     ("19421", "not-an-integer", 19421), ("  ", "not-an-integer", 8421),
+     ("19421", "19422", 19421), ("19421", "not-an-integer", 19421),
+     ("not-an-integer", "19422", 8421), ("0", "19422", 8421),
+     ("65536", "19422", 8421), ("  ", "not-an-integer", 8421),
      (None, "not-an-integer", 8421), ("  ", "-1", 8421),
      ("  ", "0", 8421), ("  ", "65536", 8421)],
 )
@@ -173,3 +175,23 @@ def test_engine_profile_uses_legacy_port_when_current_port_is_unset_or_blank(
     config = IndexConfig()
     assert config.port == expected
     assert config.model_profiles["code"].engine_port == expected
+
+
+@pytest.mark.parametrize("engine_host", [None, "", "  "])
+def test_config_engine_host_keeps_legacy_setting_as_fallback(
+    monkeypatch: pytest.MonkeyPatch, engine_host: str | None,
+) -> None:
+    if engine_host is None:
+        monkeypatch.delenv("AGENT_INDEX_ENGINE_HOST", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", engine_host)
+    monkeypatch.setenv("AGENT_INDEX_HOST", "127.0.0.7")
+    assert IndexConfig().host == "127.0.0.7"
+
+
+def test_config_engine_host_prefers_engine_specific_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_INDEX_HOST", "127.0.0.7")
+    monkeypatch.setenv("AGENT_INDEX_ENGINE_HOST", "127.0.0.8")
+    assert IndexConfig().host == "127.0.0.8"
