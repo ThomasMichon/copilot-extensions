@@ -178,7 +178,19 @@ def _projection_template_bodies(plugin_root: Path) -> list[str]:
     return bodies
 
 
-_ALWAYS_APPLY_TRUE = re.compile(r"\A---\r?\n(?:.*\r?\n)*?alwaysApply:[ \t]*true[ \t]*\r?\n(?:.*\r?\n)*?---")
+_ALWAYS_APPLY_TRUE = re.compile(r"alwaysApply:[ \t]*true[ \t]*")
+
+
+def _split_frontmatter(text: str) -> tuple[list[str], str] | None:
+    """Return (frontmatter lines, body) for a ``---``-delimited rule."""
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].rstrip("\r\n") != "---":
+        return None
+    for index in range(1, len(lines)):
+        if lines[index].rstrip() == "---":
+            frontmatter = [line.rstrip("\r\n") for line in lines[1:index]]
+            return frontmatter, "".join(lines[index + 1 :])
+    return None
 
 
 def _rule_dirs(plugin_root: Path) -> list[Path]:
@@ -205,9 +217,10 @@ def _rule_dirs(plugin_root: Path) -> list[Path]:
 
 
 def _always_apply_rule_bodies(plugin_root: Path) -> list[str]:
-    """Read every always-on plugin rule (``rules/*.mdc`` with
-    ``alwaysApply: true``) the plugin ships. A disabled-by-default rule is
-    not ambient, so it never counts as coverage."""
+    """Read the body of every always-on plugin rule (``rules/*.mdc`` whose
+    frontmatter sets ``alwaysApply: true``) the plugin ships. A
+    disabled-by-default rule is not ambient, and frontmatter such as the
+    description is not shown as guidance, so neither counts as coverage."""
     bodies: list[str] = []
     plugin_root_resolved = plugin_root.resolve()
     for rule_dir in _rule_dirs(plugin_root):
@@ -224,8 +237,12 @@ def _always_apply_rule_bodies(plugin_root: Path) -> list[str]:
                 text = rule.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
-            if _ALWAYS_APPLY_TRUE.match(text):
-                bodies.append(text)
+            parsed = _split_frontmatter(text)
+            if parsed is None:
+                continue
+            frontmatter, body = parsed
+            if any(_ALWAYS_APPLY_TRUE.fullmatch(line) for line in frontmatter):
+                bodies.append(body)
     return bodies
 
 

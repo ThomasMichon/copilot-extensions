@@ -16,6 +16,7 @@ REPO = Path(__file__).resolve().parents[3]
 _spec = importlib.util.spec_from_file_location(
     "check_plugin_rules", REPO / "tools" / "check-plugin-rules.py"
 )
+assert _spec is not None and _spec.loader is not None
 checker = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(checker)
 rule_errors = checker.rule_errors
@@ -80,6 +81,14 @@ def test_valid_rule_passes() -> None:
         (_VALID.replace("Standing policy.", '"ends escaped\\"'), "backslash escape"),
         (_VALID.replace("Standing policy.", "'it's'"), "malformed quoted"),
         (_VALID.replace("---\n\n", "globs: false\n---\n\n", 1), "non-string YAML value"),
+        *[
+            (_VALID.replace("Standing policy.", number), "non-string YAML value")
+            for number in ("0x10", "0o10", "12.", "1:30")
+        ],
+        *[
+            (_VALID.replace("---\n\n", f"globs: {number}\n---\n\n", 1), "non-string YAML value")
+            for number in ("0x10", "12.")
+        ],
         (_VALID.replace("---\n\n", 'globs: ""\n---\n\n', 1), "'globs' must be a non-empty"),
     ],
 )

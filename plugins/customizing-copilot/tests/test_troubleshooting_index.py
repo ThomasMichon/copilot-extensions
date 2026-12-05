@@ -159,9 +159,21 @@ def test_declared_category_with_no_static_projections_is_uncovered(
     assert [c.id for c in uncovered] == ["widget-jam"]
 
 
-@pytest.mark.parametrize(("always_apply", "expected"), [("true", []), ("false", ["widget-jam"])])
+@pytest.mark.parametrize(
+    ("rule", "expected"),
+    [
+        ("---\ndescription: d\nalwaysApply: true\n---\n\nwidget-jam\n", []),
+        ("---\ndescription: d\nalwaysApply: false\n---\n\nwidget-jam\n", ["widget-jam"]),
+        (
+            "---\ndescription: d\nalwaysApply: false\n---\n\nalwaysApply: true\nwidget-jam\n---\n",
+            ["widget-jam"],
+        ),
+        ("---\ndescription: widget-jam\nalwaysApply: true\n---\n\nBody.\n", ["widget-jam"]),
+    ],
+    ids=["always-on", "disabled", "enablement-in-body", "marker-in-description"],
+)
 def test_always_on_plugin_rule_counts_as_coverage(
-    tmp_path: Path, always_apply: str, expected: list[str]
+    tmp_path: Path, rule: str, expected: list[str]
 ) -> None:
     plugin = tmp_path / "rule-plugin"
     (plugin / "rules").mkdir(parents=True)
@@ -182,10 +194,7 @@ def test_always_on_plugin_rule_counts_as_coverage(
         ),
         encoding="utf-8",
     )
-    (plugin / "rules" / "widget.mdc").write_text(
-        f"---\ndescription: d\nalwaysApply: {always_apply}\n---\n\nwidget-jam\n",
-        encoding="utf-8",
-    )
+    (plugin / "rules" / "widget.mdc").write_text(rule, encoding="utf-8")
 
     assert [c.id for c in tix.uncovered_categories(plugin)] == expected
 
