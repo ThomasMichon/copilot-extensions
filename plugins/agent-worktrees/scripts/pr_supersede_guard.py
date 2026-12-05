@@ -167,9 +167,9 @@ def _api_closes(tokens: list[str]) -> bool:
         if field is not None:
             if field.startswith("state="):
                 state = field.partition("=")[2]
-        elif token.startswith("{"):
+        elif token.lstrip("<").startswith("{"):
             try:
-                body = json.loads(token)
+                body = json.loads(token.lstrip("<"))
             except ValueError:
                 pass
             else:
@@ -180,7 +180,15 @@ def _api_closes(tokens: list[str]) -> bool:
 
 
 def _executable_tokens(segment: str, tool: str) -> list[str]:
-    tokens = git_tokens(segment, tool)
+    raw = git_tokens(segment, tool, split_redirects=True)
+    tokens: list[str] = []
+    index = 0
+    while index < len(raw):
+        if raw[index] in {">", ">>"}:
+            index += 2
+            continue
+        tokens.append(raw[index])
+        index += 1
     while tokens:
         tokens[0] = tokens[0].lstrip("({")
         if not tokens[0] or tokens[0] in {"then", "else", "do", "if", "elif", "while", "until", "!"}:
@@ -204,10 +212,6 @@ def _executable_tokens(segment: str, tool: str) -> list[str]:
                 break
             if option in {"-u", "--unset", "-C", "--chdir", "-a", "--argv0", "--user", "-g", "--group"} and tokens:
                 tokens.pop(0)
-    if tokens:
-        tokens[-1] = tokens[-1].rstrip(")}")
-        if not tokens[-1]:
-            tokens.pop()
     return tokens
 
 
@@ -268,7 +272,8 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
                         pending.append((" ".join(tokens[1:]), shell))
                     else:
                         for index, token in enumerate(tokens[1:], 1):
-                            if token.lower() in {"-c", "--command", "-command", "/c"} and index + 1 < len(tokens):
+                            posix_cluster = executable in {"bash", "sh"} and re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", token)
+                            if (posix_cluster or token.lower() in {"-c", "--command", "-command", "/c"}) and index + 1 < len(tokens):
                                 pending.append((tokens[index + 1], executable))
                                 break
                 pr = _GH_PR_CLOSE.fullmatch(" ".join(tokens[:4]))
