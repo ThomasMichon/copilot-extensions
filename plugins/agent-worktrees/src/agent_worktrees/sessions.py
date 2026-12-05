@@ -1437,9 +1437,12 @@ def mux_status_many(worktree_ids: list[str], *, strict: bool = False) -> dict[st
     return result
 
 
+_DEFAULT_MUX_STATUS_MANY = mux_status_many
+
+
 def mux_status_for_display(worktree_ids: list[str]) -> dict[str, MuxInfo]:
     """Keep independent display facts usable without inventing mux negatives."""
-    if platform.system() == "Windows":
+    if platform.system() == "Windows" and mux_status_many is _DEFAULT_MUX_STATUS_MANY:
         from .psmux_observation import display_status
 
         return display_status(worktree_ids)

@@ -454,20 +454,46 @@ def _classify_git_state(
         return cached
     reusable = result.returncode == 0
 
-    def _probe(*args: str) -> subprocess.CompletedProcess[str]:
-        nonlocal reusable
-        probe = _g(*args)
+    cherry_timed_out = False
+
+    def _probe(*args: str, timeout_cap: float | None = None) -> subprocess.CompletedProcess[str]:
+        nonlocal reusable, cherry_timed_out
+        try:
+            if timeout_cap is None:
+                probe = _g(*args)
+            else:
+                opts: _GitProbeOptions = (
+                    cast(_GitProbeOptions, _observation_options(deadline, cap=timeout_cap))
+                    if deadline is not None else {"timeout": min(_CLASSIFY_GIT_TIMEOUT, timeout_cap)}
+                )
+                probe = git(*args, cwd=path, check=False, **opts)
+        except subprocess.TimeoutExpired:
+            if args and args[0] == "cherry" and timeout_cap is not None:
+                cherry_timed_out = True
+                git_classification_memo.note_cherry_timeout(memo_key)
+            else:
+                reusable = False
+            raise
         reusable = reusable and git_classification_memo.reusable(args, probe)
         return probe
 
-    info = _classify_branch(_probe, path, effective_branch, upstream, dirty_count, fields)
-    git_classification_memo.store(memo_key, info, reusable=reusable)
+    from . import display_observation_memo
+    skip_cherry = display_observation_memo.active() and git_classification_memo.cherry_backed_off(memo_key)
+    info = _classify_branch(_probe, path, effective_branch, upstream, dirty_count, fields, skip_cherry=skip_cherry)
+    cherry_incomplete = cherry_timed_out or skip_cherry
+    git_classification_memo.store(
+        memo_key, info, reusable=reusable and not cherry_incomplete,
+        provisional_ttl=git_classification_memo.CHERRY_BACKOFF_SECONDS if (cherry_incomplete and reusable) else None,
+    )
     return info
+
+
+_CHERRY_MAX_BEHIND, _FAR_BEHIND_CHERRY_TIMEOUT = 500, 1.0
 
 
 def _classify_branch(
     _g: Callable[..., subprocess.CompletedProcess[str]], path: Path, effective_branch: str,
-    upstream: str, dirty_count: int, fields: _GitStateFields,
+    upstream: str, dirty_count: int, fields: _GitStateFields, *, skip_cherry: bool = False,
 ) -> WorktreeStateInfo:
     """Branch-level classification after the dirty check (memoizable)."""
     # Ahead / behind in one spawn.  A symmetric-difference count also lets us
@@ -498,94 +524,56 @@ def _classify_branch(
         return merge_base
 
     if (not counts_ok or (ahead > 0 and behind > 0)) and _merge_base() is None:
-        return WorktreeStateInfo(
-            state=WorktreeState.ORPHAN, dirty=dirty_count,
-            **fields,
-        )
-
+        return WorktreeStateInfo(state=WorktreeState.ORPHAN, dirty=dirty_count, **fields)
     if not counts_ok:
-        # Failed counts are not genuinely zero ahead. With a valid merge base,
-        # neither ORPHAN nor the zero-ahead squash/reflog heuristic is evidence.
-        # Retain UNKNOWN until a later uncontended observation.
-        return WorktreeStateInfo(
-            state=WorktreeState.UNKNOWN, dirty=dirty_count,
-            **fields,
-        )
-
-    # Last commit subject as fallback title
+        return WorktreeStateInfo(state=WorktreeState.UNKNOWN, dirty=dirty_count, **fields)
     title = ""
     if ahead > 0:
-        title_r = _g(
-            "--no-pager", "log", "-1", "--format=%s", effective_branch,
-        )
+        title_r = _g("--no-pager", "log", "-1", "--format=%s", effective_branch)
         if title_r.returncode == 0:
             title = title_r.stdout.strip()
             if len(title) > 60:
                 title = title[:57] + "..."
 
     if dirty_count > 0:
-        return WorktreeStateInfo(
-            state=WorktreeState.DIRTY,
-            ahead=ahead, behind=behind, dirty=dirty_count, title=title,
-            **fields,
-        )
+        return WorktreeStateInfo(state=WorktreeState.DIRTY, ahead=ahead, behind=behind, dirty=dirty_count, title=title, **fields)
 
     if ahead == 0:
-        # Check reflog for past commits (squash-merged back)
-        reflog = _g(
-            "--no-pager", "reflog", "show", effective_branch, "--format=%gs",
-        )
-        has_commits = any(
-            ln.startswith("commit")
-            for ln in (reflog.stdout or "").splitlines()
-        )
-        state = WorktreeState.COMPLETED if has_commits else WorktreeState.UNUSED
+        reflog = _g("--no-pager", "reflog", "show", effective_branch, "--format=%gs")
+        has_commits = any(ln.startswith("commit") for ln in (reflog.stdout or "").splitlines())
         return WorktreeStateInfo(
-            state=state, ahead=0, behind=behind, title="",
-            **fields,
+            state=WorktreeState.COMPLETED if has_commits else WorktreeState.UNUSED,
+            ahead=0, behind=behind, title="", **fields,
         )
 
-    # Branch has commits -- check if changes already in master (squash-merged).
-    #
-    # Use `git cherry` for patch-id comparison: it detects equivalent
-    # patches even when commit SHAs differ (squash-merge) and even when
-    # upstream later modified the same files.  Lines starting with "-"
-    # are already on upstream; "+" means unmerged.
-    cherry_r = _g("cherry", upstream, effective_branch)
-    if cherry_r.returncode == 0 and cherry_r.stdout.strip():
-        unmerged = [ln for ln in cherry_r.stdout.splitlines()
-                    if ln.startswith("+")]
-        if not unmerged:
-            return WorktreeStateInfo(
-                state=WorktreeState.COMPLETED,
-                ahead=ahead, behind=behind, title=title,
-                **fields,
-            )
+    # Check patch-id equivalence; bound far-behind scans so stale branches fall
+    # through to O(changed-files) tree comparison instead of timing out UNKNOWN.
+    cherry_r = None
+    if not skip_cherry:
+        try:
+            cherry_r = _g("cherry", upstream, effective_branch, **(
+                {"timeout_cap": _FAR_BEHIND_CHERRY_TIMEOUT} if behind > _CHERRY_MAX_BEHIND else {}
+            ))
+        except subprocess.TimeoutExpired:
+            cherry_r = None
+    if cherry_r is not None and cherry_r.returncode == 0 and cherry_r.stdout.strip() and not any(
+        ln.startswith("+") for ln in cherry_r.stdout.splitlines()
+    ):
+        return WorktreeStateInfo(state=WorktreeState.COMPLETED, ahead=ahead, behind=behind, title=title, **fields)
 
     # Fallback: direct blob comparison for cases git-cherry can't match
     # (e.g. content arrived on upstream via a different patch shape).
     merge_base = _merge_base()
     if merge_base is None:
-        return WorktreeStateInfo(
-            state=WorktreeState.ORPHAN, dirty=dirty_count,
-            **fields,
-        )
+        return WorktreeStateInfo(state=WorktreeState.ORPHAN, dirty=dirty_count, **fields)
     try:
         branch_changes = git_tree_diff.read(_g, merge_base, effective_branch)
         if not branch_changes:
-            return WorktreeStateInfo(
-                state=WorktreeState.UNUSED,
-                ahead=ahead, behind=behind, title=title,
-                **fields,
-            )
+            return WorktreeStateInfo(state=WorktreeState.UNUSED, ahead=ahead, behind=behind, title=title, **fields)
         upstream_objects = git_tree_diff.read_objects(_g, upstream, branch_changes)
     except git_tree_diff.TreeDiffError as exc:
         log.warning("classify_worktree: tree comparison failed for %s: %s", path, exc)
-        return WorktreeStateInfo(
-            state=WorktreeState.UNKNOWN,
-            ahead=ahead, behind=behind, title=title,
-            **fields,
-        )
+        return WorktreeStateInfo(state=WorktreeState.UNKNOWN, ahead=ahead, behind=behind, title=title, **fields)
 
     # Upstream-only changes do not make this branch WIP. Compare object IDs
     # only on paths changed by the branch, without two Git children per path.
