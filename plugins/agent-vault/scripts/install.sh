@@ -845,7 +845,9 @@ _active_vault_python() (
 )
 
 _vault_selected_generation() {
-    local python="$1" mode="${2:-ready}" timeout="${3:-60}"
+    local python="$1" mode="${2:-ready}" timeout="${3:-300}"
+    [[ "$mode" == ready && "$timeout" =~ ^[0-9]{1,3}$ ]] || return 2
+    (( 10#$timeout <= 300 )) || return 2
     AGENT_RT_ROOT="$INSTALL_DIR" AGENT_VAULT_HOME="$INSTALL_DIR" AGENT_VAULT_RUN_DIR="$RUN_DIR" \
     AGENT_VAULT_CORE_RUN_DIR="$INSTALL_DIR/core" AGENT_VAULT_CACHE_DIR="$INSTALL_DIR/cache" \
     AGENT_VAULT_SOCKET="$SOCKET_PATH" AGENT_VAULT_PIPE="$PIPE_PATH" \
@@ -874,8 +876,6 @@ except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueErro
     print("Selected Vault generation cannot be inspected (" + type(error).__name__ + ")", file=sys.stderr)
     raise SystemExit(2)
 mode, timeout = sys.argv[2], float(sys.argv[3])
-if mode != "ready" or not 0 <= timeout <= 60:
-    raise SystemExit(2)
 deadline = time.monotonic() + timeout
 while True:
     if not selected():

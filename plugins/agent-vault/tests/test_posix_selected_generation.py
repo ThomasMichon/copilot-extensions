@@ -27,6 +27,43 @@ def _function(name: str) -> str:
     return match.group()
 
 
+def test_posix_generation_wait_allows_300_seconds_and_rejects_larger_values(
+    tmp_path: Path,
+) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    calls = tmp_path / "python-calls"
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\nprintf '%s %s %s\\n' \"$5\" \"$6\" \"$7\" >> \"$ARGS_FILE\"\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    script = tmp_path / "generation.sh"
+    script.write_text(
+        "set -euo pipefail\n"
+        f"INSTALL_DIR={shlex.quote(str(tmp_path))}; RUN_DIR=\"$INSTALL_DIR/run\"\n"
+        "SOCKET_PATH=\"$RUN_DIR/socket\"; PIPE_PATH=\"$RUN_DIR/pipe\"\n"
+        "PID_FILE=\"$RUN_DIR/pid\"; LOG_FILE=\"$RUN_DIR/log\"\n"
+        "SERVICE_SUFFIX=; INSTALLATION_ID=fixture\n"
+        + _function("_vault_selected_generation")
+        + "\n_vault_selected_generation \"$PYTHON\" ready 120\n"
+        "_vault_selected_generation \"$PYTHON\" ready\n"
+        "if _vault_selected_generation \"$PYTHON\" ready 301; then exit 9; "
+        "else [[ $? == 2 ]]; fi\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [bash, str(script)], capture_output=True, text=True, timeout=10,
+        env={**os.environ, "ARGS_FILE": str(calls), "PYTHON": str(python)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    invocations = calls.read_text(encoding="utf-8").splitlines()
+    assert invocations[0].endswith(" ready 120")
+    assert invocations[1].endswith(" ready 300")
+    assert len(invocations) == 2
+
+
 @pytest.mark.parametrize(
     "before,after,manager,expected,starts",
     [(0, 0, 0, 0, 0), (1, 0, 0, 0, 1), (1, 1, 0, 1, 1),
