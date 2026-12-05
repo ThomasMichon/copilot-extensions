@@ -1050,3 +1050,392 @@ def test_worktrees_producer_real_serialization_keeps_counts_and_owner_facts(
         finally:
             stream.close()
     owner.shutdown()
+
+
+def test_per_project_epoch_isolates_unrelated_project_and_retries_transient_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    owner.set_project_resolver(lambda path: "other-project" if "other" in path else "project")
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: SimpleNamespace(
+        default_repo=SimpleNamespace(anchor=str(tmp_path)),
+    ))
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _: sessions.SessionContext())
+    monkeypatch.setattr(sessions, "mux_status_many", lambda _: {})
+    monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
+    monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
+
+    def unrelated_change(*_a: Any, **_k: Any) -> list[Any]:
+        owner.note_changed(str(tmp_path / "other"))
+        owner.invalidate_publication(project="other-project")
+        return []
+
+    monkeypatch.setattr(tracking, "list_records", unrelated_change)
+    try:
+        assert producer.publish_active_project(owner) == 0
+        reply = owner.handle({"contract_version": 1, "project": "project"})
+        assert reply["ok"] is True and "availability" not in reply
+
+        calls = 0
+
+        def transient_same_project_change(*_a: Any, **_k: Any) -> list[Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                owner.invalidate_publication(project="project")
+            return []
+
+        monkeypatch.setattr(tracking, "list_records", transient_same_project_change)
+        assert producer.publish_active_project(owner, retry_epoch_conflicts=2) == 0
+        assert calls == 2
+        reply = owner.handle({"contract_version": 1, "project": "project"})
+        assert reply["ok"] is True and "availability" not in reply
+
+        # Cross-project target invalidates the target project too, and targets=None invalidates globally.
+        epoch_before = owner.publication_epoch("project")
+        owner.invalidate_targets([str(tmp_path / "project" / "file.py")], fallback_cwd=str(tmp_path / "other"))
+        assert owner.publication_epoch("project") != epoch_before
+        epoch_before = owner.publication_epoch("project")
+        owner.invalidate_targets(None, fallback_cwd=str(tmp_path / "other"))
+        assert owner.publication_epoch("project") != epoch_before
+
+        # An active writer conflict retries instead of failing publication immediately.
+        writer_calls = 0
+
+        def transient_writer(*_a: Any, **_k: Any) -> list[Any]:
+            nonlocal writer_calls
+            writer_calls += 1
+            if writer_calls == 1:
+                owner._project_writers["project"] = 1
+            else:
+                owner._project_writers.pop("project", None)
+            return []
+
+        monkeypatch.setattr(tracking, "list_records", transient_writer)
+        assert producer.publish_active_project(owner, retry_epoch_conflicts=2) == 0
+        assert writer_calls == 2
+        reply = owner.handle({"contract_version": 1, "project": "project"})
+        assert reply["ok"] is True and "availability" not in reply
+
+        # Cross-project descendant claims invalidate the parent project while leaving unrelated
+        # projects isolated, and active claims schedule the target project without adding demand.
+        owner.publish(
+            "parent", [{"id": "p1"}], observed_at=1.0,
+            active_claimed={("child", "c1")},
+            claim_dependencies={"child"},
+        )
+        assert owner.active_claimed_projects() == {"parent", "child"}
+        assert owner.active_claimed_worktrees("child") == {"c1"}
+        assert "child" not in owner.demand_projects()
+        parent_before = owner.publication_epoch("parent")
+        unrelated_before = owner.publication_epoch("unrelated")
+        owner.invalidate_publication(project="child")
+        assert owner.publication_epoch("parent") != parent_before
+        assert owner.publication_epoch("unrelated") == unrelated_before
+
+        # Single-project tracking writes passing yaml_path (follow_up_add / session_conclude)
+        # scope to their target project instead of globally invalidating unrelated projects.
+        child_dir = tmp_path / "projects" / "child" / "worktrees"
+        child_dir.mkdir(parents=True)
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / "projects" / str(name))
+        owner.set_project_resolver(None)
+        for verb in ("follow_up_add", "session_conclude"):
+            child_before = owner.publication_epoch("child")
+            unrelated_before = owner.publication_epoch("unrelated")
+            monkeypatch.setattr(owner.native_observations, "compute", lambda *a: {"ok": True})
+            owner.native_compute(
+                "tracking_write",
+                {"verb": verb, "args": {"yaml_path": str(child_dir / "c1.yaml")}},
+            )
+            assert owner.publication_epoch("child") != child_before
+            assert owner.publication_epoch("unrelated") == unrelated_before
+
+        # Cell-backed / legacy layouts where project_dir raises ValueError fall back safely to global invalidation.
+        def failing_project_dir(name: Any = None) -> Path:
+            if name == "agent-worktrees":
+                raise ValueError("unregistered repository")
+            return tmp_path / "projects" / str(name)
+
+        monkeypatch.setattr(cfg, "project_dir", failing_project_dir)
+        owner.set_project_resolver(None)
+        unrelated_before = owner.publication_epoch("unrelated")
+        owner.native_compute(
+            "tracking_write",
+            {"verb": "follow_up_add", "args": {"yaml_path": str(tmp_path / "cell" / "agent-worktrees" / "worktrees" / "x.yaml")}},
+        )
+        assert owner.publication_epoch("unrelated") != unrelated_before
+        monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / "projects" / str(name))
+
+        # Child note_changed queues its published parent in take_changed_projects without adding demand.
+        owner.set_project_resolver(lambda path: "child" if "child" in path else "parent")
+        owner.note_changed(str(tmp_path / "child" / "wt"))
+        queued = owner.take_changed_projects(lambda path: "child" if "child" in path else None)
+        assert {"child", "parent"} <= queued
+        assert "parent" not in owner.demand_projects()
+
+        # Brand-new A -> B -> C claim validates descendant C's epoch before commit and retries.
+        from agent_worktrees import record_reporting
+        from agent_worktrees.tracking_claims import ResourceClaim
+        local_machine = record_reporting.current_context("proj-b").execution_machine
+        b_dir = tmp_path / "projects" / "proj-b" / "worktrees"
+        b_dir.mkdir(parents=True)
+        b_rec = tracking.WorktreeRecord(
+            worktree_id="b1", branch="worktree/b1", worktree_path=str(tmp_path / "b1"),
+            repo="proj-b", machine=local_machine, platform="windows", status="active",
+            started_at="2026-10-13T00:00:00", last_resumed_at="2026-10-13T00:00:00",
+            resume_count=0, title=None, completed_at=None,
+            resources=[ResourceClaim(kind="worktree", ref=f"{local_machine}/proj-c/c1", state="active")],
+        )
+        tracking.save_record(b_rec, b_dir / "b1.yaml")
+        a_rec = tracking.WorktreeRecord(
+            worktree_id="a1", branch="worktree/a1", worktree_path=str(tmp_path / "a1"),
+            repo="proj-a", machine=local_machine, platform="windows", status="active",
+            started_at="2026-10-13T00:00:00", last_resumed_at="2026-10-13T00:00:00",
+            resume_count=0, title=None, completed_at=None,
+            resources=[ResourceClaim(kind="worktree", ref=f"{local_machine}/proj-b/b1", state="active")],
+        )
+        (tmp_path / "a1" / ".git").mkdir(parents=True)
+        monkeypatch.setattr(cfg, "project_name", lambda: "proj-a")
+        monkeypatch.setattr(core, "_classify_records_live", lambda *a, **k: {
+            "a1": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED),
+        })
+        c_calls = 0
+
+        def records_with_c_change(*_a: Any, **_k: Any) -> list[Any]:
+            nonlocal c_calls
+            c_calls += 1
+            if c_calls == 1:
+                owner.invalidate_publication(project="proj-c")
+            return [a_rec]
+
+        monkeypatch.setattr(tracking, "list_records", records_with_c_change)
+        assert producer.publish_active_project(owner, retry_epoch_conflicts=2) == 1
+        assert c_calls == 2
+        assert "proj-a" in owner._dependent_projects.get("proj-c", set())
+
+        # Unsafe separator-bearing IDs, cross-machine claims, and unavailable descendant state roots
+        # must be rejected/tolerated without reading outside the tracking dir or aborting publication.
+        unsafe_rec = tracking.WorktreeRecord(
+            worktree_id="a2", branch="worktree/a2", worktree_path=str(tmp_path / "a1"),
+            repo="proj-a", machine="m", platform="windows", status="active",
+            started_at="2026-10-13T00:00:00", last_resumed_at="2026-10-13T00:00:00",
+            resume_count=0, title=None, completed_at=None,
+            resources=[
+                ResourceClaim(kind="worktree", ref="m/proj-b/../../escape/c1", state="active"),
+                ResourceClaim(kind="worktree", ref="other-machine/proj-remote/r1", state="active"),
+                ResourceClaim(kind="worktree", ref="m/proj-unavail/u1", state="active"),
+            ],
+        )
+        orig_tracking_dir = cfg.tracking_dir
+
+        def guarded_tracking_dir(proj: Any = None) -> Path:
+            if proj == "proj-unavail":
+                raise RuntimeError("descendant state root unavailable")
+            return orig_tracking_dir(proj)
+
+        monkeypatch.setattr(cfg, "tracking_dir", guarded_tracking_dir)
+        deps = producer._collect_transitive_claim_projects("proj-a", [unsafe_rec])
+        assert deps == {"proj-unavail"}
+    finally:
+        owner.shutdown()
+
+
+def test_cached_project_resolver_caches_by_stat_and_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import installer, repos, resident_push
+
+    reg = tmp_path / "projects.yaml"
+    repos_file = tmp_path / "repos.yaml"
+    reg.write_text("projects: {}\n", encoding="utf-8")
+    repos_file.write_text("repos: {}\n", encoding="utf-8")
+    anchor = tmp_path / "myrepo"
+    lean_anchor = tmp_path / "leanrepo"
+    shared_anchor = tmp_path / "shared"
+    for d in (anchor, lean_anchor, shared_anchor):
+        d.mkdir()
+    reads = 0
+    fail_reads = False
+
+    def fake_projects(*, strict: bool = False) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if fail_reads:
+            raise ValueError("corrupt projects.yaml")
+        return {
+            "projects": {
+                "myrepo": {"anchor": str(anchor)},
+                "leanrepo": {},
+                "dup-a": {"anchor": str(shared_anchor)},
+                "dup-b": {"anchor": str(shared_anchor)},
+            },
+        }
+
+    fake_repo_reg = SimpleNamespace(
+        repos={"leanrepo": SimpleNamespace(local_path=lambda _plat: str(lean_anchor))},
+    )
+
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: reg)
+    monkeypatch.setattr(installer, "read_projects_registry", fake_projects)
+    monkeypatch.setattr(repos, "_repos_yaml_path", lambda: repos_file)
+    monkeypatch.setattr(repos, "read_registry", lambda *, strict=False: fake_repo_reg)
+    custom_wt = tmp_path / "custom-root" / "wt1"
+    obs_wt = tmp_path / "observed-root" / "wt2"
+    fake_seg_cache = SimpleNamespace(
+        _entry_projects={str(obs_wt): "obsproj"},
+        _project_scopes={},
+    )
+    sess_projects = {resident_push.CachedProjectResolver._norm(str(custom_wt)): "customproj"}
+    resolver = resident_push.CachedProjectResolver(
+        sess_projects, fake_seg_cache, ttl=60.0, retry_backoff=15.0,
+    )
+    resolver.refresh()
+    resolver.refresh()
+    assert reads == 1
+    assert resolver(str(anchor / "file.py")) == "myrepo"
+    assert resolver(str(lean_anchor / "file.py")) == "leanrepo"
+    assert resolver(str(custom_wt / "sub" / "file.py")) == "customproj"
+    assert resolver(str(obs_wt / "nested" / "file.py")) == "obsproj"
+    assert resolver(str(shared_anchor / "file.py")) is None
+    assert resolver(str(tmp_path / "unrelated" / "file.py")) is None
+
+    # Hot-path lookups read an immutable session snapshot until refresh_sessions().
+    later_wt = tmp_path / "later-root" / "wt3"
+    sess_projects[resident_push.CachedProjectResolver._norm(str(later_wt))] = "laterproj"
+    assert resolver(str(later_wt / "file.py")) is None
+    resolver.refresh_sessions()
+    assert resolver(str(later_wt / "file.py")) == "laterproj"
+
+    # Failed refresh after stat change retains prior snapshot and backs off.
+    fail_reads = True
+    reg.write_text("projects: {changed: true}\n", encoding="utf-8")
+    resolver.refresh()
+    assert reads == 2
+    assert resolver(str(anchor / "file.py")) == "myrepo"
+    assert resolver(str(lean_anchor / "file.py")) == "leanrepo"
+    resolver.refresh()
+    assert reads == 2
+
+
+def test_control_read_caches_reporting_context_per_project_with_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import config_cache, record_reporting
+
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    sessions_by_project: dict[str, config_cache.ConfigCacheSession] = {}
+
+    def cache_for(project: str) -> config_cache.ConfigCacheSession:
+        session = sessions_by_project.get(project)
+        if session is None:
+            session = config_cache.ConfigCacheSession(ttl=30.0)
+            sessions_by_project[project] = session
+        return session
+
+    lookups: list[str] = []
+    real_uncached = record_reporting._current_context_uncached
+
+    def counting_context(project: str) -> Any:
+        lookups.append(project)
+        return real_uncached(project)
+
+    monkeypatch.setattr(record_reporting, "_current_context_uncached", counting_context)
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    owner.set_project_resolver(None, config_cache_for_project=cache_for)
+    owner.publish("proj-a", [{"id": "a1"}], observed_at=1.0)
+    owner.publish("proj-b", [{"id": "b1"}], observed_at=1.0)
+    try:
+        assert owner.handle({"contract_version": 1, "project": "proj-a"})["ok"] is True
+        assert owner.handle({"contract_version": 1, "project": "proj-a"})["ok"] is True
+        assert lookups == ["proj-a"]
+        assert owner.handle({"contract_version": 1, "project": "proj-b"})["ok"] is True
+        assert lookups == ["proj-a", "proj-b"]
+        clock[0] += 31.0
+        assert owner.handle({"contract_version": 1, "project": "proj-a"})["ok"] is True
+        assert lookups == ["proj-a", "proj-b", "proj-a"]
+    finally:
+        owner.shutdown()
+
+
+def test_partial_mux_observation_preserves_confirmed_cold_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = WorktreesRuntime(tmp_path / "current.sqlite3")
+    owner.activate()
+    project = tmp_path / "project"
+    cold_path = tmp_path / "cold"
+    broken_path = tmp_path / "broken"
+    for p in (cold_path, broken_path):
+        (p / ".git").mkdir(parents=True)
+    cold = tracking.WorktreeRecord(
+        worktree_id="cold", branch="worktree/cold", worktree_path=str(cold_path),
+        repo="project", machine="m", platform="windows", status="active",
+        started_at="2026-10-13T00:00:00", last_resumed_at="2026-10-13T00:00:00",
+        resume_count=0, title=None, completed_at=None,
+        mux_live=True, mux_live_at="2026-10-13T00:00:00",
+    )
+    broken = tracking.WorktreeRecord(
+        worktree_id="broken", branch="worktree/broken", worktree_path=str(broken_path),
+        repo="project", machine="m", platform="windows", status="active",
+        started_at="2026-10-13T00:00:00", last_resumed_at="2026-10-13T00:00:00",
+        resume_count=0, title=None, completed_at=None,
+        mux_live=True, mux_live_at="2026-10-13T00:00:00",
+    )
+    monkeypatch.setattr(cfg, "project_name", lambda: "project")
+    monkeypatch.setattr(cfg, "project_dir", lambda _p=None: project)
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: SimpleNamespace(
+        default_repo=SimpleNamespace(anchor=str(tmp_path), remote="origin", default_branch="main"),
+    ))
+    monkeypatch.setattr(tracking, "list_records", lambda *a, **k: [cold, broken])
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda _: sessions.SessionContext())
+    monkeypatch.setattr(sessions, "mux_status_many", lambda _: {
+        "cold": sessions.MuxInfo(exists=False, clients=0),
+        "broken": sessions.MuxInfo(observed=False),
+    })
+    monkeypatch.setattr(core, "_classify_records_live", lambda *a, **k: {
+        "cold": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED),
+        "broken": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED),
+    })
+    monkeypatch.setattr(reclaim, "bare_orphan_worktree_ids", lambda: set())
+    monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
+    cache = mux_link.ManagedMuxCache()
+    cache.apply_observation({
+        "project": "project", "worktree_id": "broken", "worktree_path": str(broken_path),
+        "mux_session": "wt-broken", "session_incarnation": "$1:100",
+        "panes": [{"pane_id": "%1", "role": "copilot", "live": True}],
+        "live": True, "attached_clients": 2, "mapping_revision": 1, "observed_at": time.time(),
+    })
+    from agent_worktrees import display_observation_memo
+
+    captured_tiers: dict[str, Any] = {}
+    orig_tiers = display_observation_memo.tiers
+
+    def spy_tiers(*a: Any, **k: Any) -> Any:
+        result = orig_tiers(*a, **k)
+        captured_tiers.update(result)
+        return result
+
+    monkeypatch.setattr(display_observation_memo, "tiers", spy_tiers)
+    try:
+        assert producer.publish_active_project(owner, managed_mux_cache=cache) == 2
+        assert captured_tiers["cold"].name == "dormant"
+        assert captured_tiers["broken"].name == "hot"
+        rows = {
+            row["id"]: row
+            for row in owner.handle({"contract_version": 1, "project": "project"})["worktrees"]
+        }
+        assert rows["cold"]["mux_session"] is False
+        assert rows["cold"]["fact_provenance"]["mux"]["quality"] == "current"
+        assert "mux_last_known" not in rows["cold"]
+        # Unobserved row must NOT be reinstated as current by a fresh managed-mux cache entry.
+        assert "mux_session" not in rows["broken"]
+        assert rows["broken"]["fact_provenance"]["mux"] == {
+            "quality": "unavailable", "observed_at": None,
+        }
+        assert rows["broken"]["mux_last_known"]["present"] is True
+    finally:
+        owner.shutdown()

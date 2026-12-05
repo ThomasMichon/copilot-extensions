@@ -30,7 +30,7 @@ def observe(*, timeout: float = 5) -> dict[str, int]:
         raise MuxObservationUnavailable(str(exc)) from exc
 
 
-def display_status(worktree_ids: list[str], *, timeout: float = 1) -> dict[str, MuxInfo]:
+def display_status(worktree_ids: list[str], *, timeout: float = 5) -> dict[str, MuxInfo]:
     from agent_remote_driver.mux_observation import observe_psmux_many
 
     from .sessions import MuxInfo, mux_session_name
@@ -56,7 +56,8 @@ def session_status(
     from .sessions import MuxInfo, mux_session_name
 
     deadline = time.monotonic() + min(timeout, 5)
-    result = display_status(worktree_ids, timeout=min(timeout, 1))
+    display_budget = min(timeout, 1) if strict else min(timeout, 5)
+    result = display_status(worktree_ids, timeout=display_budget)
     if strict and any(not info.observed for info in result.values()):
         remaining = deadline - time.monotonic()
         if remaining <= 0:

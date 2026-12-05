@@ -491,6 +491,104 @@ def test_tiers_follow_demand() -> None:
     assert {tier.name for tier in memo.tiers(records, ctx, None, now=now).values()} == {"hot"}
 
 
+@pytest.mark.portfolio_tier("T1")
+def test_tiers_keep_bridge_and_active_claimed_worktrees_hot_while_cold_stay_dormant() -> None:
+    from agent_worktrees.tracking_claims import ResourceClaim
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=5)).isoformat()
+
+    @dataclasses.dataclass
+    class Record:
+        worktree_id: str
+        worktree_path: str
+        status: str = "active"
+        started_at: str = old_ts
+        last_resumed_at: str = old_ts
+        repo: str = "proj"
+        execution_machine: str = "m"
+        resources: tuple[ResourceClaim, ...] = ()
+
+    records = [
+        Record(
+            "active-parent", "/w/parent",
+            resources=(
+                ResourceClaim(kind="worktree", ref="m/proj/claimed-child", state="active"),
+                ResourceClaim(kind="worktree", ref="m/other-proj/same-id-local", state="active"),
+                ResourceClaim(kind="worktree", ref="other-machine/proj/remote-id-local", state="active"),
+                ResourceClaim(kind="worktree", ref="m/proj/settled-child", state="released"),
+            ),
+        ),
+        Record("claimed-child", "/w/claimed"),
+        Record("same-id-local", "/w/same-id-local"),
+        Record("remote-id-local", "/w/remote-id-local"),
+        Record("settled-child", "/w/settled"),
+        Record("cross-claimed", "/w/cross"),
+        Record("bridge-live", "/w/bridge"),
+        Record("bare-orphan", "/w/bare"),
+        Record(
+            "cold-parent", "/w/cold-parent",
+            resources=(ResourceClaim(kind="worktree", ref="m/proj/cold-child", state="active"),),
+        ),
+        Record("cold-child", "/w/cold-child"),
+    ]
+    ctx = SessionContext(active_sessions={"/w/parent": ["s"]})
+    assigned = memo.tiers(
+        records, ctx, {}, now=now,
+        bridge_live_wts={"bridge-live"},
+        bare_orphan_wts={"bare-orphan"},
+        claimed_worktree_ids={"cross-claimed"},
+    )
+    assert {key: tier.name for key, tier in assigned.items()} == {
+        "active-parent": "hot",
+        "claimed-child": "hot",
+        "same-id-local": "dormant",
+        "remote-id-local": "dormant",
+        "settled-child": "dormant",
+        "cross-claimed": "hot",
+        "bridge-live": "hot",
+        "bare-orphan": "hot",
+        "cold-parent": "dormant",
+        "cold-child": "dormant",
+    }
+
+
+@pytest.mark.portfolio_tier("T1")
+@pytest.mark.effect("filesystem")
+def test_cherry_timeout_backoff_skips_repeat_timeouts_in_display_sweeps_and_bypasses_on_fresh(
+    fake: _FakeGit, layout: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _common, _git_dir, worktree = layout
+    fake.overrides["rev-list"] = f"1\t{go._CHERRY_MAX_BEHIND + 50}\n"
+    cherry_calls = 0
+
+    def timeout_first(*args: str, **options: typing.Any) -> subprocess.CompletedProcess[str]:
+        nonlocal cherry_calls
+        if args and args[0] == "cherry":
+            cherry_calls += 1
+            if cherry_calls == 1:
+                raise subprocess.TimeoutExpired(["git", *args], go._FAR_BEHIND_CHERRY_TIMEOUT)
+            return subprocess.CompletedProcess(["git", *args], 0, f"- {_TIP}\n", "")
+        return fake(*args, **options)
+
+    monkeypatch.setattr(go, "git", timeout_first)
+    assert _classify(worktree, tier=memo.DORMANT).state == WorktreeState.WIP
+    assert cherry_calls == 1
+    # Consecutive dormant sweep reuses the provisional display fallback with zero Git spawns.
+    assert _calls(fake, lambda: _classify(worktree, tier=memo.DORMANT)) == []
+    assert cherry_calls == 1
+    # Authoritative classification outside display_scope does not reuse the provisional fallback.
+    assert _classify(worktree, tier=None).state == WorktreeState.COMPLETED
+    assert cherry_calls == 2
+    # Reset and verify explicit point refresh clears backoff and bypasses provisional reuse.
+    memo.clear()
+    git_classification_memo.clear()
+    cherry_calls = 0
+    assert _classify(worktree, tier=memo.DORMANT).state == WorktreeState.WIP
+    assert _classify(worktree, tier=memo.DORMANT, fresh=(_ID,)).state == WorktreeState.COMPLETED
+    assert cherry_calls == 2
+
+
 def _git(cwd: Path, *args: str) -> None:
     result = _REAL_GIT(*args, cwd=str(cwd), check=False)
     assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"

@@ -1,0 +1,9 @@
+{
+  "comment": "Bound list --json wait, scope publication epochs and cold-worktree monitoring, skip git cherry on far-behind branches, and preserve partial mux observations",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
