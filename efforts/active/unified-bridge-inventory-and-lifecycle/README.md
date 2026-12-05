@@ -1256,6 +1256,9 @@ Installed fleet adoption is not claimed.
   adoption and complete placement coverage remain open.
 - [ ] Keep dormant anchor history out of the default roster and provide explicit
   archive lookup through the existing retained-history owner.
+  The opt-in `list --archived` source merged in #15446 (`63a941dbd33e`); see
+  the [2026-12-05 journal](journal/2026/12.05-archive-lookup-merge.md). Main
+  release and installed-consumer adoption remain open.
 - [ ] Update CLI help, owning skill guidance and real consumers so namespace
   and cross-project discovery do not depend on prior agent knowledge.
 
@@ -1387,6 +1390,7 @@ not another permanent public discovery path.
 
 Dated pages retain every original journal entry.
 
+- [2026-12-05](journal/2026/12.05-archive-lookup-merge.md) - Explicit archived-conversation lookup review corrections and merge.
 - [2026-12-02](journal/2026/12.02-idle-steering-reconcile.md) - Idle steering failure reconciled with current receiver source; installed adoption qualified.
 - [2026-12-02](journal/2026/12.02-qualified-address-owner-source.md) - Qualified live-address return, unread owner-source correction and merge.
 - [2026-12-01](journal/2026/12.01-message-inspection.md) - Bounded original-message inspection, retained source corrections, merge and release.
