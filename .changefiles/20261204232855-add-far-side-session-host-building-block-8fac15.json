@@ -1,0 +1,9 @@
+{
+  "comment": "Add far-side Session Host building blocks for POSIX machine-mesh SSH targets: an SSH transport with a private control connection and per-user remote state, a capability predicate, launch-time and restart-time spawner construction, credential-relay planning, and startup recovery for ssh Session Host index records. Mesh Session Hosts are never signalled by PID: stop asks the Host to terminate itself over its nonce-authenticated connection and confirms exit with a read-only probe, a launch refuses to replace a Host that is not provably dead, and any uncertain state keeps the record and target ownership.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
