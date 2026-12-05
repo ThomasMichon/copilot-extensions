@@ -80,6 +80,8 @@ its whole working set rolled back.
   acquisition. The entry creates no state or process and does not authorize
   publication: the ordinary Python SDK revalidates the accepted request before
   installer execution. Only Dispatch currently vendors this optional entry.
+  Vendoring refuses an optional adopter absent from the full-SDK roster before
+  writing any files.
 - `installation-context.ps1` is a thin PowerShell 5.1+/pwsh adapter to the
   same stdlib-only Python SDK. Setup can pass its prepared interpreter through
   `COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON`, an absolute executable path inherited

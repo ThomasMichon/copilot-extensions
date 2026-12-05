@@ -141,8 +141,7 @@ def vendor_pairs() -> list[tuple[Path, Path]]:
             CANONICAL_DIR / name,
             REPO / "plugins" / plugin / "scripts" / "installation-context" / name,
         )
-        for plugin in ADOPTERS
-        if plugin in NATIVE_FIRST_USE_ADOPTERS
+        for plugin in NATIVE_FIRST_USE_ADOPTERS
         for name in NATIVE_FIRST_USE_FILES
     ] + [
         (
@@ -185,8 +184,16 @@ def unregistered_adopters() -> list[str]:
     )
 
 
+def native_first_use_adoption_errors() -> list[str]:
+    """Reject optional cold entries without the ordinary SDK foundation."""
+    return [
+        f"native first-use adopter {plugin} is not registered for the full SDK"
+        for plugin in NATIVE_FIRST_USE_ADOPTERS if plugin not in ADOPTERS
+    ]
+
+
 def verify() -> list[str]:
-    problems: list[str] = []
+    problems = native_first_use_adoption_errors()
     archive = CANONICAL_DIR / ARCHIVE_NAME
     if ADOPTERS and (
         not archive.is_file() or archive.read_bytes() != lifecycle_archive(REPO)
@@ -213,6 +220,9 @@ def verify() -> list[str]:
 
 
 def sync() -> list[str]:
+    problems = native_first_use_adoption_errors()
+    if problems:
+        raise ValueError("; ".join(problems))
     written: list[str] = []
     if ADOPTERS:
         archive = CANONICAL_DIR / ARCHIVE_NAME

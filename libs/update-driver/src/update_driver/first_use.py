@@ -490,20 +490,13 @@ def _dispatch_foundation_context(root: Path) -> dict[str, str]:
     if operation is None or operation.state != "completed":
         return {}
     from .foundation_inputs import FoundationInputError
-    from .foundation_linux import _plain, _uv
+    from .foundation_linux import prerequisite_environment
 
     bootstrap = root / "bootstrap" / operation.operation_id
     try:
-        _plain(bootstrap, directory=True)
-        _plain(bootstrap / "python", directory=True)
-        uv = _uv(bootstrap)
+        return prerequisite_environment(bootstrap, path=os.environ.get("PATH", ""))
     except (OSError, FoundationInputError) as error:
         raise ProvisionError("Dispatch foundation prerequisites are unavailable or invalid") from error
-    return {
-        "PATH": os.pathsep.join(filter(None, (str(uv.parent), os.environ.get("PATH")))),
-        "UV_PYTHON_INSTALL_DIR": str(bootstrap / "python"),
-        "UV_CACHE_DIR": str(bootstrap / "cache"),
-    }
 
 
 def _prepare(
