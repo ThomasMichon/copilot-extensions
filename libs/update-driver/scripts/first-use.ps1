@@ -101,7 +101,9 @@ if ($plugin -cin @('agent-bridge', 'agent-dispatch')) {
             throw "$label first use requires its complete materialized installation helpers."
         }
     }
-    $ownHelpers = if ($plugin -ceq 'agent-bridge') { @('repair-scheduled-task.ps1') } else {
+    $ownHelpers = if ($plugin -ceq 'agent-bridge') {
+        @('repair-scheduled-task.ps1', 'installer_engine_health.py')
+    } else {
         @('installer_provider_roots.py', 'versioned_runtime_identity.py',
           'installation-context\cold-first-use.ps1',
           'bootstrap-uv.ps1', 'bootstrap-uv.sh', 'installer-instance-python-version.txt',

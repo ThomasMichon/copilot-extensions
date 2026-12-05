@@ -177,6 +177,47 @@ def test_bridge_native_admits_exact_recipe_before_source_comparison(
     assert not root.exists() and not installation.exists()
 
 
+def test_bridge_missing_health_helper_refuses_before_python_or_acquisition(
+    owning_bridge: Owning, area: Path,
+) -> None:
+    payload, installation, project = owning_bridge
+    (payload / "scripts/installer_engine_health.py").unlink()
+    environment = cast(Callable[..., dict[str, str]], _untyped_cold_environment)(
+        installation, project, area, python_prerequisite=False,
+    )
+    if sys.platform == "linux":
+        for name in ("seq", "xargs"):
+            executable = shutil.which(name)
+            assert executable
+            (Path(environment["PATH"]) / name).symlink_to(executable)
+    assert shutil.which("python", path=environment["PATH"]) is None
+    assert shutil.which("python3", path=environment["PATH"]) is None
+    assert shutil.which("uv", path=environment["PATH"]) is None
+    root = area / "cold"
+    observed = (
+        payload, installation.parent / ".copilot-extensions",
+        *(Path(environment[name]) for name in ("UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "TEMP")),
+    )
+
+    def snapshot() -> dict[Path, bytes]:
+        return {
+            path: path.read_bytes() for directory in observed
+            for path in directory.rglob("*") if path.is_file()
+        }
+
+    before = snapshot()
+
+    result = subprocess.run(
+        native_command(root, payload, installation, project), env=environment, cwd=project,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+    )
+
+    assert result.returncode != 0
+    assert "Bridge first use requires its complete materialized installation helpers." in result.stderr
+    assert not root.exists() and not installation.exists()
+    assert snapshot() == before
+
+
 def test_bridge_install_action_is_distinct_and_native_support_is_declared(
     owning_bridge: Owning, area: Path,
 ) -> None:

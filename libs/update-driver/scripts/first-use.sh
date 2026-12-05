@@ -141,7 +141,7 @@ if [[ "$plugin" == agent-bridge || "$plugin" == agent-dispatch ]]; then
             printf '%s first use requires its complete materialized installation helpers.\n' "$label" >&2; exit 1;
         }
     done
-    own_helpers=(repair-scheduled-task.ps1)
+    own_helpers=(repair-scheduled-task.ps1 installer_engine_health.py)
     if [[ "$plugin" == agent-dispatch ]]; then
         own_helpers=(installer_provider_roots.py versioned_runtime_identity.py
             installation-context/cold-first-use.ps1

@@ -63,12 +63,15 @@ def run_cold(
 
 @pytest.mark.parametrize("source_case", [
     "user", "project", "null-ref", "null-kind", "null-canonical", "null-repo",
+    "empty-context",
 ])
 def test_native_cold_provenance_matches_sdk_without_python_or_uv(
     cold_layout: tuple[Path, Path, Path, dict[str, str]], source_case: str,
 ) -> None:
     payload, legacy, project, environment = cold_layout
-    if source_case == "project":
+    if source_case == "empty-context":
+        environment["COPILOT_EXTENSIONS_CONTEXT"] = ""
+    elif source_case == "project":
         source = {"kind": "github", "repo": "https://GitHub.com/Example/Fixture-Market.git", "ref": "caf\u00e9"}
         declaration = {"extraKnownMarketplaces": {"fixture-market": {"source": source}}}
         _write_json(Path(environment["COPILOT_HOME"]) / "settings.json", declaration)
