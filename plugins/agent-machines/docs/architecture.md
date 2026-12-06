@@ -204,6 +204,26 @@ policy, lifecycle serialization and fresh mutation-time checks. No entrypoint
 calls this reader yet; isolated-systemd qualification, effective loaded-definition
 binding and Linux retirement admission remain separate work.
 
+`linux_scheduler_preflight.inspect_unloaded_linux_definition()` combines that
+reader with the existing exact file recognizer and recorded-lock observations
+for one self/fleet tier. Its caller explicitly selects the account and bus
+endpoint. Both addressed units must be unloaded; any loaded service or timer
+refuses without reading its properties or taking a manager reference. Neither
+an on-disk match nor `NeedDaemonReload` proves a cached definition. `RefUnit`
+can itself load a unit, so it is not an observational workaround.
+
+The legacy directory must occur in the manager's actual ordered search path,
+and any same-name entry in another search directory refuses, including a
+dangling link or an otherwise lower-priority definition. Those checks use
+`lstat`, not foreign file reads. Captured unit files, selected directory and
+recorded lock are checked again before returning. The result retains manager
+identity and both file snapshots; `verify_files()` checks only files and other
+search-path names, not current manager/lock state. This is a point-in-time
+preflight, not a retirement lease or serialization primitive. No entrypoint
+calls it; mutation-time manager/lock admission, effective loaded-definition
+support and isolated native qualification remain separate. A refusal preserves
+the old registration and must not veto an incoming installation.
+
 `inspect_linux_definition()` is a separate unwired read-only helper. It captures
 both unit paths through `LinuxUnitProof`, decodes the captured UTF-8 bytes and
 requires exact complete service and timer bodies. Supported forms include

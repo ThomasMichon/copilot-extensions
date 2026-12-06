@@ -13,8 +13,11 @@ import subprocess
 import sys
 import time
 import venv
+from typing import cast
 
 import pytest
+
+from _engine_port_cases import ENGINE_PORT_CASES
 
 PLUGIN = Path(__file__).resolve().parents[1]
 REPO = PLUGIN.parents[1]
@@ -26,6 +29,15 @@ def _function(name: str) -> str:
     text = (PLUGIN / "scripts/install.sh").read_text(encoding="utf-8")
     start = text.index(f"{name}() {{")
     return text[start:text.index("\n}\n", start) + 2]
+
+
+def _json_output(stdout: str) -> dict[str, object]:
+    lines = [line for line in stdout.splitlines() if line.lstrip().startswith("{")]
+    assert lines, "launcher did not emit a JSON object"
+    value = json.loads(lines[-1])
+    assert isinstance(value, dict)
+    assert all(isinstance(key, str) for key in value)
+    return cast(dict[str, object], value)
 
 
 @pytest.fixture
@@ -207,6 +219,25 @@ def test_native_launch_qualifies_selected_runtime_and_preserves_exec(
         assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
 
+@pytest.mark.parametrize(
+    ("engine_env", "expected_port"), ENGINE_PORT_CASES,
+)
+def test_engine_launch_exports_resolved_legacy_port(
+    ingress: Ingress, engine_env: str, expected_port: str,
+) -> None:
+    _service, engine, _uv, _publish, environment = ingress
+    environment.pop("AGENT_INDEX_ENGINE_PORT", None)
+    environment.pop("AGENT_INDEX_PORT", None)
+    (engine / "engine.env").write_text(engine_env, encoding="utf-8")
+
+    result = _launch(engine, "engine", environment)
+
+    assert result.returncode == 23, result.stdout + result.stderr
+    observed = _json_output(result.stdout)
+    assert observed["engine_port"] == expected_port
+    assert observed["port"] == expected_port
+
+
 @pytest.mark.parametrize("mode", ["service", "engine"])
 @pytest.mark.parametrize("failure", ["absent-runtime", "denied", "wrong", "missing-uv", "warning"])
 def test_selector_failures_never_fall_back_to_ambient_tools(
@@ -250,7 +281,7 @@ def test_real_prepared_uv_runs_offline_without_ambient_python(
         result = _launch(root, mode, environment)
         samples.append(time.monotonic() - started)
         assert result.returncode == 23, result.stdout + result.stderr
-        assert json.loads(result.stdout.splitlines()[1])["runtime"] == str(python.parent.parent)
+        assert _json_output(result.stdout)["runtime"] == str(python.parent.parent)
         assert result.stderr == "application stderr\n"
     record_property("index_service_ingress", json.dumps({
         "mode": mode, "cycles": 2, "samples_seconds": samples,
@@ -318,7 +349,9 @@ def test_publication_finds_private_uv_without_path_uv(ingress: Ingress, mode: st
     (root / "current-version").write_text("1.0.0\n")
     result = _launch(root, mode, environment)
     assert result.returncode == 23, result.stdout + result.stderr
-    assert json.loads(result.stdout.splitlines()[1])["args"][0] == (
+    arguments = _json_output(result.stdout)["args"]
+    assert isinstance(arguments, list) and arguments
+    assert arguments[0] == (
         "start" if mode == "service" else "engine"
     )
     assert result.stderr == "application stderr\n"
@@ -404,4 +437,4 @@ def test_existing_engine_update_publishes_admission_before_restart(
     assert launcher.read_bytes() != legacy
     result = _launch(engine, "engine", environment)
     assert result.returncode == 23, result.stdout + result.stderr
-    assert json.loads(result.stdout.splitlines()[1])["runtime"] == str(engine / "versions/2.0.0")
+    assert _json_output(result.stdout)["runtime"] == str(engine / "versions/2.0.0")
