@@ -110,7 +110,7 @@ _OWNER_STOP_BOUND_S = 30.0
 
 
 async def _owner_stop(host: Any) -> None:
-    if is_group_leader():
+    if sys.platform != "win32" and is_group_leader():
         # The whole tree the Host started, including descendants its child
         # orphaned; the Host's own handler ignores the copy it receives.
         with contextlib.suppress(OSError):

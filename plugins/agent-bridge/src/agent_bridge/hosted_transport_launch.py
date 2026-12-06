@@ -13,7 +13,7 @@ Custody model (see ``docs/architecture.md``, "Hosted transport custody"):
 
 * **One identity source.** The Host and its child are identified only by the
   start tokens captured when each was created (by the launcher and by the
-  Host, carried through ``SpawnedHost`` and the Host record), never re-read
+  Host, carried through ``PinnedSpawnedHost`` and the Host record), never re-read
   from ``/proc`` later and treated as authoritative.
 * **The owner stops the tree.** The bridge sends one SIGTERM, bound to the
   pinned Host (a pidfd or verified handle), and the Host stops its own child
@@ -50,6 +50,7 @@ from agent_remote_driver.session_host.child_io import (
 
 from . import hosted_cleanup_pending
 from .session_host.local_spawner import LocalSpawner
+from .session_host.pinned_host import pinned_identities
 
 if TYPE_CHECKING:
     from .session_host.spawner import SpawnedHost
@@ -397,7 +398,8 @@ def retire_index_record(index: Any, session_id: str, matches: Callable[[Any], bo
     if index is None:
         return None
     try:
-        return index.retire_matching(session_id, matches)
+        retired: bool | None = index.retire_matching(session_id, matches)
+        return retired
     except Exception:
         log.warning("Could not settle session %s's Host index record", session_id, exc_info=True)
         return False
@@ -466,10 +468,11 @@ class HostedLaunchCustody(LocalSpawner):
         """The identities pinned when ``spawned`` was created, if ours."""
         if spawned is None or spawned is not self.spawned:
             return {}
+        host_start, child_start, group_leader = pinned_identities(spawned)
         return {
-            "host_process_start": spawned.host_start,
-            "child_process_start": spawned.child_start,
-            "host_group_leader": spawned.host_group_leader,
+            "host_process_start": host_start,
+            "child_process_start": child_start,
+            "host_group_leader": group_leader,
             **({"elevated": True} if self.elevated else {}),
         }
 
@@ -484,16 +487,16 @@ class HostedLaunchCustody(LocalSpawner):
             "Reaping hosted transport for session %s (host pid=%s, child pid=%s): %s",
             session_id, spawned.host_pid, spawned.child_pid, reason,
         )
+        host_start, child_start, group_leader = pinned_identities(spawned)
         retired = await asyncio.to_thread(
             retire_launch, session_id, spawned.nonce,
-            host=(spawned.host_pid, spawned.host_start),
-            child=(spawned.child_pid, spawned.child_start),
-            group_leader=spawned.host_group_leader, elevated=self.elevated,
+            host=(spawned.host_pid, host_start), child=(spawned.child_pid, child_start),
+            group_leader=group_leader, elevated=self.elevated,
         )
         if retired.gone:
             settled = await asyncio.to_thread(
                 retire_index_record, getattr(manager, "_host_index", None), session_id,
-                lambda record: same_launch(record, spawned.nonce, spawned.host_pid, spawned.host_start),
+                lambda record: same_launch(record, spawned.nonce, spawned.host_pid, host_start),
             )
             if settled is not False:
                 from . import bridge_lock

@@ -1239,7 +1239,7 @@ client, a command target or an elevated relay) under one model:
 
 - **One identity source.** The launcher pins the Host's and the direct child's
   start tokens at the process-creation boundary and carries them through
-  `SpawnedHost`, the index record and the cleanup ledger. A later `/proc` read
+  `PinnedSpawnedHost`, the index record and the cleanup ledger. A later `/proc` read
   never becomes authoritative. A token that could not be pinned is `None`, and
   that process is never signalled.
 - **The owner stops its tree.** The frontend sends one `SIGTERM` to the pinned

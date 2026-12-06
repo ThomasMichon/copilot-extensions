@@ -25,13 +25,14 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from agent_bridge import hosted_cleanup_pending, hosted_transport_launch
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody, retire_launch, same_launch
 from agent_bridge.session_host.local_spawner import LocalSpawner
+from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 
 _HOST, _CHILD = 41001, 41002
 _HOST_START, _CHILD_START = "host-born", "child-born"
@@ -224,15 +225,11 @@ def _record(nonce: str = "launch-1", host_pid: int = _HOST, start: str | None = 
 
 def _custody() -> HostedLaunchCustody:
     custody = HostedLaunchCustody()
-    custody.spawned = SimpleNamespace(  # type: ignore[assignment]
-        host_pid=_HOST, child_pid=_CHILD, nonce="launch-1", host_start=_HOST_START,
-        child_start=_CHILD_START, host_group_leader=False, aclose=_noop,
+    custody.spawned = PinnedSpawnedHost(
+        local_port=0, host_pid=_HOST, child_pid=_CHILD, protocol_version=1, nonce="launch-1",
+        host_start=_HOST_START, child_start=_CHILD_START,
     )
     return custody
-
-
-async def _noop() -> None:
-    return None
 
 
 @pytest.mark.asyncio
@@ -259,7 +256,7 @@ async def test_the_index_record_retires_only_for_the_confirmed_same_launch(
     world.host_exits = world.child_exits = gone
     index = _Index(record, readable=readable)
 
-    result = await _custody().reap(SimpleNamespace(_host_index=index), "sid-r", "test")
+    result = await _custody().reap(cast(Any, SimpleNamespace(_host_index=index)), "sid-r", "test")
 
     assert result is not None and result["reaped"] is gone
     if retired is None:
@@ -306,6 +303,27 @@ async def test_repeated_cancellation_still_retains_the_launched_host(
 
 
 # -- creation pinning ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pins", [
+    {"host_start": "h1", "child_start": "c1", "host_group_leader": True}, {},
+])
+async def test_the_local_spawner_carries_only_the_launchers_creation_pins(
+    monkeypatch: pytest.MonkeyPatch, pins: dict[str, Any],
+) -> None:
+    from agent_bridge.session_host import spawner
+    from agent_bridge.session_host.pinned_host import pinned_identities
+
+    handle = SimpleNamespace(
+        port=1, host_pid=_HOST, child_pid=_CHILD, protocol_version=1, state_file="", proc=None, **pins,
+    )
+    monkeypatch.setattr(spawner, "launch_session_host", lambda *a, **k: handle)
+
+    spawned = await LocalSpawner().spawn(["transport"], session_id="sid-p")
+
+    expected = ("h1", "c1", True) if pins else (None, None, False)
+    assert pinned_identities(spawned) == expected
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX creation pinning")
