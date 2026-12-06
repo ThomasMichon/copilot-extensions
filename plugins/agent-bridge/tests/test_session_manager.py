@@ -2204,7 +2204,10 @@ async def test_remote_reap_stop_waits_for_confirmation_and_releases_only_connect
         reap_calls += 1
         entered.set()
         await finish.wait()
-        return SimpleNamespace(exit_code=0, stdout="__REAPED__")
+        from agent_bridge.session_host.remote_stop import STOP_MARKER
+
+        gone = '{"state": "gone", "reason": "host exited", "authority": "kept"}'
+        return SimpleNamespace(exit_code=0, stdout=STOP_MARKER + gone)
 
     monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: SimpleNamespace(
         ensure_connected=AsyncMock(), disconnect=AsyncMock(), exec_command=confirm,
@@ -5944,9 +5947,11 @@ class TestCodespaceExclusiveClaim:
                 boundary="codespace", endpoint={"codespace": "example-codespace"},
             )
             manager._host_index.register(record)
+            from agent_bridge.session_host.remote_stop import STOP_MARKER
+            gone = STOP_MARKER + '{"state": "gone", "reason": "host exited", "authority": "kept"}'
             monkeypatch.setattr("ssh_manager.ConnectionManager", lambda: SimpleNamespace(
                 ensure_connected=AsyncMock(), disconnect=AsyncMock(),
-                exec_command=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout="__REAPED__")),
+                exec_command=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=gone)),
             ))
             monkeypatch.setattr(
                 "agent_bridge.session_host.endpoints.ssh_config_from_endpoint",
