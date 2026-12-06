@@ -30,3 +30,13 @@ _SELECTED = (
 for _name in _SELECTED:
     assert _name not in globals(), f"duplicate original cutoff control: {_name}"
     globals()[_name] = getattr(_original, _name)
+
+_uv_01313_path = Path(__file__).resolve().parents[1] / "test_uv_01313_index_options.py"
+_uv_01313_spec = importlib.util.spec_from_file_location("promotion_uv_01313_index_options", _uv_01313_path)
+assert _uv_01313_spec is not None and _uv_01313_spec.loader is not None
+_uv_01313 = importlib.util.module_from_spec(_uv_01313_spec)
+sys.modules[_uv_01313_spec.name] = _uv_01313
+_uv_01313_spec.loader.exec_module(_uv_01313)
+test_uv_01313_index_options_projection_is_accepted_and_validated = (
+    _uv_01313.test_uv_01313_index_options_projection_is_accepted_and_validated
+)
