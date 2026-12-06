@@ -31,7 +31,12 @@ from .forward import build_forward_ssh_args
 from .locks import process_identity
 from .process import run_process_cleanup, terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
-from .redaction import RedactedSSHConnectionError, redacted_exit, retrieve_outcome
+from .redaction import (
+    RedactedSSHConnectionError,
+    redacted_body,
+    redacted_exit,
+    retrieve_outcome,
+)
 
 log = logging.getLogger("ssh-manager.relay")
 
@@ -331,7 +336,8 @@ class SupervisedRelayForward:
         await self.establish()
         if self._monitor_task is None or self._monitor_task.done():
             self._monitor_task = asyncio.create_task(
-                self._monitor(), name="ssh-manager-relay-monitor"
+                redacted_body(self._redact, "credential relay monitor", self._monitor()),
+                name="ssh-manager-relay-monitor",
             )
             if self._redact:
                 self._monitor_task.add_done_callback(
@@ -376,7 +382,9 @@ class SupervisedRelayForward:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        cleanup = loop.create_task(self._terminate(proc))
+        cleanup = loop.create_task(
+            redacted_body(self._redact, "credential relay cleanup", self._terminate(proc)),
+        )
         self._cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._cleanup_tasks.discard)
         if self._redact:

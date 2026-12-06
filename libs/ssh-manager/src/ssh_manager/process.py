@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .redaction import await_task, retrieve_outcome
+from .redaction import await_task, redacted_body, retrieve_outcome
 
 if TYPE_CHECKING:
     from agent_procutil import JobHandle
@@ -94,7 +94,10 @@ async def run_process_cleanup(
         return
     if entry.task is None:
         entry.task = asyncio.ensure_future(
-            _invoke_cleanup(entry.close) if entry.redact else entry.close()
+            redacted_body(
+                True, "process cleanup", _invoke_cleanup(entry.close),
+                passthrough=(TimeoutError, asyncio.TimeoutError),
+            ) if entry.redact else entry.close()
         )
     stage = "process cleanup"
     try:

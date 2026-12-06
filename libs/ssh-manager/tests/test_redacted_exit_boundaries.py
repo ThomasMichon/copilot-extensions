@@ -509,3 +509,40 @@ async def test_redacted_relay_gate_exit_keeps_its_control_flow_type(
     assert type(raised.value) is expected
     assert raised.value.__cause__ is None and raised.value.__context__ is None
     _assert_value_free(_exception_text(raised.value))
+
+
+@pytest.mark.parametrize("redact", [True, False], ids=["redacted", "default"])
+def test_runner_shutdown_reports_an_outstanding_cleanup_value_free(
+    caplog: pytest.LogCaptureFixture, redact: bool,
+) -> None:
+    # asyncio.run() reports the failure of every task still pending at
+    # shutdown, even one whose outcome was already retrieved, so the task body
+    # itself must leave value-free.
+    reports: list[dict[str, Any]] = []
+    proc = _Proc()
+
+    async def close() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise _boom("process cleanup") from None
+
+    async def main() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: reports.append(context),
+        )
+        register_process_cleanup(proc, close, redact=redact)  # type: ignore[arg-type]
+        await run_process_cleanup(proc, timeout=0.01)  # type: ignore[arg-type]
+
+    caplog.set_level(logging.DEBUG)
+    try:
+        asyncio.run(main())
+    finally:
+        process_mod._CLEANUPS.pop(id(proc), None)
+
+    assert reports, "the runner reports a cleanup that fails during shutdown"
+    text = _reported(reports) + "\n" + _rendered(caplog)
+    if redact:
+        _assert_value_free(text)
+    else:
+        assert SECRET in text

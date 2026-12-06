@@ -68,6 +68,34 @@ def describe(exc: BaseException) -> str:
     return f"{type(exc).__name__}; diagnostics withheld"
 
 
+def error_type_name(exc: BaseException) -> str:
+    """The original type name of ``exc``, seen through a redacted wrapper."""
+    if isinstance(exc, RedactedSSHConnectionError):
+        return exc.error_type
+    return type(exc).__name__
+
+
+def redacted_body(
+    enabled: bool,
+    stage: str,
+    coro: Coroutine[Any, Any, _T],
+    *,
+    passthrough: tuple[type[Exception], ...] = (),
+) -> Coroutine[Any, Any, _T]:
+    """``coro``, made value-free inside the task that will run it.
+
+    Retrieving a background task's outcome does not stop every reporter:
+    ``asyncio.run()`` reports the failure of any task still pending at
+    shutdown, even after ``task.exception()`` was called. Under the policy a
+    background task's body therefore leaves through :func:`redacted_call`
+    itself, so the exception a task stores is already value-free. With the
+    policy off, ``coro`` is returned as-is.
+    """
+    if not enabled:
+        return coro
+    return redacted_call(True, stage, coro, passthrough=passthrough)
+
+
 async def redacted_call(
     enabled: bool,
     stage: str,
@@ -157,7 +185,12 @@ def retrieve_outcome(
         if task.cancelled():
             return
         exc = task.exception()
-        if exc is not None:
+        if exc is None:
+            return
+        if isinstance(exc, RedactedSSHConnectionError) and exc.stage == stage:
+            # Redacted by its own task body: name the original type once.
+            logger.warning("SSH %s failed: %s; diagnostics withheld", stage, exc.error_type)
+        else:
             logger.warning("SSH %s failed: %s", stage, describe(exc))
 
     return done

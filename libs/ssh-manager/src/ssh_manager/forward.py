@@ -32,7 +32,7 @@ import socket
 from .config_sources import SSHConfig
 from .process import terminate_ssh_process_tree
 from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
-from .redaction import RedactedSSHConnectionError, await_task, redacted_exit
+from .redaction import RedactedSSHConnectionError, await_task, redacted_body, redacted_exit
 
 log = logging.getLogger("ssh-manager.forward")
 
@@ -297,7 +297,9 @@ class LocalForward:
                 # clear our handle if it still points at this proc.
                 await await_task(
                     self._redact, "local forward teardown",
-                    asyncio.ensure_future(self._kill(proc)), log,
+                    asyncio.ensure_future(redacted_body(
+                        self._redact, "local forward teardown", self._kill(proc),
+                    )), log,
                 )
                 if self._proc is proc:
                     self._proc = None
