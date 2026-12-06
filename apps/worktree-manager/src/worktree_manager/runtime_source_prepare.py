@@ -77,6 +77,10 @@ def prepare_footprint(
         command.extend(["--source-descriptor", json.dumps({
             "source": "directory", "path": resolved.selection.repo,
         }, sort_keys=True)])
+    from .application_footprints import install_footprint
+
+    if install_footprint() == "new":
+        command.append("--published-applications")
     result = engine.run_owned(
         command, cwd=Path(provider.anchor) if os.name == "nt" else provider.parent,
         env=_engine_environment(environment),

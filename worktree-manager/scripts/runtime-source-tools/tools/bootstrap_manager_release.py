@@ -165,7 +165,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--index-host", action="store_true")
     parser.add_argument("--chat-host", action="store_true")
     parser.add_argument("--frozen-seeds", nargs=2, metavar=("MAIN", "DEV"))
+    parser.add_argument("--published-applications", action="store_true")
     args = parser.parse_args(argv)
+    if args.published_applications and not (args.frozen_seeds and args.component):
+        parser.error("--published-applications requires a component roster and --frozen-seeds")
     if args.snapshot and (
         len(args.component or []) != 1 or args.marketplace or args.frozen_seeds
     ):
@@ -217,14 +220,16 @@ def main(argv: list[str] | None = None) -> int:
             snapshots = application_footprint.prepare_frozen(
                 checkout, args.commit, args.frozen_seeds[0], args.frozen_seeds[1], output,
                 components=components, uv=uv, deadline=deadline, extras=extras,
+                published_applications=args.published_applications,
             )
         else:
             output.mkdir()
             snapshots = {name: str(prepare_snapshot(checkout, args.commit, args.repository,
                              output / name, Path(uv), deadline, component=name,
                              extras=extras.get(name, ()))) for name in components}
-        print(application_footprint.export({k: Path(v) for k, v in snapshots.items()},
-                                          output / "footprint", deadline=deadline))
+        print(application_footprint.export_prepared(
+            snapshots, output, published_applications=args.published_applications, deadline=deadline,
+        ))
     elif args.frozen_seeds:
         parser.error("frozen preparation requires an explicit component roster")
     else:
