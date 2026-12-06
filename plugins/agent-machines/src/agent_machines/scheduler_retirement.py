@@ -469,6 +469,53 @@ def inspect_linux_definition(
     return any(item.contents is not None for item in proof.files.values()), directory, body
 
 
+def require_linux_retirement(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    *,
+    runner: SchedulerRunner,
+    home: Path | None,
+    machine: str | None = None,
+) -> LinuxUnitProof:
+    """Read definition/activity evidence and return stale-input checks, not mutation authority."""
+    pid = live_tier_lock_owner(kind, tier, home)
+    if pid is not None:
+        raise RetirementBusy(f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation")
+    directory = _single_linux_unit_directory(tasks, home)
+    unit = tasks.TIER_SPECS[tier].task_name
+    proof = LinuxUnitProof.capture(tuple(
+        directory / f"{unit}.{suffix}" for suffix in ("service", "timer")
+    ))
+    _, selected, _ = inspect_linux_definition(kind, tasks, tier, home=home, machine=machine)
+    if selected != directory:
+        raise RetirementRefused("legacy unit directory changed during inspection")
+    proof.verify()
+    for suffix in ("service", "timer"):
+        activity = query_unit_activity(f"{unit}.{suffix}", runner=runner)
+        proof.verify()
+        if activity.load_state == "loaded":
+            expected = directory / f"{unit}.{suffix}"
+            if (
+                activity.drop_ins
+                or proof.files[expected].contents is None
+                or activity.fragment_path != str(expected)
+            ):
+                raise RetirementRefused(f"loaded {suffix} ownership cannot be verified")
+        if suffix == "service" and activity.in_flight:
+            raise RetirementBusy("legacy service has an active/queued update; no scheduler mutation")
+        if suffix == "timer" and (
+            activity.job
+            or activity.active_state in {"activating", "reloading", "deactivating"}
+            or (activity.active_state == "active" and activity.sub_state != "waiting")
+        ):
+            raise RetirementBusy("legacy timer has a pending dispatch; no scheduler mutation")
+    if _single_linux_unit_directory(tasks, home) != directory:
+        raise RetirementRefused("legacy unit directory changed during inspection")
+    proof.verify()
+    return proof
+
+
 def owned_windows_arguments(
     kind: str,
     tasks: Any,

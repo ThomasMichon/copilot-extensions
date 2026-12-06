@@ -1,0 +1,9 @@
+{
+  "comment": "Add unwired Linux retirement admission with exact unit fragments, in-flight work refusal and retained guarded file proofs.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

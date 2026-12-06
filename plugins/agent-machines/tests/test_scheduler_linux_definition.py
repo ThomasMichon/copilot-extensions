@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +60,226 @@ def put_units(home: Path, body: str) -> tuple[Path, Path]:
     service.write_bytes(body.encode("utf-8"))
     timer.write_bytes(Tasks.render_linux_timer_unit("sweep").encode("utf-8"))
     return service, timer
+
+
+@dataclass
+class AdmissionOutcome:
+    argv: list[str]
+    returncode: int
+    stdout: str
+    stderr: str = ""
+
+    @property
+    def output(self) -> str:
+        return self.stdout + self.stderr
+
+
+class AdmissionRunner:
+    def __init__(
+        self, home: Path, *,
+        service: dict[str, str] | None = None,
+        timer: dict[str, str] | None = None,
+        after_query: Callable[[str], None] | None = None,
+    ) -> None:
+        self.home = home
+        self.service = service or {}
+        self.timer = timer or {}
+        self.after_query = after_query
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], *, timeout: int = 300) -> AdmissionOutcome:
+        assert argv[:3] == ["systemctl", "--user", "show"] and timeout == 30
+        unit = argv[3]
+        timer = unit.endswith(".timer")
+        path = Tasks._linux_unit_dir(self.home) / unit
+        present = path.exists()
+        values = {
+            "LoadState": "loaded" if present else "not-found",
+            "ActiveState": "active" if present and timer else "inactive",
+            "SubState": "waiting" if present and timer else "dead",
+            "Job": "0", "FragmentPath": str(path) if present else "", "DropInPaths": "",
+        }
+        if not timer:
+            values.update(MainPID="0", ControlPID="0", ControlGroup="")
+        values.update(self.timer if timer else self.service)
+        assert argv[4:] == [f"--property={key}" for key in values]
+        self.calls.append(argv)
+        if self.after_query is not None:
+            self.after_query(unit)
+        return AdmissionOutcome(argv, 0, "\n".join(f"{key}={value}" for key, value in values.items()))
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+@pytest.mark.parametrize("present", ["neither", "service", "timer", "both"])
+def test_retirement_admits_idle_exact_or_absent_definitions(
+    tmp_path: Path, kind: str, present: str,
+) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path)
+    service, timer = put_units(tmp_path, body)
+    if present in {"neither", "timer"}:
+        service.unlink()
+    if present in {"neither", "service"}:
+        timer.unlink()
+    runner = AdmissionRunner(tmp_path)
+    proof = retirement.require_linux_retirement(kind, Tasks, "sweep", home=tmp_path, runner=runner)
+    proof.verify()
+    assert not proof.mutated
+    assert len(runner.calls) == 2
+    assert proof.files[service].contents == (body.encode() if service.exists() else None)
+    assert proof.files[timer].contents == (
+        Tasks.render_linux_timer_unit("sweep").encode() if timer.exists() else None
+    )
+
+
+def test_absent_retirement_creates_nothing(tmp_path: Path) -> None:
+    proof = retirement.require_linux_retirement(
+        "self", Tasks, "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path),
+    )
+    assert not proof.mutated
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("foreign", ["body", "machine"])
+def test_retirement_recognizes_definitions_before_scheduler_queries(
+    tmp_path: Path, foreign: str,
+) -> None:
+    body = Tasks.render_linux_service_unit("sweep", home=tmp_path, machine="example-node")
+    if foreign == "body":
+        body = body.replace("Description=example", "Description=foreign")
+    put_units(tmp_path, body)
+    runner = AdmissionRunner(tmp_path)
+    with pytest.raises(retirement.RetirementRefused, match="exact owned body"):
+        retirement.require_linux_retirement(
+            "self", Tasks, "sweep", home=tmp_path, runner=runner,
+            machine="other-node" if foreign == "machine" else None,
+        )
+    assert runner.calls == []
+
+
+def test_failed_units_without_inflight_work_can_be_admitted(tmp_path: Path) -> None:
+    put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+    failed = {"ActiveState": "failed", "SubState": "failed"}
+    proof = retirement.require_linux_retirement(
+        "self", Tasks, "sweep", home=tmp_path,
+        runner=AdmissionRunner(tmp_path, service=failed, timer=failed),
+    )
+    assert not proof.mutated
+
+
+@pytest.mark.parametrize("changes", [
+    {"Job": "1"}, {"MainPID": "42"}, {"ControlPID": "43"},
+    {"ControlGroup": "/user.slice/example-update.service"},
+    {"ActiveState": "active", "SubState": "running"},
+])
+def test_retirement_preserves_inflight_service(
+    tmp_path: Path, changes: dict[str, str],
+) -> None:
+    put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+    with pytest.raises(retirement.RetirementBusy, match="service.*active/queued"):
+        retirement.require_linux_retirement(
+            "self", Tasks, "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path, service=changes),
+        )
+
+
+@pytest.mark.parametrize("changes", [
+    {"Job": "1"}, {"ActiveState": "activating"}, {"SubState": "elapsed"},
+])
+def test_retirement_preserves_pending_timer_dispatch(
+    tmp_path: Path, changes: dict[str, str],
+) -> None:
+    put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+    with pytest.raises(retirement.RetirementBusy, match="timer.*pending dispatch"):
+        retirement.require_linux_retirement(
+            "self", Tasks, "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path, timer=changes),
+        )
+
+
+@pytest.mark.parametrize("suffix", ["service", "timer"])
+@pytest.mark.parametrize("changes", [
+    {"FragmentPath": "/fixture/foreign.service"}, {"DropInPaths": "/fixture/override.conf"},
+])
+def test_loaded_unit_requires_the_exact_captured_fragment_without_dropins(
+    tmp_path: Path, suffix: str, changes: dict[str, str],
+) -> None:
+    put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+    runner = AdmissionRunner(
+        tmp_path, service=changes if suffix == "service" else None,
+        timer=changes if suffix == "timer" else None,
+    )
+    with pytest.raises(retirement.RetirementRefused, match=f"loaded {suffix} ownership"):
+        retirement.require_linux_retirement("self", Tasks, "sweep", home=tmp_path, runner=runner)
+
+
+def test_loaded_unit_with_no_captured_file_is_not_owned(tmp_path: Path) -> None:
+    directory = Tasks._linux_unit_dir(tmp_path)
+    runner = AdmissionRunner(tmp_path, service={
+        "LoadState": "loaded", "FragmentPath": str(directory / "example-update.service"),
+    })
+    with pytest.raises(retirement.RetirementRefused, match="loaded service ownership"):
+        retirement.require_linux_retirement("self", Tasks, "sweep", home=tmp_path, runner=runner)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("queried", ["service", "timer"])
+@pytest.mark.parametrize("changed", ["service", "timer"])
+def test_retirement_keeps_original_proof_across_scheduler_queries(
+    tmp_path: Path, queried: str, changed: str,
+) -> None:
+    paths = put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+
+    def replace(unit: str) -> None:
+        if unit.endswith("." + queried):
+            paths[1 if changed == "timer" else 0].write_bytes(b"foreign replacement")
+
+    with pytest.raises(retirement.RetirementRefused, match="changed"):
+        retirement.require_linux_retirement(
+            "self", Tasks, "sweep", home=tmp_path,
+            runner=AdmissionRunner(tmp_path, after_query=replace),
+        )
+
+
+def test_retirement_rechecks_directory_after_the_last_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+
+    def change_root(unit: str) -> None:
+        if unit.endswith(".timer"):
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "other"))
+
+    with pytest.raises(retirement.RetirementRefused, match="XDG_CONFIG_HOME"):
+        retirement.require_linux_retirement(
+            "self", Tasks, "sweep", home=tmp_path,
+            runner=AdmissionRunner(tmp_path, after_query=change_root),
+        )
+
+
+@pytest.mark.parametrize("kind", ["self", "fleet"])
+def test_retirement_live_lock_prevents_scheduler_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    from agent_machines import fleet_update_state, self_update_state
+
+    state = fleet_update_state if kind == "fleet" else self_update_state
+    lock = state.lock_path("sweep", tmp_path)
+    lock.parent.mkdir(parents=True)
+    lock.write_bytes(b'{"pid": 42}')
+    monkeypatch.setattr(retirement, "_recorded_pid_alive", lambda pid: True)
+    runner = AdmissionRunner(tmp_path)
+    with pytest.raises(retirement.RetirementBusy, match="lock is active"):
+        retirement.require_linux_retirement(kind, Tasks, "sweep", home=tmp_path, runner=runner)
+    assert runner.calls == []
+    assert lock.read_bytes() == b'{"pid": 42}'
+
+
+def test_retirement_returns_proof_that_still_detects_later_changes(tmp_path: Path) -> None:
+    service, _ = put_units(tmp_path, Tasks.render_linux_service_unit("sweep", home=tmp_path))
+    proof = retirement.require_linux_retirement(
+        "self", Tasks, "sweep", home=tmp_path, runner=AdmissionRunner(tmp_path),
+    )
+    service.write_bytes(b"later foreign service")
+    with pytest.raises(retirement.RetirementRefused, match="changed"):
+        proof.verify()
 
 
 @pytest.mark.parametrize("kind", ["self", "fleet"])

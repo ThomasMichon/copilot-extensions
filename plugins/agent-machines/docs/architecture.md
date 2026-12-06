@@ -267,6 +267,17 @@ This additive helper performs no scheduler query or mutation and is not called
 by an entrypoint. Its caller still owns fresh observation, lifecycle
 serialization and mutation-time admission.
 
+`require_linux_retirement()` separately combines the canonical recorded lock,
+guarded service/timer definition capture and two bounded caller-supplied activity
+queries. Loaded units must use the exact captured fragment and no drop-ins.
+Service jobs, main/control processes, retained cgroups and active lifecycle
+states refuse as busy. An active waiting timer is allowed, but queued or
+transitioning dispatch is not. File identity/bytes remain checked around both
+queries, and directory selection is rechecked before returning the original
+`LinuxUnitProof`. That proof detects stale files, not scheduler ownership or an
+atomic inactivity guarantee. This helper remains unwired and performs no
+mutation; its caller retains serialization and fresh mutation-time admission.
+
 ## Inert Manager selection recognition
 
 `agent_machines.manager_selection` observes a standard user-local
