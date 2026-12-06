@@ -23,8 +23,7 @@ _OTHER = {"name": "other", "local_port": 7100, "env": {"OTHER_PORT": "7100"}}
 def _plan(hooks: list[dict[str, Any]], alive: Any) -> tuple[Any, list[dict[str, Any]]]:
     events: list[dict[str, Any]] = []
     plan = plan_auth_hooks(
-        hooks, host="mesh-host",
-        tracker=ConnectTracker(lambda _e, d: events.append(d)), port_alive=alive,
+        hooks, tracker=ConnectTracker(lambda _e, d: events.append(d)), port_alive=alive,
     )
     return plan, events
 
@@ -41,7 +40,6 @@ def test_live_hooks_forward_and_inject_env_in_order(caplog: pytest.LogCaptureFix
     assert plan.forwards == ["-R 7001:127.0.0.1:7001", "-R 7100:127.0.0.1:7100"]
     assert plan.env == {"LC_GIT_CREDENTIAL_RELAY": "7001", "OTHER_PORT": "override"}
     assert [(e["stage_name"], e["status"]) for e in events] == [
-        (ConnectStage.TARGET_AUTH_ENV.name, "started"),
         (ConnectStage.TARGET_AUTH_ENV.name, "reached"),
     ]
     assert "Auth hook 'other': forwarding remote:7100 -> local:7100" in caplog.text
@@ -56,7 +54,7 @@ def test_a_dead_hook_is_skipped_and_fails_the_stage_without_stopping(
 
     assert plan.forwards == ["-R 7001:127.0.0.1:7001"]
     assert plan.env == {"LC_GIT_CREDENTIAL_RELAY": "7001", "OTHER_PORT": "7100"}
-    assert [e["status"] for e in events] == ["started", "failed"]
+    assert [e["status"] for e in events] == ["failed"]
     assert events[-1]["retryable"] is False
     assert "port(s) not listening: [7100]" in events[-1]["detail"]
     assert "Auth hook 'other': local port 7100 is not listening" in caplog.text
@@ -98,3 +96,31 @@ async def test_ssh_launch_merges_hook_env_beneath_the_target_env(
     assert connected.ensure_connected.await_args.kwargs["port_forwards"] == forwards
     assert target.env == {"LC_GIT_CREDENTIAL_RELAY": expected}
     assert f"export LC_GIT_CREDENTIAL_RELAY={expected}" in remote_cmd
+
+
+@pytest.mark.asyncio
+async def test_ssh_launch_starts_the_auth_stage_before_the_relay_lookup(
+    connected: MagicMock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[dict[str, Any]] = []
+    at_lookup: list[list[tuple[str, str]]] = []
+
+    def live_relay_port() -> int:
+        at_lookup.append([(e["stage_name"], e["status"]) for e in events])
+        return 7002
+
+    monkeypatch.setattr("agent_bridge.transport.get_live_relay_port", live_relay_port)
+    target = SpawnTarget(
+        type="ssh", host="mesh-host", project="proj", cwd="/w", explicit_cwd=True,
+        auth_hooks=[dict(_RELAY)],
+    )
+    with patch("agent_bridge.transport.get_default_manager", return_value=connected):
+        await prepare_ssh_launch(
+            target, tracker=ConnectTracker(lambda _e, d: events.append(d)),
+        )
+
+    auth = ConnectStage.TARGET_AUTH_ENV.name
+    assert at_lookup == [[(auth, "started")]]
+    assert [(e["stage_name"], e["status"]) for e in events][:2] == [
+        (auth, "started"), (auth, "reached"),
+    ]

@@ -37,15 +37,14 @@ class AuthHookPlan:
 def plan_auth_hooks(
     hooks: Iterable[Mapping[str, Any]],
     *,
-    host: str,
     tracker: ConnectTracker,
     port_alive: Callable[[int], bool],
 ) -> AuthHookPlan:
-    """Resolve ``hooks`` (stage TARGET_AUTH_ENV) into forwards and env.
+    """Resolve ``hooks`` into forwards and env, recording stage TARGET_AUTH_ENV's outcome.
 
-    ``hooks`` are already resolved to the live relay port.
+    The caller starts the stage before it resolves ``hooks`` to the live relay
+    port, so that lookup is part of the stage.
     """
-    tracker.started(ConnectStage.TARGET_AUTH_ENV, f"host={host}")
     plan = AuthHookPlan()
     dead_ports: list[int] = []
     for hook in hooks:
