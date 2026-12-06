@@ -472,6 +472,22 @@ def test_a_paired_retired_member_keeps_the_branch_check(
     assert reaped == []
 
 
+def test_a_forced_paired_retired_member_refused_joint_cleanup_is_deferred(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(execution_spaces, "project_record_config", lambda record: relocated.config)
+    relocated.data["pair_id"] = "pair-1"
+    relocated.ledger.write_text(yaml.safe_dump(relocated.data), encoding="utf-8")
+    monkeypatch.setattr(
+        "agent_worktrees.paired_cleanup_state.authorizes_retired_member", lambda record, config: True,
+    )
+    result, reaped = _revalidate(relocated, monkeypatch, cleanup_error=None, force=True, reap_locked=True)
+    assert [info.retired_checkout for info in reaped] == [False]
+    assert not result.cleanable and result.bucket == "retirement-deferred"
+    assert result.failures == 1
+    assert tracking.load_record(relocated.ledger).status == "finalized"
+
+
 @pytest.mark.parametrize("force", [False, True])
 def test_a_replacement_that_appears_during_the_scan_is_not_reaped(
     relocated: _Relocated, monkeypatch: pytest.MonkeyPatch, force: bool,

@@ -286,13 +286,13 @@ def _revalidate_cleanup_safety(
 
     def _do_reap(
         latest: tracking.WorktreeRecord, fresh_info: git_ops.WorktreeStateInfo,
-        reason: str, bucket: str,
+        reason: str, bucket: str, retired: bool = False,
     ) -> RevalidationResult:
         failures, warnings = reap(latest, fresh_info) if reap is not None else (0, [])
-        # A retired-checkout reap that fails (e.g. a dangling symlink appeared)
-        # left the ledger in place even though nothing "exists" at the path.
+        # An admitted retired checkout (even a paired member refused joint
+        # cleanup) that fails to reap keeps its ledger though nothing "exists".
         deferred = bool(failures and (
-            fresh_info.retired_checkout
+            retired or fresh_info.retired_checkout
             or (latest.worktree_path and Path(latest.worktree_path).exists())
         ))
         return RevalidationResult(
@@ -358,7 +358,7 @@ def _revalidate_cleanup_safety(
                     return RevalidationResult(False, blocker.reason, blocker.bucket)
 
             if force:
-                return _do_reap(latest, fresh_info, "forced", "forced")
+                return _do_reap(latest, fresh_info, "forced", "forced", retired)
 
             if fresh_info.state == git_ops.WorktreeState.GONE:
                 upstream = f"{repo.remote}/{repo.default_branch}"
@@ -369,7 +369,7 @@ def _revalidate_cleanup_safety(
                         False,
                         "branch has unmerged commits (worktree dir missing)",
                         "unmerged")
-                return _do_reap(latest, fresh_info, "gone; branch merged", "clean")
+                return _do_reap(latest, fresh_info, "gone; branch merged", "clean", retired)
 
             norm = sessions._normalize_path(latest.worktree_path) if latest.worktree_path else ""
             turns = session_ctx.turn_count.get(norm, 0)
@@ -399,7 +399,7 @@ def _revalidate_cleanup_safety(
                     return RevalidationResult(False, str(exc), "unmerged")
                 if error:
                     return RevalidationResult(False, error, "unmerged")
-            return _do_reap(latest, fresh_info, disp.reason, disp.bucket)
+            return _do_reap(latest, fresh_info, disp.reason, disp.bucket, retired)
     except TimeoutError:
         return RevalidationResult(
             False, "revalidation lock contended", "locked")
