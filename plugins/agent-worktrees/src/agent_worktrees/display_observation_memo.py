@@ -144,6 +144,7 @@ class _Scope:
     tiers: Mapping[str, Tier]
     fresh: frozenset[str]
     packed: _PackedReads = dataclasses.field(default_factory=_PackedReads)
+    catalogs: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,11 +281,22 @@ def display_scope(
     finally:
         _SCOPE.reset(token)
         scope.packed.close()
+        scope.catalogs.clear()
 
 
 def active() -> bool:
     """Whether the caller is inside a :func:`display_scope`."""
     return _SCOPE.get() is not None
+
+
+def shared_catalog_index(key: str, loader: Callable[[], Any]) -> Any:
+    """Share one dehydration catalog index per root within a display sweep."""
+    scope = _SCOPE.get()
+    if scope is None:
+        return loader()
+    if key not in scope.catalogs:
+        scope.catalogs[key] = loader()
+    return scope.catalogs[key]
 
 
 def shared_packed_refs(worktree_id: str) -> Callable[[Path], dict[str, str] | None] | None:

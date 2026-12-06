@@ -19,6 +19,7 @@ from .tracking_allocation_write import apply_worktree_allocation
 CAPABILITY = "worktree-allocation-linker-v1"
 _LOG = logging.getLogger(__name__)
 _LINK_POLL_S = 60.0
+_LINK_ERROR_MAX_BACKOFF_S = 900.0
 _DISCOVERY_FAILURES = (
     OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError, yaml.YAMLError,
 )
@@ -39,6 +40,10 @@ def _may_hold_allocation(claim: tracking.ResourceClaim) -> bool:
 
 def _backoff(failures: int) -> float:
     return min(_LINK_POLL_S, 5.0 * (1 << min(failures, 4)))
+
+
+def _error_backoff(failures: int) -> float:
+    return min(_LINK_ERROR_MAX_BACKOFF_S, 5.0 * (1 << min(failures, 8)))
 
 
 @dataclass(frozen=True)
@@ -248,7 +253,8 @@ class AllocationLinkRuntime:
                 self._complete_attempt(key, candidate, result, error)
             finally:
                 finished.set()
-                self._wake.set()
+                if error is None or not self._admitting:
+                    self._wake.set()
 
     def _complete_attempt(
         self, key: tuple[str, str], candidate: Candidate, result: dict[str, Any] | None,
@@ -274,7 +280,7 @@ class AllocationLinkRuntime:
                 failures += 1
                 delay = _backoff(failures)
             elif error is not None:
-                delay = _backoff(failures)
+                delay = _error_backoff(failures)
             else:
                 failures, delay = 0, _LINK_POLL_S
             if phase == "closed":

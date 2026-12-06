@@ -6508,3 +6508,24 @@ def test_health_reports_process_memory_from_proc_status(tmp_path: Path) -> None:
     status = tmp_path / "status"
     status.write_text("Name:\tpython\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\n")
     assert process_memory(status) == {"rss_bytes": 1024 * 1024, "peak_rss_bytes": 2048 * 1024}
+
+
+def test_rotate_monitor_log_rotates_only_at_size_cap_and_tolerates_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import status_monitor_cutover as cutover
+
+    log = tmp_path / "status-monitor.log"
+    backup = tmp_path / "status-monitor.log.1"
+    log.write_bytes(b"a" * 50)
+    cutover._rotate_monitor_log(log, max_bytes=100)
+    assert log.exists() and not backup.exists()
+
+    log.write_bytes(b"b" * 100)
+    cutover._rotate_monitor_log(log, max_bytes=100)
+    assert not log.exists() and backup.read_bytes() == b"b" * 100
+
+    log.write_bytes(b"c" * 120)
+    monkeypatch.setattr(cutover.os, "replace", lambda *_a: (_ for _ in ()).throw(PermissionError("locked")))
+    cutover._rotate_monitor_log(log, max_bytes=100)
+    assert log.read_bytes() == b"c" * 120 and backup.read_bytes() == b"b" * 100

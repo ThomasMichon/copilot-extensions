@@ -338,6 +338,16 @@ class ControlClient:
 
 
 MONITOR_LOG_NAME = "status-monitor.log"
+_MONITOR_LOG_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_monitor_log(path: Path, *, max_bytes: int = _MONITOR_LOG_MAX_BYTES) -> None:
+    """Keep ``status-monitor.log`` bounded across starts without failing a live cutover."""
+    try:
+        if path.stat().st_size >= max_bytes:
+            os.replace(path, path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass
 
 
 def monitor_log_path(cwd: str) -> Path:
@@ -372,9 +382,11 @@ def spawn_monitor(argv: list[str], env: dict[str, str], *, console_children: boo
             os.path.abspath(smr.cfg.install_dir()),
             runtime=env.get("__PYVENV_LAUNCHER__", argv[0]),
         ), *argv[1:]]
+    log_path = monitor_log_path(cwd)
+    _rotate_monitor_log(log_path)
     return spawn_daemon(
         command,
-        cwd=cwd, log_path=monitor_log_path(cwd), env=env,
+        cwd=cwd, log_path=log_path, env=env,
         instance=DaemonInstanceSpec(
             "agent-worktrees-status-monitor", Path(cwd), Path(__file__).resolve(),
         ),
