@@ -727,6 +727,27 @@ or whole-parent completion gate is added.
 
 Current bounded #9470/#9479 literal-forwarding and blanket-renderer-removal credit remains as recorded above. This intake does not restore the eliminated renderer-admission fence or introduce a renderer-capability handshake; full Manager/live survival and distinct remote/elevated acceptance remain separate.
 
+#### Tier 1 local hosting slices (A-D)
+
+On operator direction (2026-12-04) that every agent-bridge ACP flow use a
+Session Host, Tier 1 runs SSH and command sessions (including both elevated
+launches) under a **local** Session Host and removes the process-owned ACP
+branch. Slice contents, ordering and scoring against the retained rows above
+are in [tier-1-local-hosting.md](tier-1-local-hosting.md).
+
+- [x] **A - ssh-manager self-contained stdio command**
+- [x] **B - Session Host child environment and stderr**
+- [x] **C - launch preparation split**
+- [ ] **D - hosted SSH and command sessions** (originally #15539), merged as
+  six pull requests. Only D-S1 edits this record, so D-S5 ticks D-S2 to D-S4
+  once they have merged:
+  - [x] **D-S1 - elevated relay token**
+  - [ ] **D-S2 - session-owned auth-hook forwards**
+  - [ ] **D-S3 - verified far-side reap**
+  - [ ] **D-S4 - local custody primitives**
+  - [ ] **D-S5 - hosted launch wiring**
+  - [ ] **D-S6 - cutover**
+
 ## Validation Plan
 
 All detailed controls below are **agent-recommended** ways to prove the
@@ -1094,6 +1115,19 @@ and does not delay final Copilot exit indefinitely merely to deliver a lifecycle
 notice; the existing bounded/quiet absent-handler contract remains intact.
 
 ## Journal
+
+### 2026-12-06 UTC - Tier 1 slice D cut into reviewable pull requests
+
+The single hosted-transport change for slice D (#15539) did not converge
+over three review rounds (5, 5 and 6 new findings per round), so it is cut
+into the six pull requests D-S1 to D-S6 above instead of adding rounds.
+D-S1 to D-S4 do not depend on each other: each applies alone to `dev`, is
+green there and is reviewed in parallel. D-S5 (hosted launch wiring) follows
+once all four have merged, then D-S6 (cutover), which is the only slice that
+routes SSH and command sessions through the hosted path and deletes the
+process-owned branch. Earlier slices change existing launches only by their
+own stated fix. Review findings already addressed on the single change stay
+with the slice that owns the code they fixed.
 
 ### 2026-11-19 UTC - Proposed finite reaper attachment receiving
 
