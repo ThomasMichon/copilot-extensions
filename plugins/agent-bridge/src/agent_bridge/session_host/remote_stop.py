@@ -142,20 +142,23 @@ def census(leader):
     return "unsettled"
 """
 
-#: How a census outcome becomes a verdict, kept separate so the /proc view
-#: check can be exercised directly. An empty census proves the session empty
-#: only when ``/proc`` is this observer's own, complete process view; any doubt
-#: is pending. A ``proc`` mount with ``hidepid`` (other than ``0``/``off``)
+#: How evidence becomes a verdict, kept separate so the /proc view check can
+#: be exercised directly. Every ``gone`` -- an empty census, a reused host pid
+#: or a changed boot id -- goes through ``confirmed()``, which accepts it only
+#: when ``/proc`` is this observer's own, complete process view; any doubt is
+#: pending. A ``proc`` mount with ``hidepid`` (other than ``0``/``off``)
 #: omits other users' pids, so a member that changed its uid would be missed.
 #: The far side does not try to prove an exemption: the kernel's group and
 #: ptrace checks depend on capabilities and on user-namespace id mappings that
 #: it cannot verify. ``/proc/self/mountinfo`` lists mounts in creation order,
 #: not stacking order, so any such mount at ``/proc`` filters the view. A
-#: non-``proc`` mount at ``/proc`` or one over a ``/proc/<pid>`` path may mask
-#: processes, and a ``/proc`` whose ``NSpid`` for this observer is not just its
+#: non-``proc`` mount at ``/proc``, over a ``/proc/<pid>`` path or over the boot
+#: id's path may mask the evidence, and a ``/proc`` whose ``NSpid`` for this observer is not just its
 #: own pid belongs to another pid namespace; both are unreadable evidence, as
 #: is an unreadable or malformed table or no mount at ``/proc``.
 _VERDICT = """
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
+
 
 def procfs_view():
     try:
@@ -179,10 +182,11 @@ def procfs_view():
         point = mount[4]
         if point.startswith("/proc/") and point[6:].split("/")[0].isdigit():
             return UNREADABLE
+        masks_boot = (BOOT_ID + "/").startswith(point + "/")
+        if masks_boot and source[0] != "proc":
+            return UNREADABLE
         if point != "/proc":
             continue
-        if source[0] != "proc":
-            return UNREADABLE
         found = True
         values = dict(
             option.partition("=")[::2] for option in source[2].split(",")
@@ -196,14 +200,18 @@ def procfs_view():
     return "full"
 
 
+def confirmed(reason):
+    view = procfs_view()
+    if view == "full":
+        return "gone", reason
+    if view == "filtered":
+        return "pending", "process view filtered"
+    return "pending", "process evidence unreadable"
+
+
 def settled(outcome):
     if outcome == "empty":
-        view = procfs_view()
-        if view == "full":
-            return "gone", "host exited"
-        if view == "filtered":
-            return "pending", "process view filtered"
-        return "pending", "process evidence unreadable"
+        return confirmed("host exited")
     if outcome == "members":
         return "pending", "session members outlived the host"
     if outcome == "unsettled":
@@ -326,7 +334,7 @@ def ticks_field(record, key):
 
 def current_boot():
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
+        with open(BOOT_ID, encoding="utf-8") as handle:
             return handle.read().strip()
     except OSError:
         return ""
@@ -343,7 +351,7 @@ def without_authority():
         if not boot:
             return "pending", "boot id unreadable"
         if boot != recorded_boot:
-            return "gone", "far side rebooted"
+            return confirmed("far side rebooted")
     for pid in recorded_pids:
         seen = observe(pid)
         if seen == UNREADABLE:
@@ -384,7 +392,7 @@ def assess():
     if not boot:
         return "pending", "boot id unreadable"
     if boot != boot_id:
-        return "gone", "far side rebooted"
+        return confirmed("far side rebooted")
     host = observe(host_pid)
     if host == UNREADABLE:
         return "pending", "process evidence unreadable"
@@ -394,7 +402,7 @@ def assess():
         if matched and leader:
             return "live", ""
         if not matched and not leader:
-            return "gone", "host pid was reused"
+            return confirmed("host pid was reused")
         return "pending", "host identity is ambiguous"
     child = observe(child_pid)
     if child == UNREADABLE:

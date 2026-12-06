@@ -643,6 +643,7 @@ _UNREADABLE_VIEW = ("pending", "process evidence unreadable")
 
 
 _ROOT: dict[str, Any] = {"euid": 0, "egid": 0, "groups": (0,)}
+_BOOT_ID = "/proc/sys/kernel/random/boot_id"
 _BINFMT = _proc_line("rw", mount_point="/proc/sys/fs/binfmt_misc", fstype="binfmt_misc")
 
 
@@ -683,6 +684,18 @@ _BINFMT = _proc_line("rw", mount_point="/proc/sys/fs/binfmt_misc", fstype="binfm
                                                fstype="tmpfs")],
                  {}, _UNREADABLE_VIEW, id="mount-over-a-pid-file"),
     pytest.param([_proc_line("rw"), "garbled line"], {}, _UNREADABLE_VIEW, id="malformed-line"),
+    # The boot id is read from /proc too: only proc may sit on its path.
+    pytest.param([_proc_line("rw"), _proc_line("ro", mount_point="/proc/sys")], {}, _GONE,
+                 id="proc-sys-read-only-rebind"),
+    pytest.param([_proc_line("rw"), _proc_line("rw", mount_point="/proc/sys", fstype="tmpfs")],
+                 {}, _UNREADABLE_VIEW, id="tmpfs-over-proc-sys"),
+    pytest.param([_proc_line("rw"), _proc_line("ro", mount_point=_BOOT_ID, fstype="tmpfs")],
+                 {}, _UNREADABLE_VIEW, id="bind-over-boot-id"),
+    # A container's masked paths hide neither pids nor the boot id.
+    pytest.param([_proc_line("rw")] + [
+        _proc_line("ro", mount_point=path, fstype="tmpfs")
+        for path in ("/proc/kcore", "/proc/keys", "/proc/acpi", "/proc/scsi")
+    ], {}, _GONE, id="container-masked-paths"),
     pytest.param([_proc_line("rw,hidepid=2", mount_point="/mnt/proc")], {}, _UNREADABLE_VIEW,
                  id="no-mount-at-proc"),
     pytest.param(PermissionError("mountinfo"), {}, _UNREADABLE_VIEW, id="mountinfo-unreadable"),
@@ -723,6 +736,61 @@ def test_a_member_hidden_by_hidepid_keeps_the_stop_pending() -> None:
     assert _settled(outcome[0], [_proc_line("rw,hidepid=2")]) == _FILTERED
     assert _settled(outcome[0], [_proc_line("rw")]) == _GONE
     assert REASONS >= {_FILTERED[1], _UNREADABLE_VIEW[1], _GONE[1]}
+
+
+def _decide(function: str, view: str, **facts: Any) -> Any:
+    """Run the far side's ``assess`` or ``without_authority`` over scripted facts.
+
+    The function is taken from the far-side script as written; ``view`` is
+    what ``procfs_view()`` reports and ``facts`` bind the script's globals.
+    """
+    from agent_bridge.session_host import remote_stop
+
+    tree = ast.parse(remote_stop._SCRIPT)
+    source = next(
+        ast.get_source_segment(remote_stop._SCRIPT, node)
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == function
+    )
+    namespace: dict[str, Any] = {"UNREADABLE": "unreadable", "DEAD": ("Z", "X")}
+    exec(remote_stop._VERDICT, namespace)
+    namespace.update(facts, procfs_view=lambda: view)
+    exec(source or "", namespace)
+    return namespace[function]()
+
+
+_REUSED = {
+    "current_boot": lambda: "boot-1", "boot_id": "boot-1", "host_pid": 77,
+    "host_ticks": "555", "child_pid": 78, "child_ticks": "556",
+    "observe": lambda pid: ("S", "1", ("999", "999")) if pid == 77 else None,
+}
+_REBOOTED = dict(_REUSED, current_boot=lambda: "boot-2")
+_LIVE = dict(_REUSED, observe=lambda pid: ("S", str(pid), ("555", "555")))
+_ABSENT_REBOOTED = {
+    "recorded_pids": [77], "recorded_boot": "boot-1", "current_boot": lambda: "boot-2",
+}
+
+
+@pytest.mark.parametrize(("function", "facts", "reason"), [
+    pytest.param("assess", _REUSED, "host pid was reused", id="assess-pid-reused"),
+    pytest.param("assess", _REBOOTED, "far side rebooted", id="assess-rebooted"),
+    pytest.param("without_authority", _ABSENT_REBOOTED, "far side rebooted",
+                 id="without-authority-rebooted"),
+])
+@pytest.mark.parametrize(("view", "expected"), [
+    pytest.param("full", None, id="full"),
+    pytest.param("filtered", _FILTERED, id="filtered"),
+    pytest.param("unreadable", _UNREADABLE_VIEW, id="foreign-or-masked"),
+])
+def test_every_gone_verdict_requires_the_observers_own_complete_proc(
+    function: str, facts: dict[str, Any], reason: str, view: str, expected: Any,
+) -> None:
+    assert _decide(function, view, **facts) == (expected or ("gone", reason))
+
+
+@pytest.mark.parametrize("view", ["full", "filtered", "unreadable"])
+def test_a_live_host_is_still_asked_to_stop_whatever_the_view(view: str) -> None:
+    assert _decide("assess", view, **_LIVE) == ("live", "")
 
 
 # /proc/42/stat: the session is field 3 and the start time field 19 past the name.
