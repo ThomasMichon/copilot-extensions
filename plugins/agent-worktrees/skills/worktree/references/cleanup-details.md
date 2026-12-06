@@ -19,10 +19,31 @@ finished-session sweep each reacquire `FinalizeLock`, reload the tracking
 record, rebuild worktree-local liveness, re-classify git state, re-derive
 conversation turns, and re-run the complete cleanup disposition immediately
 before the reap. For a missing worktree directory, the branch-merged proof is
-also re-run under that same lock. Non-forced cleanup then keeps the
+also re-run under that same lock, except for a verified retired checkout
+(below). Non-forced cleanup then keeps the
 per-record `_RecordLock(require_sidecar=True)` held through `_reap_worktree`,
 so the tool's own record writers (claim/follow-up/session-registration
 mutations) cannot slip a conflicting change into the final read→delete window.
+
+### Verified retired checkouts: ledger-only retirement
+
+A record left at a former worktree root (the project's `worktree_root` was
+relocated) is admitted as a **verified retired checkout** only when it is a
+local record of this machine, its path basename equals its worktree ID, nothing
+exists at the path (`lstat` reports it absent; any other error refuses), the
+path is outside every registered project's anchor and current root, and no
+registered anchor's git worktree inventory still lists it (prune a stale entry
+first). Symlinks, plain directories and paths inside another live namespace are
+refused.
+
+Cleanup of an admitted record retires **only its ledger**: the branch is never
+deleted, so no branch-merged proof is needed, and nothing at the path is
+removed. The admission is taken once under the record lock; a checkout or link
+that appears at the path afterwards is a replacement, so the reap defers
+(bucket `retirement-deferred`) instead of deleting it, even with `--force`. A
+refused tombstone write, an unreadable path, or a paired member that joint
+cleanup does not admit also defers and keeps the ledger. Paired members other
+than a harness anchor keep the branch check and the joint cleanup path.
 
 Automatic callers targeting one unused workspace use
 `cleanup --worktree-id <id> --automatic --include-unused`. This mode requires an
