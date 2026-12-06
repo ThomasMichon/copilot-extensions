@@ -138,18 +138,57 @@ def test_automatic_ownership_invalid_encoding_is_not_absent(tmp_path: Path) -> N
     assert ownership.read_update_ownership(tmp_path).state == "refused"
 
 
+@pytest.mark.parametrize("linked_part", ["policy", "root", "ancestor"])
 def test_automatic_ownership_dangling_is_not_absent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    linked_part: str,
 ) -> None:
-    path = ownership.ownership_policy_path(tmp_path)
-    monkeypatch.setattr(Path, "read_text", lambda *args, **kwargs: _missing_file())
-    monkeypatch.setattr(Path, "is_symlink", lambda self: self == path)
-    assert ownership.read_update_ownership(tmp_path).state == "refused"
+    root = tmp_path / "manager"
+    if linked_part == "policy":
+        root.mkdir()
+        link = root / "automatic-updates.json"
+    elif linked_part == "root":
+        link = root
+    else:
+        link = tmp_path / "linked-parent"
+        monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(link / "manager"))
+    _symlink(link, tmp_path / "missing", directory=linked_part != "policy")
+    result = ownership.read_update_ownership(tmp_path)
+    assert result.state == "refused"
+    assert result.blocks_legacy_schedule
 
 
-def _missing_file() -> str:
-    raise FileNotFoundError
+def _symlink(link: Path, target: Path, *, directory: bool) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:
+        pytest.skip(f"symbolic links are unavailable: {exc}")
+
+
+@pytest.mark.parametrize("linked_part", ["root", "ancestor"])
+@pytest.mark.parametrize("policy_present", [False, True])
+def test_automatic_ownership_valid_linked_root_preserves_absence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    linked_part: str,
+    policy_present: bool,
+) -> None:
+    target = tmp_path / "real"
+    target.mkdir()
+    link = tmp_path / "linked"
+    _symlink(link, target, directory=True)
+    root = link if linked_part == "root" else link / "manager"
+    if policy_present:
+        path = write_policy(tmp_path)
+        destination = target / "automatic-updates.json"
+        if linked_part == "ancestor":
+            destination = target / "manager" / "automatic-updates.json"
+            destination.parent.mkdir()
+        destination.write_bytes(path.read_bytes())
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    result = ownership.read_update_ownership(tmp_path)
+    assert result.state == ("manager" if policy_present else "standalone")
 
 
 @pytest.mark.parametrize("owner", ["manager", "external"])

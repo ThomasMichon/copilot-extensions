@@ -117,7 +117,8 @@ nullable `external_controller`. Manager ownership requires a nonempty project;
 external ownership requires a nonempty controller, which must otherwise be null.
 An explicit user disable cannot name an enabled owner. Unknown, missing,
 duplicate, malformed or unreadable fields/files are refused, not treated as an
-absent policy. Absence preserves standalone interpretation. A disabled policy's
+absent policy. A dangling policy link or ancestor is also refused; absence
+beneath a valid linked root preserves standalone interpretation. A disabled policy's
 refusal applies only to automatic requests, not explicit updates.
 
 Consumers can acquire the transaction guard beneath that same policy root at

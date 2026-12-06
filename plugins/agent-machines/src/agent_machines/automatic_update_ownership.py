@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -115,14 +116,30 @@ def validate_ownership_payload(payload: Any) -> str:
     return owner
 
 
+def _check_missing_policy_location(path: Path) -> None:
+    for candidate in (path, *path.parents):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            candidate.stat()
+
+
 def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
     """Absent means standalone; unreadable or invalid never means absent."""
     path = ownership_policy_path(home)
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        if path.is_symlink():
-            return UpdateOwnership("refused", path, f"automatic-update policy is dangling: {path}")
+        try:
+            _check_missing_policy_location(path)
+        except OSError as exc:
+            return UpdateOwnership(
+                "refused",
+                path,
+                f"automatic-update policy location is unavailable at {path}: {exc}",
+            )
         return UpdateOwnership(
             "standalone", path, "no automatic-update policy; standalone behavior"
         )
