@@ -1048,6 +1048,27 @@ def test_headless_call_routes_agent_and_records_no_worktree() -> None:
     assert rec[0]["machine"] == "a"
 
 
+def test_headless_call_host_sentinel_targets_selected_host_agent() -> None:
+    """``@host`` makes each headless body target the agent named after its host."""
+    rec: list[dict[str, Any]] = []
+    f = fleet.FleetSpawner(
+        ["host-b"], origin="orig", headless=True, agent=fleet.HOST_AGENT_SENTINEL,
+        liveness=lambda h: True, spawn_fn=_fake_headless_spawn(rec),
+    )
+    ok, _handle = f({"id": "t1"})
+    assert ok is True
+    assert rec[0]["agent"] == "host-b"
+
+
+def test_supervise_help_documents_host_sentinel(capsys: pytest.CaptureFixture[str]) -> None:
+    from agent_dispatch.__main__ import main
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["supervise", "--help"])
+    assert exit_info.value.code == 0
+    assert "'@host'" in capsys.readouterr().out
+
+
 def test_headless_call_reports_remote_failure() -> None:
     f = fleet.FleetSpawner(
         ["a"], origin="orig", headless=True, liveness=lambda h: True,
@@ -1098,6 +1119,52 @@ def test_live_pool_reserves_and_spawns(q: BaseTaskQueue, client: QueueBackedClie
 
     # a second cycle does not re-spawn the same task (active reservation holds)
     assert sup.poll_once() == []
+
+
+def test_host_sentinel_admission_holds_cover_selected_host(
+    q: BaseTaskQueue, client: QueueBackedClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An agent hold on the resolved host, '@host' or 'fleet-headless' blocks that lane."""
+    from agent_dispatch.admission_holds import STATE_NAME, selector, update_hold
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    holds = tmp_path / STATE_NAME
+    t = _create(q, "work")
+    rec: list[dict[str, Any]] = []
+
+    def lane(host: str) -> Supervisor:
+        f = fleet.FleetSpawner(
+            [host], origin="orig", headless=True, agent=fleet.HOST_AGENT_SENTINEL,
+            liveness=lambda _h: True, spawn_fn=_fake_headless_spawn(rec),
+        )
+        return Supervisor(
+            cast(DispatchClient, client), spawn_fn=f, capacity_gate=f.can_spawn,
+            repo=TEST_REPO, max_concurrent=5,
+        )
+
+    for held in ("pool-b", fleet.HOST_AGENT_SENTINEL, "fleet-headless"):
+        update_hold(holds, selector("agent", [held]), "maintenance")
+        assert lane("pool-b").poll_once() == []
+        update_hold(holds, selector("agent", [held]), None)
+    assert rec == []
+    update_hold(holds, selector("agent", ["pool-b"]), "maintenance")
+    assert lane("pool-a").poll_once() == [t.id]
+    assert rec[0]["machine"] == "pool-a" and rec[0]["agent"] == "pool-a"
+
+
+def test_host_sentinel_resume_hold_reads_host_from_session_handle(
+    q: BaseTaskQueue, client: QueueBackedClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After spawn (no cached selection), the hold host comes from the fleet-body handle."""
+    from agent_dispatch.admission_holds import STATE_NAME, selector, supervisor_resume_inhibited, update_hold
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    update_hold(tmp_path / STATE_NAME, selector("agent", ["pool-b"]), "maintenance")
+    f = fleet.FleetSpawner(["pool-a", "pool-b"], origin="orig", headless=True, agent=fleet.HOST_AGENT_SENTINEL)
+    sup = Supervisor(cast(DispatchClient, client), spawn_fn=f, repo=TEST_REPO)
+    task = {"id": "t1", "kind": "finite", "labels": []}
+    assert supervisor_resume_inhibited(sup, task, {"session_handle": "fleet-body:pool-b:sid-1"})
+    assert not supervisor_resume_inhibited(sup, task, {"session_handle": "fleet-body:pool-a:sid-2"})
 
 
 def test_no_capacity_gate_preserves_local_behavior(q: BaseTaskQueue, client: QueueBackedClient) -> None:
