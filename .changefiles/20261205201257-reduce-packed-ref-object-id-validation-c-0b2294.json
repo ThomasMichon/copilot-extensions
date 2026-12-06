@@ -1,0 +1,9 @@
+{
+  "comment": "Reduce packed-ref object-ID validation CPU without changing accepted IDs or freshness",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
