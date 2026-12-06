@@ -756,6 +756,15 @@ def _project_members(
     return members
 
 
+def _path_collision(entries: list[str]) -> bool:
+    """Whether two emitted paths are one path once case is folded, or one is a directory the other sits in."""
+    folded = [entry.casefold() for entry in entries]
+    taken = set(folded)
+    return len(taken) != len(folded) or any(
+        str(parent) in taken for entry in taken for parent in PurePosixPath(entry).parents
+    )
+
+
 def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[], dict[str, Path | None]]) -> str:
     """Emit one declared application and return its report line.
 
@@ -823,13 +832,8 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
     for entry, path in closure.files.items():
         if members.setdefault(entry, path) != path and members[entry].read_bytes() != path.read_bytes():
             raise ApplicationOmitted("carried sibling application input collides with a project input")
-    if closure.files or closure.texts:
-        carried = [*members, *closure.texts]
-        if (
-            any(entry in members for entry in closure.texts)
-            or len({entry.casefold() for entry in carried}) != len(carried)
-        ):
-            raise ApplicationOmitted("carried sibling application input collides with a project input")
+    if (closure.files or closure.texts) and _path_collision([*members, *closure.texts]):
+        raise ApplicationOmitted("carried sibling application input collides with a project input")
     generated = {
         "install.py", "runtime_application_qualification.py", "pyproject.toml", "MANIFEST.in",
         ".gitattributes", ".python-version", "runtime-source.json", _HELPER,
@@ -860,6 +864,7 @@ def _emit(root: Path, source: Path, declaration: Path, first_party: Callable[[],
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
     for entry, text in closure.texts.items():
+        (destination / entry).parent.mkdir(parents=True, exist_ok=True)
         (destination / entry).write_text(text, encoding="utf-8", newline="\n")
     (destination / "pyproject.toml").write_text(manifest, encoding="utf-8", newline="\n")
     (destination / "MANIFEST.in").write_text(_manifest_in(members), encoding="utf-8", newline="\n")

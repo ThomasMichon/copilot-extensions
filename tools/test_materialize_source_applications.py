@@ -920,6 +920,43 @@ def test_a_sibling_cannot_repeat_the_marker_specific_copies_of_a_library_it_give
     assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
 
 
+@pytest.mark.parametrize("entry", ["libs/agent-sibling", "LIBS/agent-sibling/pyproject.toml"])
+def test_a_project_input_that_is_a_directory_or_name_collision_with_a_carried_sibling_omits_only_that_application(
+    candidate: Path, entry: str,
+) -> None:
+    plugin = _add_plugin_application(candidate)
+    _plugin_sibling(candidate)
+    _require(plugin, "agent-sibling")
+    manifest = plugin / "pyproject.toml"
+    manifest.write_text(manifest.read_text().replace('["ready.json"]', f'["ready.json", "{entry}"]'))
+    _write(plugin, entry, "data\n")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OMIT"], report
+    assert "collides with a project input" in next(line for line in report if line.startswith("OMIT"))
+    assert sorted(path.name for path in (candidate / "apps").iterdir()) == ["worktree-manager"]
+
+
+def test_a_carried_library_with_only_a_manifest_still_gets_its_rewritten_manifest(candidate: Path) -> None:
+    plugin = _add_plugin_application(candidate)
+    sibling = _plugin_sibling(candidate, manifest=(
+        'dependencies = ["beta-meta"]\n[tool.uv.sources]\nbeta-meta = {path = "libs/meta"}\n'
+    ))
+    _write(sibling, "libs/meta/pyproject.toml", (
+        '[project]\nname = "beta-meta"\nversion = "1"\ndependencies = ["gamma-lib"]\n'
+        '[tool.uv.sources]\ngamma-lib = {path = "../nested/gamma"}\n'
+    ))
+    _write(sibling, "libs/nested/gamma/pyproject.toml", '[project]\nname = "gamma-lib"\nversion = "1"\n')
+    _write(sibling, "libs/nested/gamma/src/gamma_lib/__init__.py", "VALUE = 'gamma'\n")
+    _require(plugin, "agent-sibling")
+    report = applications.materialize(candidate)
+    assert sorted(line.split()[0] for line in report) == ["OK", "OK"], report
+    emitted = candidate / "apps/agent-example"
+    assert tomllib.loads((emitted / "libs/meta/pyproject.toml").read_text())["tool"]["uv"]["sources"] == {
+        "gamma-lib": {"path": "../gamma"},
+    }
+    assert (emitted / "libs/gamma/src/gamma_lib/__init__.py").is_file()
+
+
 @pytest.mark.parametrize("table", ["optional-dependencies", "dependency-groups"])
 def test_a_malformed_requirement_table_skips_only_that_application(
     candidate: Path, table: str,
