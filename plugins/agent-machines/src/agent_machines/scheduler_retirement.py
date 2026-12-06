@@ -23,6 +23,10 @@ from .legacy_fleet_definitions import (
 )
 
 _Snapshot = TypeVar("_Snapshot")
+_WINDOWS_INTEGER_FIELDS = (
+    "trigger_value", "action_count", "trigger_count", "repetition_seconds",
+    "execution_limit_seconds", "random_delay_seconds",
+)
 
 
 class CommandOutcome(Protocol):
@@ -502,10 +506,7 @@ def windows_task_snapshot(
     }
     numbers = {
         name: payload.get(name) if type(payload.get(name)) is int else None
-        for name in (
-            "trigger_value", "action_count", "trigger_count", "repetition_seconds",
-            "execution_limit_seconds", "random_delay_seconds",
-        )
+        for name in _WINDOWS_INTEGER_FIELDS
     }
     booleans = {
         name: payload.get(name) if type(payload.get(name)) is bool else None
@@ -589,6 +590,7 @@ def windows_definition_owned(
                 machine = _windows_selector(arguments[1][len(prefix):])
     return (
         snapshot.present is True
+        and all(type(getattr(snapshot, name, None)) is int for name in _WINDOWS_INTEGER_FIELDS)
         and snapshot.task_name == spec.task_name
         and snapshot.task_path == "\\"
         and snapshot.action_count == snapshot.trigger_count == 1

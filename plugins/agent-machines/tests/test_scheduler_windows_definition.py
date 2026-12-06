@@ -206,6 +206,31 @@ def test_unavailable_snapshot_cannot_admit_retirement(tmp_path: Path, present: b
         )
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("action_count", True), ("action_count", 1.0),
+    ("trigger_count", True), ("trigger_count", 1.0),
+    ("trigger_value", True), ("trigger_value", 1.0),
+    ("repetition_seconds", False), ("repetition_seconds", 0.0),
+    ("execution_limit_seconds", False), ("execution_limit_seconds", 0.0),
+    ("random_delay_seconds", False), ("random_delay_seconds", 0.0),
+])
+def test_direct_numeric_evidence_cannot_bypass_adapter_validation(
+    tmp_path: Path, field: str, value: Any,
+) -> None:
+    snapshot = retirement.windows_task_snapshot(
+        SimpleNamespace, SELF_TIERS["sweep"].task_name, payload("self", "sweep", home=tmp_path),
+    )
+    setattr(snapshot, field, value)
+    with pytest.raises(retirement.RetirementRefused, match="exact owned"):
+        retirement.require_windows_retirement(
+            "self", self_update_tasks, snapshot, "sweep", home=tmp_path,
+            expected_user=r"EXAMPLE\User",
+        )
+    assert not retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep", home=tmp_path, expected_user=r"EXAMPLE\User",
+    )
+
+
 @pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("self", "watchdog"), ("fleet", "sweep")])
 def test_current_complete_definition(kind: str, tier: str) -> None:
     evidence = payload(kind, tier)

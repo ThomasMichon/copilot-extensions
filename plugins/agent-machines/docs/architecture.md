@@ -201,6 +201,8 @@ snapshot shape that includes task path, principal identity/run level,
 action/trigger counts and repetition duration in whole seconds.
 Presence must be a boolean; missing or malformed definition fields remain
 unknown rather than being coerced into matching evidence.
+Numeric definition fields must be actual integers, both through the adapter
+and for direct snapshots; equal-valued booleans and floats do not match.
 `windows_definition_owned()` compares complete current or historical definitions,
 not just the action. Within arguments it folds executable-path case only;
 subcommands, options, trigger markers and explicit machine selectors keep their
