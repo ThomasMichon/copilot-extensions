@@ -289,7 +289,12 @@ def _revalidate_cleanup_safety(
         reason: str, bucket: str,
     ) -> RevalidationResult:
         failures, warnings = reap(latest, fresh_info) if reap is not None else (0, [])
-        deferred = bool(failures and latest.worktree_path and Path(latest.worktree_path).exists())
+        # A retired-checkout reap that fails (e.g. a dangling symlink appeared)
+        # left the ledger in place even though nothing "exists" at the path.
+        deferred = bool(failures and (
+            fresh_info.retired_checkout
+            or (latest.worktree_path and Path(latest.worktree_path).exists())
+        ))
         return RevalidationResult(
             not deferred,
             ("; ".join(warnings) or "checkout retirement deferred") if deferred else reason,

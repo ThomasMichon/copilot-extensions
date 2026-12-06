@@ -328,9 +328,9 @@ def _cached_project_roots(name: str, registries: list[Path]) -> list[_Pair]:
 def _live_namespaces(config: cfg.Config) -> list[_Pair]:
     """``(anchor, effective worktree root)`` of every locally registered project.
 
-    Raises when the registry or any project's configuration is unreadable, so
-    an unknown live namespace never reads as "outside every namespace". Other
-    projects are read from YAML only. Once warm (see :func:`prepare`), a
+    Raises when the registry or any project's configuration, the receiving
+    project's included, is unreadable, so an unknown live namespace never
+    reads as "outside every namespace". Projects are read from YAML only. Once warm (see :func:`prepare`), a
     caller holding a record lock pays two ``stat`` calls for the registries
     plus five per other project.
     """
@@ -340,7 +340,9 @@ def _live_namespaces(config: cfg.Config) -> list[_Pair]:
         for repo in config.repos.values() if repo.anchor
     ]
     registries = _registries()
-    names = sorted(_registered_names() - {config.repo_name})
+    # The receiving project is read strictly too: the loaded config falls back
+    # to defaults when its YAML is unreadable, which could hide its real root.
+    names = sorted(_registered_names() | {config.repo_name})
     return own + [pair for name in names for pair in _cached_project_roots(name, registries)]
 
 
