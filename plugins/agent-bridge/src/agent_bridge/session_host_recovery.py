@@ -151,6 +151,7 @@ class _SessionHostRecoveryMixin:
         self._host_index.refresh()
         from .privileged_plugins import PrivilegedLaunchRefused
         from .session_host.version_mux import HostDisposition, plan_host
+        from .session_host_launch_fence import LaunchFencePendingError
 
         loop = asyncio.get_running_loop()
         startup_budget = max(0.0, float(remote_recovery_timeout))
@@ -321,6 +322,10 @@ class _SessionHostRecoveryMixin:
                     "Privileged Session Host reattachment refused for %s; retaining its host",
                     rec.session_id,
                 )
+                continue
+            except LaunchFencePendingError as exc:
+                self._hold_inspected(rec, discard_skipped=False, allow_absent=True)
+                log.warning("Startup Session Host reattach for %s pending: %s", rec.session_id, exc)
                 continue
             except asyncio.TimeoutError:
                 self._hold_inspected(rec, discard_skipped=False, allow_absent=True)

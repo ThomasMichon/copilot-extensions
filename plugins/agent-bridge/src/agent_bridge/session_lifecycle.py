@@ -697,23 +697,17 @@ class _SessionLifecycleMixin:
                 apply=retire_container,
             )
             self._kill_launch_handles_sync(*handles)
-        elif rec.boundary == "container":
-            await self._reap_remote_launch(session, rec, kind="Container")
-
-            def settle_container() -> None:
-                self._set_container_launch_pending(session_id, False)
-                settle_targets()
-
-            self._retire_reaped_record(rec, settle_container)
         elif rec.boundary == "local":
             self._reap_host_record(rec, "session ended")
             settle_targets()
         else:
-            # Remote, non-container boundary (CodeSpace/mesh): await and
-            # VERIFY the far-side kill rather than firing it off in the
-            # background, so an explicit end cannot return before the kill
-            # round-trip ran and leave the far-side Host + child alive.
-            await self._reap_remote_launch(session, rec)
+            # Remote boundary (container/CodeSpace/mesh): await and VERIFY the
+            # far-side kill rather than firing it off in the background, so an
+            # explicit end cannot return before the kill round-trip ran and
+            # leave the far-side Host + child alive. The admitted retirement
+            # releases the launch's targets and launch-pending marker.
+            kind = "Container" if rec.boundary == "container" else "Remote"
+            await self._reap_remote_launch(session, rec, kind=kind)
             self._retire_reaped_record(rec, settle_targets)
 
         # The launch lock is held across the provider await below, so no

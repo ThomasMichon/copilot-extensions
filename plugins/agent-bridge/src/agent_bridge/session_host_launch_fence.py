@@ -31,12 +31,21 @@ makes that interleaving impossible:
 4. **Side effects bound to captured identity.** The lattice bridge-lock is
    removed only while it still names the captured child, synchronously and
    after the index lock is released; a local process is signalled only while
-   its pid still carries the recorded start-time token.
+   its pid still carries the recorded start-time token. A process whose
+   identity cannot be observed is never signalled blind and never counted
+   as exited: exit is proven only by an OS-level liveness check bound to the
+   recorded token (a pidfd or Windows process handle, or ``kill(pid, 0)``
+   elsewhere), so "cannot observe" means alive or unknown.
 5. **Durable intent before irreversible effects.** A local reap first commits
-   a ``retiring`` marker on the record, then signals, and retires the record
-   only once exit is confirmed. A failure before signalling changes nothing; a
-   failure after it raises with ``signalled`` set, and the marked record keeps
-   the cleanup obligation for the next recovery pass.
+   a ``retiring`` marker on the record -- or, for a record already marked,
+   re-admits that decision against the fresh index -- then signals, and
+   retires the record only once exit is confirmed. A failure before
+   signalling changes nothing; a failure after it raises with ``signalled``
+   set, and the marked record keeps the cleanup obligation for the next
+   recovery pass. A launch's target locks and launch-pending marker are
+   released only by the fenced retirement of a confirmed-exited launch (for
+   a background remote reap: once the far side confirms exit, under the
+   session lock and only while no newer launch took those targets).
 
 Anything that cannot complete the fence raises
 :class:`LaunchFencePendingError`, which never adopts the launch indexed now and
@@ -46,7 +55,6 @@ detached under the fence (an in-memory swap) and stopped after it.
 
 from __future__ import annotations
 
-import sys
 import time
 from collections.abc import Callable
 from dataclasses import is_dataclass, replace
@@ -106,22 +114,29 @@ def _is_zombie(pid: int) -> bool | None:
 
 
 def _exited(pid: int, token: str) -> bool:
-    from zdd.diagnostics import process_start_time
+    """Whether the process pinned by ``token`` is proven gone.
 
-    if process_start_time(pid) != token:
+    Liveness is the OS's own answer (a pidfd wait, a Windows process handle,
+    else ``kill(pid, 0)``), and a live pid whose identity cannot be read is
+    still the pinned process: anything unobservable counts as alive.
+    """
+    from zdd.diagnostics import lock_data_is_live
+
+    if _is_zombie(pid):
         return True
-    zombie = _is_zombie(pid)
-    # Without procfs, a forced kill (SIGKILL / taskkill /F) is trusted.
-    return zombie if zombie is not None else not sys.platform.startswith("linux")
+    return not lock_data_is_live({"pid": pid, "start_time": token})
 
 
 def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
     """Force-kill each still-recorded process in order; whether all have exited.
 
     A pid whose start-time token no longer matches names another process and
-    is left alone. Without a recorded token (a legacy record) the pid is
-    killed unpinned, as before. A pid can still be reused between the token
-    check and the signal; that window is the same one ``kill(2)`` always has.
+    is left alone. A pid whose identity cannot be read is not signalled, yet
+    must still be proven gone. Without a recorded token (a legacy record) the
+    pid is killed unpinned, as before. A pid can still be reused between the
+    token check and the signal; that window is the same one ``kill(2)`` always
+    has. A signal that fails (a refused ``taskkill`` or ``EPERM``) is caught
+    by the identity-bound exit check, never trusted.
     """
     from agent_remote_driver.session_host.osutil import kill_pid, reap_zombie
     from zdd.diagnostics import process_start_time
@@ -131,9 +146,12 @@ def _kill_pinned(pins: list[tuple[int, str | None]]) -> bool:
         if not pid:
             continue
         if token is not None:
-            if process_start_time(pid) != token:
+            current = process_start_time(pid)
+            if current is not None and current != token:
                 continue
             pinned.append((pid, token))
+            if current is None:
+                continue
         kill_pid(pid, force=True)
         # Clear the zombie a host we parented leaves behind.
         reap_zombie(pid)
@@ -252,13 +270,22 @@ class _SessionHostLaunchFenceMixin:
     def _retire_reaped_record(self, rec: Any, also: Apply | None = None) -> None:
         """Retire exactly a confirmed-reaped record, then settle its launch state.
 
-        Raises :class:`LaunchFencePendingError` -- never a silent success --
-        when the retirement is not admitted, so callers keep the session and
-        its target ownership instead of deleting them.
+        The launch's targets (:meth:`_release_launch_targets`) and ``also``
+        are released inside the admitted retirement, never before it. Raises
+        :class:`LaunchFencePendingError` -- never a silent success -- when the
+        retirement is not admitted, so callers keep the session and its target
+        ownership instead of deleting them.
         """
+        self = cast("SessionManager", self)
         sid = rec.session_id
+
+        def settle() -> None:
+            self._release_launch_targets(sid)
+            if also is not None:
+                also()
+
         try:
-            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=also)
+            self._fence_launch(sid, rec, retire=True, allow_absent=True, apply=settle)
         except LaunchFencePendingError as exc:
             log.warning("Session Host record retirement for %s was not admitted (%s); "
                         "retaining the session", sid, exc.reason)
@@ -269,14 +296,16 @@ class _SessionHostLaunchFenceMixin:
         """Reap a Session Host and its child and retire the durable record.
 
         A **local** launch follows the durable-intent order: commit a
-        ``retiring`` marker (a failure here changes nothing), kill the child
+        ``retiring`` marker -- or re-admit an already-marked record against
+        the fresh index -- (a failure here changes nothing), kill the child
         then the host -- each only while its pid still carries the recorded
         start-time token -- and retire the record once both have exited. A
         failure after signalling raises with ``signalled`` set and leaves the
         marked record as the cleanup obligation. A **remote** launch's pids
         live on the far side: its record is retired with the captured
         forward and relays detached under the fence; those are then killed
-        and the remote Host stopped in the background. Raises
+        and the remote Host stopped in the background, which releases the
+        launch's targets only after the far side confirms exit. Raises
         :class:`LaunchFencePendingError` when the launch is not admitted, so a
         caller (holding the session's launch lock) settles its session only
         after a successful return.
@@ -300,9 +329,15 @@ class _SessionHostLaunchFenceMixin:
             self._kill_launch_handles_sync(*handles)
             self._schedule_remote_reap(rec, reason)
             return
-        if not is_retiring(rec) and is_dataclass(rec) and not isinstance(rec, type):
+        # Commit the decision -- re-commit it for a record already marked
+        # retiring, perhaps read from a stale snapshot -- against the freshly
+        # read index before any signal. An absent launch was retired already
+        # and is not rewritten; only its still-pinned processes are reaped.
+        if is_dataclass(rec) and not isinstance(rec, type):
             marked = replace(rec, extra={**(getattr(rec, "extra", None) or {}), "retiring": True})
             self._fence_launch(sid, rec, replacement=marked, allow_absent=True)
+        else:
+            self._fence_launch(sid, rec, allow_absent=True)
         if not _kill_pinned(_pins(rec)):
             log.warning("Session Host processes for %s did not exit; keeping the "
                         "retiring record as a cleanup obligation", sid)

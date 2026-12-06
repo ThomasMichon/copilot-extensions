@@ -400,7 +400,7 @@ async def _op_end_session(manager: Any, monkeypatch: pytest.MonkeyPatch) -> None
     session, _old, _fire, _calls = _setup(manager, monkeypatch, "superseded", "codespace")
     blocker = _Blocker(manager, session)
     manager._relays["s1"] = [_Handle(hook=blocker)]
-    monkeypatch.setattr(manager, "_remote_reap", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "_remote_reap_far_side", AsyncMock(return_value=True))
     await manager._end_session_owned("s1")
     await blocker.finish()
     assert "s1" not in manager._sessions
@@ -502,7 +502,7 @@ async def _remote_reap(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: s
         fire()
         return False
 
-    monkeypatch.setattr(manager, "_remote_reap", remote_reap)
+    monkeypatch.setattr(manager, "_remote_reap_far_side", remote_reap)
     with pytest.raises(LaunchFencePendingError):
         async with launch_lock_scope(session):
             await manager._reap_remote_launch(session, old)
@@ -512,12 +512,30 @@ async def _remote_reap(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: s
     assert calls.calls == []
 
 
-async def _end_session(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
-    """A launch indexed while the held one's relays stop is never adopted."""
+def _reaped_then(fire: _Arm) -> Callable[..., Awaitable[bool]]:
+    """A far-side reap that confirms exit after the launch changed underneath it."""
+
+    async def far_side(*_args: object) -> bool:
+        fire()
+        return True
+
+    return far_side
+
+
+async def _check_end_session(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str, *, during_reap: bool,
+) -> None:
+    """A changed launch is never adopted, and a confirmed exit releases nothing.
+
+    4819015297: the targets and launch-pending marker are released only by
+    the admitted retirement, so a reap confirmed before a refused retirement
+    leaves them held (the real ``_remote_reap`` wrapper runs).
+    """
     session, _old, fire, calls = _setup(manager, monkeypatch, failure, "codespace")
-    relay = _Handle(hook=fire)
+    relay = _Handle(hook=None if during_reap else fire)
     manager._relays["s1"] = [relay]
-    monkeypatch.setattr(manager, "_remote_reap", AsyncMock(return_value=True))
+    far_side = _reaped_then(fire) if during_reap else AsyncMock(return_value=True)
+    monkeypatch.setattr(manager, "_remote_reap_far_side", far_side)
     with pytest.raises(LaunchFencePendingError):
         await manager._end_session_owned("s1")
     fire.check()
@@ -528,18 +546,49 @@ async def _end_session(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: s
     assert calls.calls == []
 
 
+async def _end_session(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    await _check_end_session(manager, monkeypatch, failure, during_reap=False)
+
+
+async def _end_session_reaped(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    await _check_end_session(manager, monkeypatch, failure, during_reap=True)
+
+
+async def _stop_reap_remote(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """4819015297: a confirmed far-side exit, then a refused retirement, frees nothing."""
+    session, _old, fire, calls = _setup(manager, monkeypatch, failure, "codespace")
+
+    async def quiesce(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(manager, "_quiesce_session", quiesce)
+    monkeypatch.setattr(manager, "_remote_reap_far_side", _reaped_then(fire))
+    status = session.status
+    with pytest.raises(LaunchFencePendingError):
+        await manager.stop_session("s1", reap_host=True)
+    fire.check()
+    assert session.status == status != SessionStatus.STOPPED
+    assert calls.calls == []
+
+
 async def _check_claim_release(
     manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str, *, released: bool,
 ) -> None:
-    """4817700000: both release outcomes commit only while no launch is indexed."""
+    """4817700000: both release outcomes commit only while no launch is indexed.
+
+    The retired launch's own targets were released by its admitted retirement
+    before the provider call; nothing is released after the adoption.
+    """
     target = SpawnTarget(
         type="codespace", project="p", cwd="/w", codespace={"name": "cs1"},
         caller_worktree="wt-1",
     )
     session, _old, fire, calls = _setup(manager, monkeypatch, failure, "codespace", target=target)
-    monkeypatch.setattr(manager, "_remote_reap", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "_remote_reap_far_side", AsyncMock(return_value=True))
+    retired: list[str] = []
 
     def release(*_args: object) -> bool:
+        retired.extend(calls.calls)
         fire()  # the retired launch's session is adopted during the provider call
         return released
 
@@ -550,7 +599,8 @@ async def _check_claim_release(
     assert manager._sessions.get("s1") is session
     assert manager._db.get_session("s1") is not None
     assert session.status not in (SessionStatus.ENDED, SessionStatus.FAILED)
-    assert calls.calls == []
+    assert retired == ["container_lock", "codespace_lock"]
+    assert calls.calls == retired
 
 
 async def _claim_released(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
@@ -656,14 +706,20 @@ def _reattach_mocks(
 async def _check_reattach_refused(
     manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str, *, raise_after: bool,
 ) -> None:
-    """A dead child of a changed launch leaves the client and status alone."""
+    """4819015371: a dead child of a changed launch raises the refusal.
+
+    It is never an ordinary failed attach (``False``), which would let a
+    resume start another child while the old record is kept; the client and
+    status stay as they were.
+    """
     session, old, fire, calls = _setup(manager, monkeypatch, failure, "local", target=_local())
     client = _old_client()
     session.client = client
     status = session.status
     new_client = _reattach_mocks(monkeypatch, fire, raise_after=raise_after)
-    async with launch_lock_scope(session):
-        assert await manager._reattach_one(old, session, new_status=SessionStatus.IDLE) is False
+    with pytest.raises(LaunchFencePendingError):
+        async with launch_lock_scope(session):
+            await manager._reattach_one(old, session, new_status=SessionStatus.IDLE)
     fire.check()
     assert session.client is client
     client.mark_host_child_exited.assert_not_called()
@@ -705,6 +761,25 @@ async def _reattach_prune(manager: Any, monkeypatch: pytest.MonkeyPatch, failure
     fire.check()
     assert manager._forwards["s1"] is fwd and manager._relays["s1"] == [relay]
     assert not fwd.touched and not relay.touched
+    assert calls.calls == []
+
+
+async def _reap_retiring(manager: Any, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """4819015341: a retry of an already-retiring record is re-admitted first.
+
+    An earlier attempt committed the ``retiring`` marker; the retry holds that
+    record from a stale snapshot while the launch changes, and must refuse
+    against the fresh index before any signal.
+    """
+    session, old, fire, calls = _setup(manager, monkeypatch, failure, "local", target=_local())
+    retiring = replace(old, extra={**old.extra, "retiring": True})
+    manager._host_index.register(retiring)
+    fire()
+    with pytest.raises(LaunchFencePendingError) as raised:
+        async with launch_lock_scope(session):
+            manager._reap_host_record(retiring, "retry")
+    assert not raised.value.signalled
+    fire.check()
     assert calls.calls == []
 
 
@@ -757,15 +832,18 @@ SITES: dict[str, tuple[Site, tuple[str, ...]]] = {
     "forward_port_commit": (_forward_commit, _COMMIT),
     "remote_reap_unconfirmed": (_remote_reap, _ADMISSION),
     "end_session_retire": (_end_session, _COMMIT),
+    "end_session_reaped_retire": (_end_session_reaped, _COMMIT),
     "end_session_claim_released": (_claim_released, _NO_ROW),
     "end_session_claim_unconfirmed": (_claim_unconfirmed, _NO_ROW),
     "stop_detach": (_stop_detach, _ADMISSION),
     "stop_reap_local": (_stop_reap, _COMMIT),
+    "stop_reap_remote": (_stop_reap_remote, _COMMIT),
     "cold_drain_settle": (_cold_drain_settle, _COMMIT),
     "recovery_dead": (_recovery_dead, _COMMIT),
     "reattach_dead_child": (_reattach_dead_child, _COMMIT),
     "reattach_dead_child_raised": (_reattach_dead_child_raised, _COMMIT),
     "reattach_prune": (_reattach_prune, _COMMIT),
+    "reap_retiring_retry": (_reap_retiring, _COMMIT),
     "settle_dead_local": (_settle_dead_local, _COMMIT),
     "settle_exited_client": (_settle_exited_client, _COMMIT),
 }
@@ -790,7 +868,7 @@ async def test_an_unconfirmed_reap_of_the_held_launch_still_marks_it_failed(
     session_manager: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session, old, _fire, _calls = _setup(session_manager, monkeypatch, "superseded", "codespace")
-    monkeypatch.setattr(session_manager, "_remote_reap", AsyncMock(return_value=False))
+    monkeypatch.setattr(session_manager, "_remote_reap_far_side", AsyncMock(return_value=False))
     with pytest.raises(RemoteHostRecoveryPendingError) as raised:
         async with launch_lock_scope(session):
             await session_manager._reap_remote_launch(session, old)
@@ -900,6 +978,63 @@ async def test_a_pinned_kill_never_signals_a_reused_pid(
     assert HostIndex(session_manager._host_index._path).get("s1") is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kill_works", "observable", "retired"),
+    [(True, True, True), (False, True, False), (False, False, False)],
+    ids=["killed", "kill-failed", "unobservable"],
+)
+async def test_only_an_identity_proven_exit_retires_the_launch(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch,
+    kill_works: bool, observable: bool, retired: bool,
+) -> None:
+    """4819015321: what cannot be observed is alive or unknown, never exited.
+
+    A refused kill (a failed ``taskkill``, ``EPERM``) leaves the pinned
+    process alive with its token; a process whose identity cannot be read is
+    not signalled. Neither is assumed gone where procfs is absent, so the
+    retiring record stays as the cleanup obligation.
+    """
+    session, old, _fire, calls = _setup(
+        session_manager, monkeypatch, "superseded", "local", target=_local(),
+    )
+    pinned = replace(old, extra={"host_process_start": "tok-10", "child_process_start": "tok-11"})
+    session_manager._host_index.register(pinned)
+    alive = {10: True, 11: True}
+
+    def kill_pid(pid: int, **_kwargs: object) -> None:
+        calls.calls.append("kill_pid")
+        if kill_works:
+            alive[pid] = False
+
+    monkeypatch.setattr("agent_remote_driver.session_host.osutil.kill_pid", kill_pid)
+    monkeypatch.setattr("zdd.diagnostics._pid_alive", lambda pid: alive.get(pid, False))
+    monkeypatch.setattr(
+        "zdd.diagnostics.process_start_time",
+        lambda pid: f"tok-{pid}" if observable and alive.get(pid) else None,
+    )
+    # No procfs, as on Windows and macOS, where an exit must not be assumed.
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence._is_zombie", lambda _pid: None)
+    monkeypatch.setattr(
+        "agent_bridge.session_host_launch_fence.sys", SimpleNamespace(platform="darwin"),
+        raising=False,
+    )
+    async with launch_lock_scope(session):
+        if retired:
+            session_manager._reap_host_record(pinned, "test")
+        else:
+            with pytest.raises(LaunchFencePendingError) as raised:
+                session_manager._reap_host_record(pinned, "test")
+            assert (raised.value.reason, raised.value.signalled) == ("exit", True)
+    stored = HostIndex(session_manager._host_index._path).get("s1")
+    assert ("kill_pid" in calls.calls) is observable
+    if retired:
+        assert stored is None and "bridge_lock" in calls.calls
+    else:
+        assert stored is not None and is_retiring(stored)
+        assert "bridge_lock" not in calls.calls
+
+
 # -- (e) durable intent before signalling -------------------------------------------
 
 
@@ -968,6 +1103,77 @@ async def test_unconfirmed_exit_keeps_the_retiring_record(
     assert (raised.value.reason, raised.value.signalled) == ("exit", True)
     stored = HostIndex(session_manager._host_index._path).get("s1")
     assert stored is not None and is_retiring(stored)
+
+
+# -- (f) target ownership settles only with an admitted retirement ------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "released"),
+    [("confirmed", True), ("replaced", False), ("reacquired", False), ("unconfirmed", False)],
+)
+async def test_a_background_reap_settles_only_the_retired_launch(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, outcome: str, released: bool,
+) -> None:
+    """4819015270: a confirmed far-side exit releases the retired launch's targets.
+
+    The release runs under the session lock and one launch fence after the far
+    side confirms exit, so a launch indexed meanwhile, or targets re-acquired
+    for a new launch, keep their ownership; an unconfirmed exit keeps them held.
+    """
+    manager = session_manager
+    session = _session(manager, SpawnTarget(type="codespace", project="p", cwd="/w"))
+    old = _record(boundary="codespace")
+    manager._host_index.register(old)
+    releases: list[str] = []
+    for name in ("_release_container_lock", "_release_unprotected_codespace_lock"):
+        monkeypatch.setattr(manager, name, lambda *_args, _name=name: releases.append(_name))
+
+    async def far_side(*_args: object) -> bool:
+        if outcome == "replaced":
+            manager._host_index.register(_record("replacement", boundary="codespace"))
+        elif outcome == "reacquired":
+            manager._set_container_launch_pending("s1", True)
+        return outcome != "unconfirmed"
+
+    monkeypatch.setattr(manager, "_remote_reap_far_side", far_side)
+    async with launch_lock_scope(session):
+        manager._reap_host_record(old, "test")
+    tasks = list(manager._remote_reap_tasks)
+    assert tasks
+    await asyncio.gather(*tasks)
+    assert bool(releases) is released
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["superseded", "flush"])
+async def test_a_refused_reap_fails_the_resume_instead_of_respawning(
+    session_manager: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str,
+) -> None:
+    """4819015371: a resume never starts another child beside a kept launch.
+
+    The live Host's child dies during the reattach and the launch changes
+    before its reap commits. The refusal fails the resume instead of reading
+    as a failed attach, which would fall through to spawning a fresh child.
+    """
+    manager = session_manager
+    target = SpawnTarget(type="local", project="p", cwd=str(tmp_path))
+    session, old, fire, calls = _setup(manager, monkeypatch, failure, "local", target=target)
+    manager._host_index.register(replace(old, created_at=time.time()))
+    session.status = SessionStatus.STOPPED
+    session.event_log = MagicMock()
+    monkeypatch.setattr(manager, "_rec_host_alive", lambda _rec: True)
+    monkeypatch.setattr(manager, "_rec_child_alive", lambda _rec: True)
+    _reattach_mocks(monkeypatch, fire, raise_after=False)
+    monkeypatch.setattr(
+        "agent_bridge.session_manager.spawn",
+        AsyncMock(side_effect=AssertionError("a refused reap must not respawn")),
+    )
+    with pytest.raises(LaunchFencePendingError):
+        await manager.resume_session("s1")
+    fire.check()
+    assert calls.calls == []
 
 
 # -- process and handle teardown never runs under the index lock --------------------
@@ -1063,7 +1269,7 @@ async def test_teardown_runs_only_after_the_index_lock_is_released(
     if boundary != "local":
         session_manager._forwards["s1"] = _Handle()
         session_manager._relays["s1"] = [relay]
-    monkeypatch.setattr(session_manager, "_remote_reap", AsyncMock(return_value=True))
+    monkeypatch.setattr(session_manager, "_remote_reap_far_side", AsyncMock(return_value=True))
     state = _track_lock(session_manager, monkeypatch)
     seen = _track_teardown(session_manager, monkeypatch, state)
     await run(session_manager, session, old)

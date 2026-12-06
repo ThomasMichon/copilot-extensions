@@ -369,6 +369,9 @@ class _SessionParityMixin:
         }
 
     def _acquire_container_lock(self, session_id: str, name: str) -> None:
+        # Targets taken anew belong to the new launch, not a retired one's
+        # pending background release (``_settle_remote_reap``).
+        self._retired_target_settles.pop(session_id, None)
         if session_id in self._container_lock_sessions:
             return
         existing = self._container_locks.get(name)
@@ -402,6 +405,7 @@ class _SessionParityMixin:
                 f"{old_session_id}"
             )
         lock, _owner = entry
+        self._retired_target_settles.pop(new_session_id, None)
         self._container_lock_sessions.pop(old_session_id, None)
         self._container_lock_sessions[new_session_id] = name
         self._container_locks[name] = (lock, new_session_id)
@@ -430,6 +434,7 @@ class _SessionParityMixin:
         local CLI invocation and this daemon's own Session-Host dispatch
         contend for the SAME lock.
         """
+        self._retired_target_settles.pop(session_id, None)
         if session_id in self._codespace_lock_sessions:
             return
         existing = self._codespace_locks.get(name)
@@ -463,6 +468,7 @@ class _SessionParityMixin:
                 f"{old_session_id}"
             )
         lock, _owner = entry
+        self._retired_target_settles.pop(new_session_id, None)
         self._codespace_lock_sessions.pop(old_session_id, None)
         self._codespace_lock_sessions[new_session_id] = name
         self._codespace_locks[name] = (lock, new_session_id)
@@ -487,6 +493,8 @@ class _SessionParityMixin:
         pending: bool,
     ) -> None:
         """Persist whether a partially launched container Host needs reaping."""
+        if pending:
+            self._retired_target_settles.pop(session_id, None)
         session = self._sessions.get(session_id)
         if session is None or not isinstance(session.target.container, dict):
             return

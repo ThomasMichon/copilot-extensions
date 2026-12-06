@@ -1302,17 +1302,30 @@ with five rules:
 4. **Side effects bound to captured identity.** The lattice bridge lock is
    removed only while it still names the captured child (pid and start-time
    token), synchronously and after the index lock is released. A local process
-   is signalled only while its pid still carries the recorded start-time token.
+   is signalled only while its pid still carries the recorded start-time token,
+   and counts as exited only when that is proven: the pid is gone, reaped as a
+   zombie, or now carries a different token. A process whose identity cannot be
+   observed (no start-time source, a refused signal) is alive, never exited.
+   A launch's target locks and launch-pending marker are released only inside
+   its own admitted retirement, never before the compare-and-set and never by
+   session id alone. A background far-side reap settles them after confirmed
+   exit under the session lock and a fresh fence, and only while the retirement
+   token it was scheduled with is still current, so a replacement that
+   acquired them meanwhile keeps them.
 5. **Durable intent before irreversible effects.** A local reap first commits a
    `retiring` marker on the record, then signals, and retires the record only
-   once exit is confirmed. A failure before signalling changes nothing; a
-   failure after it is reported as signalled, and the marked record keeps the
-   cleanup obligation for the next recovery pass.
+   once exit is confirmed. A record already marked `retiring` (a retry) is
+   re-admitted against fresh durable state before any signal. A failure before
+   signalling changes nothing; a failure after it, or an exit that cannot be
+   proven, is reported as signalled, and the marked record keeps the cleanup
+   obligation for the next recovery pass.
 
 A lock timeout, an unreadable index, a failed flush or a different launch raises
 `LaunchFencePendingError` (a `RemoteHostRecoveryPendingError`). The session, its
 record, its handles and its target ownership are left as they are, and the
-launch indexed now is never adopted. Under the fence, handles are only detached
+launch indexed now is never adopted. A refusal is never an ordinary failed
+attach: reattach re-raises it, so resume fails instead of starting another
+child beside the retained record, and startup recovery holds the record. Under the fence, handles are only detached
 (a pure in-memory swap); process and relay teardown, including relay cleanup's
 `/proc` scans, runs after the index lock is released.
 

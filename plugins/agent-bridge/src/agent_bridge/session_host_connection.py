@@ -756,13 +756,16 @@ class _SessionHostConnectionMixin(
                     proc.kill()
 
     def _schedule_remote_reap(self, rec: Any, reason: str) -> None:
-        """Fire-and-forget a Host-owned stop of a detached far-side Host.
+        """Stop a retired far-side Host in the background, then settle its targets.
 
         Uses the durable endpoint's SSH config (no live Spawner needed) to run
-        :meth:`_remote_reap` over the tunnel. Best-effort: if there is no
-        running loop, the exec fails or the far side cannot prove the launch
-        gone, the detached Host lingers until the CodeSpace stops -- never
-        fatal, and never touches a local process.
+        :meth:`_remote_reap`, a Host-owned stop, over the tunnel. Best-effort:
+        if there is no running loop, the exec fails or the far side cannot
+        prove the launch gone, the detached Host lingers until the CodeSpace
+        stops and its targets stay held -- never fatal, and never touches a
+        local process. The task runs outside the caller's session-lock hold
+        and records a settle token that any newer acquisition of the
+        session's targets or launch-pending marker voids.
         """
         self = cast("SessionManager", self)
         endpoint = getattr(rec, "endpoint", None) or {}
@@ -772,26 +775,53 @@ class _SessionHostConnectionMixin(
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        # The caller's fenced retirement already released this launch's local
-        # targets; the background kill must not release them again by session
-        # id after the session lock is gone (a replacement may own them).
-        task = loop.create_task(self._remote_reap_far_side(rec, endpoint))
+        from .session_launch_lock import detached_context
+
+        token = object()
+        self._retired_target_settles[rec.session_id] = token
+        task = loop.create_task(
+            self._settle_remote_reap(rec, endpoint, token),
+            context=detached_context(),
+        )
         self._remote_reap_tasks.add(task)
         task.add_done_callback(self._remote_reap_tasks.discard)
 
-    async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
-        """Kill the far-side Host, then release its local targets if confirmed.
+    async def _settle_remote_reap(self, rec: Any, endpoint: dict[str, Any], token: object) -> None:
+        """Release a retired launch's targets once the far side confirms exit.
 
-        Awaited only by an operation holding the session's launch lock.
+        Runs under the session lock with one fenced commit: it is admitted only
+        while no launch is indexed for the session and no newer acquisition
+        voided ``token``, so a replacement's ownership is never released.
         """
         self = cast("SessionManager", self)
-        confirmed_dead = await self._remote_reap_far_side(rec, endpoint)
-        if confirmed_dead:
-            self._set_container_launch_pending(rec.session_id, False)
-            self._release_container_lock(rec.session_id)
-            # Admission/teardown still owns the claim after the host dies.
-            self._release_unprotected_codespace_lock(rec.session_id)
-        return confirmed_dead
+        from .session_launch_lock import launch_lock_scope
+
+        sid = rec.session_id
+        if not await self._remote_reap_far_side(rec, endpoint):
+            return
+        session = self._sessions.get(sid)
+        async with launch_lock_scope(session) if session is not None else contextlib.nullcontext():
+            if self._retired_target_settles.get(sid) is not token:
+                log.info("Session %s targets were re-acquired; leaving them held", sid)
+                return
+
+            def release() -> None:
+                self._retired_target_settles.pop(sid, None)
+                self._release_launch_targets(sid)
+
+            try:
+                self._fence_launch(sid, None, apply=release)
+            except LaunchFencePendingError as exc:
+                log.warning("Session %s targets stay held after its far-side reap: %s", sid, exc)
+
+    async def _remote_reap(self, rec: Any, endpoint: dict[str, Any]) -> bool:
+        """Kill the far-side Host; whether its exit was confirmed.
+
+        Awaited only by an operation holding the session's launch lock. It
+        releases nothing: the caller's admitted retirement settles the
+        launch's targets (:meth:`_retire_reaped_record`).
+        """
+        return await self._remote_reap_far_side(rec, endpoint)
 
     async def _remote_reap_far_side(self, rec: Any, endpoint: dict[str, Any]) -> bool:
         from ssh_manager import ConnectionManager, SSHConfig

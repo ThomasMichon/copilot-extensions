@@ -150,8 +150,10 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         self._codespace_locks: dict[str, tuple[Any, str]] = {}
         self._codespace_lock_sessions: dict[str, str] = {}
         # Strong refs to in-flight best-effort remote-reap tasks (so they are not
-        # GC'd mid-flight); each removes itself on completion.
+        # GC'd mid-flight); each removes itself on completion. Each one's
+        # target-release token is voided by a newer acquisition of the targets.
         self._remote_reap_tasks: set[Any] = set()
+        self._retired_target_settles: dict[str, object] = {}
         from pathlib import Path as _Path
 
         from .session_host.host_index import HostIndex

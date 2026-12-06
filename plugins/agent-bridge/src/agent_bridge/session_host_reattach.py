@@ -68,9 +68,10 @@ class _SessionHostReattachMixin:
                     await sock.close()
 
         def _settle_dead_child(exit_code: int, dead_client: Any = None) -> None:
-            # A replaced or unfenced launch keeps its client, status and record.
-            if not self._reap_if_current(rec, f"Session Host child exited (code={exit_code})"):
-                return
+            # A refused reap is never a failed attach: its typed refusal
+            # propagates, so no caller starts another child while the old
+            # launch's record (and possibly its process) is retained.
+            self._reap_host_record(rec, f"Session Host child exited (code={exit_code})")
             client_obj = dead_client if dead_client is not None else session.client
             if client_obj is not None:
                 client_obj.mark_host_child_exited(exit_code)
@@ -144,10 +145,13 @@ class _SessionHostReattachMixin:
             raise
         except Exception as exc:
             from .privileged_plugins import PrivilegedLaunchRefused
+            from .session_host_launch_fence import LaunchFencePendingError
 
             child_exit_code = streams.child_exit_code if streams is not None else None
             await _close_partial_reattach()
-            if isinstance(exc, (CredentialRelayReadinessError, PrivilegedLaunchRefused)):
+            if isinstance(exc, (
+                CredentialRelayReadinessError, PrivilegedLaunchRefused, LaunchFencePendingError,
+            )):
                 raise
             if child_exit_code is not None and retained_check is None:
                 _settle_dead_child(child_exit_code, client)

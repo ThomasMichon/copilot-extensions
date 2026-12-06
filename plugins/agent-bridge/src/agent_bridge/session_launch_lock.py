@@ -21,8 +21,8 @@ from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 __all__ = [
-    "SessionLaunchLock", "deadline_scope", "end_lock_scope", "launch_lock_held",
-    "launch_lock_scope",
+    "SessionLaunchLock", "deadline_scope", "detached_context", "end_lock_scope",
+    "launch_lock_held", "launch_lock_scope",
 ]
 
 _HELD: contextvars.ContextVar[frozenset[object]] = contextvars.ContextVar(
@@ -63,6 +63,17 @@ def deadline_scope(when: float) -> contextlib.AbstractAsyncContextManager[Any]:
     if sys.version_info >= (3, 11):
         return asyncio.timeout_at(when)
     raise RuntimeError("agent-bridge requires Python 3.11 or newer")
+
+
+def detached_context() -> contextvars.Context:
+    """A copy of the current context that holds no launch lock.
+
+    For a task that outlives the operation spawning it: it must take the
+    session lock itself rather than inherit its spawner's hold.
+    """
+    ctx = contextvars.copy_context()
+    ctx.run(_HELD.set, frozenset())
+    return ctx
 
 
 def launch_lock_held(session: Any) -> bool:
