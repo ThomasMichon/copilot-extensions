@@ -1,0 +1,107 @@
+"""Compile read-only Scheduled Task evidence for literal named identities.
+
+Empty names and PowerShell wildcard syntax are rejected before execution.
+"""
+
+from __future__ import annotations
+
+from base64 import b64encode
+
+
+def _ps_literal(value: str) -> str:
+    # PowerShell also recognizes typographic apostrophes as string delimiters.
+    encoded = b64encode(value.encode("utf-8")).decode("ascii")
+    return f"([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"
+
+
+def windows_task_lookup_script(task_name: str, *, ambiguity_error: str) -> str:
+    if not task_name or any(character in task_name for character in "*?[]`"):
+        raise ValueError("Scheduled Task name must be a nonempty literal without wildcard syntax")
+    return f"""
+if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{
+  throw 'ScheduledTasks cmdlets are unavailable'
+}}
+try {{
+  $matches = @(Get-ScheduledTask -TaskName {_ps_literal(task_name)} -ErrorAction Stop)
+}} catch {{
+  if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound -or
+      $_.FullyQualifiedErrorId -ne 'CmdletizationQuery_NotFound_TaskName,Get-ScheduledTask') {{
+    throw
+  }}
+  $matches = @()
+}}
+if ($matches.Count -gt 1) {{ throw {_ps_literal(ambiguity_error)} }}
+""".strip()
+
+
+def windows_trigger_definition_script() -> str:
+    return """
+$triggerKind = $null
+$triggerValue = $null
+if (($trigger.PSObject.TypeNames -contains
+     'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskDailyTrigger') -and
+    -not $trigger.Repetition.Interval) {
+  $triggerKind = 'daily'
+  $triggerValue = [int]$trigger.DaysInterval
+} elseif ($trigger.PSObject.TypeNames -contains
+          'Microsoft.Management.Infrastructure.CimInstance#MSFT_TaskTimeTrigger') {
+  try {
+    $interval = [System.Xml.XmlConvert]::ToTimeSpan([string]$trigger.Repetition.Interval)
+    if ($interval -eq [TimeSpan]::FromHours(1)) {
+      $triggerKind = 'hourly'
+      $triggerValue = 1
+    }
+  } catch {
+    $triggerKind = $null
+    $triggerValue = $null
+  }
+}
+""".strip()
+
+
+def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
+    return f"""
+{windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
+if ($matches.Count -eq 0) {{
+  [ordered]@{{ present = $false }} | ConvertTo-Json -Compress
+  exit 0
+}}
+$task = $matches[0]
+$actions = @($task.Actions | Where-Object {{ $null -ne $_ }})
+$triggers = @($task.Triggers | Where-Object {{ $null -ne $_ }})
+if ($actions.Count -ne 1 -or $triggers.Count -ne 1) {{
+  [ordered]@{{
+    present = $true
+    task_path = [string]$task.TaskPath
+    state = [string]$task.State
+    action_count = $actions.Count
+    trigger_count = $triggers.Count
+  }} | ConvertTo-Json -Compress
+  exit 0
+}}
+$action = $actions[0]
+$trigger = $triggers[0]
+$enabled = $null
+try {{
+  $enabled = [bool]$task.Settings.Enabled
+}} catch {{
+  $enabled = [string]$task.State -ne 'Disabled'
+}}
+{windows_trigger_definition_script()}
+[ordered]@{{
+  present = $true
+  task_path = [string]$task.TaskPath
+  action_count = $actions.Count
+  trigger_count = $triggers.Count
+  run_level = [string]$task.Principal.RunLevel
+  enabled = $enabled
+  state = [string]$task.State
+  logon_type = [string]$task.Principal.LogonType
+  description = [string]$task.Description
+  execute = [string]$action.Execute
+  arguments = [string]$action.Arguments
+  working_directory = [string]$action.WorkingDirectory
+  trigger_kind = $triggerKind
+  trigger_value = $triggerValue
+}} | ConvertTo-Json -Compress
+""".strip()
