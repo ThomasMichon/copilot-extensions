@@ -43,6 +43,23 @@ import materialize_source_applications
     assert result.returncode == 0, result.stderr[-1500:]
 
 
+def test_packaged_source_tools_ship_the_trusted_runtime_resource_inputs() -> None:
+    import plugin_runtime_resources as resources
+
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    shipped = {f"{g['payloadDir']}/{name}" for g in groups for name in g["files"]}
+    builders = [g for g in groups if {"plugin_runtime_resources.py", "promote_release.py"} <= set(g["files"])]
+    assert builders
+    for builder in builders:
+        # The packaged tools resolve their trusted inputs relative to the parent of their tools directory.
+        root = builder["payloadDir"].rpartition("/")[0]
+        wanted = {f"{root}/libs/versioned-runtime/standalone_build.py"} | {
+            f"{root}/plugins/{name}/setup.py"
+            for name in (*resources.APPLICATIONS, resources.CONSUMER.name)
+        }
+        assert wanted <= shipped, sorted(wanted - shipped)
+
+
 @pytest.mark.parametrize("provider", ["runtime-input-provider", "runtime-source-tools"])
 def test_packaged_artifact_loader(provider: str, tmp_path: Path) -> None:
     groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]

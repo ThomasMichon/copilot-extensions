@@ -336,6 +336,7 @@
       "payloadDir": "scripts/runtime-source-tools/plugins",
       "files": [
         "agent-containers/setup.py",
+        "agent-remote-driver/setup.py",
         "agent-worktrees/setup.py",
         "harness-knowledge/skills/binding-knowledge/scripts/binding_yaml.py",
         "customizing-copilot/skills/reviewing-customizations/scripts/instruction_copies.py",
