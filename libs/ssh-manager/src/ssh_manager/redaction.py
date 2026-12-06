@@ -118,7 +118,17 @@ async def _redacted_task_body(
     body: Callable[[], Coroutine[Any, Any, _T]],
     passthrough: tuple[type[Exception], ...],
 ) -> _T:
-    return await redacted_call(True, stage, body(), passthrough=passthrough)
+    return await redacted_call(True, stage, _called(body), passthrough=passthrough)
+
+
+async def _called(factory: Callable[[], Awaitable[_T]]) -> _T:
+    """Await ``factory()``, calling it only here.
+
+    Passed to :func:`redacted_call` in place of the awaitable itself, so a
+    factory that fails while it builds that awaitable fails inside the
+    redacted exit, like any failure of the awaitable.
+    """
+    return await factory()
 
 
 async def redacted_call(
@@ -303,7 +313,8 @@ def redacted_exit(
         async def wrapper(self: Any, *args: Any, **kwargs: Any) -> _T:
             return await redacted_call(
                 bool(getattr(self, "_redact", False)), stage,
-                method(self, *args, **kwargs), passthrough=passthrough,
+                _called(functools.partial(method, self, *args, **kwargs)),
+                passthrough=passthrough,
             )
 
         return wrapper

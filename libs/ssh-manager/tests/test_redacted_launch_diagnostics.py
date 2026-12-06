@@ -25,6 +25,7 @@ from ssh_manager import proxy
 from ssh_manager.config_sources import SSHConfig
 from ssh_manager.forward import LocalForward
 from ssh_manager.redaction import (
+    RedactedSSHConnectionError,
     RedactedSSHLaunchError,
     redacted_body,
     redacted_exit,
@@ -191,6 +192,37 @@ async def test_task_cancelled_before_its_first_step_creates_no_inner_coroutine()
 
     assert started == []
     assert not [w for w in caught if "never awaited" in str(w.message)]
+
+
+async def test_a_body_factory_failing_synchronously_leaves_its_task_value_free() -> None:
+    def factory() -> Any:
+        raise RuntimeError(f"factory failed: {SECRET}")
+
+    task = asyncio.ensure_future(redacted_body(True, "factory body", factory))
+    await asyncio.wait({task})
+
+    error = task.exception()
+    assert isinstance(error, RedactedSSHConnectionError)
+    assert error.__cause__ is None and error.__context__ is None
+    assert SECRET not in "".join(traceback.format_exception(error))
+
+
+class _Called:
+    _redact = True
+
+    @redacted_exit("called method")
+    async def run(self) -> None:
+        return None
+
+
+async def test_a_redacted_exit_failing_as_it_is_called_leaves_value_free() -> None:
+    # Binding the call fails before any body runs, naming the offending keyword.
+    with pytest.raises(RedactedSSHConnectionError) as raised:
+        await _Called().run(**{SECRET: True})
+
+    error = raised.value
+    assert error.__cause__ is None and error.__context__ is None
+    assert SECRET not in "".join(traceback.format_exception(error))
 
 
 async def test_redacted_relay_immediate_start_stop_leaves_no_unawaited_monitor(
