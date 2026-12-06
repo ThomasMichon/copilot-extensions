@@ -50,7 +50,7 @@ import asyncio
 import posixpath
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -90,15 +90,34 @@ _COPY_TIMEOUT = 180.0
 #: whitespace from stdout, so the values are followed by this marker line and
 #: read exactly as printed: a home ending in a space keeps it.
 HOME_END_MARKER = "__AGENT_BRIDGE_HOME_END__"
-_HOME_COMMAND = (
-    'printf "%s\\n" "$HOME"; '
-    "cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true; "
-    f'printf "%s\\n" {HOME_END_MARKER}'
-)
+#: Where the far side's machine id is read from, first readable file wins.
+MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 #: ``expected_destination`` default: a launch, which records the destination.
 _LAUNCH: Any = object()
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _T = TypeVar("_T")
+
+
+def home_command(machine_id_paths: Sequence[str] = MACHINE_ID_PATHS) -> str:
+    """The POSIX shell command whose reply :func:`parse_home_reply` reads.
+
+    Every field is printed by ``printf '%s\\n'`` on its own line, so the reply
+    is always exactly three lines: the home, the machine id (empty when no
+    file is readable) and :data:`HOME_END_MARKER`. Command substitution drops
+    any trailing newlines from the captured machine-id file and ``printf``
+    adds exactly one, so the id line ends the same whether or not the file
+    ends in a newline and never runs into the marker. Other whitespace is
+    kept for the caller to reject.
+    """
+    reads = " || ".join(f"cat {shlex.quote(path)} 2>/dev/null" for path in machine_id_paths)
+    return (
+        "printf '%s\\n' \"$HOME\"; "
+        f"printf '%s\\n' \"$({reads} || true)\"; "
+        f"printf '%s\\n' {HOME_END_MARKER}"
+    )
+
+
+_HOME_COMMAND = home_command()
 
 
 class SshRemoteError(RuntimeError):
@@ -352,10 +371,11 @@ class MeshSshTransport:
 def parse_home_reply(out: object) -> tuple[str, str] | None:
     """``(home, machine_id)`` lines exactly as the far side printed them.
 
-    The reply is the home line, the machine-id file (empty when unreadable)
-    and the :data:`HOME_END_MARKER` line; ``None`` when it does not have that
-    shape (truncated output, missing marker). Nothing is stripped here: the
-    caller validates both values as received.
+    The reply is exactly the three lines :func:`home_command` prints: the
+    home, the machine id (empty when unreadable) and the
+    :data:`HOME_END_MARKER` line. Any other shape (truncated output, a missing
+    or glued marker, a missing or extra line) is ``None``. Nothing is stripped
+    here: the caller validates both values as received.
     """
     if not isinstance(out, str):
         return None
@@ -363,8 +383,6 @@ def parse_home_reply(out: object) -> tuple[str, str] | None:
     if not body.endswith(f"\n{HOME_END_MARKER}"):
         return None
     lines = body[: -len(HOME_END_MARKER)].split("\n")
-    if len(lines) == 2:
-        return lines[0], ""
     if len(lines) == 3 and lines[2] == "":
         return lines[0], lines[1]
     return None
@@ -662,11 +680,12 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
         "config_file": _endpoint_text(ssh.get("config_file"), "ssh.config_file"),
         "reverse_forwards": list(forwards),
         "remote_dir": remote_dir or None,
+        "expected_destination": endpoint.get("ssh_destination"),
     }
 
 
 def ssh_transport_from_endpoint(
-    endpoint: Mapping[str, Any], *, manager: ConnectionManager | None = None,
+    endpoint: object, *, manager: ConnectionManager | None = None,
 ) -> MeshSshTransport:
     """Rebuild the mesh transport recorded in a ``kind="ssh"`` endpoint.
 
@@ -687,7 +706,7 @@ def ssh_transport_from_endpoint(
         config_file=fields["config_file"],
         reverse_forwards=fields["reverse_forwards"],
         manager=manager,
-        expected_destination=endpoint.get("ssh_destination"),
+        expected_destination=fields["expected_destination"],
     )
     transport.remote_dir = fields["remote_dir"]
     return transport

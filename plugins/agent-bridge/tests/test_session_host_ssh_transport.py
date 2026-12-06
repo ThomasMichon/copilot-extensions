@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import stat
+import subprocess
+import sys
 import time
 import traceback
 from types import SimpleNamespace
@@ -35,6 +38,7 @@ from agent_bridge.session_host.ssh_transport import (
     MeshSshTransport,
     SshRemoteError,
     far_side_ssh_supported,
+    home_command,
     parse_home_reply,
     plan_ssh_auth_hooks,
     relay_spec_port,
@@ -199,7 +203,7 @@ async def test_transport_uses_private_master_and_login_free_commands() -> None:
         pytest.param((0, _home("//")), id="home-double-slash-root"),
         pytest.param((0, _home("///")), id="home-triple-slash-root"),
         pytest.param((1, _home("/home/u")), id="home-command-failed"),
-        pytest.param((0, f"/home/u\n{HOME_END_MARKER}\n"), id="machine-id-unreadable"),
+        pytest.param((0, f"/home/u\n{HOME_END_MARKER}\n"), id="reply-without-machine-id-line"),
         pytest.param((0, _home("/home/u", "")), id="machine-id-empty"),
         pytest.param((0, _home("/home/u", "not-a-machine-id")), id="machine-id-invalid"),
         pytest.param((0, _home("/home/u", MACHINE_ID.upper())), id="machine-id-uppercase"),
@@ -1125,7 +1129,7 @@ async def test_a_rebuilt_transport_verifies_the_machine_within_the_same_deadline
 @pytest.mark.parametrize("where", ["connect", "exec"])
 async def test_cancellation_always_propagates(where: str) -> None:
     manager = _FailingManager(stall=where)
-    task = asyncio.ensure_future(_transport(manager).run("true", timeout=30))
+    task = asyncio.create_task(_transport(manager).run("true", timeout=30))
     await asyncio.sleep(0.05)
     task.cancel()
 
@@ -1138,7 +1142,9 @@ async def test_cancellation_always_propagates(where: str) -> None:
     [
         pytest.param(f"/h\n{MACHINE_ID}\n{HOME_END_MARKER}\n", ("/h", MACHINE_ID), id="full"),
         pytest.param(f"/h\n{MACHINE_ID}\n{HOME_END_MARKER}", ("/h", MACHINE_ID), id="rstripped"),
-        pytest.param(f"/h\n{HOME_END_MARKER}\n", ("/h", ""), id="unreadable-id"),
+        pytest.param(f"/h\n\n{HOME_END_MARKER}\n", ("/h", ""), id="empty-id"),
+        pytest.param(f"/h\n\n{HOME_END_MARKER}", ("/h", ""), id="empty-id-rstripped"),
+        pytest.param(f"/h\n{HOME_END_MARKER}\n", None, id="missing-id-line"),
         pytest.param(f"/h \n {MACHINE_ID}\n{HOME_END_MARKER}", ("/h ", f" {MACHINE_ID}"),
                      id="whitespace-kept"),
         pytest.param(f"/h\n{MACHINE_ID}{HOME_END_MARKER}\n", None, id="id-without-newline"),
@@ -1152,6 +1158,65 @@ async def test_cancellation_always_propagates(where: str) -> None:
 )
 def test_parse_home_reply_is_exact(reply: object, parsed: tuple[str, str] | None) -> None:
     assert parse_home_reply(reply) == parsed
+
+
+_SH = shutil.which("sh")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32" or _SH is None, reason="runs the POSIX command")
+@pytest.mark.parametrize(
+    ("files", "machine_id"),
+    [
+        pytest.param([f"{MACHINE_ID}\n"], MACHINE_ID, id="trailing-newline"),
+        pytest.param([MACHINE_ID], MACHINE_ID, id="no-trailing-newline"),
+        pytest.param([f"{MACHINE_ID}\n\n"], MACHINE_ID, id="extra-trailing-newlines"),
+        pytest.param([None, MACHINE_ID], MACHINE_ID, id="fallback-file-without-newline"),
+        pytest.param([""], "", id="empty-file"),
+        pytest.param([None, None], "", id="no-readable-file"),
+        pytest.param([f"{MACHINE_ID} \n"], f"{MACHINE_ID} ", id="trailing-space-kept"),
+    ],
+)
+async def test_the_home_command_always_replies_exactly_three_lines(
+    tmp_path: Path, files: list[str | None], machine_id: str,
+) -> None:
+    paths: list[str] = []
+    for index, content in enumerate([*files, None][:2]):
+        path = tmp_path / f"machine-id-{index}"
+        if content is not None:
+            path.write_bytes(content.encode())
+        paths.append(str(path))
+    assert _SH is not None
+    result = subprocess.run(
+        [_SH, "-c", home_command(paths)],
+        env={"HOME": "/home/u", "PATH": os.environ.get("PATH", "")},
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+
+    assert result.stdout == f"/home/u\n{machine_id}\n{HOME_END_MARKER}\n"
+    # ssh-manager drops trailing whitespace; the marker keeps the reply exact.
+    for out in (result.stdout, result.stdout.rstrip()):
+        assert parse_home_reply(out) == ("/home/u", machine_id)
+    transport = _transport(_ScriptedManager({"$HOME": (0, result.stdout.rstrip())}))
+    if machine_id == MACHINE_ID:
+        assert await transport.home_dir() == "/home/u"
+    else:
+        with pytest.raises(SshRemoteError, match="machine id"):
+            await transport.home_dir()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or _SH is None, reason="runs the POSIX command")
+def test_a_multi_line_machine_id_file_is_a_malformed_reply(tmp_path: Path) -> None:
+    path = tmp_path / "machine-id"
+    path.write_bytes(f"{MACHINE_ID}\nextra\n".encode())
+    assert _SH is not None
+    result = subprocess.run(
+        [_SH, "-c", home_command([str(path)])],
+        env={"HOME": "/home/u", "PATH": os.environ.get("PATH", "")},
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+
+    assert parse_home_reply(result.stdout) is None
 
 
 @pytest.mark.parametrize(
