@@ -1,0 +1,13 @@
+{
+  "comment": "Take the Manager install and update source from the published apps/<app> when the install-footprint selector is new, and fail closed when the promoted tree lacks one",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
