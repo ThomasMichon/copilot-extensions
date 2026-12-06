@@ -677,7 +677,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         record.worktree_path,
         profile=selection.profile,
         preflight=launch_preflight,
-        resume_session=None if bare_resume else resume_target,
+        resume_session=native_resume or (None if bare_resume else resume_target),
     )
     merged_env = _dispatch_apply_assignment_env(
         _build_env(

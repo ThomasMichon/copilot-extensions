@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve saved Copilot preferences when resolving explicit native session resumes.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

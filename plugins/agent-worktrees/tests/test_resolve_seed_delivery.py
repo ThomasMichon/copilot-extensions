@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -105,7 +106,7 @@ def _args(**overrides: Any) -> argparse.Namespace:
     return argparse.Namespace(**base)
 
 
-def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], *, surface: str, command: list[str] | None=None, selection_calls: list[dict[str, Any]] | None=None, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], *, surface: str, command: list[str] | None=None, build_command: Callable[..., list[str]] | None=None, selection_calls: list[dict[str, Any]] | None=None, **kwargs: Any) -> tuple[int, dict[str, Any]]:
     from agent_worktrees import resolve_launch_cli as rlc
 
     args = _args(
@@ -117,7 +118,8 @@ def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatc
         if selection_calls is not None:
             selection_calls.append(kwargs)
         return SimpleNamespace(profile=None, assignment=None)
-    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: command)
+    builder = build_command or (lambda *a, **kw: command)
+    monkeypatch.setattr(m, "_build_launch_cmd", builder)
     if surface == "json":
         if selection_calls is not None:
             monkeypatch.setattr(m, "_launch_profile_selection", selection)
@@ -134,7 +136,7 @@ def _resume_plan(config: cfg.Config, record: tracking.WorktreeRecord, monkeypatc
     )
     monkeypatch.setattr(rlc, "_dispatch_reflect_assignment", lambda *a: None)
     monkeypatch.setattr(rlc, "_dispatch_apply_assignment_env", lambda env, selection: env)
-    monkeypatch.setattr(rlc, "_build_launch_cmd", lambda *a, **kw: command)
+    monkeypatch.setattr(rlc, "_build_launch_cmd", builder)
     monkeypatch.setattr(rlc, "_build_env", lambda *a, **kw: {})
     monkeypatch.setattr(rlc, "_repo_session_env", lambda *a: {})
     monkeypatch.setattr(rlc, "_preflight_launch", lambda *a: SimpleNamespace(error=None))
@@ -180,7 +182,7 @@ def test_json_resume_selects_model_policy_before_building_the_native_command(
     home = tmp_path / "home"
     (home / ".copilot").mkdir(parents=True)
     (home / ".copilot" / "settings.json").write_text(json.dumps({
-        "model": "gpt-6.1-sol", "effortLevel": "medium", "contextTier": "long_context",
+        "model": "gpt-6.1-sol", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
     }), encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert resolve_cli.cmd_resolve(_args(
@@ -191,7 +193,47 @@ def test_json_resume_selects_model_policy_before_building_the_native_command(
         if "-NativeArgumentsJson" in command else command
     assert ("--model" in native) is no_resume
     assert ("--reasoning-effort" in native) is no_resume
+    assert ("--fusion-tier" in native) is no_resume
     assert ("--resume=history-s1" in native) is not no_resume
+    assert native[native.index("--context") + 1] == "long_context"
+
+
+@pytest.mark.parametrize("surface", ["json", "interactive"])
+@pytest.mark.parametrize("recovery", [False, True])
+def test_native_resume_preserves_saved_preferences_in_the_generated_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], surface: str, recovery: bool,
+) -> None:
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    builder = m._build_launch_cmd
+    _stub_launch_plumbing(monkeypatch, config)
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True)
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "model": "auto", "effortLevel": "medium", "fusionTier": "high", "contextTier": "long_context",
+    }), encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    code, plan = _resume_plan(
+        config, record, monkeypatch, capfd, surface=surface, build_command=builder,
+        no_resume=True, native_resume_session="native-original", no_mux=True,
+        recovery=recovery,
+    )
+
+    assert code == 0
+    command = plan["cmd"]
+    assert command[command.index("--native-resume-session") + 1] == "native-original"
+    native = json.loads(command[command.index("-NativeArgumentsJson") + 1])["args"] \
+        if "-NativeArgumentsJson" in command else command
+    assert "--model" not in native
+    assert "--reasoning-effort" not in native
+    assert "--fusion-tier" not in native
     assert native[native.index("--context") + 1] == "long_context"
 
 
