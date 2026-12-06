@@ -153,7 +153,11 @@ updates and removes nothing.
 contents and filesystem identities, including explicit absence. Capture and
 verification do not create files. Explicit `write()` and `remove()` calls first
 verify the complete captured set; writes check the opened descriptor before
-truncation, and creation is exclusive. Successful mutations update the proof.
+truncation, and creation is exclusive. Opens are nonblocking where supported,
+and opened files must still be regular with the expected identity before reads.
+Writes encode text before opening; successful creation immediately records a
+mutation, and descriptors close even if stream setup fails.
+Successful mutations update the proof.
 A later verification refusal reports `RetirementPartialMutation` once file
 mutation has begun, rather than claiming no earlier effects.
 

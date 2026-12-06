@@ -194,3 +194,80 @@ def test_absent_creation_is_exclusive(
         proof.write(path, "new")
     assert path.read_bytes() == b"foreign"
     assert not proof.mutated
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_invalid_text_fails_before_write_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool,
+) -> None:
+    path = tmp_path / "update.service"
+    if present:
+        path.write_bytes(b"service")
+    proof = retirement.LinuxUnitProof.capture((path,))
+    original_open = os.open
+    write_opens: list[int] = []
+
+    def track_write_open(name: Path, flags: int, mode: int = 0o777) -> int:
+        if flags & os.O_RDWR:
+            write_opens.append(flags)
+        return original_open(name, flags, mode)
+
+    monkeypatch.setattr(os, "open", track_write_open)
+    with pytest.raises(UnicodeEncodeError):
+        proof.write(path, "\ud800")
+    assert not write_opens
+    assert not proof.mutated
+    if present:
+        assert path.read_bytes() == b"service"
+    else:
+        assert not path.exists()
+    proof.verify()
+
+
+def test_exclusive_creation_is_recorded_and_closed_if_stream_setup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update.service"
+    proof = retirement.LinuxUnitProof.capture((path,))
+    original_open, original_fdopen = os.open, os.fdopen
+    descriptors: list[int] = []
+
+    def track_open(name: Path, flags: int, mode: int = 0o777) -> int:
+        descriptor = original_open(name, flags, mode)
+        descriptors.append(descriptor)
+        return descriptor
+
+    def fail_stream(*args: object, **kwargs: object) -> None:
+        raise OSError("stream setup failed")
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "fdopen", fail_stream)
+    with pytest.raises(OSError, match="stream setup failed"):
+        proof.write(path, "service")
+    assert proof.mutated
+    assert path.exists()
+    with pytest.raises(OSError):
+        os.fstat(descriptors[0])
+    monkeypatch.setattr(os, "fdopen", original_fdopen)
+    with pytest.raises(retirement.RetirementPartialMutation):
+        proof.verify()
+
+
+def test_replaced_nonregular_file_is_opened_nonblocking_and_refused_before_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update.service"
+    path.write_bytes(b"service")
+    nonblocking = getattr(os, "O_NONBLOCK", 0x40000000)
+    monkeypatch.setattr(os, "O_NONBLOCK", nonblocking, raising=False)
+    original_open = os.open
+
+    def check_open(name: Path, flags: int, mode: int = 0o777) -> int:
+        assert flags & nonblocking, "replacement FIFO must not block open"
+        return original_open(name, flags & ~nonblocking, mode)
+
+    info = os.stat_result((stat.S_IFIFO, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    monkeypatch.setattr(os, "open", check_open)
+    monkeypatch.setattr(os, "fstat", lambda descriptor: info)
+    with pytest.raises(retirement.RetirementRefused, match="before reading"):
+        retirement.LinuxUnitProof.capture((path,))

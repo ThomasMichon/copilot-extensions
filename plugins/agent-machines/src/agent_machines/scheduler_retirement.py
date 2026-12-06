@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
@@ -36,6 +38,19 @@ class UnitFileSnapshot:
     identity: tuple[int, ...] | None
 
 
+@contextmanager
+def _unit_descriptor(path: Path, flags: int) -> Iterator[int]:
+    flags |= (
+        getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    descriptor = os.open(path, flags, 0o666)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
 def _unit_file_snapshot(path: Path) -> UnitFileSnapshot:
     try:
         named = path.lstat()
@@ -43,11 +58,13 @@ def _unit_file_snapshot(path: Path) -> UnitFileSnapshot:
         return UnitFileSnapshot(None, None)
     if not stat.S_ISREG(named.st_mode):
         raise RetirementRefused(f"legacy unit is not an ordinary file: {path}")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    with os.fdopen(descriptor, "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        contents = stream.read()
-        after = os.fstat(stream.fileno())
+    with _unit_descriptor(path, os.O_RDONLY) as descriptor:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or _unit_identity(named) != _unit_identity(opened):
+            raise RetirementRefused(f"legacy unit changed before reading: {path}")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            contents = stream.read()
+            after = os.fstat(descriptor)
     if not (
         _unit_identity(named) == _unit_identity(opened)
         == _unit_identity(after) == _unit_identity(path.lstat())
@@ -92,25 +109,31 @@ class LinuxUnitProof:
         self.verify()
         if path not in self.files:
             self._refuse(f"legacy unit path changed: {path}")
+        contents = text.encode("utf-8")
         expected = self.files[path]
-        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDWR
         if expected.contents is None:
             flags |= os.O_CREAT | os.O_EXCL
-        descriptor = os.open(path, flags, 0o666)
-        contents = text.encode("utf-8")
-        with os.fdopen(descriptor, "r+b") as stream:
-            if expected.identity is not None and (
-                _unit_identity(os.fstat(stream.fileno())) != expected.identity
-                or stream.read() != expected.contents
-                or _unit_identity(os.fstat(stream.fileno())) != expected.identity
+        with _unit_descriptor(path, flags) as descriptor:
+            if expected.contents is None:
+                self.mutated = True
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or (
+                expected.identity is not None and _unit_identity(opened) != expected.identity
             ):
                 self._refuse(f"legacy unit changed before replacement: {path}")
-            stream.seek(0)
-            self.mutated = True
-            stream.write(contents)
-            stream.truncate()
-            stream.flush()
-            self.files[path] = UnitFileSnapshot(contents, _unit_identity(os.fstat(stream.fileno())))
+            with os.fdopen(descriptor, "r+b", closefd=False) as stream:
+                if expected.identity is not None and (
+                    stream.read() != expected.contents
+                    or _unit_identity(os.fstat(descriptor)) != expected.identity
+                ):
+                    self._refuse(f"legacy unit changed before replacement: {path}")
+                stream.seek(0)
+                self.mutated = True
+                stream.write(contents)
+                stream.truncate()
+                stream.flush()
+                self.files[path] = UnitFileSnapshot(contents, _unit_identity(os.fstat(descriptor)))
         self.verify()
 
     def remove(self, path: Path) -> None:
