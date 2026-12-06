@@ -34,13 +34,17 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from agent_procutil import no_window_flags
 from remote_login_shell import wrap_login_shell
 
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
+from .remote_stop import parse_stop_verdict, remote_stop_command
+
+if TYPE_CHECKING:
+    from .host_index import HostRecord
 
 log = logging.getLogger("agent-bridge.session-host.spawner")
 
@@ -125,7 +129,7 @@ class SpawnedHost:
     nonce: str = ""
     state_file: str = ""
     proc: Any = None
-    endpoint: dict = field(default_factory=dict)
+    endpoint: dict[str, Any] = field(default_factory=dict)
     forward: Any = None
     relay: Any = None
     _refresh: Callable[[], Awaitable[None]] | None = None
@@ -378,7 +382,7 @@ class CodeSpaceSpawner:
         from ssh_manager import LocalForward
 
         from .. import __version__
-        from . import protocol as proto
+        from agent_remote_driver.session_host import protocol as proto
         from agent_remote_driver.session_host.bundle import build_session_host_bundle
         from ..portable_policy import selected_context
         from .endpoints import (
@@ -452,7 +456,7 @@ class CodeSpaceSpawner:
         from ..relay_state import get_live_relay_port
         relays = relay_forwards_from_ssh_config(
             config, reverse, serving_probe_for_port=self._serving_probe_for_port,
-            host_port_resolver=get_live_relay_port,
+            host_port_resolver=lambda: get_live_relay_port() or 0,
             reconnect_gate=getattr(self._transport, "reconnect_allowed", None),
         )
         relay_ports = relay_ports_from_reverse_forwards(reverse)
@@ -509,7 +513,7 @@ class CodeSpaceSpawner:
                 await forward.cancel()
             await self._require_remote_cleanup(state_remote, session_id, nonce, exc)
             raise
-        started_relays = []
+        started_relays: list[Any] = []
         for relay, relay_port in zip(relays, relay_ports, strict=True):
             try:
                 if relay not in preparation_relays:
@@ -552,7 +556,7 @@ class CodeSpaceSpawner:
                 continue
             started_relays.append(relay)
 
-        extra = {}
+        extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
         if callable(get_extra):
             extra = get_extra() or {}
@@ -584,7 +588,9 @@ class CodeSpaceSpawner:
             _refresh=_refresh,
         )
 
-    async def _require_remote_cleanup(self, state_remote, session_id, nonce, failure):
+    async def _require_remote_cleanup(
+        self, state_remote: str, session_id: str, nonce: str, failure: BaseException,
+    ) -> None:
         try:
             confirmed = await self._abort_remote_launch(state_remote, session_id, expected_nonce=nonce)
         except BaseException:
@@ -600,115 +606,58 @@ class CodeSpaceSpawner:
         state_remote: str,
         session_id: str,
         *, expected_nonce: str | None = None,
+        pids: tuple[int, ...] = (),
     ) -> bool:
-        """Identity-check and reap a Host after post-launch setup fails."""
-        script = f"""
-import json
-import os
-import signal
-import time
+        """Stop a Host after post-launch setup fails, through the Host itself.
 
-path = {state_remote!r}
-session_id = {session_id!r}
-expected_nonce = {expected_nonce!r}
-try:
-    with open(path, encoding="utf-8") as handle:
-        state = json.load(handle)
-except FileNotFoundError:
-    print("__ABSENT__")
-    raise SystemExit(0 if expected_nonce is None else 48)
-
-if state.get("session_id") != session_id or expected_nonce is not None and state.get("nonce") != expected_nonce:
-    raise SystemExit(43)
-host_pid = int(state["host_pid"])
-child_pid = int(state["child_pid"])
-boot_id = str(state["boot_id"])
-host_start = str(state["host_start_ticks"])
-child_start = str(state["child_start_ticks"])
-
-def start_ticks(pid):
-    try:
-        return open(f"/proc/{{pid}}/stat", encoding="utf-8").read().split()[21]
-    except (FileNotFoundError, IndexError, OSError):
-        return ""
-
-try:
-    current_boot = open(
-        "/proc/sys/kernel/random/boot_id", encoding="utf-8"
-    ).read().strip()
-except OSError:
-    raise SystemExit(44)
-if current_boot != boot_id:
-    raise SystemExit(45)
-
-host_current = start_ticks(host_pid)
-child_current = start_ticks(child_pid)
-if host_current and host_current != host_start:
-    raise SystemExit(46)
-if child_current and child_current != child_start:
-    raise SystemExit(47)
-
-for sig in (signal.SIGTERM, signal.SIGKILL):
-    if start_ticks(host_pid) == host_start:
-        try:
-            os.killpg(host_pid, sig)
-        except ProcessLookupError:
-            pass
-    for pid, expected in ((host_pid, host_start), (child_pid, child_start)):
-        if start_ticks(pid) != expected:
-            continue
-        try:
-            os.kill(pid, sig)
-        except ProcessLookupError:
-            pass
-    time.sleep(0.25)
-if (
-    start_ticks(host_pid) == host_start
-    or start_ticks(child_pid) == child_start
-):
-    raise SystemExit(42)
-try:
-    os.unlink(path)
-except FileNotFoundError:
-    pass
-print("__REAPED__")
-"""
-        command = f"python3 -c {shlex.quote(script)}"
-        try:
-            rc, out, _err = await self._transport.run(
-                command,
-                timeout=30.0,
-            )
-        except Exception:
+        True only when the far side proves the launch gone and its authority
+        file retired (see :mod:`.remote_stop`); without the launch nonce
+        nothing is asked to stop and the cleanup stays pending.
+        """
+        if not expected_nonce:
             log.warning(
-                "Could not clean a partially launched remote Session Host for %s",
+                "Partial remote Session Host cleanup for %s has no launch nonce; "
+                "retaining target ownership",
                 session_id,
-                exc_info=True,
             )
             return False
-        confirmed = rc == 0 and (
-            "__REAPED__" in (out or "")
-            or expected_nonce is None and "__ABSENT__" in (out or "")
-        )
-        if not confirmed:
-            log.warning(
-                "Partial remote Session Host cleanup was inconclusive for %s "
-                "(rc=%s, output=%r)",
-                session_id,
-                rc,
-                out,
+        try:
+            command = remote_stop_command(
+                state_remote, session_id, expected_nonce,
+                pids=pids, retire_authority=True,
             )
-        return confirmed
+            rc, out, _err = await self._transport.run(command, timeout=30.0)
+        except Exception as exc:
+            log.warning(
+                "Could not stop a partially launched remote Session Host for %s (%s)",
+                session_id,
+                type(exc).__name__,
+            )
+            return False
+        verdict = parse_stop_verdict(rc, out)
+        if not verdict.gone:
+            log.warning(
+                "Partial remote Session Host cleanup is pending for %s (%s)",
+                session_id,
+                verdict.reason,
+            )
+        return verdict.gone
 
     async def abort_spawned(
         self,
         spawned: SpawnedHost,
         session_id: str,
     ) -> bool:
-        """Reap one launched remote Host and remove its authority record."""
+        """Stop one launched remote Host and retire its authority record."""
+        pids = tuple(
+            pid for pid in (spawned.host_pid, spawned.child_pid)
+            if isinstance(pid, int) and pid > 1
+        )
         return await self._abort_remote_launch(
             spawned.state_file,
             session_id,
+            expected_nonce=spawned.nonce,
+            pids=pids if len(pids) == 2 else (),
         )
 
     async def _authority_path(self, session_id: str) -> str:
@@ -730,7 +679,7 @@ print("__REAPED__")
             return bool(await is_running())
         return True
 
-    async def recover_record(self, session_id: str):
+    async def recover_record(self, session_id: str) -> HostRecord | None:
         """Rebuild a HostRecord from the far-side authority file.
 
         Used when the frontend DB survived but its local HostIndex did not. The
@@ -847,43 +796,35 @@ print("__REAPED__")
             or not host_alive
             or (not child_alive and state_name != "child_exited")
         )
-        if should_reap and (host_alive or child_alive):
-            # Any asymmetric survivor is unsafe: a child without its Host is
-            # unreachable, and a Host without its child can never serve ACP.
-            # Process identity was proven above, so reap the recorded group and
-            # both individual PIDs, then re-probe before declaring death.
-            cleanup = (
-                f"kill -TERM -- -{host_pid} 2>/dev/null || "
-                f"kill -TERM {host_pid} 2>/dev/null || true; "
-                f"kill -TERM {child_pid} 2>/dev/null || true; "
-                "sleep 0.2; "
-                f"kill -KILL -- -{host_pid} 2>/dev/null || "
-                f"kill -KILL {host_pid} 2>/dev/null || true; "
-                f"kill -KILL {child_pid} 2>/dev/null || true"
-            )
-            cleanup_rc, _cleanup_out, cleanup_err = await self._transport.run(
-                cleanup,
-                timeout=30.0,
-            )
-            if cleanup_rc != 0:
-                raise ConnectionError(
-                    f"Remote Session Host cleanup failed for {session_id}: "
-                    f"{cleanup_err}"
-                )
-            host_alive, child_alive, liveness_text = await _probe_liveness()
-            if host_alive or child_alive:
-                raise ConnectionError(
-                    f"Remote Session Host cleanup could not verify death for "
-                    f"{session_id} (liveness={liveness_text})"
-                )
-            log.warning(
-                "Reaped asymmetric remote Session Host tree (host=%s child=%s "
-                "session=%s)",
-                host_pid,
-                child_pid,
-                session_id,
+        if should_reap and not nonce and (host_alive or child_alive):
+            raise ConnectionError(
+                f"Remote Session Host survivor for {session_id} has no launch "
+                "nonce; it cannot be stopped through its Host"
             )
         if should_reap:
+            # An asymmetric survivor is unsafe (a child without its Host is
+            # unreachable; a Host without its child can never serve ACP), and
+            # even a dead pair may leave session members behind. The bridge
+            # never signals: with the launch nonce the Host is asked to stop
+            # its own tree; without one nothing is asked to stop. Either way
+            # the far side must confirm the whole launch session is empty.
+            try:
+                stop = remote_stop_command(
+                    state_remote if nonce else "", session_id, nonce,
+                    pids=(host_pid, child_pid), boot_id=boot_id,
+                )
+            except ValueError as exc:
+                raise ConnectionError(
+                    f"Remote Session Host authority for {session_id} cannot be "
+                    "verified through its Host"
+                ) from exc
+            stop_rc, stop_out, _stop_err = await self._transport.run(stop, timeout=30.0)
+            verdict = parse_stop_verdict(stop_rc, stop_out)
+            if not verdict.gone:
+                raise ConnectionError(
+                    f"Remote Session Host cleanup could not verify death for "
+                    f"{session_id} ({verdict.reason})"
+                )
             log.info(
                 "Remote Session Host authority record for %s is not live "
                 "(host_pid=%s child_pid=%s liveness=%s state=%s)",
@@ -904,7 +845,7 @@ print("__REAPED__")
             if spec
         ]
         config = self._transport.ssh_config()
-        extra = {}
+        extra: dict[str, Any] = {}
         get_extra = getattr(self._transport, "endpoint_extra", None)
         if callable(get_extra):
             extra = get_extra() or {}
@@ -943,10 +884,11 @@ print("__REAPED__")
         fail_open: bool = True,
     ) -> Callable[[], Awaitable[bool]]:
         from .endpoints import transport_serving_probe
-        return transport_serving_probe(
+        probe: Callable[[], Awaitable[bool]] = transport_serving_probe(
             self._transport, relay_port, fail_open=fail_open,
             timeout=max(self._ready_timeout, self._relay_ready_timeout),
         )
+        return probe
 
     async def _poll_state(
         self,
@@ -963,6 +905,7 @@ print("__REAPED__")
             _rc, out, _err = await self._transport.run(cmd, timeout=15.0)
             out = (out or "").strip()
             if out:
+                data: dict[str, Any]
                 try:
                     data = json.loads(out)
                 except json.JSONDecodeError:

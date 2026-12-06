@@ -25,6 +25,8 @@ from agent_procutil import no_window_kwargs
 from . import config as cfg
 from . import git_ops, output, tracking
 from .creation_identity import IdentityMode, new_tracking_identity, validate_mode
+from .codename_tracking import matching_codename_records
+from .tracking_lifecycle import create_new_record_if_absent
 
 
 def _worktree_id_from_git(cwd: Path, *, isolated_repository: bool = False) -> str | None:
@@ -44,7 +46,7 @@ def _worktree_id_from_git(cwd: Path, *, isolated_repository: bool = False) -> st
     try:
         result = git_ops.git(
             "rev-parse", "--git-dir", cwd=str(cwd), check=False, timeout=10,
-            **({"isolated_repository": True} if isolated_repository else {}),
+            isolated_repository=isolated_repository,
         )
     except Exception:
         return None
@@ -173,7 +175,7 @@ def _adopt_linked_worktree(
         if not branch:
             return None
         tracking_path = cfg.tracking_dir()
-        record, _created = tracking.create_new_record_if_absent(
+        record, _created = create_new_record_if_absent(
             worktree_id=worktree_id,
             branch=branch,
             worktree_path=str(root),
@@ -397,18 +399,18 @@ def resolve_worktree_id_by_codename(codename: str) -> str | None:
     within the current project's tracking directory.
 
     Returns ``None`` for an empty/unmatched codename. Raises ``SystemExit``
-    on an ambiguous codename (should not happen in practice -- codenames are
+    on an incomplete compound lookup or ambiguous codename (codenames are
     assigned collision-free per project -- but a legacy/hand-edited YAML
     could duplicate one, so this fails loudly rather than picking silently).
     """
     if not codename:
         return None
     tdir = cfg.tracking_dir()
-    matches = [
-        rec.worktree_id
-        for rec in tracking.list_records(tdir)
-        if rec.codename == codename
-    ]
+    try:
+        matches = [rec.worktree_id for rec in matching_codename_records(tdir, codename)]
+    except ValueError as exc:
+        output.err(str(exc))
+        raise SystemExit(1) from exc
     if len(matches) > 1:
         output.err(
             f"Ambiguous codename '{codename}' matches {len(matches)} worktrees: "
