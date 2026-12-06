@@ -31,7 +31,7 @@ import socket
 
 from .config_sources import SSHConfig
 from .process import terminate_ssh_process_tree
-from .proxy import create_ssh_subprocess, ssh_process_env
+from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 
 log = logging.getLogger("ssh-manager.forward")
 
@@ -275,6 +275,7 @@ class LocalForward:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **redaction_kwargs(self._redact),
             )
             self._proc = proc
             self.local_port = port

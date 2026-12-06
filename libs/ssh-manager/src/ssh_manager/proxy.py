@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -140,16 +140,31 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
             log.warning("SSH proxy writer did not close within the drain allowance")
 
 
+class RedactedSSHLaunchError(ConnectionError):
+    """An SSH launch failed with its diagnostics withheld.
+
+    Raised by :func:`create_ssh_subprocess` under ``redact_diagnostics``: it
+    names only the failing exception's type, never its message, the profile,
+    destination, argv or any proxy/ssh output, and chains no cause.
+    """
+
+    def __init__(self, error_type: str) -> None:
+        super().__init__(f"SSH launch failed ({error_type}); diagnostics withheld")
+        self.error_type = error_type
+
+
 class _ProxyBroker:
     def __init__(
         self, command: list[str], env: dict[str, str] | None, *, cwd: str | None = None,
         capability: str | None = None,
         ssh_route: JumpRoute | None = None,
+        redact_diagnostics: bool = False,
     ) -> None:
         self._command = command
         self._env = env
         self._cwd = cwd
         self._ssh_route = ssh_route
+        self._redact = bool(redact_diagnostics)
         self.capability = capability or secrets.token_hex(32)
         self._server: asyncio.Server | None = None
         self._clients: set[asyncio.Task[None]] = set()
@@ -183,6 +198,7 @@ class _ProxyBroker:
         if self._ssh_route is not None:
             process = await _create_prepared_ssh(
                 self._command, self._ssh_route.config, self._ssh_route.upstream, options,
+                **({"redact": True} if self._redact else {}),
             )
             return process, None
         return await spawn_in_kill_on_close_job(
@@ -215,7 +231,7 @@ class _ProxyBroker:
             process, child_job = await self._spawn_child()
             if child_job is not None:
                 self._child_jobs.add(child_job)
-                _track_owner_job(process, child_job)
+                _track_redacted_job(process, child_job, self._redact)
             if process.stdin is None or process.stdout is None or process.stderr is None:
                 raise RuntimeError("SSH proxy did not receive its redirected streams")
             inbound = asyncio.create_task(_pump(reader, process.stdin))
@@ -244,14 +260,24 @@ class _ProxyBroker:
                 task.result()
             if process.returncode not in (None, 0):
                 await errors
-                log.warning(
-                    "SSH proxy exited with code %s: %s",
-                    process.returncode, stderr_tail.decode(errors="replace").strip(),
-                )
+                if self._redact:
+                    log.warning(
+                        "SSH proxy exited with code %s; diagnostics withheld",
+                        process.returncode,
+                    )
+                else:
+                    log.warning(
+                        "SSH proxy exited with code %s: %s",
+                        process.returncode, stderr_tail.decode(errors="replace").strip(),
+                    )
         except (asyncio.IncompleteReadError, asyncio.TimeoutError):
             log.debug("SSH proxy connection closed before authentication")
-        except (OSError, ConnectionError, RuntimeError):
-            log.warning("SSH proxy connection failed", exc_info=True)
+        except (OSError, ConnectionError, RuntimeError) as exc:
+            self._log_failure(exc)
+        except Exception as exc:
+            if not self._redact:
+                raise
+            self._log_failure(exc)
         finally:
             cleanup = asyncio.create_task(
                 self._cleanup_connection(process, tasks, writer, child_job)
@@ -259,6 +285,13 @@ class _ProxyBroker:
             self._cleanups.add(cleanup)
             cleanup.add_done_callback(self._cleanups.discard)
             await asyncio.shield(cleanup)
+
+    def _log_failure(self, exc: BaseException) -> None:
+        if self._redact:
+            # The proxy's own error can carry its profile, destination or output.
+            log.warning("SSH proxy connection failed (%s)", type(exc).__name__)
+        else:
+            log.warning("SSH proxy connection failed", exc_info=exc)
 
     async def _cleanup_connection(
         self, process: asyncio.subprocess.Process | None,
@@ -320,13 +353,26 @@ _WATCHERS: set[asyncio.Task[None]] = set()
 _OWNER_JOB_WATCHERS: set[asyncio.Task[None]] = set()
 
 
-def _watcher_done(task: asyncio.Task[None]) -> None:
+def _watcher_done(task: asyncio.Task[None], *, redact: bool = False) -> None:
     _WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
+        if redact:
+            log.warning("SSH proxy cleanup failed (%s)", type(error).__name__)
+            return
         log.warning(
             "SSH proxy cleanup failed",
             exc_info=(type(error), error, error.__traceback__),
         )
+
+
+def _track_redacted_job(
+    process: asyncio.subprocess.Process, job_handle: JobHandle | None, redact: bool,
+) -> None:
+    # The policy keyword is passed only when on, so the default call is unchanged.
+    if redact:
+        _track_owner_job(process, job_handle, redact=True)
+    else:
+        _track_owner_job(process, job_handle)
 
 
 async def _close_owner_job_when_process_ends(
@@ -338,9 +384,12 @@ async def _close_owner_job_when_process_ends(
         close_process_job(process)
 
 
-def _job_watcher_done(task: asyncio.Task[None]) -> None:
+def _job_watcher_done(task: asyncio.Task[None], *, redact: bool = False) -> None:
     _OWNER_JOB_WATCHERS.discard(task)
     if not task.cancelled() and (error := task.exception()) is not None:
+        if redact:
+            log.debug("SSH owner job watcher failed (%s)", type(error).__name__)
+            return
         log.debug(
             "SSH owner job watcher failed",
             exc_info=(type(error), error, error.__traceback__),
@@ -350,13 +399,15 @@ def _job_watcher_done(task: asyncio.Task[None]) -> None:
 def _track_owner_job(
     process: asyncio.subprocess.Process,
     job_handle: JobHandle | None,
+    *,
+    redact: bool = False,
 ) -> None:
     if job_handle is None:
         return
     _OWNER_JOBS[id(process)] = job_handle
     watcher = asyncio.create_task(_close_owner_job_when_process_ends(process))
     _OWNER_JOB_WATCHERS.add(watcher)
-    watcher.add_done_callback(_job_watcher_done)
+    watcher.add_done_callback(partial(_job_watcher_done, redact=redact))
 
 
 def ssh_process_env(
@@ -383,10 +434,41 @@ def _redirected_environment(
     return redirected_ssh_env(environment, windows=_is_windows())
 
 
+def redaction_kwargs(redact: bool) -> dict[str, bool]:
+    """``create_ssh_subprocess`` keywords for a redaction policy.
+
+    Empty when off, so default-policy callers pass exactly what they did
+    before the policy existed.
+    """
+    return {"redact_diagnostics": True} if redact else {}
+
+
 async def create_ssh_subprocess(
-    *args: str, config: SSHConfig, **kwargs: Any,
+    *args: str, config: SSHConfig, redact_diagnostics: bool = False, **kwargs: Any,
 ) -> asyncio.subprocess.Process:
-    """Launch SSH, owning any Windows native proxy outside OpenSSH's child spawn."""
+    """Launch SSH, owning any Windows native proxy outside OpenSSH's child spawn.
+
+    ``redact_diagnostics`` (default off) keeps the launch value-free end to
+    end: a launch failure raises :class:`RedactedSSHLaunchError` naming only
+    the exception type, and the Windows proxy broker -- nested ProxyJump hops
+    included -- and its watchers log exit codes and exception type names
+    only, never proxy stderr, profile, destination or traceback.
+    """
+    if not redact_diagnostics:
+        return await _launch_ssh(args, config, kwargs, redact=False)
+    failure = "Exception"
+    try:
+        return await _launch_ssh(args, config, kwargs, redact=True)
+    except Exception as exc:  # noqa: BLE001 - re-raised value-free below
+        failure = type(exc).__name__
+    # Raised outside the handler, so the withheld error is neither chained
+    # nor carried as context.
+    raise RedactedSSHLaunchError(failure)
+
+
+async def _launch_ssh(
+    args: Sequence[str], config: SSHConfig, kwargs: dict[str, Any], *, redact: bool,
+) -> asyncio.subprocess.Process:
     route: JumpRoute | None = None
     if _is_windows():
         args, config = await prepare_windows_launch(
@@ -397,12 +479,12 @@ async def create_ssh_subprocess(
             config, kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
             environment=_redirected_environment(config, kwargs.get("env")),
         )
-    return await _create_prepared_ssh(args, config, route, kwargs)
+    return await _create_prepared_ssh(args, config, route, kwargs, redact=redact)
 
 
 async def _create_prepared_ssh(
     args: Sequence[str], config: SSHConfig, route: JumpRoute | None,
-    kwargs: dict[str, Any],
+    kwargs: dict[str, Any], *, redact: bool = False,
 ) -> asyncio.subprocess.Process:
     kwargs["env"] = _redirected_environment(config, kwargs.get("env"))
     proxy = getattr(config, "proxy_command", None)
@@ -417,7 +499,7 @@ async def _create_prepared_ssh(
         process, job_handle = await spawn_in_kill_on_close_job(
             *args, **ssh_subprocess_kwargs(**kwargs)
         )
-        _track_owner_job(process, job_handle)
+        _track_redacted_job(process, job_handle, redact)
         return process
     shell = await _resolve_shell(kwargs.get("executable") or args[0])
     if route is not None:
@@ -431,6 +513,8 @@ async def _create_prepared_ssh(
         raise ValueError("SSH proxy command is empty")
     capability = secrets.token_hex(32)
     broker_options: dict[str, Any] = {"cwd": kwargs.get("cwd"), "capability": capability}
+    if redact:
+        broker_options["redact_diagnostics"] = True
     if route is not None:
         broker_options["ssh_route"] = route
     broker = _ProxyBroker(command, kwargs.get("env"), **broker_options)
@@ -440,14 +524,14 @@ async def _create_prepared_ssh(
             *_broker_args(args, _client_command(port, capability, shell=shell is not None)),
             **ssh_subprocess_kwargs(**kwargs),
         )
-        _track_owner_job(process, job_handle)
+        _track_redacted_job(process, job_handle, redact)
     except BaseException:
         await broker.close()
         raise
     register_process_cleanup(process, broker.close)
     watcher = asyncio.create_task(_watch_process(process))
     _WATCHERS.add(watcher)
-    watcher.add_done_callback(_watcher_done)
+    watcher.add_done_callback(partial(_watcher_done, redact=redact))
     return process
 
 

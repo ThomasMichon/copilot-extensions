@@ -30,7 +30,7 @@ from .config_sources import SSHConfig
 from .forward import build_forward_ssh_args
 from .locks import process_identity
 from .process import run_process_cleanup, terminate_ssh_process_tree
-from .proxy import create_ssh_subprocess, ssh_process_env
+from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
 
 log = logging.getLogger("ssh-manager.relay")
 
@@ -244,6 +244,7 @@ class SupervisedRelayForward:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
+                **redaction_kwargs(self._redact),
             )
             self._proc = proc
             self._notify_pid_change()
