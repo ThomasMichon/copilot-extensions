@@ -26,7 +26,7 @@ import logging
 import os
 import threading
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
-from typing import Any, NoReturn, TypeVar
+from typing import Any, NoReturn, TypeVar, cast
 
 _T = TypeVar("_T")
 
@@ -170,19 +170,36 @@ async def redacted_call(
     """
     if not enabled:
         return await awaitable
-    error: Exception
+    if isinstance(awaitable, asyncio.Future) and awaitable.done():
+        # Inspect a finished future without raising its stored exception:
+        # raising it here would chain whatever this frame's callers are
+        # handling onto that stored object, which asyncio may still report
+        # (an outstanding task at shutdown) after this exit has left.
+        failure = None if awaitable.cancelled() else awaitable.exception()
+        if not isinstance(failure, Exception):
+            return cast(_T, awaitable.result())
+        _raise_detached(_exit_error(failure, stage, passthrough, redacted))
     try:
         return await awaitable
-    except RedactedSSHConnectionError as exc:
-        error = exc._clone() if redacted is None else redacted(exc.error_type)
-    except passthrough as exc:
-        error = _value_free_copy(exc)
     except Exception as exc:  # noqa: BLE001 - re-raised value-free below
-        error = (
-            redacted(type(exc).__name__) if redacted is not None
-            else RedactedSSHConnectionError(stage, type(exc).__name__)
-        )
+        error = _exit_error(exc, stage, passthrough, redacted)
     _raise_detached(error)
+
+
+def _exit_error(
+    exc: Exception,
+    stage: str,
+    passthrough: tuple[type[Exception], ...],
+    redacted: Callable[[str], RedactedSSHConnectionError] | None,
+) -> Exception:
+    """The value-free exception an exit raises in place of ``exc``."""
+    if isinstance(exc, RedactedSSHConnectionError):
+        return exc._clone() if redacted is None else redacted(exc.error_type)
+    if passthrough and isinstance(exc, passthrough):
+        return _value_free_copy(exc)
+    if redacted is not None:
+        return redacted(type(exc).__name__)
+    return RedactedSSHConnectionError(stage, type(exc).__name__)
 
 
 def _value_free_copy(exc: Exception) -> Exception:

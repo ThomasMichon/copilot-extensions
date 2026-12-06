@@ -10,6 +10,7 @@ value or leave an unawaited coroutine behind when the policy is on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import sys
@@ -301,3 +302,58 @@ async def test_cancelling_a_redacted_exit_waits_for_its_body_to_settle() -> None
         await caller
 
     assert isolated.settled
+
+
+class _ShutdownCleanup:
+    def __init__(self, started: asyncio.Event) -> None:
+        self._redact = True
+        self._started = started
+
+    @redacted_exit("shutdown cleanup")
+    async def run(self) -> None:
+        self._started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Fail only after the cancelled waiter is waiting on this body again,
+            # so the waiter always reads the finished failure.
+            for _ in range(3):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(0)
+            raise RuntimeError(f"cleanup failed: {SECRET}") from None
+
+
+def test_runner_shutdown_never_reports_a_waiting_callers_exception() -> None:
+    # The runner cancels both the waiter and the cleanup body, the body fails,
+    # the waiter reads that failure inside its secret-bearing handler, and the
+    # runner then reports the body task's stored exception.
+    reports: list[dict[str, Any]] = []
+    waiters: list[asyncio.Task[None]] = []
+
+    async def waiter(cleanup: _ShutdownCleanup) -> None:
+        try:
+            raise RuntimeError(f"caller is handling {SECRET}")
+        except RuntimeError:
+            await cleanup.run()
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: reports.append(context))
+        started = asyncio.Event()
+        waiters.append(loop.create_task(waiter(_ShutdownCleanup(started))))
+        await started.wait()
+
+    asyncio.run(main())
+
+    reported = [context["exception"] for context in reports if context.get("exception")]
+    assert len(reported) == 2, "the runner reports the waiter and the cleanup body"
+    links: list[BaseException] = []
+    for exc in reported:
+        link: BaseException | None = exc
+        while link is not None and link not in links:
+            links.append(link)
+            link = link.__cause__ or link.__context__
+    text = "\n".join([*(repr(link) for link in links), *(
+        "".join(traceback.format_exception(exc)) for exc in reported
+    )])
+    assert SECRET not in text
