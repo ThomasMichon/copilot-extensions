@@ -22,7 +22,10 @@ the far side's machine id, which is mandatory: a far side without a readable,
 well-formed machine id cannot launch a Host. A transport rebuilt from an
 endpoint refuses, as inconclusive, to inspect through an alias that now
 resolves elsewhere, or that reaches a different machine id, home or Host
-directory. Once verified, the identity is never trusted across connections:
+directory. The far side is verified once per transport, single-flight, and
+the identity stored first is immutable: a concurrent or later reply naming
+another machine is refused, never stored. Once verified, the identity is
+never trusted across connections:
 every later command carries :func:`~.ssh_remote_scripts.identity_guard`, which re-checks the
 machine id and home in the same remote invocation, so neither a replacement
 ControlMaster nor a fresh per-command connection (when ssh-manager cannot
@@ -82,11 +85,12 @@ from .ssh_destination import (
     SshDestinationError,
     SshEndpointError,
     SshTransportError,
+    checked_pin_options,
     checked_remote_path,
     machine_id_of,
-    option_keyword,
     parse_destination,
     pinned_config,
+    recorded_destination,
     remote_failure,
     safe_token,
     strict_port,
@@ -192,8 +196,10 @@ class MeshSshTransport:
         self._reverse_forwards = list(reverse_forwards or [])
         if any(relay_spec_port(spec) is None for spec in self._reverse_forwards):
             raise ValueError("mesh SSH Session Host reverse forwards must be relay specs")
-        self._home_dir: str | None = None
-        self._machine_id: str | None = None
+        #: ``(home, machine id)`` the far side reported first; stored once and
+        #: never replaced (see :meth:`_establish`).
+        self._identity: tuple[str, str] | None = None
+        self._establish_lock = asyncio.Lock()
         self._cleanup = DeferredCleanup()
         #: Launch directory, recorded in the endpoint for restart-time spawners.
         self.remote_dir: str | None = None
@@ -230,10 +236,28 @@ class MeshSshTransport:
     async def _run_until(
         self, command: str, deadline: float, *, input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
-        await self._pin_destination()
-        if self._machine_id is None:
-            await self._read_home(deadline)
+        await self._establish(deadline)
         return await self._exec(command, deadline, input_bytes=input_bytes, guarded=True)
+
+    async def _establish(self, deadline: float) -> tuple[str, str]:
+        """Pin the destination and verify the far side, once per transport.
+
+        Single-flight: concurrent first uses wait for one verification instead
+        of each reading the far side, so two connections that reach different
+        machines cannot both become "the" identity. The identity stored first
+        is immutable for the transport's lifetime; a caller that waited uses
+        it, and its command is refused by the identity guard if its own
+        connection reaches another machine. A failed verification stores
+        nothing, so the next caller verifies afresh.
+        """
+        if self._identity is None:
+            async with self._establish_lock:
+                if self._identity is None:
+                    await self._pin_destination()
+                    await self._read_home(deadline)
+        if self._identity is None:  # pragma: no cover -- _read_home stores or raises
+            raise SshDestinationError("the mesh SSH far side was not verified")
+        return self._identity
 
     async def _exec(
         self,
@@ -252,9 +276,10 @@ class MeshSshTransport:
         the machine id and home in the same remote invocation.
         """
         if guarded:
-            if self._machine_id is None or self._home_dir is None:
+            if self._identity is None:
                 raise SshDestinationError("the mesh SSH far side was not verified")
-            command = f"{identity_guard(self._machine_id, self._home_dir)}\n{command}"
+            home, machine_id = self._identity
+            command = f"{identity_guard(machine_id, home)}\n{command}"
         # ensure_connected is idempotent and replaces a dead master, so a
         # long-lived recovery transport keeps working across master loss.
         await self._manager.ensure_connected(self._key, self._source, [])
@@ -306,22 +331,31 @@ class MeshSshTransport:
         return "__EXISTS__" in (out or "")
 
     async def _pin_destination(self) -> None:
-        """Resolve the alias once and pin its destination on every connection."""
+        """Resolve the alias once and pin its destination on every connection.
+
+        A rebuilt transport pins the destination its endpoint recorded (the
+        resolved one must match it, see :class:`PinnedProfileSource`), so its
+        exported config derives from the single recorded copy.
+        """
         if self._pinned:
             return
         await asyncio.to_thread(self._source.get_ssh_config)
-        self._config = pinned_config(self._config, self._source.destination)
+        destination = self._expected if self._expected is not None else self._source.destination
+        self._config = pinned_config(self._config, destination)
         self._key = _transport_key(self._config)
         self._pinned = True
 
     async def home_dir(self, *, timeout: float = _HOME_TIMEOUT) -> str:
-        """The far-side home; a rebuilt transport also verifies the machine."""
-        if self._home_dir is not None:
-            return self._home_dir
+        """The far-side home; a rebuilt transport also verifies the machine.
+
+        Verified once (see :meth:`_establish`); later calls return the home
+        stored first without reading the far side again.
+        """
+        if self._identity is not None:
+            return self._identity[0]
 
         async def body(deadline: float) -> str:
-            await self._pin_destination()
-            return await self._read_home(deadline)
+            return (await self._establish(deadline))[0]
 
         return await self._bounded("home check", timeout, body)
 
@@ -329,7 +363,10 @@ class MeshSshTransport:
         """Read the far-side home and machine id; verify them when rebuilt.
 
         The reply becomes the identity every later command re-checks through
-        :func:`~.ssh_remote_scripts.identity_guard`.
+        :func:`~.ssh_remote_scripts.identity_guard`. It is stored only when
+        none is: a reply differing from the stored identity is refused
+        (value-free) and never replaces it. Called only from
+        :meth:`_establish`, which serializes first use.
 
         Both are validated exactly as printed: a leading space makes the home
         relative, a trailing space is kept, and only one trailing ``/`` is
@@ -369,8 +406,13 @@ class MeshSshTransport:
                     "the mesh SSH alias now reaches a machine with a different "
                     "machine id than the recorded Session Host's"
                 )
-        self._home_dir = home
-        self._machine_id = machine_id
+        identity = (home, machine_id)
+        if self._identity is not None and self._identity != identity:
+            raise SshDestinationError(
+                "the mesh SSH far side differs from the identity this transport "
+                "verified first"
+            )
+        self._identity = identity
         return home
 
     async def push_file(
@@ -466,11 +508,11 @@ class MeshSshTransport:
 
     def destination(self) -> dict[str, str]:
         """The pinned destination plus far-side machine id, once both are known."""
-        if not self._pinned or self._machine_id is None:
+        if not self._pinned or self._identity is None:
             return {}
         if self._expected is not None:
             return dict(self._expected)
-        return {**self._source.destination, MACHINE_ID_KEY: self._machine_id}
+        return {**self._source.destination, MACHINE_ID_KEY: self._identity[1]}
 
     def endpoint_extra(self) -> dict[str, Any]:
         extra: dict[str, Any] = {"mesh_host": self.host_alias}
@@ -740,30 +782,34 @@ def _endpoint_text(value: object, field: str) -> str | None:
 
 #: Endpoint ``ssh`` fields outside the supported profile surface.
 _UNSUPPORTED_ENDPOINT_FIELDS = ("hostname", "identity_file", "proxy_command")
-#: The only ``-o`` options a mesh endpoint records: the destination pins.
-_PIN_KEYWORDS = frozenset({"hostname", "port", "hostkeyalias"})
 
 
 def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     """The transport fields of a ``kind="ssh"`` endpoint, strictly validated.
 
-    Raises :class:`SshEndpointError` (inconclusive, a ``ValueError`` too)
-    naming the malformed field, never its value.
+    The recorded ``ssh_destination`` is the single source of the machine: it
+    is parsed here, ``ssh.user`` and an explicit ``ssh.port`` (which precede
+    the ``-o`` pins on the command line) must agree with it, and the
+    serialized pins must be exactly the ones it derives (see
+    :func:`.checked_pin_options`). Raises :class:`SshEndpointError`
+    (inconclusive, a ``ValueError`` too) naming the malformed field, never
+    its value.
     """
     if not isinstance(endpoint, Mapping) or endpoint.get("kind") != "ssh":
         raise SshEndpointError("endpoint is not a mesh SSH Session Host endpoint")
+    destination = recorded_destination(endpoint.get("ssh_destination"))
     ssh = endpoint.get("ssh")
     if not isinstance(ssh, Mapping):
         raise SshEndpointError("the mesh SSH endpoint field ssh is malformed")
     if not ssh_token(ssh.get("host_alias")):
         raise SshEndpointError("the mesh SSH endpoint field ssh.host_alias is malformed")
     user = ssh.get("user")
-    if user is not None and not ssh_token(user):
+    if not ssh_token(user) or user != destination["user"]:
         raise SshEndpointError("the mesh SSH endpoint field ssh.user is malformed")
     port = ssh.get("port")
     if port is not None:
         port = strict_port(port)
-        if port is None:
+        if port is None or str(port) != destination["port"]:
             raise SshEndpointError("the mesh SSH endpoint field ssh.port is malformed")
     forwards = endpoint.get("reverse_forwards")
     if forwards is None:
@@ -778,12 +824,7 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     for name in _UNSUPPORTED_ENDPOINT_FIELDS:
         if ssh.get(name) is not None:
             raise SshEndpointError(f"the mesh SSH endpoint field ssh.{name} is malformed")
-    options = ssh.get("extra_options")
-    if options is not None and (
-        not isinstance(options, Mapping)
-        or any(option_keyword(key) not in _PIN_KEYWORDS for key in options)
-    ):
-        raise SshEndpointError("the mesh SSH endpoint field ssh.extra_options is malformed")
+    checked_pin_options(ssh.get("extra_options"), destination)
     return {
         "host_alias": str(ssh["host_alias"]),
         "user": user,
@@ -791,7 +832,7 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
         "config_file": _endpoint_text(ssh.get("config_file"), "ssh.config_file"),
         "reverse_forwards": list(forwards),
         "remote_dir": remote_dir or None,
-        "expected_destination": endpoint.get("ssh_destination"),
+        "expected_destination": destination,
     }
 
 
@@ -803,11 +844,12 @@ def ssh_transport_from_endpoint(
     Every connection field is validated here: a wrongly typed or out-of-range
     alias, user, port (an ``int``, not ``bool``, or a canonical decimal string
     in ``1..65535``), config file, relay spec or Host directory raises
-    :class:`SshEndpointError`, which is inconclusive. The transport only
-    connects to the destination the endpoint recorded; a missing destination
-    record, a missing Host directory or any drift surfaces as
-    :class:`SshDestinationError` on first use, so recovery classifies it as
-    inconclusive too.
+    :class:`SshEndpointError`, which is inconclusive, as does a missing or
+    malformed destination record or serialized pins that disagree with it.
+    The transport only connects to the destination the endpoint recorded and
+    derives its pins from that record; a missing Host directory or any drift
+    surfaces as :class:`SshDestinationError` on first use, so recovery
+    classifies it as inconclusive too.
     """
     fields = _endpoint_fields(endpoint)
     transport = MeshSshTransport(

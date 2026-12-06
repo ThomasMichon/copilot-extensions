@@ -309,6 +309,53 @@ def pin_options(destination: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def _malformed_endpoint(field: str) -> SshEndpointError:
+    return SshEndpointError(f"the mesh SSH endpoint field {field} is malformed")
+
+
+def recorded_destination(value: object) -> dict[str, str]:
+    """The endpoint's recorded ``ssh_destination`` (see :func:`parse_destination`).
+
+    A missing or malformed record raises a value-free :class:`SshEndpointError`.
+    """
+    destination = parse_destination(value)
+    if destination is None:
+        raise _malformed_endpoint("ssh_destination")
+    return destination
+
+
+def checked_pin_options(options: object, destination: Mapping[str, str]) -> dict[str, str]:
+    """The destination pins, derived from ``destination``, once ``options`` agrees.
+
+    An endpoint serializes its pins in ``ssh.extra_options`` for generic
+    readers, but they duplicate ``ssh_destination``. Every mesh consumer uses
+    the pins this returns, derived from the recorded destination, never the
+    stored copy. The stored copy must still be exactly that pin map: each of
+    the derived pins present once in any letter case (OpenSSH matches option
+    names case-insensitively and keeps the first value, so ``hostname`` beside
+    ``HostName`` is ambiguous), as a single-line string equal to the derived
+    value, and no other option. Anything else raises a value-free
+    :class:`SshEndpointError`; a stored pin naming another machine than the
+    recorded destination is refused, never followed.
+    """
+    derived = pin_options(destination)
+    expected = {option.casefold(): value for option, value in derived.items()}
+    if not isinstance(options, Mapping):
+        raise _malformed_endpoint("ssh.extra_options")
+    stored: dict[str, str] = {}
+    for key, value in options.items():
+        keyword = option_keyword(key)
+        if (
+            keyword is None or keyword in stored or keyword not in expected
+            or not isinstance(value, str) or any(char in value for char in "\0\r\n")
+        ):
+            raise _malformed_endpoint("ssh.extra_options")
+        stored[keyword] = value
+    if stored != expected:
+        raise _malformed_endpoint("ssh.extra_options")
+    return derived
+
+
 def supported_profile(resolved: SSHConfig, requested: SSHConfig) -> bool:
     """Whether a profile source returned only what the transport supports.
 
@@ -427,7 +474,11 @@ class PinnedProfileSource:
                     "the mesh SSH profile no longer resolves to the recorded "
                     f"Session Host machine (changed: {', '.join(changed)})"
                 )
-        pinned = pinned_config(config, destination)
+        # A rebuilt transport's connections derive their pins from the one
+        # recorded destination (equal to the resolved one, see above).
+        pinned = pinned_config(
+            config, self._expected if self._expected is not None else destination,
+        )
         self.destination = destination
         return replace(
             pinned,

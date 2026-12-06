@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import shlex
@@ -956,6 +957,33 @@ _DROP = object()
         ("ssh.extra_options", {"Host Name": "machine-b.example"}, "ssh.extra_options"),
         ("ssh.extra_options", ["HostName"], "ssh.extra_options"),
         ("ssh.extra_options", "HostName=machine-b.example", "ssh.extra_options"),
+        # The serialized pins must be exactly those the recorded destination
+        # derives: a second machine, a missing, malformed, duplicated or
+        # non-string pin is refused rather than followed.
+        ("ssh.extra_options.HostName", "machine-b.example", "ssh.extra_options"),
+        ("ssh.extra_options.HostName", "MACHINE-A.example", "ssh.extra_options"),
+        ("ssh.extra_options.Port", _DROP, "ssh.extra_options"),
+        ("ssh.extra_options.HostName", _DROP, "ssh.extra_options"),
+        ("ssh.extra_options.Port", "x", "ssh.extra_options"),
+        ("ssh.extra_options.Port", "2222", "ssh.extra_options"),
+        ("ssh.extra_options.Port", 22, "ssh.extra_options"),
+        ("ssh.extra_options.hostname", "machine-a.example", "ssh.extra_options"),
+        ("ssh.extra_options.hostname", "machine-b.example", "ssh.extra_options"),
+        ("ssh.extra_options.HostKeyAlias", "machine-b.example", "ssh.extra_options"),
+        ("ssh.extra_options.HostName", "machine-a.example\nPort 2222", "ssh.extra_options"),
+        ("ssh.extra_options", {}, "ssh.extra_options"),
+        ("ssh.extra_options", _DROP, "ssh.extra_options"),
+        ("ssh.extra_options", None, "ssh.extra_options"),
+        # ``user@alias`` and ``-p`` precede the pins, so both must agree with
+        # the recorded destination; the record itself is mandatory.
+        ("ssh.user", _DROP, "ssh.user"), ("ssh.user", None, "ssh.user"),
+        ("ssh.user", "v", "ssh.user"), ("ssh.port", 2222, "ssh.port"),
+        ("ssh.port", "2222", "ssh.port"),
+        ("ssh_destination", _DROP, "ssh_destination"),
+        ("ssh_destination", None, "ssh_destination"),
+        ("ssh_destination.machine_id", _DROP, "ssh_destination"),
+        ("ssh_destination.port", "0022", "ssh_destination"),
+        ("ssh_destination", ["machine-b.example", "22"], "ssh_destination"),
         ("reverse_forwards", "4100:127.0.0.1:4100", "reverse_forwards"),
         ("reverse_forwards", [4100], "reverse_forwards"),
         ("reverse_forwards", ["4100:0.0.0.0:4100"], "reverse_forwards"),
@@ -987,8 +1015,8 @@ def test_a_non_object_endpoint_is_inconclusive(endpoint: Any) -> None:
 
 @pytest.mark.parametrize(
     ("path", "value", "port"),
-    [("ssh.port", 2222, 2222), ("ssh.port", "2222", 2222), ("ssh.port", None, None),
-     ("reverse_forwards", None, None), ("ssh.user", None, None)],
+    [("ssh.port", 22, 22), ("ssh.port", "22", 22), ("ssh.port", None, None),
+     ("reverse_forwards", None, None)],
 )
 def test_well_formed_endpoint_fields_are_accepted(
     path: str, value: Any, port: int | None,
@@ -1129,6 +1157,10 @@ def _secret_failures() -> list[Any]:
         pytest.param(asyncio.TimeoutError(_SECRET_FAILURE), id="asyncio-timeout"),
         pytest.param(ValueError(_SECRET_FAILURE), id="value-error"),
     ]
+
+
+#: Index of the home check in :func:`_operations`.
+_HOME_OPERATION = 3
 
 
 async def _operations(
@@ -1504,9 +1536,13 @@ class _SlowCleanupManager(_ScriptedManager):
 
     CLEANUP = 0.5
 
-    def __init__(self) -> None:
+    def __init__(self, *, answer_home: bool = False) -> None:
         super().__init__({"$HOME": HOME_REPLY})
         self.reaped = 0
+        #: Answer the unguarded home/machine-id read instead of hanging.
+        self.answer_home = answer_home
+        self.home_reads_in_flight = 0
+        self.max_home_reads_in_flight = 0
 
     async def _reap(self) -> None:
         await asyncio.sleep(self.CLEANUP)
@@ -1516,7 +1552,17 @@ class _SlowCleanupManager(_ScriptedManager):
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None,
     ) -> SimpleNamespace:
+        home_read = HOME_END_MARKER in command and _split_guard(command)[0] is None
+        if home_read and self.answer_home:
+            return await super().exec_command(
+                name, command, timeout=timeout, input_bytes=input_bytes,
+            )
         self.commands.append((name, command, input_bytes))
+        if home_read:
+            self.home_reads_in_flight += 1
+            self.max_home_reads_in_flight = max(
+                self.max_home_reads_in_flight, self.home_reads_in_flight,
+            )
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
@@ -1527,11 +1573,50 @@ class _SlowCleanupManager(_ScriptedManager):
                 except asyncio.CancelledError:
                     pass
             raise
+        finally:
+            if home_read:
+                self.home_reads_in_flight -= 1
         raise AssertionError("unreachable")
 
 
 @pytest.mark.asyncio
 async def test_the_deadline_holds_while_a_cancelled_ssh_is_reaped(tmp_path: Path) -> None:
+    manager = _SlowCleanupManager(answer_home=True)
+    transport = _transport(manager)
+    loop = asyncio.get_running_loop()
+    assert await transport.home_dir() == "/home/u"
+    # Every operation of the verified transport runs its own far-side command
+    # (the home check alone answers from the verified identity).
+    operations = [
+        operation for index, operation in enumerate(await _operations(transport, tmp_path, 0.2))
+        if index != _HOME_OPERATION
+    ]
+
+    for operation in operations:
+        started = loop.time()
+        with pytest.raises(SshTransportError, match="timed out") as caught:
+            await operation()
+        # Back at the deadline, not after the 0.5 s reap.
+        assert loop.time() - started < 0.2 + 0.15
+        _assert_value_free(caught.value)
+    # At least the last reap is still running in the background.
+    assert len(manager.commands) == 1 + len(operations)
+    assert manager.reaped < len(operations)
+    assert transport._cleanup.pending >= 1
+
+    # The transport owns the unfinished cleanup and finishes it on close.
+    await transport.aclose(timeout=5)
+    assert manager.reaped == len(operations)
+    assert transport._cleanup.pending == 0
+
+
+@pytest.mark.asyncio
+async def test_first_use_deadlines_hold_while_a_cancelled_verification_is_reaped(
+    tmp_path: Path,
+) -> None:
+    # The far side never answers the first-use read: each operation gives up
+    # at its own deadline, whether it was verifying or waiting for the
+    # verification still being reaped, and two never read concurrently.
     manager = _SlowCleanupManager()
     transport = _transport(manager)
     loop = asyncio.get_running_loop()
@@ -1540,17 +1625,13 @@ async def test_the_deadline_holds_while_a_cancelled_ssh_is_reaped(tmp_path: Path
         started = loop.time()
         with pytest.raises(SshTransportError, match="timed out") as caught:
             await operation()
-        # Back at the deadline, not after the 0.5 s reap.
         assert loop.time() - started < 0.2 + 0.15
         _assert_value_free(caught.value)
-    # At least the last reap is still running in the background.
-    operations = len(await _operations(transport, tmp_path))
-    assert len(manager.commands) == operations and manager.reaped < operations
-    assert transport._cleanup.pending >= 1
+    assert manager.commands and manager.max_home_reads_in_flight == 1
+    assert transport.destination() == {}
 
-    # The transport owns the unfinished cleanup and finishes it on close.
     await transport.aclose(timeout=5)
-    assert manager.reaped == operations
+    assert manager.reaped == len(manager.commands)
     assert transport._cleanup.pending == 0
 
 
@@ -2084,6 +2165,116 @@ async def test_a_verified_transport_never_runs_on_a_replacement_machine(
     assert len(manager.refused) == 5 and manager.refused[:2] == ["touch x", "sh -s"]
     assert all(guard == identity_guard(MACHINE_ID, "/home/u") for guard in manager.guards)
     assert [c for _n, c, _i in manager.commands].count("echo first") == 1
+
+
+#: The ``(machine id, home)`` the calling flow's connection reaches. A context
+#: variable, not the task name: bounded operations run in inner tasks, which
+#: inherit their creator's context.
+_REACHES: contextvars.ContextVar[tuple[str, str]] = contextvars.ContextVar("_REACHES")
+
+
+async def _reaching(machine: tuple[str, str], operation: Any) -> Any:
+    _REACHES.set(machine)
+    return await operation()
+
+
+class _TwoMachineManager(_ScriptedManager):
+    """Each caller's connection reaches its own machine behind the same routing.
+
+    The machine comes from :data:`_REACHES`; the far-side home/machine-id read
+    blocks until ``release`` is set, so concurrent first uses overlap.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.home_reads: list[str] = []
+
+    async def exec_command(
+        self, name: str, command: str, *, timeout: float = 60.0,
+        input_bytes: bytes | None = None,
+    ) -> SimpleNamespace:
+        machine_id, home = _REACHES.get()
+        if HOME_END_MARKER in command and _split_guard(command)[0] is None:
+            self.home_reads.append(machine_id)
+            await self.release.wait()
+            self.commands.append((name, command, input_bytes))
+            return SimpleNamespace(exit_code=0, stdout=_home(home, machine_id), stderr="")
+        self.far_side = (machine_id, home)
+        return await super().exec_command(
+            name, command, timeout=timeout, input_bytes=input_bytes,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other",
+    [pytest.param(("f" * 32, "/home/u"), id="other-machine"),
+     pytest.param((MACHINE_ID, "/home/v"), id="other-home")],
+)
+async def test_concurrent_first_uses_store_exactly_one_identity(
+    other: tuple[str, str],
+) -> None:
+    manager = _TwoMachineManager()
+    transport = _transport(manager)
+
+    first = asyncio.create_task(
+        _reaching((MACHINE_ID, "/home/u"), lambda: transport.run("touch a")),
+    )
+    second = asyncio.create_task(_reaching(other, lambda: transport.run("touch b")))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    manager.release.set()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+
+    # One verification served both callers: the identity stored first is the
+    # only one, and the call whose connection reached another machine was
+    # stopped by the guard before its command ran.
+    assert manager.home_reads == [MACHINE_ID]
+    assert results[0] == (0, "", "")
+    assert isinstance(results[1], SshDestinationError)
+    assert "different machine or home" in str(results[1])
+    _assert_value_free(results[1])
+    assert manager.refused == ["touch b"]
+    assert all(guard == identity_guard(MACHINE_ID, "/home/u") for guard in manager.guards)
+    assert transport.destination()["machine_id"] == MACHINE_ID
+    assert await transport.home_dir() == "/home/u"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [pytest.param(_home("/home/u", "f" * 32), id="other-machine"),
+     pytest.param(_home("/home/v"), id="other-home")],
+)
+async def test_a_stored_identity_is_never_replaced(reply: str) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager)
+    assert await transport.home_dir() == "/home/u"
+    manager.replies["$HOME"] = (0, reply)
+    deadline = asyncio.get_running_loop().time() + 5
+
+    # A second far-side read (only _establish reads, once) cannot overwrite it.
+    with pytest.raises(SshDestinationError, match="verified first") as caught:
+        await transport._read_home(deadline)
+
+    _assert_value_free(caught.value)
+    assert await transport.home_dir() == "/home/u"
+    assert transport.destination()["machine_id"] == MACHINE_ID
+
+
+@pytest.mark.asyncio
+async def test_a_failed_first_verification_stores_nothing() -> None:
+    manager = _ScriptedManager({"$HOME": (1, "")})
+    transport = _transport(manager)
+    with pytest.raises(SshRemoteError):
+        await transport.run("touch x")
+    assert transport.destination() == {}
+
+    manager.replies["$HOME"] = HOME_REPLY
+    assert await transport.run("touch x") == (0, "", "")
+    assert transport.destination()["machine_id"] == MACHINE_ID
+    assert [c for _n, c, _i in manager.commands].count("touch x") == 1
 
 
 @pytest.mark.asyncio
