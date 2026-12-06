@@ -152,6 +152,10 @@ class PullResult:
     """
     draft: bool | None = None
     """Provider-observed native draft state, or None when not reported."""
+    target_project: str = ""
+    target_repository: str = ""
+    """Provider-reported project/repository the response names, when reported
+    (Azure DevOps reads a PR by organization and number alone)."""
 @runtime_checkable
 class PRProvider(Protocol):
     """Protocol every PR provider implements."""

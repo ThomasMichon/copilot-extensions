@@ -111,6 +111,15 @@ def _require_linked_checkout(checkout: Path, anchor: Path) -> str:
     return head
 
 
+def _absent(path: Path) -> bool:
+    """Only a missing path is absent; any other ``lstat`` error propagates."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _receiving_repo(
     record: WorktreeRecord, config: cfg.Config, *, retired: bool = False,
 ) -> cfg.RepoConfig | None:
@@ -137,7 +146,7 @@ def _receiving_repo(
     ):
         return None
     if retired:
-        if record.worktree_id == "@anchor" or os.path.lexists(checkout):
+        if record.worktree_id == "@anchor" or not _absent(checkout):
             return None
     elif record.worktree_id != "@anchor" and not (checkout / ".git").is_file():
         return None
@@ -211,6 +220,66 @@ def _within(path: Path, root: Path) -> bool:
         return False
 
 
+def _live_roots(config: cfg.Config) -> list[Path]:
+    """Anchors and effective worktree roots of every locally registered project.
+
+    Raises when the registry or any project's configuration is unreadable, so
+    an unknown live namespace never reads as "outside every namespace".
+    """
+    from .allocation_link_discovery import registered_projects
+
+    configs = [config] + [
+        cfg.load_project_config(name, include_control_plane_related_pr=False)
+        for name in sorted(registered_projects() - {config.repo_name})
+    ]
+    return [
+        Path(root).expanduser()
+        for loaded in configs for repo in loaded.repos.values()
+        for root in (repo.anchor, repo.worktree_root) if root
+    ]
+
+
+#: Per-anchor registration inventory, reused while the stat fingerprint of
+#: Git's own ``worktrees/*/gitdir`` files is unchanged.
+_INVENTORY: dict[Path, tuple[tuple[tuple[str, int, int], ...], frozenset[str]]] = {}
+
+
+def _registered_checkouts(anchor: Path) -> frozenset[str]:
+    """Checkouts Git registers for *anchor*, read from its validated Git directory.
+
+    Reads the same ``<common>/worktrees/<name>/gitdir`` files ``git worktree
+    list`` reports (stale, prunable entries included) without starting Git, so
+    nothing here can stall a caller that holds a record lock. Raises when the
+    anchor is no longer a Git root or an entry is unreadable.
+    """
+    common = _git_directory(anchor)
+    admin = common / "worktrees"
+    try:
+        names = sorted(entry.name for entry in os.scandir(admin))
+    except FileNotFoundError:
+        names = []
+    markers = [admin / name / "gitdir" for name in names]
+    stats = [marker.stat() for marker in markers]
+    fingerprint = tuple(
+        (name, stat.st_mtime_ns, stat.st_size) for name, stat in zip(names, stats)
+    )
+    cached = _INVENTORY.get(common)
+    if cached is not None and cached[0] == fingerprint:
+        return cached[1]
+    registered: set[str] = set()
+    for marker in markers:
+        text = marker.read_text(encoding="utf-8").strip()
+        if not text:
+            raise ValueError("Git worktree registration has an empty gitdir")
+        target = Path(text)
+        if not target.is_absolute():
+            target = marker.parent / target
+        registered.add(os.path.normcase(str(target.resolve().parent)))
+    inventory = frozenset(registered)
+    _INVENTORY[common] = fingerprint, inventory
+    return inventory
+
+
 def retired_matches(record: WorktreeRecord, config: cfg.Config) -> bool:
     """Prove an original checkout outside today's root that is already gone.
 
@@ -218,8 +287,9 @@ def retired_matches(record: WorktreeRecord, config: cfg.Config) -> bool:
     removed so :func:`matches` has no Git checkout left to prove. Accept it
     only when the actual local ledger still matches, nothing exists at the
     recorded path (not even a link), the path is named for the worktree id,
-    lies in no configured live namespace, and the receiving anchor's Git no
-    longer registers it (``git worktree prune`` drops stale entries).
+    lies in no locally registered project's live namespace, and the receiving
+    anchor's Git no longer registers it (``git worktree prune`` drops stale
+    entries).
     """
     checkout = Path(record.worktree_path)
     if checkout.name != record.worktree_id:
@@ -228,18 +298,13 @@ def retired_matches(record: WorktreeRecord, config: cfg.Config) -> bool:
         repo = _receiving_repo(record, config, retired=True)
         if repo is None:
             return False
-        for other in config.repos.values():
-            for root in (other.anchor, other.worktree_root):
-                if root and _within(checkout, Path(root).expanduser()):
-                    return False
-        registered = git_ops.list_worktree_paths(
-            cwd=repo.anchor, fail_on_error=True, isolated_repository=True,
-        )
+        if any(_within(checkout, root) for root in _live_roots(config)):
+            return False
         target = os.path.normcase(str(checkout.resolve()))
-        return not any(os.path.normcase(str(path.resolve())) == target for path in registered)
+        return target not in _registered_checkouts(Path(repo.anchor))
     except (
         AttributeError, KeyError, TypeError, OSError, ValueError, RuntimeError,
-        cfg.yaml.YAMLError, git_ops.GitError, subprocess.TimeoutExpired,
+        cfg.yaml.YAMLError, git_ops.GitError,
     ):
         return False
 

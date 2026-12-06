@@ -33,13 +33,15 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import re
+from collections.abc import Callable, Iterator
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from . import output, tracking
 from .config import Config
 
 
-def _authority_origin(value: str) -> tuple[str, str, int] | None:
+def _authority_origin(value: str) -> tuple[str, str, int | None] | None:
     """Parse ``value`` (an ``authority_endpoint()`` result OR a tracked PR
     URL) into a comparable ``(scheme, host, port)`` origin triple, or
     ``None`` when it cannot be confidently parsed (no host). Port defaults
@@ -232,7 +234,7 @@ def _tracked_branch_ahead(
     return False
 
 
-def pr_merge_status(record: tracking.WorktreeRecord, repo) -> bool | None:
+def pr_merge_status(record: tracking.WorktreeRecord, repo: Any) -> bool | None:
     """Tri-state merge lookup for ``record.pr`` (the ACTIVE tracked PR) --
     see :func:`_pr_entry_merge_status` for the full contract. ``False`` when
     there is no ``pr`` at all (nothing that could have merged); otherwise
@@ -256,7 +258,7 @@ def pr_merge_status(record: tracking.WorktreeRecord, repo) -> bool | None:
     return _pr_entry_merge_status(pr, repo)
 
 
-def trusted_target(pr, prcfg, fallback: str = ""):
+def trusted_target(pr: Any, prcfg: Any, fallback: str = "") -> tuple[Any, str] | Literal[False] | None:
     """``(provider, slug)`` to read tracked *pr* from, only when the record can be
     trusted to name exactly this PR at the configured authority; ``False`` when no
     PR was ever opened (neither a number nor a repository); ``None`` otherwise
@@ -296,10 +298,11 @@ def trusted_target(pr, prcfg, fallback: str = ""):
             return None
     except Exception:
         return None
-    return provider, slug
+    from .pr_reconcile import require_verified_target
+    return require_verified_target(provider, pr, fallback), slug
 
 
-def pull_for(pr, repo):
+def pull_for(pr: Any, repo: Any) -> Any:
     """The configured provider's view of tracked *pr*: ``(provider, slug, number,
     token, PullResult)``; ``False`` when no PR was ever opened (neither ``number``
     nor ``repo``); ``None`` when it can't be trusted to name exactly this PR at the
@@ -333,11 +336,11 @@ def pull_for(pr, repo):
 
 #: Within one decision (:func:`one_read_per_pr`), each tracked PR is read from the
 #: provider once: a merged head refresh and a base lookup share the same answer.
-_READS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("pr_reads", default=None)
+_READS: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.ContextVar("pr_reads", default=None)
 
 
 @contextlib.contextmanager
-def one_read_per_pr():
+def one_read_per_pr() -> Iterator[None]:
     if _READS.get() is not None:
         yield
         return
@@ -348,7 +351,7 @@ def one_read_per_pr():
         _READS.reset(token)
 
 
-def pr_base_ref(pr, repo) -> str:
+def pr_base_ref(pr: Any, repo: Any) -> str:
     """The branch tracked *pr* targets, from the provider (``dev`` for a repo whose
     PRs land on ``dev`` while its default branch is ``main``); "" when unknown."""
     pulled = pull_for(pr, repo) if pr is not None else None
@@ -358,7 +361,7 @@ def pr_base_ref(pr, repo) -> str:
     return base.removeprefix("refs/heads/")
 
 
-def _pr_entry_merge_status(pr, repo) -> bool | None:
+def _pr_entry_merge_status(pr: Any, repo: Any) -> bool | None:
     """Tri-state merge lookup for a single tracked PR entry: ``True``
     (confirmed merged), ``False`` (confirmed NOT merged -- neither
     ``number`` nor ``repo`` recorded, meaning a PR was never even opened --
@@ -438,7 +441,7 @@ def _pr_entry_merge_status(pr, repo) -> bool | None:
         return None
 
 
-def refresh_merged_head(pr, repo) -> bool:
+def refresh_merged_head(pr: Any, repo: Any) -> bool:
     """Re-read a merged PR's head from the provider before trusting a block.
 
     A record can carry ``state: merged`` with a stale ``head_sha`` (written
@@ -465,7 +468,7 @@ def refresh_merged_head(pr, repo) -> bool:
 
 
 def merged_content_exceeds(
-    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *, cwd: str, repo,
+    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *, cwd: str, repo: Any,
 ) -> bool:
     """:func:`content_exceeds_merged_head_any` for a merged PR, re-reading stale
     recorded merged heads from the provider once (see :func:`refresh_merged_head`)
@@ -483,7 +486,7 @@ def merged_content_exceeds(
     return True
 
 
-def repair_other_tracked_pr_heads(record: tracking.WorktreeRecord, repo) -> None:
+def repair_other_tracked_pr_heads(record: tracking.WorktreeRecord, repo: Any) -> None:
     """Best-effort, authority-validated repair of every OTHER tracked PR's
     missing ``head_sha`` -- not just ``record.pr`` (the active entry).
 
@@ -518,7 +521,7 @@ def repair_other_tracked_pr_heads(record: tracking.WorktreeRecord, repo) -> None
 
 
 def upstream_match_is_trustworthy(
-    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *, cwd: str, repo,
+    record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *, cwd: str, repo: Any,
 ) -> bool:
     """True iff step 1's tree-level upstream match may be trusted without a
     further merged-head check (#4400 fourth + eleventh + twelfth rounds).
@@ -690,7 +693,7 @@ def _cleanup_branch_refs(record: tracking.WorktreeRecord) -> list[tuple[str, str
     could plausibly represent real landed work (merged, or still open/
     unresolved) replaces it.
     """
-    def _confirmed_rejected(pr) -> bool:
+    def _confirmed_rejected(pr: Any) -> bool:
         state = (getattr(pr, "state", "") or "").strip()
         return state not in tracking._PR_NON_TERMINAL and state != "merged"
 
@@ -800,7 +803,7 @@ def content_exceeds_merged_head(
 
 def content_exceeds_merged_head_any(
     record: tracking.WorktreeRecord, content_ref: str | None, upstream: str, *,
-    cwd: str, repo=None,
+    cwd: str, repo: Any = None,
 ) -> bool:
     """True iff ``content_ref`` OR any branch finalize's cleanup will
     force-delete carries commits beyond ITS OWN corresponding PR's merged
@@ -915,11 +918,11 @@ def assert_no_live_pr(
 
 def pr_precondition_recheck(
     record: tracking.WorktreeRecord,
-    repo,
+    repo: Any,
     worktree_path: str,
     anchor: str,
     *,
-    precondition_fn,
+    precondition_fn: Callable[..., Any],
 ) -> str | None:
     """Re-run the dirty-tree guard + full PR-mode precondition (#4400 round
     16). Returns an error message on failure, else ``None``. Shared by

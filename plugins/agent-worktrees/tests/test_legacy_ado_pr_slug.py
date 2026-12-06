@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from agent_worktrees import config as cfg, tracking
+from agent_worktrees import config as cfg, pr_ops, tracking
 from agent_worktrees.finalize_open_pr_gate import assert_no_live_pr
-from agent_worktrees.pr_reconcile import live_target_repo, tracked_pr_slug
-from agent_worktrees.providers import PullResult
+from agent_worktrees.pr_reconcile import (
+    UNTRUSTED_LIVE_TARGET, live_target_repo, require_verified_target, tracked_pr_slug,
+)
+from agent_worktrees.providers import ProviderError, PullResult
+from agent_worktrees.providers import azure_devops
 
-_VS = "https://org.visualstudio.com/Proj/_git/repo/pullrequest/7"
+_ORG = "https://org.visualstudio.com"
+_VS = f"{_ORG}/Proj/_git/repo/pullrequest/7"
 
 
 def _pr(*, url: str, repo: str = "", provider: str = "") -> tracking.PRRecord:
     return tracking.PRRecord(number=7, provider=provider, repo=repo, url=url)
+
+
+def _prcfg(api_base: str = _ORG) -> cfg.PRConfig:
+    return cfg.PRConfig(enabled=True, provider="azure-devops", api_base=api_base)
 
 
 def test_ado_pr_urls_name_the_project_and_repository() -> None:
@@ -30,18 +41,85 @@ def test_ado_pr_url_segments_are_decoded_once() -> None:
     assert tracked_pr_slug(_pr(url=spaced), "repo") == "My Project/my repo"
 
 
-def test_live_reads_use_the_url_slug() -> None:
-    prcfg = cfg.PRConfig(enabled=True, provider="azure-devops")
-    assert live_target_repo(_pr(repo="repo", url=_VS), None, prcfg) == "Proj/repo"
+def test_only_the_url_path_names_the_pr() -> None:
+    assert tracked_pr_slug(_pr(url=f"{_VS}?_a=files&id=9#/pullrequest/9"), "repo") == "Proj/repo"
+    assert tracked_pr_slug(_pr(url=f"{_VS}/"), "repo") == "Proj/repo"
+    hidden = f"{_ORG}/Proj/_git/repo/pullrequest/9?next=/pullrequest/7"
+    assert tracked_pr_slug(_pr(url=hidden), "repo") is None
+
+
+def test_live_reads_use_a_trusted_url_slug() -> None:
+    assert live_target_repo(_pr(repo="repo", url=_VS), None, _prcfg()) == "Proj/repo"
+    assert live_target_repo(_pr(repo="o/r", url=_VS), None, _prcfg()) == "o/r"
+    other_org = _prcfg("https://other.visualstudio.com")
+    assert live_target_repo(_pr(repo="repo", url=_VS), None, other_org) is None
+
+
+def test_untrusted_url_reports_no_live_evidence_without_a_provider_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_read(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("provider must not be queried")
+
+    monkeypatch.setattr("agent_worktrees.pr_observation.configured_snapshot", no_read)
+    config = cfg.Config(srcroot="/s", machine="m", platform="linux", repo_name="ext", repos={})
+    prcfg = _prcfg("https://other.visualstudio.com")
+    result = pr_ops._live_pr_state(None, _pr(repo="repo", url=_VS), config, prcfg=prcfg)
+    assert result == {"live_error": UNTRUSTED_LIVE_TARGET}
+
+
+def _az_show(monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]) -> None:
+    def run_cli(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(azure_devops, "run_cli", run_cli)
+
+
+def test_ado_get_pull_reports_the_response_repository(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = azure_devops.AzureDevOpsProvider()
+    target = {"name": "repo", "project": {"name": "Proj"}}
+    _az_show(monkeypatch, {"status": "completed", "repository": target})
+    pull = provider.get_pull("Proj/repo", 7, api_base=_ORG)
+    assert (pull.target_project, pull.target_repository) == ("Proj", "repo")
+    _az_show(monkeypatch, {"status": "completed", "repository": {"name": 3}})
+    with pytest.raises(ProviderError):
+        provider.get_pull("Proj/repo", 7, api_base=_ORG)
+
+
+@pytest.mark.parametrize(("project", "name", "trusted"), [
+    ("proj", "REPO", True), ("Proj", "other", False), ("Other", "repo", False), ("", "", False),
+])
+def test_a_url_derived_read_requires_the_response_to_name_its_repository(
+    project: str, name: str, trusted: bool,
+) -> None:
+    class Provider:
+        name = "azure-devops"
+
+        def get_pull(self, repo: str, number: int, **kwargs: Any) -> PullResult:
+            return PullResult(number=number, target_project=project, target_repository=name)
+
+    guarded = require_verified_target(Provider(), _pr(repo="repo", url=_VS))
+    if trusted:
+        assert guarded.get_pull("Proj/repo", 7).number == 7
+    else:
+        with pytest.raises(RuntimeError):
+            guarded.get_pull("Proj/repo", 7)
+    assert require_verified_target(Provider(), _pr(repo="Proj/repo", url=_VS)).__class__ is Provider
 
 
 class _AdoProvider:
     name = "azure-devops"
 
+    def __init__(self, verified: bool = True) -> None:
+        self.target = ("o", "r") if verified else ("", "")
+
     def get_pull(self, repo: str, number: int, *, api_base: str = "", token: str | None = None) -> PullResult:
         if repo != "o/r":
             raise RuntimeError(f"Azure DevOps repo must be 'project/repo', got {repo!r}")
-        return PullResult(number=number, state="closed", merged=True)
+        return PullResult(
+            number=number, state="closed", merged=True,
+            target_project=self.target[0], target_repository=self.target[1],
+        )
 
     def authority_endpoint(self, api_base: str = "") -> str:
         return "https://x"
@@ -50,12 +128,15 @@ class _AdoProvider:
         return None
 
 
-def test_a_completed_legacy_ado_pr_heals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("verified", "state"), [(True, "merged"), (False, "open")])
+def test_a_completed_legacy_ado_pr_heals_only_when_its_target_is_proven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified: bool, state: str,
+) -> None:
     import agent_worktrees.providers as prov
 
     monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
     monkeypatch.setattr(tracking, "_owning_tracking_dir", lambda worktree_id, repo=None: tmp_path)
-    monkeypatch.setattr(prov, "get_provider", lambda name: _AdoProvider())
+    monkeypatch.setattr(prov, "get_provider", lambda name: _AdoProvider(verified))
     monkeypatch.setattr(prov, "account_token_for_slug", lambda slug, prcfg: "t")
     rec = tracking.WorktreeRecord(
         worktree_id="wt-ado", branch="worktree/wt-ado", worktree_path=str(tmp_path / "wt-ado"),
@@ -72,6 +153,6 @@ def test_a_completed_legacy_ado_pr_heals(tmp_path: Path, monkeypatch: pytest.Mon
             anchor="/a", worktree_root="/w", pr=cfg.PRConfig(enabled=True, provider="azure-devops"),
         )},
     )
-    assert assert_no_live_pr(rec, config, "wt-ado") is True
+    assert_no_live_pr(rec, config, "wt-ado")
     active = tracking.load_record(rec.yaml_path).prs[0]
-    assert active.state == "merged"
+    assert active.state == state

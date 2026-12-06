@@ -11,7 +11,10 @@ from typing import Any
 import pytest
 import yaml
 
-from agent_worktrees import config as cfg, git_ops, record_reporting, tracking
+from agent_worktrees import (
+    allocation_link_discovery, config as cfg, execution_spaces, git_ops, record_reporting, retained_checkout,
+    tracking,
+)
 from agent_worktrees.legacy_wsl_record_locality import record_namespace_matches
 
 
@@ -54,6 +57,7 @@ def relocated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Relocated:
     ledger.write_text(yaml.safe_dump(data), encoding="utf-8")
     monkeypatch.setattr(cfg, "project_dir", lambda name=None: tmp_path / (name or "example"))
     monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: tmp_path / (name or "example") / "worktrees")
+    monkeypatch.setattr(allocation_link_discovery, "registered_projects", lambda: {"example"})
     config = cfg.Config(
         srcroot=str(tmp_path), machine="new-host", platform=platform, repo_name="example",
         repos={"example": cfg.RepoConfig(anchor=str(anchor), worktree_root=str(new_root))},
@@ -119,3 +123,65 @@ def test_only_the_local_receiving_ledger_is_accepted(relocated: _Relocated) -> N
     assert not record_namespace_matches(record, relocated.config)
     foreign = replace(relocated.config, platform="wsl" if cfg.detect_platform() != "wsl" else "windows")
     assert not record_namespace_matches(tracking.load_record(relocated.ledger), foreign)
+
+
+def test_another_registered_projects_root_is_refused(
+    relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = cfg.Config(
+        srcroot=str(tmp_path), machine="new-host", platform=relocated.config.platform, repo_name="other",
+        repos={"other": cfg.RepoConfig(anchor=str(tmp_path / "o"), worktree_root=str(relocated.old_root))},
+    )
+
+    def load(name: str, **kwargs: Any) -> cfg.Config:
+        return other
+
+    monkeypatch.setattr(allocation_link_discovery, "registered_projects", lambda: {"example", "other"})
+    monkeypatch.setattr(cfg, "load_project_config", load)
+    assert not _matches(relocated)
+
+    def unreadable() -> set[str]:
+        raise allocation_link_discovery.AllocationDiscoveryError("registry unreadable")
+
+    monkeypatch.setattr(allocation_link_discovery, "registered_projects", unreadable)
+    assert not _matches(relocated)
+
+
+def test_an_anchor_that_is_no_longer_a_git_root_is_refused(relocated: _Relocated) -> None:
+    nested = relocated.anchor / "nested"
+    nested.mkdir()
+    repo = replace(relocated.config.repos["example"], anchor=str(nested))
+    assert not _matches(relocated, replace(relocated.config, repos={"example": repo}))
+
+
+def test_an_unreadable_path_is_not_absent(relocated: _Relocated, monkeypatch: pytest.MonkeyPatch) -> None:
+    lstat = Path.lstat
+
+    def denied(path: Path) -> os.stat_result:
+        if path == relocated.checkout:
+            raise PermissionError(path)
+        return lstat(path)
+
+    record = tracking.load_record(relocated.ledger)
+    monkeypatch.setattr(Path, "lstat", denied)
+    assert not retained_checkout.retired_matches(record, relocated.config)
+
+
+def test_the_registration_inventory_is_reused_until_git_changes(relocated: _Relocated) -> None:
+    first = retained_checkout._registered_checkouts(relocated.anchor)
+    assert retained_checkout._registered_checkouts(relocated.anchor) is first
+    _git("worktree", "add", str(relocated.checkout), "worktree/retired", cwd=relocated.anchor)
+    expected = os.path.normcase(str(relocated.checkout.resolve()))
+    assert expected in retained_checkout._registered_checkouts(relocated.anchor)
+    assert expected not in first
+
+
+def test_cleanup_identity_accepts_a_retired_checkout(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(execution_spaces, "project_record_config", lambda record: relocated.config)
+    record = tracking.load_record(relocated.ledger)
+    execution_spaces.require_cleanup_identity(record, relocated.anchor)
+    relocated.checkout.mkdir(parents=True)
+    with pytest.raises(execution_spaces.ExecutionSpaceError):
+        execution_spaces.require_cleanup_identity(record, relocated.anchor)

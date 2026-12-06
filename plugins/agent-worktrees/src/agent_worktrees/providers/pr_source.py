@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from .base import ProviderError
@@ -35,7 +36,7 @@ def same_repository(source_identity: str, destination_identity: str, provider: s
     )
 
 
-def pull_payload(body: str) -> dict:
+def pull_payload(body: str) -> dict[str, Any]:
     """Decode a provider response without accepting a non-object payload."""
     try:
         data = json.loads(body)
@@ -46,7 +47,7 @@ def pull_payload(body: str) -> dict:
     return data
 
 
-def source_text(data: dict, field: str) -> str:
+def source_text(data: dict[str, Any], field: str) -> str:
     """Return a nullable source field, rejecting non-string identity values."""
     value = data.get(field)
     if value is None:
@@ -56,7 +57,7 @@ def source_text(data: dict, field: str) -> str:
     return value
 
 
-def source_object(data: dict, field: str) -> dict:
+def source_object(data: dict[str, Any], field: str) -> dict[str, Any]:
     value = data.get(field)
     if value is None:
         return {}
@@ -65,7 +66,7 @@ def source_object(data: dict, field: str) -> dict:
     return value
 
 
-def github_source(data: dict) -> dict[str, str]:
+def github_source(data: dict[str, Any]) -> dict[str, str]:
     repository = source_object(data, "headRepository")
     name = source_text(repository, "nameWithOwner")
     try:
@@ -86,7 +87,7 @@ def github_source(data: dict) -> dict[str, str]:
     }
 
 
-def gitea_source(data: dict) -> dict[str, str]:
+def gitea_source(data: dict[str, Any]) -> dict[str, str]:
     head = source_object(data, "head")
     return {
         "head_sha": source_text(head, "sha"),
@@ -95,8 +96,9 @@ def gitea_source(data: dict) -> dict[str, str]:
     }
 
 
-def azure_source(data: dict) -> dict[str, str]:
+def azure_source(data: dict[str, Any]) -> dict[str, str]:
     fork = data.get("forkSource")
+    target = source_object(data, "repository")
     repository = (
         source_object(source_object(data, "forkSource"), "repository")
         if fork is not None else source_object(data, "repository")
@@ -104,4 +106,8 @@ def azure_source(data: dict) -> dict[str, str]:
     return {
         "head_ref": source_text(data, "sourceRefName").removeprefix("refs/heads/"),
         "head_url": source_text(repository, "remoteUrl"),
+        # ``az repos pr show`` reads a PR by organization and number alone:
+        # report the repository the response actually names.
+        "target_project": source_text(source_object(target, "project"), "name"),
+        "target_repository": source_text(target, "name"),
     }

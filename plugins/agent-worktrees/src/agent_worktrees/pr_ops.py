@@ -1751,8 +1751,9 @@ def _live_pr_state(
         return None
     prcfg = prcfg or config.default_repo.pr
     provider_name = active.provider or prcfg.provider
-    from .pr_reconcile import live_target_repo
-    target_repo = live_target_repo(active, record, prcfg)
+    from .pr_reconcile import UNTRUSTED_LIVE_TARGET, live_target_repo
+    if (target_repo := live_target_repo(active, record, prcfg)) is None:
+        return {"live_error": UNTRUSTED_LIVE_TARGET}
     try:
         from . import pr_contract as pc, pr_checks, providers
         from .pr_occupancy import occupancy_from_state
