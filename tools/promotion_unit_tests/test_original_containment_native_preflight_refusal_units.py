@@ -15,5 +15,8 @@ _original = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _original
 _spec.loader.exec_module(_original)
 
-_SELECTED = ("test_native_application_refuses_without_disposable_owner",)
+_SELECTED = (
+    "test_native_application_refuses_without_disposable_owner",
+    "test_native_application_default_sandbox_is_owner_scoped",
+)
 globals().update({name: getattr(_original, name) for name in _SELECTED})

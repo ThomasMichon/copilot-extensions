@@ -102,8 +102,8 @@ def test_materialized_closure_refuses_file_uri_sources(tmp_path: Path, kind: str
 @pytest.mark.parametrize("foreign", [False, True], ids=["owned-preimage", "foreign-preimage"])
 def test_copied_installer_consumer_binds_its_declared_library_preimage(tmp_path: Path, foreign: bool) -> None:
     source, candidate = tmp_path / "source", tmp_path / "candidate"
-    names = set((*contract.PYTHON_FILES, *contract.SUPPORT_FILES, *contract.STANDALONE_NATIVE_FILES))
     library = source / "libs/update-driver"
+    names = set((*contract.PYTHON_FILES, *contract.native_files(library, source)))
     for name in names:
         _write(source / "libs/installer-engine" / name, f"# canonical {name}\n")
         _write(library / "scripts" / name, f"# reviewed source preimage {name}\n")

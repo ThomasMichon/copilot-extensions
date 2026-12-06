@@ -216,7 +216,7 @@ def test_first_use_installer_captures_python_probes_and_bootstraps_uv() -> None:
     assert "$env:AGENT_BRIDGE_UV_BOOTSTRAP_URL" in bridge_ensure_uv
     assert "$env:AGENT_BRIDGE_UV_BOOTSTRAP_SHA256" in bridge_ensure_uv
     assert "Ensure-UvShared -InstallRoot $InstallDir" in bridge_ensure_uv
-    assert "[string]$BootstrapVersion = '0.12.6'" in ensure_uv
+    assert "[string]$BootstrapVersion = '0.13.8'" in ensure_uv
     assert '/releases/download/$BootstrapVersion/$asset' in ensure_uv
     assert "/releases/latest/" not in ensure_uv
     assert "[Security.Cryptography.SHA256]::Create()" in ensure_uv
