@@ -139,6 +139,24 @@ def reconcile(
                 store._write_cursor(registry, visited, runtime_root)
     return results
 
+def confirm_tree_settled(store: _Store, path: Path, record: dict[str, str]) -> bool:
+    """Validate the settlement witness and persist its proof on the record first."""
+    if record.get("tree_settled") == "1":
+        return True
+    try:
+        proof = store._read(path.with_suffix(".settled"))
+    except (OSError, ValueError):
+        return False
+    if proof.get("tree_settled") != "1" or any(
+        proof.get(key) != record.get(key) for key in (
+            "pid", "birth", "supervisor_pid", "supervisor_birth",
+        )
+    ):
+        return False
+    record["tree_settled"] = "1"
+    store._write(path, record)
+    return True
+
 def settle_resident(
     store: _Store, path: Path, record: dict[str, str], deadline: float | None,
     removed: list[str],
@@ -166,19 +184,8 @@ def settle_resident(
             return "live", "resident-supervisor-running"
         if supervisor_state != "dead":
             return "held", "supervisor-" + supervisor_state
-        if record.get("tree_settled") != "1":
-            try:
-                proof = store._read(witness)
-            except (OSError, ValueError):
-                return "held", "descendant-settlement-unconfirmed"
-            if proof.get("tree_settled") != "1" or any(
-                proof.get(key) != record.get(key) for key in (
-                    "pid", "birth", "supervisor_pid", "supervisor_birth",
-                )
-            ):
-                return "held", "descendant-settlement-unconfirmed"
-            record["tree_settled"] = "1"
-            store._write(path, record)
+        if not confirm_tree_settled(store, path, record):
+            return "held", "descendant-settlement-unconfirmed"
         store._remaining(deadline)
         try:
             store._plain(witness)

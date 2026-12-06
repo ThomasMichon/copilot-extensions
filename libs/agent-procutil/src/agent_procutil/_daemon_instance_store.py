@@ -27,7 +27,7 @@ from ._daemon_instance_owner import assert_path_owner, mkdir_private, open_priva
 from ._daemon_instance_identity import (
     birth_identity, delete_owned_file, identity_state, path_identity, retire_self, stop_identity,
 )
-from ._daemon_instance_reconcile import reconcile as collect, settle_resident
+from ._daemon_instance_reconcile import confirm_tree_settled, reconcile as collect, settle_resident
 from ._daemon_instance_records import (
     ProcessIdentity, admit_for_process, bind_for_process, finish_for_process, reserve_for_process,
 )
@@ -900,19 +900,8 @@ def cleanup(
                     ):
                         return result("held", "descendant-settlement-unconfirmed")
                     _remaining(deadline)
-                if record.get("tree_settled") != "1":
-                    try:
-                        proof = _read(witness)
-                    except (OSError, ValueError):
-                        return result("held", "descendant-settlement-unconfirmed")
-                    if proof.get("tree_settled") != "1" or any(
-                        proof.get(key) != record[key] for key in (
-                            "pid", "birth", "supervisor_pid", "supervisor_birth",
-                        )
-                    ):
-                        return result("held", "descendant-settlement-unconfirmed")
-                    record["tree_settled"] = "1"
-                    _write(path, record)
+                if not confirm_tree_settled(sys.modules[__name__], path, record):
+                    return result("held", "descendant-settlement-unconfirmed")
                 state = identity_state(int(record["pid"]), record["birth"])
                 if state != "dead":
                     return result("held", "process-" + state)
