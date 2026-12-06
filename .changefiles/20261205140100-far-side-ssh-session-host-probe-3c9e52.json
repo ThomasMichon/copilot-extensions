@@ -1,0 +1,9 @@
+{
+  "comment": "Add a read-only far-side probe for mesh SSH Session Hosts: it reads the authority file, kernel boot id and /proc/<pid>/stat start times, parses the reply strictly, and classifies a recorded Host as dead, live or inconclusive. It never signals a process or changes a file. Nothing is wired into session start, stop or recovery yet.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
