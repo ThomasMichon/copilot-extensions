@@ -66,10 +66,11 @@ def main(arguments: list[str] | None = None) -> int:
     receipt = DaemonInstanceReceipt(options.record.stem, options.record.parent)
     if options.record != receipt.record_path:
         parser.error("cleanup requires a canonical instance record path")
+    extra = {"_collection": True} if options.collection else {}
     result = store.cleanup(
         receipt, stop_timeout=min(options.timeout, 300),
         terminate=not options.no_terminate, runtime_root=options.runtime_root,
-        _collection=options.collection,
+        **extra,
     )
     print(f"{result.status}\t{result.reason}\t{result.instance_id}")
     if result.status == "held":

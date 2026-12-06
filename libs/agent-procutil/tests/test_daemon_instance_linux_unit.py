@@ -278,3 +278,17 @@ def test_cli_scoped_reconciliation_cleanup_never_enables_termination(tmp_path, m
     output = capsys.readouterr()
     assert output.out == f"held\tstop-required\t{receipt.instance_id}\n"
     assert output.err == f"daemon instance held: {receipt.instance_id} stop-required\n"
+
+
+def test_cli_collection_cleanup_forwards_collection_flag(tmp_path, monkeypatch, capsys):
+    from agent_procutil import _daemon_instance_cli as cli
+
+    receipt = DaemonInstanceReceipt("a" * 32, tmp_path)
+    cleanup = Mock(return_value=InstanceCleanupResult(receipt.instance_id, "settled", "collected"))
+    monkeypatch.setattr(cli.store, "cleanup", cleanup)
+    assert cli.main([
+        "cleanup", str(receipt.record_path), "5", "--no-terminate", "--collection",
+    ]) == 0
+    cleanup.assert_called_once_with(
+        receipt, stop_timeout=5, terminate=False, runtime_root=None, _collection=True,
+    )

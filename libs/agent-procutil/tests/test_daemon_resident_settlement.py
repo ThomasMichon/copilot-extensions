@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import NoReturn
 
 import pytest
@@ -98,6 +100,37 @@ def test_reconcile_holds_finished_resident_until_supervised_tree_settles(
     assert not receipt.record_path.exists() and not witness.exists()
 
 
+def test_reconcile_retries_after_interruption_following_witness_removal(
+    instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_store
+    receipt, _ = _finished_resident(
+        runtime, supervisor_pid="4322", supervisor_birth="supervisor",
+    )
+    monkeypatch.setattr(store, "identity_state", _process_state("dead"))
+    witness = receipt.record_path.with_suffix(".settled")
+    store._write(witness, {**store._read(receipt.record_path), "tree_settled": "1"})
+    original_unlink = Path.unlink
+
+    def interrupted_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        if self == receipt.record_path:
+            raise OSError("interrupted")
+        original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", interrupted_unlink)
+    try:
+        first = store.reconcile(root, 128, 5)
+    except OSError:
+        first = []
+    assert all(row.status != "settled" for row in first)
+    assert not witness.exists()
+    assert store._read(receipt.record_path)["tree_settled"] == "1"
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    result = store.reconcile(root, 128, 5)[0]
+    assert (result.status, result.reason) == ("settled", "resident-finished-exit-observed")
+    assert not receipt.record_path.exists()
+
+
 def test_reconcile_holds_finished_resident_with_incomplete_supervisor_identity(
     instance_store: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -119,3 +152,34 @@ def test_explicit_resident_cleanup_is_not_restricted_to_collection(
     receipt, _ = _finished_resident(runtime, state="running")
     assert store.cleanup(receipt, _collection=True).reason == "resident-production"
     assert store.cleanup(receipt).status == "settled"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") != "1",
+    reason="actual Bash collection requires canonical Linux containment",
+)
+def test_bash_collection_settles_only_exited_finished_resident_record(
+    instance_store: tuple[Path, Path],
+) -> None:
+    import agent_procutil
+    from agent_procutil._daemon_instance_identity import birth_identity
+
+    root, runtime = instance_store
+    exited = subprocess.Popen(["true"])
+    exited.wait()
+    finished, artifact = _finished_resident(runtime, pid=str(exited.pid), birth="exited")
+    live, _ = _finished_resident(
+        runtime, pid=str(os.getpid()), birth=birth_identity(os.getpid()),
+    )
+    live_row = live.record_path.read_bytes()
+    helper = Path(agent_procutil.__file__).parent / "daemon_instances.sh"
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; reconcile_daemon_instances 128 5 "$2"',
+         "collection-test", str(helper), str(root)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"settled\tresident-finished-exit-observed\t{finished.instance_id}" in result.stdout
+    assert not finished.record_path.exists()
+    assert artifact.read_text() == "retain"
+    assert live.record_path.read_bytes() == live_row
