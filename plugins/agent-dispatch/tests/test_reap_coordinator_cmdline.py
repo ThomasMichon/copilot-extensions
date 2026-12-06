@@ -152,6 +152,26 @@ def test_literal_quotes_inside_an_argument_are_kept(tmp_path: Path) -> None:
     assert not _kept(quoted_boot)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a backslash is a separator on Windows")
+def test_a_posix_backslash_is_part_of_the_script_name(tmp_path: Path) -> None:
+    # ``/h/other\agent-dispatch`` is one file named ``other\agent-dispatch``.
+    script = str(tmp_path / "other\\agent-dispatch")
+    argv = [sys.executable, "-X", f"{_MARKER}{tmp_path}", script, "serve"]
+    assert not _kept(argv)
+    root = _procutil_root(tmp_path, "site-packages")
+    assert not _kept(_leased(sys.executable, script, "serve", root=root))
+    assert not _kept([script, "serve"])
+    procs, unclassified = _scan_ps(f"5 python {script} serve\n6 {script} serve\n")
+    assert procs == [] and unclassified == []
+    proc = tmp_path / "proc"
+    (proc / "10").mkdir(parents=True)
+    (proc / "10" / "cmdline").write_bytes(
+        b"".join(os.fsencode(arg) + b"\0" for arg in argv)
+    )
+    census = _iter_proc(proc)
+    assert census is not None and list(census) == []
+
+
 def test_a_ps_listing_refuses_every_leased_launch_and_flags_its_pid() -> None:
     # ``ps`` cannot say where a leased root ends, and a root may itself spell out
     # a launch (``/tmp/site agent-dispatch serve `` next to ``/tmp/site``), so no

@@ -133,8 +133,12 @@ class ReapResult:
 
 
 def _basename(token: str) -> str:
-    """The final path component of ``token`` (handles ``/`` and ``\\``)."""
-    return token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    """The final path component of ``token`` under this platform's separators.
+
+    A backslash is a separator only on Windows; on POSIX it is an ordinary
+    filename character, so ``/h/other\\agent-dispatch`` is not the coordinator.
+    """
+    return ntpath.basename(token) if os.name == "nt" else posixpath.basename(token)
 
 
 @dataclass(frozen=True)
