@@ -122,11 +122,20 @@ def bind_for_process(
 def admit_for_process(
     receipt: DaemonInstanceReceipt, process: ProcessIdentity,
     *, before_admit: Callable[[dict[str, str]], None] | None = None,
+    native_bootstrap: bool = False,
 ) -> dict[str, str]:
     from . import _daemon_instance_store as store
 
     with store._locked(receipt, wait_seconds=1) as path:
         record = store._read(path)
+        if ("bootstrap_protocol" in record) != native_bootstrap:
+            if native_bootstrap:
+                raise ValueError("ordinary records cannot use native-bootstrap-enter")
+            raise ValueError(
+                "native bootstrap records require their paired prepared receiver (native-bootstrap-enter)"
+            )
+        if native_bootstrap and record.get("bootstrap_phase") != "native":
+            raise ValueError("native bootstrap handoff has already been consumed")
         if record["state"] == "running":
             if not process.matches(record):
                 raise ValueError("daemon instance reservation already admitted")
@@ -146,6 +155,8 @@ def admit_for_process(
             state="running", pid=str(process.pid), birth=process.birth,
             updated=str(store._wall_clock()),
         )
+        if native_bootstrap:
+            record["bootstrap_phase"] = "prepared"
         store._write(path, record)
     return record
 

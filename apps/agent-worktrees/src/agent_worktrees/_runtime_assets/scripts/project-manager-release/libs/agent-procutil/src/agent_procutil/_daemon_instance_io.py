@@ -3,14 +3,94 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import contextlib
+import errno
 import os
 from pathlib import Path
 import re
 import sys
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 import uuid
+
+
+def _fdopen(
+    descriptor: int, mode: Literal["rb", "r+b", "wb"], *, buffering: int = -1,
+) -> BinaryIO:
+    try:
+        return os.fdopen(descriptor, mode, buffering=buffering)
+    except BaseException as error:
+        try:
+            os.close(descriptor)
+        except OSError as cleanup:
+            raise error from cleanup
+        raise
+
+
+def expanded_path(path: Path) -> Path:
+    if sys.platform != "win32" or ".." in path.parts:
+        return path
+    import ctypes
+    from ctypes import wintypes
+
+    # Expand DOS names without following junctions or symbolic links.
+    expand = ctypes.WinDLL("kernel32", use_last_error=True).GetLongPathNameW
+    expand.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    expand.restype = wintypes.DWORD
+    size = expand(str(path), None, 0)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_unicode_buffer(size)
+    length = expand(str(path), buffer, size)
+    if not length:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if length >= size:
+        raise OSError("daemon path changed during name expansion")
+    return Path(buffer.value)
+
+
+@contextlib.contextmanager
+def file_lock(
+    path: Path, *, custody: contextlib.AbstractContextManager[None],
+    plain: Callable[[Path], os.stat_result], remaining: Callable[[float | None], float | None],
+    open_private: Callable[[Path, int, int], int], clock: Callable[[], float],
+    pause: Callable[[float], object], wait_seconds: float = 0, deadline: float | None = None,
+) -> Iterator[None]:
+    with custody:
+        try:
+            plain(path)
+        except FileNotFoundError:
+            pass
+        remaining(deadline)
+        descriptor = open_private(
+            path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600,
+        )
+        with _fdopen(descriptor, "r+b", buffering=0) as stream:
+            before = os.fstat(stream.fileno())
+            if not os.path.samestat(before, plain(path)):
+                raise OSError("daemon instance lock replaced")
+            lock_deadline = clock() + wait_seconds
+            if deadline is not None:
+                lock_deadline = min(lock_deadline, deadline)
+            while True:
+                try:
+                    remaining(deadline)
+                    if sys.platform == "win32":
+                        import msvcrt
+                        stream.seek(1 << 30)
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN) or clock() >= lock_deadline:
+                        raise
+                    pause(max(0, min(.005, lock_deadline - clock())))
+            if not os.path.samestat(before, plain(path)):
+                raise OSError("daemon instance lock replaced")
+            remaining(deadline)
+            yield
 
 
 def _open_snapshot(path: Path) -> BinaryIO:
@@ -40,11 +120,7 @@ def _open_snapshot(path: Path) -> BinaryIO:
         if not kernel.CloseHandle(handle):
             raise ctypes.WinError(ctypes.get_last_error())
         raise
-    try:
-        return os.fdopen(descriptor, "rb")
-    except BaseException:
-        os.close(descriptor)
-        raise
+    return _fdopen(descriptor, "rb")
 
 
 def read_record(
@@ -138,7 +214,7 @@ def write_record(
     staging = path.with_name(path.name + "." + uuid.uuid4().hex + ".pending")
     try:
         fd = open_private(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream:
+        with _fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())

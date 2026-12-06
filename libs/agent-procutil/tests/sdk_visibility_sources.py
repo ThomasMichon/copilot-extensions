@@ -19,6 +19,8 @@ from sdk_desktop_observer import ObservationBlocked
 
 PACKAGE_FILES = (
     "__init__.py", "_async.py", "_caller_owned.py", "_daemon_instance_child.py",
+    "_daemon_instance_bootstrap.py", "_daemon_instance_bootstrap_contract.py",
+    "_daemon_instance_bootstrap_identity.py",
     "_daemon_instance_cli.py", "_daemon_instance_clock.py", "_daemon_instance_identity.py",
     "_daemon_instance_io.py",
     "_daemon_instance_linux.py", "_daemon_instance_native.py", "_daemon_instance_owner.py",
