@@ -14,7 +14,7 @@ import pytest
 
 from agent_bridge import worktree_native_resume
 from agent_bridge.session_status import SessionStatus
-from agent_bridge.routes import worktrees
+from agent_bridge.routes import worktree_refresh, worktrees
 from agent_bridge.session_host.host_index import HostRecord
 from agent_bridge.session_manager import Session, SessionManager
 from test_worktree_metadata import metadata_boundary as metadata_boundary  # noqa: F401
@@ -1129,6 +1129,60 @@ async def test_passive_degraded_rows_do_not_replace_a_good_snapshot_or_complete_
         assert (await cache.refresh_live())["outcome"] == "partial"
         assert cache.get_all()["passive"][0].id == "good"
     finally:
+        await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_plain_listing_recrawls_a_stale_source_in_the_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.agent_registry import AgentConfig
+
+    cache = worktrees.WorktreeDiscoveryCache()
+    resolver: Any = SimpleNamespace(
+        agents={"local": AgentConfig(name="local", project="sample")}, inventory_sources={},
+    )
+    cache._resolver = resolver
+    app = SimpleNamespace(state=SimpleNamespace(
+        worktree_discovery_cache=cache, resolver=resolver, session_manager=None,
+    ))
+    request: Any = SimpleNamespace(app=app)
+    body: dict[str, Any] = {"error": "timed out waiting for current roster"}
+    reads = 0
+    release = asyncio.Event()
+
+    async def source(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
+        nonlocal reads
+        reads += 1
+        if "worktrees" in body:
+            await release.wait()
+        return json.dumps(body), ""
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", source)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        await cache.crawl(resolver)
+        assert cache._refresh.metadata()["sources"]["local"]["diagnostic"] is not None
+        cache._cache = {"other": []}
+        body = {"worktrees": [{"id": "recovered"}]}
+        first = reads
+        listing = await asyncio.wait_for(
+            worktrees.list_worktrees(request, render=False, refresh=False), timeout=5,
+        )
+        assert "local" not in listing["groups"]
+        for _ in range(100):
+            if reads > first:
+                break
+            await asyncio.sleep(0.01)
+        assert reads > first
+        release.set()
+        for _ in range(100):
+            if cache._cache.get("local"):
+                break
+            await asyncio.sleep(0.01)
+        assert [entry.id for entry in cache.get_all()["local"]] == ["recovered"]
+    finally:
+        release.set()
         await cache.stop()
 
 
