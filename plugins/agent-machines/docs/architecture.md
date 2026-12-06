@@ -138,10 +138,13 @@ update, scheduler or restore entrypoint calls this reader yet. It creates no
 state and is not a Manager runtime dependency.
 
 The reader requires a regular selector, complete payload with matching declared
-versions, and a known installer-owned binstub protocol. Retained generations
+versions from the payload and parsed `[project].version`, and a known
+installer-owned binstub protocol. Selector line endings follow the recognized
+platform launcher; other surrounding whitespace is refused. Retained generations
 add their attributable completion marker, bootstrap closure and executable
 interpreter; their invocation names that slot directly instead of redispatching
-through the mutable selector. Source/repair generation suffixes remain distinct
+through the mutable selector. The closure includes the runtime identity helper
+used by retention admission. Source/profile/repair generation suffixes remain distinct
 from the declared package version. Unknown stubs/layouts, custom roots,
 linked/reparse inputs and incomplete selections refuse recognition. A POSIX
 retained interpreter may itself be a link; its parent and payload may not.

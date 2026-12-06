@@ -41,7 +41,11 @@ def install(home: Path, *, retained: bool = False, generation: str = "1.2.3") ->
             "version": generation, "completed_at": "2026-01-01T00:00:00Z",
             "pid": 1, "payload_hash": "a" * 64,
         }), encoding="utf-8")
-        for name in selection.BOOTSTRAP_FILES:
+        for name in (
+            "runtime_launcher.py", "versioned_runtime.py", "versioned_runtime_leases.py",
+            "versioned_runtime_source.py", "versioned_runtime_identity.py",
+            "versioned_runtime_construction.py", "versioned_runtime_publication.py",
+        ):
             path = slot / ".runtime-bootstrap" / name
             path.parent.mkdir(exist_ok=True)
             path.write_text('raise RuntimeError("must not execute")\n', encoding="utf-8")
@@ -261,3 +265,58 @@ def test_retained_interpreter_link_target_is_observed(manager_home: Path) -> Non
     target.write_bytes(b"changed base interpreter\n")
     with pytest.raises(selection.ManagerGenerationChanged):
         selection.require_same_selection(observed, manager_home)
+
+
+@pytest.mark.parametrize("change", ["missing", "content", "linked"])
+def test_required_identity_helper_is_observed(manager_home: Path, change: str) -> None:
+    slot = install(manager_home, retained=True)
+    observed = selection.read_manager_selection(manager_home)
+    helper = slot / ".runtime-bootstrap/versioned_runtime_identity.py"
+    if change == "missing":
+        helper.unlink()
+    elif change == "content":
+        helper.write_bytes(b"changed retention identity helper\n")
+    else:
+        target = helper.with_name("identity-real.py")
+        helper.rename(target)
+        try:
+            helper.symlink_to(target)
+        except OSError as exc:
+            pytest.skip(f"symbolic links are unavailable: {exc}")
+    with pytest.raises(selection.ManagerGenerationChanged):
+        selection.require_same_selection(observed, manager_home)
+
+
+@pytest.mark.parametrize("marker", [b"1.2.3 ", b" 1.2.3\n", b"1.2.3\t\n", b"\n1.2.3\n"])
+def test_marker_whitespace_cannot_redirect_legacy_command(manager_home: Path, marker: bytes) -> None:
+    slot = install(manager_home)
+    (slot.parent.parent / "current-version").write_bytes(marker)
+    with pytest.raises(selection.ManagerSelectionRefused, match="current-version"):
+        selection.read_manager_selection(manager_home)
+
+
+@pytest.mark.parametrize("prefix", ["1.2.3", "1.2.3+source." + "a" * 40 + "." + "b" * 16])
+@pytest.mark.parametrize("repair", ["", ".repair." + "c" * 32])
+def test_closed_wheel_profile_version_is_recognized(
+    manager_home: Path, prefix: str, repair: str,
+) -> None:
+    install(manager_home, retained=True, generation=prefix + ".profile." + "d" * 16 + repair)
+    assert selection.read_manager_selection(manager_home).version == "1.2.3"
+
+
+@pytest.mark.parametrize(("project", "accepted"), [
+    ('[project]\nversion = "1.2.3" # package version\n', True),
+    ('[project]\nversion = "1.2.3"\n[tool.example]\nversion = "9.9.9"\n', True),
+    ('[tool.example]\nversion = "1.2.3"\n', False),
+    ('[project]\nversion = "1.2.3"\ninvalid = [\n', False),
+])
+def test_project_version_uses_parsed_toml(
+    manager_home: Path, project: str, accepted: bool,
+) -> None:
+    slot = install(manager_home)
+    (slot / "pyproject.toml").write_text(project, encoding="utf-8")
+    if accepted:
+        assert selection.read_manager_selection(manager_home).version == "1.2.3"
+    else:
+        with pytest.raises(selection.ManagerSelectionRefused, match="project"):
+            selection.read_manager_selection(manager_home)

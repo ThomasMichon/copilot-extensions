@@ -8,6 +8,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 
 from .automatic_update_ownership import _unique_object, ownership_policy_path
@@ -113,7 +114,7 @@ _PREVIOUS_RETAINED_SELECTION_DIGESTS = {
 }
 BOOTSTRAP_FILES = (
     "runtime_launcher.py", "versioned_runtime.py", "versioned_runtime_leases.py",
-    "versioned_runtime_source.py", "versioned_runtime_construction.py",
+    "versioned_runtime_source.py", "versioned_runtime_identity.py", "versioned_runtime_construction.py",
     "versioned_runtime_publication.py",
 )
 
@@ -182,7 +183,7 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
         _regular_bytes(root, directory=True)
         marker = root / "current-version"
         first, marker_info = _regular_bytes(marker)
-        generation = first.decode("utf-8").strip()
+        generation = first.decode("utf-8").rstrip("\r\n" if os.name == "nt" else "\n")
         if VERSION.fullmatch(generation) is None or generation.endswith("."):
             raise ManagerSelectionRefused("invalid Manager current-version marker")
         slot = root / "versions" / generation
@@ -255,11 +256,18 @@ def read_manager_selection(home: Path | None = None) -> ManagerSelection:
         init = contents[payload / "src" / "worktree_manager" / "__init__.py"].decode("utf-8")
         declared = re.findall(r"""(?m)^__version__\s*=\s*["']([^"']+)["']\s*$""", init)
         version = re.sub(r"[+.]repair\.[0-9a-f]{32}$", "", generation)
+        version = re.sub(r"\.profile\.[0-9a-f]{16}$", "", version)
         version = re.sub(r"[+.]source\.(?:[0-9a-f]{40}|[0-9a-f]{64})\.[0-9a-f]{16}$", "", version)
         if declared != [version] or (not retained and version != generation):
             raise ManagerSelectionRefused("Manager payload version disagrees with its selector")
-        project = contents[payload / "pyproject.toml"].decode("utf-8")
-        if re.findall(r"""(?m)^version\s*=\s*["']([^"']+)["']\s*$""", project) != [version]:
+        try:
+            metadata: object = import_module("tomllib").loads(
+                contents[payload / "pyproject.toml"].decode("utf-8"),
+            )
+        except (ImportError, ValueError) as exc:
+            raise ManagerSelectionRefused(f"cannot parse Manager project metadata: {exc}") from exc
+        project = metadata.get("project") if isinstance(metadata, dict) else None
+        if not isinstance(project, dict) or project.get("version") != version:
             raise ManagerSelectionRefused("Manager project version disagrees with its payload")
         if retained:
             try:
