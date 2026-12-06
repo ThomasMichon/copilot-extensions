@@ -1,0 +1,21 @@
+{
+  "comment": "Emit each source application with only the paths promotion releases, so the published apps/<app> bytes match the assembly hash bound into its runtime-source.json",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/chat",
+      "type": "patch"
+    },
+    {
+      "plugin": "fleet-manager",
+      "type": "patch"
+    }
+  ]
+}
