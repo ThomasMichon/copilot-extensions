@@ -62,6 +62,23 @@ def _stop_cleanup_pending(manager: Any, session: Any, exc: BaseException) -> Non
         session.event_log.append("remote_launch_cleanup_pending", {"message": str(exc)})
 
 
+def _deliberate_refusal(exc: BaseException) -> str | None:
+    """The stop reason for a launch refusal no further round can change.
+
+    Launch preparation (SSH reachability, auth hooks, target binstub,
+    worktree) that fails non-retryably is a deliberate answer, not a stalled
+    start: another round or a recreate would only repeat the preparation.
+    ACP startup failures stay retryable rounds.
+    """
+    from .connect import ConnectError, ConnectStage
+
+    if isinstance(exc, PrivilegedLaunchRefused):
+        return "privileged_preparation_refused"
+    if isinstance(exc, ConnectError) and not exc.retryable and exc.stage < ConnectStage.LAUNCH_ACP:
+        return "launch_preparation_refused"
+    return None
+
+
 class _SessionResumeMixin:
     """Session resume and resync helpers."""
 
@@ -600,7 +617,8 @@ class _SessionResumeMixin:
                         )
                         log.error("Original native launch remains fenced for %s: %s", session_id, exc_desc)
                         raise
-                    if isinstance(exc, PrivilegedLaunchRefused):
+                    refusal = _deliberate_refusal(exc)
+                    if refusal is not None:
                         session.status = SessionStatus.STOPPED
                         self._db.update_session_status(
                             session_id, SessionStatus.STOPPED.value, time.time(),
@@ -608,8 +626,7 @@ class _SessionResumeMixin:
                         if session.event_log:
                             session.event_log.append("error", {"message": str(exc)})
                             session.event_log.append("session_state_changed", {
-                                "status": SessionStatus.STOPPED.value,
-                                "reason": "privileged_preparation_refused",
+                                "status": SessionStatus.STOPPED.value, "reason": refusal,
                             })
                         raise
                     if session.event_log:
