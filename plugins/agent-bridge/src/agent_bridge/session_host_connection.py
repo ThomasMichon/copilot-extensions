@@ -726,13 +726,13 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
                     proc.kill()
 
     def _schedule_remote_reap(self, rec: Any, reason: str) -> None:
-        """Fire-and-forget an identity-verified reap of a detached far-side Host.
+        """Fire-and-forget a Host-owned stop of a detached far-side Host.
 
         Uses the durable endpoint's SSH config (no live Spawner needed) to run
         :meth:`_remote_reap` over the tunnel. Best-effort: if there is no running
-        loop, the exec fails or the far side cannot verify the launch, the
-        detached Host lingers until the CodeSpace stops -- never fatal, and
-        never touches a local process.
+        loop, the exec fails or the far side cannot prove the launch gone, the
+        record is retained and the Host lingers until the CodeSpace stops --
+        never fatal, and never touches a local process.
         """
         self = cast("SessionManager", self)
         endpoint = getattr(rec, "endpoint", None) or {}
@@ -751,11 +751,8 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
         from ssh_manager import ConnectionManager, SSHConfig
 
         from .session_host.endpoints import ssh_config_from_endpoint
-        from .session_host.verified_reap import (
-            describe_outcome,
-            reap_confirmed,
-            verified_reap_command,
-        )
+        from .session_host.remote_stop import parse_stop_verdict, remote_stop_command
+        from .session_host.ssh_destination import checked_remote_path
 
         class _StaticSource:
             def __init__(self, cfg: SSHConfig) -> None:
@@ -767,49 +764,51 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             def refresh(self) -> SSHConfig:
                 return self._cfg
 
+        nonce = str(getattr(rec, "nonce", "") or "")
+        state_file = str(getattr(rec, "state_file", "") or "")
+        try:
+            checked_remote_path(state_file)
+        except ValueError:
+            state_file = ""
+        if not nonce or not state_file:
+            # Nothing names this launch's Host, so nothing can ask it to stop:
+            # only confirm that its recorded processes and session are gone.
+            nonce = state_file = ""
         cfg = ssh_config_from_endpoint(endpoint)
         host = cfg.host_alias
         mgr = None
         confirmed_dead = False
         try:
+            # The bridge never signals a far-side process: the far side asks
+            # this launch's own Host (authority session, nonce, boot id and
+            # start time verified first) to terminate its tree, then confirms
+            # the Host, its child and every member of its session are gone.
+            # Anything it cannot prove is pending and the record is retained.
+            command = remote_stop_command(
+                state_file,
+                str(rec.session_id),
+                nonce,
+                pids=(int(rec.host_pid), int(rec.child_pid)),
+                wait_seconds=10.0,
+            )
             mgr = ConnectionManager()
             await mgr.ensure_connected(host, _StaticSource(cfg), [])
-            # Signal only the launch this record names: the far-side script
-            # re-reads its authority file (session, nonce, pids), the boot id
-            # and each start time before EVERY signal, and anything it cannot
-            # verify retains the record instead of signalling. A record
-            # without an authority file or nonce is never signalled; it is
-            # confirmed only once its pids are gone. The process group is
-            # signalled only while a verified member still belongs to it.
-            pid = int(rec.host_pid)
-            child_pid = int(rec.child_pid)
-            nonce = str(getattr(rec, "nonce", "") or "")
-            state_file = str(getattr(rec, "state_file", "") or "") if nonce else ""
-            result = await mgr.exec_command(
-                host,
-                verified_reap_command(
-                    state_file,
-                    str(rec.session_id),
-                    expected_nonce=nonce or None,
-                    expected_pids=(pid, child_pid),
-                ),
-                timeout=20.0,
-            )
-            confirmed_dead = reap_confirmed(
-                result.exit_code, result.stdout, accept_absent=False,
-            )
-            if not confirmed_dead:
-                raise RuntimeError(
-                    f"remote reap could not verify process death "
-                    f"({describe_outcome(result.exit_code)}, output={result.stdout!r})"
+            result = await mgr.exec_command(host, command, timeout=20.0)
+            verdict = parse_stop_verdict(result.exit_code, result.stdout)
+            confirmed_dead = verdict.gone
+            if confirmed_dead:
+                log.info("Remote Session Host stopped for session %s (%s)",
+                         rec.session_id, verdict.reason)
+            else:
+                log.warning(
+                    "Remote Session Host stop is pending for session %s (%s); "
+                    "retaining the record",
+                    rec.session_id, verdict.reason,
                 )
-            log.info("Remote-reaped Session Host group for session %s (far pid=%s)",
-                     rec.session_id, rec.host_pid)
-        except Exception:
+        except Exception as exc:
             log.warning(
-                "Best-effort remote reap failed for session %s (far pid=%s); "
-                "the detached Host will exit when the CodeSpace stops",
-                rec.session_id, rec.host_pid, exc_info=True,
+                "Remote Session Host stop failed for session %s (%s); retaining the record",
+                rec.session_id, type(exc).__name__,
             )
         finally:
             if mgr is not None:

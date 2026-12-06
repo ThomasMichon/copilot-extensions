@@ -1,5 +1,5 @@
 {
-  "comment": "Reaping a CodeSpace or container Session Host now checks the far side's boot id, process start token and session nonce before each signal, and keeps the Host record instead of signalling when that check is inconclusive or names a different process.",
+  "comment": "Stopping a CodeSpace or container Session Host now asks that launch's own Host to terminate its process tree and then verifies the result read-only. The bridge no longer sends signals to far-side processes, and it keeps the Host record whenever it cannot prove the launch is gone.",
   "changes": [
     {
       "plugin": "agent-bridge",

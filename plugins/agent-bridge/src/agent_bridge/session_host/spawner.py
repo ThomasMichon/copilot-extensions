@@ -41,7 +41,7 @@ from remote_login_shell import wrap_login_shell
 
 from .launcher import launch_session_host as launch_session_host
 from .local_spawner import LocalSpawner as LocalSpawner
-from .verified_reap import describe_outcome, reap_confirmed, verified_reap_command
+from .remote_stop import parse_stop_verdict, remote_stop_command
 
 if TYPE_CHECKING:
     from .host_index import HostRecord
@@ -606,43 +606,58 @@ class CodeSpaceSpawner:
         state_remote: str,
         session_id: str,
         *, expected_nonce: str | None = None,
+        pids: tuple[int, ...] = (),
     ) -> bool:
-        """Identity-check and reap a Host after post-launch setup fails."""
-        command = verified_reap_command(
-            state_remote, session_id, expected_nonce=expected_nonce, unlink_state=True,
-        )
-        try:
-            rc, out, _err = await self._transport.run(
-                command,
-                timeout=30.0,
-            )
-        except Exception:
+        """Stop a Host after post-launch setup fails, through the Host itself.
+
+        True only when the far side proves the launch gone and its authority
+        file retired (see :mod:`.remote_stop`); without the launch nonce
+        nothing is asked to stop and the cleanup stays pending.
+        """
+        if not expected_nonce:
             log.warning(
-                "Could not clean a partially launched remote Session Host for %s",
+                "Partial remote Session Host cleanup for %s has no launch nonce; "
+                "retaining target ownership",
                 session_id,
-                exc_info=True,
             )
             return False
-        confirmed = reap_confirmed(rc, out, accept_absent=expected_nonce is None)
-        if not confirmed:
-            log.warning(
-                "Partial remote Session Host cleanup was inconclusive for %s "
-                "(%s, output=%r)",
-                session_id,
-                describe_outcome(rc),
-                out,
+        try:
+            command = remote_stop_command(
+                state_remote, session_id, expected_nonce,
+                pids=pids, retire_authority=True,
             )
-        return confirmed
+            rc, out, _err = await self._transport.run(command, timeout=30.0)
+        except Exception as exc:
+            log.warning(
+                "Could not stop a partially launched remote Session Host for %s (%s)",
+                session_id,
+                type(exc).__name__,
+            )
+            return False
+        verdict = parse_stop_verdict(rc, out)
+        if not verdict.gone:
+            log.warning(
+                "Partial remote Session Host cleanup is pending for %s (%s)",
+                session_id,
+                verdict.reason,
+            )
+        return verdict.gone
 
     async def abort_spawned(
         self,
         spawned: SpawnedHost,
         session_id: str,
     ) -> bool:
-        """Reap one launched remote Host and remove its authority record."""
+        """Stop one launched remote Host and retire its authority record."""
+        pids = tuple(
+            pid for pid in (spawned.host_pid, spawned.child_pid)
+            if isinstance(pid, int) and pid > 1
+        )
         return await self._abort_remote_launch(
             spawned.state_file,
             session_id,
+            expected_nonce=spawned.nonce,
+            pids=pids if len(pids) == 2 else (),
         )
 
     async def _authority_path(self, session_id: str) -> str:
@@ -781,41 +796,32 @@ class CodeSpaceSpawner:
             or not host_alive
             or (not child_alive and state_name != "child_exited")
         )
-        if should_reap and (host_alive or child_alive):
-            # Any asymmetric survivor is unsafe: a child without its Host is
-            # unreachable, and a Host without its child can never serve ACP.
-            # Process identity was proven above, so reap the recorded group and
-            # both individual PIDs, then re-probe before declaring death.
-            cleanup = (
-                f"kill -TERM -- -{host_pid} 2>/dev/null || "
-                f"kill -TERM {host_pid} 2>/dev/null || true; "
-                f"kill -TERM {child_pid} 2>/dev/null || true; "
-                "sleep 0.2; "
-                f"kill -KILL -- -{host_pid} 2>/dev/null || "
-                f"kill -KILL {host_pid} 2>/dev/null || true; "
-                f"kill -KILL {child_pid} 2>/dev/null || true"
-            )
-            cleanup_rc, _cleanup_out, cleanup_err = await self._transport.run(
-                cleanup,
-                timeout=30.0,
-            )
-            if cleanup_rc != 0:
-                raise ConnectionError(
-                    f"Remote Session Host cleanup failed for {session_id}: "
-                    f"{cleanup_err}"
+        if should_reap and nonce:
+            # An asymmetric survivor is unsafe (a child without its Host is
+            # unreachable; a Host without its child can never serve ACP), and
+            # even a dead pair may leave session members behind. The bridge
+            # never signals: the Host is asked to stop its own tree and the
+            # far side confirms the whole launch session is empty.
+            try:
+                stop = remote_stop_command(
+                    state_remote, session_id, nonce, pids=(host_pid, child_pid),
                 )
-            host_alive, child_alive, liveness_text = await _probe_liveness()
-            if host_alive or child_alive:
+            except ValueError as exc:
+                raise ConnectionError(
+                    f"Remote Session Host authority for {session_id} cannot be "
+                    "stopped through its Host"
+                ) from exc
+            stop_rc, stop_out, _stop_err = await self._transport.run(stop, timeout=30.0)
+            verdict = parse_stop_verdict(stop_rc, stop_out)
+            if not verdict.gone:
                 raise ConnectionError(
                     f"Remote Session Host cleanup could not verify death for "
-                    f"{session_id} (liveness={liveness_text})"
+                    f"{session_id} ({verdict.reason})"
                 )
-            log.warning(
-                "Reaped asymmetric remote Session Host tree (host=%s child=%s "
-                "session=%s)",
-                host_pid,
-                child_pid,
-                session_id,
+        elif should_reap and (host_alive or child_alive):
+            raise ConnectionError(
+                f"Remote Session Host survivor for {session_id} has no launch "
+                "nonce; it cannot be stopped through its Host"
             )
         if should_reap:
             log.info(

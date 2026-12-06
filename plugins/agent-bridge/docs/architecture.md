@@ -1285,6 +1285,31 @@ output stops authenticated preparation explicitly; successful existing
 `{"prelude": "", "port": null}` output still represents relay opt-out. The
 provider CLI syntax, JSON fields and watchdog grace are unchanged.
 
+### Far-side Session Host stop without bridge signals
+
+The bridge never signals a CodeSpace or container process. To stop a far-side
+Session Host (a failed launch, cold recovery of a stopped or asymmetric
+record, or a reaping stop), it runs the one-shot `remote_stop.py` command over
+the existing transport. That command attaches to the launch's own Host with
+the launch nonce and asks it to `TERMINATE`; the Host force-kills its child
+and that child's descendants itself. The command carries only the nonce's
+SHA-256, never the nonce.
+
+The far side then verifies read-only. It checks the authority file's session
+and nonce, the boot id, and the Host and child start ticks. It also checks
+that no process remains in the Host's launch session. Only a confirmed-empty
+launch reports `gone`, which lets the bridge drop the record or abort the
+launch. Every other outcome keeps the record and refuses a relaunch as
+pending: a refused attach, a Host that does not exit, a survivor, a different
+or unreadable authority, an unreadable `/proc`, or malformed output.
+
+A failed launch also retires its authority file. The file is renamed
+atomically to a private name and removed only if it still names this session
+and nonce; a raced replacement is linked back. Records that lack a nonce or an
+absolute state path get an absence-only check, which never stops a live Host.
+A process that leaves the launch session (`setsid` or daemonizing) is outside
+this custody.
+
 ## Ordinary native startup admission receipts
 
 HTTP protocol 45 adds an opt-in keyed native prompt endpoint and a receipt-only

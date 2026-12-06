@@ -9,6 +9,7 @@ agent-codespaces and are covered there.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,7 @@ from agent_bridge.session_host.endpoints import (
     forward_from_endpoint,
     ssh_config_from_endpoint,
 )
+from agent_bridge.session_host.remote_stop import STOP_MARKER
 
 _HOST_SUPPORT = {
     "contract": "agent-remote-driver.session-host",
@@ -42,6 +44,23 @@ _HOST_SUPPORT = {
     "transports": ["tcp-frame"],
     "lifetime_policies": ["acp"],
 }
+
+
+def _stop_arguments(command):
+    """The ``ARGS`` a far-side Host-owned stop command carries."""
+    import ast
+    import shlex
+
+    words = shlex.split(command)
+    assert words[:4] == ["python3", "-I", "-S", "-c"]
+    prefix = words[4].split("\n", 1)[0]
+    assert prefix.startswith("ARGS = ")
+    return json.loads(ast.literal_eval(prefix[len("ARGS = "):]))
+
+
+def _stop_output(state="gone", reason=None, authority="kept"):
+    reason = reason or ("host exited" if state == "gone" else "host did not exit")
+    return STOP_MARKER + json.dumps({"state": state, "reason": reason, "authority": authority})
 
 
 class _FakeForward:
@@ -82,6 +101,7 @@ class _FakeTransport:
         probe_error: Exception | None = None,
         preflight_result=None,
         liveness="1:1",
+        stop_state="gone",
     ):
         self._state = state
         self.exists = exists
@@ -90,6 +110,8 @@ class _FakeTransport:
         self.probe_error = probe_error
         self.preflight_result = preflight_result
         self.liveness = liveness
+        self.stop_state = stop_state
+        self.stops: list[dict] = []
         self.pushed: list[tuple[str, str]] = []
         self.runs: list[str] = []
         self.launched_session_id = ""
@@ -102,6 +124,11 @@ class _FakeTransport:
 
     async def run(self, command, *, timeout=60.0):
         self.runs.append(command)
+        if STOP_MARKER in command:
+            self.stops.append(_stop_arguments(command))
+            if self.stop_state == "gone":
+                self.liveness = "0:0"
+            return (0, _stop_output(self.stop_state), "")
         if command.startswith("python3 -I -S "):
             return self.preflight_result or (0, json.dumps(_HOST_SUPPORT), "")
         if command.startswith("cat ") or command.startswith("if test -f "):
@@ -115,9 +142,6 @@ class _FakeTransport:
             if self.probe_error is not None:
                 raise self.probe_error
             return self.probe_result or (1, "", "refused")
-        if "kill -TERM --" in command:
-            self.liveness = "0:0"
-            return (0, "", "")
         match = re.search(r"--session-id ([A-Za-z0-9_.-]+)", command)
         if match:
             self.launched_session_id = match.group(1)
@@ -397,14 +421,13 @@ async def test_dynamic_hook_created_checkout_full_start_sequence(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["prelaunch", "submission", "poll", "forward", "relay"])
-@pytest.mark.parametrize("receipt", ["__REAPED__", "__ABSENT__", "__UNCERTAIN__"])
+@pytest.mark.parametrize("receipt", ["gone", "pending", "garbled"])
 @pytest.mark.parametrize("retain_on_error", [False, True])
 async def test_cancellation_after_submission_requires_confirmed_identity_cleanup(
     session_manager, monkeypatch, tmp_path, stage, receipt, retain_on_error,
 ):
     import asyncio
     import contextlib
-    import shlex
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
     from ssh_manager import TargetLock
@@ -428,12 +451,18 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
                     entered.set()
                     await never.wait()
                 return 0, "", ""
-            if command.startswith("python3 -c "):
-                script = shlex.split(command)[2]
-                assert "start_ticks" in script and 'state.get("session_id")' in script
-                assert "expected_nonce" in script and "test-nonce" in script
+            if STOP_MARKER in command:
+                arguments = _stop_arguments(command)
+                assert "test-nonce" not in command
+                assert arguments["nonce_sha256"] == hashlib.sha256(b"test-nonce").hexdigest()
+                assert (arguments["path"], arguments["session_id"]) == (
+                    "/state/host.json", "cancelled",
+                )
+                assert arguments["retire"] is True
                 events.append("identity-cleanup")
-                return 0, receipt, ""
+                if receipt == "garbled":
+                    return 0, STOP_MARKER + "{", ""
+                return 0, _stop_output(receipt), ""
             return await super().run(command, **kwargs)
 
     transport = Transport({}, exists=True, reverse_forwards=["12001:127.0.0.1:12002"])
@@ -445,7 +474,7 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
     class Relay(_FakeRelay):
         async def stop(self):
             await super().stop()
-            if stage == "relay" and receipt == "__UNCERTAIN__":
+            if stage == "relay" and receipt == "garbled":
                 raise asyncio.CancelledError
 
     monkeypatch.setattr(endpoints_mod, "SupervisedRelayForward", Relay)
@@ -495,7 +524,7 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
         task.cancel()
-        unconfirmed = stage != "prelaunch" and receipt != "__REAPED__"
+        unconfirmed = stage != "prelaunch" and receipt != "gone"
         expected = sp.RemoteSpawnCleanupPendingError if unconfirmed else asyncio.CancelledError
         with pytest.raises(expected) as captured:
             await task
@@ -517,31 +546,50 @@ async def test_cancellation_after_submission_requires_confirmed_identity_cleanup
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state_kind", ["missing", "wrong-nonce"])
-async def test_submitted_launch_cleanup_refuses_absent_or_different_identity(tmp_path, state_kind):
+@pytest.mark.parametrize(("state_kind", "reason"), [
+    ("missing", "authority absent"),
+    ("wrong-nonce", "authority names a different launch"),
+])
+async def test_submitted_launch_cleanup_refuses_absent_or_different_identity(
+    tmp_path, state_kind, reason,
+):
     import shlex
     from types import SimpleNamespace
     from agent_procutil import no_window_flags
+    from agent_bridge.session_host.remote_stop import parse_stop_verdict
 
     authority = tmp_path / "authority.json"
     if state_kind == "wrong-nonce":
         authority.write_text(json.dumps({"session_id": "expected", "nonce": "different"}))
-    codes = []
+    reasons = []
 
     async def run(command, **kwargs):
-        script = shlex.split(command)[2]
+        script = shlex.split(command)[4]
         result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, timeout=10,
-            creationflags=no_window_flags(),
+            [sys.executable, "-I", "-S", "-c", script], capture_output=True, text=True,
+            timeout=10, creationflags=no_window_flags(),
         )
-        codes.append(result.returncode)
+        reasons.append(parse_stop_verdict(result.returncode, result.stdout).reason)
         return result.returncode, result.stdout, result.stderr
 
     owner = sp.CodeSpaceSpawner(SimpleNamespace(run=run))
     assert not await owner._abort_remote_launch(
         str(authority), "expected", expected_nonce="this-launch",
     )
-    assert codes == [48 if state_kind == "missing" else 43]
+    assert reasons == [reason]
+    assert authority.exists() == (state_kind == "wrong-nonce")
+
+
+@pytest.mark.asyncio
+async def test_launch_cleanup_without_a_nonce_asks_nothing():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    run = AsyncMock()
+    owner = sp.CodeSpaceSpawner(SimpleNamespace(run=run))
+
+    assert not await owner._abort_remote_launch("/state/host.json", "s", expected_nonce=None)
+    run.assert_not_awaited()
 
 
 class _FakeRelay:
@@ -665,10 +713,8 @@ async def test_post_launch_failure_requires_confirmed_remote_cleanup(
         async def run(self, command, *, timeout=60.0):
             if command.startswith("cat "):
                 raise ConnectionError("transport dropped after launch")
-            if command.startswith("python3 -c "):
+            if STOP_MARKER in command and not cleanup_confirmed:
                 self.runs.append(command)
-                if cleanup_confirmed:
-                    return 0, "__REAPED__", ""
                 return 1, "", "cleanup unavailable"
             return await super().run(command, timeout=timeout)
 
@@ -689,8 +735,8 @@ async def test_post_launch_failure_requires_confirmed_remote_cleanup(
             ["copilot", "--acp", "--stdio"],
             session_id="sess1",
         )
-    assert any(command.startswith("python3 -c ") for command in transport.runs)
-    assert any("os.unlink(path)" in command for command in transport.runs)
+    stops = [_stop_arguments(c) for c in transport.runs if STOP_MARKER in c]
+    assert len(stops) == 1 and stops[0]["retire"] is True
 
 
 @pytest.mark.asyncio
@@ -732,10 +778,12 @@ async def test_codespace_spawner_recovers_remote_authority_record(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("liveness", ["0:1", "1:0"])
-async def test_remote_authority_reaps_asymmetric_survivor(
+@pytest.mark.parametrize("liveness", ["0:1", "1:0", "0:0"])
+@pytest.mark.parametrize("stop_state", ["gone", "pending"])
+async def test_remote_authority_stops_asymmetric_survivor_through_its_host(
     monkeypatch,
     liveness,
+    stop_state,
 ):
     _patch_common(monkeypatch)
     state = {
@@ -750,11 +798,40 @@ async def test_remote_authority_reaps_asymmetric_survivor(
         "host_start_ticks": "100",
         "child_start_ticks": "101",
     }
+    t = _FakeTransport(state, liveness=liveness, stop_state=stop_state)
+
+    expected = sp.RemoteHostDeadError if stop_state == "gone" else ConnectionError
+    with pytest.raises(expected) as raised:
+        await sp.CodeSpaceSpawner(t).recover_record("sess1")
+    if stop_state == "pending":
+        assert not isinstance(raised.value, sp.RemoteHostDeadError)
+        assert "could not verify death" in str(raised.value)
+    assert not any("kill " in command for command in t.runs)
+    assert [stop["pids"] for stop in t.stops] == [[111, 222]]
+    assert t.stops[0]["nonce_sha256"] == hashlib.sha256(b"secure-nonce").hexdigest()
+    assert t.stops[0]["retire"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("liveness", "expected"), [
+    ("1:0", ConnectionError), ("0:1", ConnectionError), ("0:0", sp.RemoteHostDeadError),
+])
+async def test_remote_authority_without_a_nonce_never_stops_a_survivor(
+    monkeypatch, liveness, expected,
+):
+    _patch_common(monkeypatch)
+    state = {
+        "version": 2, "session_id": "sess1", "pid": 111, "child_pid": 222, "port": 51000,
+        "nonce": "", "state": "stopped", "boot_id": "boot-one",
+        "host_start_ticks": "100", "child_start_ticks": "101",
+    }
     t = _FakeTransport(state, liveness=liveness)
 
-    with pytest.raises(sp.RemoteHostDeadError):
+    with pytest.raises(expected) as raised:
         await sp.CodeSpaceSpawner(t).recover_record("sess1")
-    assert any("kill -TERM -- -111" in command for command in t.runs)
+
+    assert type(raised.value) is expected
+    assert t.stops == []
 
 
 @pytest.mark.asyncio
@@ -781,7 +858,7 @@ async def test_remote_authority_preserves_host_for_terminal_replay(monkeypatch):
     assert rec.session_id == "sess1"
     assert rec.host_pid == 111
     assert rec.child_pid == 222
-    assert not any("kill -TERM -- -111" in command for command in transport.runs)
+    assert transport.stops == []
 
 
 @pytest.mark.asyncio
@@ -838,7 +915,7 @@ async def test_remote_authority_malformed_liveness_is_inconclusive(monkeypatch):
     with pytest.raises(ConnectionError, match="inconclusive"):
         await sp.CodeSpaceSpawner(t).recover_record("sess1")
 
-    assert not any("kill -TERM" in command for command in t.runs)
+    assert t.stops == []
 
 
 @pytest.mark.asyncio
@@ -1087,15 +1164,8 @@ async def test_required_relay_failure_aborts_before_acp_ready(
     if failure == "start":
         _FakeRelay.start_error = RuntimeError("reverse-forward failed")
 
-    class CleanupTransport(_FakeTransport):
-        async def run(self, command, *, timeout=60.0):
-            if command.startswith("python3 -c "):
-                self.runs.append(command)
-                return 0, "__REAPED__", ""
-            return await super().run(command, timeout=timeout)
-
     state = {"pid": 1, "child_pid": 2, "port": 51000}
-    transport = CleanupTransport(
+    transport = _FakeTransport(
         state,
         reverse_forwards=["9857:127.0.0.1:61234"],
         probe_result=(
@@ -1118,7 +1188,7 @@ async def test_required_relay_failure_aborts_before_acp_ready(
 
     assert _FakeRelay.instances[0].stopped == 1
     assert _FakeForward.instances[-1].cancelled is True
-    assert any(command.startswith("python3 -c ") for command in transport.runs)
+    assert [stop["retire"] for stop in transport.stops] == [True]
 
 
 @pytest.mark.asyncio
