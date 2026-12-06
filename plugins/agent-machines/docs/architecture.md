@@ -244,8 +244,11 @@ or unobserved end-boundary definitions do not match.
 Property existence is checked explicitly, without relying on caller StrictMode.
 Missing repetition/interval/duration observations also stay unknown; an observed
 null repetition object is the native no-repetition default, not a missing field.
-Only absence for the addressed task name is reported as having no conflicting
-definition. A different or unknown queried name cannot prove that tier absent.
+Only absence for the addressed task name and root task path is reported as
+having no conflicting definition. A different or unknown name/folder scope
+cannot prove that tier absent. An empty global exact-name lookup covers root
+absence and explicitly emits that root path; a present task in another folder
+remains foreign.
 A matching present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
 are unwired, execute no scheduler query and change no registration or ownership.
@@ -274,7 +277,7 @@ installed-host behavior.
 Windows definition/activity evidence. It selects the canonical task provider
 from the update kind, so a caller cannot mix one updater's lock with the other's
 task. A live recorded owner refuses as busy,
-even for an absent task; unknown lock state refuses. Only explicit addressed-task
+even for an absent task; unknown lock state refuses. Only explicit addressed-root-task
 absence without declared unavailability can bypass definition checks. Present tasks must
 match the complete definition and independently supplied expected principal,
 retain a known `Ready`/`Disabled`

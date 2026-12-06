@@ -124,7 +124,7 @@ def windows_task_query_script(task_name: str, *, ambiguity_error: str) -> str:
     return f"""
 {windows_task_lookup_script(task_name, ambiguity_error=ambiguity_error)}
 if ($matches.Count -eq 0) {{
-  [ordered]@{{ present = $false }} | ConvertTo-Json -Compress
+  [ordered]@{{ present = $false; task_path = '\\' }} | ConvertTo-Json -Compress
   exit 0
 }}
 $task = $matches[0]

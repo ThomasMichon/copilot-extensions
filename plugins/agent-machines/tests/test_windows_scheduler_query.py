@@ -66,7 +66,7 @@ def test_query_retains_named_lookup_and_definition_evidence(
     assert result.returncode == 0, result.stderr
     evidence = json.loads(result.stdout)
     if case == "absent":
-        assert evidence == {"present": False}
+        assert evidence == {"present": False, "task_path": "\\"}
         return
     assert evidence["present"] is True
     assert evidence["task_path"] == ("\\Foreign\\" if case == "foreign_path" else "\\")

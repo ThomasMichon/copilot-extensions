@@ -94,7 +94,7 @@ def test_retirement_admits_known_inactive_definitions_without_creating_state(
 
 
 def test_absent_retirement_needs_no_guessed_definition_or_identity(tmp_path: Path) -> None:
-    admit("self", "sweep", {"present": False}, tmp_path, expected_user=None)
+    admit("self", "sweep", {"present": False, "task_path": "\\"}, tmp_path, expected_user=None)
     assert not (tmp_path / ".agent-machines").exists()
 
 
@@ -111,7 +111,7 @@ def test_live_record_blocks_retirement_even_if_task_is_absent(
     contents = b'{"pid": 42}'
     lock.write_bytes(contents)
     monkeypatch.setattr(retirement, "_recorded_pid_alive", lambda pid: True)
-    evidence = payload(kind, "sweep", home=tmp_path) if present else {"present": False}
+    evidence = payload(kind, "sweep", home=tmp_path) if present else {"present": False, "task_path": "\\"}
     with pytest.raises(retirement.RetirementBusy, match="lock is active"):
         admit(kind, "sweep", evidence, tmp_path)
     assert lock.read_bytes() == contents
@@ -126,7 +126,7 @@ def test_unknown_lock_state_is_not_retirement_admission(
     lock = self_update_state.lock_path("sweep", tmp_path)
     lock.parent.mkdir(parents=True)
     lock.write_bytes(b'{"pid": true}')
-    evidence = payload("self", "sweep", home=tmp_path) if present else {"present": False}
+    evidence = payload("self", "sweep", home=tmp_path) if present else {"present": False, "task_path": "\\"}
     with pytest.raises(retirement.RetirementRefused, match="lock owner cannot be verified"):
         admit("self", "sweep", evidence, tmp_path)
     assert lock.read_bytes() == b'{"pid": true}'
@@ -193,7 +193,9 @@ def test_direct_retirement_cannot_coerce_unknown_presence(
 def test_direct_retirement_refuses_incomplete_definition(tmp_path: Path) -> None:
     with pytest.raises(retirement.RetirementRefused, match="incomplete"):
         retirement.require_windows_retirement(
-            "self", SimpleNamespace(present=True, task_name=SELF_TIERS["sweep"].task_name),
+            "self", SimpleNamespace(
+                present=True, task_name=SELF_TIERS["sweep"].task_name, task_path="\\",
+            ),
             "sweep", home=tmp_path,
         )
 
@@ -238,7 +240,7 @@ def test_retirement_kind_selects_the_matching_windows_task_provider(
 ) -> None:
     snapshot = retirement.windows_task_snapshot(
         SimpleNamespace, SELF_TIERS["sweep"].task_name,
-        payload("self", "sweep", home=tmp_path) if present else {"present": False},
+        payload("self", "sweep", home=tmp_path) if present else {"present": False, "task_path": "\\"},
     )
     with pytest.raises(retirement.RetirementRefused, match="exact owned|addressed"):
         retirement.require_windows_retirement(
@@ -253,9 +255,24 @@ def test_retirement_kind_selects_the_matching_windows_task_provider(
 def test_absent_retirement_still_requires_the_addressed_tier_name(
     tmp_path: Path, queried_name: str | None,
 ) -> None:
-    snapshot = SimpleNamespace(present=False, task_name=queried_name)
+    snapshot = SimpleNamespace(present=False, task_name=queried_name, task_path="\\")
     with pytest.raises(retirement.RetirementRefused, match="addressed"):
         retirement.require_windows_retirement("self", snapshot, "sweep", home=tmp_path)
+
+
+@pytest.mark.parametrize("queried_path", [None, "", "\\Other\\"])
+def test_absent_retirement_requires_the_addressed_root_task_scope(
+    tmp_path: Path, queried_path: str | None,
+) -> None:
+    snapshot = retirement.windows_task_snapshot(
+        SimpleNamespace, SELF_TIERS["sweep"].task_name,
+        {"present": False, "task_path": queried_path},
+    )
+    with pytest.raises(retirement.RetirementRefused, match="addressed.*path"):
+        retirement.require_windows_retirement("self", snapshot, "sweep", home=tmp_path)
+    assert not retirement.windows_definition_owned(
+        "self", self_update_tasks, snapshot, "sweep", home=tmp_path,
+    )
 
 
 def test_windows_retirement_rechecks_lock_after_definition_inspection(
@@ -298,7 +315,7 @@ def test_absent_windows_task_still_rechecks_a_new_lock_owner(
 
     monkeypatch.setattr(retirement, "_require_idle_tier_lock", checked)
     with pytest.raises(retirement.RetirementBusy, match="lock is active"):
-        admit("self", "sweep", {"present": False}, tmp_path, expected_user=None)
+        admit("self", "sweep", {"present": False, "task_path": "\\"}, tmp_path, expected_user=None)
     assert lock.read_bytes() == b'{"pid": 42}'
 
 
@@ -360,7 +377,7 @@ def test_presence_requires_boolean_evidence(presence: Any) -> None:
 
 
 def test_absent_task_and_incomplete_present_evidence() -> None:
-    assert owned("self", "sweep", {"present": False})
+    assert owned("self", "sweep", {"present": False, "task_path": "\\"})
     assert not owned("self", "sweep", {"present": True})
 
 
