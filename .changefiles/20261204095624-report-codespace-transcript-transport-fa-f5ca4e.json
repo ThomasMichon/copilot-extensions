@@ -1,0 +1,9 @@
+{
+  "comment": "Report CodeSpace transcript transport failures instead of treating empty output as a missing transcript.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
