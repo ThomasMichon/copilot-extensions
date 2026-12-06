@@ -165,7 +165,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--index-host", action="store_true")
     parser.add_argument("--chat-host", action="store_true")
     parser.add_argument("--frozen-seeds", nargs=2, metavar=("MAIN", "DEV"))
+    parser.add_argument("--published-applications", action="store_true")
     args = parser.parse_args(argv)
+    if args.published_applications and not (args.frozen_seeds and args.component):
+        parser.error("--published-applications requires a component roster and --frozen-seeds")
     if args.snapshot and (
         len(args.component or []) != 1 or args.marketplace or args.frozen_seeds
     ):
@@ -217,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
             snapshots = application_footprint.prepare_frozen(
                 checkout, args.commit, args.frozen_seeds[0], args.frozen_seeds[1], output,
                 components=components, uv=uv, deadline=deadline, extras=extras,
+                published_applications=args.published_applications,
             )
         else:
             output.mkdir()

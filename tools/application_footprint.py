@@ -67,24 +67,25 @@ def prepare_frozen(
     from standalone_python_artifacts import COMPONENTS
     projects = tuple("standalone:" + n if n in COMPONENTS else n for n in components)
     published: dict[str, Any] = {"published_applications": True} if published_applications else {}
-    record = preparation.compose(
-        repository, commit, main_head, built, projects=projects, deadline=deadline,
-        **published,
-    )
-    with preparation._built_projects(
-        built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
-    ) as (_record, toolchain):
-        snapshots = preparation._prepare_profiles(
-            built, record, output, components, extras or {}, toolchain,
-            uv=uv, deadline=deadline,
+    with processes.discard_on_failure(output, enabled=published_applications):
+        record = preparation.compose(
+            repository, commit, main_head, built, projects=projects, deadline=deadline,
+            **published,
         )
-    if snapshots is None:
-        raise ValueError("frozen application preparation returned no snapshots")
-    completion = preparation._application_completion(snapshots, deadline=deadline)
-    source._remaining(deadline)
-    (output / "applications.json").write_text(
-        json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
-    )
+        with preparation._built_projects(
+            built, record, projects=projects, uv=uv, deadline=deadline, retain_toolchain=True,
+        ) as (_record, toolchain):
+            snapshots = preparation._prepare_profiles(
+                built, record, output, components, extras or {}, toolchain,
+                uv=uv, deadline=deadline,
+            )
+        if snapshots is None:
+            raise ValueError("frozen application preparation returned no snapshots")
+        completion = preparation._application_completion(snapshots, deadline=deadline)
+        source._remaining(deadline)
+        (output / "applications.json").write_text(
+            json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
+        )
     return snapshots
 
 
@@ -374,6 +375,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-descriptor", help="Existing installation source descriptor as JSON")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=600.0)
+    parser.add_argument(
+        "--published-applications", action="store_true",
+        help="Take the application's source from its published apps/<app> and fail closed without it",
+    )
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
         parser.error("--timeout must be finite seconds in (0, 7200]")
@@ -396,12 +401,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.branch == "wip":
             snapshots = prepare_frozen(
                 args.source_checkout, args.source_commit, args.main_head, args.dev_head, args.output,
-                uv=uv, deadline=deadline,
+                uv=uv, deadline=deadline, published_applications=args.published_applications,
             )
         else:
             snapshots = preparation.prepare_applications(
                 args.source_checkout, args.source_commit, args.main_head, args.output,
                 components=("worktree-manager",), branch=args.branch, uv=uv, deadline=deadline,
+                published_applications=args.published_applications,
                 **({"source_descriptor": json.loads(args.source_descriptor)}
                    if args.source_descriptor is not None else {}),
             )

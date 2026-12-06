@@ -83,8 +83,12 @@ policies remain in force. Output JSON names the exported `footprint`; preparatio
 diagnostics go to stderr. Preparation performs no installation, active selection,
 registration, global-command change or service startup. Failed attempts retain
 their owned output rather than replacing a previous result. This repository-tool
-adapter does not yet make release promotion publish `apps/` automatically or
-convert bootstrap/default update callers; #12905 retains those boundaries.
+adapter does not make the legacy default install from `apps/`; #12905 retains
+that boundary. A machine whose `~/.copilot-extensions/install-footprint` selector
+is `new` makes the Manager preparation and frozen-seed entries pass
+`--published-applications`, so the slot source is the promoted `apps/<app>` and
+a tree without a valid one fails closed; an absent or `legacy` selector changes
+nothing, and a malformed one is an error.
 
 The canonical intent is
 [authoritative runtime replacement](../visions/installer/README.md#authoritative-runtime-replacement).

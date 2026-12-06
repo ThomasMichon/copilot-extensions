@@ -236,10 +236,11 @@ def test_invalid_prepared_application_never_publishes_a_footprint(
 
 @pytest.mark.parametrize("branch", ["dev", "main"])
 @pytest.mark.parametrize("explicit_source", [False, True])
+@pytest.mark.parametrize("published", [False, True])
 def test_cli_delegates_the_exact_source_and_one_budget_to_canonical_preparation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     prepared: tuple[Path, Path, list[str]], capsys: pytest.CaptureFixture[str],
-    branch: str, explicit_source: bool,
+    branch: str, explicit_source: bool, published: bool,
 ) -> None:
     import local_install_source
 
@@ -260,9 +261,11 @@ def test_cli_delegates_the_exact_source_and_one_budget_to_canonical_preparation(
         "--source-checkout", str(tmp_path), "--source-commit", "a" * 40,
         "--main-head", "b" * 40, "--branch", branch, "--output", str(output), "--timeout", "30",
         *(["--source-descriptor", json.dumps(descriptor)] if explicit_source else []),
+        *(["--published-applications"] if published else []),
     ]) == 0
     assert seen[0]["components"] == ("worktree-manager",)
     assert seen[0]["branch"] == branch
+    assert seen[0]["published_applications"] is published
     assert seen[0]["uv"] == shutil.which("uv")
     assert seen[0].get("source_descriptor") == (descriptor if explicit_source else None)
     assert 0 < seen[0]["deadline"] - time.monotonic() <= 30
@@ -417,6 +420,31 @@ def test_frozen_wip_uses_only_exact_commit_and_shared_preparation_owners(
     assert seen == ["compose", "build", "profile", "settled"]
     assert json.loads((output / "applications.json").read_text()) == {"fixture": True}
     assert (repository / "input.txt").read_text() == "unselected dirty bytes\n"
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_frozen_preparation_discards_its_output_only_when_published_applications_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen_repo: tuple[Path, str, str],
+    published: bool,
+) -> None:
+    import local_install_source as preparation
+
+    repository, dev, commit = frozen_repo
+    output = tmp_path / "prepared"
+
+    def compose(repo: Path, selected: str, main: str, built: Path, **options: Any) -> dict[str, Any]:
+        assert options.get("published_applications", False) is published
+        built.mkdir(parents=True)
+        (built / "partial.txt").write_text("partial")
+        raise ValueError("application 'worktree-manager' is not published in the promoted tree")
+
+    monkeypatch.setattr(preparation, "compose", compose)
+    with pytest.raises(ValueError, match="is not published"):
+        footprint.prepare_frozen(
+            repository, commit, dev, dev, output, uv="fixture-uv",
+            deadline=time.monotonic() + 60, published_applications=published,
+        )
+    assert output.exists() is not published
 
 
 def test_export_returns_normalized_directly_consumable_path(

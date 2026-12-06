@@ -1,12 +1,27 @@
 """Adapt source preparation to the existing native process and permission owners."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
 import time
 from types import ModuleType
-from typing import BinaryIO
+from typing import Any, BinaryIO, Iterator
+
+
+@contextmanager
+def discard_on_failure(output: Path, *, enabled: bool) -> Iterator[None]:
+    """Leave nothing behind when preparation of a just-created output directory fails."""
+    created = output.stat()
+    try:
+        yield
+    except BaseException:
+        if enabled:
+            procutil_module("scratch").remove_scratch(
+                output, expected_directory_identity=(created.st_dev, created.st_ino),
+            )
+        raise
 
 
 def procutil_module(name: str) -> ModuleType:
@@ -17,7 +32,7 @@ def procutil_module(name: str) -> ModuleType:
     try:
         sys.path.insert(0, str(source))
         from agent_procutil import (
-            _daemon_instance_owner, owned_budget, owned_process, python_cache_permissions,
+            _daemon_instance_owner, owned_budget, owned_process, python_cache_permissions, scratch,
         )
 
         module = {
@@ -25,10 +40,12 @@ def procutil_module(name: str) -> ModuleType:
             "owned_budget": owned_budget,
             "owned_process": owned_process,
             "python_cache_permissions": python_cache_permissions,
+            "scratch": scratch,
         }[name]
     finally:
         sys.path[:] = previous
-    if Path(module.__file__).resolve() != (source / "agent_procutil" / (name + ".py")).resolve():
+    loaded = module.__file__
+    if loaded is None or Path(loaded).resolve() != (source / "agent_procutil" / (name + ".py")).resolve():
         raise ImportError("source preparation requires its repository process utilities")
     return module
 
@@ -39,7 +56,7 @@ def run(
     text: bool = False, encoding: str = "utf-8", errors: str = "strict",
     stdout: BinaryIO | None = None, capture_output: bool = True, stderr: int | None = None,
     timeout: float | None = None, check: bool = False, creationflags: int = 0,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[Any]:
     """Reserve native settlement inside, never after, the caller's deadline."""
     from math import isfinite
 
@@ -52,7 +69,7 @@ def run(
     remaining = end - started
     if remaining <= 0:
         raise subprocess.TimeoutExpired(argv, 0)
-    result = owner.run_caller_owned(
+    result: subprocess.CompletedProcess[Any] = owner.run_caller_owned(
         list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
         input_bytes=input.encode(encoding) if isinstance(input, str) else input,
         max_stdout_bytes=1 << 30, max_stderr_bytes=16 << 20,

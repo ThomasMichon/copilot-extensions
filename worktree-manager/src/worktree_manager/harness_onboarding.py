@@ -17,7 +17,10 @@ from machine_transport import (local_execution_platform, machine_name, merge_mac
                                parse_machines_yaml, resolve_local_execution_context)
 
 from . import bootstrap_harness as boot
-from . import bootstrap_pairing, harness_state, registered_suite, runtime_identity, runtime_source_repository
+from . import (
+    application_footprints, bootstrap_pairing, harness_state, registered_suite, runtime_identity,
+    runtime_source_repository,
+)
 from .config_write_lock import config_write_lock, retained_sidecar_lock
 from .onboarding_failure import phase
 
@@ -276,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
             options.append("--index-host")
         if args.frozen_seeds:
             options.extend(["--frozen-seeds", *args.frozen_seeds])
+            if application_footprints.install_footprint() == "new":
+                options.append("--published-applications")
         with phase(root, "preparation"):
             produce(workspace / "suite", *options)
         footprint = workspace / "suite/footprint"

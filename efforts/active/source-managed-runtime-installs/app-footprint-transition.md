@@ -210,8 +210,22 @@ One promotion publishes both footprints; neither replaces the other.
   the project the build reads), not the legacy plugin project. The flag is
   opt-in, applies only to a composed source, and refuses an app that has no
   published `apps/<app>`; without it the build reads the legacy project as
-  before. Consuming a Main-published app in place, bound to that promotion's
-  commit, is a later step.
+  before.
+- **Selector wiring.** The install and update entry points turn that flag on
+  from the machine selector, through the one existing reader
+  (`application_footprints.install_footprint()`, which shares
+  `_require_opt_in`'s file handling): `new` makes Manager's `prepare_footprint`
+  command and the harness-onboarding frozen-seed producer pass
+  `--published-applications` to `tools/application_footprint.py` /
+  `tools/bootstrap_manager_release.py`. A missing file or `legacy` keeps the
+  command byte-for-byte unchanged; any other value is an explicit error naming
+  the file. A promoted tree without a valid `apps/<app>` for an opted-in app
+  fails closed (the producer discards its own output and the installed root is
+  untouched). The published bytes bind to the *promotion source* commit, so a
+  finalized Main checkout adopts them with the binding rewritten to Main's own
+  commit/tree under an unchanged content digest (`adopt_published(...,
+  bound=False)`), which is what lets the default Main channel self-update an
+  opted-in machine.
 - **Process ownership.** The installer loads process ownership from a package
   root named `agent-procutil`. A published app that embeds its first-party code
   in `src` (worktree-manager) declares no such package, and the composition
