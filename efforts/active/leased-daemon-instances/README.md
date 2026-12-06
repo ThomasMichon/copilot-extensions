@@ -293,19 +293,21 @@ not completion credit for Phase 5 or the parent's ordinary foreground migration.
   process identity, lease, mutation, expiry and uncertain-outcome owners; leave
   the ordinary prepared-Python backend unchanged.
   The receiving implementation and focused controls merged in #15500. Consumer
-  adoption and complete cold-installation qualification remain NCB2/NCB3.
-- [ ] NCB2: Expand the paired prepared receiver before migrating the fixed
+  adoption and complete cold-installation qualification are recorded below.
+- [x] NCB2: Expand the paired prepared receiver before migrating the fixed
   foundation/first-use callers. Retain the same instance and process when
   transferring to the prepared Python guard before ordinary installation or
   any general-purpose resident work.
-  The provider expansion is merged in #15500; #9026 now carries the explicit
-  cold launcher and first-use/foundation adoption. Six focused native factory
-  controls pass. Consumer review, original native qualification and merge
-  remain outstanding; this row is not complete.
-- [ ] NCB3: Qualify the focused protocol/lifetime controls and the complete
+  The provider expansion merged in #15500 before the explicit cold launcher
+  and first-use/foundation adoption in #9026. The same-process/instance handoff,
+  actual caller loss and complete original native portfolio are qualified.
+- [x] NCB3: Qualify the focused protocol/lifetime controls and the complete
   original current-source portfolio, then merge the consumer contribution.
   Record source, containing release and authorized installed state separately;
   broader compiler-free and parent completion gates remain open.
+  #9026 merged to Dev as `9105feb228a4a2a2ecdd8c9e9fdb87ce823ad36e` after all
+  24 cells passed at its final source. No containing Main release or installed
+  rollout is claimed.
 
 ## Validation Plan
 
@@ -324,7 +326,7 @@ not completion credit for Phase 5 or the parent's ordinary foreground migration.
   gates, every existing owner and actual source/resource hold intact. Reviewed
   tracking intake is not this technical acceptance.
 
-- [ ] **NCB-V:** Complete NCB0-NCB3 against the
+- [x] **NCB-V:** Complete NCB0-NCB3 against the
   [cold receiving controls](#cold-receiving-controls), retaining the original
   case roster, native owner and resource/cleanup bounds. A reservation, launch
   acknowledgement, source-only check or prepared-runner test is not cold
@@ -463,6 +465,16 @@ coordinator, maintenance enrollment or rollout is proposed.
 This index links the current inline proposal and the dated sidecars retaining
 original entries and qualification details, newest first:
 
+- 2026-12-06 - #9026 merged as `9105feb228a4a2a2ecdd8c9e9fdb87ce823ad36e`.
+  [All 24 original native cells](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47658183933)
+  passed at final source `9087015be91e0fe9998f8c8e79b83ddf0c13d979`, after
+  [required strict/unit CI](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47658042203)
+  and current-head review with no open findings. The Windows original case
+  closes its caller Job before the durable receipt and installed consumers
+  complete; its ten-case native packet passed in 124.82 seconds. All original
+  bounds and cleanup assertions remain. This closes NCB2/NCB3/NCB-V only;
+  CF8403-P1/P2/G, the global gates and parent P4bD/P4bP/V8 remain with their
+  existing owners. No containing release, installed update or rollout is claimed.
 - 2026-12-06 - the next native portfolio completed 23/24 cells. The remaining
   original Windows packet correctly refused its default scratch sandbox under
   the old runner-temp-only native venue check. That same hosted test owner now
