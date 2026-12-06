@@ -29,6 +29,7 @@ def properties(*, timer: bool = False, **overrides: str) -> dict[str, str]:
         "Job": "0",
         "FragmentPath": "/fixture/update.timer" if timer else "/fixture/update.service",
         "DropInPaths": "",
+        "NeedDaemonReload": "no",
     }
     if not timer:
         result.update(MainPID="0", ControlPID="0", ControlGroup="")
@@ -105,6 +106,7 @@ def test_complete_not_found_evidence_can_prove_absence(timer: bool, returncode: 
         {"ControlGroup": "/user.slice/update.service"},
         {"FragmentPath": "/fixture/update.service"},
         {"DropInPaths": "/fixture/override.conf"},
+        {"NeedDaemonReload": "yes"},
     ],
 )
 def test_not_found_with_contradictory_evidence_refuses(changes: dict[str, str]) -> None:
@@ -117,6 +119,8 @@ def test_not_found_with_contradictory_evidence_refuses(changes: dict[str, str]) 
     "changes",
     [
         {"LoadState": "error"},
+        {"NeedDaemonReload": ""},
+        {"NeedDaemonReload": "unknown"},
         {"ActiveState": "unknown"},
         {"ActiveState": "inactive", "SubState": "waiting"},
         {"ActiveState": "failed", "SubState": "dead"},
@@ -147,7 +151,9 @@ def test_duplicate_unexpected_and_malformed_properties_refuse(suffix: str) -> No
         query_unit_activity("update.service", runner=runner)
 
 
-@pytest.mark.parametrize("missing", ["MainPID", "ControlPID", "ControlGroup", "LoadState", "Job"])
+@pytest.mark.parametrize(
+    "missing", ["MainPID", "ControlPID", "ControlGroup", "LoadState", "Job", "NeedDaemonReload"],
+)
 def test_missing_required_property_refuses(missing: str) -> None:
     values = properties()
     del values[missing]

@@ -269,6 +269,22 @@ def live_tier_lock_owner(kind: str, tier: str, home: Path | None) -> int | None:
         raise RetirementRefused(f"legacy update lock cannot be observed: {path}: {exc}") from exc
 
 
+def _retirement_tasks(kind: str) -> Any:
+    from . import fleet_update_tasks, self_update_tasks
+
+    if kind == "self":
+        return self_update_tasks
+    if kind == "fleet":
+        return fleet_update_tasks
+    raise RetirementRefused(f"unknown update lock kind: {kind}")
+
+
+def _require_idle_tier_lock(kind: str, tier: str, home: Path | None) -> None:
+    pid = live_tier_lock_owner(kind, tier, home)
+    if pid is not None:
+        raise RetirementBusy(f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation")
+
+
 @dataclass(frozen=True)
 class UnitActivity:
     """Validated systemd observations, not ownership or mutation permission."""
@@ -282,6 +298,7 @@ class UnitActivity:
     drop_ins: str
     control_pid: int
     control_group: str
+    need_daemon_reload: bool
 
     @property
     def in_flight(self) -> bool:
@@ -299,7 +316,10 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
     """Read one service/timer through the supplied runner; refuse ambiguous output."""
     if not unit.endswith((".service", ".timer")):
         raise RetirementRefused(f"unsupported unit type: {unit}")
-    properties = ["LoadState", "ActiveState", "SubState", "Job", "FragmentPath", "DropInPaths"]
+    properties = [
+        "LoadState", "ActiveState", "SubState", "Job", "FragmentPath", "DropInPaths",
+        "NeedDaemonReload",
+    ]
     service = unit.endswith(".service")
     if service:
         properties.extend(["MainPID", "ControlPID", "ControlGroup"])
@@ -327,6 +347,8 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         raise RetirementRefused(f"unknown unit activity for {unit}: {load}/{active}/{sub}")
     if result.returncode != 0 and load != "not-found":
         raise RetirementRefused(result.output or f"unit activity query failed for {unit}")
+    if values["NeedDaemonReload"] not in {"yes", "no"}:
+        raise RetirementRefused(f"unverifiable loaded unit freshness for {unit}")
     for name in ("Job", "MainPID", "ControlPID") if service else ("Job",):
         value = values[name]
         if (
@@ -340,6 +362,7 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         values["FragmentPath"], values["DropInPaths"],
         int(values["ControlPID"]) if service else 0,
         values["ControlGroup"] if service else "",
+        values["NeedDaemonReload"] == "yes",
     )
     if load == "not-found" and (
         active != "inactive"
@@ -350,6 +373,7 @@ def query_unit_activity(unit: str, *, runner: SchedulerRunner) -> UnitActivity:
         or activity.control_group
         or activity.fragment_path
         or activity.drop_ins
+        or activity.need_daemon_reload
     ):
         raise RetirementRefused(f"inconsistent not-found unit state for {unit}")
     if active == "inactive" and sub != "dead":
@@ -426,19 +450,19 @@ def _single_linux_unit_directory(tasks: Any, home: Path | None) -> Path:
     return directories[0]
 
 
-def inspect_linux_definition(
+def _inspect_linux_definition_proof(
     kind: str,
     tasks: Any,
     tier: str,
+    proof: LinuxUnitProof,
     *,
+    directory: Path,
     home: Path | None,
     machine: str | None = None,
 ) -> tuple[bool, Path, str]:
     """Recognize captured service/timer definitions; grant no inactivity proof."""
-    directory = _single_linux_unit_directory(tasks, home)
     unit = tasks.TIER_SPECS[tier].task_name
     service, timer = directory / f"{unit}.service", directory / f"{unit}.timer"
-    proof = LinuxUnitProof.capture((service, timer))
     body = ""
     for path in (service, timer):
         contents = proof.files[path].contents
@@ -469,9 +493,27 @@ def inspect_linux_definition(
     return any(item.contents is not None for item in proof.files.values()), directory, body
 
 
-def require_linux_retirement(
+def inspect_linux_definition(
     kind: str,
     tasks: Any,
+    tier: str,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> tuple[bool, Path, str]:
+    """Recognize captured service/timer definitions; grant no inactivity proof."""
+    directory = _single_linux_unit_directory(tasks, home)
+    unit = tasks.TIER_SPECS[tier].task_name
+    proof = LinuxUnitProof.capture(tuple(
+        directory / f"{unit}.{suffix}" for suffix in ("service", "timer")
+    ))
+    return _inspect_linux_definition_proof(
+        kind, tasks, tier, proof, directory=directory, home=home, machine=machine,
+    )
+
+
+def require_linux_retirement(
+    kind: str,
     tier: str,
     *,
     runner: SchedulerRunner,
@@ -479,25 +521,24 @@ def require_linux_retirement(
     machine: str | None = None,
 ) -> LinuxUnitProof:
     """Read definition/activity evidence and return stale-input checks, not mutation authority."""
-    pid = live_tier_lock_owner(kind, tier, home)
-    if pid is not None:
-        raise RetirementBusy(f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation")
+    tasks = _retirement_tasks(kind)
+    _require_idle_tier_lock(kind, tier, home)
     directory = _single_linux_unit_directory(tasks, home)
     unit = tasks.TIER_SPECS[tier].task_name
     proof = LinuxUnitProof.capture(tuple(
         directory / f"{unit}.{suffix}" for suffix in ("service", "timer")
     ))
-    _, selected, _ = inspect_linux_definition(kind, tasks, tier, home=home, machine=machine)
-    if selected != directory:
-        raise RetirementRefused("legacy unit directory changed during inspection")
-    proof.verify()
+    _inspect_linux_definition_proof(
+        kind, tasks, tier, proof, directory=directory, home=home, machine=machine,
+    )
     for suffix in ("service", "timer"):
         activity = query_unit_activity(f"{unit}.{suffix}", runner=runner)
         proof.verify()
         if activity.load_state == "loaded":
             expected = directory / f"{unit}.{suffix}"
             if (
-                activity.drop_ins
+                activity.need_daemon_reload
+                or activity.drop_ins
                 or proof.files[expected].contents is None
                 or activity.fragment_path != str(expected)
             ):
@@ -512,6 +553,7 @@ def require_linux_retirement(
             raise RetirementBusy("legacy timer has a pending dispatch; no scheduler mutation")
     if _single_linux_unit_directory(tasks, home) != directory:
         raise RetirementRefused("legacy unit directory changed during inspection")
+    _require_idle_tier_lock(kind, tier, home)
     proof.verify()
     return proof
 
@@ -670,7 +712,6 @@ def windows_definition_owned(
 
 def require_windows_retirement(
     kind: str,
-    tasks: Any,
     snapshot: Any,
     tier: str,
     *,
@@ -683,12 +724,12 @@ def require_windows_retirement(
     The caller still owns lifecycle serialization, fresh scheduler observation
     and mutation-time admission. This helper is not called by an entrypoint.
     """
-    pid = live_tier_lock_owner(kind, tier, home)
-    if pid is not None:
-        raise RetirementBusy(f"legacy {kind} update lock is active (pid {pid}); no scheduler mutation")
+    tasks = _retirement_tasks(kind)
+    _require_idle_tier_lock(kind, tier, home)
     if getattr(snapshot, "unavailable", False) is not False:
         raise RetirementRefused("legacy task availability cannot be verified")
     if getattr(snapshot, "present", None) is False:
+        _require_idle_tier_lock(kind, tier, home)
         return
     if getattr(snapshot, "present", None) is not True:
         raise RetirementRefused("legacy task presence cannot be verified")
@@ -705,3 +746,4 @@ def require_windows_retirement(
         raise RetirementBusy(f"legacy task is {state}; installer must finish")
     if state not in ("Ready", "Disabled") or type(getattr(snapshot, "enabled", None)) is not bool:
         raise RetirementRefused("legacy task inactivity cannot be verified")
+    _require_idle_tier_lock(kind, tier, home)

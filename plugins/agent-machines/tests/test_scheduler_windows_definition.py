@@ -78,7 +78,7 @@ def admit(
         SimpleNamespace, tasks.TIER_SPECS[tier].task_name, evidence,
     )
     retirement.require_windows_retirement(
-        kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+        kind, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
     )
 
 
@@ -186,14 +186,14 @@ def test_direct_retirement_cannot_coerce_unknown_presence(
 ) -> None:
     with pytest.raises(retirement.RetirementRefused, match="presence"):
         retirement.require_windows_retirement(
-            "self", self_update_tasks, SimpleNamespace(present=presence), "sweep", home=tmp_path,
+            "self", SimpleNamespace(present=presence), "sweep", home=tmp_path,
         )
 
 
 def test_direct_retirement_refuses_incomplete_definition(tmp_path: Path) -> None:
     with pytest.raises(retirement.RetirementRefused, match="incomplete"):
         retirement.require_windows_retirement(
-            "self", self_update_tasks, SimpleNamespace(present=True), "sweep", home=tmp_path,
+            "self", SimpleNamespace(present=True), "sweep", home=tmp_path,
         )
 
 
@@ -202,7 +202,7 @@ def test_unavailable_snapshot_cannot_admit_retirement(tmp_path: Path, present: b
     snapshot = SimpleNamespace(present=present, unavailable=True)
     with pytest.raises(retirement.RetirementRefused, match="availability"):
         retirement.require_windows_retirement(
-            "self", self_update_tasks, snapshot, "sweep", home=tmp_path,
+            "self", snapshot, "sweep", home=tmp_path,
         )
 
 
@@ -223,12 +223,42 @@ def test_direct_numeric_evidence_cannot_bypass_adapter_validation(
     setattr(snapshot, field, value)
     with pytest.raises(retirement.RetirementRefused, match="exact owned"):
         retirement.require_windows_retirement(
-            "self", self_update_tasks, snapshot, "sweep", home=tmp_path,
+            "self", snapshot, "sweep", home=tmp_path,
             expected_user=r"EXAMPLE\User",
         )
     assert not retirement.windows_definition_owned(
         "self", self_update_tasks, snapshot, "sweep", home=tmp_path, expected_user=r"EXAMPLE\User",
     )
+
+
+def test_retirement_kind_selects_the_matching_windows_task_provider(tmp_path: Path) -> None:
+    snapshot = retirement.windows_task_snapshot(
+        SimpleNamespace, SELF_TIERS["sweep"].task_name, payload("self", "sweep", home=tmp_path),
+    )
+    with pytest.raises(retirement.RetirementRefused, match="exact owned"):
+        retirement.require_windows_retirement(
+            "fleet", snapshot, "sweep", home=tmp_path, expected_user=r"EXAMPLE\User",
+        )
+
+
+def test_windows_retirement_rechecks_lock_after_definition_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_machines import self_update_state
+
+    owned = retirement.windows_definition_owned
+    lock = self_update_state.lock_path("sweep", tmp_path)
+    monkeypatch.setattr(retirement, "_recorded_pid_alive", lambda pid: True)
+
+    def checked(*args: Any, **kwargs: Any) -> bool:
+        result = owned(*args, **kwargs)
+        lock.parent.mkdir(parents=True)
+        lock.write_bytes(b'{"pid": 42}')
+        return result
+
+    monkeypatch.setattr(retirement, "windows_definition_owned", checked)
+    with pytest.raises(retirement.RetirementBusy, match="lock is active"):
+        admit("self", "sweep", payload("self", "sweep", home=tmp_path), tmp_path)
 
 
 @pytest.mark.parametrize(("kind", "tier"), [("self", "sweep"), ("self", "watchdog"), ("fleet", "sweep")])

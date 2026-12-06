@@ -175,6 +175,9 @@ unknown state evidence. A present-but-empty native `Job=` means no queued job;
 missing `Job` and empty process identifiers still refuse. Service observations
 include `MainPID`, `ControlPID` and `ControlGroup`; jobs, processes, retained
 cgroups and active lifecycle states are never classified as inactive.
+Both service and timer queries require an observed `NeedDaemonReload=yes/no`;
+unknown/missing freshness refuses, and the observation is retained separately
+from process activity.
 This helper does not inspect cgroup population, so even an empty retained
 cgroup conservatively prevents inactivity proof. A nonzero not-found result
 is accepted only with complete, consistent absence evidence.
@@ -255,6 +258,11 @@ their lifecycle serialization and mutation-time admission. This helper remains
 unwired; inert process bindings and fixture files do not qualify native
 installed-host behavior.
 
+Both retirement-admission helpers select the canonical task provider from the
+update kind, so a caller cannot mix one updater's lock with the other's units.
+They retain an early lock refusal and re-observe the recorded lock before
+returning; these bounded reads still do not replace lifecycle serialization.
+
 `require_windows_retirement()` combines the recorded-lock observer with supplied
 Windows definition/activity evidence. A live recorded owner refuses as busy,
 even for an absent task; unknown lock state refuses. Only explicit task absence
@@ -269,7 +277,10 @@ serialization and mutation-time admission.
 
 `require_linux_retirement()` separately combines the canonical recorded lock,
 guarded service/timer definition capture and two bounded caller-supplied activity
-queries. Loaded units must use the exact captured fragment and no drop-ins.
+queries. Exact-body recognition uses the same captured bytes as the returned
+proof, not an independent second snapshot. Loaded units must use the exact
+captured fragment, have no drop-ins and explicitly need no daemon reload;
+the helper never reloads systemd.
 Service jobs, main/control processes, retained cgroups and active lifecycle
 states refuse as busy. An active waiting timer is allowed, but queued or
 transitioning dispatch is not. File identity/bytes remain checked around both
