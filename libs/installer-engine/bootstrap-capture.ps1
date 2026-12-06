@@ -6,7 +6,8 @@ function Invoke-BootstrapOwnedCapture {
         [hashtable]$Environment,
         [string]$InputText = '',
         [ValidateRange(1, 7200000)][int]$TimeoutMilliseconds = 30000,
-        [ValidateRange(1, 2147483647)][int]$CleanupMilliseconds = 3000
+        [ValidateRange(1, 2147483647)][int]$CleanupMilliseconds = 3000,
+        [string]$WorkingDirectory = [System.Environment]::CurrentDirectory
     )
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -15,6 +16,11 @@ function Invoke-BootstrapOwnedCapture {
     }
     if ($CleanupMilliseconds -ge $TimeoutMilliseconds) {
         throw 'Bootstrap capture must reserve cleanup inside its timeout.'
+    }
+    if (-not [IO.Path]::IsPathRooted($WorkingDirectory) -or
+        [IO.Path]::GetFullPath($WorkingDirectory) -cne $WorkingDirectory -or
+        -not [IO.Directory]::Exists($WorkingDirectory)) {
+        throw 'Bootstrap capture requires an existing absolute working directory.'
     }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $fenceKey = 'CopilotExtensions.BootstrapCapture.Unconfirmed'
@@ -61,7 +67,7 @@ function Invoke-BootstrapOwnedCapture {
     }
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $hostPath
-    $start.WorkingDirectory = [System.Environment]::CurrentDirectory
+    $start.WorkingDirectory = $WorkingDirectory
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.EnvironmentVariables['COMPLUS_NoGuiFromShim'] = '1'

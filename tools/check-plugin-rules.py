@@ -136,13 +136,21 @@ def rule_errors(text: str) -> list[str]:
     return errors
 
 
+class ManifestReadError(ValueError):
+    """A plugin manifest could not be read as UTF-8."""
+
+
 def declared_rule_dirs(plugin_root: Path) -> list[Path]:
     """Rule directories a plugin loads: its ``plugin.json`` ``rules`` paths,
     else the default ``rules/``."""
     manifest = plugin_root / "plugin.json"
     declared = None
     if manifest.is_file():
-        declared = json.loads(manifest.read_text(encoding="utf-8")).get("rules")
+        try:
+            content = manifest.read_text(encoding="utf-8")
+        except (UnicodeError, OSError) as read_error:
+            raise ManifestReadError(str(read_error)) from read_error
+        declared = json.loads(content).get("rules")
     if not declared:
         return [plugin_root / "rules"]
     if isinstance(declared, str):
@@ -158,13 +166,16 @@ def plugin_roots(plugins_dir: Path = PLUGINS_DIR) -> list[Path]:
     return sorted(path.parent for path in plugins_dir.glob("*/plugin.json"))
 
 
-def shipped_rules(plugins_dir: Path = PLUGINS_DIR) -> list[Path]:
+def _plugin_rules(plugin_root: Path) -> list[Path]:
     rules: list[Path] = []
-    for plugin_root in plugin_roots(plugins_dir):
-        for rule_dir in declared_rule_dirs(plugin_root):
-            if rule_dir.is_dir():
-                rules.extend(sorted(rule_dir.glob("*.mdc")))
+    for rule_dir in declared_rule_dirs(plugin_root):
+        if rule_dir.is_dir():
+            rules.extend(sorted(rule_dir.glob("*.mdc")))
     return rules
+
+
+def shipped_rules(plugins_dir: Path = PLUGINS_DIR) -> list[Path]:
+    return [rule for plugin_root in plugin_roots(plugins_dir) for rule in _plugin_rules(plugin_root)]
 
 
 def layout_errors(plugin_root: Path) -> list[str]:
@@ -187,9 +198,18 @@ def layout_errors(plugin_root: Path) -> list[str]:
 
 def main() -> int:
     failures: list[str] = []
+    rules: list[Path] = []
     for plugin_root in plugin_roots():
-        failures.extend(layout_errors(plugin_root))
-    rules = shipped_rules()
+        try:
+            failures.extend(layout_errors(plugin_root))
+            rules.extend(_plugin_rules(plugin_root))
+        except (json.JSONDecodeError, ManifestReadError) as decode_error:
+            manifest = (plugin_root / "plugin.json").relative_to(REPO).as_posix()
+            category = (
+                "invalid JSON" if isinstance(decode_error, json.JSONDecodeError)
+                else "unreadable manifest"
+            )
+            failures.append(f"{manifest}: {category}: {decode_error}")
     for rule in rules:
         for error in rule_errors(rule.read_text(encoding="utf-8")):
             failures.append(f"{rule.relative_to(REPO).as_posix()}: {error}")

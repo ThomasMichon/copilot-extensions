@@ -310,7 +310,7 @@ function Ensure-Uv {
         [Parameter(Mandatory)][string]$InstallRoot,
         [string]$ToolDirectory = 'tool',
         [bool]$AcquireIfMissing = $true,
-        [string]$BootstrapVersion = '0.12.6'
+        [string]$BootstrapVersion = '0.13.8'
     )
 
     $existing = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
@@ -345,10 +345,10 @@ function Ensure-Uv {
     }
     if ($arch -eq 'AMD64') {
         $asset = 'uv-x86_64-pc-windows-msvc.zip'
-        $expectedSha256 = 'df7cb9f243eae1621400d4fcf5b1b3d90f20e264ece91b64deb3b0078abca6ef'
+        $expectedSha256 = '529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8'
     } elseif ($arch -eq 'ARM64') {
         $asset = 'uv-aarch64-pc-windows-msvc.zip'
-        $expectedSha256 = '6dda514fbbe3152d980758e0f6347116060114d7d24932fc0ea5d8063f8b253a'
+        $expectedSha256 = '59e6d919bed1f72035e622a7c930058f08a8931c4c78ceaf9f56e7fb74dd2c48'
     } else {
         Write-Fail "uv bootstrap does not support Windows architecture: $arch"
         return $null

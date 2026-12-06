@@ -36,6 +36,7 @@ agent_procutil = [
     "private_paths.sh", "private_paths.ps1",
     "daemon_instance_bootstrap.ps1", "_daemon_instance_bootstrap_io.ps1",
     "_daemon_instance_bootstrap_guard.ps1",
+    "native_bootstrap_launch.ps1", "_native_bootstrap_entry.ps1",
 ]
 
 [tool.ruff]

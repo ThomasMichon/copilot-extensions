@@ -30,6 +30,7 @@ RECIPES = {
     "agent-bridge": "AGENT_BRIDGE",
     "agent-mcp": "AGENT_MCP",
     "budget-guidance": "BUDGET_GUIDANCE",
+    "agent-dispatch": "AGENT_DISPATCH",
 }
 LOGGER_COMMANDS = (
     ("agent-logger", "agent_logger"),
@@ -90,6 +91,20 @@ BUDGET_CONTEXT_KEYS = (
     "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_CACHE_DIR",
     "UV_OFFLINE", "UV_NO_CACHE",
 )
+DISPATCH_SMOKE_KEYS = (
+    "COPILOT_PLUGIN_INSTALL_SMOKE", "COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP",
+    "COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD",
+)
+DISPATCH_CONTEXT_KEYS = (
+    "HOME", "USERPROFILE", "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PLUGIN_ROOT",
+    "PATH", "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR",
+    "AGENT_DISPATCH_HOME", "AGENT_DISPATCH_INSTALLATION_ID",
+    "AGENT_DISPATCH_NO_SELFPROVISION", "AGENT_DISPATCH_PINNED_CONTEXT",
+    "AGENT_DISPATCH_ALLOW_DOWNGRADE", "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
+    "AGENT_DISPATCH_SUPERVISE_MACHINE", "AGENT_DISPATCH_BASE_PYTHON",
+    "AGENT_DISPATCH_INSTALLATION_CONFIG",
+    *DISPATCH_SMOKE_KEYS,
+)
 BRIDGE_HELPERS = (
     "installer-engine.ps1", "installer-engine.sh",
     "installer_engine.py", "installer_engine_health.py", "installer_engine_process.py", "runtime_launcher.py",
@@ -119,6 +134,27 @@ MCP_HELPERS = (
     "versioned_runtime_construction.py", "versioned_runtime_source.py",
     "versioned_runtime_publication.py", "versioned_runtime_leases.py", "uninstall-profile.json",
     "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
+)
+DISPATCH_HELPERS = (
+    "installer-engine.ps1", "installer-engine.sh",
+    "installation-context/cold-first-use.ps1",
+    "installer_provider_roots.py", "versioned_runtime_identity.py",
+    "bootstrap-uv.ps1", "bootstrap-uv.sh", "installer-instance-python-version.txt",
+    "installer_driver.py",
+    "installer_engine.py", "installer_engine_health.py", "installer_engine_process.py", "runtime_launcher.py",
+    "installer_wheel_inputs.py", "installer_wheel_snapshot.py", "installer_wheel_acquisition.py",
+    "installer_dependency_policy.py", "installer_dependency_config.py", "installer_dependency_arguments.py",
+    "installer_source_build.py", "installer_source_wheel_cache.py",
+    "installation-context/installation_context.py",
+    "installation-context/installation-context.ps1", "installation-context/installation-context.sh",
+    "install.ps1", "install.sh", "versioned_runtime_native.ps1", "versioned_runtime.py",
+    "versioned_runtime_construction.py", "versioned_runtime_source.py",
+    "versioned_runtime_publication.py", "versioned_runtime_leases.py",
+    "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
+    "installer-instance-reconcile.ps1", "installer-instance-reconcile.sh", "installer_instance_reconcile.py",
+    "installer_retained_content.py",
+    "source-runtime.ps1", "source-runtime.sh", "supervisor-lifecycle.ps1", "base-python.ps1",
+    "runtime-gate.ps1", "runtime-gate.sh", "resolve-runtime.ps1", "resolve-runtime.sh",
 )
 
 
@@ -164,6 +200,11 @@ def _environment(payload: Path) -> dict[str, str]:
         "AGENT_MCP_VALIDATED_CONTEXT", "AGENT_MCP_PAYLOAD_ROOT", "AGENT_MCP_ACTION",
         "AGENT_MCP_MARKETPLACE_ROOT",
         "BUDGET_GUIDANCE_ACTION", "BUDGET_GUIDANCE_FORCE", "BUDGET_GUIDANCE_INSTALL_DIR",
+        "AGENT_DISPATCH_VALIDATED_CONTEXT", "AGENT_DISPATCH_PAYLOAD_ROOT",
+        "AGENT_DISPATCH_ACTION", "AGENT_DISPATCH_DRY_RUN", "AGENT_DISPATCH_FORCE",
+        "AGENT_DISPATCH_CONFIG_DIR", "AGENT_DISPATCH_INSTALL_DIR",
+        "AGENT_DISPATCH_ROUTING_DIR", "AGENT_DISPATCH_RUN_DIR",
+        "AGENT_DISPATCH_COMMAND_MODULE",
     ):
         result.pop(key, None)
     return result
@@ -217,6 +258,22 @@ def _inspect_payload(
         or manifest.get("windowsCatalogShim") != "cmd"
     ):
         raise ProvisionError("MCP first use requires its native installer lifecycle and CMD catalog")
+    if plugin == "agent-dispatch":
+        if (
+            any(not (scripts / name).is_file() for name in DISPATCH_HELPERS)
+            or not (payload / "src/agent_dispatch/windows-scheduling.ps1").is_file()
+            or (
+                os.path.lexists(runtime_root / "action-controls.json")
+                and not (scripts / "action_controls.py").is_file()
+            )
+        ):
+            raise ProvisionError("Dispatch first use requires its complete materialized installation helpers")
+        if "AGENT_DISPATCH_INSTALLATION_CONFIG" in os.environ:
+            raise ProvisionError("Dispatch first use requires its default installation policy")
+        if any(key in os.environ for key in DISPATCH_SMOKE_KEYS):
+            raise ProvisionError("Dispatch first use does not support installer smoke controls")
+        if manifest.get("installerLifecycle") is not True or manifest.get("windowsCatalogShim") != "cmd":
+            raise ProvisionError("Dispatch first use requires its native lifecycle and CMD catalog declaration")
     if plugin == "agent-bridge" and sys.platform.startswith("linux"):
         for tool in ("xargs", "seq"):
             if shutil.which(tool) is None:
@@ -273,9 +330,9 @@ def _inspect_payload(
         raise ProvisionError("owning plugin self-provisioning is disabled")
     if prefix + "_PINNED_CONTEXT" in os.environ:
         raise ProvisionError("pinned identity reads require a prepared owning runtime")
-    if plugin in ("agent-ssh", "agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp"):
+    if plugin in ("agent-ssh", "agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp", "agent-dispatch"):
         label = {"agent-ssh": "SSH", "agent-codespaces": "CodeSpaces", "agent-logger": "Logger",
-                 "agent-bridge": "Bridge", "agent-mcp": "MCP"}[plugin]
+                 "agent-bridge": "Bridge", "agent-mcp": "MCP", "agent-dispatch": "Dispatch"}[plugin]
         if (
             (plugin != "agent-logger" and manifest.get("module") != plugin.replace("-", "_"))
             or manifest.get("legacyRuntimeRoot") != "." + plugin
@@ -285,7 +342,7 @@ def _inspect_payload(
             }
         ):
             raise ProvisionError(f"{label} first use requires its declared native runtime gate")
-    if plugin in ("agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp") and (
+    if plugin in ("agent-codespaces", "agent-logger", "agent-bridge", "agent-mcp", "agent-dispatch") and (
         prefix + "_INSTALLATION_ID" in os.environ
         or runtime_root != Path.home() / ("." + plugin)
         or not (
@@ -428,6 +485,20 @@ def execution_contract() -> dict[str, Any]:
     }
 
 
+def _dispatch_foundation_context(root: Path) -> dict[str, str]:
+    operation = core.foundation_status(root=root)
+    if operation is None or operation.state != "completed":
+        return {}
+    from .foundation_inputs import FoundationInputError
+    from .foundation_linux import prerequisite_environment
+
+    bootstrap = root / "bootstrap" / operation.operation_id
+    try:
+        return prerequisite_environment(bootstrap, path=os.environ.get("PATH", ""))
+    except (OSError, FoundationInputError) as error:
+        raise ProvisionError("Dispatch foundation prerequisites are unavailable or invalid") from error
+
+
 def _prepare(
     payload: Path, runtime_root: Path, project: Path, *, root: Path | None = None,
     expected_source: str | None = None, client_only: bool = False,
@@ -471,8 +542,11 @@ def _prepare(
         "agent-bridge": BRIDGE_CONTEXT_KEYS,
         "agent-mcp": MCP_CONTEXT_KEYS,
         "budget-guidance": BUDGET_CONTEXT_KEYS,
+        "agent-dispatch": DISPATCH_CONTEXT_KEYS,
     }[admission["plugin"]]
     context = {key: os.environ[key] for key in context_keys if key in os.environ}
+    if admission["plugin"] == "agent-dispatch" and sys.platform.startswith("linux"):
+        context.update(_dispatch_foundation_context(execution_root))
     context["COPILOT_PLUGIN_ROOT"] = str(payload)
     return (
         core.RequestSpec(
@@ -551,6 +625,7 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
                 "agent-bridge",
                 "agent-mcp",
                 "budget-guidance",
+                "agent-dispatch",
             }
             inputs = _path(
                 runtime_root / ".install-stage" if legacy_stage
@@ -580,6 +655,9 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
             return 1
         custody.assert_owned()
         environment = _environment(payload)
+        if admission["plugin"] == "agent-dispatch":
+            for key in ("AGENT_DISPATCH_INSTALLATION_CONFIG", *DISPATCH_SMOKE_KEYS):
+                environment.pop(key, None)
         # This trusted adapter, not ambient caller hints, attests the copied
         # source after queue authentication and full before/after verification.
         environment["COPILOT_PLUGIN_INSTALL_STAGED"] = "1"
@@ -592,7 +670,7 @@ def _execute(admission: dict[str, Any], *, root: Path, client_only: bool = False
         # These installers enter the native installer driver; without this live owner
         # it queues a child request behind this running one and waits on itself.
         if os.name == "nt" and installer_action in {"provision", "install"} and (
-            admission["plugin"] in {"agent-bridge", "agent-mcp", "agent-vault"}
+            admission["plugin"] in {"agent-bridge", "agent-mcp", "agent-vault", "agent-dispatch"}
         ):
             environment.update(participant_environment())
             environment["COPILOT_EXTENSIONS_NATIVE_INSTALLER"] = admission["plugin"]
@@ -699,6 +777,14 @@ export PATH="$(dirname -- "$uv"):$PATH"
 exec "$BASH" "$1/scripts/init.sh" provision --install-dir "$2"
 """
             argv = [shell, "-c", command, "mcp-first-use", str(payload), str(runtime_root)]
+        elif plugin_id == "agent-dispatch" and installer_action == "provision":
+            command = """
+set -eu
+source "$1/scripts/bootstrap-uv.sh"
+resolve_uv_bootstrap_python "$1/scripts/installer-instance-python-version.txt" Prepare >/dev/null
+exec "$BASH" "$1/scripts/install.sh" provision --install-dir "$2"
+"""
+            argv = [shell, "-c", command, "dispatch-first-use", str(payload), str(runtime_root)]
     else:
         raise ProvisionError("native plugin provision execution is not qualified on this platform")
     if plugin_id == "agent-logger":

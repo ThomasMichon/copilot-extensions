@@ -171,7 +171,7 @@ ensure_uv() {
     local install_root="$1"
     local tool_dir_name="${2:-tool}"
     local acquire_if_missing="${3:-1}"
-    local bootstrap_version="${4:-0.12.6}"
+    local bootstrap_version="${4:-0.13.8}"
     local tool_dir="$install_root/$tool_dir_name"
     local uv_cmd=""
     if command -v uv >/dev/null 2>&1; then
@@ -214,11 +214,11 @@ ensure_uv() {
         case "$arch" in
             x86_64)
                 asset="uv-x86_64-apple-darwin.tar.gz"
-                expected_sha="2a26ea71bbeff1c7e12c2cc40245c96a041deff276bc921e7038e304d5d3e04c"
+                expected_sha="a04c2ffeac28b2003a2c13caf538ab425fcd7def3e4a41571f4a8fb370a66af3"
                 ;;
             aarch64)
                 asset="uv-aarch64-apple-darwin.tar.gz"
-                expected_sha="14b459d51ea2e71eeba28c45a268c922bdf8607fc6455e3f40b4e082895d160d"
+                expected_sha="6b71028a6b904f2ae3340ef52e595512de807d06c0a20eaef2f692581b246558"
                 ;;
         esac
     else
@@ -229,19 +229,19 @@ ensure_uv() {
         case "$arch/$libc" in
             x86_64/gnu)
                 asset="uv-x86_64-unknown-linux-gnu.tar.gz"
-                expected_sha="8681d8921e7d520fb368991dcf5f9c1905b80f5bf2a265a0ed085c8d8e342477"
+                expected_sha="5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
                 ;;
             x86_64/musl)
                 asset="uv-x86_64-unknown-linux-musl.tar.gz"
-                expected_sha="14e4172aace66a475062cebec7ca04f497d5619e95325dfcc9e4447b9c516846"
+                expected_sha="61fb26dabc4f0cf1d050fc6c67d40e43e4fae2994af21ebc1e050b233bf2b5ed"
                 ;;
             aarch64/gnu)
                 asset="uv-aarch64-unknown-linux-gnu.tar.gz"
-                expected_sha="d58030acd26159499ac82f32da12d1b3c12a3a1bfc414232d9082070c03e128d"
+                expected_sha="74f2f5c6024d397481db228db8fc25eed420db192243f88438c118e7e013e585"
                 ;;
             aarch64/musl)
                 asset="uv-aarch64-unknown-linux-musl.tar.gz"
-                expected_sha="3719891de9ab41c878a84331e55826d2a46421976a346a65326513a6795b089a"
+                expected_sha="0c6f8593fcf1eadfc60e663b685c408267559d7c5d61c689bbb9f3a7e369ba32"
                 ;;
             *)
                 _fail "uv bootstrap does not support this Linux target: $arch/$libc" >&2

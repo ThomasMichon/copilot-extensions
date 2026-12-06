@@ -288,16 +288,20 @@ not completion credit for Phase 5 or the parent's ordinary foreground migration.
 
 - [x] NCB0: Review and merge the [bounded receiving proposal](#native-cold-foundation-receiving-proposal)
   before implementation (#15496).
-- [ ] NCB1: Extend the existing shared instance owner with an explicitly selected,
+- [x] NCB1: Extend the existing shared instance owner with an explicitly selected,
   finite pre-interpreter bootstrap receiver. Preserve the canonical reservation,
   process identity, lease, mutation, expiry and uncertain-outcome owners; leave
   the ordinary prepared-Python backend unchanged.
-  The receiving implementation and focused controls are complete; this checkbox
-  awaits their reviewed merge, not consumer adoption or cold-installation qualification.
+  The receiving implementation and focused controls merged in #15500. Consumer
+  adoption and complete cold-installation qualification remain NCB2/NCB3.
 - [ ] NCB2: Expand the paired prepared receiver before migrating the fixed
   foundation/first-use callers. Retain the same instance and process when
   transferring to the prepared Python guard before ordinary installation or
   any general-purpose resident work.
+  The provider expansion is merged in #15500; #9026 now carries the explicit
+  cold launcher and first-use/foundation adoption. Six focused native factory
+  controls pass. Consumer review, original native qualification and merge
+  remain outstanding; this row is not complete.
 - [ ] NCB3: Qualify the focused protocol/lifetime controls and the complete
   original current-source portfolio, then merge the consumer contribution.
   Record source, containing release and authorized installed state separately;
@@ -459,6 +463,33 @@ coordinator, maintenance enrollment or rollout is proposed.
 This index links the current inline proposal and the dated sidecars retaining
 original entries and qualification details, newest first:
 
+- 2026-12-06 - the next native portfolio completed 23/24 cells. The remaining
+  original Windows packet correctly refused its default scratch sandbox under
+  the old runner-temp-only native venue check. That same hosted test owner now
+  recognizes its canonical default Windows sandbox without accepting arbitrary
+  configured roots, local/self-hosted venues or nested containment. Forty focused
+  admission/lifecycle/prepared-source controls pass after retaining the canonical
+  scratch helper's complete source closure; full qualification and merge remain.
+- 2026-12-06 - the current native portfolio completed 22/24 cells, including all
+  twelve Linux cells. The Windows caller-loss packet now uses its native test
+  owner's ordinary OS-temp selection rather than a Network Service-owned drive;
+  the supervisor-failure consumer check retains its deliberately failed receipt.
+  The Bridge bootstrap guard follows the canonical seasoned UV pin. Qualification,
+  current-head review and merge remain open; no ownership policy or bound changed.
+- 2026-12-06 - #9026 adds the explicit cold native launch and fixed Dispatch
+  first-use/foundation adoption after the merged provider expansion. Separate
+  instances retain original finite bounds and hand off before ordinary work.
+  Six actual native factory controls, 18 foundation-closure controls and 26
+  focused Dispatch admission/prerequisite/lifetime controls pass. The original
+  production-lifetime packet correctly refuses outside its disposable hosted
+  CI owner; its full 24-cell qualification, consumer review and actual merge
+  remain required. NCB2/NCB3/NCB-V and all broader gates remain open.
+- 2026-12-06 - finite native receiving and focused controls merged in #15500.
+  The affected Windows packet passed 175 cases, Linux passed 171, and all
+  11,594 admitted units passed with coverage inside the unchanged 300-second
+  bound. This closes NCB1 only. Next is NCB2's fixed first-use/foundation
+  integration, then the original 24-cell portfolio; NCB3, NCB-V and the broader
+  compiler-free and parent lifetime gates remain open. No rollout is recorded.
 - [2026-12-05 - bounded cold foundation scope and receiving proposal](#native-cold-foundation-receiving-proposal)
   (proposal only; no source or native qualification credit).
 - [2026-11-14 - complete compiler-free tracking intake](../backlog-reconciliation/journal/2026/11.14-compiler-free-and-source-qualification.md)

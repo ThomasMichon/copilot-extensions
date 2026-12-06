@@ -34,6 +34,7 @@ copy	libs/agent-procutil/src/agent_procutil/_interactive_terminal.py	libs/agent-
 copy	libs/agent-procutil/src/agent_procutil/_interpreter.py	libs/agent-procutil/src/agent_procutil/_interpreter.py
 copy	libs/agent-procutil/src/agent_procutil/_job_scopes.py	libs/agent-procutil/src/agent_procutil/_job_scopes.py
 copy	libs/agent-procutil/src/agent_procutil/_linux_pidfd.py	libs/agent-procutil/src/agent_procutil/_linux_pidfd.py
+copy	libs/agent-procutil/src/agent_procutil/_native_bootstrap_entry.ps1	libs/agent-procutil/src/agent_procutil/_native_bootstrap_entry.ps1
 copy	libs/agent-procutil/src/agent_procutil/_native_owned.py	libs/agent-procutil/src/agent_procutil/_native_owned.py
 copy	libs/agent-procutil/src/agent_procutil/_native_query.py	libs/agent-procutil/src/agent_procutil/_native_query.py
 copy	libs/agent-procutil/src/agent_procutil/_output_relay.py	libs/agent-procutil/src/agent_procutil/_output_relay.py
@@ -65,6 +66,7 @@ copy	libs/agent-procutil/src/agent_procutil/linux_daemon_scope.py	libs/agent-pro
 copy	libs/agent-procutil/src/agent_procutil/managed_python.py	libs/agent-procutil/src/agent_procutil/managed_python.py
 copy	libs/agent-procutil/src/agent_procutil/metrics.py	libs/agent-procutil/src/agent_procutil/metrics.py
 copy	libs/agent-procutil/src/agent_procutil/metrics_accounting.py	libs/agent-procutil/src/agent_procutil/metrics_accounting.py
+copy	libs/agent-procutil/src/agent_procutil/native_bootstrap_launch.ps1	libs/agent-procutil/src/agent_procutil/native_bootstrap_launch.ps1
 copy	libs/agent-procutil/src/agent_procutil/native_capture.sh	libs/agent-procutil/src/agent_procutil/native_capture.sh
 copy	libs/agent-procutil/src/agent_procutil/native_child.py	libs/agent-procutil/src/agent_procutil/native_child.py
 copy	libs/agent-procutil/src/agent_procutil/native_daemon.ps1	libs/agent-procutil/src/agent_procutil/native_daemon.ps1
@@ -105,6 +107,7 @@ copy	libs/agent-procutil/src/agent_procutil/wsl.py	libs/agent-procutil/src/agent
 copy	libs/agent-procutil/tests/caller_owned_fixture.py	libs/agent-procutil/tests/caller_owned_fixture.py
 copy	libs/agent-procutil/tests/conftest.py	libs/agent-procutil/tests/conftest.py
 copy	libs/agent-procutil/tests/fixture_daemon_instance_shell.ps1	libs/agent-procutil/tests/fixture_daemon_instance_shell.ps1
+copy	libs/agent-procutil/tests/fixture_native_bootstrap_launch_identity.ps1	libs/agent-procutil/tests/fixture_native_bootstrap_launch_identity.ps1
 copy	libs/agent-procutil/tests/fixture_native_child.py	libs/agent-procutil/tests/fixture_native_child.py
 copy	libs/agent-procutil/tests/fixture_native_child.sh	libs/agent-procutil/tests/fixture_native_child.sh
 copy	libs/agent-procutil/tests/fixture_native_daemon.ps1	libs/agent-procutil/tests/fixture_native_daemon.ps1
@@ -296,7 +299,10 @@ copy	libs/single-instance-lease/tests/test_reaper.py	libs/single-instance-lease/
 copy	libs/single-instance-lease/tests/test_supersession.py	libs/single-instance-lease/tests/test_supersession.py
 copy	libs/update-driver/LICENSE	libs/update-driver/LICENSE
 copy	libs/update-driver/README.md	libs/update-driver/README.md
+copy	libs/update-driver/docs/dispatch-recipes.md	libs/update-driver/docs/dispatch-recipes.md
 copy	libs/update-driver/pyproject.toml	libs/update-driver/pyproject.toml
+copy	libs/update-driver/scripts/bootstrap-capture.exe	libs/update-driver/scripts/bootstrap-capture.exe
+copy	libs/update-driver/scripts/bootstrap-capture.ps1	libs/update-driver/scripts/bootstrap-capture.ps1
 copy	libs/update-driver/scripts/daemon_instance_runtime.pyz	libs/update-driver/scripts/daemon_instance_runtime.pyz
 copy	libs/update-driver/scripts/daemon_instances.ps1	libs/update-driver/scripts/daemon_instances.ps1
 copy	libs/update-driver/scripts/daemon_instances.sh	libs/update-driver/scripts/daemon_instances.sh
@@ -385,6 +391,7 @@ copy	libs/update-driver/tests/fixture_first_use_foreground.py	libs/update-driver
 copy	libs/update-driver/tests/fixture_foundation_builder.py	libs/update-driver/tests/fixture_foundation_builder.py
 copy	libs/update-driver/tests/fixture_foundation_linux.sh	libs/update-driver/tests/fixture_foundation_linux.sh
 copy	libs/update-driver/tests/fixture_foundation_native_owner.ps1	libs/update-driver/tests/fixture_foundation_native_owner.ps1
+copy	libs/update-driver/tests/fixture_foundation_native_submit.ps1	libs/update-driver/tests/fixture_foundation_native_submit.ps1
 copy	libs/update-driver/tests/fixture_foundation_prerequisites.ps1	libs/update-driver/tests/fixture_foundation_prerequisites.ps1
 copy	libs/update-driver/tests/fixture_foundation_progress.ps1	libs/update-driver/tests/fixture_foundation_progress.ps1
 copy	libs/update-driver/tests/fixture_foundation_submit.ps1	libs/update-driver/tests/fixture_foundation_submit.ps1
@@ -392,10 +399,13 @@ copy	libs/update-driver/tests/fixture_native_lifetime.py	libs/update-driver/test
 copy	libs/update-driver/tests/fixture_native_participant.ps1	libs/update-driver/tests/fixture_native_participant.ps1
 copy	libs/update-driver/tests/fixture_runner.py	libs/update-driver/tests/fixture_runner.py
 copy	libs/update-driver/tests/fixtures/bridge-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/bridge-scheduled-tasks.psm1
+copy	libs/update-driver/tests/fixtures/dispatch-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/dispatch-scheduled-tasks.psm1
+copy	libs/update-driver/tests/fixtures/dispatch-systemctl.sh	libs/update-driver/tests/fixtures/dispatch-systemctl.sh
 copy	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1	libs/update-driver/tests/fixtures/logger-scheduled-tasks.psm1
 copy	libs/update-driver/tests/test_authority.py	libs/update-driver/tests/test_authority.py
 copy	libs/update-driver/tests/test_core.py	libs/update-driver/tests/test_core.py
 copy	libs/update-driver/tests/test_directory.py	libs/update-driver/tests/test_directory.py
+copy	libs/update-driver/tests/test_dispatch_prerequisites.py	libs/update-driver/tests/test_dispatch_prerequisites.py
 copy	libs/update-driver/tests/test_disposition.py	libs/update-driver/tests/test_disposition.py
 copy	libs/update-driver/tests/test_first_use.py	libs/update-driver/tests/test_first_use.py
 copy	libs/update-driver/tests/test_first_use_bridge.py	libs/update-driver/tests/test_first_use_bridge.py
@@ -406,6 +416,7 @@ copy	libs/update-driver/tests/test_first_use_budget.py	libs/update-driver/tests/
 copy	libs/update-driver/tests/test_first_use_codespaces.py	libs/update-driver/tests/test_first_use_codespaces.py
 copy	libs/update-driver/tests/test_first_use_codespaces_bootstrap.py	libs/update-driver/tests/test_first_use_codespaces_bootstrap.py
 copy	libs/update-driver/tests/test_first_use_codespaces_checkout.py	libs/update-driver/tests/test_first_use_codespaces_checkout.py
+copy	libs/update-driver/tests/test_first_use_dispatch.py	libs/update-driver/tests/test_first_use_dispatch.py
 copy	libs/update-driver/tests/test_first_use_foreground.py	libs/update-driver/tests/test_first_use_foreground.py
 copy	libs/update-driver/tests/test_first_use_genesis.py	libs/update-driver/tests/test_first_use_genesis.py
 copy	libs/update-driver/tests/test_first_use_logger.py	libs/update-driver/tests/test_first_use_logger.py

@@ -1,0 +1,17 @@
+{
+  "comment": "Admit fixed cold Dispatch bootstrap through finite native instances and hand off to prepared custody before ordinary installation.",
+  "changes": [
+    {
+      "plugin": "libs/agent-procutil",
+      "type": "patch"
+    },
+    {
+      "plugin": "libs/update-driver",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
