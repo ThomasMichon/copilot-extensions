@@ -101,9 +101,12 @@ def _unavailable() -> Any:
 
 
 async def test_redacted_launch_withholds_the_program_from_asyncio_debug_records(
-    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     program = f"/missing/{SECRET}-proxy-profile-command"
+    # Only asyncio's launch record is under test: the direct-launch branch
+    # skips Windows profile preparation, which would run the program first.
+    monkeypatch.setattr(proxy, "_is_windows", lambda: False)
     loop = asyncio.get_running_loop()
     caplog.set_level(logging.DEBUG)
     loop.set_debug(True)
@@ -118,6 +121,37 @@ async def test_redacted_launch_withholds_the_program_from_asyncio_debug_records(
     launches = [r.getMessage() for r in caplog.records if r.name == "asyncio"]
     assert any("execute program <redacted>" in message for message in launches)
     assert SECRET not in _rendered(caplog)
+
+
+async def test_a_launch_finishing_as_its_caller_is_cancelled_is_retired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The isolated launch task completes in the same step that cancels its
+    # caller, so the caller's frame never receives the process.
+    launched = _SuspendedProc()
+    retired: list[Any] = []
+    owner: asyncio.Future[Any] | None = None
+
+    async def launch(*_args: Any, **_kwargs: Any) -> _SuspendedProc:
+        assert owner is not None
+        owner.cancel()
+        return launched
+
+    async def terminate(process: Any) -> None:
+        retired.append(process)
+
+    monkeypatch.setattr(proxy, "_launch_ssh", launch)
+    monkeypatch.setattr(proxy, "terminate_ssh_process_tree", terminate)
+
+    async def own() -> Any:
+        return await proxy.create_ssh_subprocess(
+            "ssh", "-N", HOST, config=_config(), redact_diagnostics=True,
+        )
+
+    owner = asyncio.ensure_future(own())
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert retired == [launched]
 
 
 def test_withheld_program_rewrites_only_records_naming_it(

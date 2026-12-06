@@ -29,6 +29,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from typing import Any, NoReturn, TypeVar, cast
 
 _T = TypeVar("_T")
+_log = logging.getLogger("ssh-manager")
 
 
 class RedactedSSHConnectionError(ConnectionError):
@@ -118,6 +119,7 @@ async def isolated_call(
     *,
     passthrough: tuple[type[Exception], ...] = (),
     redacted: Callable[[str], RedactedSSHConnectionError] | None = None,
+    unclaimed: Callable[[_T], Awaitable[None]] | None = None,
 ) -> _T:
     """``await body()``; under the policy, in its own task with a value-free exit.
 
@@ -127,6 +129,12 @@ async def isolated_call(
     close) with their traceback. Under the policy the body therefore runs in a
     fresh task, which starts with no handled exception; cancelling the caller
     cancels that task. With the policy off this is ``await body()``.
+
+    A body run in the caller's own task hands its result straight to the
+    caller's frame. In its own task it can finish just as the caller is
+    cancelled, leaving a result nobody received: ``unclaimed`` (for example
+    retiring a launched process) is then awaited on that result before the
+    cancellation propagates.
     """
     if not enabled:
         return await body()
@@ -142,13 +150,44 @@ async def isolated_call(
         except asyncio.CancelledError:
             if not task.cancel():
                 # Already finished: as with ``await task``, the caller's own
-                # cancellation wins; the outcome, already value-free, is dropped.
-                if not task.cancelled():
-                    task.exception()
+                # cancellation wins and the outcome, already value-free, is
+                # dropped -- a successful one only once ``unclaimed`` retired it.
+                await _retire_unclaimed(stage, task, unclaimed)
                 raise
     return await redacted_call(
         True, stage, task, passthrough=passthrough, redacted=redacted,
     )
+
+
+_RETIREMENTS: set[asyncio.Future[None]] = set()
+
+
+async def _retire_unclaimed(
+    stage: str,
+    task: asyncio.Future[_T],
+    unclaimed: Callable[[_T], Awaitable[None]] | None,
+) -> None:
+    """Retire ``task``'s successful result, which its cancelled caller never got.
+
+    The retirement runs in its own task with a value-free exit, so a further
+    cancellation of the caller leaves it running; its outcome is then
+    retrieved and logged value-free.
+    """
+    if task.cancelled() or task.exception() is not None or unclaimed is None:
+        return
+    result = task.result()
+    retire_stage = f"{stage} retirement"
+    retirement = asyncio.ensure_future(
+        _redacted_task_body(retire_stage, functools.partial(_retire, unclaimed, result), ()),
+    )
+    _RETIREMENTS.add(retirement)
+    retirement.add_done_callback(_RETIREMENTS.discard)
+    retirement.add_done_callback(retrieve_outcome(retire_stage, _log))
+    await asyncio.wait({retirement})
+
+
+async def _retire(unclaimed: Callable[[_T], Awaitable[None]], result: _T) -> None:
+    await unclaimed(result)
 
 
 async def redacted_call(

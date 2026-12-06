@@ -481,6 +481,8 @@ async def create_ssh_subprocess(
         redact_diagnostics, "launch",
         partial(_launch_ssh, args, config, kwargs, redact=redact_diagnostics),
         redacted=RedactedSSHLaunchError,
+        # A launch finishing as its caller is cancelled: nobody owns the process.
+        unclaimed=terminate_ssh_process_tree,
     )
 
 
