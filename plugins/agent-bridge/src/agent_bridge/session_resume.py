@@ -54,6 +54,14 @@ def _record_launch_refused(session: Any, exc: Any) -> None:
         })
 
 
+def _stop_cleanup_pending(manager: Any, session: Any, exc: BaseException) -> None:
+    """Stop a session whose previous launch has not finished exiting."""
+    session.status = SessionStatus.STOPPED
+    manager._db.update_session_status(session.session_id, SessionStatus.STOPPED.value, time.time())
+    if session.event_log:
+        session.event_log.append("remote_launch_cleanup_pending", {"message": str(exc)})
+
+
 class _SessionResumeMixin:
     """Session resume and resync helpers."""
 
@@ -554,17 +562,7 @@ class _SessionResumeMixin:
                         _record_launch_refused(session, exc)
                         raise
                     if isinstance(exc, RemoteSpawnCleanupPendingError):
-                        session.status = SessionStatus.STOPPED
-                        self._db.update_session_status(
-                            session_id,
-                            SessionStatus.STOPPED.value,
-                            time.time(),
-                        )
-                        if session.event_log:
-                            session.event_log.append(
-                                "remote_launch_cleanup_pending",
-                                {"message": str(exc)},
-                            )
+                        _stop_cleanup_pending(self, session, exc)
                         raise
                     # Capture the child's startup stderr tail BEFORE tearing the
                     # client down, so the retry marker records why it stalled.
@@ -584,6 +582,14 @@ class _SessionResumeMixin:
                                 await client.shutdown()
                         await custody.reap(self, session_id, "resume attempt failed")
                         session.client = None
+                    if custody.cleanup_pending:
+                        # The failed round's processes have not been seen to
+                        # exit: another round would start a second agent.
+                        from .hosted_cleanup_pending import HostedCleanupPendingError
+
+                        pending = HostedCleanupPendingError()
+                        _stop_cleanup_pending(self, session, pending)
+                        raise pending from exc
                     if (
                         cold_outage is not None or acquisition_launch is not None
                         or recovery_operation is not None or allocation_recovery

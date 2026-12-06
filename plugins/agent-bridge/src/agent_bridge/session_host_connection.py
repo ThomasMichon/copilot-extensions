@@ -716,16 +716,21 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             rec.session_id, rec.host_pid, rec.child_pid, reason,
         )
         refused: list[int] = []
+        held: list[int] = []
         boundary = getattr(rec, "boundary", "local")
         if boundary == "local":
             from .hosted_transport_launch import is_hosted_transport, terminate_hosted_tree
 
             if is_hosted_transport(rec):
                 extra = getattr(rec, "extra", None) or {}
-                _, denied, refused = terminate_hosted_tree(
-                    rec.child_pid, extra.get("child_process_start"),
-                    rec.host_pid, extra.get("host_process_start"),
+                starts = {
+                    rec.child_pid: extra.get("child_process_start"),
+                    rec.host_pid: extra.get("host_process_start"),
+                }
+                signalled, denied, refused = terminate_hosted_tree(
+                    rec.child_pid, starts[rec.child_pid], rec.host_pid, starts[rec.host_pid],
                 )
+                held = signalled + denied + refused
                 if denied:
                     log.warning(
                         "Session %s: hosted transport process(es) %s run as another "
@@ -745,6 +750,18 @@ class _SessionHostConnectionMixin(_SessionHostLaunchCustodyMixin, _SessionHostRe
             for pid in (rec.child_pid, rec.host_pid):
                 if pid not in refused:
                     reap_zombie(pid)
+            if held:
+                # Hold what may still run against the session until it is
+                # seen to exit, so no relaunch starts a second agent beside it.
+                from . import hosted_cleanup_pending
+
+                try:
+                    hosted_cleanup_pending.record(rec.session_id, held, starts, elevated=bool(denied))
+                except Exception:  # teardown must finish; the gap is logged
+                    log.warning(
+                        "Session %s: could not record its hosted transport's pending "
+                        "exit", rec.session_id, exc_info=True,
+                    )
         else:
             # Remote (CodeSpace / mesh) boundary: host_pid/child_pid live on the
             # FAR side -- killing those pid numbers locally would hit unrelated

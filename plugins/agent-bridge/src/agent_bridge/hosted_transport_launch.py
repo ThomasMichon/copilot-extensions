@@ -32,6 +32,7 @@ from agent_remote_driver.session_host.child_io import (
     CHILD_ENV_UNSET_ENV, CHILD_STDERR_LOG_ENV, stderr_tail as _read_stderr_tail,
 )
 
+from . import hosted_cleanup_pending
 from .session_host.local_spawner import LocalSpawner
 
 if TYPE_CHECKING:
@@ -405,7 +406,17 @@ class HostedLaunchCustody(LocalSpawner):
             for pid in (spawned.child_pid, spawned.host_pid):
                 if pid and pid not in refused:
                     reap_zombie(pid)
-            return wait_gone(signalled + denied, ELEVATED_EXIT_GRACE_S if denied else _REAP_GRACE_S), denied, refused
+            # Whatever may still run stays held against this session until it
+            # is seen to exit, so no relaunch starts a second agent beside it.
+            grace = ELEVATED_EXIT_GRACE_S if denied else _REAP_GRACE_S
+            try:
+                hosted_cleanup_pending.record(
+                    session_id, signalled + denied + refused, self._starts, elevated=bool(denied),
+                )
+            except OSError:
+                log.warning("Could not record session %s's pending exit", session_id, exc_info=True)
+                return wait_gone(signalled + denied, grace), denied, refused
+            return hosted_cleanup_pending.settled(session_id, grace), denied, refused
 
         log.info(
             "Reaping hosted transport for session %s (host pid=%s, child pid=%s): %s",
@@ -424,7 +435,7 @@ class HostedLaunchCustody(LocalSpawner):
         if index is not None and record is not None and record.host_pid == spawned.host_pid:
             with contextlib.suppress(Exception):
                 index.remove(session_id)
-        if record is None or record.host_pid == spawned.host_pid:
+        if gone and (record is None or record.host_pid == spawned.host_pid):
             from . import bridge_lock
 
             with contextlib.suppress(Exception):
@@ -433,10 +444,16 @@ class HostedLaunchCustody(LocalSpawner):
             await spawned.aclose()
         self.reaped = {
             "pid": spawned.child_pid, "host_pid": spawned.host_pid, "reaped": gone,
+            **({} if gone else {"cleanup_pending": True}),
             **({"signal_denied": denied} if denied else {}),
             **({"identity_refused": refused} if refused else {}),
         }
         return self.reaped
+
+    @property
+    def cleanup_pending(self) -> bool:
+        """Whether a reaped launch left processes not yet seen to exit."""
+        return bool(self.reaped and self.reaped.get("cleanup_pending"))
 
 
 def child_exit_handler(client: Any, stderr_log: str | None, on_event: Any = None) -> Any:
@@ -524,14 +541,17 @@ class _HostedTransportMixin:
     async def _retire_replaced_host(self, rec: Any, reason: str) -> None:
         """Retire the Host a relaunch replaces, never losing far-side custody.
 
-        A local record is reaped directly. A far-side (CodeSpace/container)
-        Host is killed by the awaited, verified remote reap; when that is
+        A local record is reaped directly, and the relaunch is refused while a
+        reaped hosted transport has not been seen to exit. A far-side
+        (CodeSpace/container) Host is killed by the awaited, verified remote
+        reap; when that is
         inconclusive its record, forward and venue claim stay in place and the
         relaunch is refused rather than starting a second agent beside it.
         """
         manager = cast("SessionManager", self)
         if getattr(rec, "boundary", "local") == "local":
-            manager._reap_host_record(rec, reason)
+            if not await self._reap_local_host(None, rec, reason):
+                raise hosted_cleanup_pending.HostedCleanupPendingError()
             return
         from .session_manager import RemoteHostRecoveryPendingError
 
@@ -557,7 +577,7 @@ class _HostedTransportMixin:
             bridge_lock.remove_sync(rec.session_id)
         manager._disconnected_reattach_failures.pop(rec.session_id, None)
 
-    async def _reap_local_host(self, session: Any, rec: Any, reason: str) -> None:
+    async def _reap_local_host(self, session: Any, rec: Any, reason: str) -> bool:
         """Reap a local Host record, verifying a hosted transport child exits.
 
         Other local records keep the plain reap. A hosted transport's child
@@ -567,17 +587,22 @@ class _HostedTransportMixin:
         elevated launch), which the reap cannot signal and which exits on the
         stdin EOF its Host's death delivers -- is awaited for a bounded grace,
         and the outcome is logged and recorded as a ``hosted_transport_reaped``
-        event rather than assumed.
+        event rather than assumed. Returns whether the reaped processes were
+        seen to exit; until they are, :mod:`.hosted_cleanup_pending` refuses a
+        relaunch of the session.
         """
         manager = cast("SessionManager", self)
         if not is_hosted_transport(rec):
             manager._reap_host_record(rec, reason)
-            return
+            return True
         denied = unsignalable_pids(rec.child_pid)
         refused = manager._reap_host_record(rec, reason) or []
-        pids = [p for p in (rec.child_pid, *denied) if p and p not in refused]
+        # The reap held what may still run against the session; wait out the
+        # grace for it to be seen to exit (by launch identity, so a reused
+        # pid does not count as a survivor).
         exited = await asyncio.to_thread(
-            wait_gone, pids, ELEVATED_EXIT_GRACE_S if denied else _REAP_GRACE_S,
+            hosted_cleanup_pending.settled, rec.session_id,
+            ELEVATED_EXIT_GRACE_S if denied else _REAP_GRACE_S,
         )
         if denied and not exited:
             _warn_survivors(rec.session_id, denied, reason)
@@ -592,6 +617,7 @@ class _HostedTransportMixin:
                 **({"signal_denied": denied} if denied else {}),
                 **({"identity_refused": refused} if refused else {}),
             })
+        return exited
 
     def _hosted_launch_custody(self) -> HostedLaunchCustody:
         manager = cast("SessionManager", self)
@@ -629,6 +655,9 @@ class _HostedTransportMixin:
         from .owned_workspace import prepare_session as prepare_owned_workspace
 
         manager = cast("SessionManager", self)
+        # Never start a second agent beside a previous launch whose processes
+        # have not been seen to exit (a value-free, retry-later refusal).
+        await asyncio.to_thread(hosted_cleanup_pending.require_settled, session.session_id)
         await prepare_owned_workspace(session, manager._db)
         target = target if target is not None else session.target
         tracker = tracker if tracker is not None else ConnectTracker(session_id=session.session_id)
