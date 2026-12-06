@@ -5,10 +5,24 @@
 [Run 47543277465](https://github.com/ThomasMichon/copilot-extensions/actions/runs/47543277465)
 at `3f52c2b0ffec8454613f662d1fc645c405e88992` completed with 16 selected
 successes and eight failures; 81 unrelated jobs were skipped. It is not native
-acceptance. The SDK now admits the Windows cold source, but the next native
-daemon lease adapter requires Python before foundation acquisition. On Linux,
-the foundation completes with Python 3.11.16 while the installer helper
-requests the separately declared `cpython@3.11.18`.
+acceptance. That source reached an unprepared Windows daemon-lease boundary
+and a Linux mismatch between the acquired interpreter and the installer's
+declared helper. The Linux prerequisite owner now prepares the declared helper.
+Windows now has an explicit finite native launch path over the shared
+[bootstrap receiver](../../agent-procutil/docs/native-bootstrap.md).
+These corrections still require a fresh complete native result.
+
+The cold Windows first-use and foundation owners retain separate instances,
+original absolute deadlines and the canonical bounded-child capture owner.
+Each transfers the same process into prepared custody only after validating
+its selected interpreter, before ordinary Python work. Six native factory
+controls cover actual caller-Job loss, contained-mode suppression, console
+settlement and startup faults without a product interpreter. Eighteen
+foundation-closure controls and twenty-six focused Dispatch admission,
+prerequisite and lifetime controls pass. None is the original caller-loss
+installation receipt or the full twenty-four-cell result. The production-lifetime
+packet requires its disposable hosted CI owner; a local venue refusal is not
+permission to bypass that owner.
 
 The original no-prepared-interpreter contract is retained. The SDK now supplies
 an optional [cold first-use entry](../../installation-context/README.md) that

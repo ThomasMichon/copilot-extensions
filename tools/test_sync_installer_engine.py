@@ -884,16 +884,19 @@ def test_standalone_native_engine_uses_existing_sync_owner(fake_repo: Path, monk
     monkeypatch.setattr(contract, "STANDALONE_PYTHON_ADOPTERS", ())
     consumer = fake_repo / "libs" / "update-driver"
     consumer.mkdir()
-    for name in contract.SUPPORT_FILES:
-        (sync_installer_engine.CANONICAL_DIR / name).write_text(
+    native_files = contract.native_files(consumer, fake_repo)
+    for name in native_files:
+        if name in contract.FILES:
+            continue
+        contract.native_source(sync_installer_engine.CANONICAL_DIR, name).write_text(
             "canonical native support\n", encoding="utf-8",
         )
-    assert len(sync_installer_engine.verify()) == len(contract.STANDALONE_NATIVE_FILES)
-    assert len(sync_installer_engine.sync()) == len(contract.STANDALONE_NATIVE_FILES)
+    assert len(sync_installer_engine.verify()) == len(native_files)
+    assert len(sync_installer_engine.sync()) == len(native_files)
     assert sync_installer_engine.verify() == []
-    for name in (*contract.STANDALONE_NATIVE_FILES, *contract.SUPPORT_FILES):
+    for name in native_files:
         assert (consumer / "scripts" / name).read_bytes() == (
-            sync_installer_engine.CANONICAL_DIR / name
+            contract.native_source(sync_installer_engine.CANONICAL_DIR, name)
         ).read_bytes()
     (consumer / "scripts" / "installer_dependency_config.py").write_text("drift", encoding="utf-8")
     assert len(sync_installer_engine.verify()) == 1

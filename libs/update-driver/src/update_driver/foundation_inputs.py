@@ -27,6 +27,7 @@ SUPPORT = (
     "versioned_runtime_source.py", "versioned_runtime_publication.py",
     "versioned_runtime_cache.py", "daemon_instance_runtime.pyz",
     "installer_source_build.py", "installer_source_wheel_cache.py",
+    "bootstrap-capture.ps1", "bootstrap-capture.exe",
 )
 GENERATED = {
     ".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "build", "dist",
@@ -128,7 +129,12 @@ def check_health() -> None:
     ):
         raise FoundationInputError("unsupported foundation execution protocol")
     for package, names in (
-        (agent_procutil, ("native_daemon.ps1", "native_owned.ps1", "native_owned.sh", "native_daemon.sh")),
+        (agent_procutil, (
+            "native_daemon.ps1", "native_owned.ps1", "native_owned.sh", "native_daemon.sh",
+            "native_bootstrap_launch.ps1", "_native_bootstrap_entry.ps1",
+            "daemon_instance_bootstrap.ps1", "_daemon_instance_bootstrap_io.ps1",
+            "_daemon_instance_bootstrap_guard.ps1", "daemon_instance_runtime.pyz",
+        )),
         (single_instance_lease, ("operation.ps1", "operation.sh")),
         (update_driver, ("participant.ps1", "foundation.ps1", "directory.ps1",
                          "foundation.sh", "foundation-source.sh", "json-query.awk")),

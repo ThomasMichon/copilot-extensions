@@ -381,15 +381,23 @@ if ($ExpectedSource -and $ExpectedSource -cne $source) {
 if ($Mode -ceq 'launch') {
     [CopilotExtensions.NativeFoundationState]::CheckExecutionRoot($Root, $foundation)
     . (Join-Path $foundation 'src\update_driver\directory.ps1')
-    . (Join-Path ([IO.Path]::GetDirectoryName($foundation)) 'agent-procutil\src\agent_procutil\native_daemon.ps1')
+    $processOwner = Join-Path ([IO.Path]::GetDirectoryName($foundation)) 'agent-procutil\src\agent_procutil'
+    if ($null -ne $cold -and $cold.supported) {
+        . (Join-Path $processOwner 'native_bootstrap_launch.ps1')
+    } else { . (Join-Path $processOwner 'native_daemon.ps1') }
     New-NativeExecutionDirectory -Root $Root
     $log = Join-Path $Root ('first-use-' + [Guid]::NewGuid().ToString('N') + '.log')
     [IO.File]::Open($log, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read).Dispose()
     $diagnosticLog = Join-Path $Root ('process-' + [IO.Path]::GetFileName($log))
     [IO.File]::Open($diagnosticLog, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read).Dispose()
-    $worker = Start-NativeDaemon -Script $PSCommandPath -Arguments @(
+    $launch = @{
+        Script=$PSCommandPath; Arguments=@(
         $Root, $Payload, $RuntimeRoot, $Project, 'owner', $source, $log, $ServiceMode, $InstallerAction
-    ) -WorkingDirectory $Project -LogPath $diagnosticLog
+        ); WorkingDirectory=$Project; LogPath=$diagnosticLog
+    }
+    if ($null -ne $cold -and $cold.supported) {
+        $worker = Start-CENativeBootstrapProcess @launch -BudgetSeconds 840
+    } else { $worker = Start-NativeDaemon @launch }
     try {
         $acknowledgement = @{
             launched = $true; log = $log; diagnostic_log = $diagnosticLog; pid = $worker.Id
@@ -409,7 +417,11 @@ if ($Mode -ceq 'launch') {
     exit 0
 }
 
-$producer = Start-NativeFoundationProducer -Root $Root -Plugin $foundation
+$nativeBootstrap = $null -ne $cold -and $cold.supported
+if ($nativeBootstrap -and -not [AppDomain]::CurrentDomain.GetData('copilot-native-bootstrap-v1')) {
+    throw 'Cold first-use ownership requires its native launch admission.'
+}
+$producer = Start-NativeFoundationProducer -Root $Root -Plugin $foundation -NativeBootstrap:$nativeBootstrap
 try {
     $null = $producer.Handle
     if (-not $producer.WaitForExit(1200000)) {
@@ -469,6 +481,7 @@ $launcher = Join-Path $slot '.runtime-bootstrap\runtime_launcher.py'
 foreach ($path in @($python, $launcher, (Join-Path $slot '.install-complete.json'))) {
     $null = [CopilotExtensions.NativeFoundationState]::CheckPath($path, $false, $false)
 }
+if ($nativeBootstrap) { $null = Complete-CENativeBootstrapGuard -Python $python }
 if (-not $ReceiptLog -or [IO.Path]::GetDirectoryName($ReceiptLog) -cne $Root -or
     [IO.Path]::GetFileName($ReceiptLog) -cnotmatch '\Afirst-use-[0-9a-f]{32}\.log\z') {
     throw 'Native first-use receipt log does not belong to this execution root.'

@@ -67,6 +67,39 @@ Python's normal 64-bit-volume/128-bit-file identity. Normal records retain that
 existing identity. Unknown native identity formats refuse rather than falling
 back to a pathname, timestamp or PID.
 
+## Explicit cold launch
+
+`native_bootstrap_launch.ps1` supplies `Start-CENativeBootstrapProcess` for an
+already source-admitted, finite cold bootstrap. It reserves through the receiver
+above and returns the actual pinned PowerShell `Diagnostics.Process` only after
+matching native admission. It is not selected when an ordinary daemon launch
+fails or an arbitrary caller cannot find Python.
+An authenticated normal finish before the parent observes the running phase is
+also a successful launch; the returned retained process still supplies its exit
+status. A failed-launch settlement is not treated as that normal finish.
+
+The durable Windows path creates the stock `conhost.exe --headless` host through
+the existing WMI creation boundary. This gives stock PowerShell usable console
+handles without a visible console or an inherited caller Job. The factory
+authenticates the retained console process against its complete creation
+command, then authenticates its direct PowerShell child against the exact
+nonce-bearing command before binding that child's kernel identity. The two
+accepted executable spellings differ only in conhost's removal of unnecessary
+executable quotes; arguments are never matched loosely. The environment is
+passed explicitly through process startup, not serialized into the command.
+An unknown WMI outcome retains its reservation and is never replayed through
+another launch mechanism.
+
+`COPILOT_EXTENSIONS_TEST_CONTAINED=1` instead uses ordinary windowless creation
+inside the caller's Job. The child has a separate startup monitor bounded by
+20 seconds and the original absolute operation deadline, followed by its native
+instance guard before target work. Normal return explicitly closes that guard
+before process exit. The stock headless console ends with its client; native
+controls verify both identities settle. This launcher does not provide
+containment for bootstrap tools: callers must still use the existing bounded
+child owner, and separately accepted foundation producers need their own
+instances.
+
 ## Evidence boundary
 
 `test_daemon_instance_bootstrap.py` covers the paired protocol and clock rules.
@@ -75,9 +108,10 @@ reservation, native expiry, same-instance prepared handoff and canonical test
 renewal with Python and UV absent from the product PATH. The prepared-handoff
 control supplies its interpreter only at that explicit transition.
 
-These receiver controls do not qualify a cold installer, independent daemon
-creation, caller-Job loss, or a consumer's complete native portfolio. Adoption
-and that original portfolio remain separate gates in the
+The factory controls additionally prove actual caller-Job loss, contained-mode
+suppression, explicit environment/cwd and normal exit/console settlement.
+Neither group of controls qualifies a complete cold installer or a consumer's
+original native portfolio. Adoption and that portfolio remain separate gates in the
 [leased-instance effort](../../../efforts/active/leased-daemon-instances/README.md).
 
 See also the [process library reference](../README.md#attributable-instances-and-explicit-test-lifetime).

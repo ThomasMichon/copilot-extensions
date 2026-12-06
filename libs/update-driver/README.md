@@ -931,6 +931,18 @@ record; they never run acquisition or installers themselves. A launch refusal
 does not select a foreground alternative. The direct script is the supervised
 debug path and acquires the same kernel authority.
 
+The optional `-NativeBootstrap` selection is used by Dispatch's explicitly
+admitted cold first-use owner. It chooses the shared
+[finite native bootstrap launcher](../agent-procutil/docs/native-bootstrap.md#explicit-cold-launch),
+not the prepared-Python daemon adapter. The first-use owner and foundation
+producer have separate instance records, with an 840-second operation ceiling
+and no extension of an active parent's original deadline. The producer uses
+the canonical packaged bootstrap capture owner for bounded acquisition and
+construction children. After validating the acquired interpreter, it transfers
+the same process/instance into prepared custody before builder work. Retained
+foundation and queue-aware admission paths make the same transition before
+their first Python operation. Other callers keep their existing default.
+
 The finite worker holds the exact installation lock across source admission,
 prerequisite acquisition, construction, activation and outcome persistence.
 Only real kernel lock contention waits; malformed paths, absent capability
@@ -1119,7 +1131,7 @@ native re-entry marker. The native installer receiver takes its execution-root
 address from that bounded witness frame, then authenticates the existing IPC
 owner before admission. Missing or invalid custody never becomes a new request
 or an ambient execution-root override.
-Windows native lifetime admission retains the setup-owned Python prerequisite;
+MCP's Windows native lifetime admission retains the setup-owned Python prerequisite;
 absence is not permission to download another interpreter or reuse a compiled
 fallback. The manual `mcp-recipes` portfolio separates admission, materialized
 stamp, cold construction, installed consumers and failed-candidate preservation.
@@ -1175,6 +1187,13 @@ submitting a second request.
 The Windows first-use owner forwards its completed foundation operation's
 recorded UV directory and private managed-Python store. PATH and UV-store/cache values
 remain bound to the queued submitter rather than a later worker.
+When the addressed installation SDK admits the explicit cold Dispatch contract,
+Windows first use also selects the finite native launch path above. It neither
+injects a prepared test interpreter nor imports the legacy compiled daemon
+adapter. The first-use owner validates the completed foundation's selector,
+interpreter and completion marker, then transfers its original instance into
+prepared custody before submitting ordinary installation work. The native
+launch acknowledgement remains distinct from that ordinary durable receipt.
 Installer smoke controls are unsupported by this fixed production recipe:
 all admission fronts refuse them, and accepted requests clear unrelated worker
 smoke controls before execution rather than reporting a smoke-only success.

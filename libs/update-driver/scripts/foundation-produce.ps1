@@ -12,7 +12,10 @@ $library = [IO.Path]::GetDirectoryName($plugin)
 . (Join-Path $plugin 'src\update_driver\foundation.ps1')
 . (Join-Path $plugin 'src\update_driver\directory.ps1')
 . (Join-Path $library 'single-instance-lease\src\single_instance_lease\operation.ps1')
-. (Join-Path $library 'agent-procutil\src\agent_procutil\native_owned.ps1')
+$nativeBootstrap = [bool][AppDomain]::CurrentDomain.GetData('copilot-native-bootstrap-v1')
+if ($nativeBootstrap) {
+    . (Join-Path $plugin 'scripts\bootstrap-capture.ps1')
+} else { . (Join-Path $library 'agent-procutil\src\agent_procutil\native_owned.ps1') }
 . (Join-Path $plugin 'src\update_driver\participant.ps1')
 Remove-Item Env:UPDATE_DRIVER_WITNESS -ErrorAction SilentlyContinue
 
@@ -21,11 +24,22 @@ function Invoke-FoundationChild {
     param([string]$Executable, [string[]]$Arguments, [string]$Log, [int]$Timeout)
     $script:descendantsSettled = $false
     try {
-        $code = Invoke-NativeOwnedProcess -FilePath $Executable -Arguments $Arguments `
-            -WorkingDirectory $plugin -LogPath $Log -TimeoutMilliseconds $Timeout
+        if ($nativeBootstrap) {
+            $result = Invoke-BootstrapOwnedCapture -FilePath $Executable -ArgList $Arguments `
+                -WorkingDirectory $plugin -TimeoutMilliseconds $Timeout
+            [IO.File]::AppendAllText($Log, $result.Stdout + $result.Stderr, [Text.UTF8Encoding]::new($false))
+            $code = $result.ExitCode
+        } else {
+            $code = Invoke-NativeOwnedProcess -FilePath $Executable -Arguments $Arguments `
+                -WorkingDirectory $plugin -LogPath $Log -TimeoutMilliseconds $Timeout
+        }
         $script:descendantsSettled = $true
         return $code
     } catch {
+        if ($nativeBootstrap -and
+            -not [AppDomain]::CurrentDomain.GetData('CopilotExtensions.BootstrapCapture.Unconfirmed')) {
+            $script:descendantsSettled = $true
+        }
         $errorValue = $_.Exception
         while ($null -ne $errorValue) {
             if ($errorValue.Data.Contains('CleanupConfirmed')) {
@@ -119,6 +133,7 @@ try {
                 foreach ($path in @($python, $launcher, (Join-Path $slot '.install-complete.json'))) {
                     $null = [CopilotExtensions.NativeFoundationState]::CheckPath($path, $false, $false)
                 }
+                if ($nativeBootstrap) { $null = Complete-CENativeBootstrapGuard -Python $python }
                 $log = Join-Path $Root ('foundation-observe-' + [Guid]::NewGuid().ToString('N') + '.log')
                 $code = Invoke-FoundationChild -Executable $python -Arguments @(
                     '-I', '-S', '-B', '-X', 'utf8', $launcher, '-m', 'update_driver.foundation_inputs'
@@ -160,6 +175,7 @@ try {
                 $null = [CopilotExtensions.NativeFoundationState]::CheckPath($path, $false, $false)
             }
         }
+        if ($nativeBootstrap) { $null = Complete-CENativeBootstrapGuard -Python $python }
         $admissionLog = Join-Path $Root ('foundation-admission-' + [Guid]::NewGuid().ToString('N') + '.log')
         $witness = New-NativeParticipantWitness -Custody $owned -Root $Root -RequestId ([Guid]::NewGuid().ToString('N'))
         $witnessSettled = $false
@@ -258,6 +274,7 @@ exit 0
         throw 'Prerequisite result differs from its owned operation.'
     }
     $null = [CopilotExtensions.NativeFoundationState]::CheckPath($result.python, $false, $false)
+    if ($nativeBootstrap) { $null = Complete-CENativeBootstrapGuard -Python $result.python }
     $reason = 'source_changed'
     if ([CopilotExtensions.NativeFoundationState]::SourceDigest($plugin) -cne $SourceHash) {
         throw 'Foundation source changed before construction.'
