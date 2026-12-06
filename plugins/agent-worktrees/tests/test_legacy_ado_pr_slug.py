@@ -10,12 +10,13 @@ from typing import Any
 import pytest
 
 from agent_worktrees import config as cfg, pr_ops, tracking
-from agent_worktrees.finalize_open_pr_gate import assert_no_live_pr
+from agent_worktrees.finalize_open_pr_gate import assert_no_live_pr, one_read_per_pr, pull_for
 from agent_worktrees.pr_reconcile import (
     UNTRUSTED_LIVE_TARGET, live_target_repo, require_verified_target, tracked_pr_slug,
 )
 from agent_worktrees.providers import ProviderError, PullResult
 from agent_worktrees.providers import azure_devops
+from agent_worktrees.pr_observation_config import ObservationConfig
 
 _ORG = "https://org.visualstudio.com"
 _VS = f"{_ORG}/Proj/_git/repo/pullrequest/7"
@@ -39,6 +40,10 @@ def test_ado_pr_urls_name_the_project_and_repository() -> None:
 def test_ado_pr_url_segments_are_decoded_once() -> None:
     spaced = "https://dev.azure.com/org/My%20Project/_git/my%20repo/pullrequest/7"
     assert tracked_pr_slug(_pr(url=spaced), "repo") == "My Project/my repo"
+
+
+def test_an_unparseable_pr_url_is_unresolvable() -> None:
+    assert tracked_pr_slug(_pr(url="https://[bad/Proj/_git/repo/pullrequest/7"), "repo") is None
 
 
 def test_only_the_url_path_names_the_pr() -> None:
@@ -156,3 +161,65 @@ def test_a_completed_legacy_ado_pr_heals_only_when_its_target_is_proven(
     assert_no_live_pr(rec, config, "wt-ado")
     active = tracking.load_record(rec.yaml_path).prs[0]
     assert active.state == state
+
+
+class _SnapshotProvider:
+    name = "azure-devops"
+
+    def __init__(self, target: tuple[str, str]) -> None:
+        self.target = target
+        self.pulls = 0
+
+    def get_pull(self, repo: str, number: int, **kwargs: Any) -> PullResult:
+        self.pulls += 1
+        return PullResult(number=number, target_project=self.target[0], target_repository=self.target[1])
+
+    def get_snapshot(self, repo: str, number: int, **kwargs: Any) -> str:
+        return "snapshot"
+
+    def get_configured_snapshot(self, repo: str, number: int, **kwargs: Any) -> str:
+        return "snapshot"
+
+    def authority_endpoint(self, api_base: str = "") -> str:
+        return _ORG
+
+
+def test_a_bare_snapshot_of_a_url_derived_slug_requires_target_proof() -> None:
+    legacy = _pr(repo="repo", url=_VS)
+    disabled = ObservationConfig(enabled=False)
+    wrong = require_verified_target(_SnapshotProvider(("Other", "repo")), legacy)
+    with pytest.raises(RuntimeError):
+        wrong.get_configured_snapshot("Proj/repo", 7, observation=disabled, api_base=_ORG)
+    with pytest.raises(RuntimeError):
+        wrong.get_snapshot("Proj/repo", 7, api_base=_ORG)
+    right = _SnapshotProvider(("Proj", "repo"))
+    guarded = require_verified_target(right, legacy)
+    assert guarded.get_configured_snapshot("Proj/repo", 7, observation=disabled) == "snapshot"
+    # Native observation validates the target in its own response.
+    assert guarded.get_configured_snapshot("Proj/repo", 7, observation=ObservationConfig()) == "snapshot"
+    assert right.pulls == 1
+
+
+def test_disabled_observation_status_refuses_an_unproven_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    import agent_worktrees.providers as prov
+
+    monkeypatch.setattr(prov, "get_provider", lambda name: _SnapshotProvider(("Other", "repo")))
+    monkeypatch.setattr(prov, "account_token_for_slug", lambda slug, prcfg: "t")
+    config = cfg.Config(srcroot="/s", machine="m", platform="linux", repo_name="ext", repos={})
+    prcfg = cfg.PRConfig(
+        enabled=True, provider="azure-devops", api_base=_ORG, observation=ObservationConfig(enabled=False),
+    )
+    result = pr_ops._live_pr_state(None, _pr(repo="repo", url=_VS), config, prcfg=prcfg)
+    assert result is not None and "repository" in str(result.get("live_error"))
+
+
+def test_a_verified_read_never_reuses_an_unverified_cached_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    import agent_worktrees.providers as prov
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(prov, "get_provider", lambda name: _SnapshotProvider(("Other", "repo")))
+    monkeypatch.setattr(prov, "account_token_for_slug", lambda slug, prcfg: "t")
+    repo = SimpleNamespace(pr=_prcfg())
+    with one_read_per_pr():
+        assert pull_for(_pr(repo="Proj/repo", url=_VS), repo)
+        assert pull_for(_pr(repo="repo", url=_VS), repo) is None

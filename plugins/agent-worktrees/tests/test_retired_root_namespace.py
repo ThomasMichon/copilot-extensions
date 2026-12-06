@@ -12,8 +12,8 @@ import pytest
 import yaml
 
 from agent_worktrees import (
-    allocation_link_discovery, config as cfg, execution_spaces, git_ops, record_reporting, retained_checkout,
-    tracking,
+    activity, allocation_link_discovery, cleanup_reap, config as cfg, disposition_history,
+    execution_spaces, git_ops, handoff_trace, record_reporting, retained_checkout, tracking,
 )
 from agent_worktrees.legacy_wsl_record_locality import record_namespace_matches
 
@@ -30,6 +30,12 @@ class _Relocated:
 
 def _git(*args: str, cwd: Path) -> None:
     git_ops.git(*args, cwd=cwd)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_caches() -> None:
+    retained_checkout._ROOTS.clear()
+    retained_checkout._INVENTORY.clear()
 
 
 @pytest.fixture
@@ -125,19 +131,20 @@ def test_only_the_local_receiving_ledger_is_accepted(relocated: _Relocated) -> N
     assert not record_namespace_matches(tracking.load_record(relocated.ledger), foreign)
 
 
+def _register_other(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> Path:
+    project = tmp_path / "other"
+    project.mkdir(exist_ok=True)
+    (project / "config.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(allocation_link_discovery, "registered_projects", lambda: {"example", "other"})
+    return project / "config.yaml"
+
+
 def test_another_registered_projects_root_is_refused(
     relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    other = cfg.Config(
-        srcroot=str(tmp_path), machine="new-host", platform=relocated.config.platform, repo_name="other",
-        repos={"other": cfg.RepoConfig(anchor=str(tmp_path / "o"), worktree_root=str(relocated.old_root))},
-    )
-
-    def load(name: str, **kwargs: Any) -> cfg.Config:
-        return other
-
-    monkeypatch.setattr(allocation_link_discovery, "registered_projects", lambda: {"example", "other"})
-    monkeypatch.setattr(cfg, "load_project_config", load)
+    _register_other(tmp_path, monkeypatch, yaml.safe_dump({"repos": {"other": {
+        "anchor": str(tmp_path / "o"), "worktree_root": str(relocated.old_root),
+    }}}))
     assert not _matches(relocated)
 
     def unreadable() -> set[str]:
@@ -146,6 +153,49 @@ def test_another_registered_projects_root_is_refused(
     monkeypatch.setattr(allocation_link_discovery, "registered_projects", unreadable)
     assert not _matches(relocated)
 
+
+def test_unreadable_project_settings_are_refused(
+    relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_other(tmp_path, monkeypatch, "repos: [unclosed\n")
+    assert not _matches(relocated)
+
+
+def test_a_project_with_no_path_on_this_platform_is_skipped(
+    relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_other(tmp_path, monkeypatch, "{}\n")
+
+    def no_local_path(name: str, platform: str, *, strict: bool = False) -> str | None:
+        assert strict
+        return None
+
+    monkeypatch.setattr(cfg, "_resolve_anchor_from_registry", no_local_path)
+    assert _matches(relocated)
+
+
+def test_other_project_roots_are_reread_only_when_their_settings_change(
+    relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _register_other(tmp_path, monkeypatch, yaml.safe_dump({"repos": {"other": {
+        "anchor": str(tmp_path / "o"), "worktree_root": str(tmp_path / "elsewhere"),
+    }}}))
+    reads: list[str] = []
+    project_roots = retained_checkout._project_roots
+
+    def counted(name: str) -> list[Path]:
+        reads.append(name)
+        return project_roots(name)
+
+    monkeypatch.setattr(retained_checkout, "_project_roots", counted)
+    assert _matches(relocated)
+    assert _matches(relocated)
+    assert reads == ["other"]
+    settings.write_text(yaml.safe_dump({"repos": {"other": {
+        "anchor": str(tmp_path / "o"), "worktree_root": str(relocated.old_root),
+    }}}), encoding="utf-8")
+    assert not _matches(relocated)
+    assert reads == ["other", "other"]
 
 def test_an_anchor_that_is_no_longer_a_git_root_is_refused(relocated: _Relocated) -> None:
     nested = relocated.anchor / "nested"
@@ -185,3 +235,50 @@ def test_cleanup_identity_accepts_a_retired_checkout(
     relocated.checkout.mkdir(parents=True)
     with pytest.raises(execution_spaces.ExecutionSpaceError):
         execution_spaces.require_cleanup_identity(record, relocated.anchor)
+
+
+def _reap(relocated: _Relocated, monkeypatch: pytest.MonkeyPatch) -> tuple[int, list[str]]:
+    monkeypatch.setattr(execution_spaces, "project_record_config", lambda record: relocated.config)
+    monkeypatch.setattr(cleanup_reap, "retirement_blocker", lambda record: None)
+    monkeypatch.setattr(disposition_history, "remove", lambda worktree_id: None)
+    monkeypatch.setattr(handoff_trace, "remove_trace", lambda project, worktree_id: None)
+    monkeypatch.setattr(activity, "log_event", lambda *args, **kwargs: None)
+    info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
+    repo = relocated.config.repos["example"]
+    record = tracking.load_record(relocated.ledger)
+    return cleanup_reap._reap_locked(record, info, repo, relocated.ledger.parent)
+
+
+def test_retiring_the_record_preserves_a_branch_with_unpublished_commits(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tree = git_ops.git("rev-parse", "worktree/retired^{tree}", cwd=relocated.anchor).stdout.strip()
+    commit = git_ops.git(
+        "-c", "user.name=Example", "-c", "user.email=example@example.com",
+        "commit-tree", tree, "-p", "worktree/retired", "-m", "unpublished", cwd=relocated.anchor,
+    ).stdout.strip()
+    _git("update-ref", "refs/heads/worktree/retired", commit, cwd=relocated.anchor)
+    assert _reap(relocated, monkeypatch) == (0, [])
+    assert git_ops.git("rev-parse", "worktree/retired", cwd=relocated.anchor).stdout.strip() == commit
+    assert tracking.load_record(relocated.ledger).status == "archived"
+
+
+def test_a_checkout_that_appears_after_the_proof_is_not_reaped(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proven = retained_checkout.retired_matches
+    marker = relocated.checkout / "replacement.txt"
+
+    def then_replaced(record: tracking.WorktreeRecord, config: cfg.Config) -> bool:
+        result = proven(record, config)
+        relocated.checkout.mkdir(parents=True)
+        marker.write_text("replacement", encoding="utf-8")
+        return result
+
+    def unexpected(*args: Any, **kwargs: Any) -> bool:
+        pytest.fail("a retired record must not remove its former path")
+
+    monkeypatch.setattr(retained_checkout, "retired_matches", then_replaced)
+    monkeypatch.setattr(git_ops, "remove_worktree", unexpected)
+    assert _reap(relocated, monkeypatch) == (0, [])
+    assert marker.read_text(encoding="utf-8") == "replacement"

@@ -220,23 +220,98 @@ def _within(path: Path, root: Path) -> bool:
         return False
 
 
+def _project_roots(name: str) -> list[Path]:
+    """Anchors and effective worktree roots of project *name*, read strictly.
+
+    Uses the same machine-local layers and registry fallback the project loader
+    does, but only those YAML files: no in-repo settings and no Git. A repo with
+    no path for this platform contributes nothing; an unreadable layer raises.
+    """
+    from dropin_registry import ScanAuthority
+    from .config_acquisition import capture_config_observations
+
+    with capture_config_observations() as observations:
+        global_raw, machine_raw = cfg._machine_config_layers(
+            cfg.project_dir(name) / "config.yaml", project=name, strict=True,
+        )
+    if any(
+        item.authority is ScanAuthority.INDETERMINATE
+        and item.stage in ("config-yaml", "config-dropins", "config-dropin-entry")
+        for item in observations
+    ):
+        raise ValueError(f"project {name!r} settings are unreadable")
+    platform = str(machine_raw.get("platform") or global_raw.get("platform") or cfg.detect_platform())
+    entries = machine_raw.get("repos") or {}
+    if not isinstance(entries, dict):
+        raise ValueError(f"project {name!r} has a malformed repos map")
+    roots: list[Path] = []
+    for repo in sorted({name, *entries}):
+        entry = entries.get(repo) or {}
+        if not isinstance(entry, dict):
+            raise ValueError(f"project {name!r} has a malformed repos entry")
+        anchor = entry.get("anchor") or cfg._resolve_anchor_from_registry(repo, platform, strict=True)
+        if not anchor:
+            continue
+        root = entry.get("worktree_root") or cfg.derive_worktree_root(anchor)
+        roots += [Path(str(anchor)).expanduser(), Path(str(root)).expanduser()]
+    return roots
+
+
+def _stamp(paths: list[Path]) -> tuple[tuple[str, int, int], ...]:
+    stamps: list[tuple[str, int, int]] = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            stamps.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            stamps.append((str(path), -1, -1))
+    return tuple(stamps)
+
+
+def _sources(names: list[str]) -> list[Path]:
+    """Every file the other projects' roots are read from."""
+    from . import installer, repos
+
+    paths = [cfg.global_config_path(), installer.projects_yaml_path(), repos._repos_yaml_path()]
+    for name in names:
+        project = cfg.project_dir(name)
+        paths.append(project / "config.yaml")
+        dropins = project / "config.d"
+        try:
+            paths += sorted(Path(entry.path) for entry in os.scandir(dropins))
+        except FileNotFoundError:
+            paths.append(dropins)
+    return paths
+
+
+#: Other projects' roots per receiving project, reused while every source
+#: file's stat fingerprint is unchanged.
+_ROOTS: dict[str, tuple[tuple[tuple[str, int, int], ...], list[Path]]] = {}
+
+
 def _live_roots(config: cfg.Config) -> list[Path]:
     """Anchors and effective worktree roots of every locally registered project.
 
     Raises when the registry or any project's configuration is unreadable, so
-    an unknown live namespace never reads as "outside every namespace".
+    an unknown live namespace never reads as "outside every namespace". Other
+    projects are read from YAML only and cached by source fingerprint, so a
+    caller holding a record lock pays only ``stat`` calls once warm.
     """
     from .allocation_link_discovery import registered_projects
 
-    configs = [config] + [
-        cfg.load_project_config(name, include_control_plane_related_pr=False)
-        for name in sorted(registered_projects() - {config.repo_name})
-    ]
-    return [
+    own = [
         Path(root).expanduser()
-        for loaded in configs for repo in loaded.repos.values()
+        for repo in config.repos.values()
         for root in (repo.anchor, repo.worktree_root) if root
     ]
+    names = sorted(registered_projects() - {config.repo_name})
+    stamp = _stamp(_sources(names))
+    cached = _ROOTS.get(config.repo_name)
+    if cached is not None and cached[0] == stamp:
+        return own + cached[1]
+    others = [root for name in names for root in _project_roots(name)]
+    _ROOTS[config.repo_name] = stamp, others
+    return own + others
 
 
 #: Per-anchor registration inventory, reused while the stat fingerprint of

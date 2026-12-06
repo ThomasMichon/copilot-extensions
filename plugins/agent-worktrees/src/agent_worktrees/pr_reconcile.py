@@ -58,7 +58,10 @@ def tracked_pr_slug(pr: tracking.PRRecord, fallback: str = "", api_base: str = "
         return None if slug else ""
     # Only the path names the PR: a query (an ADO ``?_a=files`` tab link) or
     # fragment never supplies the number or the repository.
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
     path = parts.path.rstrip("/")
     url_number = re.search(r"/(?:pulls?|pullrequest)/(\d+)$", path, re.IGNORECASE)
     number = getattr(pr, "number", None)
@@ -80,6 +83,8 @@ class _VerifiedTargetProvider:
     proved the response names that project and repository: ADO looks a PR up
     by organization and number alone."""
 
+    verifies_target = True
+
     def __init__(self, provider: Any) -> None:
         self._provider = provider
 
@@ -99,6 +104,25 @@ class _VerifiedTargetProvider:
             raise RuntimeError("provider response does not name the tracked PR's repository")
         return pull
 
+    def _verify(self, repo: str, number: int, kwargs: dict[str, Any]) -> None:
+        self.get_pull(repo, number, api_base=kwargs.get("api_base", ""), token=kwargs.get("token"))
+
+    def get_snapshot(self, repo: str, number: int, **kwargs: Any) -> Any:
+        # A plain snapshot carries no repository: prove the target first.
+        self._verify(repo, number, kwargs)
+        return self._provider.get_snapshot(repo, number, **kwargs)
+
+    def get_configured_snapshot(
+        self, repo: str, number: int, *, observation: Any = None, **kwargs: Any,
+    ) -> Any:
+        # Native observation (the default) validates the target in its own
+        # response; with it disabled the provider returns a bare snapshot.
+        if observation is not None and not getattr(observation, "enabled", True):
+            self._verify(repo, number, kwargs)
+        return self._provider.get_configured_snapshot(
+            repo, number, observation=observation, **kwargs,
+        )
+
 
 def require_verified_target(provider: Any, pr: tracking.PRRecord, fallback: str = "") -> Any:
     """*provider*, wrapped to require target proof when the slug came from the URL."""
@@ -106,6 +130,14 @@ def require_verified_target(provider: Any, pr: tracking.PRRecord, fallback: str 
     if "/" in recorded or getattr(provider, "name", "") != "azure-devops":
         return provider
     return _VerifiedTargetProvider(provider)
+
+
+def live_provider(
+    provider: Any, active: tracking.PRRecord, record: tracking.WorktreeRecord | None,
+) -> Any:
+    """*provider* for a live ``pr-status`` read of *active*, target-verified
+    when its slug came from the tracked URL."""
+    return require_verified_target(provider, active, (getattr(record, "repo", "") if record else "") or "")
 
 
 UNTRUSTED_LIVE_TARGET = (

@@ -322,7 +322,9 @@ def pull_for(pr: Any, repo: Any) -> Any:
         token = providers.account_token_for_slug(slug, prcfg)
         api_base = getattr(prcfg, "api_base", "") or ""
         reads = _READS.get()
-        key = (prcfg.provider, api_base, slug.lower(), number)
+        # A target-verified read must never reuse an unverified cached one.
+        verified = bool(getattr(provider, "verifies_target", False))
+        key = (prcfg.provider, api_base, slug.lower(), number, verified)
         if reads is not None and key in reads:
             return reads[key]
         result = provider.get_pull(slug, number, api_base=api_base, token=token)
