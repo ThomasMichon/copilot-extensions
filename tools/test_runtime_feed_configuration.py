@@ -170,6 +170,16 @@ def test_native_index_url_refuses_unknown_uv_wrapper(wrapper: str) -> None:
         _index_url("Url(VerbatimUrl { url: " + wrapper + " {}, given: None, })")
 
 
+def test_native_settings_accept_uv_index_options_rename() -> None:
+    from installer_native_feed import NativeFeedError, _fields
+
+    assert _fields("index_options: IndexLocations { indexes: [] }, index_strategy: FirstIndex") == {
+        "index_locations": "IndexLocations { indexes: [] }", "index_strategy": "FirstIndex",
+    }
+    with pytest.raises(NativeFeedError, match="duplicate"):
+        _fields("index_locations: IndexLocations {}, index_options: IndexLocations {}")
+
+
 @pytest.mark.parametrize("quote", ["", "`"])
 @pytest.mark.parametrize("authentication", ["Auto", "Always"])
 def test_native_uv_missing_credentials_message_compatibility(
