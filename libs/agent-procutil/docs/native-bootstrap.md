@@ -110,6 +110,12 @@ control supplies its interpreter only at that explicit transition.
 
 The factory controls additionally prove actual caller-Job loss, contained-mode
 suppression, explicit environment/cwd and normal exit/console settlement.
+Controlled WMI snapshots with real retained process handles cover console and
+child command mismatches, child-parent mismatch, and original processes that
+exit before verification despite a matching subsequent snapshot. These do not
+claim actual operating-system PID reuse. Factory cleanup kills only verified
+owned identities; an unrelated live control remains untouched, and the matching
+pre-admission failure control requires both owned processes to exit.
 Neither group of controls qualifies a complete cold installer or a consumer's
 original native portfolio. Adoption and that portfolio remain separate gates in the
 [leased-instance effort](../../../efforts/active/leased-daemon-instances/README.md).

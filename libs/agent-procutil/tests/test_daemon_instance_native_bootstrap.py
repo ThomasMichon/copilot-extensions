@@ -384,6 +384,57 @@ def test_native_guard_startup_failure_cannot_leave_an_unguarded_running_process(
     assert not receipt.record_path.exists()
 
 
+@pytest.mark.parametrize("stage", [
+    "matching", "console-command-mismatch", "console-exited-pin",
+    "child-command-mismatch", "child-parent-mismatch", "child-exited-pin",
+])
+def test_native_launch_factory_cleanup_requires_the_original_verified_process_handles(
+    receiver: Path, tmp_path: Path, stage: str,
+) -> None:
+    from agent_procutil.daemon_instances import DaemonLeasePolicy, daemon_test_lifecycle
+
+    factory = receiver.with_name("native_bootstrap_launch.ps1")
+    source = factory.read_text(encoding="utf-8")
+    for variable, kind in (("$process", "child"), ("$hostProcess", "console")):
+        marker = variable + ".Kill()"
+        assert source.count(marker) == 1
+        source = source.replace(
+            marker, f"Invoke-IdentityFixtureKill -Kind {kind} -Process {variable}",
+        )
+    factory.write_text(source, encoding="utf-8")
+    fixture = Path(__file__).with_name("fixture_native_bootstrap_launch_identity.ps1")
+    registry = tmp_path / "registry"
+    with daemon_test_lifecycle(
+        owner="native-bootstrap-identity-cleanup", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=10, max_lifetime_seconds=30),
+    ) as lifecycle:
+        result = run_receiver(receiver, tmp_path, (
+            f"& {literal(fixture)} -Receiver {literal(receiver)} "
+            f"-Directory {literal(tmp_path)} -Stage {literal(stage)}"
+        ), lifecycle=lifecycle)
+        assert result.returncode == 0, result.stdout + result.stderr
+        details = json.loads(result.stdout)
+        assert details["control_alive"] is True and details["admission"] is False
+        if stage == "matching":
+            assert details["failure"] == "injected binding failure after identity verification"
+            assert details["settled"] is True and details["record"] is None
+            assert details["kills"] == [
+                f"child:{details['child_pid']}", f"console:{details['host_pid']}",
+            ]
+            assert not details["child_alive"] and not details["host_alive"]
+        else:
+            assert "identity is unconfirmed" in details["failure"]
+            assert details["settled"] is False and details["record"]["state"] == "reserved"
+            if stage.startswith("console-"):
+                assert details["kills"] == [] and details["child_alive"]
+                assert details["host_alive"] == (stage != "console-exited-pin")
+            else:
+                assert details["kills"] == [f"console:{details['host_pid']}"]
+                assert not details["host_alive"]
+                assert details["child_alive"] == (stage != "child-exited-pin")
+    assert not list(registry.glob("*.instance"))
+
+
 @pytest.mark.parametrize("mode", [
     "reserved-exited", "bound-exited", "bound-live", "bound-mismatch", "bound-admission",
 ])

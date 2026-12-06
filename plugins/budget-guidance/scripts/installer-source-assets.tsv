@@ -107,6 +107,7 @@ copy	libs/agent-procutil/src/agent_procutil/wsl.py	libs/agent-procutil/src/agent
 copy	libs/agent-procutil/tests/caller_owned_fixture.py	libs/agent-procutil/tests/caller_owned_fixture.py
 copy	libs/agent-procutil/tests/conftest.py	libs/agent-procutil/tests/conftest.py
 copy	libs/agent-procutil/tests/fixture_daemon_instance_shell.ps1	libs/agent-procutil/tests/fixture_daemon_instance_shell.ps1
+copy	libs/agent-procutil/tests/fixture_native_bootstrap_launch_identity.ps1	libs/agent-procutil/tests/fixture_native_bootstrap_launch_identity.ps1
 copy	libs/agent-procutil/tests/fixture_native_child.py	libs/agent-procutil/tests/fixture_native_child.py
 copy	libs/agent-procutil/tests/fixture_native_child.sh	libs/agent-procutil/tests/fixture_native_child.sh
 copy	libs/agent-procutil/tests/fixture_native_daemon.ps1	libs/agent-procutil/tests/fixture_native_daemon.ps1
@@ -390,6 +391,7 @@ copy	libs/update-driver/tests/fixture_first_use_foreground.py	libs/update-driver
 copy	libs/update-driver/tests/fixture_foundation_builder.py	libs/update-driver/tests/fixture_foundation_builder.py
 copy	libs/update-driver/tests/fixture_foundation_linux.sh	libs/update-driver/tests/fixture_foundation_linux.sh
 copy	libs/update-driver/tests/fixture_foundation_native_owner.ps1	libs/update-driver/tests/fixture_foundation_native_owner.ps1
+copy	libs/update-driver/tests/fixture_foundation_native_submit.ps1	libs/update-driver/tests/fixture_foundation_native_submit.ps1
 copy	libs/update-driver/tests/fixture_foundation_prerequisites.ps1	libs/update-driver/tests/fixture_foundation_prerequisites.ps1
 copy	libs/update-driver/tests/fixture_foundation_progress.ps1	libs/update-driver/tests/fixture_foundation_progress.ps1
 copy	libs/update-driver/tests/fixture_foundation_submit.ps1	libs/update-driver/tests/fixture_foundation_submit.ps1

@@ -1,6 +1,8 @@
 """Native upgrade boundaries with controlled construction, not installed-package proof."""
 
+import json
 import os
+from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
@@ -53,9 +55,18 @@ def installed_runtime(producer_source, area, target, version, *, nested=False):
 
 
 @pytest.fixture
-def retained(producer_source, area):
+def retained(producer_source, area, request):
+    from agent_procutil.python_cache_permissions import mkdir
+
+    if getattr(request, "param", False):
+        from daemon_lifecycle_assets import lifecycle_archive
+
+        archive = producer_source.parent / "agent-procutil" / "src" / "agent_procutil"
+        (archive / "daemon_instance_runtime.pyz").write_bytes(
+            lifecycle_archive(Path(__file__).resolve().parents[3]),
+        )
     root = area / "state"
-    root.mkdir()
+    mkdir(root)
     digest = inspect(producer_source).digest
     with OperationLock(root / "execution.lock") as owned:
         admitted = fs.begin(root, digest, owned)
@@ -215,6 +226,71 @@ def test_product_admission_never_reuses_an_existing_matching_foundation(producer
     assert "only supported before the first retained foundation" in result.stderr
     assert (root / fs.FILENAME).read_bytes() == before
     assert not (root / "prerequisite-started").exists()
+
+
+@pytest.mark.parametrize("case", ["source-upgrade", "retained-rebuild"])
+@pytest.mark.parametrize("retained", [True], indirect=True, ids=["native-archive"])
+def test_native_bootstrap_rebuild_keeps_the_retained_interpreter_custody(
+    producer_source, retained, area, case,
+):
+    from agent_procutil.daemon_instances import (
+        DaemonLeasePolicy, daemon_test_lifecycle, inspect_instances,
+    )
+
+    root, slot, _installed = retained
+    if case == "retained-rebuild":
+        (producer_source / "upgrade.txt").unlink()
+        launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+        launcher.write_text(
+            "import sys\n"
+            "if sys.argv[-1] == 'update_driver.foundation_inputs': raise SystemExit(7)\n"
+            + launcher.read_text(),
+        )
+    pending = enqueue(
+        RequestSpec("native-bootstrap-rebuild"), root=root,
+        runner=TrustedRunner((sys.executable, "-c", "raise SystemExit(99)"), str(root)),
+    )
+    previous = foundation_status(root=root)
+    queue = (root / "queue.sqlite3").read_bytes()
+    selector = (root / "foundation" / "current-version").read_bytes()
+    registry = area / "registry"
+    fixture = Path(__file__).with_name("fixture_foundation_native_submit.ps1")
+    shell = command(producer_source, root)[0]
+    env = dict(os.environ)
+    env.pop("COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON", None)
+    env.pop("COPILOT_EXTENSIONS_DAEMON_INSTANCE", None)
+    env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
+    with daemon_test_lifecycle(
+        owner="foundation-native-retained-rebuild", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=30, max_lifetime_seconds=180),
+    ) as lifecycle:
+        result = subprocess.run(
+            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(fixture),
+             str(root), str(producer_source)],
+            env={
+                **env, **lifecycle, "COPILOT_EXTENSIONS_TEST_CONTAINED": "1",
+                "FOUNDATION_FIXTURE_PYTHON": sys.executable,
+            },
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150,
+            **pu.no_window_kwargs(),
+        )
+        assert result.returncode == 0, result.stdout + result.stderr + logs(root)
+        record, = inspect_instances(registry)
+        assert record["state"] == "finished" and record["bootstrap_phase"] == "prepared"
+    assert not list(registry.glob("*.instance"))
+    completed = foundation_status(root=root)
+    assert completed.state == "completed" and completed.exit_code == 0
+    assert completed.operation_id != previous.operation_id
+    assert completed.source_hash == inspect(producer_source).digest
+    prerequisites = json.loads((
+        root / "bootstrap" / completed.operation_id / "prerequisites.json"
+    ).read_text())
+    assert not os.path.samefile(prerequisites["python"], slot / "Scripts" / "python.exe")
+    assert (root / "prerequisite-started").read_text() == completed.operation_id
+    assert (root / "builder-finished").exists()
+    assert status(pending.id, root=root) == pending
+    assert (root / "queue.sqlite3").read_bytes() == queue
+    assert (root / "foundation" / "current-version").read_bytes() == selector
 
 
 @pytest.mark.parametrize("case", ["legacy-empty", "legacy-pending", "running", "interrupted", "blocked", "schema"])

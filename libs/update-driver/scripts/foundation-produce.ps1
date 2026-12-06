@@ -14,12 +14,21 @@ $library = [IO.Path]::GetDirectoryName($plugin)
 . (Join-Path $library 'single-instance-lease\src\single_instance_lease\operation.ps1')
 $nativeBootstrap = [bool][AppDomain]::CurrentDomain.GetData('copilot-native-bootstrap-v1')
 if ($nativeBootstrap) {
+    . (Join-Path $library 'agent-procutil\src\agent_procutil\daemon_instance_bootstrap.ps1')
     . (Join-Path $plugin 'scripts\bootstrap-capture.ps1')
 } else { . (Join-Path $library 'agent-procutil\src\agent_procutil\native_owned.ps1') }
 . (Join-Path $plugin 'src\update_driver\participant.ps1')
 Remove-Item Env:UPDATE_DRIVER_WITNESS -ErrorAction SilentlyContinue
 
 $script:descendantsSettled = $true
+function Complete-FoundationBootstrapHandoff {
+    param([string]$Python)
+    if (-not $nativeBootstrap) { return }
+    $guard = [AppDomain]::CurrentDomain.GetData('copilot-native-bootstrap-v1')
+    if (-not $guard -or $guard.closed) { throw 'Foundation bootstrap has no original native guard.' }
+    if (-not $guard.prepared) { $null = Complete-CENativeBootstrapGuard -Python $Python }
+}
+
 function Invoke-FoundationChild {
     param([string]$Executable, [string[]]$Arguments, [string]$Log, [int]$Timeout)
     $script:descendantsSettled = $false
@@ -133,7 +142,7 @@ try {
                 foreach ($path in @($python, $launcher, (Join-Path $slot '.install-complete.json'))) {
                     $null = [CopilotExtensions.NativeFoundationState]::CheckPath($path, $false, $false)
                 }
-                if ($nativeBootstrap) { $null = Complete-CENativeBootstrapGuard -Python $python }
+                Complete-FoundationBootstrapHandoff -Python $python
                 $log = Join-Path $Root ('foundation-observe-' + [Guid]::NewGuid().ToString('N') + '.log')
                 $code = Invoke-FoundationChild -Executable $python -Arguments @(
                     '-I', '-S', '-B', '-X', 'utf8', $launcher, '-m', 'update_driver.foundation_inputs'
@@ -175,7 +184,7 @@ try {
                 $null = [CopilotExtensions.NativeFoundationState]::CheckPath($path, $false, $false)
             }
         }
-        if ($nativeBootstrap) { $null = Complete-CENativeBootstrapGuard -Python $python }
+        Complete-FoundationBootstrapHandoff -Python $python
         $admissionLog = Join-Path $Root ('foundation-admission-' + [Guid]::NewGuid().ToString('N') + '.log')
         $witness = New-NativeParticipantWitness -Custody $owned -Root $Root -RequestId ([Guid]::NewGuid().ToString('N'))
         $witnessSettled = $false
@@ -274,7 +283,7 @@ exit 0
         throw 'Prerequisite result differs from its owned operation.'
     }
     $null = [CopilotExtensions.NativeFoundationState]::CheckPath($result.python, $false, $false)
-    if ($nativeBootstrap) { $null = Complete-CENativeBootstrapGuard -Python $result.python }
+    Complete-FoundationBootstrapHandoff -Python $result.python
     $reason = 'source_changed'
     if ([CopilotExtensions.NativeFoundationState]::SourceDigest($plugin) -cne $SourceHash) {
         throw 'Foundation source changed before construction.'

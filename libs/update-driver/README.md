@@ -941,7 +941,17 @@ the canonical packaged bootstrap capture owner for bounded acquisition and
 construction children. After validating the acquired interpreter, it transfers
 the same process/instance into prepared custody before builder work. Retained
 foundation and queue-aware admission paths make the same transition before
-their first Python operation. Other callers keep their existing default.
+their first Python operation. A later rebuild retains that original prepared
+guard and interpreter rather than transferring custody again to the newly
+acquired construction interpreter. The producer imports the receiver in its
+own script scope; an entrypoint's import does not initialize target-script
+transport state. Other callers keep their existing default.
+
+`tests/test_foundation_upgrade_process.py` drives this native selection through
+both source upgrade and failed retained-health rebuild, with controlled inner
+acquisition/construction helpers. It preserves the pending queue and original
+selection while requiring a completed prepared instance. These orchestration
+controls are not substitutes for the original cold installation portfolio.
 
 The finite worker holds the exact installation lock across source admission,
 prerequisite acquisition, construction, activation and outcome persistence.
