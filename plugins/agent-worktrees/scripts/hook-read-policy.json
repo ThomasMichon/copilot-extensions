@@ -5,7 +5,7 @@
     "statelessness_guard.py": "b126e1ef0fc96d93476b8b25ae471b3e14034d0a31184f88ef958b0f1255f02b",
     "cross_repo_guard.py": "6eb74a7581bed912d672e431d327c6b1b92855e4d8903dbef398f270f3cd6464",
     "anchor_write_guard.py": "6977c7014943eef0a6724e97d79d3b7b5ff82c27eec28c32063bc1a2694ec3cb",
-    "pr_supersede_guard.py": "9d8273e039d2d69162dc46acd6fb8c7265a93e15b85ed815e62ae06e2b089b57"
+    "pr_supersede_guard.py": "61360336581dff13a130ff1085c9b7e9416b182b97f59645361395ca6f75e0b1"
   },
   "nativeWriteDependencies": {
     "tool_call_forms.py": "faa348d246fe91676f26e097d9cc00e2356be6af7cc852d2e3eacbebced14d21",

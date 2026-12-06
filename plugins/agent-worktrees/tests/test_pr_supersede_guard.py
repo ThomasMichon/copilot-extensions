@@ -530,7 +530,8 @@ def test_exhausted_parser_keeps_targets_already_found(
     def bounded(segment: str, shell: str, scan_budget: list[int]) -> list[str]:
         if "204" in segment:
             raise ValueError("shell substitution scan budget exhausted")
-        return literal_invocation(segment, shell, scan_budget)
+        tokens: list[str] = literal_invocation(segment, shell, scan_budget)
+        return tokens
 
     monkeypatch.setattr(guard, "_literal_invocation", bounded)
     command = "gh pr close 203 --repo example/project; eval 'gh pr close 204 --repo example/other'"
@@ -542,6 +543,40 @@ def test_exhausted_parser_keeps_targets_already_found(
     )
     assert result and result["permissionDecision"] == "deny"
     assert "#203 in example/project" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unparseable_batch_event_keeps_other_events_targets(
+    mode: str, reverse: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    literal_invocation = guard._literal_invocation
+
+    def bounded(segment: str, shell: str, scan_budget: list[int]) -> list[str]:
+        if "204" in segment:
+            raise ValueError("shell substitution scan budget exhausted")
+        tokens: list[str] = literal_invocation(segment, shell, scan_budget)
+        return tokens
+
+    monkeypatch.setattr(guard, "_literal_invocation", bounded)
+    events = [
+        _shell("gh pr close 203 --repo example/project"),
+        _shell("gh pr close 204 --repo example/other"),
+    ]
+    if reverse:
+        events.reverse()
+    result = guard.decide(
+        events[0], events=events, env={"PR_SUPERSEDE_GUARD_MODE": mode},
+        pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+    )
+    assert result and result["permissionDecision"] == "deny"
+    assert "#203 in example/project" in result["permissionDecisionReason"]
+    with pytest.raises(ValueError):
+        guard.decide(
+            events[0], events=[_shell("gh pr close 204 --repo example/other")],
+            env={"PR_SUPERSEDE_GUARD_MODE": mode},
+            pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+        )
 
 
 @pytest.mark.parametrize("command", [

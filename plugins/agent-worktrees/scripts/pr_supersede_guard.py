@@ -511,9 +511,19 @@ def decide(
         for event in (events if events is not None else [payload])
         if (command := _event_command(event)) and "close" in command.lower()
     ]
-    classified = [(_find_close_attempts(command, tool), cwd) for command, cwd, tool in commands]
+    classified: list[tuple[tuple[list[CloseAttempt], bool], str]] = []
+    parse_error: ValueError | None = None
+    for command, cwd, tool in commands:
+        try:
+            classified.append((_find_close_attempts(command, tool), cwd))
+        except ValueError as error:
+            # Keep checking the other events; one unparseable event is incomplete.
+            parse_error = parse_error or error
+            classified.append((([], True), cwd))
     attempts = [(attempt, cwd) for (found, _), cwd in classified for attempt in found]
     if not attempts:
+        if parse_error is not None:
+            raise parse_error
         return None
 
     lookup = pr_lookup if pr_lookup is not None else (
