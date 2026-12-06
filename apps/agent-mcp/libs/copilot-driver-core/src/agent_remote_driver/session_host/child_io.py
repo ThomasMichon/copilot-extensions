@@ -54,7 +54,13 @@ _LIVE_LOCK = threading.Lock()
 _EXIT_HOOK: list[bool] = []
 
 
-def _env_key(name: str) -> str:
+def env_key(name: str) -> str:
+    """The identity of environment variable ``name`` on this platform.
+
+    Windows environment names are case-insensitive, so the Host matches its
+    unset list case-insensitively there; a launch that builds the list uses
+    the same rule.
+    """
     return name.casefold() if sys.platform == "win32" else name
 
 
@@ -74,12 +80,12 @@ def take_child_options(env: dict[str, str]) -> str | None:
         if not isinstance(names, list) or not all(
             isinstance(name, str) and name for name in names
         ):
-            raise ValueError("Child environment unset list must be a JSON list of names")
-        unset = {_env_key(name) for name in names}
-        for key in [key for key in env if _env_key(key) in unset]:
+            raise ValueError(f"{CHILD_ENV_UNSET_ENV} must be a JSON list of variable names")
+        unset = {env_key(name) for name in names}
+        for key in [key for key in env if env_key(key) in unset]:
             del env[key]
     if stderr_log is not None and not stderr_log:
-        raise ValueError("Child stderr log must name a file")
+        raise ValueError(f"{CHILD_STDERR_LOG_ENV} must name a file")
     return stderr_log
 
 
@@ -224,9 +230,7 @@ def _flush_at_exit(timeout: float = STDERR_FLUSH_SECONDS) -> bool:
         writers = list(_LIVE_WRITERS)
     for writer in writers:
         writer.close()
-    return all(
-        [writer.join(max(0.0, deadline - time.monotonic())) for writer in writers]
-    )
+    return all(writer.join(max(0.0, deadline - time.monotonic())) for writer in writers)
 
 
 async def _drain(stream: asyncio.StreamReader, writer: _TailWriter, limit: int) -> None:

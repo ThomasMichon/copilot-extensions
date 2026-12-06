@@ -12,6 +12,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from .redaction import await_task, redacted_body, redacted_call, retrieve_outcome
+
 if TYPE_CHECKING:
     from agent_procutil import JobHandle
 
@@ -26,7 +28,8 @@ PROCESS_CLEANUP_TIMEOUT = _TASKKILL_TIMEOUT + TERMINATE_GRACE + _KILL_WAIT
 class _ProcessCleanup:
     process: asyncio.subprocess.Process
     close: Callable[[], Awaitable[None]]
-    task: asyncio.Task | None = None
+    task: asyncio.Task[None] | None = None
+    redact: bool = False
 
 
 _CLEANUPS: dict[int, _ProcessCleanup] = {}
@@ -58,8 +61,16 @@ def redirected_ssh_env(
 def register_process_cleanup(
     process: asyncio.subprocess.Process,
     close: Callable[[], Awaitable[None]],
+    *,
+    redact: bool = False,
 ) -> None:
-    _CLEANUPS[id(process)] = _ProcessCleanup(process, close)
+    """Register ``close`` as ``process``'s owned cleanup.
+
+    ``redact`` (the ``redact_diagnostics`` policy) makes the cleanup's failure
+    leave :func:`run_process_cleanup` value-free, and retrieves and logs it
+    value-free when no waiter is left to observe it.
+    """
+    _CLEANUPS[id(process)] = _ProcessCleanup(process, close, redact=redact)
 
 
 async def run_process_cleanup(
@@ -82,17 +93,47 @@ async def run_process_cleanup(
     if entry is None:
         return
     if entry.task is None:
-        entry.task = asyncio.create_task(entry.close())
+        entry.task = asyncio.ensure_future(
+            redacted_body(
+                True, "process cleanup", lambda: _invoke_cleanup(entry.close),
+                passthrough=(TimeoutError, asyncio.TimeoutError),
+            ) if entry.redact else entry.close()
+        )
+    stage = "process cleanup"
     try:
-        if timeout is None:
-            await asyncio.shield(entry.task)
+        if not entry.redact:
+            if timeout is None:
+                await asyncio.shield(entry.task)
+            else:
+                await asyncio.wait_for(asyncio.shield(entry.task), timeout=timeout)
+        elif timeout is None:
+            await await_task(True, stage, entry.task, log, passthrough=(TimeoutError,))
         else:
-            await asyncio.wait_for(asyncio.shield(entry.task), timeout=timeout)
+            await _await_redacted_bounded(stage, entry.task, timeout)
     except (TimeoutError, asyncio.TimeoutError):
         pass
     finally:
         if entry.task.done() and _CLEANUPS.get(id(process)) is entry:
             del _CLEANUPS[id(process)]
+
+
+async def _invoke_cleanup(close: Callable[[], Awaitable[None]]) -> None:
+    """Run ``close`` inside the cleanup task, so a synchronous raise is redacted too."""
+    await close()
+
+
+async def _await_redacted_bounded(stage: str, task: asyncio.Task[None], timeout: float) -> None:
+    """Bounded, value-free wait on a redacted cleanup that it never cancels."""
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        task.add_done_callback(retrieve_outcome(stage, log))
+        raise
+    if not done:
+        # Still running past this waiter's bound: nobody else may observe it.
+        task.add_done_callback(retrieve_outcome(stage, log))
+        return
+    await await_task(True, stage, task, log, passthrough=(TimeoutError,))
 
 
 def _kill_process(proc: asyncio.subprocess.Process) -> None:
@@ -123,12 +164,16 @@ async def terminate_ssh_process_tree(
     grace: float = TERMINATE_GRACE,
 ) -> None:
     """Terminate an SSH root and the ProxyCommand descendants it spawned."""
+    entry = _CLEANUPS.get(id(proc))
+    redact = entry is not None and entry.redact
     cleanup = asyncio.create_task(run_process_cleanup(proc))
     try:
         await _terminate_ssh_process_tree(proc, grace=grace)
     finally:
         _close_unreaped_transport(proc)
-        await cleanup
+        # Under the policy, the cleanup's stored failure is never raised here,
+        # where it would chain the termination error this block may handle.
+        await redacted_call(redact, "process cleanup", cleanup)
 
 
 def _close_unreaped_transport(proc: asyncio.subprocess.Process) -> None:
