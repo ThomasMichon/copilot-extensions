@@ -31,7 +31,18 @@ obtains for each, so a forced option is only enforced when no earlier spelling
 of it survives. :func:`forced_options` therefore removes every prior spelling
 (``hostname``, ``HOSTNAME``, ...) before placing the forced value, and rejects
 a key that is not a bare keyword (``"HostName=x"`` or ``"HostName x"`` would
-smuggle a second value past that check).
+smuggle a second value past that check). It removes only forced and decided
+keywords: options OpenSSH accumulates (``IdentityFile``, ``CertificateFile``,
+forwardings, ``SendEnv``) keep every spelling, in order.
+
+Supported profile surface: the far-side transport only takes the alias, an
+explicit login user and port, and an ``ssh_config`` file. Its profile source
+must return exactly those (plus the ``ssh -G`` view); a source that also
+supplies a ``HostName``, identity file, proxy command, ``-o`` options or a
+process environment is refused, value-free, by :class:`PinnedProfileSource`,
+because the exported config and endpoint could not carry them to the ``-L``
+forward and relay supervisors. Those processes read the same profile
+themselves (alias plus config file), so nothing they need is lost.
 """
 
 from __future__ import annotations
@@ -64,6 +75,14 @@ NO_FORWARDING_OPTIONS = {"ClearAllForwardings": "yes"}
 #: ``ControlPath``/``ControlMaster``/``ControlPersist`` *after* caller options,
 #: so a caller's spelling would win; none may come from a profile or record.
 CONTROL_OPTIONS = ("ControlMaster", "ControlPath", "ControlPersist", "BatchMode")
+#: Case-folded keywords OpenSSH accumulates instead of keeping the first value
+#: (ssh_config(5): each ``IdentityFile``/``CertificateFile``/forwarding/
+#: ``SendEnv`` occurrence adds to a list). :func:`forced_options` keeps every
+#: spelling of these unless one is itself forced or decided.
+ADDITIVE_OPTIONS = frozenset({
+    "identityfile", "certificatefile", "localforward", "remoteforward",
+    "dynamicforward", "sendenv",
+})
 #: Keywords :func:`pinned_config` decides (or deliberately leaves unset).
 PINNED_KEYWORDS = (
     *(option for _key, option in _PIN_OPTIONS),
@@ -255,9 +274,12 @@ def forced_options(
     Every option is emitted as ``-o key=value`` and OpenSSH keeps the first
     value per case-insensitive keyword, so the result holds exactly one
     spelling of each forced option, carrying the forced value, and none of a
-    ``decided`` one. A later duplicate within ``base`` is dropped as OpenSSH
-    would ignore it. A key that is not a bare keyword, a non-string value or a
-    value with a NUL or line break raises a value-free
+    ``decided`` one. Only forced and decided keywords are removed. For the
+    remaining options OpenSSH's own rule is mirrored: a later spelling of a
+    single-valued keyword is dropped as OpenSSH would ignore it, while every
+    spelling of an accumulating keyword (:data:`ADDITIVE_OPTIONS`, such as
+    ``IdentityFile``) is kept, in order. A key that is not a bare keyword, a
+    non-string value or a value with a NUL or line break raises a value-free
     :class:`SshDestinationError`.
     """
     removed = {name.casefold() for name in (*forced, *decided)}
@@ -272,7 +294,8 @@ def forced_options(
             raise SshDestinationError("the mesh SSH profile carries a malformed -o option")
         if keyword in seen:
             continue
-        seen.add(keyword)
+        if keyword not in ADDITIVE_OPTIONS:
+            seen.add(keyword)
         result[str(key)] = value
     return result
 
@@ -284,6 +307,31 @@ def pin_options(destination: Mapping[str, str]) -> dict[str, str]:
         for key, option in _PIN_OPTIONS
         if destination.get(key)
     }
+
+
+def supported_profile(resolved: SSHConfig, requested: SSHConfig) -> bool:
+    """Whether a profile source returned only what the transport supports.
+
+    The supported surface is a whitelist: ``host_alias``, ``user``, ``port``
+    and ``config_file`` exactly as ``requested``, plus the ``ssh -G`` view
+    (``effective_config``) that :func:`destination_of` reads. A ``hostname``,
+    ``identity_file``, ``proxy_command``, any ``extra_options`` or a
+    ``process_env`` would reach the control master but not
+    :meth:`~.ssh_transport.MeshSshTransport.ssh_config` or its endpoint, so a
+    forward rebuilt after a restart would connect differently; none is needed
+    because every ``ssh`` process re-reads the alias's profile itself.
+    """
+    return (
+        resolved.host_alias == requested.host_alias
+        and resolved.user == requested.user
+        and resolved.port == requested.port
+        and resolved.config_file == requested.config_file
+        and resolved.hostname is None
+        and resolved.identity_file is None
+        and resolved.proxy_command is None
+        and not resolved.extra_options
+        and resolved.process_env is None
+    )
 
 
 class PinnedProfileSource:
@@ -298,19 +346,24 @@ class PinnedProfileSource:
 
     ``expected`` is the destination recorded at launch (``None`` while
     launching). ``require_expected`` marks a transport rebuilt from an endpoint:
-    there, a missing or malformed record is itself inconclusive. A resolution
-    failure is not cached, so a later attempt can still succeed. Every failure
-    is a value-free, unchained :class:`SshDestinationError`.
+    there, a missing or malformed record is itself inconclusive. ``requested``
+    is the alias-level config the transport was built from: the resolved
+    config must match it field for field (see :func:`supported_profile`), so
+    the exported config and endpoint carry everything the control master got.
+    A resolution failure is not cached, so a later attempt can still succeed.
+    Every failure is a value-free, unchained :class:`SshDestinationError`.
     """
 
     def __init__(
         self,
         inner: _Source,
         *,
+        requested: SSHConfig,
         expected: Mapping[str, str] | None = None,
         require_expected: bool = False,
     ) -> None:
         self._inner = inner
+        self._requested = requested
         self._expected = dict(expected) if expected is not None else None
         self._require_expected = require_expected
         self._lock = threading.Lock()
@@ -331,8 +384,9 @@ class PinnedProfileSource:
         anyway, because the pinned ``HostName``/``Port`` options override the
         profile. Profile drift is instead detected when a transport is rebuilt
         from its endpoint (the first resolution compares against ``expected``)
-        and the far side's home and machine id are checked by
-        ``MeshSshTransport`` before its first command.
+        and the far side's home and machine id are re-checked by
+        ``MeshSshTransport`` in every command (``identity_guard``), whichever
+        master carries it.
         """
         return self.get_ssh_config()
 
@@ -350,6 +404,11 @@ class PinnedProfileSource:
             # Raised outside the handler: the resolver's message (alias, user,
             # raw ssh -G output) must not ride along as __context__.
             raise SshDestinationError("could not resolve the mesh SSH profile")
+        if not supported_profile(config, self._requested):
+            raise SshDestinationError(
+                "the mesh SSH profile source supplies connection settings the "
+                "far-side Session Host does not support"
+            )
         destination = destination_of(config)
         missing = [key for key in REQUIRED_KEYS if not destination.get(key)]
         if missing:

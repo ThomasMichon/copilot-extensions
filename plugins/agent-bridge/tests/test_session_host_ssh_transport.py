@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import traceback
+from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, cast
@@ -31,23 +32,31 @@ from agent_bridge.session_host.endpoints import (
 )
 from agent_bridge.session_host.deferred_cleanup import DeferredCleanup
 from agent_bridge.session_host.ssh_destination import (
+    CONTROL_OPTIONS,
     NO_FORWARDING_OPTIONS,
     SshDestinationError,
     SshEndpointError,
     SshTransportError,
     changed_fields,
+    forced_options,
     machine_id_of,
     pinned_config,
     strict_port,
 )
-from agent_bridge.session_host.ssh_transport import (
+from agent_bridge.session_host.ssh_remote_scripts import (
     HOME_END_MARKER,
+    IDENTITY_MISMATCH_EXIT,
+    IDENTITY_MISMATCH_MARKER,
+    home_command,
+    identity_guard,
+    identity_mismatch,
+    parse_home_reply,
+)
+from agent_bridge.session_host.ssh_transport import (
     REMOTE_DIR_SUFFIX,
     MeshSshTransport,
     SshRemoteError,
     far_side_ssh_supported,
-    home_command,
-    parse_home_reply,
     plan_ssh_auth_hooks,
     relay_spec_port,
     ssh_connection_key,
@@ -72,19 +81,44 @@ DESTINATION = {"hostname": "machine-a.example", "port": "22", "user": "u"}
 RECORDED = {**DESTINATION, "machine_id": MACHINE_ID}
 
 
+_GUARD_PREFIX = "__agent_bridge_mid="
+
+
+def _split_guard(command: str) -> tuple[str | None, str]:
+    """``(identity guard line or None, the command it guards)``."""
+    if command.startswith(_GUARD_PREFIX):
+        guard, _newline, body = command.partition("\n")
+        return guard, body
+    return None, command
+
+
 class _ScriptedManager:
-    """ssh-manager double answering far-side commands by substring."""
+    """ssh-manager double answering far-side commands by substring.
+
+    The far side answers the home/machine-id read with ``home`` unless
+    ``replies`` says otherwise. Every guarded command is checked against
+    ``far_side`` (the machine id and home the connection really reaches): a
+    guard for any other identity is refused like :func:`identity_guard` would
+    refuse it, and the command never runs. ``commands`` records what was sent
+    (the guard stripped, recorded in ``guards``); ``refused`` what the guard
+    stopped.
+    """
 
     def __init__(
         self, replies: dict[str, tuple[int, str]] | None = None, *,
         connect_error: Exception | None = None, stderr: dict[str, str] | None = None,
+        home: tuple[int, str] | None = HOME_REPLY,
     ) -> None:
-        self.replies = dict(replies or {})
+        self.replies: dict[str, tuple[int, str]] = {} if home is None else {"$HOME": home}
+        self.replies.update(replies or {})
         self.stderr = dict(stderr or {})
         self.connect_error = connect_error
         self.connected: list[tuple[str, Any]] = []
         self.sources: list[Any] = []
         self.commands: list[tuple[str, str, bytes | None]] = []
+        self.guards: list[str] = []
+        self.refused: list[str] = []
+        self.far_side: tuple[str, str] = (MACHINE_ID, "/home/u")
 
     async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
         self.connected.append((name, forwards))
@@ -96,7 +130,16 @@ class _ScriptedManager:
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None,
     ) -> SimpleNamespace:
+        guard, command = _split_guard(command)
         self.commands.append((name, command, input_bytes))
+        if guard is not None:
+            self.guards.append(guard)
+            if guard != identity_guard(*self.far_side):
+                self.refused.append(command)
+                return SimpleNamespace(
+                    exit_code=IDENTITY_MISMATCH_EXIT, stdout="",
+                    stderr=IDENTITY_MISMATCH_MARKER,
+                )
         for marker, reply in self.replies.items():
             if marker in command:
                 return SimpleNamespace(
@@ -106,7 +149,15 @@ class _ScriptedManager:
 
 
 class _LocalShellManager:
-    """ssh-manager double that executes far-side commands with a local ``sh``."""
+    """ssh-manager double that executes far-side commands with a local ``sh``.
+
+    The home/machine-id read is answered with ``home`` (this machine may have
+    no machine id) and the identity guard is stripped; the command itself
+    runs for real.
+    """
+
+    def __init__(self, home: str = "/home/u") -> None:
+        self.home = home
 
     async def ensure_connected(self, name: str, source: Any, forwards: Any) -> None:
         return None
@@ -115,6 +166,9 @@ class _LocalShellManager:
         self, name: str, command: str, *, timeout: float = 60.0,
         input_bytes: bytes | None = None,
     ) -> SimpleNamespace:
+        _guard, command = _split_guard(command)
+        if HOME_END_MARKER in command:
+            return SimpleNamespace(exit_code=0, stdout=_home(self.home), stderr="")
         proc = await asyncio.create_subprocess_exec(
             "sh", "-c", command,
             stdin=asyncio.subprocess.PIPE,
@@ -197,6 +251,11 @@ async def test_transport_uses_private_master_and_login_free_commands() -> None:
     home_commands = [c for _n, c, _i in manager.commands if "$HOME" in c]
     assert len(home_commands) == 1
     assert manager.commands[-1][1:] == ("sh -s", b"echo hi")
+    # Every command after the home read re-checks the verified identity in
+    # the same remote invocation.
+    assert manager.guards == [identity_guard(MACHINE_ID, "/home/u")] * (
+        len(manager.commands) - 1
+    )
     assert transport.boundary == "ssh"
     assert transport.reverse_forwards() == ["4100:127.0.0.1:4100"]
 
@@ -441,16 +500,19 @@ async def test_remote_paths_are_shell_quoted() -> None:
     with pytest.raises(SshRemoteError):
         await transport.verify_file(__file__, path)
 
-    exists = manager.commands[0][1]
+    # The first command reads the home and machine id the others re-check.
+    assert HOME_END_MARKER in manager.commands[0][1]
+    exists = manager.commands[1][1]
     # The copy and check scripts run under ``sh -c`` as one quoted word.
-    shell, flag, push = shlex.split(manager.commands[1][1])
+    shell, flag, push = shlex.split(manager.commands[2][1])
     assert (shell, flag) == ("sh", "-c")
     assert "'/home/u/odd dir/$(touch x)/b;c.pyz'" in exists
     assert "mkdir -p '/home/u/odd dir/$(touch x)'" in push
     assert "chmod 700 '/home/u/odd dir/$(touch x)'" in push
     assert "'/home/u/odd dir/$(touch x)/b;c.pyz.tmp.'$$" in push
-    assert push.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 1
-    shell, flag, verify = shlex.split(manager.commands[2][1])
+    # The directory/symlink refusal (-d, -L) and the rename.
+    assert push.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 3
+    shell, flag, verify = shlex.split(manager.commands[3][1])
     assert (shell, flag) == ("sh", "-c")
     # -f, -r, wc and each of the three hash tools.
     assert verify.count("'/home/u/odd dir/$(touch x)/b;c.pyz'") == 6
@@ -679,6 +741,41 @@ def test_endpoint_round_trip_rebuilds_transport_and_forward() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_supported_profile_round_trips_through_the_endpoint() -> None:
+    # Everything the control master connected with reaches the exported
+    # config, the endpoint, the rebuilt transport and the rebuilt forward.
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager, user="u", port=22, config_file="/cfg/mesh")
+    transport.remote_dir = ssh_remote_dir(await transport.home_dir())
+    master = manager.sources[0].get_ssh_config()
+    exported = transport.ssh_config()
+    endpoint = json.loads(json.dumps(endpoint_from_ssh_config(
+        exported, 4242, 5555, kind="ssh", extra=transport.endpoint_extra(),
+    )))
+
+    rebuilt_manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    rebuilt = _rebuilt(rebuilt_manager, endpoint)
+    assert await rebuilt.run("echo probe") == (0, "", "")
+    from_endpoint = ssh_config_from_endpoint(endpoint)
+    forward = forward_from_endpoint(endpoint)
+
+    for config in (exported, rebuilt.ssh_config(), from_endpoint, forward._config):
+        assert (config.host_alias, config.user, config.port, config.config_file) == (
+            "mesh-a", "u", 22, "/cfg/mesh",
+        )
+        assert config.extra_options == {"HostName": "machine-a.example", "Port": "22"}
+        assert (config.hostname, config.identity_file, config.proxy_command) == (
+            None, None, None,
+        )
+    # The master differs only by clearing forwardings.
+    assert (master.host_alias, master.user, master.port, master.config_file) == (
+        "mesh-a", "u", 22, "/cfg/mesh",
+    )
+    assert master.extra_options == {**exported.extra_options, **NO_FORWARDING_OPTIONS}
+    assert ssh_connection_key(rebuilt.ssh_config()) == ssh_connection_key(exported)
+
+
+@pytest.mark.asyncio
 async def test_rebuilt_transport_pins_the_recorded_destination(profile: dict[str, str]) -> None:
     manager = _ScriptedManager({"$HOME": HOME_REPLY})
     profile["user"] = "someone-else"  # the endpoint's explicit user still wins
@@ -850,6 +947,15 @@ _DROP = object()
         ("ssh.port", [22], "ssh.port"), ("ssh.port", {"p": 22}, "ssh.port"),
         ("ssh.config_file", 7, "ssh.config_file"), ("ssh.config_file", "", "ssh.config_file"),
         ("ssh.config_file", "/c\nfg", "ssh.config_file"),
+        # Only the supported profile surface is ever recorded (D narrowing).
+        ("ssh.hostname", "machine-b.example", "ssh.hostname"),
+        ("ssh.identity_file", "/home/u/.ssh/other", "ssh.identity_file"),
+        ("ssh.proxy_command", "nc machine-b.example 22", "ssh.proxy_command"),
+        ("ssh.extra_options", {"Compression": "yes"}, "ssh.extra_options"),
+        ("ssh.extra_options", {"IdentityFile": "/home/u/.ssh/other"}, "ssh.extra_options"),
+        ("ssh.extra_options", {"Host Name": "machine-b.example"}, "ssh.extra_options"),
+        ("ssh.extra_options", ["HostName"], "ssh.extra_options"),
+        ("ssh.extra_options", "HostName=machine-b.example", "ssh.extra_options"),
         ("reverse_forwards", "4100:127.0.0.1:4100", "reverse_forwards"),
         ("reverse_forwards", [4100], "reverse_forwards"),
         ("reverse_forwards", ["4100:0.0.0.0:4100"], "reverse_forwards"),
@@ -1518,10 +1624,11 @@ class _OptionsSource:
         self.config = config
 
     def get_ssh_config(self) -> SSHConfig:
-        return SSHConfig(
-            host_alias="mesh-a", extra_options=cast(dict[str, str], dict(self.extra)),
-            effective_config=tuple(DESTINATION.items()), **self.config,
-        )
+        values: dict[str, Any] = {
+            "host_alias": "mesh-a", "effective_config": tuple(DESTINATION.items()),
+        }
+        values.update(self.config)
+        return SSHConfig(extra_options=cast(dict[str, str], dict(self.extra)), **values)
 
 
 #: Earlier spellings of every option the transport forces or decides; OpenSSH
@@ -1550,17 +1657,31 @@ def _option_values(argv: list[str]) -> dict[str, list[str]]:
     return values
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("spelling", sorted(_SPOOFED_OPTIONS))
-async def test_a_forced_option_drops_every_earlier_spelling(spelling: str) -> None:
-    manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    source = _OptionsSource({spelling: _SPOOFED_OPTIONS[spelling]})
-    transport = _transport(manager, source=source)
-    await transport.run("true")
+def _profile_configs(extra: dict[str, Any]) -> tuple[SSHConfig, SSHConfig]:
+    """``(exported, master)`` configs for an alias-level config with ``extra``.
 
-    master = manager.sources[0].get_ssh_config()
+    Built exactly as :class:`PinnedProfileSource` and :func:`pinned_config`
+    build them, so supplied options can be checked against the forcing rules
+    even though a supported profile source never supplies any.
+    """
+    exported = pinned_config(
+        SSHConfig(host_alias="mesh-a", extra_options=extra), DESTINATION,
+    )
+    master = replace(
+        exported,
+        extra_options=forced_options(
+            exported.extra_options, NO_FORWARDING_OPTIONS, decided=CONTROL_OPTIONS,
+        ),
+    )
+    return exported, master
+
+
+@pytest.mark.parametrize("spelling", sorted(_SPOOFED_OPTIONS))
+def test_a_forced_option_drops_every_earlier_spelling(spelling: str) -> None:
+    exported, master = _profile_configs({spelling: _SPOOFED_OPTIONS[spelling]})
+
     keyword = spelling.casefold()
-    for config in (master, transport.ssh_config()):
+    for config in (master, exported):
         forced = (
             _FORCED if config is master
             else {k: v for k, v in _FORCED.items() if k != "clearallforwardings"}
@@ -1579,68 +1700,130 @@ async def test_a_forced_option_drops_every_earlier_spelling(spelling: str) -> No
             keyword in forced
         )
     assert "intruder" not in " ".join(ConnectionManager()._base_ssh_args(master))
-    assert manager.connected and all(name.startswith("session-host-ssh:u@mesh-a:")
-                                     for name, _f in manager.connected)
 
 
-@pytest.mark.asyncio
-async def test_only_the_first_spelling_of_an_unforced_option_is_kept() -> None:
-    manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    transport = _transport(
-        manager, source=_OptionsSource({"Compression": "yes", "compression": "no"}),
-    )
-    await transport.run("true")
+def test_only_the_first_spelling_of_a_single_valued_option_is_kept() -> None:
+    exported, master = _profile_configs({"Compression": "yes", "compression": "no"})
 
-    master = manager.sources[0].get_ssh_config()
     # OpenSSH would ignore the later spelling; it is not passed on at all.
-    assert {k: v for k, v in master.extra_options.items() if k.casefold() == "compression"} == {
-        "Compression": "yes",
+    for config in (exported, master):
+        assert {
+            k: v for k, v in config.extra_options.items() if k.casefold() == "compression"
+        } == {"Compression": "yes"}
+
+
+def test_every_spelling_of_an_accumulating_option_is_kept_in_order() -> None:
+    base = {
+        "IdentityFile": "/k/one", "HOSTNAME": "machine-b.example",
+        "identityfile": "/k/two", "SendEnv": "LANG", "Compression": "yes",
+        "CertificateFile": "/k/cert", "sendenv": "LC_ALL", "compression": "no",
+        "LocalForward": "1 h:1", "localforward": "2 h:2",
+    }
+
+    result = forced_options(base, {"HostName": "machine-a.example"})
+
+    # IdentityFile, CertificateFile, SendEnv and forwardings accumulate in
+    # OpenSSH, so every spelling stays, in order; the forced HostName and the
+    # later single-valued spelling are still dropped.
+    assert list(result.items()) == [
+        ("HostName", "machine-a.example"), ("IdentityFile", "/k/one"),
+        ("identityfile", "/k/two"), ("SendEnv", "LANG"), ("Compression", "yes"),
+        ("CertificateFile", "/k/cert"), ("sendenv", "LC_ALL"),
+        ("LocalForward", "1 h:1"), ("localforward", "2 h:2"),
+    ]
+    values = _option_values(
+        ConnectionManager()._base_ssh_args(SSHConfig(host_alias="mesh-a", extra_options=result)),
+    )
+    assert values["identityfile"] == ["/k/one", "/k/two"]
+    assert values["sendenv"] == ["LANG", "LC_ALL"]
+    assert values["hostname"] == ["machine-a.example"]
+
+
+def test_a_forced_or_decided_accumulating_option_is_still_removed() -> None:
+    base = {"LocalForward": "1 h:1", "localforward": "2 h:2", "IdentityFile": "/k/one"}
+
+    assert forced_options(base, {}, decided=("LOCALFORWARD",)) == {"IdentityFile": "/k/one"}
+    assert forced_options(base, {"identityfile": "/k/forced"}) == {
+        "identityfile": "/k/forced", "LocalForward": "1 h:1", "localforward": "2 h:2",
     }
 
 
+_MALFORMED_OPTIONS = [
+    pytest.param({"HostName=machine-b.example": "x"}, id="key-with-equals"),
+    pytest.param({"Host Name": "machine-b.example"}, id="key-with-space"),
+    pytest.param({"": "x"}, id="empty-key"),
+    pytest.param({"1Port": "x"}, id="leading-digit"),
+    pytest.param({"Compression": 1}, id="non-string-value"),
+    pytest.param({"Compression": True}, id="bool-value"),
+    pytest.param({"Compression": "yes\nHostName machine-b.example"}, id="newline-value"),
+    pytest.param({"Compression": "yes\rx"}, id="carriage-return-value"),
+    pytest.param({"Compression": "yes\0"}, id="nul-value"),
+]
+
+
+@pytest.mark.parametrize("extra", _MALFORMED_OPTIONS)
+def test_a_malformed_option_fails_value_free(extra: dict[str, Any]) -> None:
+    with pytest.raises(SshDestinationError) as caught:
+        forced_options(extra, {"HostName": "machine-a.example"})
+    _assert_value_free(caught.value)
+    assert "machine-b.example" not in str(caught.value)
+
+
+#: Profile sources returning anything beyond the supported surface (alias,
+#: user, port, config file and the ``ssh -G`` view) are refused.
+_UNSUPPORTED_SOURCES = [
+    *(
+        pytest.param({spelling: value}, {}, id=f"option-{spelling}")
+        for spelling, value in sorted(_SPOOFED_OPTIONS.items())
+    ),
+    pytest.param({"Compression": "yes"}, {}, id="unforced-option"),
+    pytest.param({"IdentityFile": "/home/u/.ssh/other"}, {}, id="identity-option"),
+    *(
+        pytest.param(
+            dict(cast(dict[str, Any], param.values[0])), {}, id=f"malformed-{param.id}",
+        )
+        for param in _MALFORMED_OPTIONS
+    ),
+    pytest.param({}, {"hostname": "machine-b.example"}, id="hostname"),
+    pytest.param({}, {"identity_file": "/home/u/.ssh/other"}, id="identity-file"),
+    pytest.param({}, {"proxy_command": "nc machine-b.example 22"}, id="proxy-command"),
+    pytest.param({}, {"process_env": {"SSH_AUTH_SOCK": "/home/u/agent"}}, id="process-env"),
+    pytest.param({}, {"user": "intruder"}, id="other-user"),
+    pytest.param({}, {"port": 2222}, id="other-port"),
+    pytest.param({}, {"config_file": "/home/u/.ssh/other_config"}, id="other-config-file"),
+    pytest.param({}, {"host_alias": "machine-b"}, id="other-alias"),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "extra",
-    [
-        pytest.param({"HostName=machine-b.example": "x"}, id="key-with-equals"),
-        pytest.param({"Host Name": "machine-b.example"}, id="key-with-space"),
-        pytest.param({"": "x"}, id="empty-key"),
-        pytest.param({"1Port": "x"}, id="leading-digit"),
-        pytest.param({"Compression": 1}, id="non-string-value"),
-        pytest.param({"Compression": True}, id="bool-value"),
-        pytest.param({"Compression": "yes\nHostName machine-b.example"}, id="newline-value"),
-        pytest.param({"Compression": "yes\rx"}, id="carriage-return-value"),
-        pytest.param({"Compression": "yes\0"}, id="nul-value"),
-    ],
-)
-async def test_a_malformed_profile_option_fails_value_free(extra: dict[str, Any]) -> None:
+@pytest.mark.parametrize(("extra", "config"), _UNSUPPORTED_SOURCES)
+async def test_a_profile_source_beyond_the_supported_surface_is_refused(
+    extra: dict[str, Any], config: dict[str, Any],
+) -> None:
     manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    transport = _transport(manager, source=_OptionsSource(extra))
+    transport = _transport(manager, source=_OptionsSource(extra, **config))
 
     with pytest.raises(SshDestinationError) as caught:
         await transport.run("true")
     assert isinstance(caught.value, ConnectionError)
     _assert_value_free(caught.value)
-    assert "machine-b.example" not in str(caught.value)
+    for secret in ("machine-b", "intruder", "other", "2222", "nc "):
+        assert secret not in str(caught.value)
+    # Refused before any connection: nothing reaches the far side.
     assert manager.commands == []
+    assert manager.connected == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "config",
     [pytest.param({"user": "intruder"}, id="user"), pytest.param({"port": 2222}, id="port")],
 )
-async def test_an_explicit_user_or_port_must_match_the_destination(
-    config: dict[str, Any],
-) -> None:
+def test_an_explicit_user_or_port_must_match_the_destination(config: dict[str, Any]) -> None:
     # ``-p``/``user@`` precede every ``-o``, so a mismatch would beat the pin.
-    manager = _ScriptedManager({"$HOME": HOME_REPLY})
-    transport = _transport(manager, source=_OptionsSource({}, **config))
-
     with pytest.raises(SshDestinationError) as caught:
-        await transport.run("true")
+        pinned_config(SSHConfig(host_alias="mesh-a", **config), DESTINATION)
     _assert_value_free(caught.value)
-    assert manager.commands == []
+    assert "intruder" not in str(caught.value) and "2222" not in str(caught.value)
 
 
 def test_pinned_config_replaces_every_spelling_of_the_pins() -> None:
@@ -1658,6 +1841,7 @@ class _ShortReadManager(_LocalShellManager):
     """Delivers a damaged copy of the payload, as a cut-short stream would."""
 
     def __init__(self, damage: str) -> None:
+        super().__init__()
         self.damage = damage
 
     async def exec_command(
@@ -1815,7 +1999,8 @@ async def test_a_failed_bundle_check_is_an_error_not_a_mismatch() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("rc", "match"),
-    [(97, "did not arrive intact"), (98, "could not be verified"), (3, "bundle copy failed")],
+    [(97, "did not arrive intact"), (98, "could not be verified"),
+     (99, "directory or symlink"), (3, "bundle copy failed")],
 )
 async def test_a_failed_copy_names_the_cause_without_values(rc: int, match: str) -> None:
     manager = _ScriptedManager(
@@ -1825,4 +2010,196 @@ async def test_a_failed_copy_names_the_cause_without_values(rc: int, match: str)
     with pytest.raises(SshRemoteError, match=match) as caught:
         await _transport(manager).push_file(__file__, "/home/u/b.pyz")
     _assert_value_free(caught.value)
-    assert len(manager.commands) == 1
+    # The home/machine-id read, then exactly one copy attempt (never replayed).
+    assert HOME_END_MARKER in manager.commands[0][1]
+    assert "cat >" in manager.commands[1][1]
+    assert len(manager.commands) == 2
+
+
+@pytest.mark.asyncio
+@_POSIX_ONLY
+@pytest.mark.parametrize("kind", ["directory", "symlink-to-directory", "symlink-to-file"])
+async def test_a_copy_never_lands_inside_a_directory_or_through_a_symlink(
+    tmp_path: Path, kind: str,
+) -> None:
+    payload = tmp_path / "bundle.pyz"
+    payload.write_bytes(b"bundle-bytes" * 64)
+    parent = tmp_path / "remote" / "session-host"
+    parent.mkdir(parents=True)
+    dest = parent / "bundle.pyz"
+    elsewhere = tmp_path / "elsewhere"
+    if kind == "directory":
+        dest.mkdir()
+        (dest / "kept").write_bytes(b"kept")
+    elif kind == "symlink-to-directory":
+        elsewhere.mkdir()
+        dest.symlink_to(elsewhere, target_is_directory=True)
+    else:
+        elsewhere.write_bytes(b"kept")
+        dest.symlink_to(elsewhere)
+    transport = _transport(_LocalShellManager())
+
+    with pytest.raises(SshRemoteError, match="directory or symlink") as caught:
+        await transport.push_file(str(payload), str(dest))
+
+    _assert_value_free(caught.value)
+    # No temporary file survives and nothing behind the destination changed.
+    assert sorted(p.name for p in parent.iterdir()) == ["bundle.pyz"]
+    if kind == "directory":
+        assert [p.name for p in dest.iterdir()] == ["kept"]
+    elif kind == "symlink-to-directory":
+        assert list(elsewhere.iterdir()) == []
+    else:
+        assert dest.is_symlink() and elsewhere.read_bytes() == b"kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "far_side",
+    [pytest.param(("f" * 32, "/home/u"), id="other-machine"),
+     pytest.param((MACHINE_ID, "/home/v"), id="other-home")],
+)
+async def test_a_verified_transport_never_runs_on_a_replacement_machine(
+    far_side: tuple[str, str],
+) -> None:
+    manager = _ScriptedManager({"$HOME": HOME_REPLY})
+    transport = _transport(manager)
+    assert await transport.run("echo first") == (0, "", "")
+    # The master dies and its replacement (or, without multiplexing, the next
+    # fresh connection) reaches another machine behind the same routing.
+    manager.far_side = far_side
+
+    for attempt in (
+        lambda: transport.run("touch x"),
+        lambda: transport.run_script("touch y"),
+        lambda: transport.path_exists("/home/u/b.pyz"),
+        lambda: transport.push_file(__file__, "/home/u/b.pyz"),
+        lambda: transport.verify_file(__file__, "/home/u/b.pyz"),
+    ):
+        with pytest.raises(SshDestinationError, match="different machine or home") as caught:
+            await attempt()
+        _assert_value_free(caught.value)
+    # Every command was stopped by the guard in its own remote invocation and
+    # the cached home was never re-trusted without one.
+    assert len(manager.refused) == 5 and manager.refused[:2] == ["touch x", "sh -s"]
+    assert all(guard == identity_guard(MACHINE_ID, "/home/u") for guard in manager.guards)
+    assert [c for _n, c, _i in manager.commands].count("echo first") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_command_exiting_96_on_its_own_is_not_an_identity_mismatch() -> None:
+    manager = _ScriptedManager(
+        {"exit 96": (IDENTITY_MISMATCH_EXIT, "")}, stderr={"exit 96": "plain failure"},
+    )
+
+    assert await _transport(manager).run("exit 96") == (
+        IDENTITY_MISMATCH_EXIT, "", "plain failure",
+    )
+
+
+@pytest.mark.parametrize(
+    ("rc", "err", "expected"),
+    [
+        (IDENTITY_MISMATCH_EXIT, f"{IDENTITY_MISMATCH_MARKER}\n", True),
+        (IDENTITY_MISMATCH_EXIT, f"noise\n{IDENTITY_MISMATCH_MARKER}", True),
+        (IDENTITY_MISMATCH_EXIT, "", False),
+        (IDENTITY_MISMATCH_EXIT, f"x{IDENTITY_MISMATCH_MARKER}", False),
+        (0, IDENTITY_MISMATCH_MARKER, False),
+        (1, IDENTITY_MISMATCH_MARKER, False),
+    ],
+)
+def test_identity_mismatch_needs_the_exit_status_and_the_marker_line(
+    rc: int, err: str, expected: bool,
+) -> None:
+    assert identity_mismatch(rc, err) is expected
+
+
+@pytest.mark.parametrize(
+    ("machine_id", "home"),
+    [
+        ("not-an-id", "/home/u"), ("", "/home/u"), (MACHINE_ID.upper(), "/home/u"),
+        (MACHINE_ID, "home/u"), (MACHINE_ID, "/"), (MACHINE_ID, "/home/../u"),
+        (MACHINE_ID, "/home/u/"), (MACHINE_ID, "/home/u\nx"), (MACHINE_ID, ""),
+    ],
+)
+def test_an_identity_guard_needs_a_verified_identity(machine_id: str, home: str) -> None:
+    with pytest.raises(ValueError):
+        identity_guard(machine_id, home)
+
+
+_GUARD_HOMES = ["/home/u", "/home/odd dir/it's [*] $(x)"]
+
+
+def _guarded(
+    tmp_path: Path, *, machine_id: str, home: str, env_home: str, file_id: str | None,
+) -> tuple[subprocess.CompletedProcess[bytes], Path]:
+    """Run a guarded ``cat > sentinel`` with a real ``sh``, as the far side would."""
+    missing = tmp_path / "no-machine-id"
+    id_file = tmp_path / "machine-id"
+    if file_id is not None:
+        id_file.write_text(file_id)
+    sentinel = tmp_path / "sentinel"
+    sh = shutil.which("sh")
+    assert sh is not None
+    guard = identity_guard(machine_id, home, machine_id_paths=(str(missing), str(id_file)))
+    result = subprocess.run(
+        [sh, "-c", f"{guard}\ncat > {shlex.quote(str(sentinel))}"],
+        env={"HOME": env_home, "PATH": os.environ.get("PATH", "")},
+        input=b"stdin-bytes", capture_output=True, check=False, timeout=30,
+    )
+    return result, sentinel
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("home", _GUARD_HOMES)
+@pytest.mark.parametrize("trailing", ["", "/"], ids=["exact", "trailing-slash"])
+@pytest.mark.parametrize("newline", ["", "\n"], ids=["bare-id", "id-newline"])
+def test_the_identity_guard_runs_the_command_on_the_verified_machine(
+    tmp_path: Path, home: str, trailing: str, newline: str,
+) -> None:
+    result, sentinel = _guarded(
+        tmp_path, machine_id=MACHINE_ID, home=home, env_home=home + trailing,
+        file_id=MACHINE_ID + newline,
+    )
+
+    assert result.returncode == 0, result.stderr
+    # The guard reads only files, so the command still gets its stdin.
+    assert sentinel.read_bytes() == b"stdin-bytes"
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    ("env_home", "file_id"),
+    [
+        pytest.param("/home/u", "f" * 32, id="other-machine-id"),
+        pytest.param("/home/u", "", id="empty-machine-id"),
+        pytest.param("/home/u", None, id="no-machine-id"),
+        pytest.param("/home/u", f"{MACHINE_ID} ", id="machine-id-trailing-space"),
+        pytest.param("/home/v", MACHINE_ID, id="other-home"),
+        pytest.param("/home/u2", MACHINE_ID, id="home-prefix"),
+        pytest.param("/home/u//", MACHINE_ID, id="home-two-slashes"),
+        pytest.param("/home/*", MACHINE_ID, id="home-glob"),
+        pytest.param("", MACHINE_ID, id="home-empty"),
+    ],
+)
+def test_the_identity_guard_refuses_any_other_machine_or_home(
+    tmp_path: Path, env_home: str, file_id: str | None,
+) -> None:
+    result, sentinel = _guarded(
+        tmp_path, machine_id=MACHINE_ID, home="/home/u", env_home=env_home, file_id=file_id,
+    )
+
+    assert result.returncode == IDENTITY_MISMATCH_EXIT
+    assert identity_mismatch(result.returncode, result.stderr.decode())
+    assert not sentinel.exists()
+
+
+@_POSIX_ONLY
+def test_a_glob_like_verified_home_is_matched_literally(tmp_path: Path) -> None:
+    result, sentinel = _guarded(
+        tmp_path, machine_id=MACHINE_ID, home="/home/*", env_home="/home/u",
+        file_id=MACHINE_ID,
+    )
+
+    assert result.returncode == IDENTITY_MISMATCH_EXIT
+    assert not sentinel.exists()

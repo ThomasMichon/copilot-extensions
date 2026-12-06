@@ -22,10 +22,15 @@ the far side's machine id, which is mandatory: a far side without a readable,
 well-formed machine id cannot launch a Host. A transport rebuilt from an
 endpoint refuses, as inconclusive, to inspect through an alias that now
 resolves elsewhere, or that reaches a different machine id, home or Host
-directory.
+directory. Once verified, the identity is never trusted across connections:
+every later command carries :func:`~.ssh_remote_scripts.identity_guard`, which re-checks the
+machine id and home in the same remote invocation, so neither a replacement
+ControlMaster nor a fresh per-command connection (when ssh-manager cannot
+multiplex) can run a command on another machine behind unchanged routing.
 
 Paths: every far-side path is absolute and normalized
-(:func:`~.ssh_destination.checked_remote_path`) and shell-quoted. Far-side
+(:func:`~.ssh_destination.checked_remote_path`) and shell-quoted; a file is
+installed only over a non-directory, non-symlink path. Far-side
 values (home, machine id) are validated exactly as printed; only one
 documented trailing ``/`` on the home is dropped.
 
@@ -54,13 +59,11 @@ closing this master -- or restarting the bridge -- never ends a Host.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import posixpath
 import re
 import shlex
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from remote_login_shell import POSIX_LOGIN_SHELLS
@@ -81,11 +84,31 @@ from .ssh_destination import (
     SshTransportError,
     checked_remote_path,
     machine_id_of,
+    option_keyword,
     parse_destination,
     pinned_config,
     remote_failure,
     safe_token,
     strict_port,
+)
+
+from .ssh_remote_scripts import (
+    COPY_CORRUPT_EXIT,
+    COPY_DESTINATION_EXIT,
+    COPY_UNVERIFIABLE_EXIT,
+    HOME_COMMAND,
+    VERIFY_MATCH,
+    VERIFY_MISMATCH,
+    VERIFY_UNVERIFIABLE,
+    identity_guard,
+    identity_mismatch,
+    install_script,
+    is_home,
+    is_remote_path,
+    parse_home_reply,
+    read_and_digest,
+    sh_command,
+    verify_script,
 )
 
 if TYPE_CHECKING:
@@ -101,121 +124,10 @@ _RESOLVE_TIMEOUT = 30.0
 _HOME_TIMEOUT = 30.0
 _PATH_TIMEOUT = 30.0
 _COPY_TIMEOUT = 180.0
-#: Last line of the home/machine-id reply. ssh-manager drops trailing
-#: whitespace from stdout, so the values are followed by this marker line and
-#: read exactly as printed: a home ending in a space keeps it.
-HOME_END_MARKER = "__AGENT_BRIDGE_HOME_END__"
-#: Where the far side's machine id is read from, first readable file wins.
-MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
 #: ``expected_destination`` default: a launch, which records the destination.
 _LAUNCH: Any = object()
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _T = TypeVar("_T")
-
-
-def home_command(machine_id_paths: Sequence[str] = MACHINE_ID_PATHS) -> str:
-    """The POSIX shell command whose reply :func:`parse_home_reply` reads.
-
-    Every field is printed by ``printf '%s\\n'`` on its own line, so the reply
-    is always exactly three lines: the home, the machine id (empty when no
-    file is readable) and :data:`HOME_END_MARKER`. Command substitution drops
-    any trailing newlines from the captured machine-id file and ``printf``
-    adds exactly one, so the id line ends the same whether or not the file
-    ends in a newline and never runs into the marker. Other whitespace is
-    kept for the caller to reject.
-    """
-    reads = " || ".join(f"cat {shlex.quote(path)} 2>/dev/null" for path in machine_id_paths)
-    return (
-        "printf '%s\\n' \"$HOME\"; "
-        f"printf '%s\\n' \"$({reads} || true)\"; "
-        f"printf '%s\\n' {HOME_END_MARKER}"
-    )
-
-
-_HOME_COMMAND = home_command()
-
-#: ``push_file`` exit status: the copy's size or SHA-256 differs from the source.
-COPY_CORRUPT_EXIT = 97
-#: ``push_file`` exit status: the far side has no tool to compute a SHA-256.
-COPY_UNVERIFIABLE_EXIT = 98
-#: ``verify_file`` replies (exactly one line).
-VERIFY_MATCH = "__AGENT_BRIDGE_FILE_MATCH__"
-VERIFY_MISMATCH = "__AGENT_BRIDGE_FILE_MISMATCH__"
-VERIFY_UNVERIFIABLE = "__AGENT_BRIDGE_FILE_UNVERIFIABLE__"
-_PY_SHA256 = "import hashlib,sys;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"
-
-
-def _read_and_digest(local_path: str) -> tuple[bytes, int, str]:
-    payload = Path(local_path).read_bytes()
-    return payload, len(payload), hashlib.sha256(payload).hexdigest()
-
-
-def _sh_command(script: str) -> str:
-    """Run ``script`` under ``sh`` whatever the login shell; stdin is passed on."""
-    return f"sh -c {shlex.quote(script)}"
-
-
-def _digest_lines(source: str, unavailable: str) -> str:
-    """Set ``digest`` to the SHA-256 of ``source`` (a quoted shell word).
-
-    Uses ``sha256sum``, ``shasum -a 256`` or ``python3`` (which the Session
-    Host itself requires), first found wins; ``unavailable`` runs when none
-    exists or the tool fails.
-    """
-    return (
-        "if command -v sha256sum >/dev/null 2>&1; then\n"
-        f"  digest=$(sha256sum < {source}) || {unavailable}\n"
-        "elif command -v shasum >/dev/null 2>&1; then\n"
-        f"  digest=$(shasum -a 256 < {source}) || {unavailable}\n"
-        "elif command -v python3 >/dev/null 2>&1; then\n"
-        f"  digest=$(python3 -I -S -c {shlex.quote(_PY_SHA256)} < {source}) || {unavailable}\n"
-        f"else\n  {unavailable}\nfi\n"
-        'digest=${digest%% *}\n'
-    )
-
-
-def install_script(path: str, size: int, digest: str) -> str:
-    """POSIX script installing stdin at ``path`` only if it arrives intact.
-
-    The bytes go to a private temporary file next to ``path``; its size and
-    SHA-256 must equal ``size``/``digest`` before ``mv`` renames it into
-    place. Any failure removes the temporary file: a size or digest mismatch
-    exits :data:`COPY_CORRUPT_EXIT`, a missing hash tool
-    :data:`COPY_UNVERIFIABLE_EXIT`, anything else with its own status.
-    """
-    checked_remote_path(path)
-    parent = shlex.quote(posixpath.dirname(path))
-    return (
-        f"umask 077 && mkdir -p {parent} && chmod 700 {parent} || exit $?\n"
-        f"tmp={shlex.quote(f'{path}.tmp.')}$$\n"
-        'fail() { rm -f "$tmp"; exit "$1"; }\n'
-        'cat > "$tmp" || fail $?\n'
-        'chmod 600 "$tmp" || fail $?\n'
-        "size=$(wc -c < \"$tmp\" | tr -d '[:space:]')\n"
-        f'[ "$size" = {int(size)} ] || fail {COPY_CORRUPT_EXIT}\n'
-        + _digest_lines('"$tmp"', f"fail {COPY_UNVERIFIABLE_EXIT}")
-        + f'[ "$digest" = {shlex.quote(digest)} ] || fail {COPY_CORRUPT_EXIT}\n'
-        f'mv -f "$tmp" {shlex.quote(path)} || fail $?\n'
-    )
-
-
-def verify_script(path: str, size: int, digest: str) -> str:
-    """POSIX script printing whether ``path`` has ``size`` bytes and ``digest``.
-
-    Prints exactly one of :data:`VERIFY_MATCH`, :data:`VERIFY_MISMATCH` (also
-    for a missing, non-regular or unreadable file) or
-    :data:`VERIFY_UNVERIFIABLE`.
-    """
-    checked_remote_path(path)
-    target = shlex.quote(path)
-    return (
-        f"[ -f {target} ] && [ -r {target} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n"
-        f"size=$(wc -c < {target} | tr -d '[:space:]')\n"
-        f'[ "$size" = {int(size)} ] || {{ echo {VERIFY_MISMATCH}; exit 0; }}\n'
-        + _digest_lines(target, f"{{ echo {VERIFY_UNVERIFIABLE}; exit 0; }}")
-        + f'if [ "$digest" = {shlex.quote(digest)} ]; then echo {VERIFY_MATCH}; '
-        f"else echo {VERIFY_MISMATCH}; fi\n"
-    )
 
 
 class SshRemoteError(RuntimeError):
@@ -266,6 +178,7 @@ class MeshSshTransport:
                 host_alias=host_alias, user=user, port=port, config_file=config_file,
                 resolve_timeout=_RESOLVE_TIMEOUT,
             ),
+            requested=self._config,
             expected=self._expected,
             require_expected=rebuilt,
         )
@@ -298,10 +211,13 @@ class MeshSshTransport:
     ) -> tuple[int, str, str]:
         """Run ``command`` on the far side within ``timeout`` seconds overall.
 
-        Raises :class:`SshDestinationError` when the alias cannot be resolved
-        or, for a rebuilt transport, no longer reaches the recorded machine
-        (checked once, before the first command, within the same deadline),
-        and :class:`SshTransportError` when the connection or command fails
+        Raises :class:`SshDestinationError` when the alias cannot be resolved,
+        when the far side has no usable home or machine id or, for a rebuilt
+        transport, no longer reaches the recorded machine (read once, before
+        the first command, within the same deadline), and whenever the
+        connection a command runs on reaches another machine id or home
+        (checked by every command, see :func:`~.ssh_remote_scripts.identity_guard`).
+        :class:`SshTransportError` when the connection or command fails
         or the deadline passes. An ``ssh`` failure that ssh-manager returns as
         a result (exit 255, or a nonzero exit with a dropped-connection
         message) is such a connection failure, not the command's own answer.
@@ -315,13 +231,30 @@ class MeshSshTransport:
         self, command: str, deadline: float, *, input_bytes: bytes | None = None,
     ) -> tuple[int, str, str]:
         await self._pin_destination()
-        if self._expected is not None and self._home_dir is None:
+        if self._machine_id is None:
             await self._read_home(deadline)
-        return await self._exec(command, deadline, input_bytes=input_bytes)
+        return await self._exec(command, deadline, input_bytes=input_bytes, guarded=True)
 
     async def _exec(
-        self, command: str, deadline: float, *, input_bytes: bytes | None = None,
+        self,
+        command: str,
+        deadline: float,
+        *,
+        input_bytes: bytes | None = None,
+        guarded: bool = False,
     ) -> tuple[int, str, str]:
+        """Run one far-side command; ``guarded`` prefixes :func:`~.ssh_remote_scripts.identity_guard`.
+
+        The verified identity is never trusted across connections: the master
+        this runs on may be a replacement for one that died, or (without
+        multiplexing) a fresh connection, and either can reach another machine
+        behind unchanged routing. So every command after verification checks
+        the machine id and home in the same remote invocation.
+        """
+        if guarded:
+            if self._machine_id is None or self._home_dir is None:
+                raise SshDestinationError("the mesh SSH far side was not verified")
+            command = f"{identity_guard(self._machine_id, self._home_dir)}\n{command}"
         # ensure_connected is idempotent and replaces a dead master, so a
         # long-lived recovery transport keeps working across master loss.
         await self._manager.ensure_connected(self._key, self._source, [])
@@ -337,11 +270,14 @@ class MeshSshTransport:
             raise _ConnectionLost
         stdout = getattr(result, "stdout", "")
         stderr = getattr(result, "stderr", "")
-        return (
-            exit_code,
-            stdout if isinstance(stdout, str) else "",
-            stderr if isinstance(stderr, str) else "",
-        )
+        out = stdout if isinstance(stdout, str) else ""
+        err = stderr if isinstance(stderr, str) else ""
+        if guarded and identity_mismatch(exit_code, err):
+            raise SshDestinationError(
+                "the mesh SSH connection now reaches a different machine or home "
+                "than the one verified"
+            )
+        return exit_code, out, err
 
     async def run_script(
         self, script: str, *, timeout: float = 60.0,
@@ -392,11 +328,14 @@ class MeshSshTransport:
     async def _read_home(self, deadline: float) -> str:
         """Read the far-side home and machine id; verify them when rebuilt.
 
+        The reply becomes the identity every later command re-checks through
+        :func:`~.ssh_remote_scripts.identity_guard`.
+
         Both are validated exactly as printed: a leading space makes the home
         relative, a trailing space is kept, and only one trailing ``/`` is
         dropped. Errors never echo far-side output.
         """
-        rc, out, err = await self._exec(_HOME_COMMAND, deadline)
+        rc, out, err = await self._exec(HOME_COMMAND, deadline)
         # Unverifiable is inconclusive for a recorded Host, a failure at launch.
         error = SshDestinationError if self._expected is not None else SshRemoteError
         if rc != 0:
@@ -406,7 +345,7 @@ class MeshSshTransport:
             raise error("could not read the remote home: the reply is malformed")
         raw_home, raw_machine_id = reply
         home = raw_home[:-1] if raw_home.endswith("/") and raw_home != "/" else raw_home
-        if not _is_home(home):
+        if not is_home(home):
             raise error(
                 "the remote home is not an absolute, normalized directory below /"
             )
@@ -455,8 +394,8 @@ class MeshSshTransport:
             raise ValueError("refusing to install a Session Host file directly below /")
 
         async def body(deadline: float) -> tuple[int, str, str]:
-            payload, size, digest = await asyncio.to_thread(_read_and_digest, local_path)
-            command = _sh_command(install_script(path, size, digest))
+            payload, size, digest = await asyncio.to_thread(read_and_digest, local_path)
+            command = sh_command(install_script(path, size, digest))
             return await self._run_until(command, deadline, input_bytes=payload)
 
         rc, _out, err = await self._bounded("bundle copy", timeout, body)
@@ -466,6 +405,10 @@ class MeshSshTransport:
             raise SshRemoteError(
                 "mesh Session Host bundle copy could not be verified: the far side "
                 "has no SHA-256 tool"
+            )
+        if rc == COPY_DESTINATION_EXIT:
+            raise SshRemoteError(
+                "mesh Session Host bundle copy destination is a directory or symlink"
             )
         if rc != 0:
             raise SshRemoteError(
@@ -487,9 +430,9 @@ class MeshSshTransport:
         path = checked_remote_path(remote_path)
 
         async def body(deadline: float) -> tuple[int, str, str]:
-            _payload, size, digest = await asyncio.to_thread(_read_and_digest, local_path)
+            _payload, size, digest = await asyncio.to_thread(read_and_digest, local_path)
             return await self._run_until(
-                _sh_command(verify_script(path, size, digest)), deadline,
+                sh_command(verify_script(path, size, digest)), deadline,
             )
 
         rc, out, err = await self._bounded("bundle check", timeout, body)
@@ -511,8 +454,13 @@ class MeshSshTransport:
     def ssh_config(self) -> SSHConfig:
         """Alias-level config, carrying the destination pins once connected.
 
-        Each ``ssh -N`` forward still reads the profile itself (identity,
-        proxy, ...), but the pinned ``HostName``/``Port`` options win.
+        This is everything the control master was given: the profile source is
+        refused unless it returns exactly the requested alias, user, port and
+        config file (see :func:`~.ssh_destination.supported_profile`), so an
+        endpoint serialized from it rebuilds the same connection. Each
+        ``ssh -N`` forward still reads the profile itself (identity, proxy,
+        ...) through the alias and config file, and the pinned
+        ``HostName``/``Port``/``HostKeyAlias`` options win.
         """
         return self._config
 
@@ -575,26 +523,6 @@ class MeshSshTransport:
         except Exception:  # noqa: BLE001 -- normalized below, never chained
             pass
         raise SshTransportError(f"the mesh SSH Session Host {what} {outcome}")
-
-
-def parse_home_reply(out: object) -> tuple[str, str] | None:
-    """``(home, machine_id)`` lines exactly as the far side printed them.
-
-    The reply is exactly the three lines :func:`home_command` prints: the
-    home, the machine id (empty when unreadable) and the
-    :data:`HOME_END_MARKER` line. Any other shape (truncated output, a missing
-    or glued marker, a missing or extra line) is ``None``. Nothing is stripped
-    here: the caller validates both values as received.
-    """
-    if not isinstance(out, str):
-        return None
-    body = out[:-1] if out.endswith("\n") else out
-    if not body.endswith(f"\n{HOME_END_MARKER}"):
-        return None
-    lines = body[: -len(HOME_END_MARKER)].split("\n")
-    if len(lines) == 3 and lines[2] == "":
-        return lines[0], lines[1]
-    return None
 
 
 def _remaining(deadline: float) -> float:
@@ -775,26 +703,9 @@ def plan_ssh_auth_hooks(
     return SshAuthPlan(tuple(specs), env, tuple(dead), tuple(unsupported))
 
 
-def _is_remote_path(path: object) -> bool:
-    """Whether :func:`checked_remote_path` accepts ``path`` unchanged."""
-    try:
-        return checked_remote_path(path) == path
-    except ValueError:
-        return False
-
-
-def _is_home(home: str) -> bool:
-    """A usable far-side home: absolute, normalized and never ``/`` itself.
-
-    A home of ``/`` would put the Host's state directly below the filesystem
-    root (``/.cache/...``), outside any per-user directory.
-    """
-    return _is_remote_path(home)
-
-
 def ssh_remote_dir(home: str) -> str:
     """Per-user ``0700`` bundle/log directory below a remote home."""
-    if not _is_home(home):
+    if not is_home(home):
         raise ValueError("a Session Host directory needs a home below /")
     return f"{home}/{REMOTE_DIR_SUFFIX}"
 
@@ -827,6 +738,12 @@ def _endpoint_text(value: object, field: str) -> str | None:
     return value
 
 
+#: Endpoint ``ssh`` fields outside the supported profile surface.
+_UNSUPPORTED_ENDPOINT_FIELDS = ("hostname", "identity_file", "proxy_command")
+#: The only ``-o`` options a mesh endpoint records: the destination pins.
+_PIN_KEYWORDS = frozenset({"hostname", "port", "hostkeyalias"})
+
+
 def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     """The transport fields of a ``kind="ssh"`` endpoint, strictly validated.
 
@@ -854,8 +771,19 @@ def _endpoint_fields(endpoint: object) -> dict[str, Any]:
     if not isinstance(forwards, list) or any(relay_spec_port(spec) is None for spec in forwards):
         raise SshEndpointError("the mesh SSH endpoint field reverse_forwards is malformed")
     remote_dir = endpoint.get("remote_dir")
-    if remote_dir not in (None, "") and not _is_remote_path(remote_dir):
+    if remote_dir not in (None, "") and not is_remote_path(remote_dir):
         raise SshEndpointError("the mesh SSH endpoint field remote_dir is malformed")
+    # The transport records only the supported profile surface (see
+    # supported_profile); anything else was not written by it.
+    for name in _UNSUPPORTED_ENDPOINT_FIELDS:
+        if ssh.get(name) is not None:
+            raise SshEndpointError(f"the mesh SSH endpoint field ssh.{name} is malformed")
+    options = ssh.get("extra_options")
+    if options is not None and (
+        not isinstance(options, Mapping)
+        or any(option_keyword(key) not in _PIN_KEYWORDS for key in options)
+    ):
+        raise SshEndpointError("the mesh SSH endpoint field ssh.extra_options is malformed")
     return {
         "host_alias": str(ssh["host_alias"]),
         "user": user,
