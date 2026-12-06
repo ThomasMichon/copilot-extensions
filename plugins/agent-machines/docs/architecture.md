@@ -196,6 +196,22 @@ rechecked before returning. Recognition is not loaded-fragment, drop-in,
 activity, lock, serialization or mutation-time admission; no scheduler
 entrypoint calls it, and it performs no systemd command or retirement effect.
 
+`windows_task_snapshot()` adapts the read-only Windows query into a caller-supplied
+snapshot shape that includes task path, run level and action/trigger counts.
+Presence must be a boolean; missing or malformed definition fields remain
+unknown rather than being coerced into matching evidence.
+`windows_definition_owned()` compares complete current or historical definitions,
+not just the action. Within arguments it folds executable-path case only;
+subcommands, options, trigger markers and explicit machine selectors keep their
+case. Working-directory path spelling allows case/slash differences but not
+surrounding whitespace. An omitted
+self-update selector can be inferred from the current action's final argument,
+including the production renderer's Windows quoting and Unicode.
+An absent task is reported as having no conflicting definition. A matching
+present task may still be running, queued or unavailable for mutation: activity,
+lock, serialization and mutation-time checks remain separate. These helpers
+are unwired, execute no scheduler query and change no registration or ownership.
+
 ## Inert Manager selection recognition
 
 `agent_machines.manager_selection` observes a standard user-local

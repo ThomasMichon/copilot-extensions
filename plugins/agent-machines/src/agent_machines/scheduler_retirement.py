@@ -5,13 +5,20 @@ from __future__ import annotations
 import os
 import re
 import stat
-from collections.abc import Iterator
+import subprocess
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn, Protocol
+from typing import Any, NoReturn, Protocol, TypeVar
 
-from .legacy_fleet_definitions import historical_linux_bodies
+from .legacy_fleet_definitions import (
+    historical_linux_bodies,
+    historical_windows_arguments,
+    windows_action_key,
+)
+
+_Snapshot = TypeVar("_Snapshot")
 
 
 class CommandOutcome(Protocol):
@@ -363,3 +370,118 @@ def inspect_linux_definition(
         raise RetirementRefused("legacy unit directory changed during inspection")
     proof.verify()
     return any(item.contents is not None for item in proof.files.values()), directory, body
+
+
+def owned_windows_arguments(
+    kind: str,
+    tasks: Any,
+    tier: str,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> tuple[str, ...]:
+    """Render supported actions; an action alone is not full task ownership."""
+    current = (
+        tasks.task_action_arguments(tier, home=home, machine=machine)
+        if kind == "self"
+        else tasks.task_action_arguments(tier, home=home)
+    )
+    if kind != "fleet":
+        return (current,)
+    return (current, *historical_windows_arguments(tasks, home=home))
+
+
+def windows_task_snapshot(
+    snapshot_type: Callable[..., _Snapshot],
+    task_name: str,
+    payload: dict[str, Any],
+) -> _Snapshot:
+    """Adapt read-only query evidence without guessing missing definition fields."""
+    if type(payload.get("present")) is not bool:
+        raise RetirementRefused("Scheduled Task query returned no boolean presence evidence")
+    strings = {
+        name: payload.get(name) if isinstance(payload.get(name), str) else None
+        for name in (
+            "state", "logon_type", "description", "execute", "arguments",
+            "working_directory", "trigger_kind", "task_path", "run_level",
+        )
+    }
+    numbers = {
+        name: payload.get(name) if type(payload.get(name)) is int else None
+        for name in ("trigger_value", "action_count", "trigger_count")
+    }
+    return snapshot_type(
+        task_name=task_name,
+        present=payload["present"],
+        enabled=payload.get("enabled") if type(payload.get("enabled")) is bool else None,
+        **strings,
+        **numbers,
+    )
+
+
+def _windows_selector(token: str) -> str | None:
+    """Invert one list2cmdline token, accepting only the renderer's exact spelling."""
+    parts: list[str] = []
+    quoted = False
+    index = 0
+    while index < len(token):
+        start = index
+        while index < len(token) and token[index] == "\\":
+            index += 1
+        slashes = index - start
+        if index < len(token) and token[index] == '"':
+            parts.append("\\" * (slashes // 2))
+            if slashes % 2:
+                parts.append('"')
+            else:
+                quoted = not quoted
+        else:
+            parts.append("\\" * slashes)
+            if index == len(token):
+                break
+            if token[index] in " \t" and not quoted:
+                return None
+            parts.append(token[index])
+        index += 1
+    value = "".join(parts)
+    return value if not quoted and subprocess.list2cmdline([value]) == token else None
+
+
+def windows_definition_owned(
+    kind: str,
+    tasks: Any,
+    snapshot: Any,
+    tier: str,
+    *,
+    home: Path | None,
+    machine: str | None = None,
+) -> bool:
+    """Match complete query evidence, not inactivity or scheduler-mutation authority."""
+    if snapshot.present is False:
+        return True
+    spec = tasks.TIER_SPECS[tier]
+    arguments = windows_action_key(snapshot.arguments or "")
+    if kind == "self" and machine is None:
+        base = windows_action_key(tasks.task_action_arguments(tier, home=home))
+        if len(arguments) == len(base) == 2 and arguments[0] == base[0]:
+            prefix = base[1] + " --machine "
+            if arguments[1].startswith(prefix):
+                machine = _windows_selector(arguments[1][len(prefix):])
+    return (
+        snapshot.present is True
+        and snapshot.task_name == spec.task_name
+        and snapshot.task_path == "\\"
+        and snapshot.action_count == snapshot.trigger_count == 1
+        and (snapshot.execute or "").casefold() == "conhost.exe"
+        and snapshot.logon_type == "Interactive"
+        and snapshot.run_level == "Limited"
+        and snapshot.description == tasks.task_description(tier)
+        and arguments in {
+            windows_action_key(item)
+            for item in owned_windows_arguments(kind, tasks, tier, home=home, machine=machine)
+        }
+        and (snapshot.working_directory or "").replace("/", "\\").casefold()
+        == tasks.task_working_directory(home).replace("/", "\\").casefold()
+        and snapshot.trigger_kind == spec.schedule_kind
+        and snapshot.trigger_value == spec.schedule_value
+    )
