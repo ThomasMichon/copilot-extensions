@@ -238,8 +238,13 @@ def test_proxy_tokens_use_remote_not_loopback_identity():
     assert proxy._expand_tokens("%h %n %p %r %%", config) == (
         "remote.example alias 2222 tester %"
     )
-    with pytest.raises(ValueError, match="Unsupported SSH proxy token"):
-        proxy._expand_tokens("%Z", config)
+    for value, label in (
+        ("%Z", "'%Z'"), ("x %", "(trailing '%')"),
+        ("%\x07", "(non-printable character after '%')"),
+    ):
+        with pytest.raises(ValueError) as caught:
+            proxy._expand_tokens(value, config)
+        assert str(caught.value) == f"Unsupported SSH proxy token {label}"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="native Windows argument parser")

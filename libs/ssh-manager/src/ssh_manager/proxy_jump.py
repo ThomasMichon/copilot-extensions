@@ -60,6 +60,15 @@ def _parse_jump(value: str) -> tuple[str, str | None, int | None]:
     return host, user, port
 
 
+def _token_label(token: str | None) -> str:
+    """Name an unsupported token without echoing anything but its letter."""
+    if token is None:
+        return "(trailing '%')"
+    if token.isascii() and token.isprintable() and not token.isspace():
+        return f"'%{token}'"
+    return "(non-printable character after '%')"
+
+
 def expand_proxy_tokens(value: str, config: SSHConfig) -> str:
     tokens = {
         "%": "%",
@@ -72,7 +81,7 @@ def expand_proxy_tokens(value: str, config: SSHConfig) -> str:
     def expand(match: re.Match[str]) -> str:
         token = match.group(1)
         if token not in tokens:
-            raise ValueError("Unsupported SSH proxy token")
+            raise ValueError(f"Unsupported SSH proxy token {_token_label(token)}")
         return tokens[token]
 
     return re.sub(r"%(.)|%$", expand, value)

@@ -186,8 +186,10 @@ selects, and such a Windows launch is accepted. Preparation and
 verification failures (an unresolvable profile, an `ssh` that cannot run or
 does not answer in time) raise `ValueError` without echoing configuration
 values on every platform.
-`ssh_manager.forward_ownership.owned_forward_port(spec)` returns the far-side
-port of an accepted forward, or `None` for any other form.
+`ssh_manager.forward_ownership.owned_forward_port(forward)` takes the whole
+`"-R <spec>"` string (for example `"-R 20417:127.0.0.1:9857"`, as passed to
+`self_contained_launch`), not the bare spec. It returns the far-side port of an
+accepted forward, or `None` for any other form, including a bare spec.
 `ssh_manager.config_sources.resolve_effective_config(argv, env=..., timeout=...)`
 returns the `ssh -G` key/value pairs for an exact command line. It raises
 `SSHProfileResolutionError` for a command line that already requests `-G`,

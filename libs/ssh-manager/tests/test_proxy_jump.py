@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -138,10 +139,12 @@ async def test_jump_chain_tokens_expand_before_passing_earlier_hops(monkeypatch)
     ]
 
 
-@pytest.mark.parametrize("value", ["jump-%Z", "jump-%"])
-async def test_unsupported_jump_tokens_refuse_before_metadata_lookup(monkeypatch, value):
+@pytest.mark.parametrize(("value", "label"), [
+    ("jump-%Z", "'%Z'"), ("jump-%", "(trailing '%')"),
+])
+async def test_unsupported_jump_tokens_refuse_before_metadata_lookup(monkeypatch, value, label):
     calls = _profiles(monkeypatch, {})
-    with pytest.raises(ValueError, match="Unsupported SSH proxy token"):
+    with pytest.raises(ValueError, match=f"^Unsupported SSH proxy token {re.escape(label)}$"):
         await proxy_jump.resolve_jump_route(_profile("target", value), "ssh")
     assert calls == []
 
