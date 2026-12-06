@@ -351,10 +351,26 @@ def test_project_callback_budgets_preserve_declared_arguments() -> None:
 
 
 def test_a_published_application_is_bound_once_and_adopted_only_for_its_own_source(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
     import published_application as published
 
+    identity_owner = published._identity_owner
+
+    def serial_identity_owner() -> tuple[Any, Any]:
+        # An ``on_file`` observer selects the fingerprint's serial reader, which hashes the same
+        # bytes; a unit may not start the parallel reader's threads.
+        owner, fingerprints = identity_owner()
+        return owner, SimpleNamespace(
+            native_path=fingerprints.native_path,
+            fingerprint_source=lambda paths, **options: fingerprints.fingerprint_source(
+                paths, on_file=lambda *_observed: None, **options,
+            ),
+        )
+
+    monkeypatch.setattr(published, "_identity_owner", serial_identity_owner)
     commit, tree = "a" * 40, "b" * 40
     application, source, wrong = tmp_path / "apps/example", tmp_path / "source", tmp_path / "wrong"
     (application / "src/example").mkdir(parents=True)
