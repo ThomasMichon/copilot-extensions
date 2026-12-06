@@ -233,6 +233,23 @@ present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
 are unwired, execute no scheduler query and change no registration or ownership.
 
+`live_tier_lock_owner()` separately observes the canonical self/fleet tier's
+recorded PID. It snapshots guarded regular-file bytes, rejects malformed UTF-8,
+non-JSON constants, duplicate fields and non-integer/out-of-range PIDs, and
+verifies the snapshot again after probing. An absent record creates nothing;
+an unchanged record with a proven missing process returns no live PID.
+POSIX uses signal zero, accepting only process-not-found as dead. Windows uses
+query-limited `OpenProcess` with pointer-width handle types, captured last-error
+and `CloseHandle`; only error 87 proves absence. Permission and other unknown
+errors refuse instead of becoming inactivity evidence. No Windows signal-zero
+call is used.
+The observer acquires or reclaims no lock, removes no stale record and changes
+no scheduler or update owner. A recorded live PID is not proof of lock
+ownership, and PID reuse may conservatively report busy. Callers still need
+their lifecycle serialization and mutation-time admission. This helper remains
+unwired; inert process bindings and fixture files do not qualify native
+installed-host behavior.
+
 ## Inert Manager selection recognition
 
 `agent_machines.manager_selection` observes a standard user-local
