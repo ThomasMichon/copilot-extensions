@@ -47,7 +47,6 @@ import logging
 import ntpath
 import os
 import posixpath
-import re
 import shlex
 import signal
 import subprocess
