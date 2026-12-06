@@ -24,10 +24,16 @@ import uuid
 
 import agent_procutil
 
+try:  # tomllib is stdlib on 3.11+; tomli backports it for 3.10.
+    tomllib = importlib.import_module("tomllib")
+except ModuleNotFoundError:  # pragma: no cover - exercised only on 3.10
+    tomllib = importlib.import_module("tomli")
+
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _VERSION = re.compile(r"[0-9][A-Za-z0-9._+-]*")
 _BACKEND = "manager-application-footprints"
 _MODULE = "worktree_manager.application_footprints"
+_SOURCE_DECLARATION = "runtime-source.json"
 
 
 @dataclass(frozen=True)
@@ -39,10 +45,16 @@ class Application:
     environment: str
     declaration: bytes
     dependencies: tuple[str, ...]
+    # False for Main's source-form apps/<app>: no application.json or uv.lock, stage-only.
+    prepared: bool = True
 
     @property
     def slot(self) -> Path:
         return self.root / "versions" / self.version
+
+    @property
+    def declaration_name(self) -> str:
+        return "application.json" if self.prepared else _SOURCE_DECLARATION
 
 
 def _ordinary(path: Path) -> Path:
@@ -91,10 +103,10 @@ def _read_footprint(directory: Path) -> bytes:
     )
 
 
-def _read_declaration(directory: Path) -> bytes:
+def _read_declaration(directory: Path, name: str = "application.json") -> bytes:
     return _read(
-        directory / "application.json", limit=_DECLARATION_LIMIT,
-        label="application declaration",
+        directory / name, limit=_DECLARATION_LIMIT,
+        label="runtime source declaration" if name == _SOURCE_DECLARATION else "application declaration",
     )
 
 
@@ -132,8 +144,9 @@ def _validate_declaration(app: Any) -> None:
         raise ValueError("invalid application footprint declaration")
 
 
-def _verify_setup(directory: Path) -> None:
-    for required in ("pyproject.toml", "uv.lock", "bin/setup.ps1", "bin/setup.sh"):
+def _verify_setup(directory: Path, *, locked: bool = True) -> None:
+    # Source-form setup creates its own lock, so only prepared footprints carry one.
+    for required in ("pyproject.toml", *(("uv.lock",) if locked else ()), "bin/setup.ps1", "bin/setup.sh"):
         path = _ordinary(directory / required)
         if not path.is_file():
             raise ValueError(f"application setup input is unavailable: {path}")
@@ -219,10 +232,93 @@ def plan(
     return tuple(applications[name] for name in ordered if name in wanted)
 
 
+def _require_opt_in() -> None:
+    """Source-form apps/<app> are Stage 1: a profile opts in with install-footprint=new."""
+    directory = Path.home() / ".copilot-extensions"
+    path = directory / "install-footprint"
+    try:
+        _ordinary(directory)
+        value = _read(path, limit=9, label="install footprint selector")
+    except FileNotFoundError:
+        value = b"legacy"
+    if value in (b"new", b"new\n", b"new\r\n"):
+        return
+    if value in (b"legacy", b"legacy\n", b"legacy\r\n"):
+        raise ValueError(
+            "source-form application installation is opt-in: write 'new' to "
+            f"{path} (the legacy installation remains the default)"
+        )
+    raise ValueError(
+        f"invalid install footprint selector {path}: expected 'new' or 'legacy', found {value!r}"
+    )
+
+
+def plan_source(
+    tree: Path, apps_root: Path, *, selected: tuple[str, ...] = (),
+) -> tuple[Application, ...]:
+    """Plan staging of the source-form apps/<app> directories a Main tree publishes."""
+    tree = _ordinary(tree.absolute())
+    apps_root = _ordinary(apps_root.absolute())
+    from .self_install import _runtime_installer
+
+    directory = _ordinary(tree / "apps")
+    names: list[str] = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                raise ValueError(f"source application entry must be a directory: {entry.name}")
+            names.append(entry.name)
+    names.sort()
+    if not 0 < len(names) <= 64:
+        raise ValueError("source application tree must contain between 1 and 64 applications")
+    source_identity = _runtime_installer().runtime_source
+    applications: dict[str, Application] = {}
+    retained_bytes = 0
+    for name in names:
+        if not _NAME.fullmatch(name):
+            raise ValueError(f"invalid source application name: {name}")
+        source = _ordinary(directory / name)
+        root = apps_root / name
+        if source.is_relative_to(root) or root.is_relative_to(source):
+            raise ValueError("application source and installation paths must not overlap")
+        if any(os.path.lexists(source / entry) for entry in (".venv", "state")):
+            raise ValueError("source application must not contain a prepared environment or runtime state")
+        declaration = _read_declaration(source, _SOURCE_DECLARATION)
+        retained_bytes += len(declaration)
+        if retained_bytes > _FOOTPRINT_DECLARATION_LIMIT:
+            raise ValueError(
+                f"application declarations exceed the {_FOOTPRINT_DECLARATION_LIMIT}-byte footprint budget"
+            )
+        _verify_setup(source, locked=False)
+        # The slot name is the claimed runtime version, so the whole identity must agree
+        # with the app's own package version before anything is copied under it.
+        try:
+            project = tomllib.loads(_read(
+                source / "pyproject.toml", limit=_DECLARATION_LIMIT, label="application project",
+            ).decode("utf-8"))["project"]
+            package_version = project["version"]
+            if not isinstance(package_version, str):
+                raise TypeError("package version")
+            version = source_identity.parse_source_identity(
+                json.loads(declaration, object_pairs_hook=_unique),
+                package_version=package_version, plugin=name,
+            ).runtime_version
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"invalid source application declaration: {name}: {error}") from error
+        if not _VERSION.fullmatch(version) or version.endswith("."):
+            raise ValueError(f"invalid source application declaration: {name}")
+        applications[name] = Application(
+            name, version, source, root, "", declaration, (), prepared=False,
+        )
+    if any(name not in applications for name in selected):
+        raise ValueError("requested application is absent from the source tree")
+    return tuple(app for name, app in applications.items() if not selected or name in selected)
+
+
 def _verify_copy(path: Path, application: Application) -> set[tuple[Path, bool]]:
-    if _read_declaration(path) != application.declaration:
+    if _read_declaration(path, application.declaration_name) != application.declaration:
         raise ValueError(f"application declaration changed before setup: {application.name}")
-    _verify_setup(path)
+    _verify_setup(path, locked=application.prepared)
     return _verify_tree(path, application)
 
 
@@ -310,17 +406,33 @@ def _selection_key(footprint: Path, applications: tuple[Application, ...]) -> st
     return "footprint:" + digest.hexdigest()
 
 
+def _source_selection_key(applications: tuple[Application, ...]) -> str:
+    digest = hashlib.sha256()
+    for application in applications:
+        digest.update(application.name.encode("utf-8") + b"\0" + application.declaration)
+    return "source-apps:" + digest.hexdigest()
+
+
+def _require_complete(
+    application: Application, incoming: set[tuple[Path, bool]], retained: set[tuple[Path, bool]],
+) -> None:
+    # A retained slot is reused without copying, so it must already hold every incoming input.
+    if not incoming <= retained:
+        raise ValueError(f"retained application snapshot is incomplete: {application.name}")
+
+
 def _preflight(applications: tuple[Application, ...]) -> tuple[Any, str]:
     """Reject known no-effect failures before admitting execution custody."""
     from .self_install import _runtime_installer
 
-    if len({app.environment for app in applications}) != len(applications):
+    environments = [app.environment for app in applications if app.environment]
+    if len(set(environments)) != len(environments):
         raise ValueError("application root-environment declarations conflict")
     for application in applications:
-        _verify_copy(application.source, application)
+        incoming = _verify_copy(application.source, application)
         _ordinary(application.slot)
         if os.path.lexists(application.slot):
-            _verify_copy(application.slot, application)
+            _require_complete(application, incoming, _verify_copy(application.slot, application))
     installer_factory: Callable[[], Any] = _runtime_installer
     installer = installer_factory()
     shell = shutil.which("pwsh" if os.name == "nt" else "sh")
@@ -338,10 +450,12 @@ def install(
     from .application_install_phase import run_phase
 
     installer, shell = prepared if prepared is not None else _preflight(applications)
+    if not stage and any(not app.prepared for app in applications):
+        raise ValueError("source-form applications can only be staged: they construct no wheels of their own")
     runtime = installer.runtime
     construction = runtime._runtime_component("versioned_runtime_construction")
     process = installer.engine
-    roots = {app.environment: str(app.root) for app in applications}
+    roots = {app.environment: str(app.root) for app in applications if app.environment}
 
     def remaining() -> float:
         value = deadline - time.monotonic()
@@ -353,14 +467,20 @@ def install(
         descriptors = {}
         for application in applications:
             remaining()
-            _verify_copy(application.source, application)
+            incoming = _verify_copy(application.source, application)
             _ordinary(application.slot)
             application.slot.parent.mkdir(parents=True, exist_ok=True)
+
+            def verify_snapshot(
+                path: Path, app: Application = application,
+                expected: set[tuple[Path, bool]] = incoming,
+            ) -> None:
+                _require_complete(app, expected, _verify_copy(path, app))
+
             with runtime.construction_lease(application.root, application.version, timeout=remaining()):
                 construction.publish_source_snapshot(
                     application.source, application.slot.parent, application.version,
-                    runtime=runtime, verify=lambda path, app=application: _verify_copy(path, app),
-                    on_progress=remaining,
+                    runtime=runtime, verify=verify_snapshot, on_progress=remaining,
                 )
                 _slot, descriptors[application.name] = retained.enter_context(runtime.retention_custody(
                     application.root, application.version,
@@ -406,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="worktree-manager-install", allow_abbrev=False)
     parser.add_argument("footprint", type=Path)
+    parser.add_argument("--source", action="store_true", help=(
+        "treat the positional path as a promoted tree whose apps/<app> directories are "
+        "source-form applications; opt-in, stage-only"
+    ))
     parser.add_argument("--apps-root", type=Path)
     parser.add_argument("--app", action="append", default=[])
     parser.add_argument("--stage", action="store_true")
@@ -417,16 +541,26 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout must be finite seconds in (0, 7200]")
     if args.apps_root is not None and not args.apps_root.expanduser().is_absolute():
         parser.error("--apps-root must be absolute")
+    if args.source and args.apply and not args.stage:
+        parser.error("--source installs stage only: add --stage")
     footprint = args.footprint.expanduser().absolute()
     apps_root = (args.apps_root or Path.home() / ".copilot-extensions" / "apps").expanduser().absolute()
     normalized = [
         str(footprint), "--apps-root", str(apps_root), "--timeout", str(args.timeout),
+        *(["--source"] if args.source else []),
         *(flag for name in args.app for flag in ("--app", name)),
         *(["--stage"] if args.stage else []), *(["--apply"] if args.apply else []),
     ]
     try:
-        applications = plan(footprint, apps_root, selected=tuple(args.app))
-        selection = _selection_key(footprint, applications)
+        if args.source:
+            # The driver-owned child re-runs this request after the parent has passed the gate.
+            if driver.borrowed_custody() is None:
+                _require_opt_in()
+            applications = plan_source(footprint, apps_root, selected=tuple(args.app))
+            selection = _source_selection_key(applications)
+        else:
+            applications = plan(footprint, apps_root, selected=tuple(args.app))
+            selection = _selection_key(footprint, applications)
         if not args.apply:
             print(json.dumps({
                 "state": "planned", "stage_only": args.stage,

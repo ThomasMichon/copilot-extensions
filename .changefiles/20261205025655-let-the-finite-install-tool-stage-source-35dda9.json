@@ -1,0 +1,9 @@
+{
+  "comment": "Let the finite install tool stage source-form apps/<app> directories from a promoted tree (--source --stage), gated by the existing install-footprint opt-in file and leaving the legacy installers the default.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}
