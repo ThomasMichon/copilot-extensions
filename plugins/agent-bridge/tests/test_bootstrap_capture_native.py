@@ -1,6 +1,7 @@
 """Native selector custody before the Python SDK worker exists."""
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import wintypes
 import importlib.util
@@ -95,6 +96,75 @@ def _pin_workers(marker: Path, process: subprocess.Popen[bytes], kernel: Any) ->
         for handle in handles:
             kernel.CloseHandle(handle)
         raise
+
+
+@pytest.mark.parametrize("shell", ["pwsh", "powershell"])
+def test_capture_uses_the_declared_directory_without_changing_the_caller(
+    tmp_path: Path, shell: str,
+) -> None:
+    host = shutil.which(shell)
+    if host is None:
+        pytest.skip(f"{shell} is unavailable")
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    for name in ("bootstrap-capture.ps1", "bootstrap-capture.exe"):
+        shutil.copyfile(REPO / "libs/installer-engine" / name, capture / name)
+    selected = tmp_path / "selected working directory"
+    selected.mkdir()
+    target = base64.b64encode(
+        "@{cwd=[Environment]::CurrentDirectory;value=$env:CAPTURE_CWD_FIXTURE}"
+        " | ConvertTo-Json -Compress".encode("utf-16le"),
+    ).decode("ascii")
+    script = tmp_path / "working-directory.ps1"
+    script.write_text(
+        """
+$ErrorActionPreference='Stop'
+. $env:BOOTSTRAP_CAPTURE_SCRIPT
+$before=[Environment]::CurrentDirectory
+$arguments=@('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$env:BOOTSTRAP_TARGET_SCRIPT)
+foreach ($invalid in @('relative-directory',(Join-Path $before ([Guid]::NewGuid().ToString('N'))))) {
+    try {
+        $null=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET -ArgList $arguments `
+            -WorkingDirectory $invalid -TimeoutMilliseconds 10000
+        throw 'Invalid working directory was accepted.'
+    } catch {
+        if ($_.Exception.Message -cne 'Bootstrap capture requires an existing absolute working directory.') {
+            throw
+        }
+    }
+}
+$selected=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET -ArgList $arguments `
+    -WorkingDirectory $env:BOOTSTRAP_SELECTED_DIRECTORY `
+    -Environment @{CAPTURE_CWD_FIXTURE='scoped-value'} -TimeoutMilliseconds 10000
+$default=Invoke-BootstrapOwnedCapture -FilePath $env:BOOTSTRAP_TARGET -ArgList $arguments `
+    -TimeoutMilliseconds 10000
+@{before=$before;after=[Environment]::CurrentDirectory;selected=$selected;default=$default;
+    value=$env:CAPTURE_CWD_FIXTURE} | ConvertTo-Json -Compress -Depth 4
+""",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env.pop("CAPTURE_CWD_FIXTURE", None)
+    env.update(
+        BOOTSTRAP_CAPTURE_SCRIPT=str(capture / "bootstrap-capture.ps1"),
+        BOOTSTRAP_TARGET=host, BOOTSTRAP_TARGET_SCRIPT=target,
+        BOOTSTRAP_SELECTED_DIRECTORY=str(selected),
+    )
+    result = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    observed = json.loads(result.stdout)
+    assert observed["before"] == observed["after"]
+    assert observed["value"] is None
+    assert observed["selected"]["ExitCode"] == observed["default"]["ExitCode"] == 0
+    assert json.loads(observed["selected"]["Stdout"]) == {
+        "cwd": str(selected), "value": "scoped-value",
+    }
+    assert json.loads(observed["default"]["Stdout"]) == {
+        "cwd": observed["before"], "value": None,
+    }
 
 
 @pytest.mark.parametrize("shell", ["pwsh", "powershell"])
