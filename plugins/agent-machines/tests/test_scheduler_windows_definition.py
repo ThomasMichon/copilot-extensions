@@ -93,6 +93,19 @@ def test_retirement_admits_known_inactive_definitions_without_creating_state(
     assert not (tmp_path / ".agent-machines").exists()
 
 
+@pytest.mark.parametrize(("kind", "tier"), [("self", "unknown"), ("fleet", "watchdog")])
+@pytest.mark.parametrize("present", [False, True])
+def test_unsupported_windows_tiers_do_not_match_or_admit(
+    tmp_path: Path, kind: str, tier: str, present: bool,
+) -> None:
+    tasks = self_update_tasks if kind == "self" else fleet_update_tasks
+    snapshot = SimpleNamespace(present=present)
+    with pytest.raises(retirement.RetirementRefused, match="tier"):
+        retirement.require_windows_retirement(kind, snapshot, tier, home=tmp_path)
+    assert not retirement.windows_definition_owned(kind, tasks, snapshot, tier, home=tmp_path)
+    assert not (tmp_path / ".agent-machines").exists()
+
+
 def test_absent_retirement_needs_no_guessed_definition_or_identity(tmp_path: Path) -> None:
     admit("self", "sweep", {
         "present": False, "task_name": SELF_TIERS["sweep"].task_name, "task_path": "\\",

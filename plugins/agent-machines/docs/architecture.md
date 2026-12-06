@@ -228,7 +228,9 @@ unknown rather than being coerced into matching evidence.
 Numeric definition fields must be actual integers, both through the adapter
 and for direct snapshots; equal-valued booleans and floats do not match.
 `windows_definition_owned()` compares complete current or historical definitions,
-not just the action. Within arguments it folds executable-path case only;
+not just the action. Unsupported tiers do not match, even for an absent snapshot;
+retirement admission separately refuses unsupported tiers explicitly.
+Within arguments it folds executable-path case only;
 subcommands, options, trigger markers and explicit machine selectors keep their
 case. Working-directory path spelling allows case/slash differences but not
 surrounding whitespace. An omitted

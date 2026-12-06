@@ -635,6 +635,8 @@ def windows_definition_owned(
     expected_user: str | None = None,
 ) -> bool:
     """Match complete query evidence, not inactivity or scheduler-mutation authority."""
+    if tier not in tasks.TIER_SPECS:
+        return False
     spec = tasks.TIER_SPECS[tier]
     if (
         getattr(snapshot, "task_name", None) != spec.task_name
