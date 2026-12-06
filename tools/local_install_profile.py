@@ -560,19 +560,6 @@ def _prepare_profile(
     projections: Sequence[str], *,
     uv: str, download_origins: tuple[str, ...], deadline: float,
 ) -> Path:
-    with ExitStack() as owner:
-        return _prepare_profile_with(
-            owner, snapshot, selected, wheels, record, output, transaction, projections,
-            uv=uv, download_origins=download_origins, deadline=deadline,
-        )
-
-
-def _prepare_profile_with(
-    owner: ExitStack, snapshot: Path, selected: source_inputs.ProjectSource,
-    wheels: dict[str, dict[str, Any]], record: dict[str, Any], output: Path,
-    transaction: dependencies.RetainedUVInstall, projections: Sequence[str], *,
-    uv: str, download_origins: tuple[str, ...], deadline: float,
-) -> Path:
     from installer_wheel_acquisition import AcquisitionLimits, acquire_wheel_inputs
 
     policy, feed = _profile_feed(
@@ -585,55 +572,56 @@ def _prepare_profile_with(
         max_total_metadata_bytes=128 << 20, max_wheel_bytes=128 << 20,
         max_closure_bytes=512 << 20, max_temporary_bytes=1 << 30,
     )
-    packages = set(engine._package_roots(selected.payload))
-    associated = {row.get("wheel_directory") for row in wheels.values()}
-    for project in selected.record["projects"].values():
-        if project.get("wheels") in associated:
-            packages.update(engine._package_roots(
-                source_inputs._member(snapshot, project["payload"]),
-            ))
-    packages.update(_embedded_procutil(owner, snapshot, selected, packages))
-    acquisition = acquire_wheel_inputs(
-        record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
-        cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
-        ssl_context=feed.context, proxies=feed.proxies,
-        procutil=frozen_procutil(engine.FrozenInputs(
-            selected.payload, tuple(sorted(packages)),
-            selected.identity.assembly_hash,
-        )),
-    ) if record["files"] else nullcontext(None)
-    with acquisition as acquired:
-        project = selected.project
-        archives = dict(acquired.snapshot.paths) if acquired is not None else {}
-        archives.update({
-            wheel["filename"]: source_inputs._member(
-                snapshot, wheel.get("wheel_directory", project["wheels"]) + "/" + wheel["filename"],
-            )
-            for wheel in wheels.values()
-        })
-        expected = {item["filename"]: item["sha256"] for item in record["files"]}
-        expected.update({item["filename"]: item["sha256"] for item in wheels.values()})
-        if len(archives) != len(record["files"]) + len(wheels):
-            raise ProfileError("registry and associated first-party wheel filenames collide")
-        with retain_wheel_inputs(
-            archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-            max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-        ) as retained:
-            profile = complete_profile(
-                selected, record["target"], record["roots"], retained,
-                policy_id=policy["policyId"], acquisition_id=feed.policy_id, deadline=deadline,
-            )
-            runtime = retained.subset(tuple(item["filename"] for item in profile.record()["wheels"]))
-            inputs = profile_wheel_inputs(
-                profile, runtime, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
-                max_metadata_bytes=4 << 20, limits=wheel_limits(), deadline=deadline,
-            )
-            inputs.verify()
-            prepared = _write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
-            inputs.verify()
-            if acquired is not None:
-                (output / "acquisition.json").write_bytes(acquired.evidence_json)
-            return prepared
+    with ExitStack() as owner:
+        packages = set(engine._package_roots(selected.payload))
+        associated = {row.get("wheel_directory") for row in wheels.values()}
+        for project in selected.record["projects"].values():
+            if project.get("wheels") in associated:
+                packages.update(engine._package_roots(
+                    source_inputs._member(snapshot, project["payload"]),
+                ))
+        packages.update(_embedded_procutil(owner, snapshot, selected, packages))
+        acquisition = acquire_wheel_inputs(
+            record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
+            cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
+            ssl_context=feed.context, proxies=feed.proxies,
+            procutil=frozen_procutil(engine.FrozenInputs(
+                selected.payload, tuple(sorted(packages)),
+                selected.identity.assembly_hash,
+            )),
+        ) if record["files"] else nullcontext(None)
+        with acquisition as acquired:
+            project = selected.project
+            archives = dict(acquired.snapshot.paths) if acquired is not None else {}
+            archives.update({
+                wheel["filename"]: source_inputs._member(
+                    snapshot, wheel.get("wheel_directory", project["wheels"]) + "/" + wheel["filename"],
+                )
+                for wheel in wheels.values()
+            })
+            expected = {item["filename"]: item["sha256"] for item in record["files"]}
+            expected.update({item["filename"]: item["sha256"] for item in wheels.values()})
+            if len(archives) != len(record["files"]) + len(wheels):
+                raise ProfileError("registry and associated first-party wheel filenames collide")
+            with retain_wheel_inputs(
+                archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
+                max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
+            ) as retained:
+                profile = complete_profile(
+                    selected, record["target"], record["roots"], retained,
+                    policy_id=policy["policyId"], acquisition_id=feed.policy_id, deadline=deadline,
+                )
+                runtime = retained.subset(tuple(item["filename"] for item in profile.record()["wheels"]))
+                inputs = profile_wheel_inputs(
+                    profile, runtime, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
+                    max_metadata_bytes=4 << 20, limits=wheel_limits(), deadline=deadline,
+                )
+                inputs.verify()
+                prepared = _write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
+                inputs.verify()
+                if acquired is not None:
+                    (output / "acquisition.json").write_bytes(acquired.evidence_json)
+                return prepared
 
 
 def prepare_registry_lock(

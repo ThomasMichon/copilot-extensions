@@ -26,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libs" / "installer
 from installer_dependency_config import native_retained_path as native_retained_path
 
 import prepare_runtime_source as prepare_runtime_source
+from local_install_export import (
+    extract_application, selected_project_paths, verify_project_declaration,
+)
 import materialize_main as materialize_main
 import source_preparation_process as source_preparation_process
 if TYPE_CHECKING:
@@ -54,84 +57,6 @@ _ExtractionOptions = TypedDict("_ExtractionOptions", {"include_paths": tuple[str
 
 MANIFEST = "install-source.json"
 SCHEMA = "copilot-extensions.install-source"
-
-
-def _verify_project_declaration(
-    repository: Path, commit: str, source: Path, deadline: float,
-) -> None:
-    entry = preparation._git(
-        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
-    )
-    declaration = source / "pyproject.toml"
-    if not entry:
-        if declaration.exists() or declaration.is_symlink():
-            raise ValueError("repository project declaration differs from the source commit")
-        return
-    fields = entry.split()
-    if (
-        fields[0] not in {"100644", "100755"}
-        or declaration.is_symlink() or not declaration.is_file()
-    ):
-        raise ValueError("repository project declaration differs from the source commit")
-    content = declaration.read_bytes()
-    digest = hashlib.new("sha1" if len(fields[2]) == 40 else "sha256")
-    digest.update(f"blob {len(content)}\0".encode("ascii"))
-    digest.update(content)
-    if digest.hexdigest() != fields[2]:
-        raise ValueError("repository project declaration differs from the source commit")
-    preparation._remaining(deadline)
-    from application_sources import declared_projects
-
-    declared_projects(source)
-
-
-def _selected_project_paths(
-    repository: Path, commit: str, projects: tuple[str, ...] | None, deadline: float,
-) -> tuple[str, ...] | None:
-    if projects is None:
-        return None
-    from promotion_python_artifacts import _PLUGIN
-    from standalone_python_artifacts import COMPONENTS
-    from application_sources import project_locations
-    if TYPE_CHECKING:
-        if sys.version_info >= (3, 11):
-            import tomllib
-        else:
-            import tomli as tomllib
-    else:
-        from application_sources import tomllib
-
-    if (
-        not isinstance(projects, tuple) or not projects
-        or any(not isinstance(key, str) for key in projects)
-        or len(set(projects)) != len(projects)
-    ):
-        raise ValueError("source selection requires unique declared Python project keys")
-    root_manifest = preparation._git(
-        repository, "ls-tree", commit, "--", "pyproject.toml", deadline=deadline,
-    )
-    locations = {}
-    if root_manifest:
-        if root_manifest.split()[0] not in {"100644", "100755"}:
-            raise ValueError("repository project declaration is not ordinary at the source commit")
-        locations = project_locations(tomllib.loads(preparation._git(
-            repository, "show", f"{commit}:pyproject.toml", deadline=deadline,
-        )))
-    paths = []
-    for key in projects:
-        if key.startswith("standalone:") and key[11:] in COMPONENTS:
-            relative = COMPONENTS[key[11:]]
-        elif _PLUGIN.fullmatch(key):
-            relative = locations.get(key, "plugins/" + key)
-        else:
-            raise ValueError("unsupported selected source project")
-        entry = preparation._git(
-            repository, "ls-tree", commit, "--", relative + "/pyproject.toml", deadline=deadline,
-        )
-        if not entry or entry.split()[0] not in {"100644", "100755"}:
-            raise ValueError("selected Python project is absent or not ordinary at the source commit")
-        paths.append(relative)
-    return tuple(paths)
 
 
 @contextmanager
@@ -224,7 +149,7 @@ def compose(
             raise ValueError(f"{name} requires a full Git commit")
         if preparation._git(repository, "rev-parse", f"{value}^{{commit}}", deadline=deadline) != value:
             raise ValueError(f"{name} does not name the requested Git commit")
-    project_paths = _selected_project_paths(repository, commit, projects, deadline)
+    project_paths = selected_project_paths(repository, commit, projects, deadline)
     if output.exists() or output.is_symlink():
         raise ValueError("install-source output already exists; retain previous attempts")
     if finalized_main:
@@ -259,8 +184,6 @@ def compose(
     file_pointer_candidates: list[Path] = []
     with _source_phase(observer, 2, started):
         if closed_wheel_source:
-            from local_install_export import extract_application
-
             assert projects is not None and project_paths is not None
             extract_application(
                 archive, source, project_paths=project_paths, projects=projects,
@@ -273,7 +196,7 @@ def compose(
                 **cast(_ExtractionOptions, {"include_paths": composition.export_paths}
                        if composition is not None and composition.export_paths is not None else {}),
             )
-    _verify_project_declaration(repository, commit, source, deadline)
+    verify_project_declaration(repository, commit, source, deadline)
     if closed_wheel_source:
         from versioned_runtime_source import SOURCE_FILE
 
