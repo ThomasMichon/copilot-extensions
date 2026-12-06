@@ -1004,16 +1004,23 @@ def materialized_dispatch(
     dispatch_cold_phase("materialize-start")
     payload, installation, project = owning_dispatch
     candidate = area / "materialized/plugins/agent-dispatch"
-    shutil.copytree(REPOSITORY / "plugins/agent-dispatch", candidate, ignore=shutil.ignore_patterns(
+    ignored = shutil.ignore_patterns(
         "__pycache__", "*.pyc", ".pytest_cache", "tests", "build", "dist", "*.egg-info",
-    ))
+    )
+    shutil.copytree(REPOSITORY / "plugins/agent-dispatch", candidate, ignore=ignored)
+    # Application-source emission reads its canonical siblings from the release tree.
+    for name in ("installer-engine", "versioned-runtime"):
+        shutil.copytree(
+            REPOSITORY / "libs" / name, candidate.parents[1] / "libs" / name, ignore=ignored,
+        )
     previous = sys.path[:]
     try:
         release = runpy.run_path(str(REPOSITORY / "tools/materialize_main.py"))
         result = release["materialize"](candidate.parents[1], canonical_root=REPOSITORY)
     finally:
         sys.path[:] = previous
-    assert not any(line.startswith("SKIP ") for line in result), result
+    skipped = [line for line in result if line.startswith("SKIP ")]
+    assert not skipped, "\n".join(skipped)
     shutil.rmtree(payload)
     shutil.copytree(candidate, payload)
     dispatch_cold_phase("materialize-ready")
