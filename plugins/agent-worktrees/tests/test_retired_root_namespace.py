@@ -6,6 +6,7 @@ import os
 import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -35,7 +36,7 @@ def _git(*args: str, cwd: Path) -> None:
 
 @pytest.fixture(autouse=True)
 def _fresh_caches() -> None:
-    retained_checkout._ROOTS.clear()
+    retained_checkout._PROJECTS.clear()
     retained_checkout._NAMES.clear()
     retained_checkout._INVENTORY.clear()
 
@@ -189,7 +190,7 @@ def test_other_project_roots_are_reread_only_when_their_settings_change(
     reads: list[str] = []
     project_roots = retained_checkout._project_roots
 
-    def counted(name: str) -> list[Path]:
+    def counted(name: str) -> list[tuple[Path, Path]]:
         reads.append(name)
         return project_roots(name)
 
@@ -231,7 +232,7 @@ def test_a_project_with_drop_ins_is_always_reread(
     (dropins / "pointer.yaml").write_text("{}\n", encoding="utf-8")
     reads: list[str] = []
 
-    def counted(name: str) -> list[Path]:
+    def counted(name: str) -> list[tuple[Path, Path]]:
         reads.append(name)
         return []
 
@@ -240,6 +241,63 @@ def test_a_project_with_drop_ins_is_always_reread(
     assert retained_checkout.retired_matches(record, relocated.config)
     assert retained_checkout.retired_matches(record, relocated.config)
     assert reads == ["other", "other"]
+
+
+def test_a_drop_in_project_does_not_reread_the_others(
+    relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_other(tmp_path, monkeypatch, "{}\n")
+    third = tmp_path / "third" / "config.d"
+    third.mkdir(parents=True)
+    (third / "pointer.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(allocation_link_discovery, "registered_projects", lambda: {"example", "other", "third"})
+    reads: list[str] = []
+
+    def counted(name: str) -> list[tuple[Path, Path]]:
+        reads.append(name)
+        return []
+
+    monkeypatch.setattr(retained_checkout, "_project_roots", counted)
+    record = tracking.load_record(relocated.ledger)
+    assert retained_checkout.retired_matches(record, relocated.config)
+    assert retained_checkout.retired_matches(record, relocated.config)
+    assert reads == ["other", "third", "third"]
+
+
+def test_an_anchor_only_repos_registry_change_is_seen(
+    relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _register_other(tmp_path, monkeypatch, "{}\n")
+    anchors = {"other": str(tmp_path / "elsewhere" / "other")}
+
+    def from_registry(name: str, platform: str, *, strict: bool = False) -> str | None:
+        return anchors.get(name)
+
+    monkeypatch.setattr(cfg, "_resolve_anchor_from_registry", from_registry)
+    assert _matches(relocated)
+    anchors["other"] = str(relocated.old_root)
+    (tmp_path / "repos.yaml").write_text("repos: {other: moved}\n", encoding="utf-8")
+    assert not _matches(relocated)
+
+
+def test_another_anchors_git_registration_is_refused_until_pruned(
+    relocated: _Relocated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = tmp_path / "other-anchor"
+    other.mkdir()
+    _git("init", cwd=other)
+    _git("-c", "user.name=Example", "-c", "user.email=example@example.com",
+         "commit", "--allow-empty", "-m", "fixture", cwd=other)
+    _register_other(tmp_path, monkeypatch, yaml.safe_dump({"repos": {"other": {
+        "anchor": str(other), "worktree_root": str(tmp_path / "other-root"),
+    }}}))
+    _git("worktree", "add", "-b", "worktree/other", str(relocated.checkout), cwd=other)
+    shutil.rmtree(relocated.checkout)
+    assert not _matches(relocated)
+    _git("worktree", "prune", cwd=other)
+    assert _matches(relocated)
+
+
 def test_an_anchor_that_is_no_longer_a_git_root_is_refused(relocated: _Relocated) -> None:
     nested = relocated.anchor / "nested"
     nested.mkdir()
@@ -342,6 +400,7 @@ def test_a_checkout_that_appears_after_admission_is_not_reaped(
 
 def _revalidate(
     relocated: _Relocated, monkeypatch: pytest.MonkeyPatch, *, cleanup_error: str | None,
+    force: bool = False, reap_locked: bool = False, scanned: Callable[[], None] | None = None,
 ) -> tuple[cleanup_gc_cli.RevalidationResult, list[git_ops.WorktreeStateInfo]]:
     reaped: list[git_ops.WorktreeStateInfo] = []
     monkeypatch.setattr(cleanup_gc_cli, "_hosted_session_blocks_cleanup", lambda record: False)
@@ -350,7 +409,13 @@ def _revalidate(
         sessions, "scan_sessions_fast",
         lambda records: sessions.SessionContext(active_sessions={}, turn_count={}),
     )
-    monkeypatch.setattr(cleanup_gc_cli, "_build_active_paths", lambda *args, **kwargs: set())
+
+    def active_paths(*args: Any, **kwargs: Any) -> set[str]:
+        if scanned is not None:
+            scanned()
+        return set()
+
+    monkeypatch.setattr(cleanup_gc_cli, "_build_active_paths", active_paths)
     monkeypatch.setattr(
         prune, "cleanup_disposition",
         lambda *args, **kwargs: prune.CleanupDisposition(True, "clean", "finalized"),
@@ -359,11 +424,13 @@ def _revalidate(
 
     def reap(record: tracking.WorktreeRecord, info: git_ops.WorktreeStateInfo) -> tuple[int, list[str]]:
         reaped.append(info)
+        if reap_locked:
+            return cleanup_reap._reap_locked(record, info, relocated.config.repos["example"], relocated.ledger.parent)
         return 0, []
 
     result = cleanup_gc_cli._revalidate_cleanup_safety(
         relocated.checkout.name, repo=relocated.config.repos["example"],
-        tracking_path=relocated.ledger.parent, reap=reap,
+        tracking_path=relocated.ledger.parent, reap=reap, force=force,
     )
     return result, reaped
 
@@ -389,3 +456,32 @@ def test_a_paired_retired_member_keeps_the_branch_check(
     result, reaped = _revalidate(relocated, monkeypatch, cleanup_error="branch has no remote")
     assert not result.cleanable and result.bucket == "unmerged"
     assert reaped == []
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_a_replacement_that_appears_during_the_scan_is_not_reaped(
+    relocated: _Relocated, monkeypatch: pytest.MonkeyPatch, force: bool,
+) -> None:
+    revoked = _quiet_retirement(relocated, monkeypatch)
+    commit = _unpublished_commit(relocated)
+
+    def unexpected(*args: Any, **kwargs: Any) -> bool:
+        pytest.fail("a retired record must not remove a replacement path or the branch")
+
+    monkeypatch.setattr(git_ops, "remove_worktree", unexpected)
+    monkeypatch.setattr(git_ops, "delete_branch", unexpected)
+    marker = relocated.checkout / "replacement.txt"
+
+    def appear() -> None:
+        relocated.checkout.mkdir(parents=True, exist_ok=True)
+        marker.write_text("replacement", encoding="utf-8")
+
+    result, reaped = _revalidate(
+        relocated, monkeypatch, cleanup_error=None, force=force, reap_locked=True, scanned=appear,
+    )
+    assert all(info.retired_checkout for info in reaped)
+    assert not result.cleanable
+    assert marker.read_text(encoding="utf-8") == "replacement"
+    assert git_ops.git("rev-parse", "worktree/retired", cwd=relocated.anchor).stdout.strip() == commit
+    assert tracking.load_record(relocated.ledger).status == "finalized"
+    assert revoked == []

@@ -186,6 +186,22 @@ class RevalidationResult:
     reaped: bool = False
 
 
+def _prepare_retired_checks(yaml_path: Path, repo: cfg.RepoConfig) -> None:
+    """Warm the retired-checkout namespace and Git inventories outside the
+    record lock, only for a record outside today's root; the checks under the
+    lock still verify each fingerprint before relying on the warm copy."""
+    try:
+        record = tracking.load_record(yaml_path)
+        if Path(record.worktree_path).parent == Path(repo.worktree_root).expanduser():
+            return
+        from . import retained_checkout
+        from .execution_spaces import project_record_config
+
+        retained_checkout.prepare(project_record_config(record))
+    except Exception:
+        return
+
+
 def _revalidate_cleanup_safety(
     wt_id: str,
     *,
@@ -269,7 +285,18 @@ def _revalidate_cleanup_safety(
         )
         session_ctx = sessions.scan_sessions_fast([latest])
         active_paths = _build_active_paths([latest], session_ctx, copilot_only=False)
-        if latest.worktree_path and Path(latest.worktree_path).exists():
+        if retired:
+            # Admission proved the original checkout retired: anything that
+            # appears at the path afterwards is a replacement, which the
+            # reaper's record-only path defers on rather than deleting.
+            fresh_info = git_ops.WorktreeStateInfo(
+                state=(
+                    git_ops.WorktreeState.COMPLETED if latest.status == "finalized"
+                    else git_ops.WorktreeState.GONE
+                ),
+                retired_checkout=True,
+            )
+        elif latest.worktree_path and Path(latest.worktree_path).exists():
             fresh_info = git_ops.classify_worktree(
                 latest.worktree_path,
                 latest.branch,
@@ -302,6 +329,7 @@ def _revalidate_cleanup_safety(
             latest, fresh_info, failures=failures, warnings=warnings, reaped=reap is not None,
         )
 
+    _prepare_retired_checks(yaml_path, repo)
     try:
         from . import worktree_lifecycle
 
