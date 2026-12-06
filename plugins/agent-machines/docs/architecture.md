@@ -103,7 +103,7 @@ fails. It never guesses machine scoping from package gates.
 ## Inert automatic-update ownership primitive
 
 `automatic_update_ownership.py` provides an optional policy reader and an
-unacquired shared `zdd.CutoverLock`; existing update and scheduler entrypoints
+unacquired shared `zdd.cutover_lock.CutoverLock`; existing update and scheduler entrypoints
 do not use them yet. Reading a policy never enrolls, retires or updates anything.
 There is no dependency on an installed or running Manager.
 

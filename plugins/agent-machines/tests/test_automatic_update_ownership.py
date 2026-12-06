@@ -126,7 +126,7 @@ def test_automatic_ownership_duplicate_in_complete_policy_refused(tmp_path: Path
     assert "duplicate policy field: owner" in result.detail
 
 
-def test_automatic_ownership_unreadable_is_not_absent(tmp_path: Path) -> None:
+def test_automatic_ownership_directory_is_not_absent(tmp_path: Path) -> None:
     path = tmp_path / "manager" / "automatic-updates.json"
     path.mkdir(parents=True)
     assert ownership.read_update_ownership(tmp_path).state == "refused"

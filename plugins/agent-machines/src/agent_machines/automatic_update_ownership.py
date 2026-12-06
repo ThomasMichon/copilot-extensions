@@ -12,6 +12,7 @@ from typing import Any
 from zdd.cutover_lock import CutoverLock
 
 LEGACY_FLEET_TRIGGER = "legacy-agent-machines"
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _FIELDS = {
     "schema",
     "version",
@@ -122,7 +123,10 @@ def _check_missing_policy_location(path: Path) -> None:
             info = candidate.lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+        ):
             candidate.stat()
 
 
