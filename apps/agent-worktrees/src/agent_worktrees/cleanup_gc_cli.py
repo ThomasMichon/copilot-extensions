@@ -258,14 +258,17 @@ def _revalidate_cleanup_safety(
     if not yaml_path.exists():
         return RevalidationResult(False, f"worktree not found: {wt_id}", "gone")
 
-    def _fresh_liveness(latest: tracking.WorktreeRecord) -> tuple[
+    def _fresh_liveness(latest: tracking.WorktreeRecord, retired: bool) -> tuple[
         git_ops.WorktreeStateInfo, set[str], sessions.SessionContext
     ]:
-        from .execution_spaces import require_cleanup_identity
-        require_cleanup_identity(latest, repo.anchor)
+        from .retained_checkout import record_only_state
+
+        retired_info = record_only_state(latest, repo.anchor, retired=retired)
         session_ctx = sessions.scan_sessions_fast([latest])
         active_paths = _build_active_paths([latest], session_ctx, copilot_only=False)
-        if latest.worktree_path and Path(latest.worktree_path).exists():
+        if retired_info is not None:
+            fresh_info = retired_info
+        elif latest.worktree_path and Path(latest.worktree_path).exists():
             fresh_info = git_ops.classify_worktree(
                 latest.worktree_path,
                 latest.branch,
@@ -283,10 +286,15 @@ def _revalidate_cleanup_safety(
 
     def _do_reap(
         latest: tracking.WorktreeRecord, fresh_info: git_ops.WorktreeStateInfo,
-        reason: str, bucket: str,
+        reason: str, bucket: str, retired: bool = False,
     ) -> RevalidationResult:
         failures, warnings = reap(latest, fresh_info) if reap is not None else (0, [])
-        deferred = bool(failures and latest.worktree_path and Path(latest.worktree_path).exists())
+        # An admitted retired checkout (even a paired member refused joint
+        # cleanup) that fails to reap keeps its ledger though nothing "exists".
+        deferred = bool(failures and (
+            retired or fresh_info.retired_checkout
+            or (latest.worktree_path and Path(latest.worktree_path).exists())
+        ))
         return RevalidationResult(
             not deferred,
             ("; ".join(warnings) or "checkout retirement deferred") if deferred else reason,
@@ -294,11 +302,14 @@ def _revalidate_cleanup_safety(
             latest, fresh_info, failures=failures, warnings=warnings, reaped=reap is not None,
         )
 
+    from .retained_checkout import prepared_record
+
     try:
         from . import worktree_lifecycle
 
-        with worktree_lifecycle.guard(yaml_path), tracking._RecordLock(
-            yaml_path, require_sidecar=True,
+        # After lifecycle admission (busy launch refuses first), before the lock.
+        with worktree_lifecycle.guard(yaml_path), prepared_record(yaml_path, repo), (
+            tracking._RecordLock(yaml_path, require_sidecar=True)
         ):
             from .execution_spaces import ExecutionSpaceError, require_cleanup_identity
 
@@ -316,7 +327,9 @@ def _revalidate_cleanup_safety(
                     "dispatch-pending",
                 )
             try:
-                require_cleanup_identity(latest, repo.anchor)
+                # Admitted once: a checkout that reappears during the liveness
+                # probes below is a replacement, never this record's to reap.
+                retired = require_cleanup_identity(latest, repo.anchor)
             except ExecutionSpaceError as exc:
                 return RevalidationResult(False, str(exc), "execution-space")
             if _hosted_session_blocks_cleanup(latest):
@@ -327,7 +340,7 @@ def _revalidate_cleanup_safety(
                 return RevalidationResult(
                     False, "mux presence is unknown; cleanup deferred", "mux-unknown",
                 )
-            fresh_info, active_paths, session_ctx = _fresh_liveness(latest)
+            fresh_info, active_paths, session_ctx = _fresh_liveness(latest, retired)
             if sessions.mux_session_name(latest.worktree_id) in mux and session_lease.pane_holds_checkout(
                 latest, active_paths, session_ctx.active_sessions,
             ):
@@ -345,7 +358,7 @@ def _revalidate_cleanup_safety(
                     return RevalidationResult(False, blocker.reason, blocker.bucket)
 
             if force:
-                return _do_reap(latest, fresh_info, "forced", "forced")
+                return _do_reap(latest, fresh_info, "forced", "forced", retired)
 
             if fresh_info.state == git_ops.WorktreeState.GONE:
                 upstream = f"{repo.remote}/{repo.default_branch}"
@@ -356,7 +369,7 @@ def _revalidate_cleanup_safety(
                         False,
                         "branch has unmerged commits (worktree dir missing)",
                         "unmerged")
-                return _do_reap(latest, fresh_info, "gone; branch merged", "clean")
+                return _do_reap(latest, fresh_info, "gone; branch merged", "clean", retired)
 
             norm = sessions._normalize_path(latest.worktree_path) if latest.worktree_path else ""
             turns = session_ctx.turn_count.get(norm, 0)
@@ -376,6 +389,9 @@ def _revalidate_cleanup_safety(
             if (
                 latest.status == "finalized" and latest.checkout_managed
                 and latest.worktree_path
+                # A verified retired checkout keeps its branch: only its
+                # ledger is retired, so there is nothing to strand here.
+                and not fresh_info.retired_checkout
             ):
                 try:
                     error = finalize_local.cleanup_error(repo, latest.worktree_path, latest.branch)
@@ -383,7 +399,7 @@ def _revalidate_cleanup_safety(
                     return RevalidationResult(False, str(exc), "unmerged")
                 if error:
                     return RevalidationResult(False, error, "unmerged")
-            return _do_reap(latest, fresh_info, disp.reason, disp.bucket)
+            return _do_reap(latest, fresh_info, disp.reason, disp.bucket, retired)
     except TimeoutError:
         return RevalidationResult(
             False, "revalidation lock contended", "locked")
