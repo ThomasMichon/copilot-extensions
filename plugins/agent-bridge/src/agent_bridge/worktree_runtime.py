@@ -173,6 +173,10 @@ class FrozenWorktrees(WorktreeDiscoveryCache):
         self.private_payload()
         return self._refresh.metadata(max_age=max(30.0, self._interval))
 
+    def warm_if_stale(self) -> None:
+        """A captured cache does not grant a background refresh."""
+        self.private_payload()
+
     async def refresh_live(self) -> dict[str, object]:
         raise PrivateIPCError(Refusal.AUTHORITY)
 
