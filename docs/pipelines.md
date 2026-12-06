@@ -651,9 +651,12 @@ additional promotion output, `apps/<name>`, beside its unchanged legacy
 output. Declarations are discovered only in the standalone component source
 directories and `plugins/*` projects; the declared `name` must equal the
 prepared application identity (the project name when it is a console command,
-else its first command). The materializer iterates every declared project, and
-a fault in one declaration is reported as that application's `SKIP` without
-blocking the others or the legacy outputs. Manager is the first declaration.
+else its first command). The materializer iterates every declared project. A
+declaration or copy fault is reported as that application's `SKIP`, which stops
+promotion like a vendor-pointer failure. An application whose closure cannot be
+carried yet (see below) is reported as `OMIT` instead: it emits nothing, leaves no
+partial output, is ignored by source binding, and blocks neither the other
+applications nor the legacy outputs. Manager is the first declaration.
 Applications other than Manager have no embedded first-party group: their
 project metadata is emitted unchanged and the contained transitive closure of
 their local path libraries, including libraries that reference one another, is
@@ -671,21 +674,31 @@ extras such as `fleet` or `ssh-client`, and the matching development group
 entries) are therefore emptied in the emitted metadata; each extra and group
 stays defined, so self-references remain valid, and the note appears on the
 application's `OK` line. A *base* dependency on such a project (the
-application's own, or that of a library copied into it) cannot be
-trimmed, so that application is skipped with the exact dependency named until
-its first-party libraries are embedded or the sibling closure is copied
-(tracked by #15456). Extras that a requirement selects on a copied library
-are followed through that library's own extras, so `lib[feature]` counts as a
-dependency on whatever `feature` requires; a base requirement reaching a
-sibling that way skips the application, while an integration extra reaching
-one is emptied of it like any other. An application with nothing to trim
-keeps its project metadata byte-for-byte. Declared so far: Manager,
-`fleet-manager`, `agent-chat-service` and the fourteen plugin applications
-(`agent-bridge`, `agent-codespaces`, `agent-containers`, `agent-dispatch`,
-`agent-index`, `agent-logger`, `agent-machines`, `agent-mcp`,
-`agent-pull-requests`, `agent-remote-driver`, `agent-ssh`, `agent-vault`,
-`agent-worktrees` and `budget-guidance`). The declaration file itself ships
-inside the plugin payload, where it is inert.
+application's own, or that of a library copied into it) cannot be trimmed. One
+the application itself makes (or reaches through an extra of a copied library
+that it requires directly) is satisfied by adopting the sibling when it names
+another repository application: that application's project and the contained
+closure of its path libraries are copied flat under `libs/<name>` in the emitted
+tree, and the dependent's project metadata gains a source mapping for it. A
+Git, URL or index source that the application, or a copied sibling,
+already declares for a carried project is repointed to that contained copy, so
+staging never resolves remote code instead of the copy; a source chosen by
+marker, extra or group cannot be repeated for one copy, and that application is
+omitted (`OMIT`). A `workspace` mapping is not repointed: it fails the
+application's declared tree before any copy (fatal `SKIP`), as it does for any
+other local source that would escape the emitted tree. A sibling that embeds its
+own first-party libraries, a name
+that is not an application, and a base dependency that a copied library itself
+makes (its manifest is copied unchanged) are not adopted; that application is omitted
+(`OMIT`) with the exact dependency named (tracked by #15456). Extras that a
+requirement selects on a copied library are followed through that library's own
+extras, so `lib[feature]` counts as a dependency on whatever `feature`
+requires, while an integration extra reaching a sibling is emptied of it like
+any other. An application needing neither adoption nor trimming keeps its
+project metadata byte-for-byte; one that adopts a sibling or has extras trimmed
+has its project metadata rewritten. The declared set is
+whichever projects carry an `application-source.json`; it is not enumerated
+here.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,

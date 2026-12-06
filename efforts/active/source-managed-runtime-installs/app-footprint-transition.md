@@ -115,7 +115,8 @@ One promotion publishes both footprints; neither replaces the other.
   promotion discovers from the standalone component sources and the
   `plugins/*` projects rather than from a hardcoded list. Promotion iterates the
   declared apps in name order; an undeclared app emits nothing, so the roster
-  converts in reviewable batches and a bad declaration skips only its own app.
+  converts in reviewable batches and a bad declaration stops promotion (`SKIP`)
+  while an app that cannot yet be carried is omitted (`OMIT`) without blocking others.
   Manager's declaration is the first; its output is unchanged except for one
   added file, the installer qualification module that source-form staging needs.
 - **Vendored libraries.** The emitter reads the already-materialized (Main-shaped)
@@ -131,6 +132,18 @@ One promotion publishes both footprints; neither replaces the other.
   The closure is validated by the existing contained-source check, which refuses
   links, escapes, editable entries, file URLs and workspace mappings, so a
   relocated `apps/<app>` needs no sibling Dev tree.
+  A service whose base dependencies name another application (the pr, dispatch,
+  ssh and index services require `agent-pull-requests`, `agent-dispatch`,
+  `agent-index` and `fleet-manager`) carries that application's source flat as
+  one more contained library at `libs/<project name>`, together with the
+  libraries it needs, deduplicated with the app's own copies and given the local
+  path sources it requires. Only base dependencies adopt a sibling: an extra the
+  app does not select is trimmed as before. The emitter refuses a sibling that is
+  not an application project, an ambiguous name, an embedding application, a
+  library that differs between the copies, and a base
+  dependency reached only through a copied library's extras. Each refusal
+  omits only that app (`OMIT`, nonfatal, nothing emitted or bound); a malformed
+  vendor pointer in a carried sibling stays a fatal `SKIP`.
   **Scope of this stage.** This is the side-by-side publication step, not the
   embedding step: the contained closure is an interim representation of the same
   already-vendored code, and it does not amend the Required model. Embedding
