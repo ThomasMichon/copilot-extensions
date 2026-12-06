@@ -136,6 +136,22 @@ def test_a_leased_root_that_reads_like_a_launch_does_not_make_a_coordinator(
     assert not _kept(argv)
 
 
+def test_literal_quotes_inside_an_argument_are_kept(tmp_path: Path) -> None:
+    # Only syntactic quoting is removed; a quote that is part of an argument
+    # must not turn an unrelated script, home or bootstrap into a match.
+    script = str(tmp_path / "agent-dispatch'")
+    assert not _kept([sys.executable, script, "serve"])
+    root = _procutil_root(tmp_path, "site-packages")
+    assert not _kept(_leased(sys.executable, script, "serve", root=root))
+    home = f"{tmp_path / 'home'}'"
+    argv = [sys.executable, "-X", f"{_MARKER}{home}", "-m", "agent_dispatch", "serve"]
+    assert coordinator_install_dir(_EXACT(argv)) == home
+    quoted_boot = [
+        sys.executable, "-c", f"'{_LEASED_BOOTSTRAP}'", str(root), "-m", "agent_dispatch", "serve",
+    ]
+    assert not _kept(quoted_boot)
+
+
 def test_a_ps_listing_refuses_every_leased_launch_and_flags_its_pid() -> None:
     # ``ps`` cannot say where a leased root ends, and a root may itself spell out
     # a launch (``/tmp/site agent-dispatch serve `` next to ``/tmp/site``), so no

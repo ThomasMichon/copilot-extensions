@@ -146,12 +146,22 @@ class _CoordinatorLaunch:
 
 
 def _split_cmdline(cmdline: str) -> list[str]:
+    posix = os.name != "nt"
     try:
-        toks = shlex.split(cmdline, posix=(os.name != "nt"))
+        toks = shlex.split(cmdline, posix=posix)
     except ValueError:
         toks = cmdline.split()
-    # Windows (non-POSIX) splitting keeps the quotes around a quoted token.
-    return [tok.strip("\"'") for tok in toks]
+    if posix:
+        # POSIX splitting already removed the syntactic quoting; any quote left
+        # is part of the argument and must stay, or ``/x/agent-dispatch'``
+        # would read as the coordinator script.
+        return toks
+    # Windows (non-POSIX) splitting keeps the one pair of quotes around a
+    # quoted token; remove exactly that pair, never a quote inside the value.
+    return [
+        tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "\"'" else tok
+        for tok in toks
+    ]
 
 
 def _install_marker(option: str) -> str | None:
