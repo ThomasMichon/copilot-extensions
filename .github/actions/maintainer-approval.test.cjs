@@ -434,13 +434,18 @@ test("a signal run also catches up heads with unread reviews, and survives a fai
   const signal = { ...context, eventName: "workflow_run", payload: { workflow_run: {
     path: require("./pr-signal.cjs").SIGNAL_PATH, head_sha: HEAD, pull_requests: [{ number: 7 }],
   } } };
-  github.graphql = async () => ({ repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{
+  // One catch-up query per signal run, started before the signal's own PR reads.
+  const order = [];
+  const get = github.rest.pulls.get;
+  github.rest.pulls.get = async (args) => { order.push("get"); return get(args); };
+  github.graphql = async () => (order.push("graphql"), { repository: { pullRequests: { pageInfo: { hasNextPage: false }, nodes: [{
     headRefOid: STALE, authorAssociation: "COLLABORATOR",
     reviews: { nodes: [{ submittedAt: "2026-12-06T12:00:00Z", databaseId: "6210500205" }] },
     commits: { nodes: [{ commit: { oid: STALE, status: { context: { createdAt: "2026-12-06T11:50:00Z",
       targetUrl: `${RUN}#reviews-through=2026-12-06T11:40:00.000Z&read=6210400000` } } } }] },
   }] } } });
   assert.deepEqual(await gate.resolveHeads({ github, context: signal, core }), [HEAD, STALE]);
+  assert.deepEqual(order, ["graphql", "get"]);
 
   github.graphql = async () => { throw new Error("GraphQL rate limited"); };
   const warnings = [];
