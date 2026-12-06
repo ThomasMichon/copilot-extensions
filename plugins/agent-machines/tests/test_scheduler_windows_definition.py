@@ -193,7 +193,8 @@ def test_direct_retirement_cannot_coerce_unknown_presence(
 def test_direct_retirement_refuses_incomplete_definition(tmp_path: Path) -> None:
     with pytest.raises(retirement.RetirementRefused, match="incomplete"):
         retirement.require_windows_retirement(
-            "self", SimpleNamespace(present=True), "sweep", home=tmp_path,
+            "self", SimpleNamespace(present=True, task_name=SELF_TIERS["sweep"].task_name),
+            "sweep", home=tmp_path,
         )
 
 
@@ -231,14 +232,30 @@ def test_direct_numeric_evidence_cannot_bypass_adapter_validation(
     )
 
 
-def test_retirement_kind_selects_the_matching_windows_task_provider(tmp_path: Path) -> None:
+@pytest.mark.parametrize("present", [False, True])
+def test_retirement_kind_selects_the_matching_windows_task_provider(
+    tmp_path: Path, present: bool,
+) -> None:
     snapshot = retirement.windows_task_snapshot(
-        SimpleNamespace, SELF_TIERS["sweep"].task_name, payload("self", "sweep", home=tmp_path),
+        SimpleNamespace, SELF_TIERS["sweep"].task_name,
+        payload("self", "sweep", home=tmp_path) if present else {"present": False},
     )
-    with pytest.raises(retirement.RetirementRefused, match="exact owned"):
+    with pytest.raises(retirement.RetirementRefused, match="exact owned|addressed"):
         retirement.require_windows_retirement(
             "fleet", snapshot, "sweep", home=tmp_path, expected_user=r"EXAMPLE\User",
         )
+    assert not retirement.windows_definition_owned(
+        "fleet", fleet_update_tasks, snapshot, "sweep", home=tmp_path, expected_user=r"EXAMPLE\User",
+    )
+
+
+@pytest.mark.parametrize("queried_name", [None, "foreign-task", SELF_TIERS["watchdog"].task_name])
+def test_absent_retirement_still_requires_the_addressed_tier_name(
+    tmp_path: Path, queried_name: str | None,
+) -> None:
+    snapshot = SimpleNamespace(present=False, task_name=queried_name)
+    with pytest.raises(retirement.RetirementRefused, match="addressed"):
+        retirement.require_windows_retirement("self", snapshot, "sweep", home=tmp_path)
 
 
 def test_windows_retirement_rechecks_lock_after_definition_inspection(

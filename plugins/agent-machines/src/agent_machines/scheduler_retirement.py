@@ -667,9 +667,11 @@ def windows_definition_owned(
     expected_user: str | None = None,
 ) -> bool:
     """Match complete query evidence, not inactivity or scheduler-mutation authority."""
+    spec = tasks.TIER_SPECS[tier]
+    if getattr(snapshot, "task_name", None) != spec.task_name:
+        return False
     if snapshot.present is False:
         return True
-    spec = tasks.TIER_SPECS[tier]
     arguments = windows_action_key(snapshot.arguments or "")
     if kind == "self" and machine is None:
         base = windows_action_key(tasks.task_action_arguments(tier, home=home))
@@ -680,7 +682,6 @@ def windows_definition_owned(
     return (
         snapshot.present is True
         and all(type(getattr(snapshot, name, None)) is int for name in _WINDOWS_INTEGER_FIELDS)
-        and snapshot.task_name == spec.task_name
         and snapshot.task_path == "\\"
         and snapshot.action_count == snapshot.trigger_count == 1
         and (snapshot.execute or "").casefold() == "conhost.exe"
@@ -728,11 +729,14 @@ def require_windows_retirement(
     _require_idle_tier_lock(kind, tier, home)
     if getattr(snapshot, "unavailable", False) is not False:
         raise RetirementRefused("legacy task availability cannot be verified")
-    if getattr(snapshot, "present", None) is False:
+    presence = getattr(snapshot, "present", None)
+    if type(presence) is not bool:
+        raise RetirementRefused("legacy task presence cannot be verified")
+    if getattr(snapshot, "task_name", None) != tasks.TIER_SPECS[tier].task_name:
+        raise RetirementRefused("legacy task snapshot does not match the addressed tier")
+    if presence is False:
         _require_idle_tier_lock(kind, tier, home)
         return
-    if getattr(snapshot, "present", None) is not True:
-        raise RetirementRefused("legacy task presence cannot be verified")
     try:
         owned = windows_definition_owned(
             kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=expected_user,

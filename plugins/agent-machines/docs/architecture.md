@@ -233,8 +233,9 @@ or unobserved end-boundary definitions do not match.
 Property existence is checked explicitly, without relying on caller StrictMode.
 Missing repetition/interval/duration observations also stay unknown; an observed
 null repetition object is the native no-repetition default, not a missing field.
-An absent task is reported as having no conflicting definition. A matching
-present task may still be running, queued or unavailable for mutation: activity,
+Only absence for the addressed task name is reported as having no conflicting
+definition. A different or unknown queried name cannot prove that tier absent.
+A matching present task may still be running, queued or unavailable for mutation: activity,
 lock, serialization and mutation-time checks remain separate. These helpers
 are unwired, execute no scheduler query and change no registration or ownership.
 
@@ -265,8 +266,8 @@ returning; these bounded reads still do not replace lifecycle serialization.
 
 `require_windows_retirement()` combines the recorded-lock observer with supplied
 Windows definition/activity evidence. A live recorded owner refuses as busy,
-even for an absent task; unknown lock state refuses. Only explicit task absence
-without declared unavailability can bypass definition checks. Present tasks must
+even for an absent task; unknown lock state refuses. Only explicit addressed-task
+absence without declared unavailability can bypass definition checks. Present tasks must
 match the complete definition and independently supplied expected principal,
 retain a known `Ready`/`Disabled`
 state and have observed boolean enablement. Running/queued tasks refuse as busy;
