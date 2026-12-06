@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -16,8 +17,15 @@ def tasks_for(platform: str) -> SimpleNamespace:
         sys=SimpleNamespace(platform=platform),
         _systemd_quote=fleet_update_tasks._systemd_quote,
         _linux_exec_start=lambda tier, *, home: "/prepared/agent-machines fleet-update run",
-        task_action_arguments=lambda tier, *, home: "--headless prepared-agent-machines",
+        task_action_arguments=lambda tier, *, home: (
+            r"--headless cmd.exe /c C:\Prepared\agent-machines.cmd fleet-update run --tier sweep"
+        ),
     )
+
+
+def linux_home(text: str) -> Path:
+    """Use a virtual POSIX home without requiring a POSIX filesystem host."""
+    return cast(Path, PurePosixPath(text))
 
 
 @pytest.mark.parametrize("marked", [False, True])
@@ -25,7 +33,7 @@ def tasks_for(platform: str) -> SimpleNamespace:
 def test_historical_manager_uses_addressed_home_not_path(
     platform: str, marked: bool,
 ) -> None:
-    home = Path("C:/Users/Example User") if platform == "win32" else Path("/home/example user")
+    home = Path("C:/Users/Example User") if platform == "win32" else linux_home("/home/example user")
     expected = (
         r"C:\Users\Example User\.local\bin\worktree-manager.cmd"
         if platform == "win32"
@@ -65,7 +73,7 @@ def test_historical_linux_recognizes_each_complete_body(
     marked: bool, with_path: bool,
 ) -> None:
     tasks = tasks_for("linux")
-    home = Path("/home/example user")
+    home = linux_home("/home/example user")
     environment = (
         'Environment="PATH=/home/example user/.local/bin:/usr/local/sbin:/usr/local/bin:'
         '/usr/sbin:/usr/bin:/sbin:/bin"\n' if with_path else ""
@@ -86,12 +94,12 @@ def test_historical_linux_recognizes_each_complete_body(
 
 
 @pytest.mark.parametrize("marked", [False, True])
-def test_windows_action_classification_is_case_insensitive(marked: bool) -> None:
+def test_windows_action_classification_normalizes_only_executable_case(marked: bool) -> None:
     tasks = tasks_for("win32")
     home = Path("C:/Users/Example")
     arguments = definitions.historical_windows_arguments(tasks, home=home)[int(marked)]
     assert definitions.classify_fleet_trigger(
-        tasks, arguments.upper(), home=home, windows=True,
+        tasks, arguments.replace(r"C:\Users\Example", r"c:\USERS\EXAMPLE"), home=home, windows=True,
     ) == ("direct-manager-marked" if marked else "direct-manager-preflag")
 
 
@@ -99,7 +107,7 @@ def test_windows_action_classification_is_case_insensitive(marked: bool) -> None
 def test_current_action_is_supplied_by_scheduler_owner(windows: bool) -> None:
     tasks = tasks_for("win32" if windows else "linux")
     action = (
-        "--HEADLESS PREPARED-AGENT-MACHINES" if windows
+        r"--headless CMD.EXE /c c:\PREPARED\AGENT-MACHINES.CMD fleet-update run --tier sweep" if windows
         else "ExecStart=/prepared/agent-machines fleet-update run\n"
     )
     assert definitions.classify_fleet_trigger(tasks, action, home=None, windows=windows) == "am-wrapper"
@@ -109,7 +117,7 @@ def test_current_action_is_supplied_by_scheduler_owner(windows: bool) -> None:
 @pytest.mark.parametrize("change", ["other-home", "extra-arg", "extra-command", "missing-action"])
 def test_unknown_action_does_not_match(windows: bool, change: str) -> None:
     tasks = tasks_for("win32" if windows else "linux")
-    home = Path("C:/Users/Example") if windows else Path("/home/example")
+    home = Path("C:/Users/Example") if windows else linux_home("/home/example")
     action = (
         definitions.historical_windows_arguments(tasks, home=home)[0] if windows
         else f"ExecStart={home}/.local/bin/worktree-manager update\n"
@@ -129,15 +137,41 @@ def test_unknown_action_does_not_match(windows: bool, change: str) -> None:
 def test_linux_duplicate_execstart_is_ambiguous(second: str) -> None:
     content = f"ExecStart=/home/example/.local/bin/worktree-manager update\nExecStart={second}\n"
     assert definitions.classify_fleet_trigger(
-        tasks_for("linux"), content, home=Path("/home/example"), windows=False,
+        tasks_for("linux"), content, home=linux_home("/home/example"), windows=False,
     ) is None
 
 
 def test_linux_action_classification_does_not_attest_full_unit() -> None:
     content = "[Service]\nExecStart=/home/example/.local/bin/worktree-manager update\nUser=foreign\n"
     assert definitions.classify_fleet_trigger(
-        tasks_for("linux"), content, home=Path("/home/example"), windows=False,
+        tasks_for("linux"), content, home=linux_home("/home/example"), windows=False,
     ) == "direct-manager-preflag"
     assert content not in definitions.historical_linux_bodies(
-        tasks_for("linux"), home=Path("/home/example"),
+        tasks_for("linux"), home=linux_home("/home/example"),
     )
+
+
+@pytest.mark.parametrize(
+    "original,replacement",
+    [
+        ("update", "UPDATE"),
+        ("--automatic-trigger", "--AUTOMATIC-TRIGGER"),
+        ("legacy-agent-machines", "LEGACY-AGENT-MACHINES"),
+    ],
+)
+def test_windows_historical_arguments_preserve_case(original: str, replacement: str) -> None:
+    tasks = tasks_for("win32")
+    home = Path("C:/Users/Example")
+    action = definitions.historical_windows_arguments(tasks, home=home)[1]
+    assert definitions.classify_fleet_trigger(
+        tasks, action.replace(original, replacement), home=home, windows=True,
+    ) is None
+
+
+@pytest.mark.parametrize("argument", ["fleet-update", "run", "--tier", "sweep"])
+def test_windows_current_arguments_preserve_case(argument: str) -> None:
+    tasks = tasks_for("win32")
+    action = tasks.task_action_arguments("sweep", home=None)
+    assert definitions.classify_fleet_trigger(
+        tasks, action.replace(argument, argument.upper()), home=None, windows=True,
+    ) is None

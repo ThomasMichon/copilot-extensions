@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -61,6 +62,16 @@ def historical_linux_bodies(tasks: Any, *, home: Path | None) -> set[str]:
     return bodies
 
 
+def _windows_action_key(action: str) -> tuple[str, ...]:
+    match = re.fullmatch(
+        r'--headless (?i:cmd\.exe) /c ("[^"]+"|[^"\s]+)( .*)?',
+        action,
+    )
+    if match is None:
+        return (action,)
+    return (match[1].casefold(), match[2] or "")
+
+
 def classify_fleet_trigger(
     tasks: Any,
     content: str,
@@ -70,15 +81,15 @@ def classify_fleet_trigger(
 ) -> str | None:
     """Classify an action only; callers must separately prove full ownership."""
     if windows:
-        actual = content.casefold()
-        if actual == tasks.task_action_arguments("sweep", home=home).casefold():
+        actual = _windows_action_key(content)
+        if actual == _windows_action_key(tasks.task_action_arguments("sweep", home=home)):
             return "am-wrapper"
         for marked, arguments in zip(
             (False, True),
             historical_windows_arguments(tasks, home=home),
             strict=True,
         ):
-            if actual == arguments.casefold():
+            if actual == _windows_action_key(arguments):
                 return "direct-manager-marked" if marked else "direct-manager-preflag"
         return None
     starts = [
