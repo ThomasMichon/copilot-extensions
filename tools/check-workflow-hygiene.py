@@ -30,7 +30,12 @@ CONCURRENCY_ALLOWLIST: dict[str, str] = {
 }
 
 # Scheduled workflows allowed to run more often than every 6 hours.
-FREQUENT_SCHEDULE_ALLOWLIST: dict[str, str] = {}
+FREQUENT_SCHEDULE_ALLOWLIST: dict[str, str] = {
+    "maintainer-approval.yml": (
+        "Copilot-triggered review runs are held for Actions approval; the "
+        "catch-up is the only automatic re-evaluation after a Copilot review"
+    ),
+}
 
 _MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}")
 

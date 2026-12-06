@@ -1,0 +1,166 @@
+"""Shared install-root helpers for agent-dispatch runtime state."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import sys
+from pathlib import Path
+
+INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
+LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
+SCOPED_SERVICE_HASH_LENGTH = 12
+
+# Python 3.14's native POSIX scanner preserves an unterminated brace tail.
+_POSIX_ENV_REFERENCE = re.compile(
+    r"\$(\w+|\{[^}]*\})"
+    + (r"|(?P<unclosed>\$\{[^}]*$)" if sys.version_info >= (3, 14) else ""),
+    re.ASCII,
+)
+_WINDOWS_ENV_REFERENCE = re.compile(
+    r"'[^']*(?:'|$)|\$\$|%%|\$\{([^}]*)\}|\$([A-Za-z0-9_-]+)|%([^%]*)%"
+    r"|(?P<unclosed>\$\{[^}]*$|%[^%]*$)"
+)
+
+
+def _expand_service_env_value(value: str, env: dict[str, str]) -> str:
+    windows = os.name == "nt"
+    pattern = _WINDOWS_ENV_REFERENCE if windows else _POSIX_ENV_REFERENCE
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if windows:
+            if token.startswith("'") or match.group("unclosed") is not None:
+                return token
+            if token in ("$$", "%%"):
+                return token[0]
+            name = next(group for group in match.groups() if group is not None).upper()
+        else:
+            if match.lastgroup == "unclosed":
+                return token
+            name = match.group(1)
+            if name.startswith("{"):
+                name = name[1:-1]
+        return env.get(name, token)
+
+    return pattern.sub(replace, value)
+
+
+def normalized_path(path: Path) -> str:
+    raw = os.path.abspath(os.fspath(path.expanduser()))
+    if os.name == "nt":
+        return os.path.normcase(raw).replace("/", "\\")
+    return os.path.normpath(raw)
+
+
+def legacy_install_dir() -> Path:
+    """The historic machine-global agent-dispatch install root."""
+    return Path.home() / LEGACY_INSTALL_DIRNAME
+
+
+def install_dir() -> Path:
+    """The active agent-dispatch install root for this process."""
+    override = os.environ.get(INSTALL_DIR_ENV)
+    return Path(override).expanduser() if override else legacy_install_dir()
+
+
+def uses_legacy_install_dir(path: Path | None = None) -> bool:
+    """Whether ``path`` resolves to the historic machine-global install root."""
+    candidate = install_dir() if path is None else path
+    return normalized_path(candidate) == normalized_path(legacy_install_dir())
+
+
+def installation_suffix(path: Path | None = None) -> str:
+    """Stable short suffix for non-legacy install roots, empty for legacy."""
+    candidate = install_dir() if path is None else path
+    if uses_legacy_install_dir(candidate):
+        return ""
+    return hashlib.sha256(normalized_path(candidate).encode("utf-8")).hexdigest()[
+        :SCOPED_SERVICE_HASH_LENGTH
+    ]
+
+
+def apply_service_env_overlay(
+    env: dict[str, str], install_dir_path: Path, *, strict: bool = False,
+) -> dict[str, str]:
+    """Overlay ``service.env`` (token / host-port pins) onto ``env`` in place.
+
+    Every detached coordinator spawn -- the first-use bootstrap in
+    ``__main__.py`` AND a zero-downtime cutover's replacement in
+    ``coordinator_cli.py`` -- must apply this identically, so the durable,
+    installed config (most critically ``AGENT_DISPATCH_CONTROL_TOKEN`` /
+    ``_COMMAND``) is guaranteed regardless of which process happened to
+    trigger that particular spawn.
+
+    A cutover can be triggered from any process context -- the
+    systemd/Scheduled-Task supervisor (which loads ``service.env`` itself via
+    its unit's ``EnvironmentFile``), a plain CLI invocation, or a self-update
+    -- and only the supervisor's own happens to carry the durable settings
+    ambiently. Without this overlay, a replacement coordinator spawned from
+    any other context would come up missing the control-token command (and
+    any other installed pin), and evaluator/producer-scope registrations
+    would fail with ``control_authority_not_configured``.
+
+    Variable references use this captured mapping, including earlier pins,
+    rather than the triggering process's unrelated environment.
+    Returns ``env`` for convenient chaining; mutates it in place.
+    """
+    env_file = install_dir_path / "service.env"
+    if strict:
+        try:
+            env_file.lstat()
+        except FileNotFoundError:
+            return env
+        from .registrar_discovery import _parse_env_file
+
+        for key, value in _parse_env_file(env_file, strict=True).items():
+            env[key.upper() if os.name == "nt" else key] = _expand_service_env_value(value, env)
+        return env
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                key = k.strip()
+                if os.name == "nt":
+                    key = key.upper()
+                env[key] = _expand_service_env_value(v.strip(), env)
+        except OSError:
+            pass
+    return env
+
+
+def coordinator_service_environment(
+    inherited: dict[str, str], root: Path, *, strict: bool = False,
+) -> dict[str, str]:
+    """Select the coordinator registrar independently of its initiating profile."""
+    env = dict(inherited)
+    key = "AGENT_DISPATCH_REGISTRAR_DIR"
+    if os.name == "nt":
+        env = {name: value for name, value in env.items() if name.upper() != key}
+    env[key] = str(root.expanduser().absolute() / "registrar")
+    return apply_service_env_overlay(env, root, strict=strict)
+
+
+def capture_service_environment(root: Path) -> dict[str, str]:
+    from . import config
+
+    original = dict(os.environ)
+    effective = coordinator_service_environment(original, root, strict=True)
+    if effective.get(INSTALL_DIR_ENV) != original.get(INSTALL_DIR_ENV) and (
+        not effective.get(INSTALL_DIR_ENV) or Path(effective[INSTALL_DIR_ENV]).expanduser() != root
+    ):
+        raise ValueError("service.env cannot redirect the selected installation")
+    key = "COPILOT_EXTENSIONS_CONTEXT"
+    if effective.get(key, "").strip() != original.get(key, "").strip():
+        raise ValueError("service.env cannot change installation context")
+    routing = config.routing_dir()
+    key = config.ROUTING_DIR_ENV
+    if effective.get(key) != original.get(key) and Path(effective.get(key) or root).expanduser() != routing:
+        raise ValueError("service.env cannot redirect the selected routing directory")
+    effective[INSTALL_DIR_ENV] = str(root)
+    effective[key] = str(routing)
+    return effective

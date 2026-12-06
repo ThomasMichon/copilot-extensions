@@ -1236,3 +1236,14 @@ def test_catalog_and_registry_are_owner_only(env: SimpleNamespace) -> None:
     assert env.entry.stat().st_mode & 0o777 == 0o600
     assert env.entry.parent.stat().st_mode & 0o777 == 0o700
     assert catalog._roots_file("sample").stat().st_mode & 0o777 == 0o600
+
+
+def test_dehydrate_predeletes_readonly_ignored_artifacts_before_git_remove(env: SimpleNamespace) -> None:
+    ignored = env.checkout / "build" / "nested" / "report.json"
+    ignored.parent.mkdir(parents=True)
+    ignored.write_text('{"ok": true}\n', encoding="utf-8")
+    os.chmod(ignored, 0o444)
+    result = hydration.dehydrate(WT_ID, env.config)
+    assert result["state"] == catalog.STATE_DEHYDRATED
+    assert not env.checkout.exists()
+    assert not _registered(env)

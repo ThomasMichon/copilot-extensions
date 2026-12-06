@@ -277,7 +277,8 @@ Maintainer rights. Contributor PRs retain their separate human-acceptance gate.
 The `maintainer-approval` check states that policy for the current head: it
 passes for a Contributor PR only after a Maintainer approves the exact current
 head, and for a Maintainer's PR once Copilot has reviewed the current head.
-Once it is a required check (see [docs/pipelines.md § Author-aware
+It re-evaluates itself after Copilot's review within about five minutes plus
+Actions queue time; do not re-run it by hand. Once it is a required check (see [docs/pipelines.md § Author-aware
 `maintainer-approval` check](docs/pipelines.md#author-aware-maintainer-approval-check)),
 read it rather than `reviewDecision`/`REVIEW_REQUIRED`.
 
@@ -356,7 +357,7 @@ Copilot gate. A comment merely "waited out" is not clean evidence.
 >
 > This is a bigger gap than verdict *shape* alone: without
 > `MAINTAINER_REVIEW_PAT` (see [docs/pipelines.md § Review automation](docs/pipelines.md#3-review-automation)), the automatic request never
-> reaches Copilot at all for a non-owner Maintainer's PR — `requestReviewers`
+> reaches Copilot at all for a non-owner collaborator's PR — `requestReviewers`
 > silently no-ops under the default `GITHUB_TOKEN`, with no exception and no
 > timeline event, so no verdict ever arrives to have a shape. Routing the
 > automatic request through a licensed human account instead of the bot

@@ -17,6 +17,7 @@ build/
 .venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 # PowerShell writes this binary cache below the current HOME when tests
 # sandbox profile state inside a plugin directory.
 ModuleAnalysisCache
@@ -37,6 +38,7 @@ uv.lock
 # Cached per-plugin dev venvs built by tools/run-plugin-tests.py
 /.test-venvs/
 .test-runs/
+/examples/uv-versioned-service/.runs/
 # Canonical dependency-input staging can remain after a reported cleanup failure.
 # Ignoring it neither deletes the evidence nor confirms terminal cleanup.
 /libs/uv-????????/

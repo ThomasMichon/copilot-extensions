@@ -178,7 +178,7 @@ jobs:
             core.setOutput("heads", JSON.stringify(signal.groupByHead(pulls)));
 
   request-review:
-    name: request-review-if-maintainer (#${{ matrix.pr.number }})
+    name: request-review-if-collaborator (#${{ matrix.pr.number }})
     needs: resolve
     if: github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'
     strategy:
@@ -195,7 +195,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Determine collaborator / Maintainer status
+      - name: Determine collaborator status
         id: status
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
@@ -212,23 +212,14 @@ jobs:
             } catch (error) {
               if (error.status !== 404) throw error;
               core.info("Author is not an invited collaborator; automatic review skipped.");
-              core.setOutput("is_maintainer", "false");
+              core.setOutput("is_collaborator", "false");
               return;
             }
-            const { data } = await github.rest.repos.getContent({
-              ...context.repo,
-              path: ".github/CODEOWNERS",
-              ref: "dev",
-            });
-            const text = Buffer.from(data.content, "base64").toString("utf8");
-            const root = text.split("\n").map(line => line.trim())
-              .find(line => line.split(/\s+/)[0] === "*");
-            if (!root) throw new Error("CODEOWNERS has no root Maintainer roster.");
-            const roster = root.split(/\s+/).slice(1).map(owner => owner.replace(/^@/, ""));
-            core.setOutput("is_maintainer", String(roster.includes(author)));
+            // Contributors and Maintainers both get automatic review.
+            core.setOutput("is_collaborator", "true");
 
       - name: Request Copilot review as a licensed Maintainer account
-        if: steps.status.outputs.is_maintainer == 'true'
+        if: steps.status.outputs.is_collaborator == 'true'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           REVIEW_READ_TOKEN: ${{ github.token }}

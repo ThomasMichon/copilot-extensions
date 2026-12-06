@@ -196,18 +196,19 @@ def test_finalize_removes_checkout_with_recognized_test_venvs(
     assert not checkout.exists()
 
 
-def test_finalize_keeps_checkout_with_preserved_test_run_content(
-    local_repo: LocalRepo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+def test_finalize_removes_checkout_with_ignored_test_run_artifacts(
+    local_repo: LocalRepo, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config, wid, checkout = local_repo
     _ignore_test_roots(config, wid, checkout, monkeypatch)
     result = checkout / ".test-runs" / "reports" / "result.json"
     result.parent.mkdir(parents=True)
     result.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(git_ops, "remove_worktree", lambda *a, **k: pytest.fail("checkout must stay"))
+    nested = checkout / "tools" / ".test-runs" / "run-1" / "output.log"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("ok\n", encoding="utf-8")
     assert finalize.validate_and_finalize(wid, config)
-    assert result.exists()
-    assert "preserved test-root content" in capsys.readouterr().out
+    assert not checkout.exists()
 
 
 def test_finalize_process_blocker_skips_the_test_root_walk(
@@ -221,29 +222,35 @@ def test_finalize_process_blocker_skips_the_test_root_walk(
     assert checkout.exists() and "pid 7" in capsys.readouterr().out
 
 
-def test_finalize_stops_before_git_remove_when_content_appears_late(
+def test_finalize_stops_before_git_remove_when_agenda_appears_late(
     local_repo: LocalRepo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     config, wid, checkout = local_repo
-    _ignore_test_roots(config, wid, checkout, monkeypatch)
+    (checkout / ".gitignore").write_text(".test-venvs/\n.test-runs/\n.effort-agenda/\n", encoding="utf-8")
+    _git("add", ".gitignore", cwd=checkout)
+    _git("commit", "-m", "ignore test roots and agenda", cwd=checkout)
+    _git("merge", "--ff-only", f"worktree/{wid}", cwd=Path(config.default_repo.anchor))
+    monkeypatch.setattr(finalize, "_has_live_session", lambda record: False)
+    monkeypatch.setattr(procs, "checkout_retirement_blocker", lambda path: None)
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: [])
     env = checkout / ".test-venvs" / "plugin" / "Lib"
     env.mkdir(parents=True)
     (env.parent / "pyvenv.cfg").write_text("home = x\n", encoding="utf-8")
-    late = checkout / ".test-runs" / "reports" / "result.json"
+    agenda = checkout / ".effort-agenda"
     real_gate = venv_reclaim.data_blocker
 
     def gate_then_write(path: str | Path) -> str | None:
         result = real_gate(path)
-        late.parent.mkdir(parents=True)
-        late.write_text("{}", encoding="utf-8")
+        agenda.mkdir(parents=True)
+        (agenda / "agenda.db").write_text("state", encoding="utf-8")
         return result
 
     monkeypatch.setattr(venv_reclaim, "data_blocker", gate_then_write)
     monkeypatch.setattr(git_ops, "remove_worktree", lambda *a, **k: pytest.fail("checkout must stay"))
     assert not finalize.validate_and_finalize(wid, config)
     captured = capsys.readouterr()
-    assert "preserved test-root content" in captured.out + captured.err
-    assert late.exists() and (env.parent / "pyvenv.cfg").exists()
+    assert ".effort-agenda" in captured.out + captured.err
+    assert agenda.exists() and (env.parent / "pyvenv.cfg").exists()
 
 
 def test_inherited_selectors_cannot_hide_configured_target_remote(

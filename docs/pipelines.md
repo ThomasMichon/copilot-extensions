@@ -651,9 +651,12 @@ additional promotion output, `apps/<name>`, beside its unchanged legacy
 output. Declarations are discovered only in the standalone component source
 directories and `plugins/*` projects; the declared `name` must equal the
 prepared application identity (the project name when it is a console command,
-else its first command). The materializer iterates every declared project, and
-a fault in one declaration is reported as that application's `SKIP` without
-blocking the others or the legacy outputs. Manager is the first declaration.
+else its first command). The materializer iterates every declared project. A
+declaration or copy fault is reported as that application's `SKIP`, which stops
+promotion like a vendor-pointer failure. An application whose closure cannot be
+carried yet (see below) is reported as `OMIT` instead: it emits nothing, leaves no
+partial output, is ignored by source binding, and blocks neither the other
+applications nor the legacy outputs. Manager is the first declaration.
 Applications other than Manager have no embedded first-party group: their
 project metadata is emitted unchanged and the contained transitive closure of
 their local path libraries, including libraries that reference one another, is
@@ -671,21 +674,31 @@ extras such as `fleet` or `ssh-client`, and the matching development group
 entries) are therefore emptied in the emitted metadata; each extra and group
 stays defined, so self-references remain valid, and the note appears on the
 application's `OK` line. A *base* dependency on such a project (the
-application's own, or that of a library copied into it) cannot be
-trimmed, so that application is skipped with the exact dependency named until
-its first-party libraries are embedded or the sibling closure is copied
-(tracked by #15456). Extras that a requirement selects on a copied library
-are followed through that library's own extras, so `lib[feature]` counts as a
-dependency on whatever `feature` requires; a base requirement reaching a
-sibling that way skips the application, while an integration extra reaching
-one is emptied of it like any other. An application with nothing to trim
-keeps its project metadata byte-for-byte. Declared so far: Manager,
-`fleet-manager`, `agent-chat-service` and the fourteen plugin applications
-(`agent-bridge`, `agent-codespaces`, `agent-containers`, `agent-dispatch`,
-`agent-index`, `agent-logger`, `agent-machines`, `agent-mcp`,
-`agent-pull-requests`, `agent-remote-driver`, `agent-ssh`, `agent-vault`,
-`agent-worktrees` and `budget-guidance`). The declaration file itself ships
-inside the plugin payload, where it is inert.
+application's own, or that of a library copied into it) cannot be trimmed. One
+the application itself makes (or reaches through an extra of a copied library
+that it requires directly) is satisfied by adopting the sibling when it names
+another repository application: that application's project and the contained
+closure of its path libraries are copied flat under `libs/<name>` in the emitted
+tree, and the dependent's project metadata gains a source mapping for it. A
+Git, URL or index source that the application, or a copied sibling,
+already declares for a carried project is repointed to that contained copy, so
+staging never resolves remote code instead of the copy; a source chosen by
+marker, extra or group cannot be repeated for one copy, and that application is
+omitted (`OMIT`). A `workspace` mapping is not repointed: it fails the
+application's declared tree before any copy (fatal `SKIP`), as it does for any
+other local source that would escape the emitted tree. A sibling that embeds its
+own first-party libraries, a name
+that is not an application, and a base dependency that a copied library itself
+makes (its manifest is copied unchanged) are not adopted; that application is omitted
+(`OMIT`) with the exact dependency named (tracked by #15456). Extras that a
+requirement selects on a copied library are followed through that library's own
+extras, so `lib[feature]` counts as a dependency on whatever `feature`
+requires, while an integration extra reaching a sibling is emptied of it like
+any other. An application needing neither adoption nor trimming keeps its
+project metadata byte-for-byte; one that adopts a sibling or has extras trimmed
+has its project metadata rewritten. The declared set is
+whichever projects carry an `application-source.json`; it is not enumerated
+here.
 For Manager, after the existing reference and
 packaged-asset expansion, `tools/materialize_source_applications.py` uses the
 canonical standalone build inventory to embed Python packages, runtime assets,
@@ -1060,14 +1073,13 @@ below).
 
 ### 3. Review automation
 
-The `request-review-if-maintainer` job in
+The `request-review-if-collaborator` job in
 `.github/workflows/workflow-lockdown-guard.yml` requests a Copilot review
-automatically, but **only** for a PR authored by a **Maintainer** (the
-CODEOWNERS root roster, owner included) — not merely any invited
-collaborator. A Contributor's PR gets no automatic request (a Maintainer
-can still request one manually via the "Reviewers" sidebar), and an
-uninvited outsider's PR gets no automatic review at all. This scoping
-exists because GitHub's `requestReviewers` call for
+automatically for a PR authored by any invited collaborator: a
+**Maintainer** (the CODEOWNERS root roster, owner included) or a
+**Contributor**. An uninvited outsider's PR gets no automatic review at all
+(a Maintainer can still request one manually via the "Reviewers" sidebar).
+The request needs a licensed account because GitHub's `requestReviewers` call for
 `copilot-pull-request-reviewer[bot]` silently no-ops — no exception, no
 timeline event — when made by the default `GITHUB_TOKEN`
 (`github-actions[bot]`) for a PR whose author isn't this repo's owner (a
@@ -1075,16 +1087,14 @@ personal, non-org account has no equivalent of the org-only "members
 without a Copilot license" carve-out). `MAINTAINER_REVIEW_PAT`, a
 fine-grained PAT for the owner scoped to only this repo (`Pull requests:
 write` + `Metadata: read`), makes the request instead, as a licensed
-account rather than the bot — used only for Maintainer-authored PRs, since
-Maintainers already hold ruleset self-merge bypass (this extends no new
-trust), and a Contributor's PR still needs a Maintainer's own approving
-review regardless of Copilot's verdict. (The ruleset-native
+account rather than the bot — used only for collaborators' PRs. This
+extends no merge trust: a Contributor's PR still needs a Maintainer's own
+approving review regardless of Copilot's verdict. (The ruleset-native
 `copilot_code_review` auto-review rule has no such condition — it would
 fire for literally anyone — so this repo has removed that rule.)
-Both the required guard and the review fallback run on
-`pull_request_target`, so it can't fire until its own file has reached
-`main` via a promotion — request a review manually for any PR opened
-before that first promotion completes.
+Both the required guard and the review fallback run via `workflow_run` from
+the default branch, so a change to them takes effect only after it reaches
+`main` through a promotion.
 
 The automatic request reads one live eligibility snapshot and requests review
 immediately when no existing activity qualifies; it does not hold a runner for
@@ -1196,6 +1206,24 @@ policy allows it. Editing the signal workflow in a PR can only withhold the
 signal, leaving the check missing rather than passing. If a first-time
 contributor's signal run waits for Actions approval, run **Maintainer
 approval** manually with the PR number.
+
+GitHub holds every workflow run that Copilot's own review triggers for Actions
+approval: the signal for its `pull_request_review` event, and any
+`workflow_run` consumer it would wake. Copilot's review therefore never
+re-evaluates the check as an event. Instead, a five-minute `schedule` catches
+up each open Dev PR authored by a collaborator (author association `OWNER` or
+`COLLABORATOR`) whose head has no `maintainer-approval` status yet, or has a
+submitted review its latest status did not read. Each status records that in
+its details-link fragment (`#reviews-through=<time>&read=<ids>`: the newest
+review time it read, and which reviews from that second, since review times
+have one-second precision), so a review landing between an evaluation's last
+read and its final write is still caught up. A status left pending by a killed
+job, or failed closed by an error, is marked `#incomplete=<n>` instead and
+retried after 10, 20, 40, 80 and 160 minutes; after the sixth attempt it waits
+for the next review or signal. One GraphQL query selects those heads; an idle
+run is a single short job, and queued scheduled runs coalesce. A head is
+caught up once per review. Authors do not need to re-run the check after
+Copilot reviews; expect up to about five minutes plus Actions queue time.
 
 A required check belongs to a commit, not a pull request, so the check is
 evaluated per head: when several open Dev PRs share a head, it passes only if
@@ -1419,6 +1447,15 @@ older promoted snapshot that still publishes check runs. Guard evaluations are
 serialized per head, like the source-attribution and maintainer-approval jobs,
 so an older evaluation cannot overwrite a newer status.
 
+Every completed signal, including superseded and cancelled ones, wakes both
+consumer workflows, so under a runner backlog their queued runs also coalesce.
+Each workflow's run-level concurrency group is keyed on the signal run's head,
+PR numbers and run-name hint, which is everything the shared selection reads,
+with `cancel-in-progress: false`. Duplicate signals leave one pending run that
+re-reads every fact, and a running evaluation is never cancelled. Promotion,
+dispatch and push runs keep unique groups, and `maintainer-approval`'s scheduled
+catch-ups coalesce only with each other.
+
 Source attribution runs from the same signal as the other trusted checks.
 The guard's `resolve` job re-reads the selected pull requests from the API:
 the signalled PR while it is an open Dev PR, every open Dev PR on the
@@ -1533,9 +1570,9 @@ contributions do not restart an executing source-admission run.
 | `ci.yml` | `pull_request` (all bases except `main`), `push` (`main`/`dev`), `workflow_dispatch` | Operational source guards, impact-conditional admitted units with single-pass coverage, and the fixed-name required PR aggregate. Pushes do not duplicate promotion's unit execution; manual CI remains unit-only. |
 | `unit-effect-guard-native.yml` | Path-gated `pull_request` → `dev`, `workflow_dispatch` | Fixed Linux/Windows routes qualify real audit-guard thread interleaving under a 120-second caller-owned boundary, with exact-source and cleanup checks. Ordinary units still refuse thread starts. |
 | `copilot-code-review.yml` | `workflow_dispatch`; official Copilot Code Review setup after default-branch publication | The `copilot-setup-steps` job preserves hosted review capacity with literal `ubuntu-latest`, with no checkout or dependency setup; Copilot supplies its own checkout afterward. It does not change the coding-agent fallback. The independently guarded `copilot-extensions-review` ARC role remains available only for an explicit reviewed route change, not additive overflow. A default-branch selector change requires an activation decision and an observed managed-review canary. |
-| `workflow-lockdown-guard.yml` | `workflow_run` of "Pull request signal" (Dev PR activity, including body/label edits, closes and retargets), `push` → `main`, `workflow_dispatch` | Runs from the default branch; a `resolve` job maps the signal to the current Dev PR. Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, and Maintainer-only review fallback, for each selected PR (including peers on a departed head). Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
+| `workflow-lockdown-guard.yml` | `workflow_run` of "Pull request signal" (Dev PR activity, including body/label edits, closes and retargets), `push` → `main`, `workflow_dispatch` | Runs from the default branch; a `resolve` job maps the signal to the current Dev PR. Independent trusted jobs host the existing required `workflow-lockdown-guard` check, separate `source-attribution`, and collaborator-only review fallback, for each selected PR (including peers on a departed head). Default-branch push/manual runs retain existing source refresh for open `dev` PRs; job-scoped permissions/concurrency preserve their boundaries. Source changes need qualified trusted-default delivery. No PR code executes. |
 | `pr-signal.yml` | `pull_request` (including `closed`), `pull_request_review` | Token-less "Pull request signal" with no permissions; wakes `maintainer-approval.yml` and `workflow-lockdown-guard.yml` via `workflow_run`. Editing it can only withhold signals, leaving required checks missing. |
-| `maintainer-approval.yml` | `workflow_run` (signal), `push` to `dev` touching `.github/CODEOWNERS`, `workflow_dispatch` | Publishes the author-aware `maintainer-approval` commit status on the PR head from the default-branch evaluator. No PR code executes. |
+| `maintainer-approval.yml` | `workflow_run` (signal), `push` to `dev` touching `.github/CODEOWNERS`, `schedule` (every 5 minutes), `workflow_dispatch` | Publishes the author-aware `maintainer-approval` commit status on the PR head from the default-branch evaluator. The schedule catches up collaborators' PRs whose review (typically Copilot's, whose own signal is held for approval) is newer than the status. No PR code executes. |
 | `base-branch-reminder.yml` | `pull_request_target` → `main` | Hosts the trusted `main source gate`, the existing one-time retarget reminder, and identifier reporting for owner-authored PRs that pass admission. Gate permissions are contents-read only; any checkout is pinned trusted main, and PR commits are fetched only as Git data. No PR code executes. This replaces main-PR CI admission and post-CI scanning. |
 | `trusted-ci.yml` | `workflow_dispatch` | Routing metadata only: the old self-hosted PR integration route is retired; hardened periodic Linux integration belongs to `windows-coverage-rotation.yml`. |
 | `windows-qualification.yml` | `workflow_dispatch` | Individual-owner-only protected default-branch controller; one disposable hosted Windows worker per typed source-bound request. Focused selectors and one append-only non-branch transport ref; no required-CI, promotion or periodic-routing changes. [Usage and evidence limits](../TESTING.md#owner-only-hosted-windows-escape-hatch). |
