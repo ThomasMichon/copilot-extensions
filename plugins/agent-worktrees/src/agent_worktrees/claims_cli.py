@@ -112,6 +112,17 @@ def cmd_claims(args: argparse.Namespace) -> int:
     ):
         return _claims_syntax_error(args, "claim identity pins are supported only by claims settle")
     operation = target[0] if target else "show"
+    if getattr(args, "dry_run", False) and not (
+        operation == "settle" and getattr(args, "reclaim", False)
+    ):
+        # --dry-run is shared parser plumbing for settle --reclaim; refuse it
+        # elsewhere before any mutation rather than silently applying.
+        return _claims_syntax_error(
+            args,
+            f"claims {operation}: --dry-run is supported only by 'claims settle <path> "
+            "--reclaim'; sweep, cleanup and reconcile-at-rest preview by default "
+            "(pass --apply to change anything)",
+        )
     if operation not in claims_parser.OPERATIONS:
         if len(target) == 1 and claims_selectors.existing_legacy_worktree(operation):
             try:

@@ -53,11 +53,25 @@ def tracked_pr_slug(pr, fallback: str = "", api_base: str = "") -> str | None:
     url = (getattr(pr, "url", "") or "").strip()
     if not url:
         return None if slug else ""
-    url_number = re.search(r"/pulls?/(\d+)/?$", url)
+    url_number = re.search(r"/(?:pulls?|pullrequest)/(\d+)/?$", url, re.IGNORECASE)
     number = getattr(pr, "number", None)
     if url_number is None or (number and int(url_number.group(1)) != int(number)):
         return None
+    # Azure DevOps addresses a repository as ``<project>/_git/<repo>`` under
+    # either ``dev.azure.com/<org>`` or ``<org>.visualstudio.com``; its
+    # provider reads ``project/repo``.
+    ado = re.search(r"/([^/]+)/_git/([^/]+)/pullrequest/\d+/?$", url, re.IGNORECASE)
+    if ado:
+        return f"{ado.group(1)}/{ado.group(2)}"
     return _repo_slug_from_pr_url(url, api_base) or slug or None
+
+
+def live_target_repo(active, record, prcfg) -> str:
+    """The repository slug a live read of *active* uses: the tracked-PR
+    resolution when it resolves, else the recorded repo as before."""
+    fallback = (getattr(record, "repo", "") if record else "") or ""
+    api_base = getattr(prcfg, "api_base", "") or ""
+    return tracked_pr_slug(active, fallback, api_base) or active.repo or fallback
 
 
 def heal_numberless_active_pr(

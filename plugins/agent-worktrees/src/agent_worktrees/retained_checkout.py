@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -105,45 +106,61 @@ def _require_linked_checkout(checkout: Path, anchor: Path) -> str:
     return head
 
 
-def _local_head(record, config) -> str | None:
-    """Prove a retained local checkout without consulting machine topology."""
+def _receiving_repo(record, config, *, retired: bool = False):
+    """The receiving repo when *record* is its actual local ledger, else ``None``.
+
+    *retired* proves the same ledger membership for a checkout that no longer
+    exists on disk instead of requiring its linked-worktree marker.
+    """
     from . import record_cache, tracking
 
+    repo = config.repos.get(record.repo)
+    if repo is None or config.repo_name != record.repo or config.platform != cfg.detect_platform():
+        return None
+    checkout = Path(record.worktree_path)
+    ledger = cfg.project_dir(record.repo) / "worktrees" / f"{record.worktree_id}.yaml"
+    if (
+        not checkout.is_absolute()
+        or Path(record.worktree_id).name != record.worktree_id
+        or "/" in record.worktree_id or "\\" in record.worktree_id
+        or ledger.is_symlink() or not ledger.is_file()
+        or record.yaml_path is None
+        or record.yaml_path.resolve() != ledger.resolve()
+        or ledger.resolve().parent != ledger.parent.resolve()
+    ):
+        return None
+    if retired:
+        if record.worktree_id == "@anchor" or os.path.lexists(checkout):
+            return None
+    elif record.worktree_id != "@anchor" and not (checkout / ".git").is_file():
+        return None
+    current = record_cache.cached_load(ledger, tracking._load_record_uncached)
+    if (
+        record.receiving_allocation_present and not current.receiving_allocation_present
+        and record.receiving_allocation != current.receiving_allocation
+    ):
+        from .receiving_allocation import recover_missing, require_record
+
+        if not recover_missing(current, ledger.parent, upgrade_journal=False):
+            return None
+        require_record(current, config, local_record=True)
+    fields = (
+        "repo", "worktree_id", "worktree_path", "branch", "creation_nonce",
+        "checkout_managed",
+        "owner_ref", "pair_ref", "receiving_allocation", "receiving_allocation_present",
+    )
+    if any(getattr(current, field) != getattr(record, field) for field in fields):
+        return None
+    return repo
+
+
+def _local_head(record, config) -> str | None:
+    """Prove a retained local checkout without consulting machine topology."""
     try:
-        repo = config.repos.get(record.repo)
-        if repo is None or config.repo_name != record.repo or config.platform != cfg.detect_platform():
+        repo = _receiving_repo(record, config)
+        if repo is None:
             return None
         checkout = Path(record.worktree_path)
-        ledger = cfg.project_dir(record.repo) / "worktrees" / f"{record.worktree_id}.yaml"
-        if (
-            not checkout.is_absolute()
-            or Path(record.worktree_id).name != record.worktree_id
-            or "/" in record.worktree_id or "\\" in record.worktree_id
-            or ledger.is_symlink() or not ledger.is_file()
-            or record.yaml_path is None
-            or record.yaml_path.resolve() != ledger.resolve()
-            or ledger.resolve().parent != ledger.parent.resolve()
-        ):
-            return None
-        if record.worktree_id != "@anchor" and not (checkout / ".git").is_file():
-            return None
-        current = record_cache.cached_load(ledger, tracking._load_record_uncached)
-        if (
-            record.receiving_allocation_present and not current.receiving_allocation_present
-            and record.receiving_allocation != current.receiving_allocation
-        ):
-            from .receiving_allocation import recover_missing, require_record
-
-            if not recover_missing(current, ledger.parent, upgrade_journal=False):
-                return None
-            require_record(current, config, local_record=True)
-        fields = (
-            "repo", "worktree_id", "worktree_path", "branch", "creation_nonce",
-            "checkout_managed",
-            "owner_ref", "pair_ref", "receiving_allocation", "receiving_allocation_present",
-        )
-        if any(getattr(current, field) != getattr(record, field) for field in fields):
-            return None
         if record.worktree_id == "@anchor":
             if checkout != Path(repo.anchor) or checkout.resolve() != checkout.absolute():
                 return None
@@ -176,6 +193,47 @@ def matches(record, config) -> bool:
         require_git_checkout(Path(record.worktree_path), Path(config.default_repo.anchor), record.branch)
         return True
     except (OSError, ValueError, RuntimeError, git_ops.GitError):
+        return False
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def retired_matches(record, config) -> bool:
+    """Prove an original checkout outside today's root that is already gone.
+
+    After a ``worktree_root`` relocation, a record's original checkout can be
+    removed so :func:`matches` has no Git checkout left to prove. Accept it
+    only when the actual local ledger still matches, nothing exists at the
+    recorded path (not even a link), the path is named for the worktree id,
+    lies in no configured live namespace, and the receiving anchor's Git no
+    longer registers it (``git worktree prune`` drops stale entries).
+    """
+    checkout = Path(record.worktree_path)
+    if checkout.name != record.worktree_id:
+        return False
+    try:
+        repo = _receiving_repo(record, config, retired=True)
+        if repo is None:
+            return False
+        for other in config.repos.values():
+            for root in (other.anchor, other.worktree_root):
+                if root and _within(checkout, Path(root).expanduser()):
+                    return False
+        registered = git_ops.list_worktree_paths(
+            cwd=repo.anchor, fail_on_error=True, isolated_repository=True,
+        )
+        target = os.path.normcase(str(checkout.resolve()))
+        return not any(os.path.normcase(str(path.resolve())) == target for path in registered)
+    except (
+        AttributeError, KeyError, TypeError, OSError, ValueError, RuntimeError,
+        cfg.yaml.YAMLError, git_ops.GitError, subprocess.TimeoutExpired,
+    ):
         return False
 
 

@@ -68,9 +68,9 @@ def record_namespace_matches(record: "WorktreeRecord", config: cfg.Config) -> bo
 
     if placement_matches(record, config):
         return True
-    from .retained_checkout import matches
+    from .retained_checkout import matches, retired_matches
 
-    return matches(record, config)
+    return matches(record, config) or retired_matches(record, config)
 
 
 def _local_record_selection(

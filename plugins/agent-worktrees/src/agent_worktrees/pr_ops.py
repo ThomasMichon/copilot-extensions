@@ -1751,7 +1751,8 @@ def _live_pr_state(
         return None
     prcfg = prcfg or config.default_repo.pr
     provider_name = active.provider or prcfg.provider
-    target_repo = active.repo or ((record.repo if record else "") or "")
+    from .pr_reconcile import live_target_repo
+    target_repo = live_target_repo(active, record, prcfg)
     try:
         from . import pr_contract as pc, pr_checks, providers
         from .pr_occupancy import occupancy_from_state
