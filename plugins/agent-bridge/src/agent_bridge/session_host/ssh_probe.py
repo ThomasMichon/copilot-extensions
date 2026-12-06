@@ -95,7 +95,7 @@ except OSError:
     result["boot_id"] = ""
 procs = {}
 procfs = os.path.isfile("/proc/self/stat")
-for pid in sorted({pid for pid in pids if pid > 1}):
+for pid in sorted({pid for pid in pids if pid > 0}):
     if not procfs:
         procs[str(pid)] = {"status": "unreadable"}
         continue
@@ -218,7 +218,9 @@ def _process_reading(reading: object) -> ProcessProbe:
         raise _malformed("process reading")
     if not isinstance(ticks, str):
         raise _malformed("process reading")
-    if (status == "present" or ticks) and not _is_digits(ticks):
+    # The script reports start ticks for every present or zombie process, so
+    # one without them is partial output, never proof the process is gone.
+    if (status in ("present", "zombie") or ticks) and not _is_digits(ticks):
         raise _malformed("process start time")
     return ProcessProbe(status, ticks)
 

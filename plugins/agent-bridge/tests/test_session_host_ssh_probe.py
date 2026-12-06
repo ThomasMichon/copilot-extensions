@@ -143,6 +143,16 @@ async def test_probe_reads_authority_and_classifies_processes(tmp_path: Path) ->
 
 @linux_only
 @pytest.mark.asyncio
+async def test_a_processes_only_probe_reads_pid_1() -> None:
+    """PID 1 is a valid request; the script must read it, not drop it."""
+    probe = await _run_local_probe("", [1])
+
+    assert probe.authority == "skipped"
+    assert 1 in probe.procs
+
+
+@linux_only
+@pytest.mark.asyncio
 async def test_identity_survives_a_command_name_with_spaces() -> None:
     # The process renames itself *after* its start time was recorded, to a
     # command name containing spaces and a parenthesis.
@@ -319,6 +329,8 @@ def test_parse_authority_accepts_a_record_naming_only_pid() -> None:
         _raw_probe(procs={"100": {"status": "alive", "ticks": "1"}}),
         _raw_probe(procs={"100": {"status": "present", "ticks": ""}}),
         _raw_probe(procs={"100": {"status": "present", "ticks": "1e3"}}),
+        _raw_probe(procs={"100": {"status": "zombie"}}),
+        _raw_probe(procs={"100": {"status": "zombie", "ticks": ""}}),
         _raw_probe(procs={"100": ["present", "1"]}),
         _raw_probe(procs=[["100", "present"]]),
         _raw_probe(boot_id=7),
