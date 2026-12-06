@@ -110,13 +110,22 @@ platform interpreter, then run against a **fresh** directory:
 ```
 
 It builds a real repository with linked worktrees (default rosters of 10 and
-40), classifies each one per sweep directly and under each display tier, and
-writes `report.json` with per-sweep monotonic wall time, process CPU, reaped
-child CPU (unavailable on Windows) and Git starts, plus p50 and nearest-rank
+40), packs every ref into `packed-refs` (`--extra-refs N` packs N more tags to
+model a large repository), and classifies each worktree per sweep directly and
+under each display tier. Each tier runs with one display scope per
+classification (`worktree`, where stored-answer validations cannot share a
+read) and with one scope around the whole sweep (`sweep`, as the resident
+producer does); `--scopes` selects either. It writes `report.json` with
+per-sweep monotonic wall time, process CPU, reaped
+child CPU (unavailable on Windows), Git starts and the `packed-refs` files this
+process opened for reading with their bytes, plus p50 and nearest-rank
 p95/p99/max for the warm sweeps (p95 needs 20 and p99 needs 100 samples,
 otherwise each is labeled insufficient for tail qualification). Git starts are
 counted from the `subprocess.Popen` audit event, which both the standard
-library and the native Windows launcher raise. Indexes are
+library and the native Windows launcher raise; reads are counted from the
+`open` audit event, so Git's own child-process reads are excluded. Compare the
+`worktree` and `sweep` rows' warm reads, bytes, wall and CPU to measure the
+shared validation reads. Indexes are
 settled before measuring so racy index rewrites do not masquerade as changed
 stamps. Any exception or state other than the fixture's expected WIP/UNUSED is
 recorded as an error and makes the probe exit non-zero. The display memo's
