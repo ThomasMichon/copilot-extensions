@@ -884,16 +884,19 @@ def test_standalone_native_engine_uses_existing_sync_owner(fake_repo: Path, monk
     monkeypatch.setattr(contract, "STANDALONE_PYTHON_ADOPTERS", ())
     consumer = fake_repo / "libs" / "update-driver"
     consumer.mkdir()
-    for name in contract.SUPPORT_FILES:
-        (sync_installer_engine.CANONICAL_DIR / name).write_text(
+    native_files = contract.native_files(consumer, fake_repo)
+    for name in native_files:
+        if name in contract.FILES:
+            continue
+        contract.native_source(sync_installer_engine.CANONICAL_DIR, name).write_text(
             "canonical native support\n", encoding="utf-8",
         )
-    assert len(sync_installer_engine.verify()) == len(contract.STANDALONE_NATIVE_FILES)
-    assert len(sync_installer_engine.sync()) == len(contract.STANDALONE_NATIVE_FILES)
+    assert len(sync_installer_engine.verify()) == len(native_files)
+    assert len(sync_installer_engine.sync()) == len(native_files)
     assert sync_installer_engine.verify() == []
-    for name in (*contract.STANDALONE_NATIVE_FILES, *contract.SUPPORT_FILES):
+    for name in native_files:
         assert (consumer / "scripts" / name).read_bytes() == (
-            sync_installer_engine.CANONICAL_DIR / name
+            contract.native_source(sync_installer_engine.CANONICAL_DIR, name)
         ).read_bytes()
     (consumer / "scripts" / "installer_dependency_config.py").write_text("drift", encoding="utf-8")
     assert len(sync_installer_engine.verify()) == 1
@@ -1244,11 +1247,13 @@ def _promotion_installer_source(
     contract = sync_installer_engine.ier
     _copy_real_installer_engine(root)
     canonical = root / "libs" / "installer-engine"
-    native_extras = {
-        name for names in contract.STANDALONE_NATIVE_EXTRA_FILES.values() for name in names
-    }
-    for name in (*contract.PYTHON_FILES, *sorted(native_extras)):
+    for name in contract.PYTHON_FILES:
         (canonical / name).write_bytes((REPO / "libs" / "installer-engine" / name).read_bytes())
+    # Native aliases can create another registered adopter's source directory.
+    for plugin in contract.ADOPTERS:
+        scripts = root / "plugins" / plugin / "scripts"
+        if scripts.is_dir():
+            _write_canonical_refs(scripts)
     consumers = {root / "plugins" / name for name in (*contract.ADOPTERS, *contract.PYTHON_ADOPTERS)}
     consumers.update(root / name for name in (
         *contract.STANDALONE_PYTHON_ADOPTERS, *contract.STANDALONE_NATIVE_ADOPTERS,

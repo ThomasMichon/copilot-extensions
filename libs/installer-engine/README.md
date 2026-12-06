@@ -4,6 +4,11 @@ Edit canonical implementation files here. Contributors do not refresh committed
 developer copies to publish a change: the Dev-to-Main composer materializes the
 declared installer family in its candidate tree before freezing that tree.
 
+Windows pre-interpreter capture accepts an optional existing absolute
+`WorkingDirectory` for the owned child. Its default remains the caller's current
+directory; selection never changes the caller's process directory or environment.
+The existing packaged capture host, deadline and descendant-settlement owner are unchanged.
+
 Closed-wheel Source construction loads child process ownership from the retained
 `agent-procutil` wheel, not the application's development dependency graph or an
 ambient installation. The existing temporary-input owner retains its inspected

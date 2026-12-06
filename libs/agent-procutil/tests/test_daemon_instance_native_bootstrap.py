@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -11,16 +12,27 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import Protocol, cast
 import zipfile
 
 import pytest
 
 from test_caller_owned_native import installed_console as installed_console
+from test_caller_owned_native import PinnedProcess
 
 pytestmark = [
     pytest.mark.real_installer_processes,
     pytest.mark.skipif(os.name != "nt", reason="stock Windows PowerShell native receiver"),
 ]
+
+
+class NativePin(Protocol):
+    def gone(self) -> bool: ...
+    def kill(self) -> None: ...
+    def close(self) -> None: ...
+
+
+pin_process = cast(Callable[[dict[str, int]], NativePin], PinnedProcess)
 
 
 def literal(value: object) -> str:
@@ -35,7 +47,7 @@ def receiver(tmp_path: Path, installed_console: tuple[Path, Path, Path]) -> Path
     for name in (
         "daemon_instance_bootstrap.ps1", "_daemon_instance_bootstrap_io.ps1",
         "_daemon_instance_bootstrap_guard.ps1", "private_paths.ps1", "daemon_instances.ps1",
-        "daemon_instance_runtime.pyz",
+        "daemon_instance_runtime.pyz", "native_bootstrap_launch.ps1", "_native_bootstrap_entry.ps1",
     ):
         source = candidate / name
         assert source.is_file(), f"candidate wheel is missing {name}"
@@ -59,6 +71,7 @@ def rewrite_contract(receiver: Path, line_ending: bytes | None) -> None:
 
 def run_receiver(
     receiver: Path, directory: Path, body: str, *, lifecycle: dict[str, str] | None = None,
+    caller_owned: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     host = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     context = "$env:COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT=$null; " if lifecycle is None else ""
@@ -68,12 +81,46 @@ def run_receiver(
         "$env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON=$null; "
         f"{context}. {literal(receiver)}; " + body
     )
+    if caller_owned:
+        script += "; [Console]::Out.Flush(); [Threading.Thread]::Sleep(60000)"
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.CREATE_NO_WINDOW
+    command = [str(host), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+    if caller_owned:
+        from agent_procutil import _windows_caller_owned as native
+
+        process, job = native.spawn(
+            command, command_deadline=time.monotonic() + 25,
+            cleanup_deadline=time.monotonic() + 30,
+            env={**os.environ, **(lifecycle or {})},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        settled = False
+        try:
+            with ThreadPoolExecutor(max_workers=2) as readers:
+                output = readers.submit(process.stdout.readline)
+                errors = readers.submit(process.stderr.read)
+                try:
+                    line = output.result(timeout=25)
+                    assert line and process.poll() is None, "launch caller exited before actual Job closure"
+                finally:
+                    process.retire_job(job, 3)
+                    settled = True
+                    process.wait(timeout=3)
+                return subprocess.CompletedProcess(
+                    command, 0, line.decode("utf-8-sig"), errors.result(timeout=3).decode("utf-8-sig"),
+                )
+        finally:
+            if not settled:
+                process.retire_job(job, 3)
+                process.wait(timeout=3)
+            for stream in (process.stdout, process.stderr):
+                stream.close()
+            process.close()
     return subprocess.run(
-        [str(host), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        command,
         capture_output=True, text=True, timeout=30, creationflags=flags,
         env={**os.environ, **(lifecycle or {})},
     )
@@ -143,6 +190,168 @@ def test_native_guard_retires_its_original_process_without_an_interpreter(
     assert retained.read_text(encoding="utf-8") == "application state"
 
 
+@pytest.mark.parametrize("contained", [False, True], ids=["durable", "contained"])
+def test_native_launch_factory_enters_custody_without_python_and_settles_normal_exit(
+    receiver: Path, tmp_path: Path, contained: bool,
+) -> None:
+    from agent_procutil.daemon_instances import DaemonLeasePolicy, daemon_test_lifecycle
+
+    registry = tmp_path / "registry"
+    output = tmp_path / "target.json"
+    target = tmp_path / "target.ps1"
+    target.write_text(
+        "$g=[AppDomain]::CurrentDomain.GetData('copilot-native-bootstrap-v1'); "
+        "@{pid=$PID;instance=$g.receipt.instance_id;python=[bool](Get-Command python "
+        "-ErrorAction SilentlyContinue);marker=$env:CE_BOOTSTRAP_FIXTURE;"
+        "cwd=[Environment]::CurrentDirectory;compiled=[bool]('CopilotExtensions.NativeDaemonAdmission' "
+        f"-as [type])}} | ConvertTo-Json -Compress | Set-Content -LiteralPath {literal(output)}; "
+        "exit 7",
+        encoding="utf-8",
+    )
+    log = tmp_path / "private" / "launch.log"
+    with daemon_test_lifecycle(
+        owner="native-bootstrap-launch-factory", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=10, max_lifetime_seconds=30),
+    ) as lifecycle:
+        result = run_receiver(receiver, tmp_path, (
+            f". {literal(receiver.with_name('native_bootstrap_launch.ps1'))}; "
+            f"$env:COPILOT_EXTENSIONS_TEST_CONTAINED={literal('1' if contained else '0')}; "
+            "$env:CE_BOOTSTRAP_FIXTURE='explicit-child-environment'; "
+            f"$p=Start-CENativeBootstrapProcess -Script {literal(target)} -Arguments @() "
+            f"-WorkingDirectory {literal(tmp_path)} -LogPath {literal(log)} -BudgetSeconds 20; "
+            "try { if (-not $p.WaitForExit(10000)) { throw 'native child did not finish' }; "
+            "$rows=@(Get-ChildItem -LiteralPath "
+            f"{literal(registry)} -Filter '*.instance'); "
+            "$row=Read-CENativeBootstrapRecord $rows[0].FullName $rows[0].BaseName; "
+            "@{pid=$p.Id;exit=$p.ExitCode;state=$row.state;instance=$row.instance_id} "
+            "| ConvertTo-Json -Compress } finally { $p.Dispose() }"
+        ), lifecycle=lifecycle)
+        assert result.returncode == 0, result.stdout + result.stderr + (
+            log.read_text(encoding="utf-8") if log.exists() else ""
+        )
+        details = json.loads(result.stdout)
+        actual = json.loads(output.read_text(encoding="utf-8-sig"))
+        assert details["pid"] == actual["pid"] and details["instance"] == actual["instance"]
+        assert details["exit"] == 7 and details["state"] == "finished", (
+            details, log.read_text(encoding="utf-8"),
+        )
+        assert actual["python"] is False and actual["compiled"] is False
+        assert actual["marker"] == "explicit-child-environment"
+        assert actual["cwd"] == str(tmp_path)
+    assert not list(registry.glob("*.instance"))
+
+
+@pytest.mark.parametrize("contained", [False, True], ids=["durable", "contained"])
+def test_native_launch_factory_honors_real_caller_job_loss_and_console_settlement(
+    receiver: Path, tmp_path: Path, contained: bool,
+) -> None:
+    from agent_procutil.daemon_instances import DaemonLeasePolicy, daemon_test_lifecycle
+
+    registry = tmp_path / "registry"
+    completed = tmp_path / "completed.txt"
+    target = tmp_path / "target.ps1"
+    target.write_text(
+        f"[Threading.Thread]::Sleep(4000); [IO.File]::WriteAllText({literal(completed)},'done'); exit 0",
+        encoding="utf-8",
+    )
+    log = tmp_path / "private" / "launch.log"
+    with daemon_test_lifecycle(
+        owner="native-bootstrap-caller-loss", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=10, max_lifetime_seconds=30),
+    ) as lifecycle:
+        result = run_receiver(receiver, tmp_path, (
+            f". {literal(receiver.with_name('native_bootstrap_launch.ps1'))}; "
+            f"$env:COPILOT_EXTENSIONS_TEST_CONTAINED={literal('1' if contained else '0')}; "
+            f"$p=Start-CENativeBootstrapProcess -Script {literal(target)} -Arguments @() "
+            f"-WorkingDirectory {literal(tmp_path)} -LogPath {literal(log)} -BudgetSeconds 20; "
+            "try { $identity=Get-CENativeBootstrapProcess $p; "
+            "$row=Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId='+$p.Id); "
+            "$hostIdentity=$null; "
+            f"if ({literal('1' if contained else '0')} -ceq '0') {{ "
+            "$console=[Diagnostics.Process]::GetProcessById([int]$row.ParentProcessId); "
+            "try { $hostIdentity=Get-CENativeBootstrapProcess $console } finally { $console.Dispose() } }; "
+            "@{process=$identity;console=$hostIdentity} | ConvertTo-Json -Compress "
+            "} finally { $p.Dispose() }"
+        ), lifecycle=lifecycle, caller_owned=True)
+        assert result.returncode == 0, result.stdout + result.stderr + (
+            log.read_text(encoding="utf-8") if log.exists() else ""
+        )
+        details = json.loads(result.stdout)
+        from agent_procutil._daemon_instance_identity import identity_state
+
+        identity = details["process"]
+        if contained:
+            assert identity_state(int(identity["pid"]), identity["birth"]) in {"dead", "reused"}
+            assert not completed.exists()
+        else:
+            pins = []
+            try:
+                for identity in (details["process"], details["console"]):
+                    pin = pin_process({
+                        "pid": int(identity["pid"]), "birth": int(identity["birth"].split(":")[1]),
+                    })
+                    pins.append(pin)
+                    assert not pin.gone(), "durable cold owner died with the caller's actual Job"
+                deadline = time.monotonic() + 8
+                while not all(pin.gone() for pin in pins):
+                    assert time.monotonic() < deadline, "cold process or headless console did not settle"
+                    time.sleep(.025)
+                assert completed.read_text(encoding="utf-8") == "done"
+            finally:
+                for pin in reversed(pins):
+                    pin.kill()
+                    pin.close()
+    assert not list(registry.glob("*.instance"))
+
+
+@pytest.mark.parametrize("stage", ["prebind", "monitor-start"])
+def test_native_launch_factory_cannot_run_target_without_its_startup_guard(
+    receiver: Path, tmp_path: Path, stage: str,
+) -> None:
+    from agent_procutil.daemon_instances import DaemonLeasePolicy, daemon_test_lifecycle
+
+    if stage == "prebind":
+        path = receiver.with_name("_daemon_instance_bootstrap_guard.ps1")
+        source = path.read_text(encoding="utf-8")
+        marker = "$key = 'copilot-native-bootstrap-v1'"
+        assert source.count(marker) == 2
+        path.write_text(
+            source.replace(marker, "[Threading.Thread]::Sleep(60000); " + marker, 1),
+            encoding="utf-8",
+        )
+    else:
+        path = receiver.with_name("_native_bootstrap_entry.ps1")
+        source = path.read_text(encoding="utf-8")
+        marker = "$startup.invocation=$startup.shell.BeginInvoke()"
+        assert source.count(marker) == 1
+        path.write_text(source.replace(marker, "throw 'injected startup failure'"), encoding="utf-8")
+    target = tmp_path / "target.ps1"
+    completed = tmp_path / "should-not-exist"
+    target.write_text(
+        f"[IO.File]::WriteAllText({literal(completed)},'unguarded target ran')",
+        encoding="utf-8",
+    )
+    registry = tmp_path / "registry"
+    with daemon_test_lifecycle(
+        owner="native-bootstrap-startup-fault", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=10, max_lifetime_seconds=20),
+    ) as lifecycle:
+        started = time.monotonic()
+        result = run_receiver(receiver, tmp_path, (
+            f". {literal(receiver.with_name('native_bootstrap_launch.ps1'))}; "
+            "$env:COPILOT_EXTENSIONS_TEST_CONTAINED='1'; "
+            f"try {{ $p=Start-CENativeBootstrapProcess -Script {literal(target)} -Arguments @() "
+            f"-WorkingDirectory {literal(tmp_path)} -LogPath {literal(tmp_path / 'private/launch.log')} "
+            "-BudgetSeconds 5; $p.Dispose(); throw 'unguarded launch succeeded' } "
+            "catch { [Console]::Out.WriteLine($_.Exception.Message) }"
+        ), lifecycle=lifecycle)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "unguarded launch succeeded" not in result.stdout
+        assert not completed.exists()
+        assert time.monotonic() - started < 10, result.stdout + result.stderr
+    assert not list(registry.glob("*.instance"))
+
+
 @pytest.mark.parametrize("stage", ["publication", "creation", "startup"])
 def test_native_guard_startup_failure_cannot_leave_an_unguarded_running_process(
     receiver: Path, tmp_path: Path, stage: str,
@@ -183,6 +392,110 @@ def test_native_guard_startup_failure_cannot_leave_an_unguarded_running_process(
     receipt = DaemonInstanceReceipt(record["instance_id"], registry)
     assert cleanup_instance(receipt, terminate=False).status == "settled"
     assert not receipt.record_path.exists()
+
+
+@pytest.mark.parametrize("stage", [
+    "matching", "console-command-mismatch", "console-exited-pin",
+    "child-command-mismatch", "child-parent-mismatch", "child-exited-pin",
+])
+def test_native_launch_factory_cleanup_requires_the_original_verified_process_handles(
+    receiver: Path, tmp_path: Path, stage: str,
+) -> None:
+    from agent_procutil.daemon_instances import DaemonLeasePolicy, daemon_test_lifecycle
+
+    factory = receiver.with_name("native_bootstrap_launch.ps1")
+    source = factory.read_text(encoding="utf-8")
+    for variable, kind in (("$process", "child"), ("$hostProcess", "console")):
+        marker = variable + ".Kill()"
+        assert source.count(marker) == 1
+        source = source.replace(
+            marker, f"Invoke-IdentityFixtureKill -Kind {kind} -Process {variable}",
+        )
+    factory.write_text(source, encoding="utf-8")
+    fixture = Path(__file__).with_name("fixture_native_bootstrap_launch_identity.ps1")
+    registry = tmp_path / "registry"
+    with daemon_test_lifecycle(
+        owner="native-bootstrap-identity-cleanup", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=10, max_lifetime_seconds=30),
+    ) as lifecycle:
+        result = run_receiver(receiver, tmp_path, (
+            f"& {literal(fixture)} -Receiver {literal(receiver)} "
+            f"-Directory {literal(tmp_path)} -Stage {literal(stage)}"
+        ), lifecycle=lifecycle)
+        assert result.returncode == 0, result.stdout + result.stderr
+        details = json.loads(result.stdout)
+        assert details["control_alive"] is True and details["admission"] is False
+        assert details["creation_flags"] & 0x01000000
+        assert details["creation_flags"] & 0x00000008
+        if stage == "matching":
+            assert details["failure"] == "injected binding failure after identity verification"
+            assert details["settled"] is True and details["record"] is None
+            assert details["kills"] == [
+                f"child:{details['child_pid']}", f"console:{details['host_pid']}",
+            ]
+            assert not details["child_alive"] and not details["host_alive"]
+        else:
+            assert "identity is unconfirmed" in details["failure"]
+            assert details["settled"] is False and details["record"]["state"] == "reserved"
+            if stage.startswith("console-"):
+                assert details["kills"] == [] and details["child_alive"]
+                assert details["host_alive"] == (stage != "console-exited-pin")
+            else:
+                assert details["kills"] == [f"console:{details['host_pid']}"]
+                assert not details["host_alive"]
+                assert details["child_alive"] == (stage != "child-exited-pin")
+    assert not list(registry.glob("*.instance"))
+
+
+def test_native_launch_factory_accepts_normal_exit_after_its_running_snapshot(
+    receiver: Path, tmp_path: Path,
+) -> None:
+    from agent_procutil.daemon_instances import (
+        DaemonLeasePolicy, daemon_test_lifecycle, inspect_instances,
+    )
+
+    release = tmp_path / "release"
+    completed = tmp_path / "completed"
+    target = tmp_path / "target.ps1"
+    target.write_text(
+        "$deadline=[Diagnostics.Stopwatch]::StartNew(); "
+        f"while (-not [IO.File]::Exists({literal(release)})) {{ "
+        "if ($deadline.ElapsedMilliseconds -gt 10000) { throw 'release not received' }; "
+        "[Threading.Thread]::Sleep(10) }; "
+        f"[IO.File]::WriteAllText({literal(completed)},'normal'); exit 0",
+        encoding="utf-8",
+    )
+    factory = receiver.with_name("native_bootstrap_launch.ps1")
+    source = factory.read_text(encoding="utf-8")
+    marker = "$identity = Get-CENativeBootstrapProcess $process"
+    assert source.count(marker) == 1
+    source = source.replace(marker, (
+        "if ($record.state -ceq 'running') { "
+        f"[IO.File]::WriteAllText({literal(release)},'release'); "
+        "if (-not $process.WaitForExit(5000)) { throw 'normal fixture did not exit' } }; "
+        + marker
+    ))
+    factory.write_text(source, encoding="utf-8")
+    registry = tmp_path / "registry"
+    with daemon_test_lifecycle(
+        owner="native-bootstrap-completion-snapshot", registry_root=registry,
+        lease=DaemonLeasePolicy(ttl_seconds=10, max_lifetime_seconds=30),
+    ) as lifecycle:
+        result = run_receiver(receiver, tmp_path, (
+            f". {literal(factory)}; $env:COPILOT_EXTENSIONS_TEST_CONTAINED='1'; "
+            f"$p=Start-CENativeBootstrapProcess -Script {literal(target)} -Arguments @() "
+            f"-WorkingDirectory {literal(tmp_path)} -LogPath {literal(tmp_path / 'private/launch.log')} "
+            "-BudgetSeconds 20; "
+            "try { if (-not $p.WaitForExit(3000)) { throw 'returned process did not exit' }; "
+            "@{code=$p.ExitCode} | ConvertTo-Json -Compress "
+            "} finally { $p.Dispose() }"
+        ), lifecycle=lifecycle)
+        assert result.returncode == 0, result.stdout + result.stderr
+        details = json.loads(result.stdout)
+        assert details["code"] == 0 and completed.read_text() == "normal"
+        record, = inspect_instances(registry)
+        assert record["state"] == "finished" and "spawn_failure" not in record
+    assert not list(registry.glob("*.instance"))
 
 
 @pytest.mark.parametrize("mode", [

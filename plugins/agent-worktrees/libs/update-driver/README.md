@@ -931,6 +931,28 @@ record; they never run acquisition or installers themselves. A launch refusal
 does not select a foreground alternative. The direct script is the supervised
 debug path and acquires the same kernel authority.
 
+The optional `-NativeBootstrap` selection is used by Dispatch's explicitly
+admitted cold first-use owner. It chooses the shared
+[finite native bootstrap launcher](../agent-procutil/docs/native-bootstrap.md#explicit-cold-launch),
+not the prepared-Python daemon adapter. The first-use owner and foundation
+producer have separate instance records, with an 840-second operation ceiling
+and no extension of an active parent's original deadline. The producer uses
+the canonical packaged bootstrap capture owner for bounded acquisition and
+construction children. After validating the acquired interpreter, it transfers
+the same process/instance into prepared custody before builder work. Retained
+foundation and queue-aware admission paths make the same transition before
+their first Python operation. A later rebuild retains that original prepared
+guard and interpreter rather than transferring custody again to the newly
+acquired construction interpreter. The producer imports the receiver in its
+own script scope; an entrypoint's import does not initialize target-script
+transport state. Other callers keep their existing default.
+
+`tests/test_foundation_upgrade_process.py` drives this native selection through
+both source upgrade and failed retained-health rebuild, with controlled inner
+acquisition/construction helpers. It preserves the pending queue and original
+selection while requiring a completed prepared instance. These orchestration
+controls are not substitutes for the original cold installation portfolio.
+
 The finite worker holds the exact installation lock across source admission,
 prerequisite acquisition, construction, activation and outcome persistence.
 Only real kernel lock contention waits; malformed paths, absent capability
@@ -1072,7 +1094,7 @@ qualification and the parent installation/replacement gates remain open.
 
 The additive `scripts/first-use.ps1` and `scripts/first-use.sh` front doors
 support the owning Agent Vault, Agent Pull Requests, Agent SSH, Agent CodeSpaces,
-Agent Logger, Agent Bridge and Agent MCP payloads' existing legacy
+Agent Logger, Agent Bridge, Agent MCP and Agent Dispatch payloads' existing legacy
 **direct `provision`** and **`stamp`** actions. Namespaced installation recipes refuse before
 queue or plugin mutation until separately qualified. Vault's cold payload command
 and generated primary command use this recipe; the latter delegates to its
@@ -1119,7 +1141,7 @@ native re-entry marker. The native installer receiver takes its execution-root
 address from that bounded witness frame, then authenticates the existing IPC
 owner before admission. Missing or invalid custody never becomes a new request
 or an ambient execution-root override.
-Windows native lifetime admission retains the setup-owned Python prerequisite;
+MCP's Windows native lifetime admission retains the setup-owned Python prerequisite;
 absence is not permission to download another interpreter or reuse a compiled
 fallback. The manual `mcp-recipes` portfolio separates admission, materialized
 stamp, cold construction, installed consumers and failed-candidate preservation.
@@ -1148,6 +1170,52 @@ actual materialized installation and installed CLI origin with isolated
 disabled config, native enabled/disabled/unknown registration adapters and
 caller loss. Adapter observations do not establish live host registration or
 serving readiness; no real CodeSpace or connection is needed.
+
+Dispatch's fixed `stamp`/`provision` prerequisite admits only its canonical
+installed payload and default legacy root, exact direct command/module and CMD
+catalog declarations, native installer lifecycle, and complete canonical
+Python/native helpers, including the native installer driver and Windows
+scheduling source, UV bootstrap adapters and installer Python-version request.
+A declared `action-controls.json` also requires the read-only
+action-control helper before acquisition or writes. No service override is added:
+`provision` performs the existing full native install on both Windows and Linux,
+including coordinator and label-gated supervisor reconciliation. `stamp` defers
+construction and native services. Its existing staging owner freezes the complete accepted
+source before executing; source/root/project/action and the ordinary result
+remain bound to the same request. Foreign execution/routing hints cannot select
+another operation, runtime, coordinator or configuration. Snapshot/copy sources,
+cells/custom roots, compound actions and nested submissions refuse before
+acquisition or queue/plugin writes.
+Explicit `AGENT_DISPATCH_INSTALLATION_CONFIG` selectors are outside this fixed
+default-root recipe and refuse in every admission front. Accepted requests
+clear an unrelated worker's selector; the default installation policy remains
+owned by the addressed installation. Supervisor machine routing and the Windows
+base-Python override retain the submitter's values, clearing unrelated worker
+values when absent on submission. Windows provisioning passes the original
+live custody witness through the real native installer driver rather than
+submitting a second request.
+The Windows first-use owner forwards its completed foundation operation's
+recorded UV directory and private managed-Python store. PATH and UV-store/cache values
+remain bound to the queued submitter rather than a later worker.
+When the addressed installation SDK admits the explicit cold Dispatch contract,
+Windows first use also selects the finite native launch path above. It neither
+injects a prepared test interpreter nor imports the legacy compiled daemon
+adapter. The first-use owner validates the completed foundation's selector,
+interpreter and completion marker, then transfers its original instance into
+prepared custody before submitting ordinary installation work. The native
+launch acknowledgement remains distinct from that ordinary durable receipt.
+Installer smoke controls are unsupported by this fixed production recipe:
+all admission fronts refuse them, and accepted requests clear unrelated worker
+smoke controls before execution rather than reporting a smoke-only success.
+The manual [`dispatch-recipes` portfolio](docs/dispatch-recipes.md) qualifies real cold construction and
+installed module/distribution/help consumers, original caller Job/group loss,
+and synthetic isolated task/unit effects. Windows original-caller survival uses
+the existing explicit native-lifetime owner and its daemon lease, cleanup and
+negative controls, not an ordinary contained caller Job. The Windows source-only health/deploy
+protocol is adapted before acceptance, never after immutable completion;
+it does not prove live coordinator serving. Ordinary command/bootstrap
+publishers, selected snapshots, explicit installers, scoped publication,
+serving, deployment and rollout remain separate, unadopted surfaces.
 
 Bridge's fixed `stamp`/`provision`/`install` recipes admit its canonical
 installed payload and default legacy root, required direct command/module

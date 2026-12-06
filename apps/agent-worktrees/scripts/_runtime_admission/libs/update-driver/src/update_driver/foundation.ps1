@@ -420,7 +420,8 @@ namespace CopilotExtensions {
                 "installer_dependency_config.py", "installer_dependency_arguments.py",
                 "runtime_launcher.py", "resolve-runtime.ps1", "versioned_runtime.py",
                 "versioned_runtime_leases.py", "versioned_runtime_construction.py",
-                "versioned_runtime_source.py", "versioned_runtime_publication.py"
+                "versioned_runtime_source.py", "versioned_runtime_publication.py",
+                "bootstrap-capture.ps1", "bootstrap-capture.exe"
             }) Ordinary(Path.Combine(plugin, "scripts", support), false, false);
             files.Sort(delegate(string left, string right) {
                 byte[] first = Utf8.GetBytes(left.Substring(common.Length).Replace('\\', '/'));
@@ -533,7 +534,8 @@ function Start-NativeFoundationProducer {
         [Parameter(Mandatory)][string]$Root,
         [Parameter(Mandatory)][string]$Plugin,
         [string]$ExpectedSourceHash,
-        [string]$AdmissionRuntimeRoot
+        [string]$AdmissionRuntimeRoot,
+        [switch]$NativeBootstrap
     )
     $digest = [CopilotExtensions.NativeFoundationState]::SourceDigest($Plugin)
     if ($PSBoundParameters.ContainsKey('ExpectedSourceHash') -and $digest -cne $ExpectedSourceHash) {
@@ -542,13 +544,20 @@ function Start-NativeFoundationProducer {
     [CopilotExtensions.NativeFoundationState]::CheckExecutionRoot($Root, $Plugin)
     . (Join-Path $Plugin 'src\update_driver\directory.ps1')
     $library = [IO.Path]::GetDirectoryName($Plugin)
-    . (Join-Path $library 'agent-procutil\src\agent_procutil\native_daemon.ps1')
+    $processOwner = Join-Path $library 'agent-procutil\src\agent_procutil'
+    if ($NativeBootstrap) {
+        . (Join-Path $processOwner 'native_bootstrap_launch.ps1')
+    } else { . (Join-Path $processOwner 'native_daemon.ps1') }
     New-NativeExecutionDirectory -Root $Root
     $log = Join-Path $Root ('foundation-launch-' + [Guid]::NewGuid().ToString('N') + '.log')
     $arguments = @($Root, $digest)
     if ($AdmissionRuntimeRoot) { $arguments += $AdmissionRuntimeRoot }
-    return Start-NativeDaemon -Script (Join-Path $Plugin 'scripts\foundation-produce.ps1') `
-        -Arguments $arguments -WorkingDirectory $Root -LogPath $log
+    $launch = @{
+        Script=(Join-Path $Plugin 'scripts\foundation-produce.ps1')
+        Arguments=$arguments; WorkingDirectory=$Root; LogPath=$log
+    }
+    if ($NativeBootstrap) { return Start-CENativeBootstrapProcess @launch -BudgetSeconds 840 }
+    return Start-NativeDaemon @launch
 }
 
 function Complete-NativeFoundationProgress {

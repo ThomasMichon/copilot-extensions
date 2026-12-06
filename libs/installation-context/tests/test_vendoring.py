@@ -7,6 +7,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[3]
 TOOL = REPO / "tools" / "sync-installation-context.py"
 
@@ -16,6 +18,7 @@ class _VendoringTool(Protocol):
     CANONICAL_DIR: Path
     ADOPTERS: tuple[str, ...]
     LEGACY_ENTRYPOINT_ADOPTERS: tuple[str, ...]
+    NATIVE_FIRST_USE_ADOPTERS: tuple[str, ...]
     PAYLOAD_PYTHON_ADOPTERS: tuple[str, ...]
     STANDALONE_PYTHON_ADOPTERS: tuple[tuple[str, str], ...]
     STANDALONE_ASSETS: tuple[tuple[str, str], ...]
@@ -67,6 +70,7 @@ def test_sync_repairs_missing_and_drifted_copies(tmp_path: Path) -> None:
     module.CANONICAL_DIR = canonical
     module.ADOPTERS = ("plugin-a", "plugin-b")
     module.LEGACY_ENTRYPOINT_ADOPTERS = ("plugin-a",)
+    module.NATIVE_FIRST_USE_ADOPTERS = ()
     module.PAYLOAD_PYTHON_ADOPTERS = ()
     module.STANDALONE_PYTHON_ADOPTERS = ()
     module.STANDALONE_ASSETS = ()
@@ -102,6 +106,7 @@ def test_verify_flags_a_plugin_that_vendors_without_being_registered(
     module.CANONICAL_DIR = canonical
     module.ADOPTERS = ("plugin-a",)
     module.LEGACY_ENTRYPOINT_ADOPTERS = ()
+    module.NATIVE_FIRST_USE_ADOPTERS = ()
     module.PAYLOAD_PYTHON_ADOPTERS = ()
     module.STANDALONE_PYTHON_ADOPTERS = ()
     module.STANDALONE_ASSETS = ()
@@ -127,6 +132,7 @@ def test_foundation_vendors_only_the_declared_canonical_json_asset(tmp_path: Pat
     module.CANONICAL_DIR.mkdir()
     module.ADOPTERS = ()
     module.LEGACY_ENTRYPOINT_ADOPTERS = ()
+    module.NATIVE_FIRST_USE_ADOPTERS = ()
     module.PAYLOAD_PYTHON_ADOPTERS = ()
     module.STANDALONE_PYTHON_ADOPTERS = ()
     canonical = module.CANONICAL_DIR / "json-query.awk"
@@ -149,6 +155,7 @@ def test_python_payload_adopter_has_no_lifecycle_assets(tmp_path: Path) -> None:
     module.CANONICAL_DIR.mkdir()
     module.ADOPTERS = ()
     module.LEGACY_ENTRYPOINT_ADOPTERS = ()
+    module.NATIVE_FIRST_USE_ADOPTERS = ()
     module.PAYLOAD_PYTHON_ADOPTERS = ("payload-only",)
     module.STANDALONE_PYTHON_ADOPTERS = ()
     module.STANDALONE_ASSETS = ()
@@ -163,3 +170,21 @@ def test_python_payload_adopter_has_no_lifecycle_assets(tmp_path: Path) -> None:
     assert len(written) == len(list(destination.iterdir()))
     assert module.verify() == []
     assert module.unregistered_adopters() == []
+
+
+def test_native_first_use_adopter_requires_full_sdk_before_any_write(tmp_path: Path) -> None:
+    module = _load_tool()
+    module.REPO = tmp_path
+    module.CANONICAL_DIR = tmp_path / "canonical"
+    module.ADOPTERS = ()
+    module.LEGACY_ENTRYPOINT_ADOPTERS = ()
+    module.NATIVE_FIRST_USE_ADOPTERS = ("plugin-native",)
+    module.PAYLOAD_PYTHON_ADOPTERS = ()
+    module.STANDALONE_PYTHON_ADOPTERS = ()
+    module.STANDALONE_ASSETS = ()
+    assert any("plugin-native is not registered for the full SDK" in problem
+               for problem in module.verify())
+    with pytest.raises(ValueError, match="plugin-native is not registered for the full SDK"):
+        module.sync()
+    assert not module.CANONICAL_DIR.exists()
+    assert not (tmp_path / "plugins").exists()

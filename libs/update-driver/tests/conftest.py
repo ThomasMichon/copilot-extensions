@@ -5,8 +5,11 @@ from contextlib import AbstractContextManager
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
+import sys
 import time
+from types import ModuleType
 from typing import Any, cast
 
 import pytest
@@ -14,8 +17,8 @@ import pytest
 from update_driver.foundation_inputs import PACKAGES, SUPPORT
 from update_driver import first_use as provision
 
-
 Owning = tuple[Path, Path, Path]
+OwningPayload = Owning
 
 
 @pytest.fixture
@@ -103,6 +106,7 @@ def owning_context(area: Path, monkeypatch: pytest.MonkeyPatch) -> Owning:
         *provision.CODESPACES_CONTEXT_KEYS,
         *provision.LOGGER_CONTEXT_KEYS,
         *provision.BRIDGE_CONTEXT_KEYS,
+        *provision.DISPATCH_CONTEXT_KEYS,
         "AGENT_VAULT_VALIDATED_CONTEXT", "AGENT_PULL_REQUESTS_VALIDATED_CONTEXT",
         "AGENT_PULL_REQUESTS_ACTION", "AGENT_PULL_REQUESTS_FORCE",
         "AGENT_PULL_REQUESTS_INSTALL_DIR", "UPDATE_DRIVER_WITNESS",
@@ -115,11 +119,19 @@ def owning_context(area: Path, monkeypatch: pytest.MonkeyPatch) -> Owning:
         "AGENT_BRIDGE_VALIDATED_CONTEXT", "AGENT_BRIDGE_PAYLOAD_ROOT",
         "AGENT_BRIDGE_ACTION", "AGENT_BRIDGE_DRY_RUN", "AGENT_BRIDGE_FORCE",
         "AGENT_BRIDGE_CONFIG_DIR", "AGENT_BRIDGE_INSTALL_DIR",
+        "AGENT_DISPATCH_VALIDATED_CONTEXT", "AGENT_DISPATCH_PAYLOAD_ROOT",
+        "AGENT_DISPATCH_ACTION", "AGENT_DISPATCH_DRY_RUN", "AGENT_DISPATCH_FORCE",
+        "AGENT_DISPATCH_CONFIG_DIR", "AGENT_DISPATCH_INSTALL_DIR",
+        "AGENT_DISPATCH_ROUTING_DIR", "AGENT_DISPATCH_RUN_DIR",
+        "AGENT_DISPATCH_COMMAND_MODULE",
         "COPILOT_PROJECT_DIR", "COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT",
     ):
-        monkeypatch.delenv(key, raising=False)
+        # Runner tools prepare fixtures; cold_environment replaces their child context.
+        if key not in {"PATH", "UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR"}:
+            monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HOME", str(profile))
     monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setenv("COPILOT_HOME", str(profile / ".copilot"))
     monkeypatch.setenv("PSModuleAnalysisCachePath", str(profile / "module-analysis.cache"))
     return payload, profile / ".agent-vault", project
 
@@ -153,7 +165,7 @@ def owning_payload(owning_context: Owning) -> Owning:
         "param([string]$Action,[string]$InstallDir,[switch]$NoService)\n"
         "if ($Action -cnotin @('provision', 'stamp')) { exit 90 }\n"
         "$plugin = (Get-Content -Raw (Join-Path $PSScriptRoot '..\\plugin.json') | ConvertFrom-Json).name\n"
-        "if (($plugin -eq 'agent-vault' -and $Action -eq 'provision') -or "
+        "if (($plugin -in @('agent-vault', 'agent-dispatch') -and $Action -eq 'provision') -or "
         "($plugin -eq 'agent-bridge' -and $Action -cin @('provision', 'install'))) {\n"
         "if ($env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE -or -not $env:UPDATE_DRIVER_WITNESS -or "
         "$env:COPILOT_EXTENSIONS_NATIVE_INSTALLER -cne $plugin) { exit 91 }\n"
@@ -194,25 +206,25 @@ def owning_pull_requests(owning_payload: Owning) -> Owning:
     for name in ("plugin.json", "payload-invocation.json", "pyproject.toml"):
         path = payload / name
         path.write_text(
-            path.read_text().replace("agent-vault", "agent-pull-requests").replace(
+            path.read_text(encoding="utf-8").replace("agent-vault", "agent-pull-requests").replace(
                 "AGENT_VAULT", "AGENT_PULL_REQUESTS",
             ),
             encoding="utf-8",
         )
     catalog = payload.parents[1] / ".github" / "plugin" / "marketplace.json"
     catalog.write_text(
-        catalog.read_text().replace("agent-vault", "agent-pull-requests"), encoding="utf-8",
+        catalog.read_text(encoding="utf-8").replace("agent-vault", "agent-pull-requests"), encoding="utf-8",
     )
     scripts = payload / "scripts"
     windows = scripts / "install.ps1"
-    windows.write_text(windows.read_text().replace(
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
         "[switch]$NoService", "[switch]$Unsupported"
     ).replace(
         "if ($Action", "if ($env:AGENT_PULL_REQUESTS_FORCE -or $env:AGENT_PULL_REQUESTS_ACTION "
         "-or $env:AGENT_PULL_REQUESTS_INSTALL_DIR) { exit 92 }\nif ($Action", 1,
     ).replace("[bool]$NoService", "[bool]$Unsupported"), encoding="utf-8")
     posix = scripts / "install.sh"
-    posix.write_text(posix.read_text().replace(
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
         "mkdir -p", '[[ -z "${AGENT_PULL_REQUESTS_FORCE:-}" && '
         '-z "${AGENT_PULL_REQUESTS_ACTION:-}" && -z "${AGENT_PULL_REQUESTS_INSTALL_DIR:-}" ]]\n'
         '[[ "$#" == 3 ]]\nmkdir -p', 1,
@@ -234,12 +246,12 @@ def owning_ssh(owning_pull_requests: Owning) -> Owning:
     for name in ("plugin.json", "payload-invocation.json", "pyproject.toml"):
         path = payload / name
         path.write_text(
-            path.read_text().replace("agent-pull-requests", "agent-ssh").replace(
+            path.read_text(encoding="utf-8").replace("agent-pull-requests", "agent-ssh").replace(
                 "AGENT_PULL_REQUESTS", "AGENT_SSH",
             ), encoding="utf-8",
         )
     path = payload / "payload-invocation.json"
-    manifest = json.loads(path.read_text())
+    manifest = json.loads(path.read_text(encoding="utf-8"))
     del manifest["provisionMode"]
     manifest.update(
         module="agent_ssh", legacyRuntimeRoot=".agent-ssh",
@@ -251,7 +263,7 @@ def owning_ssh(owning_pull_requests: Owning) -> Owning:
     path.write_text(json.dumps(manifest), encoding="utf-8")
     for name in ("install.ps1", "install.sh"):
         path = payload / "scripts" / name
-        path.write_text(path.read_text().replace(
+        path.write_text(path.read_text(encoding="utf-8").replace(
             "AGENT_PULL_REQUESTS", "AGENT_SSH",
         ).replace("AGENT_SSH_FORCE", "AGENT_SSH_DRY_RUN").replace(
             "AGENT_SSH_INSTALL_DIR", "AGENT_SSH_PAYLOAD_ROOT",
@@ -267,7 +279,7 @@ def owning_codespaces(owning_ssh: Owning) -> Owning:
                  "scripts/install.ps1", "scripts/install.sh"):
         path = payload / name
         path.write_text(
-            path.read_text().replace("agent-ssh", "agent-codespaces").replace(
+            path.read_text(encoding="utf-8").replace("agent-ssh", "agent-codespaces").replace(
                 "agent_ssh", "agent_codespaces",
             ).replace("AGENT_SSH", "AGENT_CODESPACES"),
             encoding="utf-8",
@@ -281,17 +293,17 @@ def owning_bridge(owning_codespaces: Owning) -> Owning:
     payload = Path(shutil.copytree(payload, payload.with_name("agent-bridge")))
     for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
         path = payload / name
-        path.write_text(path.read_text().replace(
+        path.write_text(path.read_text(encoding="utf-8").replace(
             "agent-codespaces", "agent-bridge",
         ).replace("agent_codespaces", "agent_bridge").replace(
             "AGENT_CODESPACES", "AGENT_BRIDGE",
         ), encoding="utf-8")
     windows = payload / "scripts/install.ps1"
-    windows.write_text(windows.read_text().replace(
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
         "@('provision', 'stamp')", "@('provision', 'stamp', 'install')",
     ), encoding="utf-8")
     posix = payload / "scripts/install.sh"
-    posix.write_text(posix.read_text().replace(
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
         '"$1" == provision || "$1" == stamp',
         '"$1" == provision || "$1" == stamp || "$1" == install',
     ), encoding="utf-8")
@@ -312,25 +324,114 @@ def owning_bridge(owning_codespaces: Owning) -> Owning:
 
 
 @pytest.fixture
+def owning_dispatch(owning_payload: OwningPayload) -> OwningPayload:
+    payload, installation, project = owning_payload
+    installed = installation.parent / ".copilot" / "installed-plugins" / "fixture-market" / "agent-dispatch"
+    payload = Path(shutil.copytree(payload, installed))
+    for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
+        path = payload / name
+        content = path.read_text(encoding="utf-8")
+        if not name.startswith("scripts/"):
+            content = content.replace("agent-vault", "agent-dispatch").replace(
+                "agent_vault", "agent_dispatch",
+            )
+        content = content.replace("AGENT_VAULT_ALLOW_DOWNGRADE", "AGENT_DISPATCH_ALLOW_DOWNGRADE")
+        path.write_text(content, encoding="utf-8")
+    (installation.parent / ".copilot" / "settings.json").write_text(json.dumps({
+        "extraKnownMarketplaces": {
+            "fixture-market": {"source": {"source": "github", "repo": "example/fixture-market"}},
+        },
+    }), encoding="utf-8")
+    controls = ("ACTION", "DRY_RUN", "FORCE", "PAYLOAD_ROOT", "VALIDATED_CONTEXT",
+                "CONFIG_DIR", "INSTALL_DIR", "ROUTING_DIR", "RUN_DIR", "COMMAND_MODULE",
+                "INSTALLATION_CONFIG")
+    windows = payload / "scripts/install.ps1"
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
+        "[switch]$NoService", "[switch]$Unsupported",
+    ).replace("[bool]$NoService", "[bool]$Unsupported").replace(
+        "[IO.Directory]::CreateDirectory",
+        "if (" + " -or ".join("$env:AGENT_DISPATCH_" + key for key in controls) +
+        ") { exit 94 }\n"
+        "if ($env:COPILOT_PLUGIN_INSTALL_SMOKE -or $env:COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP -or "
+        "$env:COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD) { exit 95 }\n"
+        "[IO.Directory]::CreateDirectory", 1,
+    ).replace(
+        "exit 7\n",
+        "[IO.File]::AppendAllText((Join-Path $InstallDir 'wsl-client-history'), "
+        "('[' + [string]$env:AGENT_DISPATCH_WSL_WINDOWS_CLIENT + ']' + [Environment]::NewLine))\n"
+        "[IO.File]::WriteAllText((Join-Path $InstallDir 'supervise-machine'), "
+        "[string]$env:AGENT_DISPATCH_SUPERVISE_MACHINE)\n"
+        "[IO.File]::WriteAllText((Join-Path $InstallDir 'base-python'), "
+        "[string]$env:AGENT_DISPATCH_BASE_PYTHON)\n"
+        "exit 7\n",
+    ), encoding="utf-8")
+    posix = payload / "scripts/install.sh"
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
+        "mkdir -p", "[[ " + " && ".join(
+            '-z "${AGENT_DISPATCH_' + key + ':-}"' for key in controls
+        ) + " ]]\n[[ \"$#\" == 3 ]]\n"
+        '[[ -z "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" && '
+        '-z "${COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP:-}" && '
+        '-z "${COPILOT_PLUGIN_INSTALL_SMOKE_GRANDCHILD:-}" ]] || exit 95\nmkdir -p', 1,
+    ).replace(
+        "exit 7\n",
+        'printf "[%s]\\n" "${AGENT_DISPATCH_WSL_WINDOWS_CLIENT:-}" >>"$3/wsl-client-history"\n'
+        'printf "%s" "${AGENT_DISPATCH_SUPERVISE_MACHINE:-}" >"$3/supervise-machine"\n'
+        'printf "%s" "${AGENT_DISPATCH_BASE_PYTHON:-}" >"$3/base-python"\n'
+        "exit 7\n",
+    ), encoding="utf-8")
+    repository = Path(__file__).resolve().parents[3]
+    shutil.copyfile(
+        repository / "plugins/agent-dispatch/payload-invocation.json",
+        payload / "payload-invocation.json",
+    )
+    for name in provision.DISPATCH_HELPERS:
+        path = payload / "scripts" / name
+        if not path.exists():
+            source = repository / (
+                "libs/installer-engine" if name in (
+                    "installer-engine.ps1", "installer-engine.sh",
+                    "bootstrap-uv.ps1", "bootstrap-uv.sh", "installer-instance-python-version.txt",
+                )
+                else "plugins/agent-dispatch/scripts"
+            ) / name
+            shutil.copyfile(source, path)
+    # Real native materialization replaces this primitive-only preparation owner.
+    (payload / "scripts/bootstrap-uv.sh").write_text(
+        'resolve_uv_bootstrap_python() {\n'
+        '    [[ "$2" == Prepare ]] || return 92\n'
+        "    printf '%s\\n' " + shlex.quote(sys.executable) + "\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    scheduling = payload / "src/agent_dispatch/windows-scheduling.ps1"
+    scheduling.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(
+        repository / "plugins/agent-dispatch/src/agent_dispatch/windows-scheduling.ps1", scheduling,
+    )
+    return payload, installation.with_name(".agent-dispatch"), project
+
+
+@pytest.fixture
 def owning_logger(owning_codespaces: Owning) -> Owning:
     payload, installation, project = owning_codespaces
     payload = Path(shutil.copytree(payload, payload.with_name("agent-logger")))
     for name in ("plugin.json", "pyproject.toml", "scripts/install.ps1", "scripts/install.sh"):
         path = payload / name
-        path.write_text(path.read_text().replace(
+        path.write_text(path.read_text(encoding="utf-8").replace(
             "agent-codespaces", "agent-logger",
         ).replace("agent_codespaces", "agent_logger").replace(
             "AGENT_CODESPACES", "AGENT_LOGGER",
         ), encoding="utf-8")
     windows = payload / "scripts/install.ps1"
-    windows.write_text(windows.read_text().replace(
+    windows.write_text(windows.read_text(encoding="utf-8").replace(
         "@('provision', 'stamp')", "@('provision', 'stamp', 'install')",
     ).replace(
         "$env:UPDATE_DRIVER_WITNESS -or $env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE",
         "$env:UPDATE_DRIVER_WITNESS -or -not $env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE",
     ), encoding="utf-8")
     posix = payload / "scripts/install.sh"
-    posix.write_text(posix.read_text().replace(
+    posix.write_text(posix.read_text(encoding="utf-8").replace(
         '"$1" == provision || "$1" == stamp', '"$1" == provision || "$1" == stamp || "$1" == install',
     ).replace(
         '-z "${COPILOT_EXTENSIONS_COMMAND_LIFECYCLE:-}"',
@@ -347,11 +448,12 @@ def owning_logger(owning_codespaces: Owning) -> Owning:
 
 
 @pytest.fixture
-def selected_logger_snapshot(owning_logger: Owning) -> Owning:
+def selected_logger_snapshot(owning_logger: OwningPayload) -> OwningPayload:
     from test_first_use import primitive
 
     payload, installation, project = owning_logger
-    captured = cast(Callable[[Path], Any], primitive)(payload).resolve_context(
+    load = cast(Callable[[Path], ModuleType], primitive)
+    captured = load(payload).resolve_context(
         payload_root=payload, plugin_id="agent-logger", project_root=project,
     )
     snapshot = installation / "snapshots/1.0.0-retained"
